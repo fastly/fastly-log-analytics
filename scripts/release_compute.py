@@ -411,6 +411,13 @@ def build(root: Path, crate: str = "cloud") -> str:
                 env=environment,
                 check=True,
             )
+        if crate != "scorer" and (snapshot / "compute/scorer/fastly.toml").is_file():
+            subprocess.run(
+                ["fastly", "compute", "build", "--metadata-disable", "--non-interactive"],
+                cwd=snapshot / "compute/scorer",
+                env=environment,
+                check=True,
+            )
         subprocess.run(
             ["fastly", "compute", "build", "--metadata-disable", "--non-interactive"],
             cwd=snapshot / crate_rel,

@@ -5,9 +5,8 @@ example. The same stack runs unchanged on AWS / Azure / bare metal; only the
 host-provisioning steps differ. Production uses `docker-compose.yml` plus the
 `docker-compose.prod.yml` overlay (host networking, loopback-only binds,
 PostgreSQL 16 and ClickHouse 24.8 bound to `127.0.0.1`, anti-spoofing proxy settings), not a plain
-`docker compose up`. Set `POSTGRES_PASSWORD` and `CLICKHOUSE_PASSWORD` in your environment or `.env`
-before the first start; the built-in defaults are development values (PostgreSQL and ClickHouse are
-bound to loopback only, but do not rely on that).
+`docker compose up`. Set `POSTGRES_PASSWORD`, `CLICKHOUSE_PASSWORD`, and `HIGH_SCALE_CURSOR_SECRET` in your environment or `.env`
+before the first start; the built-in defaults are development values (`docker-compose.prod.yml` fails closed if any of the three is unset).
 
 ## 1. Host provisioning
 

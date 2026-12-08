@@ -353,7 +353,13 @@ export async function createNodeBackend(): Promise<DuckDBBackend> {
       cb: (inst: WebAssembly.Instance, mod: WebAssembly.Module) => void,
     ) => unknown;
   };
+  let wasmFailure: Promise<never> | undefined;
   if (typeof nodeDb.instantiateWasm === "function" && nodeDb._runtime) {
+    let rejectWasm!: (error: unknown) => void;
+    wasmFailure = new Promise<never>((_, reject) => {
+      rejectWasm = reject;
+    });
+    wasmFailure.catch(() => {});
     const cacheSym = Symbol.for("flp.duckdb.nodeWasmModuleCache");
     const globalHolder = globalThis as unknown as Record<
       symbol,
@@ -380,19 +386,30 @@ export async function createNodeBackend(): Promise<DuckDBBackend> {
       }
       let modPromise = modCache.get(wasmPath);
       if (!modPromise) {
-        modPromise = WebAssembly.compile(fsBuiltin.readFileSync(wasmPath));
+        modPromise = Promise.resolve().then(() =>
+          WebAssembly.compile(fsBuiltin.readFileSync(wasmPath)),
+        );
         modCache.set(wasmPath, modPromise);
       }
-      void modPromise.then(async (compiledMod) => {
-        const instance = await WebAssembly.instantiate(compiledMod, imports);
-        cb(instance, compiledMod);
-      });
+      void modPromise
+        .then(async (compiledMod) => {
+          const instance = await WebAssembly.instantiate(compiledMod, imports);
+          cb(instance, compiledMod);
+        })
+        .catch((err: unknown) => {
+          if (modCache.get(wasmPath) === modPromise) {
+            modCache.delete(wasmPath);
+          }
+          rejectWasm(err);
+        });
       return [];
     };
   }
   let conn: ReturnType<typeof db.connect>;
   try {
-    await db.instantiate();
+    await (wasmFailure
+      ? Promise.race([db.instantiate(), wasmFailure])
+      : db.instantiate());
     conn = db.connect();
   } catch (error) {
     try {

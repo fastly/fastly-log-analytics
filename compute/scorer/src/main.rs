@@ -238,8 +238,9 @@ fn try_score_request<R: ScorerRuntime>(
 
     // Rotate the cookie on every request so `seq` and the `dwells` window stay
     // fresh and the AES-GCM nonce never repeats; `current_route` becomes `prev_route`.
-    let updated = update_state(
-        state.as_ref(),
+    let expired = state.as_ref().is_some_and(|s| session_expired(s, now_secs));
+    let updated = update_state_with_advanced(
+        if expired { None } else { scoring_state },
         &result,
         &current_route.path,
         now_secs,
@@ -687,6 +688,25 @@ fn advance_session_timing(s: &cookie::SessionState, now_secs: u32) -> cookie::Se
     next
 }
 
+fn update_state_with_advanced<R: ScorerRuntime>(
+    advanced: Option<cookie::SessionState>,
+    result: &scorer::ScoreResult,
+    current_route_path: &str,
+    now_secs: u32,
+    runtime: &R,
+) -> Result<cookie::SessionState, ScorerError> {
+    let prev_route_path = current_route_path.to_string();
+    match advanced {
+        Some(mut next) => {
+            next.score = result.score;
+            next.prev_route_path = prev_route_path;
+            Ok(next)
+        }
+        None => fresh_session_state(result.score, prev_route_path, now_secs, runtime),
+    }
+}
+
+#[cfg(test)]
 fn update_state<R: ScorerRuntime>(
     prev: Option<&cookie::SessionState>,
     result: &scorer::ScoreResult,
@@ -694,23 +714,15 @@ fn update_state<R: ScorerRuntime>(
     now_secs: u32,
     runtime: &R,
 ) -> Result<cookie::SessionState, ScorerError> {
-    let prev_route_path = current_route_path.to_string();
     match prev {
-        Some(s) => {
-            // SESSION ROTATION: idle-expire OR hard-cap → mint a fresh
-            // sid and reset timing. Bounded session lifetime is a
-            // security feature (stolen cookies can't be replayed after
-            // their window) and a data-hygiene feature (long-running
-            // sessions stop biasing the variance estimator).
-            if session_expired(s, now_secs) {
-                return fresh_session_state(result.score, prev_route_path, now_secs, runtime);
-            }
-            let mut next = advance_session_timing(s, now_secs);
-            next.score = result.score;
-            next.prev_route_path = prev_route_path;
-            Ok(next)
-        }
-        None => fresh_session_state(result.score, prev_route_path, now_secs, runtime),
+        Some(s) if !session_expired(s, now_secs) => update_state_with_advanced(
+            Some(advance_session_timing(s, now_secs)),
+            result,
+            current_route_path,
+            now_secs,
+            runtime,
+        ),
+        _ => update_state_with_advanced(None, result, current_route_path, now_secs, runtime),
     }
 }
 

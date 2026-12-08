@@ -355,6 +355,7 @@ export function useRealtimeStream(): RealtimeStreamState {
 
     const pollTick = async () => {
       if (controller.signal.aborted) return
+      if (typeof document !== 'undefined' && document.hidden) return
       try {
         const cursor = getRealtimeCursor(activeServiceId)
         const res = await globalThis.fetch(
@@ -367,6 +368,18 @@ export function useRealtimeStream(): RealtimeStreamState {
           },
         )
         if (controller.signal.aborted) return
+        if (res.status === 401 || res.status === 403) {
+          controller.abort()
+          setCloudStream((prev) => ({
+            serviceId: activeServiceId,
+            ticks: prev.serviceId === activeServiceId ? prev.ticks : [],
+            connected: false,
+          }))
+          if (typeof window !== 'undefined') {
+            window.location.assign('/share-login')
+          }
+          return
+        }
         if (res.ok) {
           const payload = (await res.json()) as { tick?: unknown; cursor?: unknown }
           if (typeof payload.cursor === 'number' && Number.isFinite(payload.cursor)) {
@@ -406,20 +419,38 @@ export function useRealtimeStream(): RealtimeStreamState {
         }))
         delayMs = Math.min(5_000, delayMs * 2)
       }
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && (typeof document === 'undefined' || !document.hidden)) {
         timer = setTimeout(() => {
           void pollTick()
         }, delayMs)
       }
     }
 
-    timer = setTimeout(() => {
+    const onVisibilityChange = () => {
+      if (controller.signal.aborted || typeof document === 'undefined' || document.hidden) return
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
       void pollTick()
-    }, delayMs)
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      timer = setTimeout(() => {
+        void pollTick()
+      }, delayMs)
+    }
 
     return () => {
       controller.abort()
       if (timer !== null) clearTimeout(timer)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
     }
   }, [activeServiceId])
 

@@ -5,7 +5,7 @@
 **Supersedes:** implicit storage model that grew over the perf-improvement branch
 
 > [!NOTE]
-> **Superseded in v3.0.0-rc3 ([ADR-21](21-high-scale-serving-architecture.md)):**
+> **Superseded in v3.0.0-beta1 ([ADR-21](21-high-scale-serving-architecture.md)):**
 > Fastly Log Analytics now uses a single, unified storage architecture across all deployments: raw `.gz` logs in Fastly Object Storage (FOS) are claimed and parsed by the stateless ingest worker (`python -m backend.high_scale.worker`), written to verified FOS batch archive artifacts (`high-scale/archive/`), and published into ClickHouse (`request_facts`, `rum_*_facts`, `cmcd_projection_facts`, and minute projections). The local Parquet buffer, Iceberg/DuckLake catalog, and local Top-N rollup files have been removed.
 
 ## Context

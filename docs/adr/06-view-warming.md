@@ -4,7 +4,7 @@
 **Decided by:** Engineering retrospective
 
 > [!NOTE]
-> **Superseded in v3.0.0-rc3 ([ADR-21](21-high-scale-serving-architecture.md)):**
+> **Superseded in v3.0.0-beta1 ([ADR-21](21-high-scale-serving-architecture.md)):**
 > DuckDB connection pooling (`duckdb_pool.py`), local Parquet buffers, and DuckLake view warming have been retired. All analytics queries now execute directly against ClickHouse. This ADR is retained as historical record only.
 
 ## 1. Context & Motivation

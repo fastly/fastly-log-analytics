@@ -39,11 +39,12 @@ Results are identical to the raw-only queries. The gated real-ClickHouse tests p
 
 ## Applying the schema
 
-Both statements are `CREATE ... IF NOT EXISTS` in
+All five statements (`request_insight_hourly_v2`, `_mv`, `_repair`, `_repair_marker`, `_effective`) are `CREATE ... IF NOT EXISTS` in
 [`backend/high_scale/sql/request_schema.sql`](../../backend/high_scale/sql/request_schema.sql). They contain no
 `POPULATE`, `DROP` or `ALTER`, so they are safe to run from several pods at once. They are applied
-by `install_clickhouse_schema()` in `backend.high_scale.archive`. The backend and worker
-deployments do not run it at start-up, so run it once per deploy in a backend pod:
+by `install_clickhouse_schema()` in `backend.high_scale.archive` (run automatically
+at backend and worker startup; run manually below only when applying schema
+ahead of a rollout):
 
 ```
 python -c "from backend.high_scale.archive import install_clickhouse_schema; install_clickhouse_schema()"

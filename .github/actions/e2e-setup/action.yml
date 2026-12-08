@@ -1,5 +1,5 @@
 name: E2E Setup
-description: Install uv, Python backend deps, Node 24, frontend deps, and cached Playwright browser.
+description: Install uv, Python backend deps, Node 26, frontend deps, and cached Playwright browser.
 
 inputs:
   browser:
@@ -10,7 +10,7 @@ runs:
   using: composite
   steps:
     - name: Install uv
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         python-version: "3.13"
@@ -22,7 +22,7 @@ runs:
     - name: Setup Node
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
       with:
-        node-version: 24
+        node-version: 26
         cache: "npm"
         cache-dependency-path: frontend/package-lock.json
 

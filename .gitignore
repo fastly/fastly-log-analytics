@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 setup-state.json
 /configs/*
 # Keep the configs/ directory present on a fresh clone so "drop a JSON
@@ -19,16 +21,6 @@ dist/
 *.cron.lock
 /cache/*
 !/cache/.gitkeep
-.claude/
-.agents/
-.trail/
-gemini.md
-SYSTEM.md
-local-docs/*
-pending-docs/*
-.superpowers/
-docs/superpowers/
-docs/plans/
 node_modules/
 .coverage
 .coverage.*
@@ -44,12 +36,6 @@ node_modules/
 # OSV Scanner
 .osv.json
 .osv-scanner.toml
-
-/.antigravitycli
-
-# Local Swival tool state (REPL history, per-session audit dirs). Per-user.
-.swival/
-/audit-findings/
 
 # ChatGPT
 .codex/
@@ -72,7 +58,7 @@ tests/fixtures/scoring/
 tests/perf/latest.json
 
 # Trained matrix.json carries real customer route names. Regenerable via
-# POST /api/session-scoring/retrain (backend.scoring.build_matrix).
+# POST /api/services/{service_id}/scoring/retrain (backend.scoring.build_matrix).
 compute/scorer/matrix.json
 
 # Per-tenant matrices pulled from FOS on every backend startup
@@ -123,12 +109,6 @@ frontend/tsconfig.tsbuildinfo
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
-
-# Per-developer agent tooling (untracked; see AGENTS.md / CLAUDE.md for shared instructions)
-/.mcp.json
-/.ignore
-/.github/copilot-instructions.md
-/Current_Project_State_and_Current_Goals.md
 
 # Playwright output when e2e is run from the repo root
 /test-results/

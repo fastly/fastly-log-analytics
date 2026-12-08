@@ -1620,7 +1620,7 @@ fn writer_properties(
                     .set_column_dictionary_enabled(path.clone(), false)
                     .set_column_encoding(path, Encoding::BYTE_STREAM_SPLIT);
             }
-            ("fastly_req_id" | "req_id" | "tcp_info" | "_extra", DataType::Utf8) => {
+            ("fastly_req_id" | "req_id" | "rid" | "tcp_info" | "_extra", DataType::Utf8) => {
                 builder = builder.set_column_dictionary_enabled(path, false);
             }
             _ => {}

@@ -83,6 +83,7 @@ import {
 import { UnsupportedRumFilterError, type RumQueryParams } from "./rum";
 import { rumRollupEligible } from "./rum-rollup";
 import {
+  EdgeSidRestrictedError,
   cloudRumAnalytics,
   cloudRumAnalyticsChunked,
   cloudRumLiveEvents,
@@ -93,8 +94,10 @@ import {
   cloudRumUsageChunked,
   cloudRumWaterfall,
   queryRumResourceTimingsChunked,
+  redactRumAnalytics,
   rumWaterfallColumns,
 } from "./rum-wire";
+import { maskIp } from "./pii-mask";
 import { handlePatternsRequest } from "./drain";
 import { compilePipeToDuckDBSql } from "../pipe-compiler";
 import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
@@ -1234,7 +1237,12 @@ type SectionRollup = {
   label: string;
   eligible: (path: string, params: Record<string, unknown>) => boolean;
   /** Starts side reads alongside the summaries and returns how to finish their answer. */
-  decorate?: (start: string, end: string, params: Record<string, unknown>) => (answer: unknown) => Promise<unknown>;
+  decorate?: (
+    start: string,
+    end: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => (answer: unknown) => Promise<unknown>;
 };
 
 type NgwafBotsEdgePayload = {
@@ -1261,6 +1269,7 @@ function securityNgwafBotsDecorator(
   start: string,
   end: string,
   params: Record<string, unknown>,
+  signal?: AbortSignal,
 ): (answer: unknown) => Promise<unknown> {
   const sections = Array.isArray(params.sections)
     ? params.sections.map(String)
@@ -1278,7 +1287,7 @@ function securityNgwafBotsDecorator(
   const bucketSeconds = Math.max(60, Math.trunc(Number(params.bucket_seconds) || 60));
   const pending: Promise<NgwafBotsEdgePayload | null> = (async () => {
     try {
-      const svcRes = await fetchCloudMetadata("/api/services", new AbortController().signal);
+      const svcRes = await fetchCloudMetadata("/api/services", signal ?? new AbortController().signal);
       if (!svcRes.ok) return null;
       const payload = (await svcRes.json()) as {
         services?: Array<{ service_id?: string; ngwaf_workspace_id?: string | null; ngwaf_configured?: boolean }>;
@@ -1291,7 +1300,7 @@ function securityNgwafBotsDecorator(
         to: end,
         bucket_seconds: String(bucketSeconds),
       });
-      return await adminRequest<NgwafBotsEdgePayload>(`/api/security/ngwaf-bots?${qs.toString()}`);
+      return await adminRequest<NgwafBotsEdgePayload>(`/api/security/ngwaf-bots?${qs.toString()}`, { signal });
     } catch {
       return null;
     }
@@ -1485,7 +1494,9 @@ async function cloudSectionRollup(
   const params = await readRequestParams(request);
   assertAdapterEpoch(request, entryMetaEpoch);
   const body = request.method === "POST" ? params : {};
-  if (route.label === "/security") params.mask_ips = securityMaskIps(request, url, body);
+  if (route.label === "/security") {
+    params.mask_ips = securityMaskIps(request, url, body) || resolveRequestMaskIpsAndRole(request, body).maskIps;
+  }
   const truthyFlag = (v: unknown) => v === "1" || v === "true" || v === true || v === 1;
   const deferResources = path === "/api/rum/analytics" && truthyFlag(params.defer_resources);
   const resourcesOnly = path === "/api/rum/analytics" && truthyFlag(params.resources_only);
@@ -1509,7 +1520,12 @@ async function cloudSectionRollup(
       ? await loadServiceRollupFlags(serviceId, request.signal)
       : {};
   assertAdapterEpoch(request, entryMetaEpoch);
-  const finish = route.decorate?.(start, end, { ...params, ...serviceId ? { service_id: serviceId } : {} });
+  const finish = route.decorate?.(
+    start,
+    end,
+    { ...params, ...serviceId ? { service_id: serviceId } : {} },
+    request.signal,
+  );
   try {
     // Share the main-thread catalog-manifest + fetchJson cache with concurrent
     // rum/live-events scans so the rollup worker does not issue a duplicate
@@ -1552,9 +1568,14 @@ async function cloudSectionRollup(
           request.signal,
           entryMetaEpoch,
         );
+        const maskRum = resolveRequestMaskIpsAndRole(request, params).maskIps;
+        const rawSlowestUrls = timings?.slowest_urls ?? [];
+        const slowestUrls = maskRum
+          ? redactRumAnalytics({ worst_pages: [], errors: [], slowest_urls: rawSlowestUrls }).slowest_urls
+          : rawSlowestUrls;
         return jsonResponse(
           {
-            slowest_urls: timings?.slowest_urls ?? [],
+            slowest_urls: slowestUrls,
             slowest_networks: timings?.slowest_networks ?? [],
             ...(timings?.capped ? { capped: true } : {}),
           },
@@ -1606,7 +1627,23 @@ async function cloudSectionRollup(
         }
       }
     }
-    const decorated = finish ? await finish(enriched) : enriched;
+    const rawDecorated = finish ? await finish(enriched) : enriched;
+    const decorated =
+      path === "/api/rum/analytics" &&
+      resolveRequestMaskIpsAndRole(request, params).maskIps &&
+      rawDecorated &&
+      typeof rawDecorated === "object" &&
+      Array.isArray((rawDecorated as { worst_pages?: unknown }).worst_pages) &&
+      Array.isArray((rawDecorated as { slowest_urls?: unknown }).slowest_urls) &&
+      Array.isArray((rawDecorated as { errors?: unknown }).errors)
+        ? redactRumAnalytics(
+            rawDecorated as {
+              worst_pages: Array<{ path: string }>;
+              slowest_urls: Array<{ url?: unknown }>;
+              errors: Array<{ message: string; file: string }>;
+            } & Record<string, unknown>,
+          )
+        : rawDecorated;
     assertAdapterEpoch(request, entryMetaEpoch);
     return jsonResponse(decorated, request);
   } catch (error) {
@@ -1936,26 +1973,61 @@ function resolveRequestMaskIpsAndRole(
   maskIps: boolean;
   role: ProductRole;
 } {
-  const role = useSessionRoleStore.getState().role;
+  const storeRole = useSessionRoleStore.getState().role;
+  const bootstrapRole =
+    _lastBootstrapRole !== null ? normalizeProductRole(_lastBootstrapRole) : null;
+  const role =
+    bootstrapRole !== null && productRoleMasksPii(bootstrapRole)
+      ? bootstrapRole
+      : storeRole;
   const isNoPii =
     Boolean(params.mask_ips) ||
     request.headers.get("x-mask-ips") === "1" ||
-    productRoleMasksPii(role);
+    productRoleMasksPii(role) ||
+    _lastBootstrapMaskIps;
   return {
     maskIps: isNoPii,
     role,
   };
 }
 
-function isPiiFilterColumn(field: string): boolean {
+function isPiiIpColumn(field: string): boolean {
   const lower = field.trim().toLowerCase();
   const stripped = lower.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
-  return (
-    IP_PII_COLUMNS.has(lower) ||
-    IP_PII_COLUMNS.has(stripped) ||
-    SESSION_PII_COLUMNS.has(lower) ||
-    SESSION_PII_COLUMNS.has(stripped)
-  );
+  return IP_PII_COLUMNS.has(lower) || IP_PII_COLUMNS.has(stripped);
+}
+
+function isPiiSessionColumn(field: string): boolean {
+  const lower = field.trim().toLowerCase();
+  const stripped = lower.replace(/^(?:xfilter_|filter_|_cf_)/, "").replace(/_\d+$/, "");
+  return SESSION_PII_COLUMNS.has(lower) || SESSION_PII_COLUMNS.has(stripped);
+}
+
+function isPiiFilterColumn(field: string): boolean {
+  return isPiiIpColumn(field) || isPiiSessionColumn(field);
+}
+
+function maskDashboardCardTop<T extends { value: unknown; count: number; label?: string }>(
+  field: string,
+  top: T[],
+  maskIps: boolean,
+  limit: number,
+): T[] {
+  if (!maskIps || top.length === 0) return top;
+  if (isPiiSessionColumn(field)) {
+    const count = top.reduce((sum, row) => sum + row.count, 0);
+    return [{ value: "[redacted]", count } as T];
+  }
+  if (!isPiiIpColumn(field)) return top;
+  const merged = new Map<string, number>();
+  for (const row of top) {
+    const masked = maskIp(String(row.value ?? ""));
+    merged.set(masked, (merged.get(masked) ?? 0) + row.count);
+  }
+  return [...merged.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([value, count]) => ({ value, count } as T));
 }
 
 function bubbleupScanColumns(
@@ -2602,7 +2674,7 @@ async function handleCloudRequestInner(
     if (control) return control;
     if (isNativeCloudRoute(request.method, path)) return null;
     assertAdapterEpoch(request, entryMetaEpoch);
-    const response = await cloudScoringRead(request);
+    const response = await cloudScoringRead(request, { maskIps: controlRoomPrivacy(request).maskIps });
     assertAdapterEpoch(request, entryMetaEpoch);
     return response ?? unsupportedCloudEndpoint(request);
   }
@@ -2723,6 +2795,21 @@ async function handleCloudRequestInner(
         service_id?: string;
       };
       assertAdapterEpoch(request, entryMetaEpoch);
+      const { maskIps: fastPathMaskIps } = resolveRequestMaskIpsAndRole(
+        request,
+        body as Record<string, unknown>,
+      );
+      if (
+        fastPathMaskIps &&
+        filtersPayloadToPredicates(body.filters, body.custom_filters).some((f) => isPiiFilterColumn(f.field))
+      ) {
+        return jsonResponse(
+          { detail: { error: "pii_policy_violation", message: "Forbidden by PII masking policy" } },
+          request,
+          undefined,
+          403,
+        );
+      }
       const chartInterval = body.chart_interval ?? body.interval;
       const metric = body.chart_metric ?? body.metric ?? "requests";
       const isChartOnly =
@@ -2887,12 +2974,15 @@ async function handleCloudRequestInner(
                 prepared,
                 scoringRouteName,
                 (onChunk) => runChunkedPlan(chunkPlan, prepared.signal, onChunk),
-                { loadRange: scoringScans.get(prepared) },
+                { loadRange: scoringScans.get(prepared), maskIps: controlRoomPrivacy(prepared).maskIps },
               ),
               prepared,
             )
           : /\/scoring\//.test(path)
-            ? await cloudScoringRead(prepared, { loadRange: scoringScans.get(prepared) })
+            ? await cloudScoringRead(prepared, {
+                loadRange: scoringScans.get(prepared),
+                maskIps: controlRoomPrivacy(prepared).maskIps,
+              })
             : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch);
         cloudReadContext(prepared).assertCurrent();
         assertAdapterEpoch(prepared, entryMetaEpoch);
@@ -3595,6 +3685,15 @@ async function dispatchCloudRequest(
       return jsonResponse({ detail: { error: "unsupported_chart_metric" } }, request, undefined, 400);
     }
     const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+    const { maskIps } = resolveMaskIpsAndRole(body as Record<string, unknown>);
+    if (maskIps && filters.some((f) => isPiiFilterColumn(f.field))) {
+      return jsonResponse(
+        { detail: { error: "pii_policy_violation", message: "Forbidden by PII masking policy" } },
+        request,
+        undefined,
+        403,
+      );
+    }
     const requestedFields = body.fields ?? [];
     const customRequestedIds = new Set(
       requestedFields.filter(
@@ -3876,6 +3975,12 @@ async function dispatchCloudRequest(
           : { ...row, label: formatAsnDisplayLabel(val) };
       });
     };
+    const maskedCards = Object.entries(result.cards ?? {}).map(([field, card]) => {
+      const limit = card.topNLimit ?? 10;
+      const top = maskDashboardCardTop(field, card.top ?? [], maskIps, limit);
+      const total = maskIps && isPiiSessionColumn(field) ? (top.length > 0 ? 1 : 0) : card.total;
+      return [field, card, top, total] as const;
+    });
     const aggregates = {
       _is_cached: false,
       ...(result.sampling
@@ -3887,14 +3992,14 @@ async function dispatchCloudRequest(
         : {}),
       earliest_log_at: totalReqs > 0 ? (result.from ?? null) : null,
       latest_log_at: totalReqs > 0 ? (result.to ?? null) : null,
-      data: Object.fromEntries(Object.entries(result.cards).map(([field, card]) =>
+      data: Object.fromEntries(maskedCards.map(([field, card, top, total]) =>
         [field, {
-          top: decorateCardTop(field, card.top),
-          total: card.total,
+          top: decorateCardTop(field, top),
+          total,
           top_n_limit: card.topNLimit ?? 10,
-          top_n_cutoff_count: card.topNCutoffCount ?? card.top.at(-1)?.count ?? null,
+          top_n_cutoff_count: card.topNCutoffCount ?? top.at(-1)?.count ?? null,
           top_n_tie_count: card.topNTieCount ?? (
-            card.top.at(-1) ? card.top.filter((row) => row.count === card.top.at(-1)?.count).length : 0
+            top.at(-1) ? top.filter((row) => row.count === top.at(-1)?.count).length : 0
           ),
           top_n_order: card.topNOrder ?? "count_desc_value_asc",
         }],
@@ -3938,8 +4043,7 @@ async function dispatchCloudRequest(
         total_count: number;
       }
     > = {};
-    for (const [fieldKey, card] of Object.entries(result.cards ?? {})) {
-      const topRows = card.top ?? [];
+    for (const [fieldKey, , topRows, cardTotal] of maskedCards) {
       fields[fieldKey] = {
         field: fieldKey,
         rows: topRows.map((r) => ({
@@ -3947,7 +4051,7 @@ async function dispatchCloudRequest(
           count: r.count,
           pct: totalReqs > 0 ? (r.count / totalReqs) * 100 : 0,
         })),
-        total_count: card.total ?? topRows.length,
+        total_count: cardTotal ?? topRows.length,
       };
     }
     const sectionSet =
@@ -4076,6 +4180,15 @@ async function dispatchCloudRequest(
     const fromIso = body.start_time ?? new Date(now - 86_400_000).toISOString();
     const toIso = body.end_time ?? new Date(now).toISOString();
     const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+    const { maskIps } = resolveRequestMaskIpsAndRole(request, body as Record<string, unknown>);
+    if (maskIps && filters.some((f) => isPiiFilterColumn(f.field))) {
+      return jsonResponse(
+        { detail: { error: "pii_policy_violation", message: "Forbidden by PII masking policy" } },
+        request,
+        undefined,
+        403,
+      );
+    }
     const serviceId = searchParams.get("service_id") ?? request.headers.get("x-service-id") ?? undefined;
     const fieldName = (body.fields?.[0] ?? body.field ?? "url") as CardField;
     const customIds = new Set([fieldName, ...filters.map((filter) => filter.field)]
@@ -4088,9 +4201,13 @@ async function dispatchCloudRequest(
     );
     assertAdapterEpoch(request, entryMetaEpoch);
     if (customFields instanceof Response) return customFields;
-    const { maskIps } = resolveMaskIpsAndRole(body as Record<string, unknown>);
-    if (maskIps && (IP_PII_COLUMNS.has(fieldName) || SESSION_PII_COLUMNS.has(fieldName))) {
-      return jsonResponse({ detail: "Forbidden by PII masking policy" }, request, undefined, 403);
+    if (maskIps && isPiiFilterColumn(fieldName)) {
+      return jsonResponse(
+        { detail: { error: "pii_policy_violation", message: "Forbidden by PII masking policy" } },
+        request,
+        undefined,
+        403,
+      );
     }
     const searchFilters = filters.filter((f) => f.field !== fieldName);
     const workerFilters = searchFilters.filter(
@@ -4539,8 +4656,15 @@ async function dispatchCloudRequest(
         return jsonResponse(res, request);
       }
       if (pathname.endsWith("/waterfall")) {
-        const res = await cloudRumWaterfall({ ...rumParams, maskIps });
-        return jsonResponse(res, request);
+        try {
+          const res = await cloudRumWaterfall({ ...rumParams, maskIps });
+          return jsonResponse(res, request);
+        } catch (err) {
+          if (err instanceof EdgeSidRestrictedError) {
+            return jsonResponse({ detail: { error: "edge_sid_restricted", message: err.message } }, request, undefined, 403);
+          }
+          throw err;
+        }
       }
       let data: unknown;
       if (pathname.endsWith("/analytics")) {

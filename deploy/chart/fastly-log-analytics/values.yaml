@@ -93,13 +93,12 @@ autoscaling:
   # (HIGH_SCALE_PAGE_SIZE).
   workerBacklogPerReplica: "100"
 
-# Shared app state (configs + data). ReadWriteOnce: every pod that
-# mounts it is pinned to the same node.
+# Shared app local state (/app/data: OAuth provider config, tunnel state,
+# quarantine payloads, bot-source caches, config-backup freshness marker).
+# ReadWriteOnce: every pod that mounts it is pinned to the same node.
 #
-# enabled: false swaps the PVC for an emptyDir, which loses /app/configs on
-# every pod restart — that is where the service registry lives, so the
-# install forgets every configured service. Only turn it off for a
-# throwaway kick-the-tires install.
+# Service configs live in PostgreSQL (service_configs). Disabling this swaps
+# /app/data for an emptyDir, so local state resets on pod restart.
 persistence:
   enabled: true
   existingClaim: ""

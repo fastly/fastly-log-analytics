@@ -5,7 +5,7 @@ import {
   persistManifestSnapshot,
   readManifestSnapshotWithAge,
 } from "./manifest-store";
-import { CARD_FIELDS, type CustomCard } from "./summaries";
+import { CARD_FIELDS } from "./summaries";
 
 export const FIELD_GROUP_BY_COLUMN: Readonly<Record<string, string>> =
   Object.fromEntries(CARD_FIELDS.map((field) => [field, field]));
@@ -22,30 +22,8 @@ export const ALWAYS_AVAILABLE_FILTER_FIELDS: ReadonlySet<string> = new Set([
 
 const CATALOG_KEY_RE = /(?:^|\/)catalog(\d+)\/([0-9a-f]{64})\//;
 
-export function catalogHashesInManifest(files: ManifestFile[]): Set<string> {
-  const hashes = new Set<string>();
-  for (const f of files) {
-    const m = CATALOG_KEY_RE.exec(f.key);
-    if (m) hashes.add(m[2]);
-  }
-  return hashes;
-}
-
 export function hasLegacyUncatalogedFiles(files: ManifestFile[]): boolean {
   return files.some((f) => !CATALOG_KEY_RE.test(f.key));
-}
-
-export function filterUnavailableCustomFields<T extends CustomCard>(
-  customFields: readonly T[],
-  files?: ManifestFile[],
-  availableFieldIds?: ReadonlySet<string>,
-): T[] {
-  if (!customFields.length) return [];
-  if (!availableFieldIds) return [...customFields];
-  if (files && files.length > 0 && hasLegacyUncatalogedFiles(files)) {
-    return [...customFields];
-  }
-  return customFields.filter((f) => availableFieldIds.has(f.id));
 }
 
 export const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;

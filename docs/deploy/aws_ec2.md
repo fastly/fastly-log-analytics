@@ -93,8 +93,8 @@ cd fastly-log-analytics
 # Create .env from .env.example and set POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD, and HIGH_SCALE_CURSOR_SECRET.
 # Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
 # service config and archives from FOS via scripts/restore_from_fos.py).
-# The backend and worker run as UID/GID 1000: make data/ writable by that user
-# (sudo chown -R 1000:1000 /mnt/app-data/data).
+# The backend and worker run as UID/GID 1000: make data/ and configs/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/{data,configs}).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
@@ -169,6 +169,7 @@ Two options for managing VM environment secrets, in order of preference:
    ```sh
    AWS_POSTGRES_PASSWORD_SECRET_ID=<secret-id-or-arn>
    AWS_CLICKHOUSE_PASSWORD_SECRET_ID=<secret-id-or-arn>
+   AWS_CURSOR_SECRET_ID=<secret-id-or-arn>
    ```
 
    Create `/usr/local/sbin/fla-with-aws-secrets` as root, mode `0755`:
@@ -183,6 +184,7 @@ Two options for managing VM environment secrets, in order of preference:
 
    : "${AWS_POSTGRES_PASSWORD_SECRET_ID:?missing AWS_POSTGRES_PASSWORD_SECRET_ID}"
    : "${AWS_CLICKHOUSE_PASSWORD_SECRET_ID:?missing AWS_CLICKHOUSE_PASSWORD_SECRET_ID}"
+   : "${AWS_CURSOR_SECRET_ID:?missing AWS_CURSOR_SECRET_ID}"
 
    export POSTGRES_PASSWORD="$(
      aws secretsmanager get-secret-value \
@@ -194,14 +196,19 @@ Two options for managing VM environment secrets, in order of preference:
        --secret-id "$AWS_CLICKHOUSE_PASSWORD_SECRET_ID" \
        --query SecretString --output text
    )"
+   export HIGH_SCALE_CURSOR_SECRET="$(
+     aws secretsmanager get-secret-value \
+       --secret-id "$AWS_CURSOR_SECRET_ID" \
+       --query SecretString --output text
+   )"
    exec "$@"
    ```
 
    Add equivalent secret-ID variables and exports for any optional auth
    secrets the install enables. The wrapper must be used by manual restarts
    and systemd; otherwise Compose will not receive the fetched values.
-2. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** with
-   `chmod 600 ec2-user:ec2-user`. Simplest, but the secret sits at rest on
+2. **`.env` file at `/mnt/app-data/fastly-log-analytics/.env`** owned by
+   `ec2-user:ec2-user` (`chown ec2-user:ec2-user /mnt/app-data/fastly-log-analytics/.env && chmod 600 /mnt/app-data/fastly-log-analytics/.env`). Simplest, but the secret sits at rest on
    the EBS volume. Acceptable for solo-dev deploys; not acceptable if you
    have multiple admin operators.
 

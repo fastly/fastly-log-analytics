@@ -1,19 +1,3 @@
-/// Delay in milliseconds between KV write attempts: 1,100 ms on `wasm32` (for Fastly KV's 1 req/s
-/// per-key write rate limit) and configurable via `FLAKY_KV_WRITE_DELAY_MS` on native tests.
-pub fn kv_write_delay_ms() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        1_100
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::env::var("FLAKY_KV_WRITE_DELAY_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    }
-}
-
 /// Fastly KV rejects prefix queries containing these characters with HTTP 400.
 pub const KV_UNSEARCHABLE: &[char] = &[
     '!', '"', '$', '%', '&', '(', ')', '*', '+', ',', '/', '\\', ':', '<', '=', '>', '@', '[', ']',

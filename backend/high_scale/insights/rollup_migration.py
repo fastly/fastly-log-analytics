@@ -389,7 +389,7 @@ class _PostgresLockedMembership:
     def service_states(self, migration_id: str, service_ids: tuple[str, ...]) -> list[MigrationState]:
         self.revalidate()
         rows = self.connection.execute(
-            f"SELECT {_STATE_COLUMNS} FROM high_scale_migration_state "  # nosec B608
+            f"SELECT {_STATE_COLUMNS} FROM high_scale_migration_state "
             "WHERE migration_id=%s AND service_id = ANY(%s) ORDER BY service_id FOR UPDATE",
             (migration_id, list(service_ids)),
         ).fetchall()

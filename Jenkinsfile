@@ -13,13 +13,13 @@ def buildContainers = false
 def makeRelease = false
 
 // Override the ref pattern per job with FLA_BUILD_REF_PATTERN.
-def buildRefPattern = env.FLA_BUILD_REF_PATTERN ?: '^(origin/)?(main|release/.+|v[0-9]+.*)$'
+def buildRefPattern = env.FLA_BUILD_REF_PATTERN ?: '^(origin/|refs/tags/)?(main|release/.+|v[0-9]+.*)$'
 def ref = getBuildRef()
 if (ref.name =~ buildRefPattern) {
   cache = true
   buildContainers = true
 }
-if (ref.name =~ '^(origin/)?v[0-9]+') {
+if (ref.name =~ '^(origin/|refs/tags/)?v[0-9]+') {
   makeRelease = true
 }
 
@@ -89,20 +89,25 @@ fastlyPipeline(script: this) {
     }
     stage('Tag Release') {
       def commitTag = env.GIT_COMMIT ? env.GIT_COMMIT.take(12) : (env.BUILD_NUMBER ?: 'latest')
+      def releaseTag = ref.name.replaceFirst('^(origin/|refs/tags/)', '')
+      if (!(releaseTag ==~ /^[A-Za-z0-9._-]+$/)) {
+        error("Invalid tag ref: ${releaseTag}")
+      }
+      def releaseTags = [releaseTag, releaseTag.replaceFirst('^v', '')].unique()
       fastlyTagContainer(script: this,
         containerName: backendImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: releaseTags,
       )
       fastlyTagContainer(script: this,
         containerName: frontendImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: releaseTags,
       )
       fastlyTagContainer(script: this,
         containerName: adminGatewayImage,
         containerVersion: commitTag,
-        containerTag: [ref.name],
+        containerTag: releaseTags,
       )
     }
   }

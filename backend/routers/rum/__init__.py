@@ -46,8 +46,6 @@ from backend.routers.rum.beacon_ingest import (
     receive_rum_beacon_fallback,
 )
 from backend.routers.rum.provisioning import (
-    _RUM_SETTING_KEYS,
-    _normalize_sec,
     _reload_rum_scheduler_and_cfg,
     _require_rum_status_access,
     _rum_status_sync,
@@ -90,10 +88,8 @@ __all__ = [
     "RequestContext",
     "_FARO_BUNDLE_CACHE",
     "_RUM_FILTERS_MESSAGE",
-    "_RUM_SETTING_KEYS",
     "_inject_telemetry",
     "_live_events_cache",
-    "_normalize_sec",
     "_reload_rum_scheduler_and_cfg",
     "_require_rum_status_access",
     "_resolve_rum_js_service_id",

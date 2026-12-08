@@ -27,7 +27,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker (`python -m backend.high_scale.worker`) | Scans recent minute prefixes on FOS `raw/request/`, records discovered keys in PostgreSQL control-plane table (`high_scale_source_objects`), claims batches under fenced owner epochs (`HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50`, lowered to `10` on lightweight Compose profiles), writes canonical Archive Parquet to FOS (`{prefix}/archive/`), and publishes verified batches to ClickHouse (`request_facts`). | Distributed PostgreSQL row locks & fenced owner epochs. Gated by `FLA_DEV_NO_CRONS=1` (`_sync_jobs()` skipped). |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker (`python -m backend.high_scale.worker`) | Scans recent minute prefixes on FOS `raw/request/`, records discovered keys in PostgreSQL control-plane table (`high_scale_source_objects`), claims batches under fenced owner epochs (`HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50`, lowered to `10` on lightweight Compose profiles), writes canonical Archive Parquet to FOS (`high-scale/archive/`), and publishes verified batches to ClickHouse (`request_facts`). | Distributed PostgreSQL row locks & fenced owner epochs. Gated by `FLA_DEV_NO_CRONS=1` (`_sync_jobs()` skipped). |
 
 ---
 
@@ -49,7 +49,7 @@
 3. **Stateless Worker Page Pipeline (`backend/high_scale/worker.py`):**
    - Claims batches of objects (`HIGH_SCALE_MAX_BATCH_OBJECTS`, default `50` in `coordinator.py` or `10` in Docker Compose, bounded by `HIGH_SCALE_MAX_BATCH_BYTES`) under fenced owner epochs.
    - Downloads and decodes objects concurrently (`HIGH_SCALE_OBJECT_CONCURRENCY`) in memory.
-   - Writes a merged, checksum-verified Archive Parquet file to FOS (`{prefix}/archive/`) and registers the `ArchiveManifest` in PostgreSQL.
+   - Writes a merged, checksum-verified Archive Parquet file to FOS (`high-scale/archive/`) and registers the `ArchiveManifest` in PostgreSQL.
    - Bulk-inserts rows into ClickHouse `request_facts` as `pending`, verifies the count, flips the batch publication gate to `visible`, and acknowledges the batch sources in PostgreSQL.
 4. **Adaptive Usage Refresh (`_claim_heavy_refresh`):** If `_claim_heavy_refresh(service_id)` succeeds (interval scaled dynamically as `max(60.0, 10.0 * last_refresh_cost_s)`, or on a forced run), runs `backfill_fastly_edge_writes()`, `reconcile_fastly_stats()`, and `run_usage_log_cleanup()`.
 5. **Quarantine Handling:**

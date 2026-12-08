@@ -5,7 +5,7 @@
 **Supersedes:** [ADR-01](01-storage-model.md)'s "live-buffer → Iceberg (pyiceberg)" decision, for the commit/durable-store tier only
 
 > [!NOTE]
-> **Superseded in v3.0.0-rc3 ([ADR-21](21-high-scale-serving-architecture.md)):**
+> **Superseded in v3.0.0-beta1 ([ADR-21](21-high-scale-serving-architecture.md)):**
 > The DuckLake extension, local Parquet buffer, and DuckDB analytical storage engine have been retired in favor of the unified ClickHouse + PostgreSQL 16 + FOS batch archive architecture. This ADR is retained as historical record only.
 
 ## Context
@@ -14,7 +14,7 @@ ADR-01 fixed the persistence model as live-buffer → Apache Iceberg on Fastly O
 
 ## Historical Decision Summary
 
-During the early v3 transition, DuckDB's **DuckLake** extension temporarily replaced pyiceberg as the catalog and write path before being superseded by ClickHouse in `v3.0.0-rc3` ([ADR-21](21-high-scale-serving-architecture.md)).
+During the early v3 transition, DuckDB's **DuckLake** extension temporarily replaced pyiceberg as the catalog and write path before being superseded by ClickHouse in `v3.0.0-beta1` ([ADR-21](21-high-scale-serving-architecture.md)).
 
 ## Out of scope
 

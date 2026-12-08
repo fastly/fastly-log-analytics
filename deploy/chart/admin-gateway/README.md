@@ -317,8 +317,8 @@ containers; **both** receive `ADMIN_GATEWAY_REQUIRED=1`, and backend receives th
 exact `LOCAL_HOSTS` entry. Secret changes require restarting the app containers
 because their environment is read at startup.
 
-For the experimental app chart, enable `adminGateway.enabled=true`,
-`adminGateway.existingSecret=admin-gateway`, and `adminGateway.host=ADMIN_HOST`.
+For the main app chart (`deploy/chart/fastly-log-analytics`), enable `adminGateway.enabled=true`,
+`adminGateway.existingSecret=admin-gateway`, `adminGateway.host=ADMIN_HOST`, and `adminGateway.image=<registry>/fastly-log-analytics-admin-gateway:<tag>`.
 This also inserts a controller-independent **public header-sanitizing Caddy**
 between the public Ingress and app Services. Install the companion chart
 separately with those app Services as upstreams. No ingress controller's

@@ -1714,8 +1714,8 @@ def get_security_threat_intel(
             {
                 "ep": "hs_security_threat_intel",
                 "cid": client_cache_token(service.client),
-                "s": int(scope.start.timestamp()) // 60,
-                "e": int(scope.end.timestamp()) // 60,
+                "s": normalize_cache_bound(scope.start.isoformat()),
+                "e": normalize_cache_bound(scope.end.isoformat()),
                 "f": _json.dumps(dict(filters), sort_keys=True, default=str) if filters else "",
             },
             {"name": service.service_id, "service_id": service.service_id},

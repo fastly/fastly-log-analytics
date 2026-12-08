@@ -50,10 +50,14 @@ uv run python scripts/backfill_high_scale.py --service-id <SERVICE_ID> \
     --projection rum_vitals --replace-existing --days 30
 uv run python scripts/backfill_high_scale.py --service-id <SERVICE_ID> \
     --projection rum_errors --replace-existing --days 30
+uv run python scripts/backfill_high_scale.py --service-id <SERVICE_ID> \
+    --projection performance --until <ISO-8601-UTC> --days 30
+uv run python scripts/backfill_high_scale.py --service-id <SERVICE_ID> \
+    --projection security --days 30
 ```
 
-`--projection origin|cmcd` rebuild from the request archive; `rum_vitals|rum_errors` replay that
-RUM domain's archive through the fact writer (newest day first). `--days` defaults to 30, the
+`--projection origin|cmcd` rebuild from the request archive (`--replace-existing` purges matching existing rows first); `rum_vitals|rum_errors` replay that
+RUM domain's archive through the fact writer (newest day first); `--projection performance` rebuilds pre-deploy Performance sketches up to `--until <ISO-8601>`; and `--projection security` rebuilds bounded Security projections. `--days` defaults to 30, the
 table TTL. `--capacity-json` supplies an optional replay-capacity measurement JSON file.
 
 `--replace-existing` is a high-impact step and is required whenever rows already exist:

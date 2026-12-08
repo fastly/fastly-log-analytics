@@ -262,13 +262,14 @@ If `MATRIX_LOAD_FAIL_COUNT` is non-zero, the scorer can't read the matrix from t
   | POST | `/api/services/{svc}/scoring/enable` | Provision scoring on a service |
   | POST | `/api/services/{svc}/scoring/disable` | Tear down scoring (audit preserved) |
   | GET | `/api/services/{svc}/scoring/status` | Installation + health snapshot |
-  | POST / DELETE | `/api/services/{svc}/scoring/labels` | Create or delete ground-truth session labels (read via `/scoring/evaluate` or `/scoring/flagged`) |
+  | GET / POST / PATCH / DELETE | `/api/services/{svc}/scoring/labels` | List, create, update, or delete ground-truth session labels |
   | GET | `/api/services/{svc}/scoring/top-flagged` | Highest-scoring sessions in window |
   | GET | `/api/services/{svc}/scoring/score-distribution` | Histogram for ThresholdSlider |
   | GET | `/api/services/{svc}/scoring/compliance-breakdown` | Cookie compliance counters |
   | GET / PUT | `/api/services/{svc}/scoring/threshold` | Commit-style threshold |
   | GET | `/api/services/{svc}/scoring/threshold-preview` | Counterfactual preview |
   | POST | `/api/services/{svc}/scoring/retrain` | Recompute matrix from recent traffic |
+  | GET | `/api/services/{svc}/scoring/evaluation` | Aggregate ROC / PR curves and AUC |
   | GET | `/api/services/{svc}/scoring/evaluation/per-reason` | Per-rule AUC |
   | GET | `/api/services/{svc}/scoring/audit` | Audit log |
   | POST | `/api/services/{svc}/scoring/rotate-key` | Rotate AES cookie key |
@@ -279,6 +280,7 @@ If `MATRIX_LOAD_FAIL_COUNT` is non-zero, the scorer can't read the matrix from t
   | GET / PUT | `/api/services/{svc}/scoring/l2-enforce` | L2 enforcement opt-in + fade-in status |
   | GET / PUT / POST | `/api/services/{svc}/scoring/exclude-regex` | URL exclusion regex for the recv snippet (`/validate` dry-runs it) |
 
+- **Cloud Serverless edition:** Scoring administration works against the Cloud Compute KV Store (`scoring_state`), Fastly ConfigStore/KV Stores, and browser-side DuckDB-WASM retraining (`retrainCloudScoring`); see [docs/pages/admin/session-scoring.md](pages/admin/session-scoring.md).
 - **Custom log fields** added by enable: see `docs/features.md` for the full schema and the field-group toggles.
 - **Architecture notes.** L1 (cookie + timing) + L2 (PageRank transition matrix) → 0–100 score. AES-encrypted cookie state with rotating `sid`; 30-minute idle timeout; 24-hour hard cap. See `backend/scoring/__init__.py` + `compute/scorer/src/scorer.rs` for the implementation.
 - **L2 enforcement (operator opt-in).** Layer 2's transition-matrix sub-score (`edge_score_l2`) is computed and logged on every request, but it contributes **nothing** to the enforced score until an operator explicitly opts in — there is no automatic, time-based ramp. Turn it on per-service with the **Enforce L2** switch on `/admin/session-scoring` (or `PUT /api/services/{svc}/scoring/l2-enforce?confirm=true` with `{"enabled": true}`). On opt-in the scorer stamps an `l2_enabled_at` anchor and L2's weight fades in linearly from 0 to full over **3 days** (so a still-thin matrix can't over-flag the moment you flip it); disabling returns L2 to observe-only, and a later re-enable restarts the 3-day fade-in. Both `l2_enforce_enabled` and `l2_enabled_at` live in the `scoring_config` ConfigStore and are derived server-side — never from client headers. If you opt a service in while threshold enforcement is on, re-check the threshold before you flip the switch: sessions can score higher once L2 starts counting.

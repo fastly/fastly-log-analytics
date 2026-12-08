@@ -111,8 +111,8 @@ def test_falco_origin_field_always_log(run_falco_test):
         "groups": ["L"],
         "custom_fields": [
             {
-                "name": "x_drew",
-                "vcl_log_expression": "beresp.http.x-drew",
+                "name": "x_tag",
+                "vcl_log_expression": "beresp.http.x-tag",
                 "collection_stage": "origin",
                 "origin_log_frequency": "all",
             }
@@ -121,16 +121,16 @@ def test_falco_origin_field_always_log(run_falco_test):
     test_code = """
 // @scope: fetch
 sub test_fetch_captures {
-    set beresp.http.x-drew = "hello";
+    set beresp.http.x-tag = "hello";
     testing.call_subroutine("vcl_fetch");
-    assert.equal(beresp.http.x-fos-origin-data:x_drew, "hello");
+    assert.equal(beresp.http.x-fos-origin-data:x_tag, "hello");
 }
 // @scope: deliver
 sub test_deliver_promotes_and_cleans {
-    set resp.http.x-fos-origin-data:x_drew = "hello";
+    set resp.http.x-fos-origin-data:x_tag = "hello";
     testing.call_subroutine("vcl_deliver");
-    assert.equal(req.http.x-fos-origin-data:x_drew, "hello");
-    assert.is_notset(resp.http.x-fos-origin-data:x_drew);
+    assert.equal(req.http.x-fos-origin-data:x_tag, "hello");
+    assert.is_notset(resp.http.x-fos-origin-data:x_tag);
 }
 """
     result = run_falco_test(cfg, test_code)
@@ -143,8 +143,8 @@ def test_falco_shield_interaction(run_falco_test):
         "groups": ["L"],
         "custom_fields": [
             {
-                "name": "x_drew",
-                "vcl_log_expression": "beresp.http.x-drew",
+                "name": "x_tag",
+                "vcl_log_expression": "beresp.http.x-tag",
                 "collection_stage": "origin",
                 "origin_log_frequency": "all",
             }
@@ -153,19 +153,19 @@ def test_falco_shield_interaction(run_falco_test):
     test_code = """
 // @scope: deliver
 sub test_shield_keeps_header_for_edge {
-    set resp.http.x-fos-origin-data:x_drew = "hello";
+    set resp.http.x-fos-origin-data:x_tag = "hello";
     set req.http.x-is-cluster-fetch = "1";
     testing.call_subroutine("vcl_deliver");
-    assert.equal(req.http.x-fos-origin-data:x_drew, "hello");
-    assert.equal(resp.http.x-fos-origin-data:x_drew, "hello");
+    assert.equal(req.http.x-fos-origin-data:x_tag, "hello");
+    assert.equal(resp.http.x-fos-origin-data:x_tag, "hello");
 }
 // @scope: deliver
 sub test_edge_strips_header {
-    set resp.http.x-fos-origin-data:x_drew = "hello";
+    set resp.http.x-fos-origin-data:x_tag = "hello";
     unset req.http.x-is-cluster-fetch;
     testing.call_subroutine("vcl_deliver");
-    assert.equal(req.http.x-fos-origin-data:x_drew, "hello");
-    assert.is_notset(resp.http.x-fos-origin-data:x_drew);
+    assert.equal(req.http.x-fos-origin-data:x_tag, "hello");
+    assert.is_notset(resp.http.x-fos-origin-data:x_tag);
 }
 """
     result = run_falco_test(cfg, test_code)
@@ -530,6 +530,38 @@ def test_validate_url_exclusion_regex_and_lint_vcl():
         with pytest.raises(RegexValidationError) as exc:
             validate_url_exclusion_regex(bad_re)
         assert exc.value.reason == "invalid_regex"
+
+    for redos_re in (
+        "(a+)+$",
+        "(.*a){10}",
+        "(a|aa)+$",
+        "(a|b|a)+$",
+        "([a-z]|[a-z0-9])+$",
+        "(.|a)+$",
+        "(?=(a+)+)x",
+        "(?!(a+)+)x",
+        "(?>(a+)+)",
+        "((a+)+)++",
+        "(a)(?(1)(a+)+|b)",
+        "(a?){30}$",
+        "(a?a?)+$",
+        "(a?|b?)+$",
+        "^/.*a.*a.*a.*a!$",
+        r"(a+)\1+$",
+    ):
+        with pytest.raises(RegexValidationError) as exc:
+            validate_url_exclusion_regex(redos_re)
+        assert exc.value.reason == "redos"
+
+    for safe_re in (
+        r"^/static/.*\.(?:js|css|png)$",
+        r"^/v[0-9]+/health$",
+        r"^/(?:api|assets)/[a-z0-9_-]{1,32}$",
+        r"^/(?:foo|bar)+$",
+        r"^/api/[a-z0-9]+/[a-z0-9]+/[a-z0-9]+$",
+        r"^/(?:[a-z]+)?/health$",
+    ):
+        assert validate_url_exclusion_regex(safe_re) == safe_re
 
     with patch("backend.core.log_fields.shutil.which", return_value=None):
         res = lint_vcl("ignore me", snippet_name="test")

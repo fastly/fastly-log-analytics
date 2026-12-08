@@ -19,6 +19,7 @@ from backend.models.admin import (
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.router_utils import (
     make_error,
+    redact_error_text,
     require_json_content_type,
 )
 
@@ -132,7 +133,7 @@ def metadata_cleanup_now(
             run_id = start_cron_run(source, "metadata_cleanup")
             result = cleanup_metadata(service_id, retention, on_event=events.put)
         except Exception as e:
-            err = str(e)
+            err = redact_error_text(e)
             events.put({"type": "error", "message": f"Cleanup failed: {err}"})
             log_cron_run(
                 source,
@@ -200,7 +201,7 @@ def _stream_reset_sse(
                 events.put(event)
         except Exception as e:
             logger.exception("reset_%s_endpoint(%s) failed", label.lower(), service_id)
-            events.put({"type": "error", "message": f"{label} deletion failed: {e}"})
+            events.put({"type": "error", "message": f"{label} deletion failed: {redact_error_text(e)}"})
 
     return stream_sse_from_worker(worker)
 

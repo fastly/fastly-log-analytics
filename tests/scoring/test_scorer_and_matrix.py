@@ -671,7 +671,7 @@ def test_normalize_paths(url, expected_path):
         ("/checkout/step-1", "checkout"),
         ("/orders/789", "checkout"),
         ("/account/settings", "account"),
-        ("/users/drew", "account"),
+        ("/users/alex", "account"),
         ("/api/v2/orders/123", "api"),
         ("/graphql", "api"),
         ("/auth/login", "auth"),
@@ -689,7 +689,7 @@ def test_category_mapping(url, expected_category):
 @pytest.mark.parametrize(
     ("url", "expected_path", "expected_cat"),
     [
-        ("/users/drew/profile", "/users/drew/profile", "account"),
+        ("/users/alex/profile", "/users/alex/profile", "account"),
         ("/12345/foo", "/*/foo", "other"),
         ("/%61pi/foo", "/api/foo", "api"),
         ("/./api/foo", "/api/foo", "api"),
@@ -757,7 +757,7 @@ _AGREEMENT_URLS = [
     "/admin/delete/http://x/", "/api/v2/orders/file://x/",
     "https://www.example.com/api/v1/users/777?token=abc", "ftp://h/a/b",
     "/search?q=red+shoes&page=2", "/AB-", "/ABCDEF-123", "/A1-bc", "/AB_CD-EF",
-    "/users/drew/profile", "/checkout/step-1", "/blog/12345", "/orders/789/items/42",
+    "/users/alex/profile", "/checkout/step-1", "/blog/12345", "/orders/789/items/42",
     "/cart", "/faq", "/zzz-unknown", "/foo%00bar", "/a b/c",
 ]  # fmt: skip
 

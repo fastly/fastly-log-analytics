@@ -16,6 +16,7 @@ import os
 import sys
 
 from backend.core.metadata.base import apply_pg_schema, get_pg_pool
+from backend.utils.pii_masking import redact_error_text
 
 
 def setup() -> None:
@@ -31,7 +32,7 @@ def setup() -> None:
                     applied, raced = apply_pg_schema(cur)
         except Exception as e:
             print("Error applying schema statement:")
-            print(e)
+            print(redact_error_text(e))
             sys.exit(1)
 
         if raced:

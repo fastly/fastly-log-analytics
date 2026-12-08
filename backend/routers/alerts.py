@@ -287,10 +287,12 @@ def _evaluate_alert(
     try:
         client = _resolve_ch_client(service_id)
         fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+        now_utc = datetime.now(UTC)
         max_rows = client.execute(
             f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
-            f"WHERE service_id={{service_id:String}} AND {fence}",
-            {"service_id": service_id},
+            f"WHERE service_id={{service_id:String}} AND {fence} "
+            f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
+            {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
         )
         if not max_rows or not int(max_rows[0].get("cnt") or 0):
             return False, None, None, None
@@ -300,7 +302,6 @@ def _evaluate_alert(
         max_ts_dt = parse_iso_utc(str(raw_max_ts)) if isinstance(raw_max_ts, str) else ensure_utc(raw_max_ts)
         if max_ts_dt is None:
             return False, None, None, None
-        now_utc = datetime.now(UTC)
         if (now_utc - max_ts_dt) > timedelta(minutes=30):
             return False, None, None, None
 
@@ -617,6 +618,9 @@ def _preview_alert_series(
     if eval_type == "anomaly_zscore":
         days = max(1, min(int(getattr(alert, "baseline_period_days", 7) or 7), 90))
         zscore_thresh = float(getattr(alert, "zscore_threshold", 3.0) or 3.0)
+        base_start_dt = anchor_dt - timedelta(days=days)
+        if clamp_start_dt is not None:
+            base_start_dt = max(base_start_dt, clamp_start_dt)
         base_rows = client.execute(
             f"SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
             f"SELECT toStartOfHour(event_timestamp) AS ts, {agg_expr} AS val FROM request_facts "
@@ -625,7 +629,7 @@ def _preview_alert_series(
             f"{scope_clause} GROUP BY ts) GROUP BY hr",
             {
                 "service_id": service_id,
-                "start": anchor_dt - timedelta(days=days),
+                "start": base_start_dt,
                 "end": anchor_dt - timedelta(hours=1),
             },
         )
@@ -647,6 +651,9 @@ def _preview_alert_series(
 
     if eval_type in ("relative_increase", "relative_decrease") and comp_period:
         res["type"] = "relative"
+        hist_start_dt = anchor_dt - timedelta(minutes=lookback_mins + float(comp_period))
+        if clamp_start_dt is not None:
+            hist_start_dt = max(hist_start_dt, clamp_start_dt)
         hist_rows = client.execute(
             f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM request_facts "
             f"WHERE service_id={{service_id:String}} AND {fence} "
@@ -654,7 +661,7 @@ def _preview_alert_series(
             f"{scope_clause} GROUP BY ts ORDER BY ts ASC",
             {
                 "service_id": service_id,
-                "start": anchor_dt - timedelta(minutes=lookback_mins + float(comp_period)),
+                "start": hist_start_dt,
                 "end": anchor_dt - timedelta(minutes=float(comp_period)),
             },
         )

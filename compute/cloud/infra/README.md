@@ -35,7 +35,7 @@ its next admin pass and then removes the standalone entry. Compaction and
 admin state confirmations use each service's own `fastly_token.<service_id>`;
 rotate it the same way, with a standalone entry of that name. The CLI does not
 create tokens. Bootstrap stores an expired placeholder and prints no setup code. The first
-`make deploy` issues the one-time admin setup code, prints it once at the end
+package-only deploy (via `make cloud-deploy NAME=<install>`, or crate-local `make deploy` inside `compute/cloud/`) issues the one-time admin setup code, prints it once at the end
 of activation and records `admin_code_issued` in the inventory; later deploys
 never issue another. `admin-reset` is the only way to replace it. The admin
 enters this code on `/setup` to prove ownership and enter admin mode. New
@@ -48,7 +48,7 @@ and creates static TLS backends and the front's dictionaries, routes and clock.
 It validates the front draft but **does not upload packages or activate anything**.
 Deploy through `make cloud-build` and `make cloud-deploy NAME=<install>` from the repository root, which own frozen-source provenance, paired Compute activation and the `flp-html` purge.
 
-The default public origin is `https://<name>.global.ssl.fastly.net`.
+The default public origin is `https://fla-<24hex>.global.ssl.fastly.net` (generated opaque service label per install unless `--public-host` is set).
 `--public-host`, `--compute-host` and `--worker-host` override the domains.
 A custom public domain still needs Fastly TLS configured by its owner.
 
@@ -57,7 +57,7 @@ the Secret Store. The generated session, front, CDN and worker keys never enter
 the inventory or console output. A failed bootstrap leaves its partial inventory
 for explicit cleanup; it does not silently adopt resources or rotate live keys.
 
-ERL detection reads an active service's generated VCL, as pinned v3 does.
+ERL detection reads the monitored service's generated VCL, matching High-Scale's `erl` helper.
 `--no-erl` explicitly selects the Compute KV fallback. An unknown capability
 without that override stops before creation.
 
@@ -79,7 +79,7 @@ it never resets users, sessions or other secrets.
 See [`docs/disaster-recovery.md`](../../../docs/disaster-recovery.md) for the full runbook covering both recovery modes:
 
 - **Mode A (services deleted, stores survive)**: `uv run compute/cloud/infra/provision.py recover --mode relink --name <install> --inventory <path> --apply`, followed by `make cloud-deploy NAME=<install>`.
-- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://<install>.global.ssl.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
+- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.global.ssl.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
 
 Both commands default to dry-run (`"writes": false`) and read credentials only from environment variables or `getpass` prompts.
 
@@ -195,7 +195,7 @@ variants; a recorded null does not establish a non-null primitive's type.
 
 Bootstrap prepares `flp_front` on both Compute services, pointing to the front's
 public domain rather than the Compute service itself. It also prepares fixed
-regional FOS backends for the nine regions in v3's `SHIELD_MAP`. Every backend
+regional FOS backends for the nine regions in Fastly's Shield/Object Storage map (`SHIELD_MAP`). Every backend
 uses the domain as its address, override host, SNI and certificate hostname,
 with IPv6 preference disabled. A normal, separately approved CLI deployment
 adds missing backends to existing installs' drafts before validation. It refuses
@@ -219,8 +219,6 @@ the storage request, and uses 20 MiB segmented caching. Listings and query-beari
 reads bypass cache. The cache identity includes the resolved bucket and region
 so re-provisioning cannot reuse objects from an old bucket.
 
-The v3 front's comma-separated query allowlist drops legitimate S3 parameters:
-`querystring.filter_except` requires `querystring.filtersep()` between names.
-This front uses the documented separator and tests that `prefix` and `max-keys`
-survive while credentials and unexpected parameters do not. This is a front VCL
-adaptation, not a change to the pinned logging generators.
+`querystring.filter_except` requires `querystring.filtersep()` between names, so
+the Cloud front VCL uses the documented separator and tests that `prefix` and `max-keys`
+survive while credentials and unexpected parameters do not, without altering the logging capture templates.

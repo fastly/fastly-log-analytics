@@ -94,8 +94,8 @@ cd fastly-log-analytics
 # Create .env from .env.example and set POSTGRES_PASSWORD, CLICKHOUSE_PASSWORD, and HIGH_SCALE_CURSOR_SECRET.
 # Restore PostgreSQL and ClickHouse from their backups (or recover cold-start
 # service config and archives from FOS via scripts/restore_from_fos.py).
-# The backend and worker run as UID/GID 1000: make data/ writable by that user
-# (sudo chown -R 1000:1000 /mnt/app-data/data).
+# The backend and worker run as UID/GID 1000: make data/ and configs/ writable by that user
+# (sudo chown -R 1000:1000 /mnt/app-data/{data,configs}).
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
@@ -167,6 +167,7 @@ Two options for managing VM environment secrets, in order of preference:
    AZURE_KEY_VAULT=<vault-name>
    AZURE_POSTGRES_PASSWORD_SECRET=<secret-name>
    AZURE_CLICKHOUSE_PASSWORD_SECRET=<secret-name>
+   AZURE_CURSOR_SECRET=<secret-name>
    ```
 
    Create `/usr/local/sbin/fla-with-azure-secrets` as root, mode `0755`:
@@ -182,6 +183,7 @@ Two options for managing VM environment secrets, in order of preference:
    : "${AZURE_KEY_VAULT:?missing AZURE_KEY_VAULT}"
    : "${AZURE_POSTGRES_PASSWORD_SECRET:?missing AZURE_POSTGRES_PASSWORD_SECRET}"
    : "${AZURE_CLICKHOUSE_PASSWORD_SECRET:?missing AZURE_CLICKHOUSE_PASSWORD_SECRET}"
+   : "${AZURE_CURSOR_SECRET:?missing AZURE_CURSOR_SECRET}"
 
    az login --identity --allow-no-subscriptions >/dev/null
    export POSTGRES_PASSWORD="$(
@@ -191,6 +193,10 @@ Two options for managing VM environment secrets, in order of preference:
    export CLICKHOUSE_PASSWORD="$(
      az keyvault secret show --vault-name "$AZURE_KEY_VAULT" \
        --name "$AZURE_CLICKHOUSE_PASSWORD_SECRET" --query value --output tsv
+   )"
+   export HIGH_SCALE_CURSOR_SECRET="$(
+     az keyvault secret show --vault-name "$AZURE_KEY_VAULT" \
+       --name "$AZURE_CURSOR_SECRET" --query value --output tsv
    )"
    exec "$@"
    ```

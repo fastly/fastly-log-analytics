@@ -1901,46 +1901,52 @@ describe("adapter.ts domain route dispatching", () => {
   });
 
   it("answers unfiltered /security sections and threat intel from summaries before any raw scan, masked as the raw scan masks", async () => {
-    const post = (path: string, body: Record<string, unknown>) => handleCloudAnalyticalRequest(new Request(`http://localhost${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": "svc-1" },
-      body: JSON.stringify(body),
-    }));
-    const range = { start_time: "2026-11-05T12:00:00Z", end_time: "2026-11-05T18:00:00Z" };
-    vi.mocked(ensureCloudRange).mockClear();
-    vi.mocked(securityFromRollup).mockClear().mockResolvedValue({ served: "security" } as never);
-    for (const path of ["/api/security/aggregates", "/api/security/bundle"]) {
-      const res = await post(path, { sections: ["tls_fingerprints", "ipv6_adoption"], filters: {}, ...range });
-      expect(await res!.json()).toEqual({ served: "security" });
+    const prevRole = useSessionRoleStore.getState().role;
+    useSessionRoleStore.getState().setRole("analyst");
+    try {
+      const post = (path: string, body: Record<string, unknown>) => handleCloudAnalyticalRequest(new Request(`http://localhost${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify(body),
+      }));
+      const range = { start_time: "2026-11-05T12:00:00Z", end_time: "2026-11-05T18:00:00Z" };
+      vi.mocked(ensureCloudRange).mockClear();
+      vi.mocked(securityFromRollup).mockClear().mockResolvedValue({ served: "security" } as never);
+      for (const path of ["/api/security/aggregates", "/api/security/bundle"]) {
+        const res = await post(path, { sections: ["tls_fingerprints", "ipv6_adoption"], filters: {}, ...range });
+        expect(await res!.json()).toEqual({ served: "security" });
+      }
+      const [path, params, source] = vi.mocked(securityFromRollup).mock.calls[0];
+      expect(path).toBe("/api/security/aggregates");
+      expect(params).toMatchObject({ sections: ["tls_fingerprints", "ipv6_adoption"], service_id: "svc-1", ...range });
+      expect(source.cacheScope).toContain("svc-1");
+      expect(ensureCloudRange).not.toHaveBeenCalled();
+
+      vi.mocked(securityFromRollup).mockClear();
+      const intel = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/security/threat-intel?start_time=${range.start_time}&end_time=${range.end_time}`,
+        { headers: { "x-service-id": "svc-1" } },
+      ));
+      expect(await intel!.json()).toEqual({ served: "security" });
+      expect(vi.mocked(securityFromRollup).mock.calls[0].slice(0, 2))
+        .toEqual(["/api/security/threat-intel", { ...range, service_id: "svc-1", mask_ips: false }]);
+
+      vi.mocked(securityFromRollup).mockClear().mockResolvedValue(null);
+      await handleCloudAnalyticalRequest(new Request("http://localhost/api/security/aggregates", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-mask-ips": "1" },
+        body: JSON.stringify({ sections: ["wellknown_bots", "proxies"], ...range }),
+      }));
+      expect(vi.mocked(securityFromRollup).mock.calls[0][1]).toMatchObject({ mask_ips: true });
+      expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+      vi.mocked(securityFromRollup).mockClear();
+      await post("/api/security/aggregates", { sections: ["proxy_dist"], filters: { pop: { mode: "include", values: ["IAD"] } }, ...range });
+      expect(securityFromRollup).not.toHaveBeenCalled();
+      expect(ensureCloudRange).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.mocked(securityFromRollup).mockReset().mockResolvedValue(null);
+      useSessionRoleStore.getState().setRole(prevRole);
     }
-    const [path, params, source] = vi.mocked(securityFromRollup).mock.calls[0];
-    expect(path).toBe("/api/security/aggregates");
-    expect(params).toMatchObject({ sections: ["tls_fingerprints", "ipv6_adoption"], service_id: "svc-1", ...range });
-    expect(source.cacheScope).toContain("svc-1");
-    expect(ensureCloudRange).not.toHaveBeenCalled();
-
-    vi.mocked(securityFromRollup).mockClear();
-    const intel = await handleCloudAnalyticalRequest(new Request(
-      `http://localhost/api/security/threat-intel?start_time=${range.start_time}&end_time=${range.end_time}`,
-      { headers: { "x-service-id": "svc-1" } },
-    ));
-    expect(await intel!.json()).toEqual({ served: "security" });
-    expect(vi.mocked(securityFromRollup).mock.calls[0].slice(0, 2))
-      .toEqual(["/api/security/threat-intel", { ...range, service_id: "svc-1", mask_ips: false }]);
-
-    vi.mocked(securityFromRollup).mockClear().mockResolvedValue(null);
-    await handleCloudAnalyticalRequest(new Request("http://localhost/api/security/aggregates", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-mask-ips": "1" },
-      body: JSON.stringify({ sections: ["wellknown_bots", "proxies"], ...range }),
-    }));
-    expect(vi.mocked(securityFromRollup).mock.calls[0][1]).toMatchObject({ mask_ips: true });
-    expect(ensureCloudRange).toHaveBeenCalledTimes(1);
-    vi.mocked(securityFromRollup).mockClear();
-    await post("/api/security/aggregates", { sections: ["proxy_dist"], filters: { pop: { mode: "include", values: ["IAD"] } }, ...range });
-    expect(securityFromRollup).not.toHaveBeenCalled();
-    expect(ensureCloudRange).toHaveBeenCalledTimes(2);
-    vi.mocked(securityFromRollup).mockReset().mockResolvedValue(null);
   });
 
   it("falls back to the raw /origin and /performance scans when summaries can't answer or fail, but not when aborted", async () => {
@@ -5282,6 +5288,41 @@ describe("adapter.ts domain route dispatching", () => {
       expect(await scoringRes!.json()).toMatchObject({ enrichment_partial: true });
     } finally {
       vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it("blocks PII filters and field-values under analyst_masked and scrubs /rum/analytics resources_only", async () => {
+    const prevRole = useSessionRoleStore.getState().role;
+    useSessionRoleStore.getState().setRole("analyst_masked");
+    try {
+      const fvRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/field-values", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ field: "status", filters: { ip_1: { mode: "include", values: ["203.0.113.1"] } } }),
+      }));
+      expect(fvRes?.status).toBe(403);
+
+      const aggRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/aggregates", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          fields: [],
+          include_time_series: true,
+          include_map_data: false,
+          filters: { client_ip: { mode: "include", values: ["203.0.113.1"] } },
+        }),
+      }));
+      expect(aggRes?.status).toBe(403);
+
+      const wfSidRes = await handleCloudAnalyticalRequest(new Request(
+        "http://localhost/api/services/svc-1/rum/waterfall?edge_sid=esid-1",
+      ));
+      expect(wfSidRes?.status).toBe(403);
+      expect(await wfSidRes?.json()).toEqual({
+        detail: { error: "edge_sid_restricted", message: "Forbidden by PII masking policy" },
+      });
+    } finally {
+      useSessionRoleStore.getState().setRole(prevRole);
     }
   });
 });

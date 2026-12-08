@@ -251,8 +251,8 @@ describe("Cloud scoring reads", () => {
     expect(loads[0].columns).not.toContain("ip");
     expect(masked).toMatchObject({
       rows: [
-        { edge_sid: "sid-a", ip: "[redacted]", url: "/login" },
-        { edge_sid: "sid-b", ip: "[redacted]", url: "/home" },
+        { edge_sid: "[redacted]", ip: "[redacted]", url: "/login" },
+        { edge_sid: "[redacted]", ip: "[redacted]", url: "/home" },
       ],
     });
 

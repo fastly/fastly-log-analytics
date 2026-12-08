@@ -93,6 +93,7 @@ services:
       dockerfile: backend/Dockerfile
     init: true
     restart: unless-stopped
+    stop_grace_period: 75s
     command: ["python", "-m", "backend.high_scale.worker"]
     mem_limit: 2g
     memswap_limit: 2g

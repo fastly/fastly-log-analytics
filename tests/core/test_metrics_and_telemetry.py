@@ -1091,10 +1091,10 @@ def _reset_singleton():
 @pytest.mark.usefixtures("_reset_singleton")
 def test_expire_pool_queries_and_attribution_labels():
     a1 = Attribution.analyst(
-        analyst_id="passcode_abcd1234", analyst_name="Drew", request_path="/api/query", request_id="req_1"
+        analyst_id="passcode_abcd1234", analyst_name="Alex", request_path="/api/query", request_id="req_1"
     )
     assert (
-        "Drew" in a1.display_label() and "/api/query" in a1.display_label() and a1.principal_id() == "passcode_abcd1234"
+        "Alex" in a1.display_label() and "/api/query" in a1.display_label() and a1.principal_id() == "passcode_abcd1234"
     )
     a2 = Attribution.analyst(
         analyst_id="passcode_a3f1", analyst_name=None, request_path="/api/dashboard", request_id=None

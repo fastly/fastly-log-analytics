@@ -38,7 +38,6 @@ if str(REPO_ROOT) not in sys.path:
 from backend.core.fastly.client import API_BASE, SHIELD_MAP, region_endpoint  # noqa: E402
 from backend.core.retry import retry_call  # noqa: E402
 from backend.provision import cli as _cli  # noqa: E402
-from backend.provision import fos_setup as _fos_setup  # noqa: E402
 from backend.provision import stores as _stores  # noqa: E402
 from backend.provision import wasm_deploy as _wasm_deploy  # noqa: E402
 
@@ -807,25 +806,6 @@ def put_secret(api: Any, store_id: str, name: str, value: str) -> None:
     )
 
 
-def ensure_fos_bucket(
-    name: str,
-    region: str,
-    access_key: str,
-    secret_key: str,
-    status_cb: Any = None,
-    *,
-    service_id: str | None = None,
-) -> bool:
-    return _fos_setup.ensure_fos_bucket(
-        name,
-        region,
-        access_key,
-        secret_key,
-        status_cb=status_cb,
-        service_id=service_id,
-    )
-
-
 def admin_reset(api: Any, store_id: str) -> str:
     code, setup = setup_code()
     put_secret(api, store_id, "admin_setup_hash", setup)
@@ -1090,7 +1070,7 @@ def deploy(
             raise APIError("Compute draft validation failed; no version was activated")
     if len(set(package_hashes)) != 1:
         raise APIError("Compute package hashes differ; no version was activated")
-    subdir = "compute/cloud" if package.parent.parent.name == "cloud" else "app"
+    subdir = "compute/cloud" if package.resolve().parent.parent.name == "cloud" else "app"
     frozen_front = _git(root, "show", f"{provenance['build_sha']}:{subdir}/vcl/front/main.vcl")
     early_hints = _wasm_deploy.load_early_hints(package, provenance)
     inventory = prepare_front(
@@ -1721,10 +1701,13 @@ def bootstrap(
         raise ValueError("Inventory parent directory must already exist")
     existing_services = _list_services(api)
     for existing in existing_services:
-        if existing["name"] in plan["services"].values():
+        if existing["name"] in plan["services"].values() and not existing.get("deleted_at"):
             raise ValueError("A named install service already exists; refusing adoption")
     for kind, name in plan["stores"].items():
-        if any(resource["name"] == name for resource in _all_resources(api, _stores.STORE_ENDPOINTS[kind])):
+        if any(
+            resource["name"] == name and not resource.get("deleted_at")
+            for resource in _all_resources(api, _stores.STORE_ENDPOINTS[kind])
+        ):
             raise ValueError("A named install store already exists; refusing adoption")
 
     inventory: dict[str, Any] = {

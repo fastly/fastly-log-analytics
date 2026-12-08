@@ -39,4 +39,17 @@ describe("Drain pattern clustering", () => {
     const matchIdx = templates.findIndex(t => matchesTemplate(tokens, t));
     expect(matchIdx).toBe(0);
   });
+
+  it("scrubs compressed IPv6 in both template and sampleUrls when maskIps is true", () => {
+    const clusters = clusterUrlsWithDrain(
+      [{ url: "/allowlist/2001:db8::42/check?peer=2001%3Adb8%3A%3A1", w_count: 5, b_count: 1 }],
+      true,
+      Date.now() - 3600000,
+      3600000 / 24,
+    );
+    expect(clusters.length).toBe(1);
+    expect(clusters[0].template).not.toContain("2001:db8::42");
+    expect(JSON.stringify(clusters[0].sampleUrls)).not.toContain("2001:db8");
+    expect(JSON.stringify(clusters[0].sampleUrls)).not.toContain("2001%3Adb8");
+  });
 });

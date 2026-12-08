@@ -38,6 +38,7 @@ def _session_cache_key(analyst_session: Any) -> str:
         return ""
     return "|".join(
         [
+            str(getattr(analyst_session, "session_id", None) or ""),
             str(getattr(analyst_session, "query_start_time", None) or ""),
             str(getattr(analyst_session, "query_end_time", None) or ""),
             str(getattr(analyst_session, "query_window_hours", None) or ""),
@@ -292,10 +293,13 @@ def _dispatch_tool(
         if ch_client is None:
             return [summary], "partial", "clickhouse_unconfigured"
         try:
+            from backend.high_scale._common import visible_publication_fence_sql
+
+            fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
             ch_rows = ch_client.execute(
                 "SELECT count() AS total_rows, max(event_timestamp) AS latest_event "
-                "FROM request_facts WHERE service_id = {svc:String} AND publication_state = 'visible'",
-                {"svc": service_id},
+                f"FROM request_facts WHERE service_id = {{service_id:String}} AND {fence}",
+                {"service_id": service_id},
             )
             if ch_rows:
                 summary["total_rows"] = int(ch_rows[0].get("total_rows") or 0)
@@ -334,13 +338,16 @@ def _dispatch_tool(
             acct_limitations.append("clickhouse_unconfigured")
         else:
             try:
+                from backend.high_scale._common import visible_publication_fence_sql
+
+                fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
                 ch_rows = ch_client.execute(
                     "SELECT formatDateTime(toStartOfHour(event_timestamp), '%Y-%m-%dT%H') AS bucket, "
                     "count() AS cnt FROM request_facts "
-                    "WHERE service_id = {svc:String} AND publication_state = 'visible' "
+                    f"WHERE service_id = {{service_id:String}} AND {fence} "
                     "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp <= {end:DateTime64(3)} "
                     "GROUP BY bucket ORDER BY bucket ASC",
-                    {"svc": service_id, "start": start_dt, "end": end_dt},
+                    {"service_id": service_id, "start": start_dt, "end": end_dt},
                 )
                 ch_buckets = {str(r.get("bucket") or ""): int(r.get("cnt") or 0) for r in (ch_rows or [])}
             except Exception:
@@ -450,10 +457,10 @@ def _dispatch_tool(
 
         window_hrs = float(params.get("window_size_hrs") or 24.0)
         baseline_hrs = float(params.get("baseline_hours") or 168.0)
+        req_obj = InsightsRequest(window_size_hrs=window_hrs, baseline_hours=baseline_hrs)
         clamp_start, clamp_end, clamp_cache_key = _analyst_clamp_bounds(
             analyst_session, baseline_hours=baseline_hrs, window_hours=window_hrs
         )
-        req_obj = InsightsRequest(window_size_hrs=window_hrs, baseline_hours=baseline_hrs)
         ins_res = insights_endpoint(
             hs_service, req_obj, clamp_start, clamp_end, mask_ips=mask_ips, clamp_cache_key=clamp_cache_key
         )
@@ -476,16 +483,25 @@ def _dispatch_tool(
         from backend.models.analytics import BubbleUpRequest
 
         now = datetime.now(UTC)
-        raw_start = str(params.get("start_time") or (now - timedelta(hours=1)).isoformat())
-        raw_end = str(params.get("end_time") or now.isoformat())
-        raw_base_end = str(params.get("baseline_end_time") or raw_start)
-        raw_base_start = str(params.get("baseline_start_time") or (now - timedelta(hours=25)).isoformat())
-        start_time, end_time = _session_window_bounds(analyst_session, raw_start, raw_end)
+        req_start = str(params["start_time"]) if params.get("start_time") else None
+        req_end = str(params["end_time"]) if params.get("end_time") else None
+        start_time, end_time = _session_window_bounds(analyst_session, req_start, req_end)
+        if not start_time:
+            start_time = (now - timedelta(hours=1)).isoformat()
+        if not end_time:
+            end_time = now.isoformat()
+        sel_start_dt = parse_iso_utc(start_time) or (now - timedelta(hours=1))
+        sel_end_dt = parse_iso_utc(end_time) or now
+        sel_span = sel_end_dt - sel_start_dt if sel_end_dt > sel_start_dt else timedelta(hours=1)
+        default_base_end = sel_start_dt.isoformat()
+        default_base_start = (sel_start_dt - sel_span).isoformat()
+        raw_base_end = str(params["baseline_end_time"]) if params.get("baseline_end_time") else default_base_end
+        raw_base_start = str(params["baseline_start_time"]) if params.get("baseline_start_time") else default_base_start
         base_start, base_end = _session_window_bounds(analyst_session, raw_base_start, raw_base_end)
         dims_arg = params.get("dimensions")
         req_bu = BubbleUpRequest(
-            start_time=str(start_time or raw_start),
-            end_time=str(end_time or raw_end),
+            start_time=start_time,
+            end_time=end_time,
             baseline_start_time=str(base_start or raw_base_start),
             baseline_end_time=str(base_end or raw_base_end),
             dimensions=list(dims_arg) if isinstance(dims_arg, list) else None,
@@ -626,13 +642,11 @@ def _handle_mcp_request_inner(
             mask_ips=mask_ips,
             analyst_session=analyst_session,
         )
-    except ValueError as exc:
-        return McpJsonRpcResponse(id=req.id, error=make_error(-32602, str(exc)))
-    except PermissionError as exc:
+    except (ValueError, PermissionError) as exc:
         return McpJsonRpcResponse(id=req.id, error=make_error(-32602, str(exc)))
     except Exception as exc:
         err_name = type(exc).__name__.lower()
-        if "sqlvalidationerror" in err_name or "httpexception" in err_name:
+        if "validationerror" in err_name or "sqlvalidationerror" in err_name or "httpexception" in err_name:
             return McpJsonRpcResponse(id=req.id, error=make_error(-32602, redact_error_text(str(exc))))
         items, coverage, limitation = [], "partial", redact_error_text(str(exc) or "query_failed")
 

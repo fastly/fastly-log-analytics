@@ -102,7 +102,7 @@ def client(app):
 
 def _seed_invite(service_ids=None, ip_whitelist=None, pii_policy=None, role=None) -> dict:
     invite = share_db.create_remote_invite(
-        name="Drew", email="drew@example.com", passcode="ocean-breeze-cabin-42",
+        name="Alex", email="alex@example.com", passcode="ocean-breeze-cabin-42",
         expires_at_utc=None, ip_whitelist=ip_whitelist, service_ids=service_ids or ["svcA", "svcB"],
         pii_policy=pii_policy, role=role,
     )  # fmt: skip
@@ -456,12 +456,12 @@ def test_origin_rate_limit_and_hardening_headers(client):
     for _ in range(tunnel.LOGIN_FAILURE_THRESHOLD):
         client.post(
             "/api/share/login",
-            json={"email": "drew@example.com", "passcode": "wrong-wrong-wrong-wrong"},
+            json={"email": "alex@example.com", "passcode": "wrong-wrong-wrong-wrong"},
             headers=_WRITE_HEADERS,
         )
     r_rl = client.post(
         "/api/share/login",
-        json={"email": "drew@example.com", "passcode": "ocean-breeze-cabin-42"},
+        json={"email": "alex@example.com", "passcode": "ocean-breeze-cabin-42"},
         headers=_WRITE_HEADERS,
     )
     assert r_rl.status_code == 429 and r_rl.json()["detail"]["error"] == "rate_limited"
@@ -1207,8 +1207,8 @@ def share_routes_client():
 
 def _seed_invite_from_share_routes(**overrides) -> dict:
     return share_db.create_remote_invite(
-        name=overrides.get("name", "Drew"),
-        email=overrides.get("email", "drew@example.com"),
+        name=overrides.get("name", "Alex"),
+        email=overrides.get("email", "alex@example.com"),
         passcode=overrides.get("passcode", _DEFAULT_PASSCODE),
         expires_at_utc=overrides.get("expires_at_utc"),
         ip_whitelist=overrides.get("ip_whitelist"),
@@ -1218,8 +1218,8 @@ def _seed_invite_from_share_routes(**overrides) -> dict:
 
 def _create_invite_via_api(share_routes_client, **extra) -> dict:
     payload = {
-        "name": "Drew",
-        "email": "drew@example.com",
+        "name": "Alex",
+        "email": "alex@example.com",
         "passcode": _DEFAULT_PASSCODE,
         "service_ids": ["svcA"],
         **extra,
@@ -1348,7 +1348,7 @@ def test_start_stop_and_panic(share_routes_client):
 
 def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_client):
     body = _create_invite_via_api(share_routes_client, duration_hours=24, role="analyst")
-    assert body["email"] == "drew@example.com"
+    assert body["email"] == "alex@example.com"
     assert "id" in body
     assert body["role"] == "analyst"
     assert body["pii_policy"] == {"mask_ips": False}
@@ -1356,7 +1356,7 @@ def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_clie
 
     body_concurrent = _create_invite_via_api(
         share_routes_client,
-        email="drew2@example.com",
+        email="alex2@example.com",
         role="analyst_masked",
         pii_policy={"mask_ips": False},
         allow_concurrent_sessions=True,
@@ -1379,8 +1379,8 @@ def test_create_invite_happy_path_and_concurrent_session_flags(share_routes_clie
 )
 def test_create_invite_validation_errors(share_routes_client, overrides, expected_error):
     payload = {
-        "name": "Drew",
-        "email": "drew@example.com",
+        "name": "Alex",
+        "email": "alex@example.com",
         "passcode": _DEFAULT_PASSCODE,
         "service_ids": ["svcA"],
         **overrides,
@@ -1445,7 +1445,7 @@ def test_login_response_and_session_status_expose_canonical_role(share_routes_cl
 
 
 def test_update_invite_passcode_happy_and_weak_rejected(share_routes_client):
-    invite = _seed_invite_from_share_routes(email="drew-passcode@example.com")
+    invite = _seed_invite_from_share_routes(email="alex-passcode@example.com")
     r_weak = share_routes_client.patch(f"/api/admin/share/invites/{invite['id']}/passcode", json={"passcode": "weak"})
     assert r_weak.status_code == 400
 
@@ -1462,11 +1462,11 @@ def test_update_invite_passcode_happy_and_weak_rejected(share_routes_client):
 
 
 def test_delete_and_issue_claim_token_happy_paths(share_routes_client):
-    inv1 = _seed_invite_from_share_routes(email="drew@example.com")
+    inv1 = _seed_invite_from_share_routes(email="alex@example.com")
     r_claim = share_routes_client.post(f"/api/admin/share/invites/{inv1['id']}/claim-token")
     assert r_claim.status_code == 200 and len(r_claim.json()["token"]) >= 16
 
-    inv2 = _seed_invite_from_share_routes(email="drew-delete@example.com")
+    inv2 = _seed_invite_from_share_routes(email="alex-delete@example.com")
     r_del = share_routes_client.delete(f"/api/admin/share/invites/{inv2['id']}")
     assert r_del.status_code == 200 and r_del.json()["ok"] is True
     assert share_db.get_remote_invite(inv2["id"]) is None
@@ -1522,16 +1522,16 @@ def test_backup_export_import_round_trip_and_errors(share_routes_client):
     )
     assert r2.status_code == 200, r2.text
     assert isinstance(r2.json(), dict)
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", _DEFAULT_PASSCODE) is not None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", _DEFAULT_PASSCODE) is not None
 
 
 def test_gdpr_erase_settings_and_wordphrase(share_routes_client):
     _seed_invite_from_share_routes()
     r_erase = share_routes_client.post(
-        "/api/admin/share/gdpr/erase", json={"email": "drew@example.com", "reason": "user request"}
+        "/api/admin/share/gdpr/erase", json={"email": "alex@example.com", "reason": "user request"}
     )
     assert r_erase.status_code == 200, r_erase.text
-    assert share_db.get_remote_invite_by_email_passcode("drew@example.com", _DEFAULT_PASSCODE) is None
+    assert share_db.get_remote_invite_by_email_passcode("alex@example.com", _DEFAULT_PASSCODE) is None
 
     r_blank = share_routes_client.post("/api/admin/share/gdpr/erase", json={"email": "", "reason": "user request"})
     assert r_blank.status_code == 400 and r_blank.json()["detail"]["error"] == "invalid_request"
@@ -1645,11 +1645,11 @@ def test_login_success_sets_cookie_and_logout_clears_session(share_routes_client
 @pytest.mark.parametrize(
     ("seed_kw", "login_body", "extra_headers", "expected_status", "expected_error"),
     [
-        ({}, {"email": "drew@example.com", "passcode": "wrong-wrong-wrong-wrong"}, {}, 401, "invalid_credentials"),
+        ({}, {"email": "alex@example.com", "passcode": "wrong-wrong-wrong-wrong"}, {}, 401, "invalid_credentials"),
         (None, {"email": "ghost@nowhere.tld", "passcode": _DEFAULT_PASSCODE}, {}, 401, None),
         (
             {"ip_whitelist": "10.0.0.0/8"},
-            {"email": "drew@example.com", "passcode": _DEFAULT_PASSCODE},
+            {"email": "alex@example.com", "passcode": _DEFAULT_PASSCODE},
             {"X-Forwarded-For": "203.0.113.5"},
             401,
             "invalid_credentials",
@@ -1895,3 +1895,86 @@ def test_auth_config_returns_typed_schema_with_page_load_id(share_routes_client)
     body = r.json()
     assert set(body.keys()) == {"passcode_enabled", "providers"}
     assert isinstance(body["passcode_enabled"], bool) and isinstance(body["providers"], list)
+
+
+@pytest.mark.security_regression
+def test_strip_analyst_envelope_redacts_role_masked_session_without_pii_policy() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.responses import StreamingResponse
+
+    from backend.utils.remote_access import _strip_analyst_envelope
+
+    raw = b'{"rows":[{"client_ip":"198.51.100.42","edge_sid":"sid-secret-1","pop":"IAD"}]}'
+    resp = StreamingResponse(iter([raw]), media_type="application/json")
+    session = SimpleNamespace(role="analyst_masked", pii_policy=None)
+    stripped = asyncio.run(_strip_analyst_envelope(resp, analyst_session=session))
+    import json as _json
+
+    payload = _json.loads(stripped.body.decode())
+    assert payload["rows"][0]["client_ip"] == "198.51.100.xxx"
+    assert payload["rows"][0]["edge_sid"] == "[redacted]"
+    assert payload["rows"][0]["pop"] == "IAD"
+
+
+@pytest.mark.security_regression
+def test_enforce_service_and_pii_scope_blocks_plural_dimensions_and_query_field_params(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from backend import config as svcconfig
+    from backend.utils.remote_access import _enforce_service_and_pii_scope
+
+    monkeypatch.setattr(svcconfig, "load_config", lambda sid: {"service_id": sid} if sid == _SVC else None)
+    monkeypatch.setattr(svcconfig, "get_cdn_service_id_map", lambda: {})
+    session = SimpleNamespace(role="analyst_masked", pii_policy={"mask_ips": True}, service_ids=[_SVC])
+
+    def _make_req(method: str, path: str, query_string: bytes = b"", body: bytes = b"") -> Request:
+        async def _receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        headers = [(b"content-type", b"application/json")] if body else []
+        scope = {
+            "type": "http",
+            "app": None,
+            "method": method,
+            "path": path,
+            "query_string": query_string,
+            "headers": headers,
+        }
+        return Request(scope, _receive)
+
+    r_dims_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("POST", f"/api/services/{_SVC}/bubbleup", body=b'{"dimensions": ["ip"]}'),
+            session,
+        )
+    )
+    assert r_dims_blocked is not None and r_dims_blocked.status_code == 403
+
+    r_qdim_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("GET", f"/api/services/{_SVC}/breakdown", query_string=b"dimension=ip"),
+            session,
+        )
+    )
+    assert r_qdim_blocked is not None and r_qdim_blocked.status_code == 403
+
+    r_qfield_blocked = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("GET", f"/api/services/{_SVC}/breakdown", query_string=b"field=client_ip"),
+            session,
+        )
+    )
+    assert r_qfield_blocked is not None and r_qfield_blocked.status_code == 403
+
+    r_dims_allowed = asyncio.run(
+        _enforce_service_and_pii_scope(
+            _make_req("POST", f"/api/services/{_SVC}/bubbleup", body=b'{"dimensions": ["url"]}'),
+            session,
+        )
+    )
+    assert r_dims_allowed is None

@@ -3,6 +3,9 @@
 **Status:** Accepted
 **Decided by:** Engineering retrospective
 
+> [!NOTE]
+> v3 updates to §2.1–2.2: FOS access keys support token-only one-click rotation via `PATCH /api/services/{service_id}/credentials`, session-scoring AES key rotation lives in [`backend/routers/session_scoring/scoring_admin.py`](../../backend/routers/session_scoring/scoring_admin.py), share audit lives in PostgreSQL `remote_share_audit_logs`, and database metadata lives in PostgreSQL 16 ([ADR-22](22-postgres-only-metadata.md)).
+
 ## 1. Context & Motivation
 
 The project handles five categories of secret with five different lifecycles, only one of which has a documented rotation procedure:
@@ -17,7 +20,7 @@ The project handles five categories of secret with five different lifecycles, on
 
 The AES rotation runbook works. It encodes a real operational pattern — current key in slot A, previous key in slot B for one full session-idle timeout window — and the runbook explicitly warns against double-rotating within that window (because the second rotation evicts the original key before in-flight sessions can re-issue). That same shape applies to most of the other secrets in the table, but nobody has written it down.
 
-This ADR generalises the grace-window pattern, names the secrets we expect to rotate, and codifies what to do when one is suspected leaked. It does NOT mandate a rotation cadence we don't actually run — for a solo-dev project, "rotate when there's a reason to" is more honest than "rotate every 90 days" with no enforcement.
+This ADR generalises the grace-window pattern, names the secrets we expect to rotate, and codifies what to do when one is suspected leaked. Rather than mandating a rigid calendar cadence without automated enforcement, it pairs quarterly AES key guidance with event-driven rotation on suspected exposure or operator transitions.
 
 ## 2. Decision
 
@@ -27,7 +30,7 @@ This ADR generalises the grace-window pattern, names the secrets we expect to ro
 |---|---|---|---|
 | Fastly API key | Suspected leak; departing operator with access; never on a fixed schedule | Manual: regenerate in Fastly UI, update env, redeploy. New key takes over immediately. | None — Fastly API keys are independent; old + new can both be valid until old is revoked |
 | FOS access key / secret | Suspected leak; AWS-side rotation policy if applicable; new bucket | Regenerate via FOS console; PATCH service config; redeploy backend (env doesn't pick up live) | Both keys valid in parallel during the redeploy window |
-| CDN secret | Suspected leak; on FOS bucket reprovisioning | Re-run `/api/admin/services/{id}/regenerate_cdn_secret` endpoint; deploy backend (clients re-read on next bootstrap) | None — single-secret per service; brief 4xx window during redeploy |
+| CDN secret | Suspected leak; on FOS bucket reprovisioning | Re-run `python -m backend.provision.cli update-cdn --service-id <id>` (or `POST /api/provision/reconcile`); deploy backend (clients re-read on next bootstrap) | None — single-secret per service; brief 4xx window during redeploy |
 | Share passcode | User-initiated; on per-invite expiry; no time-based rotation | Per-login opportunistic rehash via `needs_rehash` (`backend/core/share_db/__init__.py`) when the argon2id parameters are raised. New invites get OWASP-2026 argon2id params. | N/A — hashes verify until the user logs in or the invite is revoked |
 | AES cookie key | Quarterly, suspected leak, or on operator transition | [docs/session_scoring_runbook.md:68-84](../../docs/session_scoring_runbook.md) two-slot rotation; new key in slot A, old in slot B | Two-slot ConfigStore. Wait ≥ session-idle-timeout (default 30 min) before second rotation |
 
@@ -65,11 +68,11 @@ These are operational rules with code-level enforcement where possible:
 - **Never commit a secret.** Pre-commit's `gitleaks` hook ([.pre-commit-config.yaml](../../.pre-commit-config.yaml)) is the gate; `.gitleaks.toml` allows tracked fixtures and Rust lockfile checksums. New legitimate placeholders need a `#gitleaks:allow` inline comment + entry in `.gitleaks.toml`.
 - **Never email a secret.** Out-of-band delivery (1Password share, Slack DM with retention < 24h, in-person) only.
 
-### 2.5 What "rotation" means at this scale
+### 2.5 Practical rotation policy
 
-This is a solo-dev project; we are not running a SOC2 rotation cadence. The decision is:
+Rather than mandating an unenforced compliance calendar, rotation triggers are risk- and event-driven:
 
-- **Time-based rotation: NO** for any secret without a documented event-driven trigger above. Rotating-because-the-calendar-says-so on a solo project means the operator forgets to update the runbook on schedule and confidence drops.
+- **Time-based rotation: NO** for static infrastructure tokens without a documented event-driven trigger above (quarterly schedule applies only to two-slot session-scoring AES keys where dual-slot rotation is zero-downtime).
 - **Event-driven rotation: YES** for the triggers in §2.1. The grace-window pattern is the reusable machinery.
 - **Cryptographic key strength: YES** — Argon2id with OWASP 2026 params, AES-256, never roll our own.
 
@@ -89,10 +92,10 @@ If/when SOC2 (or equivalent compliance) becomes a real requirement, replace this
 | Scenario | Behavior |
 |---|---|
 | AES key rotated twice within grace window | Every cookie signed under the original key flags as tampered → forced re-login for all active sessions. Recovery: wait out the session-idle-timeout (~30 min); affected users re-authenticate. Document in a session note. |
-| Fastly API key revoked without backend env update | Backend's Fastly API calls start failing 401. Stats / provisioning ops break. Recovery: update env, redeploy. Surface via `/api/admin/health-snapshot` if it doesn't already (TODO). |
+| Fastly API key revoked without backend env update | Backend's Fastly API calls start failing 401. Stats / provisioning ops break. Recovery: update env, redeploy, and monitor via `/api/admin/health-snapshot`. |
 | CDN secret regenerated without service config save | New secret is in memory; restart loses it; clients calling with old secret get 4xx. Recovery: re-run the regenerate endpoint or POST the new secret via service-update. |
 | Passcode hash parameters raised mid-flight | `verify_passcode` verifies argon2id hashes regardless of their cost parameters; `needs_rehash` flags lower-cost hashes and login rewrites them. No active recovery needed. |
-| Share session host suspected compromised | No documented incident playbook today. Manual procedure: revoke all invites for the affected service via admin endpoint; force all analysts to re-login. Add to this ADR if it happens. |
+| Share session host suspected compromised | Revoke all active share sessions/invites via `POST /api/admin/share/panic` (or per-invite revoke) and force all analysts to re-authenticate. |
 | Secret accidentally committed | gitleaks fails the commit. Recovery: rewrite history (`git rebase -i` + force-push if branch is private) AND rotate the secret per §2.3 because git history is not a security boundary. |
 | Secret leaked in a log line | Hard to detect after the fact. Recovery per §2.3 — assume the secret is public, rotate immediately, audit what's been accessed under it. |
 

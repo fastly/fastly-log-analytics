@@ -69,7 +69,6 @@ _FASTLY_STATS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=
 _STORAGE_INSPECTION_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _PREFILL_META_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _PREFILL_LOG_SIZE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
-_PREFILL_ENDPOINT_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _EDGE_RATIO_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 _EDGE_RATIO_NONE = object()
 _LOG_SIZE_NONE = object()
@@ -87,7 +86,6 @@ _CacheRegistry.register("routers.usage._FASTLY_STATS_CACHE", _FASTLY_STATS_CACHE
 _CacheRegistry.register("routers.usage._STORAGE_INSPECTION_CACHE", _STORAGE_INSPECTION_CACHE)
 _CacheRegistry.register("routers.usage._PREFILL_META_CACHE", _PREFILL_META_CACHE)
 _CacheRegistry.register("routers.usage._PREFILL_LOG_SIZE_CACHE", _PREFILL_LOG_SIZE_CACHE)
-_CacheRegistry.register("routers.usage._PREFILL_ENDPOINT_CACHE", _PREFILL_ENDPOINT_CACHE)
 _CacheRegistry.register("routers.usage._EDGE_RATIO_CACHE", _EDGE_RATIO_CACHE)
 _CacheRegistry.register("routers.usage._RUM_BREAKDOWN_CACHE", _RUM_BREAKDOWN_CACHE)
 _CacheRegistry.register("routers.usage._USAGE_ROLLING_STORAGE_CACHE", _USAGE_ROLLING_STORAGE_CACHE)
@@ -430,8 +428,16 @@ def _compute_prefill_metadata_averages(
                 return None, True
             return (round(sum(per_day.values()) / len(per_day)) if per_day else 0), False
 
+        def _run_prefill_nodes() -> tuple[int | None, bool]:
+            from backend.core.metadata import pg_pool
+
+            try:
+                return _read_nodes()
+            finally:
+                pg_pool.release_thread_connection()
+
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="usage-prefill-meta") as pool:
-            fut_nodes = pool.submit(contextvars.copy_context().run, _read_nodes)
+            fut_nodes = pool.submit(contextvars.copy_context().run, _run_prefill_nodes)
             fut_rum = pool.submit(contextvars.copy_context().run, _read_rum)
             avg_nodes, nodes_failed = fut_nodes.result()
             rum_beacons, rum_failed = fut_rum.result()
@@ -869,12 +875,17 @@ def usage_current_storage(
                     return 0
 
             def _read_storage_stats() -> dict[str, Any]:
-                return _swr_storage_fetch(
-                    _SOURCE_STORAGE_WINDOW_CACHE,
-                    (service_id, src.get("name"), int(query_days)),
-                    lambda: _get_storage_stats(src, retention_start_str, retention_end_str),
-                    label="source-window",
-                )
+                from backend.core.metadata import pg_pool
+
+                try:
+                    return _swr_storage_fetch(
+                        _SOURCE_STORAGE_WINDOW_CACHE,
+                        (service_id, src.get("name"), int(query_days)),
+                        lambda: _get_storage_stats(src, retention_start_str, retention_end_str),
+                        label="source-window",
+                    )
+                finally:
+                    pg_pool.release_thread_connection()
 
             def _read_archive() -> tuple[int, int, int, int, bool]:
                 def _fetch_archive() -> tuple[int, int, int, int, bool]:
@@ -1454,8 +1465,17 @@ def usage_log_activity(
             to_ts = int(end_dt.timestamp())
             ctx_repo = contextvars.copy_context()
             ctx_api = contextvars.copy_context()
+
+            def _run_log_activity() -> dict[str, Any]:
+                from backend.core.metadata import pg_pool
+
+                try:
+                    return _get_log_activity(source, start_str, end_str, by)
+                finally:
+                    pg_pool.release_thread_connection()
+
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fut_repo = pool.submit(ctx_repo.run, _get_log_activity, source, start_str, end_str, by)
+                fut_repo = pool.submit(ctx_repo.run, _run_log_activity)
                 fut_api = pool.submit(
                     ctx_api.run,
                     _fastly_api,

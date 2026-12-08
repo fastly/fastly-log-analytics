@@ -29,7 +29,11 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # BuildKit cache mount preserves Webpack + SWC caches across builds (keyed by
 # source hash, compiler config, Next version, and NODE_ENV) and is excluded from
 # the final runner stage. Prune via: docker buildx prune --filter type=exec.cachemount
-RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build
+RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build && \
+    if [ -d ".next/standalone/frontend" ]; then \
+      cp -r .next/standalone/frontend/. .next/standalone/ && \
+      rm -rf .next/standalone/frontend; \
+    fi
 
 FROM node:26-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS runner
 
@@ -45,17 +49,11 @@ ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
 RUN groupadd --gid 1001 nodejs && \
-    useradd --uid 1001 --gid nodejs nextjs
+    useradd --uid 1001 --gid nodejs --create-home --shell /sbin/nologin nextjs
 
 COPY --from=builder /workspace/frontend/public ./public
 COPY --from=builder --chown=nextjs:nodejs /workspace/frontend/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /workspace/frontend/.next/static ./.next/static
-
-RUN if [ -d "frontend" ]; then \
-      cp -r frontend/. . && \
-      rm -rf frontend && \
-      chown -R nextjs:nodejs . ; \
-    fi
 
 # Next.js may persist prerender results after startup. The standalone output
 # does not include the build-time filesystem cache, so create a writable

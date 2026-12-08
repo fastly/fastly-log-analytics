@@ -763,15 +763,22 @@ def verify_compute_scorer_readiness(
     compute_def: DeclarativeComputeService, token: str, status_cb: Callable[[str], None] | None = None
 ) -> None:
     """Probes the Compute Scorer domain to guarantee DNS and Edge Routing are active."""
+    import socket
+
     import httpx
     from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-    url = f"https://{compute_def.domains[0]}/health"
+    from backend.utils.webhook_url import restricted_webhook_host
+
+    host = compute_def.domains[0]
+    if restricted_webhook_host(host):
+        raise ValueError("restricted_webhook_host")
+    url = f"https://{host}/health"
     max_retries = 10
     for attempt in Retrying(
         stop=stop_after_attempt(max_retries),
         wait=wait_exponential(multiplier=1.0, exp_base=1.5, min=1.0, max=5.0),
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception_type((httpx.HTTPError, RuntimeError)),
         sleep=lambda s: time.sleep(s),
         reraise=False,
     ):
@@ -780,7 +787,20 @@ def verify_compute_scorer_readiness(
             if status_cb:
                 status_cb(f"🔍 Issuing HTTP probe to {url} (attempt {idx}/{max_retries})...")
             try:
-                response = httpx.get(url, headers={"X-Edge-Scorer-Auth": "probe-sentinel"}, timeout=2.0)
+                addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                addresses = []
+            for _family, _kind, _proto, _canonical, sockaddr in addresses:
+                if restricted_webhook_host(str(sockaddr[0]).split("%", 1)[0]):
+                    raise ValueError("restricted_webhook_address")
+            try:
+                response = httpx.get(
+                    url,
+                    headers={"X-Edge-Scorer-Auth": "probe-sentinel"},
+                    timeout=2.0,
+                    follow_redirects=False,
+                    trust_env=False,
+                )
             except Exception as e:
                 if status_cb:
                     status_cb(f"⚠️ Probe {idx} failed: {type(e).__name__}. Retrying...")

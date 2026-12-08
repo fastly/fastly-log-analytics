@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import logging
 import os
 import sys
@@ -113,6 +114,10 @@ def cron_task(name: str, job_name: str | None = None):
                     finally:
                         flush_usage_log(service_id)
                         current_attribution.reset(attribution_token)
+                        with contextlib.suppress(Exception):
+                            from backend.core.metadata.pg_pool import release_thread_connection
+
+                            release_thread_connection()
 
             cap = _CRON_HARD_CAP_S
             with CronHeartbeat(service_id, job_name):
@@ -152,8 +157,16 @@ def global_job(job_id: str, *, color: str, tag: str, label: str):
                     status, detail = "success", str(result or "")
                 record_job_run(job_id, status, time.monotonic() - start, detail)
             except Exception as e:
-                record_job_run(job_id, "error", time.monotonic() - start, str(e))
-                logger.error("[%s] Failed: %s", job_id, e)
+                from backend.utils.pii_masking import redact_error_text
+
+                err_text = redact_error_text(str(e))
+                record_job_run(job_id, "error", time.monotonic() - start, err_text)
+                logger.error("[%s] Failed: %s", job_id, err_text)
+            finally:
+                with contextlib.suppress(Exception):
+                    from backend.core.metadata.pg_pool import release_thread_connection
+
+                    release_thread_connection()
             logger.info("🏁  %s %s job finished.", prefix, label)
 
         return wrapper

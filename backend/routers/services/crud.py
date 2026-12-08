@@ -462,7 +462,8 @@ def api_ngwaf_sync(request: Request, service_id: str):
             log_cron_run(src, "ngwaf_sync", time.time() - start_time, "success", summary=summary, run_id=run_id)
             yield _sse("done", summary)
         except Exception as e:
-            log_cron_run(src, "ngwaf_sync", time.time() - start_time, "error", error_message=str(e), run_id=run_id)
-            yield _sse("error", redact_error_text(e))
+            safe_err = redact_error_text(e)
+            log_cron_run(src, "ngwaf_sync", time.time() - start_time, "error", error_message=safe_err, run_id=run_id)
+            yield _sse("error", safe_err)
 
     return sse_response(stream())

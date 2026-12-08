@@ -690,8 +690,7 @@ async def _strip_analyst_envelope(
     ct = response.headers.get("content-type", "")
     if "application/json" not in ct:
         return response
-    raw_policy = getattr(analyst_session, "pii_policy", None) if analyst_session is not None else None
-    pii_policy = raw_policy if isinstance(raw_policy, dict) and raw_policy.get("mask_ips") else None
+    should_mask = mask_ips_for(analyst_session) if analyst_session is not None else False
     body = b""
     async for chunk in response.body_iterator:  # type: ignore[attr-defined]
         body += chunk
@@ -717,10 +716,10 @@ async def _strip_analyst_envelope(
             if k in data:
                 data.pop(k)
                 changed = True
-    if pii_policy is not None:
+    if should_mask:
         from backend.core.share_db import apply_pii_policy
 
-        masked = apply_pii_policy(data, pii_policy)
+        masked = apply_pii_policy(data, {"mask_ips": True})
         if masked is not data:
             data = masked
             changed = True
@@ -896,6 +895,17 @@ async def _body_service_ids(request: Request) -> list[str]:
     for k, v in pairs:
         if k in ("service_id", "service") and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v):
             out.append(str(v))
+    if request.url.path == "/api/mcp":
+        body = await _inspect_request_body(request)
+        params = body.get("params") if isinstance(body, dict) else None
+        if isinstance(params, dict):
+            arguments = params.get("arguments")
+            for candidate in (
+                params.get("service_id"),
+                arguments.get("service_id") if isinstance(arguments, dict) else None,
+            ):
+                if isinstance(candidate, (str, int)) and not isinstance(candidate, bool) and str(candidate):
+                    out.append(str(candidate))
     return out
 
 
@@ -941,6 +951,10 @@ async def _body_field_params(request: Request) -> tuple[list[str], list[str]]:
                     field_keys.append(item)
         elif k == "dimension" and isinstance(val, str) and val:
             dim_keys.append(val)
+        elif k == "dimensions" and isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item:
+                    dim_keys.append(item)
     return field_keys, dim_keys
 
 
@@ -1045,16 +1059,20 @@ async def _enforce_service_and_pii_scope(request: Request, session) -> JSONRespo
     caller_supplied = bool(raw_candidates)
     cdn_map = svcconfig.get_cdn_service_id_map() if raw_candidates else {}
     resolved_candidates = [cand if svcconfig.load_config(cand) else cdn_map.get(cand, cand) for cand in raw_candidates]
-    if not resolved_candidates:
-        fallback = svcconfig.get_active_service_id()
-        if fallback:
-            resolved_candidates.append(fallback)
     allowed_services = set(session.service_ids or [])
-    if not resolved_candidates:
-        return _error_json(403, "service_not_authorized", service="")
-    for eff in resolved_candidates:
-        if not eff or eff not in allowed_services:
-            return _error_json(403, "service_not_authorized", service=(eff or "") if caller_supplied else "")
+    if request.url.path == "/api/mcp" and not raw_candidates:
+        if not allowed_services:
+            return _error_json(403, "service_not_authorized", service="")
+    else:
+        if not resolved_candidates:
+            fallback = svcconfig.get_active_service_id()
+            if fallback:
+                resolved_candidates.append(fallback)
+        if not resolved_candidates:
+            return _error_json(403, "service_not_authorized", service="")
+        for eff in resolved_candidates:
+            if not eff or eff not in allowed_services:
+                return _error_json(403, "service_not_authorized", service=(eff or "") if caller_supplied else "")
     if mask_ips_for(session):
         from backend.repositories.utils.filters import normalize_filter_key
 
@@ -1066,7 +1084,26 @@ async def _enforce_service_and_pii_scope(request: Request, session) -> JSONRespo
             if raw_query_filters:
                 qf_extracted, _ = _extract_saved_view_filter_keys(raw_query_filters)
                 query_filter_keys.extend(qf_extracted)
-        filter_and_field_keys = [*(await _body_filter_keys(request)), *query_filter_keys, *field_keys]
+        query_field_keys = [
+            part.strip()
+            for qk in ("field", "fields")
+            for raw in _query_param_values(request.query_params, qk)
+            for part in raw.split(",")
+            if part.strip()
+        ]
+        query_dim_keys = [
+            part.strip()
+            for qk in ("dimension", "dimensions")
+            for raw in _query_param_values(request.query_params, qk)
+            for part in raw.split(",")
+            if part.strip()
+        ]
+        filter_and_field_keys = [
+            *(await _body_filter_keys(request)),
+            *query_filter_keys,
+            *query_field_keys,
+            *field_keys,
+        ]
         for raw_key in filter_and_field_keys:
             col = normalize_filter_key(raw_key)
             canon = _canon_pii_key(raw_key)
@@ -1078,7 +1115,7 @@ async def _enforce_service_and_pii_scope(request: Request, session) -> JSONRespo
                 or is_saved_view_pii_key(raw_key)
             ):
                 return _error_json(403, "pii_policy_violation", field=col)
-        for raw_dim in dim_keys:
+        for raw_dim in [*dim_keys, *query_dim_keys]:
             col = normalize_filter_key(raw_dim)
             canon = _canon_pii_key(raw_dim)
             if (

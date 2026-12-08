@@ -1404,7 +1404,7 @@ class TestCdnReconciliation:
             {
                 "service_id": "logging_svc_test",
                 "cdn_service_name": "Test CDN Svc",
-                "cdn_url": "https://test-cdn.drew.com",
+                "cdn_url": "https://test-cdn.example.com",
                 "fos_region": "us-east-1",
                 "fos_bucket": "test-bucket",
                 "fos_access_key_id": "key",
@@ -1439,23 +1439,27 @@ class TestCdnReconciliation:
     ):
         mock_fastly.side_effect = [
             [{"name": "old-bucket-name.global.ssl.fastly.net"}],
-            {"name": "test-cdn.drew.com"},
+            {"name": "test-cdn.example.com"},
         ]
-        _ensure_cdn_domain("cdn_svc_existing", "test-cdn.drew.com", "token")
+        _ensure_cdn_domain("cdn_svc_existing", "test-cdn.example.com", "token")
         mock_clone_version.assert_called_once_with(
-            "cdn_svc_existing", 3, "token", "Add missing domain test-cdn.drew.com"
+            "cdn_svc_existing", 3, "token", "Add missing domain test-cdn.example.com"
         )
         add_call = mock_fastly.call_args_list[1]
-        assert add_call[0][:3] == ("POST", "/service/cdn_svc_existing/version/4/domain", {"name": "test-cdn.drew.com"})
+        assert add_call[0][:3] == (
+            "POST",
+            "/service/cdn_svc_existing/version/4/domain",
+            {"name": "test-cdn.example.com"},
+        )
         mock_activate_draft.assert_called_once_with("cdn_svc_existing", "token", 4)
 
-    @patch("backend.provision.declarative.reconciler.fastly", return_value=[{"name": "test-cdn.drew.com"}])
+    @patch("backend.provision.declarative.reconciler.fastly", return_value=[{"name": "test-cdn.example.com"}])
     @patch("backend.provision.declarative.reconciler.fastly_integration.clone_version")
     @patch("backend.provision.declarative.reconciler.fastly_integration.fetch_active_version", return_value=3)
     def test_ensure_cdn_domain_skips_add_when_already_present(
         self, mock_fetch_active_version, mock_clone_version, mock_fastly
     ):
-        _ensure_cdn_domain("cdn_svc_existing", "test-cdn.drew.com", "token")
+        _ensure_cdn_domain("cdn_svc_existing", "test-cdn.example.com", "token")
         mock_clone_version.assert_not_called()
 
 

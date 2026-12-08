@@ -17,11 +17,11 @@
 
 ## 1. Context & Motivation
 
-Phase 1 of the v2.0 cleanup wired OpenTelemetry (spans + metrics + structlog correlation), and Phase 6 added a custom wait histogram. The mechanics work; what's missing is a doc that says **what** is monitored, **what** the operator should look at when something is wrong, and **how** the exporter is supposed to be turned on in a real production environment.
+Early v2/v3 hardening wired OpenTelemetry (spans + metrics + structlog correlation) and added a custom thread-wait histogram. The mechanics work; what's missing is a doc that says **what** is monitored, **what** the operator should look at when something is wrong, and **how** the exporter is supposed to be turned on in a real production environment.
 
 The 2026-06-10 OTel-spam incident is the canonical motivating failure: `OTEL_EXPORTER` defaulted to `console`, so every metric tick wrote a 50-line JSON blob to backend stdout and every request emitted a span dump. ~1 MB/min of unconsumable noise polluted prod logs for weeks before anyone noticed. The fix was structural — make the exporter opt-in — but the absence of a strategy doc meant nobody had a checklist that would have caught it pre-ship.
 
-This ADR codifies the four things that need to be true to call the observability story "done enough" for a solo-dev project at this scale: a named set of signals, a named exporter target (or an honest "none, by design"), a debug playbook for the three failure modes that have actually happened, and a contract for what future endpoints/jobs MUST emit.
+This ADR codifies the four things that need to be true for production observability: a named set of signals, a named exporter target (or an honest "none, by design"), a debug playbook for the failure modes that have actually happened, and a contract for what future endpoints/jobs MUST emit.
 
 ## 2. Decision
 
@@ -32,7 +32,7 @@ Observability is structured as four layers, each with a named owner, a defined o
 | Layer | What it captures | Output | Consumed via |
 |---|---|---|---|
 | **HTTP responses** | per-request status, `BaseResponse._section_timings`, `_debug_queries` when `DEBUG_RESPONSES=1` | response body | browser devtools, ad-hoc `curl` |
-| **Structlog (stdlib bridge)** | named events (`logger.info("event", key=val)`), warnings, errors, exceptions, OTel trace_id/span_id when a span is active; **uvicorn access/server logs** too — `bridge_uvicorn_loggers()` (lifespan startup) re-points uvicorn's loggers onto the root handler, so they render through the same chain (the two pre-startup boot lines are the only exception) | container stdout — console by default (what dev **and prod** emit today, since prod doesn't set `STRUCTLOG_FORMAT`); JSON lines when `STRUCTLOG_FORMAT=json`, wired but dormant until a log aggregator exists (TBD per §3) | `docker compose logs backend`, future log aggregator (TBD per §3) |
+| **Structlog (stdlib bridge)** | named events (`logger.info("event", key=val)`), warnings, errors, exceptions, OTel trace_id/span_id when a span is active; **uvicorn access/server logs** too — `bridge_uvicorn_loggers()` (lifespan startup) re-points uvicorn's loggers onto the root handler, so they render through the same chain (the two pre-startup boot lines are the only exception) | container stdout — console by default (`STRUCTLOG_FORMAT=console`); structured JSON lines when `STRUCTLOG_FORMAT=json` for downstream log aggregators (see §3) | `docker compose logs backend`, external log aggregator |
 | **OpenTelemetry spans + metrics** | request-scoped spans, query/call sub-events, `app.thread_wait_ms` histogram | configurable via `OTEL_EXPORTER` (`none` / `console` / `otlp` when wired) | exporter destination |
 | **PostgreSQL usage_log** | every FOS/CDN op with byte count, duration, function caller, Class-A/B classification | PostgreSQL `usage_log` / `usage_log_hourly_summary` → `/api/admin/log-accounting` endpoint | admin UI's cost panel |
 
@@ -73,7 +73,7 @@ Each entry: symptom → first thing to look at → next thing → resolution if 
 **Symptom:** browser sees panel queries take seconds where they normally take hundreds of ms; correlated with sync/commit cron firing.
 **Look at:** `app.thread_wait_ms` p95 on the dashboard endpoint. Pool-wait p95 > 50ms = pool saturation; > 200ms = red flag.
 **Then:** check `/api/admin/health-snapshot` for `in_flight_runs` overlap. Check `cron_progress.list_active_runs()` output.
-**Resolution:** ADR-06 (writer-driven view warming) — if cron isn't calling `warm_pool_for_service` after view-fingerprint mutations, dashboard readers eat the rebuild cost. Verify the `warm_pool_for_service` call landed in sync.py + commit.py.
+**Resolution:** ClickHouse serving removes the per-service DuckDB view-warming path; inspect `cron_runs` for ingestion backlog and query ClickHouse / PostgreSQL telemetry via `/api/admin/health-snapshot` and `/api/admin/queries`.
 
 #### B. Analyst dashboard 403 spam on admin endpoint
 **Symptom:** backend stdout shows repeated `GET /api/<some-admin-endpoint> HTTP/1.1 403 Forbidden` from non-loopback IPs.
@@ -113,7 +113,7 @@ Minimum bar for "good citizen" instrumentation. Reviewer enforces at PR time:
 | `OTEL_EXPORTER=console` accidentally set in prod | Backend stdout floods with JSON blobs. Detection: `docker compose logs --tail 200 backend \| grep -c resource_metrics`. Recovery: unset env var or set to `none`, restart container. The 2026-06-10 incident is the canonical case; the doc above § "what every new endpoint MUST emit" exists so this can't recur silently. |
 | OTel SDK init fails at boot | `request_telemetry.py` catches and logs at warning; SDK falls back to no-op providers. Recovery: the app starts; instrumentation is silently no-op. Look at boot logs for "OTel SDK init failed". |
 | structlog config breaks (e.g. processor exception) | Process exit at boot. Recovery: revert the structlog change; structlog is load-bearing for the access log. Verify locally with `STRUCTLOG_FORMAT=json` before shipping any structlog-config change. |
-| `usage_log` per-service SQLite locks / fills disk | Cron writes start failing with `database is locked` or `disk full`. Recovery: archive or truncate `usage_log` table (it's a rolling log, no retention contract). Investigate disk pressure. |
+| PostgreSQL `usage_log` write contention or table growth | Background writes slow down or fail. Recovery: prune or archive old `usage_log` rows (rolling telemetry log; aggregated into `usage_log_hourly_summary`) and inspect Postgres pool saturation. |
 | `app.thread_wait_ms` histogram reports p95 > 200ms sustained | Thread/connection saturation. Recovery: inspect `/api/admin/health-snapshot` and `/admin/queries` for long-running queries. |
 | `cron_progress` shows a stuck "running" status for a job that's actually dead | Process restart should have reaped via `_check_terminal_status_from_db`. Recovery: if it didn't, mark manually via SQL: `UPDATE cron_runs SET status='error' WHERE id=...`. |
 
@@ -124,7 +124,7 @@ This ADR has succeeded if, six months from now:
 - A new endpoint shipped without instrumentation triggers a PR comment ("does this need a sub-span? does it write `usage_log`?") rather than landing silently.
 - A new operator can read the four-layer table + debug playbook above and diagnose B (analyst 403) or A (cron stall) without code archaeology.
 - `OTEL_EXPORTER=console` does not appear in any deployed env file — enforced by [scripts/check_no_console_otel.sh](../../scripts/check_no_console_otel.sh), wired into the CI backend job and `make ci` (the grep CI step this section called for).
-- The Phase 6 thread-wait histogram is still emitting (instrumentation hasn't bit-rotted) — verifiable via `/api/admin/health-snapshot` `pool_wait` field.
+- The thread-wait histogram (`app.thread_wait_ms`) is still emitting — verifiable via `/api/admin/health-snapshot` `pool_wait` field.
 
 It has failed if observability decisions get made ad-hoc per endpoint, if the debug playbook hasn't grown to include incidents that demonstrably required code-reading to diagnose, or if `OTEL_EXPORTER` defaults change without an explicit ADR amendment.
 

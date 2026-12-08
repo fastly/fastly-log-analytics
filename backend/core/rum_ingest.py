@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -535,6 +536,7 @@ def _parse_rum_line(log_data: dict, service_id: str) -> tuple[list[dict], list[d
 
 
 _PRECOLLECTED_CORRUPT_RECORDS: dict[int, tuple[list[tuple[str, str]], str, list[tuple[int, int, bytes, str]]]] = {}
+_PRECOLLECTED_CORRUPT_LOCK = threading.Lock()
 
 
 def _parse_rum_beacon_file(local_path: str, service_id: str) -> tuple[list[dict], list[dict], list[tuple[str, str]]]:
@@ -584,9 +586,10 @@ def _parse_rum_beacon_file(local_path: str, service_id: str) -> tuple[list[dict]
             vitals_rows.extend(v_rows)
             errors_rows.extend(e_rows)
     if corrupt_records:
-        if len(_PRECOLLECTED_CORRUPT_RECORDS) >= 64:
-            _PRECOLLECTED_CORRUPT_RECORDS.pop(next(iter(_PRECOLLECTED_CORRUPT_RECORDS)), None)
-        _PRECOLLECTED_CORRUPT_RECORDS[id(corrupt_lines)] = (corrupt_lines, local_path, corrupt_records)
+        with _PRECOLLECTED_CORRUPT_LOCK:
+            if len(_PRECOLLECTED_CORRUPT_RECORDS) >= 64:
+                _PRECOLLECTED_CORRUPT_RECORDS.pop(next(iter(_PRECOLLECTED_CORRUPT_RECORDS)), None)
+            _PRECOLLECTED_CORRUPT_RECORDS[id(corrupt_lines)] = (corrupt_lines, local_path, corrupt_records)
     return vitals_rows, errors_rows, corrupt_lines
 
 
@@ -605,7 +608,8 @@ def _quarantine_rum_corrupt_lines(
 ) -> dict[str, int]:
     from backend.core.metadata.ingest_log import capture_evidence
 
-    pre_entry = _PRECOLLECTED_CORRUPT_RECORDS.pop(id(corrupt_lines), None)
+    with _PRECOLLECTED_CORRUPT_LOCK:
+        pre_entry = _PRECOLLECTED_CORRUPT_RECORDS.pop(id(corrupt_lines), None)
     if (
         precollected_corrupt is None
         and pre_entry is not None

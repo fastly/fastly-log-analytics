@@ -97,6 +97,7 @@ export interface PerformanceRequest {
   custom_filters?: FilterSpec | null;
   sort_by?: PerformanceSortBy | string | null;
   sections?: PerformanceSectionName[] | null;
+  signal?: AbortSignal;
 }
 
 export interface PerfTopUrlItem {
@@ -580,17 +581,17 @@ export async function executePerformanceAggregates(
       (async () => {
         if (only === "top_urls") {
           const { sql, params } = buildPerfTopUrlsSql(req, availableColumns);
-          response.top_urls = shapePerfTopUrlRows(await client.query(sql, params));
+          response.top_urls = shapePerfTopUrlRows(await client.query(sql, params, req.signal));
         } else if (only === "top_asns") {
           const { sql, params } = buildPerfTopAsnsSql(req, availableColumns);
-          const [rows] = await Promise.all([client.query(sql, params), asnNamesReady]);
+          const [rows] = await Promise.all([client.query(sql, params, req.signal), asnNamesReady]);
           response.top_asns = shapePerformanceAsnRows(rows);
         } else if (only === "ttl_dist") {
           const { sql, params } = buildPerfTtlDistSql(req, availableColumns);
-          response.ttl_dist = shapePerfTtlDistRows(await client.query(sql, params));
+          response.ttl_dist = shapePerfTtlDistRows(await client.query(sql, params, req.signal));
         } else {
           const { sql, params } = buildPerfWaterfallSql(req, availableColumns);
-          const rows = await client.query(sql, params);
+          const rows = await client.query(sql, params, req.signal);
           const row = rows[0];
           response.waterfall = {
             avg: row && row.component_count !== 0 ? shapeWaterfallAvg(row) : null,
@@ -702,7 +703,7 @@ export async function executePerformanceAggregates(
 
         const fromWhere = `FROM (SELECT ${selectCols.join(", ")} FROM logs WHERE (${whereSql})) perf_base`;
         const [grouped] = await Promise.all([
-          consolidator.execute(fromWhere, params),
+          consolidator.execute(fromWhere, params, req.signal),
           asnNamesReady ?? Promise.resolve(),
         ]);
 
@@ -729,7 +730,7 @@ export async function executePerformanceAggregates(
     tasks.push(
       (async () => {
         const { sql, params } = buildPerfScatterSql(req, availableColumns);
-        const rows = await client.query(sql, params);
+        const rows = await client.query(sql, params, req.signal);
         response.scatter = shapePerfScatterRows(rows);
       })(),
     );
@@ -773,6 +774,7 @@ export async function executePerformanceAggregatesChunked(
          FROM logs WHERE (${whereSql}) AND url IS NOT NULL AND CAST(url AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
          GROUP BY 1`,
         params,
+        req.signal,
       );
       for (const r of rows) {
         const u = String(r.url ?? "");
@@ -811,6 +813,7 @@ export async function executePerformanceAggregatesChunked(
          FROM logs WHERE (${whereSql}) AND asn IS NOT NULL AND CAST(asn AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
          GROUP BY 1`,
         params,
+        req.signal,
       );
       for (const r of rows) {
         const a = String(r.asn ?? "");
@@ -841,7 +844,7 @@ export async function executePerformanceAggregatesChunked(
 
     if (sections.has("ttl_dist")) {
       const { sql, params: ttlParams } = buildPerfTtlDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, ttlParams);
+      const rows = await client.query(sql, ttlParams, req.signal);
       for (const r of rows) {
         const b = String(r.bucket ?? "");
         const cnt = Number(r.count ?? 0);
@@ -879,6 +882,7 @@ export async function executePerformanceAggregatesChunked(
           SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) AS client_down_sum
         FROM base`,
         params,
+        req.signal,
       );
       const r = rows[0];
       if (r && Number(r.component_count ?? 0) > 0) {
@@ -892,7 +896,7 @@ export async function executePerformanceAggregatesChunked(
 
     if (sections.has("scatter") && scatterRows.length < SCATTER_SAMPLE_SIZE) {
       const { sql, params: sParams } = buildPerfScatterSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, sParams);
+      const rows = await client.query(sql, sParams, req.signal);
       for (const r of rows) {
         if (scatterRows.length >= SCATTER_SAMPLE_SIZE) break;
         scatterRows.push(r);
@@ -967,6 +971,7 @@ async function parsePerformanceRequest(req: Request, url: URL): Promise<Performa
     custom_filters: (body.custom_filters as FilterSpec | undefined) ?? null,
     sort_by: (body.sort_by as string | undefined) ?? url.searchParams.get("sort_by") ?? "p99",
     sections: Array.isArray(body.sections) ? (body.sections as PerformanceSectionName[]) : null,
+    signal: req.signal,
   };
 }
 

@@ -23,30 +23,6 @@ from backend.core.clickhouse import (
 )
 from backend.core.request_telemetry import force_flush
 from backend.utils.telemetry import flush_usage_log
-from scripts.backfill_high_scale import (
-    AggregateBatchAdapter,
-    ClickHouseBatchAdapter,
-    ClickHousePublication,
-    PostgresBatchManifestStore,
-    PostgresControlPlane,
-    RecoveryCapacityMeasurement,
-    backfill_main,
-    get_high_scale_service_registry,
-    main_origin,
-    main_performance,
-    main_security,
-    parse_capacity_json,
-    purge_cmcd_projections,
-    purge_origin_projections,
-    purge_rum_facts,
-    rebuild_cmcd_projections_from_fos,
-    rebuild_origin_projections_from_fos,
-    rebuild_performance_projections_from_fos,
-    rebuild_rum_facts_from_fos,
-    rebuild_security_projections_from_fos,
-    register_high_scale_services_from_environment,
-    run_backfill_cli,
-)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -128,40 +104,18 @@ def replay_main(argv: list[str] | None = None) -> int:
         if args.apply:
             flush_usage_log(args.service_id)
             if pg_connection.is_postgres():
-                pg_connection.get_pg_pool().close()
+                pg_connection.close_pg_pool()
 
 
 main = replay_main
 
 __all__ = [
-    "AggregateBatchAdapter",
-    "ClickHouseBatchAdapter",
     "ClickHouseClient",
-    "ClickHousePublication",
-    "PostgresBatchManifestStore",
-    "PostgresControlPlane",
-    "RecoveryCapacityMeasurement",
     "app_config",
-    "backfill_main",
-    "get_high_scale_service_registry",
     "main",
-    "main_origin",
-    "main_performance",
-    "main_security",
-    "parse_capacity_json",
     "parser",
-    "purge_cmcd_projections",
-    "purge_origin_projections",
-    "purge_rum_facts",
-    "rebuild_cmcd_projections_from_fos",
-    "rebuild_origin_projections_from_fos",
-    "rebuild_performance_projections_from_fos",
-    "rebuild_rum_facts_from_fos",
-    "rebuild_security_projections_from_fos",
-    "register_high_scale_services_from_environment",
     "replay_main",
     "run",
-    "run_backfill_cli",
 ]
 
 

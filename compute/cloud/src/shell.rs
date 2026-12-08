@@ -895,8 +895,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let result: Result<Response, AuthError> = (|| {
             let authenticated = request
                 .cookie("flp_session")
-                .and_then(|cookie| match auth.authenticate_session(&cookie, now) {
-                    Ok(pair) => Some(Ok(pair)),
+                .and_then(|cookie| match auth.authenticate_full(&cookie, now) {
+                    Ok(triple) => Some(Ok(triple)),
                     Err(AuthError::Unauthorized) => None,
                     Err(other) => Some(Err(other)),
                 })
@@ -904,17 +904,20 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             self.timings
                 .borrow_mut()
                 .push(("auth", auth_started.elapsed()));
-            let auth_epoch = authenticated.as_ref().map_or(0, |(_, epoch)| *epoch);
-            let user = authenticated.map(|(user, _)| user);
+            let auth_epoch = authenticated.as_ref().map_or(0, |(_, _, epoch)| *epoch);
+            let auth_settings = authenticated
+                .as_ref()
+                .map(|(_, settings, _)| settings.clone());
+            let user = authenticated.map(|(user, _, _)| user);
             let debug_calls_allowed = if request.header("x-debug-responses") == Some("1") {
-                user.as_ref().is_some_and(|user| {
-                    self.state.load().ok().is_some_and(|record| {
+                user.as_ref()
+                    .zip(auth_settings.as_ref())
+                    .is_some_and(|(user, settings)| {
                         auth::settings::allows_debug_role(
-                            &record.state.usage_logging.api_call_debug_visibility,
+                            &settings.api_call_debug_visibility,
                             user.role,
                         )
                     })
-                })
             } else {
                 false
             };
@@ -1182,8 +1185,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         }) {
                             Ok(mut upstream) => {
                                 upstream.head_only = request.method == "HEAD";
+                                let content_type =
+                                    if wanted("key").is_some_and(|key| key.ends_with(".bf")) {
+                                        "application/octet-stream"
+                                    } else {
+                                        "application/vnd.apache.parquet"
+                                    };
                                 Response::streamed(upstream)
-                                    .header("content-type", "application/vnd.apache.parquet")
+                                    .header("content-type", content_type)
                                     .header("cache-control", "private, max-age=31536000, immutable")
                                     .header("vary", "Cookie")
                             }
@@ -1376,6 +1385,17 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let Some(session) = request.cookie("flp_session") else {
             return Vec::new();
         };
+        if role == Role::AnalystNoPii {
+            let has_cdn = request
+                .cookie(auth::HOST_CDN_COOKIE_NAME)
+                .is_some_and(|v| !v.is_empty())
+                || request.cookie("flp_cdn").is_some_and(|v| !v.is_empty());
+            return if has_cdn {
+                vec![auth::clear_cdn_cookie(), auth::clear_host_cdn_cookie()]
+            } else {
+                Vec::new()
+            };
+        }
         let Some(cdn_key) = self
             .runtime
             .secret("cdn_key")
@@ -1940,7 +1960,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 } else {
                     auth.finish_login(&body.challenge_id, &body.credential, ip, now)?
                 };
-                Ok(signed_in_response(signed))
+                let mut resp = signed_in_response(signed);
+                if path == "/api/auth/register/verify" && request.cookie("flp_setup").is_some() {
+                    resp = resp.cookie(auth::clear_setup_cookie());
+                }
+                Ok(resp)
             }
             ("POST", "/api/auth/login/options") => {
                 let _: Empty = parse(request)?;
@@ -4904,5 +4928,61 @@ mod tests {
         assert_eq!(shell.handle(&logout_req(Some(valid_tok))).status, 200);
         assert_eq!(state.load().unwrap().state.auth_epoch, 1);
         assert_eq!(rt.put_calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn analyst_no_pii_does_not_receive_flp_cdn_and_clears_stale_cdn() {
+        let mut platform = platform(true);
+        platform.secrets.insert("cdn_key".into(), "c".repeat(48));
+        seed_bootstrap_service(&platform);
+        {
+            let mut records = platform.records.borrow_mut();
+            let sid = "fixtureService12345678";
+            let mut svc = records.remove("svc:fixtureService").expect("svc record");
+            svc.value["service_id"] = json!(sid);
+            records.insert(format!("svc:{sid}"), svc);
+            let install = records.get_mut("admin:install").expect("install record");
+            install.value["service_id"] = json!(sid);
+        }
+
+        let (analyst_state, analyst_cookie) = signed_bootstrap_state(Role::Analyst);
+        let analyst_shell = Shell::new(&platform, &analyst_state, &[]);
+        let res_analyst = analyst_shell.handle(&bootstrap_request(
+            "/api/ingest/events",
+            Some(&format!("flp_session={analyst_cookie}")),
+        ));
+        assert_eq!(res_analyst.status, 200);
+        assert!(res_analyst
+            .cookies()
+            .iter()
+            .any(|c| c.starts_with("flp_cdn=") && !c.starts_with("flp_cdn=;")));
+        assert!(res_analyst
+            .cookies()
+            .iter()
+            .any(|c| c.starts_with("__Host-flp_cdn=") && !c.starts_with("__Host-flp_cdn=;")));
+
+        let (state, cookie) = signed_bootstrap_state(Role::AnalystNoPii);
+        let shell = Shell::new(&platform, &state, &[]);
+
+        let res_clean = shell.handle(&bootstrap_request(
+            "/api/ingest/events",
+            Some(&format!("flp_session={cookie}")),
+        ));
+        assert_eq!(res_clean.status, 200);
+        assert!(res_clean.cookies().is_empty());
+
+        let res_stale = shell.handle(&bootstrap_request(
+            "/api/ingest/events",
+            Some(&format!("flp_session={cookie}; flp_cdn=stale-val")),
+        ));
+        assert_eq!(res_stale.status, 200);
+        assert!(res_stale
+            .cookies()
+            .iter()
+            .any(|c| c.starts_with("flp_cdn=;") && c.contains("Max-Age=0")));
+        assert!(res_stale
+            .cookies()
+            .iter()
+            .any(|c| c.starts_with("__Host-flp_cdn=;") && c.contains("Max-Age=0")));
     }
 }

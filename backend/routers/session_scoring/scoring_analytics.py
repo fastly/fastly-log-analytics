@@ -12,6 +12,7 @@ import threading
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
@@ -150,7 +151,11 @@ def _scoring_source(table: str, cols: set[str] | None = None) -> str:
         "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
         "FROM request_facts "
         "WHERE service_id = {service_id:String} "
-        "AND publication_state = 'visible'"
+        "AND publication_state = 'visible' "
+        "AND batch_id IN ("
+        "SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible'"
+        ")"
         ")"
     )
 
@@ -165,7 +170,7 @@ def _enforce_scoring_service_scope(request: Request | None, service_id: str) -> 
 _ANALYTICS_TTL_SEC = 20.0
 _analytics_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=1000, ttl_seconds=_ANALYTICS_TTL_SEC)
 _analytics_cache_lock = threading.Lock()
-_inflight: dict[tuple, threading.Lock] = {}
+_inflight: dict[tuple, list[Any]] = {}
 
 
 def _finalize_cached(value, *, is_cached: bool) -> object:
@@ -182,7 +187,12 @@ def _cached(key: tuple, producer):
         entry = _analytics_cache.get(key)
         if entry and (_time.monotonic() - entry[0]) < _ANALYTICS_TTL_SEC:
             return _finalize_cached(entry[1], is_cached=True)
-        key_lock = _inflight.setdefault(key, threading.Lock())
+        slot = _inflight.get(key)
+        if slot is None:
+            slot = [threading.Lock(), 0]
+            _inflight[key] = slot
+        slot[1] += 1
+        key_lock = slot[0]
     with key_lock:
         try:
             with _analytics_cache_lock:
@@ -212,7 +222,9 @@ def _cached(key: tuple, producer):
             return _finalize_cached(stored, is_cached=False)
         finally:
             with _analytics_cache_lock:
-                _inflight.pop(key, None)
+                slot[1] -= 1
+                if slot[1] <= 0:
+                    _inflight.pop(key, None)
 
 
 def _bust_analytics_cache(service_id: str | None = None) -> None:
@@ -772,9 +784,19 @@ def scoring_analytics_composite(
     if not _is_analyst_request(request):
         tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
         tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
+
+    def _run_task(fn):
+        from backend.core.metadata import pg_pool
+
+        ctx = contextvars.copy_context()
+        try:
+            return ctx.run(fn)
+        finally:
+            pg_pool.release_thread_connection()
+
     result: dict = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = {k: pool.submit(contextvars.copy_context().run, fn) for k, fn in tasks.items()}
+        futs = {k: pool.submit(_run_task, fn) for k, fn in tasks.items()}
         for k, fut in futs.items():
             result[k] = fut.result()
     return result
@@ -987,6 +1009,8 @@ def scoring_health(
     )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
 
+    is_analyst = _is_analyst_request(request)
+
     def _produce() -> dict:
         row = _health_snapshot_row(service_id, src, ts_pred, has_rtt, has_exec)
         total, scored = int(row.get("total_edge_rows") or 0), int(row.get("scored_rows") or 0)
@@ -1021,10 +1045,10 @@ def scoring_health(
                 "is_stale": l2_evaluated >= 100 and l2_high_pct > 25.0,
                 "threshold_pct": 25.0,
             },
-            "l2_enforce": None if _is_analyst_request(request) else l2_enforce_readiness_block(service_id),
+            "l2_enforce": None if is_analyst else l2_enforce_readiness_block(service_id),
         }
 
-    return _cached(("scoring-health", service_id, since_hours, win_disc), _produce)
+    return _cached(("scoring-health", service_id, since_hours, win_disc, is_analyst), _produce)
 
 
 @router.get(
@@ -1062,7 +1086,7 @@ def scoring_evaluation(
                 "n_neutral": n_neutral,
                 "matrix_version": matrix_version,
                 "error": "Trained matrix is missing (no local compute/scorer/matrix_<service_id>.json "
-                "and no FOS copy). Run Retrain Matrix from the Session Scoring page (POST /api/session-scoring/retrain) to produce one.",
+                "and no FOS copy). Run Retrain Matrix from the Session Scoring page (POST /api/services/{service_id}/scoring/retrain) to produce one.",
             }
         label_rows = _labels.list_labels(service_id)
         labeled_sessions = _reconstruct_labeled_sessions(service_id, label_rows)
@@ -1169,6 +1193,8 @@ def scoring_threshold_preview(
         request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     threshold_int = int(threshold)
+
+    is_analyst = _is_analyst_request(request)
 
     def _produce() -> dict:
         sid_to_label = {row["sid"]: row["label"] for row in _labels.list_labels(service_id) if row.get("sid")}

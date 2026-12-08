@@ -279,7 +279,7 @@ export function useSyncStatus(opts?: { enabled?: boolean }) {
 }
 
 export function useLastSync() {
-  const activeServiceId = useServiceStore((s) => s.activeServiceId)
+  const activeServiceId = useEffectiveServiceId() ?? null
   const isAnalyst = useIsAnalyst()
   const bootstrapPending = useBootstrapPending()
   const ready = useSeededReady(activeServiceId, LAST_SYNC_SEED_KEYS)

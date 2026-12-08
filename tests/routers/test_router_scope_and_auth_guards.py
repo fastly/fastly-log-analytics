@@ -1036,3 +1036,347 @@ def test_rum_waterfall_and_request_log_enforce_analyst_window_clamping(monkeypat
         assert r_rl_omitted.status_code == 200
         assert executed[0][1]["start"] == win_start
         assert executed[0][1]["end"] == win_end
+
+
+@pytest.mark.security_regression
+def test_dashboard_bubbleup_clamps_explicit_epoch_and_default_baseline_windows(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.routers import dashboard as dashboard_router
+    from backend.utils.remote_access import TimeBounds
+
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    tb = TimeBounds(start=win_start, end=win_end)
+    session = SimpleNamespace(
+        role="analyst_masked",
+        pii_policy={"mask_ips": True},
+        service_ids=["svc-a"],
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+    )
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeChClient:
+        def execute(self, sql, params=None):
+            executed.append((sql, dict(params or {})))
+            return [{"sel_total": 0, "base_total": 0}]
+
+    hs_svc = SimpleNamespace(service_id="svc-a", client=_FakeChClient())
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+
+    app = FastAPI()
+    app.include_router(dashboard_router.router)
+    source = {"service_id": "svc-a", "name": "svc-a"}
+
+    def _override_ctx() -> RequestContext:
+        return RequestContext(
+            service_id="svc-a",
+            source=source,
+            telemetry=SimpleNamespace(),
+            analyst_session=session,
+            time_bounds=tb,
+        )
+
+    app.dependency_overrides[build_request_context] = _override_ctx
+
+    with TestClient(app) as client:
+        # (a) Explicit out-of-window ISO & epoch-int baseline -> 400 time_range_empty before any ClickHouse query.
+        for bad_base in (
+            {"baseline_start_time": "2026-12-08T08:00:00Z", "baseline_end_time": "2026-12-08T09:00:00Z"},
+            {"baseline_start_time": 1_765_180_800, "baseline_end_time": 1_765_184_400},
+        ):
+            r_oob = client.post(
+                "/api/dashboard/bubbleup",
+                json={
+                    "service_id": "svc-a",
+                    "start_time": "2026-12-08T10:30:00Z",
+                    "end_time": "2026-12-08T11:30:00Z",
+                    **bad_base,
+                },
+            )
+            assert r_oob.status_code == 400
+            assert r_oob.json()["detail"]["time_range_empty"] is True
+            assert executed == []
+
+        # (b) Partial-overlap explicit baseline clamps base_start to win_start.
+        r_partial = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T11:00:00Z",
+                "end_time": "2026-12-08T12:00:00Z",
+                "baseline_start_time": "2026-12-08T09:30:00Z",
+                "baseline_end_time": "2026-12-08T10:45:00Z",
+            },
+        )
+        assert r_partial.status_code == 200
+        assert len(executed) == 1
+        assert executed[0][1]["base_start"] == win_start
+        assert executed[0][1]["base_end"] == datetime(2026, 12, 8, 10, 45, 0, tzinfo=UTC)
+
+        # (c) Omitted baseline with [10:30Z, 11:00Z] clamps default [10:00Z, 10:30Z].
+        executed.clear()
+        r_default_ok = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T10:30:00Z",
+                "end_time": "2026-12-08T11:00:00Z",
+            },
+        )
+        assert r_default_ok.status_code == 200
+        assert executed[0][1]["base_start"] == win_start
+        assert executed[0][1]["base_end"] == datetime(2026, 12, 8, 10, 30, 0, tzinfo=UTC)
+
+        # (d) Omitted baseline when sel_start == win_start ([10:00Z, 11:00Z]) -> 400 time_range_empty before ClickHouse.
+        executed.clear()
+        r_default_oob = client.post(
+            "/api/dashboard/bubbleup",
+            json={
+                "service_id": "svc-a",
+                "start_time": "2026-12-08T10:00:00Z",
+                "end_time": "2026-12-08T11:00:00Z",
+            },
+        )
+        assert r_default_oob.status_code == 400
+        assert r_default_oob.json()["detail"]["time_range_empty"] is True
+        assert executed == []
+
+
+@pytest.mark.security_regression
+def test_insights_patterns_clamps_baseline_rejects_nonfinite_and_scrubs_ipv6(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic import ValidationError
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.repositories.patterns import PatternsRequest
+    from backend.routers import insights as insights_router
+    from backend.utils.remote_access import TimeBounds
+
+    win_start = datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC)
+    win_end = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    tb = TimeBounds(start=win_start, end=win_end)
+    session = SimpleNamespace(
+        role="analyst_masked",
+        pii_policy={"mask_ips": True},
+        service_ids=["svc-a"],
+        query_start_time=win_start.isoformat(),
+        query_end_time=win_end.isoformat(),
+        query_window_hours=None,
+    )
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeChClient:
+        def execute(self, sql, params=None):
+            executed.append((sql, dict(params or {})))
+            if "count(" in sql.lower() and "groupArraySample" in sql:
+                return [
+                    {
+                        "url": "/users/2001:db8::1/profile",
+                        "sample_req_ids": ["rid-1"],
+                        "sample_timestamps": [int(win_start.timestamp()) + 60],
+                        "w_count": 10,
+                        "b_count": 0,
+                    }
+                ]
+            return []
+
+    hs_svc = SimpleNamespace(service_id="svc-a", client=_FakeChClient())
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+    monkeypatch.setattr("backend.high_scale.insights.evaluator._use_materialized_cf", lambda _client: False)
+    monkeypatch.setattr("backend.routers.insights.record_insights_request", lambda _sid: None)
+
+    app = FastAPI()
+    app.include_router(insights_router.router)
+
+    def _override_ctx() -> RequestContext:
+        return RequestContext(
+            service_id="svc-a",
+            source={"service_id": "svc-a", "name": "svc-a"},
+            telemetry=SimpleNamespace(),
+            analyst_session=session,
+            time_bounds=tb,
+        )
+
+    app.dependency_overrides[build_request_context] = _override_ctx
+
+    with TestClient(app) as client:
+        with pytest.raises(ValidationError):
+            PatternsRequest(service_id="svc-a", window_size_hrs=float("nan"), baseline_hours=1.0)
+        for bad_hrs in (1e20, -1.0, "nan", "inf"):
+            r_bad = client.post(
+                "/api/insights/patterns",
+                json={"service_id": "svc-a", "window_size_hrs": bad_hrs, "baseline_hours": 1.0},
+            )
+            assert r_bad.status_code == 422
+            assert executed == []
+
+        r_ok = client.post(
+            "/api/insights/patterns",
+            json={"service_id": "svc-a", "window_size_hrs": 1.0, "baseline_hours": 8760.0},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert len(executed) >= 1
+        params = executed[0][1]
+        assert params["baseline_start"] >= win_start
+        clusters = r_ok.json()["clusters"]
+        assert clusters
+        assert "2001:db8::1" not in clusters[0]["sample_urls"][0]
+
+
+@pytest.mark.security_regression
+def test_rum_analytics_scrubs_ips_and_isolates_subminute_analyst_cache(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.routers.rum import analytics as rum_analytics_mod
+    from backend.utils.remote_access import TimeBounds
+
+    rum_analytics_mod._analytics_cache.clear()
+    ch_calls: list[tuple[str, str]] = []
+    unmasked_sample = {
+        "no_data": False,
+        "beacon_count": 2,
+        "worst_pages": [
+            {
+                "path": "/checkout?ip=198.51.100.9&v6=2001:db8:1:2::9",
+                "views": 2,
+                "avg_load_time": 120.0,
+                "lcp_p75": 1.5,
+                "cls_p75": 0.02,
+                "error_rate": 0.0,
+            }
+        ],
+        "errors": [
+            {
+                "message": "Timeout to 203.0.113.7",
+                "file": "/js/2001:db8::42/app.js",
+                "line": 1,
+                "col": 1,
+                "count": 1,
+            }
+        ],
+        "slowest_urls": [
+            {
+                "url": "https://cdn.example/x?client=192.0.2.5",
+                "requests": 2,
+                "avg": 100.0,
+                "p50": 95.0,
+                "p95": 110.0,
+                "p99": 115.0,
+            }
+        ],
+    }
+
+    def _fake_hs_rum_analytics(_svc, s_time, e_time, _filters):
+        ch_calls.append((s_time, e_time))
+        return {
+            **unmasked_sample,
+            "worst_pages": [dict(x) for x in unmasked_sample["worst_pages"]],
+            "errors": [dict(x) for x in unmasked_sample["errors"]],
+            "slowest_urls": [dict(x) for x in unmasked_sample["slowest_urls"]],
+        }
+
+    hs_svc = SimpleNamespace(client=object(), watermark="wm1")
+    monkeypatch.setattr("backend.high_scale.rum.rum_analytics", _fake_hs_rum_analytics)
+    monkeypatch.setattr("backend.high_scale.rum.parse_rum_filters", lambda _f: {})
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: hs_svc),
+    )
+
+    state = {"ctx": None}
+    app = FastAPI()
+    app.include_router(rum_analytics_mod.rum_analytics_router)
+    app.dependency_overrides[build_request_context] = lambda: state["ctx"]
+
+    with TestClient(app) as client:
+        # 1. Admin populates minute-bucketed cache covering 10:00:00..10:01:59
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=None,
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 59, tzinfo=UTC),
+            ),
+        )
+        r_admin = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_admin.status_code == 200
+        assert "198.51.100.9" in r_admin.text
+
+        # 2. Sub-minute masked analyst must NOT hit admin cache and must receive scrubbed text
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=SimpleNamespace(
+                role="analyst_masked",
+                pii_policy=None,
+                service_ids=["svc-rum"],
+                query_start_time="2026-12-08T10:00:30Z",
+                query_end_time="2026-12-08T10:01:15Z",
+                query_window_hours=None,
+            ),
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 30, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 15, tzinfo=UTC),
+            ),
+        )
+        r_analyst = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_analyst.status_code == 200
+        assert len(ch_calls) == 2
+        assert "198.51.100.9" not in r_analyst.text
+        assert "2001:db8:1:2::9" not in r_analyst.text
+        assert "2001:db8::42" not in r_analyst.text
+        assert "203.0.113.7" not in r_analyst.text
+        assert "192.0.2.5" not in r_analyst.text
+        assert "198.51.100.xxx" in r_analyst.text
+        assert "2001:db8:1::" in r_analyst.text
+
+        # 3. Cached unmasked entry stays intact on unmasked repeat read
+        state["ctx"] = RequestContext(
+            service_id="svc-rum",
+            source={"service_id": "svc-rum", "name": "svc-rum"},
+            telemetry=SimpleNamespace(),
+            analyst_session=None,
+            time_bounds=TimeBounds(
+                start=datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 8, 10, 1, 59, tzinfo=UTC),
+            ),
+        )
+        r_admin_again = client.get(
+            "/svc-rum/rum/analytics",
+            params={"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:01:59Z"},
+        )
+        assert r_admin_again.status_code == 200
+        assert "198.51.100.9" in r_admin_again.text
+        assert len(ch_calls) == 2

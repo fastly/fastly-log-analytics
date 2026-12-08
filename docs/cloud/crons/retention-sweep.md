@@ -20,8 +20,8 @@ These follow v3. Each install sets them in the provisioning wizard (Storage step
 | `delete_after` | on | bool | Auto-Delete Raw Logs |
 | `log_retention_days` | 30 | 0–3650, 0 = forever | Request Log Retention |
 | `rum_retention_days` | 30 | 0–3650, 0 = forever | RUM Telemetry Retention |
-| `log_period` | 60 s | 1–3600 s | Log Period |
-| `rum_log_period` | 300 s | 1–3600 s | RUM Log Period |
+| `log_period` | 60 s | 60–3600 s | Log Period |
+| `rum_log_period` | 300 s | 60–3600 s | RUM Log Period |
 
 The UI offers v3's choices: 1, 3, 7, 14, 30, 90, 180 or 365 days, or Forever.
 - `Provision` (`admin/model.rs:342-353`) accepts the three retention fields and rejects retention above 3,650 days.

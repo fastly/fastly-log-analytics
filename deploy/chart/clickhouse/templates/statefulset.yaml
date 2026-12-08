@@ -171,7 +171,8 @@ spec:
           name: {{ include "clickhouse.fullname" $ }}-config
       {{- if not $.Values.persistence.enabled }}
       - name: data
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: {{ $.Values.persistence.size | default "10Gi" }}
       {{- end }}
   {{- if $.Values.persistence.enabled }}
   volumeClaimTemplates:

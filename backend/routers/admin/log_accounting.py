@@ -22,7 +22,7 @@ from backend.models.admin import (
 )
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.bounded_cache import SWRTTLCache
-from backend.utils.date_utils import floor_utc_hour
+from backend.utils.date_utils import floor_utc_hour, parse_iso_utc
 from backend.utils.router_utils import raise_internal
 
 from ._router import router
@@ -169,10 +169,12 @@ def _clickhouse_row_counts_per_bucket(
     def _load() -> dict[str, int] | None:
         try:
             from backend.core.clickhouse import get_clickhouse_client
+            from backend.high_scale._common import visible_publication_fence_sql
 
             client = get_clickhouse_client()
             if client is None:
                 return None
+            fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
             trunc_fn = "toStartOfHour" if by == "hour" else "toStartOfDay"
             fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
             sql = (
@@ -180,6 +182,7 @@ def _clickhouse_row_counts_per_bucket(
                 "count() AS n "
                 "FROM request_facts "
                 "WHERE service_id = {service_id:String} "
+                f"  AND {fence} "
                 "  AND req_start_time >= {start:DateTime64(3, 'UTC')} "
                 "  AND req_start_time < {end:DateTime64(3, 'UTC')} "
                 "GROUP BY bucket"
@@ -449,8 +452,8 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
             run_start = None
 
     catchup: dict[str, Any] | None
-    if latest_ingest_str:
-        latest_dt = datetime.fromisoformat(latest_ingest_str.replace(" ", "T")).replace(tzinfo=UTC)
+    latest_dt = parse_iso_utc(latest_ingest_str) if latest_ingest_str else None
+    if latest_dt is not None:
         lag_seconds = max(0, int((datetime.now(UTC) - latest_dt).total_seconds()))
         if lag_seconds <= 300:
             status_str = "caught_up"

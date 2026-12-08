@@ -96,8 +96,17 @@ def dashboard_bubbleup(
     req: BubbleUpRequest,
     ctx: RequestContext = Depends(build_request_context),
 ):
-    start_time, end_time = ctx.clamp(req.start_time, req.end_time)
-    high_scale_service = require_high_scale(ctx)
     from backend.high_scale import bubbleup as hs_bubbleup
 
-    return hs_bubbleup.bubbleup(high_scale_service, req, ctx, start_time, end_time)
+    start_time, end_time = ctx.resolve_window(req)
+    _, _, base_start, base_end = hs_bubbleup.resolve_baseline_bounds(req, ctx, start_time, end_time)
+    high_scale_service = require_high_scale(ctx)
+    return hs_bubbleup.bubbleup(
+        high_scale_service,
+        req,
+        ctx,
+        start_time,
+        end_time,
+        baseline_start_time=base_start,
+        baseline_end_time=base_end,
+    )

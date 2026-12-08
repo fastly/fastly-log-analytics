@@ -43,7 +43,7 @@ Do not expose receiver ports publicly or to analysts.
 | Component | Port / Purpose | Storage |
 |---|---|---|
 | Prometheus | `9090`, query API and OTLP metrics (`observability/prometheus.yml`) | `prometheus-data` |
-| Tempo | `4318`, OTLP HTTP (`deploy/chart/fastly-log-analytics/files/observability/tempo.yml`) | `tempo-data` |
+| Tempo | `4318` (OTLP HTTP), `3200` (internal HTTP query API) ([tempo.yml](../../deploy/chart/fastly-log-analytics/files/observability/tempo.yml)) | `tempo-data` |
 | Grafana | `3000`, pre-provisioned dashboards | ephemeral unless mounted |
 
 These internal APIs have no application RBAC of their own: loopback and
@@ -53,8 +53,8 @@ the Prometheus/Tempo volumes and avoid enabling on undersized hosts.
 ## Verify actual delivery
 
 The backend runtime image includes the public helper. Run **both** commands
-inside that container so they use its real deployed SDK/environment and its
-private loopback query origins:
+inside that container so they use its real deployed SDK/environment and the
+private service query origins:
 
 ```sh
 PROBE_ID="$(python3 -c 'from uuid import uuid4; print(uuid4())')"
@@ -62,7 +62,7 @@ docker compose exec -T backend python -m scripts.dev.verify_observability emit \
   --probe-id "$PROBE_ID" --output "/tmp/$PROBE_ID-receipt.json"
 docker compose exec -T backend python -m scripts.dev.verify_observability verify \
   --receipt "/tmp/$PROBE_ID-receipt.json" \
-  --prometheus-url http://127.0.0.1:9090 --tempo-url http://127.0.0.1:3200 \
+  --prometheus-url http://prometheus:9090 --tempo-url http://tempo:3200 \
   --output "/tmp/$PROBE_ID-verified.json" --timeout-seconds 90
 ```
 
@@ -95,13 +95,13 @@ extra diagnostic SDK process:
 ```sh
 python -m scripts.dev.verify_observability verify-request \
   --receipt <owner-only-request-receipt.json> \
-  --prometheus-url http://127.0.0.1:9090 --tempo-url http://127.0.0.1:3200 \
+  --prometheus-url http://prometheus:9090 --tempo-url http://tempo:3200 \
   --output <new-owner-only-result.json> --timeout-seconds 90
 ```
 
-Run verification in the backend container, copying in the receipt securely.
-For High-Scale use the private service origins `http://prometheus:9090` and
-`http://tempo:3200`. Normal HTTP proof covers that request, not all endpoints,
+Run verification in the backend container (`http://prometheus:9090` and
+`http://tempo:3200` resolve in both Docker Compose and Kubernetes), copying in
+the receipt securely. Normal HTTP proof covers that request, not all endpoints,
 worker instrumentation, historical completeness, page performance or off-host
 durability.
 
@@ -133,8 +133,8 @@ The minimal option configures the backend and enabled executable High-Scale
 subchart workloads with explicit direct-OTLP signal paths. It rejects
 conflicting explicit exporter/endpoints. Receiver pods use the existing default
 500m CPU / 512 MiB limits, a 384 MiB heap target, non-root/read-only containers,
-24-hour retention, and separate ReadWriteOnce PVCs (Prometheus `1Gi`, Tempo
-`2Gi`). Storage sizes/class are operator values under
+24-hour retention, and separate ReadWriteOnce PVCs (Prometheus `6Gi`, Tempo
+`6Gi` by default). Storage sizes/class are operator values under
 `global.privateObservability`; a working default or explicit StorageClass is
 required. Prometheus retains at most 512 MB of TSDB blocks; PVC capacity still
 needs head/WAL overhead. PVCs are not off-host durability guarantees.

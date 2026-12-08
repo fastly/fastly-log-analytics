@@ -159,6 +159,7 @@ class HighScaleWorkerLoop:
         ]
         | None = None,
         refresh_interval_seconds: float = 30.0,
+        close_callbacks: tuple[Callable[[], Any], ...] = (),
     ) -> None:
         if coordinators is not None:
             resolved_coordinators = coordinators
@@ -206,6 +207,7 @@ class HighScaleWorkerLoop:
         self._refresh_fn = refresh_fn
         self._refresh_interval_seconds = max(0.0, float(refresh_interval_seconds))
         self._last_refresh = time.monotonic()
+        self._close_callbacks = close_callbacks
         pair_list = tuple((service_id, domain) for service_id in resolved_service_ids for domain in domains)
         self._selector = FairPageSelector(
             pair_list,
@@ -433,17 +435,27 @@ class HighScaleWorkerLoop:
         if max_iterations is not None and max_iterations < 0:
             raise ValueError("max_iterations must be non-negative")
         iterations = 0
-        while not self._stop_event.is_set():
-            results = self.run_once()
-            iterations += 1
-            if max_iterations is not None and iterations >= max_iterations:
-                self.wait_for_deletion_sweep()
-                return
-            if self._interval_seconds > 0 and not self._has_full_page(results):
-                self._sleeper(random.uniform(0.5, 1.0) * self._interval_seconds)
+        try:
+            while not self._stop_event.is_set():
+                results = self.run_once()
+                iterations += 1
+                if max_iterations is not None and iterations >= max_iterations:
+                    self.wait_for_deletion_sweep()
+                    return
+                if self._interval_seconds > 0 and not self._has_full_page(results):
+                    self._sleeper(random.uniform(0.5, 1.0) * self._interval_seconds)
+        finally:
+            self.close()
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def close(self) -> None:
+        for cb in self._close_callbacks:
+            try:
+                cb()
+            except Exception:
+                _worker_logger.debug("high-scale worker close callback failed", exc_info=True)
 
 
 def _credential_signature(cfg: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
@@ -680,6 +692,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
         publication_retry_limit=publication_retry_limit,
         refresh_fn=_refresh_bindings,
         refresh_interval_seconds=refresh_interval_seconds,
+        close_callbacks=(clickhouse.close,),
     )
 
 
@@ -701,8 +714,9 @@ def _main() -> int:
         try:
             from prometheus_client import start_http_server
 
-            logging.info("Starting Prometheus metrics server on port 8000")
-            start_http_server(8000)
+            metrics_host = os.getenv("HIGH_SCALE_METRICS_HOST", "127.0.0.1")
+            logging.info("Starting Prometheus metrics server on %s:8000", metrics_host)
+            start_http_server(8000, addr=metrics_host)
         except Exception as e:
             logging.warning(f"Failed to start prometheus_client: {e}")
     parser = ArgumentParser(description="Run the bounded high-scale source worker")

@@ -5,17 +5,17 @@ Detailed reference for every feature in the app. The [README](../README.md) has 
 ## Ingestion & Storage
 
 ### Two editions: High-Scale and Cloud
-- **High-Scale edition (Kubernetes / Docker):** Logs are ingested by stateless workers (`python -m backend.high_scale.worker`), archived as checksum-verified Parquet batches in Fastly Object Storage (`s3://{bucket}/{prefix}/archive/`), and served from **ClickHouse** MergeTree tables and projections (`request_facts`, `rum_vitals`, `rum_errors`, `performance_minute_dimensions` with mergeable latency sketches) coordinated by **PostgreSQL 16** (`METADATA_DSN`). Multiple readers and workers operate concurrently without locking each other out, scaling from a single-worker laptop Docker Compose stack (~2–4 GiB RAM) to multi-pod Kubernetes clusters. Bursts up to 1,000,000 RPS were measured on the documented benchmark topology; re-measure for your deployment.
+- **High-Scale edition (Kubernetes / Docker):** Logs are ingested by stateless workers (`python -m backend.high_scale.worker`), archived as checksum-verified Parquet batches in Fastly Object Storage (`s3://{bucket}/high-scale/archive/`, `HIGH_SCALE_ARCHIVE_PREFIX`), and served from **ClickHouse** MergeTree tables and projections (`request_facts`, `rum_vitals_facts`, `rum_error_facts`, `performance_minute_dimensions` with mergeable latency sketches) coordinated by **PostgreSQL 16** (`METADATA_DSN`). Multiple readers and workers operate concurrently without locking each other out, scaling from a single-worker laptop Docker Compose stack (~2–4 GiB RAM) to multi-pod Kubernetes clusters. Bursts up to 1,000,000 RPS were measured on the documented benchmark topology; re-measure for your deployment.
 - **Cloud edition (`compute/cloud/`):** Runs 100% on Fastly infrastructure with no ClickHouse or PostgreSQL. A Fastly VCL front service (`flp-front`) terminates HTTPS, caches static assets and signed FOS Parquet objects, and drives a 30 s per-POP health-check heartbeat (`/_tick`, `/_flush`, shield-cached with Compute sleep TTL up to 60 s when idle); stateless Rust/Wasm Compute services (`flp` shell + `flp-worker`) convert raw logs into Parquet windows and v3 rollup summaries/bundles on the service's `log_period` cadence; the browser executes analytics via a JS rollup engine and **DuckDB-WASM**. See [docs/ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### Crash-safe batched ingestion
-Raw `.gz` / `.zst` log files are discovered, claimed under fenced owner epochs in PostgreSQL (`high_scale_source_ledger`), decoded in memory, written as merged canonical Parquet archives to FOS, and published into ClickHouse through a strict `pending` → `visible` publication gate (`high_scale_publication_batches`). Readers query only `visible` batches, so an interrupted worker or row-count mismatch never exposes partial or duplicate data. Automated ledger sweeps (`ledger_sweep`, `ledger_rum_sweep`) recover expired claims on restart or worker failover.
+Raw `.gz` / `.zst` log files are discovered, claimed under fenced owner epochs in PostgreSQL (`high_scale_source_objects`, `high_scale_publication_manifests`), decoded in memory, written as merged canonical Parquet archives to FOS, and published into ClickHouse through a strict `pending` → `visible` publication gate (`high_scale_batch_publications`). Readers query only `visible` batches, so an interrupted worker or row-count mismatch never exposes partial or duplicate data. Automated ledger sweeps (`ledger_sweep`, `ledger_rum_sweep`) recover expired claims on restart or worker failover.
 
 ### Schema evolution
 JSON log fields are mapped to typed schema columns and custom field maps. New fields are absorbed seamlessly; missing fields default cleanly. Invalid or corrupt log lines are isolated into `quarantine_evidence` and surfaced in the admin UI rather than failing the batch.
 
 ### Automated retention & archive maintenance
-Expired ClickHouse partitions, FOS archive batches, and raw log objects are cleaned up on an hourly schedule (`expire`), while operational metadata tables (`cron_runs`, `usage_log`, `ingested_files`, `slow_queries`) are pruned daily (`metadata_cleanup`).
+Expired ClickHouse partitions are pruned natively by MergeTree TTLs and expired FOS archive batches are swept by the stateless worker (`HighScaleArchiveExpirer`), while operational metadata tables (`cron_runs`, `usage_log`, `ingested_files`, `slow_queries`) are pruned daily (`metadata_cleanup`).
 
 ### Log cleanup (optional)
 After raw log objects are archived to FOS Parquet and published to ClickHouse, the original `.gz` / `.zst` raw log files can be removed from the bucket automatically to keep storage costs down.
@@ -105,10 +105,10 @@ See [SECURITY.md](../SECURITY.md#live-dashboard-sharing--trust-model) for the tr
 Dedicated page for managing the ingestion pipeline, reviewing discovery / archive / publication history, and updating log settings (including automated log format alignment when you change field selections).
 
 ### Cron run history
-Every scheduled job (`log_discovery`, `expire`, `full_sync`, `gap_heal`, `ledger_sweep`, etc.) writes a row to `cron_runs` with start/end timestamps, status, and counters. Surfaced under the **Cron Runs** tab on the Log Management page.
+Every scheduled job (`log_discovery`, `full_sync`, `gap_heal`, `ledger_sweep`, `dr_state_sync`, etc.) writes a row to `cron_runs` with start/end timestamps, status, and counters. Surfaced under the **Cron Runs** tab on the Log Management page.
 
 ### Automated scheduling & worker ingestion
-Discovery, retention expiration, ledger sweeps, and metadata maintenance run in the background via an in-process APScheduler alongside the stateless ingest worker (`python -m backend.high_scale.worker`). No crontab setup required. Jobs are added and removed per service automatically when you provision or tear down.
+Discovery, ledger sweeps, and metadata maintenance run in the background via an in-process APScheduler alongside the stateless ingest worker (`python -m backend.high_scale.worker`, which also sweeps expired archive objects continuously). No crontab setup required. Jobs are added and removed per service automatically when you provision or tear down.
 
 ### Health probe
 `GET /api/health` is a cheap liveness check. `GET /api/health?deep=1` checks ClickHouse connectivity and per-service ingest state (`ingested_files` / `cron_runs` for `log_discovery` / `ledger_sweep`), returning `503` when ClickHouse is unreachable or a service is in an error state (stale ingest marks `status: "stale"` without returning `503`). Safe to wire into a load balancer.
@@ -178,12 +178,12 @@ Real User Monitoring (RUM) captures fine-grained, client-side metrics and Core W
 
 ### Beacon Ingestion & Processing
 * **Server-Side / Edge Receiver (`/rum-beacon`):** Fastly VCL validates and extracts client-side JSON beacons (navigation timings, web vitals, errors, resource timings, browser/device info) and streams them via Fastly Object Storage logging to `raw/rum/`.
-* **Ingestion & Storage:** **High-Scale** claims `raw/rum/` objects via `rum_discovery` + `HighScaleWorker`, archives to FOS Parquet, and publishes to ClickHouse (`rum_vitals`, `rum_errors`) with `ledger_rum_sweep` crash recovery. **Cloud Serverless** converts `raw/rum/` via Compute `/_tick` `rum_ingest` (with `rum_grace_s = 12` and zero 120 s settle holdback) into `client_vitals` and `client_errors` Parquet + `rum_summary_bundle`, queried in-browser via JS rollups and DuckDB-WASM. See [docs/pages/rum.md](pages/rum.md) and [docs/pages/admin/rum.md](pages/admin/rum.md).
+* **Ingestion & Storage:** **High-Scale** claims `raw/rum/` objects via `rum_discovery` + `HighScaleWorker`, archives to FOS Parquet, and publishes to ClickHouse (`rum_vitals_facts`, `rum_error_facts`) with `ledger_rum_sweep` crash recovery. **Cloud Serverless** converts `raw/rum/` via Compute `/_tick` `rum_ingest` (with `rum_grace_s = 12` and zero 120 s settle holdback) into `client_vitals` and `client_errors` Parquet + `rum_summary_bundle`, queried in-browser via JS rollups and DuckDB-WASM. See [docs/pages/rum.md](pages/rum.md) and [docs/pages/admin/rum.md](pages/admin/rum.md).
 
 ## Assets Shield (Static Asset Delivery Analytics)
 
 ### Integrated Caching Dashboards
-Assets Shield aggregates and visualizes CDN performance, cache efficiency, and payload delivery statistics across all static files (images, scripts, stylesheets, fonts, documents, etc.) — **delivered as a built-in tab within the Service Summary executive view**.
+Assets Shield aggregates and visualizes CDN performance, cache efficiency, and payload delivery statistics across all static files (images, scripts, stylesheets, fonts, documents, etc.) — available both on its dedicated [`/assets-shield`](pages/assets-shield.md) route and as a built-in tab within the Service Summary executive view (`/fastly-value`).
 * **Granular Cache Status Mapping:** Plots hit/miss/revalidation/bypass ratios across all custom Fastly cache statuses (HIT, MISS, HIT-STALE, REVALIDATED, PASS, BYPASS), color-coded to provide a fast breakdown of edge routing.
 * **Distinct Documents Category:** Categorizes and filters PDFs, office file formats, and compressed zip/tar archives separately from traditional media to track corporate asset usage.
 * **Preserving Context Links:** Every table row (e.g. specific asset URLs, file types, user-agents) is equipped with interactive filter links. Clicking a link opens a pre-filtered dashboard or query editor in a new window, preserving the operator's active analytics session.

@@ -548,6 +548,13 @@ async function executeIdentityTransition(
   resetUsageSettingsCache();
   resetComputeBillingCache();
   clearServiceStatsCache();
+  import("@/stores/filterStore")
+    .then(({ useDebugStore }) => {
+      const store = useDebugStore.getState();
+      store.clearQueries();
+      store.clearApiCalls();
+    })
+    .catch(() => {});
   updateDashboardCacheIdentity(target.identity, {
     syncStorage: target.syncStorage,
   });
@@ -561,6 +568,19 @@ async function executeIdentityTransition(
   );
   if (failed) {
     throw failed.reason;
+  }
+  if (target.kind === "clear") {
+    try {
+      const [{ useServiceStore, useSessionRoleStore, useDebugStore }, { setActiveServiceCookie }] =
+        await Promise.all([import("@/stores/filterStore"), import("@/lib/utils")]);
+      useSessionRoleStore.getState().setRole("analyst_masked");
+      useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false });
+      useServiceStore.persist.clearStorage();
+      useDebugStore.setState({ enabled: false, apiCallsEnabled: false, queries: [], apiCalls: [] });
+      useDebugStore.persist.clearStorage();
+      setActiveServiceCookie(null);
+    } catch {
+    }
   }
   appliedTabIdentity = target.kind === "clear" ? null : target.identity;
   if (target.kind === "set" && target.syncStorage && target.identity !== null
@@ -846,6 +866,4 @@ export function searchFieldValuesInWorker(
   });
 }
 
-export const queryFieldValues = searchFieldValues;
-export const getFieldValues = searchFieldValues;
 export { clearRequestLogCaches, getStoreStats } from "./sources";

@@ -221,11 +221,9 @@ def _snapshot_pool_token() -> Any:
     from backend.core.metadata import pg_pool
 
     pool_obj = getattr(pg_pool, "_pool", None)
-    sqlite_obj = getattr(pg_pool, "_sqlite_shim_conn", None)
     return (
         id(pg_pool),
         id(pool_obj) if pool_obj is not None else None,
-        id(sqlite_obj) if sqlite_obj is not None else None,
         os.getenv("METADATA_DSN", ""),
         id(pg_pool.get_pg_readonly_connection),
     )
@@ -548,7 +546,7 @@ def _refresh_table_snapshot_locked() -> _ConfigTableSnapshot:
         if missing_ids:
             placeholders = ", ".join("?" for _ in missing_ids)
             full_rows = conn.execute(
-                f"SELECT service_id, revision, config_json FROM service_configs "  # nosec B608
+                "SELECT service_id, revision, config_json FROM service_configs "
                 f"WHERE service_id IN ({placeholders}) ORDER BY service_id",
                 tuple(missing_ids),
             ).fetchall()

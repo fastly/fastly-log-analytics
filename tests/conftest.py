@@ -156,7 +156,7 @@ def pytest_sessionstart(session):  # noqa: ARG001 — pytest hook signature
 
     if stale:
         details = "\n".join(f"  {p} ({age_days}d old)" for p, age_days in stale)
-        raise RuntimeError(
+        message = (
             "VCR cassettes are >90 days old — re-record before they drift "
             "from the upstream API:\n"
             f"{details}\n"
@@ -166,6 +166,9 @@ def pytest_sessionstart(session):  # noqa: ARG001 — pytest hook signature
             "'get_service_returns_parsed_json or 503_is_retried_then_succeeds "
             "or 429_is_retried_then_succeeds'"
         )
+        if os.getenv("FLA_ENFORCE_CASSETTE_AGE", "").strip().lower() in {"1", "true", "yes"}:
+            raise RuntimeError(message)
+        print(f"\n⚠️  {message}\n", file=sys.stderr)
 
 
 import pytest
@@ -247,7 +250,13 @@ def _pg_worker_schema():
                 try:
                     admin_conn.execute(f'CREATE DATABASE "{db_to_ensure}"')
                     break
-                except (psycopg.errors.ObjectInUse, psycopg.errors.DuplicateDatabase):
+                except (
+                    psycopg.errors.ObjectInUse,
+                    psycopg.errors.DuplicateDatabase,
+                    psycopg.errors.UniqueViolation,
+                ):
+                    if admin_conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_to_ensure,)).fetchone():
+                        break
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.25)

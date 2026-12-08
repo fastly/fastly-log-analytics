@@ -8,6 +8,7 @@ import { TDigest } from "./dashboard/tdigest";
 import { useSessionRoleStore } from "@/stores/filterStore";
 import { productRoleMasksPii } from "@/types/product-role";
 import { maskIp } from "./pii-mask";
+import { scrubIpText } from "./query";
 
 export const CLOUD_SCORING_CAPABILITIES = {
   historical_analytics: true,
@@ -57,6 +58,7 @@ export type ScoringRangeLoader = (
 
 export interface ScoringReadOptions {
   loadRange?: ScoringRangeLoader;
+  maskIps?: boolean;
 }
 
 export function scoringScanColumns(route?: string): string[] {
@@ -425,6 +427,24 @@ function rowEnrichKey(tsMs: unknown, sid: unknown, score: unknown): string {
   return `${Number(tsMs)}|${sid == null ? "" : String(sid)}|${Number(score)}`;
 }
 
+function redactTopFlaggedRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  return rows.map((row) => {
+    const out: Record<string, unknown> = { ...row };
+    if ("ip" in out) {
+      out.ip = out.ip === "[redacted]" ? "[redacted]" : maskIp(out.ip == null ? null : String(out.ip));
+    }
+    if ("edge_sid" in out && out.edge_sid != null && out.edge_sid !== "") {
+      out.edge_sid = "[redacted]";
+    }
+    for (const key of ["url", "ua", "edge_score_reason", "country"] as const) {
+      if (typeof out[key] === "string" && out[key]) {
+        out[key] = scrubIpText(out[key] as string);
+      }
+    }
+    return out;
+  });
+}
+
 async function enrichTopFlaggedRows(
   baseRows: Record<string, unknown>[],
   loadRange: ScoringRangeLoader,
@@ -443,8 +463,10 @@ async function enrichTopFlaggedRows(
       country: detail?.country ?? null,
     };
   };
+  const finalizeRows = (inputRows: Record<string, unknown>[]) =>
+    maskIps ? redactTopFlaggedRows(inputRows) : inputRows;
   const timestamps = baseRows.map((row) => Number(row.ts_ms)).filter((ms) => Number.isFinite(ms));
-  if (timestamps.length === 0) return { rows: baseRows.map((row) => stripTsMs(row)), enrichmentPartial: false };
+  if (timestamps.length === 0) return { rows: finalizeRows(baseRows.map((row) => stripTsMs(row))), enrichmentPartial: false };
   const distinctTs = [...new Set(timestamps)].sort((a, b) => a - b);
   const CLUSTER_GAP_MS = 15 * 60_000;
   const clusters: { minTs: number; maxTs: number; tsList: number[] }[] = [];
@@ -519,7 +541,9 @@ export async function queryCloudScoring(
 ) {
   const url = new URL(request.url);
   const serviceId = decodeScoringServiceId(url.pathname) || undefined;
-  const maskIps = request.headers.get("x-mask-ips") === "1" ||
+  const maskIps =
+    Boolean(options?.maskIps) ||
+    request.headers.get("x-mask-ips") === "1" ||
     ["1", "true"].includes(url.searchParams.get("mask_ips") ?? "") ||
     productRoleMasksPii(useSessionRoleStore.getState().role);
   const sinceHours = bounded(url.searchParams.get("since_hours"), 24, 168);
@@ -590,13 +614,13 @@ export async function queryCloudScoring(
     if (loadRange) {
       const enriched = await enrichTopFlaggedRows(rows, loadRange, maskIps);
       return {
-        rows: enriched.rows,
+        rows: maskIps ? redactTopFlaggedRows(enriched.rows) : enriched.rows,
         since_hours: sinceHours,
         ...(enriched.enrichmentPartial ? { enrichment_partial: true } : {}),
       };
     }
     return {
-      rows: rows.map((r) => (maskIps ? { ...r, ip: maskIp(r.ip == null ? null : String(r.ip)) } : r)),
+      rows: maskIps ? redactTopFlaggedRows(rows) : rows,
       since_hours: sinceHours,
     };
   };
@@ -947,7 +971,9 @@ export async function queryCloudScoringChunked(
 ) {
   const url = new URL(request.url);
   const serviceId = decodeScoringServiceId(url.pathname) || undefined;
-  const maskIps = request.headers.get("x-mask-ips") === "1" ||
+  const maskIps =
+    Boolean(options?.maskIps) ||
+    request.headers.get("x-mask-ips") === "1" ||
     ["1", "true"].includes(url.searchParams.get("mask_ips") ?? "") ||
     productRoleMasksPii(useSessionRoleStore.getState().role);
   const sinceHours = bounded(url.searchParams.get("since_hours"), 24, 168);
@@ -1195,10 +1221,14 @@ export async function queryCloudScoringChunked(
     const sliced = topRows.slice(0, topLimit);
     if (loadRange) {
       const enriched = await enrichTopFlaggedRows(sliced, loadRange, maskIps);
-      return { rows: enriched.rows, since_hours: sinceHours, ...(enriched.enrichmentPartial ? { enrichment_partial: true } : {}) };
+      return {
+        rows: maskIps ? redactTopFlaggedRows(enriched.rows) : enriched.rows,
+        since_hours: sinceHours,
+        ...(enriched.enrichmentPartial ? { enrichment_partial: true } : {}),
+      };
     }
     return {
-      rows: sliced.map((r) => (maskIps ? { ...r, ip: maskIp(r.ip == null ? null : String(r.ip)) } : r)),
+      rows: maskIps ? redactTopFlaggedRows(sliced) : sliced,
       since_hours: sinceHours,
     };
   };

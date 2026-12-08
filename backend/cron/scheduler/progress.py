@@ -54,10 +54,16 @@ def list_active_runs() -> list[dict]:
             candidates.append((run_id, meta))
     out = []
     for run_id, meta in candidates:
-        if run_id in _terminal_run_ids:
+        with _lock:
+            is_known_terminal = run_id in _terminal_run_ids
+        if is_known_terminal:
             continue
         if _db_status_is_terminal(meta.get("service_id"), run_id):
-            if len(_terminal_run_ids) < _TERMINAL_CACHE_CAP:
+            with _lock:
+                if len(_terminal_run_ids) >= _TERMINAL_CACHE_CAP:
+                    _terminal_run_ids.intersection_update(_run_metadata)
+                    if len(_terminal_run_ids) >= _TERMINAL_CACHE_CAP:
+                        _terminal_run_ids.clear()
                 _terminal_run_ids.add(run_id)
             continue
         entry = {"run_id": run_id}
@@ -106,6 +112,7 @@ def reap_zombie_runs() -> int:
                         {"type": "error", "message": "scheduler reaped zombie cron (no progress in 5m)"}
                     )
                 _run_metadata.pop(run_id, None)
+                _terminal_run_ids.discard(run_id)
                 evicted += 1
         return evicted
 
@@ -176,6 +183,7 @@ def cleanup_progress():
             _progress.pop(k, None)
             _last_update.pop(k, None)
             _run_metadata.pop(k, None)
+            _terminal_run_ids.discard(k)
 
 
 _CacheRegistry.register("cron_progress._progress", _progress)

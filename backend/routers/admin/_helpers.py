@@ -203,13 +203,16 @@ def _fetch_file_to_zip(
 
     try:
         resp = fos_client.get_object(Bucket=source["bucket"], Key=key)
-        with zf.open(arcname, "w", force_zip64=True) as dest:
-            body = resp["Body"]
-            while True:
-                chunk = body.read(65536)
-                if not chunk:
-                    break
-                dest.write(chunk)
+        body = resp["Body"]
+        try:
+            with zf.open(arcname, "w", force_zip64=True) as dest:
+                while True:
+                    chunk = body.read(65536)
+                    if not chunk:
+                        break
+                    dest.write(chunk)
+        finally:
+            body.close()
         return True
     except ClientDisconnected:
         raise

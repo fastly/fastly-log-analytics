@@ -107,8 +107,11 @@ impl Writer {
             return Err("compact_row_group_limit".into());
         }
         if bf_hashes.len() != source.num_row_groups() {
-            // Fill missing with empty to maintain row group index alignment
-            bf_hashes.resize(source.num_row_groups(), std::collections::BTreeMap::new());
+            // Unindexed source row groups must stay conservatively matchable in O2BF rather than all-zero misses.
+            bf_hashes.resize(
+                source.num_row_groups(),
+                crate::ingest::bloom_sidecar::unbounded_rg_map(),
+            );
         }
         self.bloom_hashes.extend(bf_hashes);
         let ordinal = self.metadata.num_row_groups();

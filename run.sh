@@ -224,7 +224,7 @@ echo "=================================================="
 cd frontend || { echo "Failed to enter frontend directory!"; exit 1; }
 
 echo "Syncing frontend dependencies..."
-npm install
+npm ci
 
 echo "Syncing API types..."
 if ! npm run gen:types; then

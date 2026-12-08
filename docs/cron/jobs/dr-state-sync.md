@@ -1,6 +1,6 @@
 # Background Job Specification: `dr_state_sync_{service_id}`
 
-> **Edition Availability:** **High-Scale only** (Kubernetes / active-standby multi-region or DR deployments). Cloud Serverless does not run `dr_state_sync`: Cloud stores control-plane state natively in Fastly KV Store and backs up `state_backup` in FOS during reconcile jobs.
+> **Edition Availability:** **High-Scale only** (Kubernetes / active-standby multi-region or DR deployments). Cloud Serverless does not run `dr_state_sync`: Cloud stores control-plane state natively in Fastly KV Store and mirrors `{prefix}/meta/cloud_dr_state.json` to FOS on service-config, job-finalization, and view mutations.
 
 ---
 

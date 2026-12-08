@@ -1,7 +1,7 @@
 # Background Job Specification: `expire_{service_id}` *(Retired APScheduler Job)*
 
 > **Edition Availability & Status:**
-> - **High-Scale:** The standalone `expire_{service_id}` APScheduler job was retired and removed from [`backend/cron/scheduler/runner.py`](../../../backend/cron/scheduler/runner.py). In current `v3.0.0-beta1` High-Scale deployments, Archive Parquet expiration runs continuously inside the stateless worker loop (`HighScaleWorker._run_deletion_sweeps` via `HighScaleArchiveExpirer`, `<= 30s` cadence with `MARGIN_DAYS = 1` safety margin), and ClickHouse serving tables (`request_facts`, `rum_vitals`, `rum_errors`) expire partitions automatically via native ClickHouse `TTL`s.
+> - **High-Scale:** The standalone `expire_{service_id}` APScheduler job was retired and removed from [`backend/cron/scheduler/runner.py`](../../../backend/cron/scheduler/runner.py). In current `v3.0.0-beta1` High-Scale deployments, Archive Parquet expiration runs continuously inside the stateless worker loop (`HighScaleWorker._run_deletion_sweeps` via `HighScaleArchiveExpirer`, `<= 30s` cadence with `MARGIN_DAYS = 1` safety margin), and ClickHouse serving tables `TTL` (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) expire partitions automatically via native ClickHouse `TTL`s.
 > - **Cloud Serverless:** Handled by the `retention_sweep` stage on the Compute stage worker ([`docs/cloud/crons/retention-sweep.md`](../../cloud/crons/retention-sweep.md)), which deletes expired `processed/request/`, `processed/rum/`, and `processed/ops/{kind}/` folders every 6 hours.
 
 ## 1. Overview & Objectives
@@ -23,7 +23,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **ClickHouse serving data** | Native MergeTree TTL | Prunes expired `request_facts`, `rum_vitals`, and `rum_errors` data according to table TTL configuration. | ClickHouse-managed; no APScheduler job or `cron_runs` lease. |
+| **ClickHouse serving data** | Native MergeTree TTL | Prunes expired `request_facts`, `rum_vitals_facts`, and `rum_error_facts` data according to table TTL configuration. | ClickHouse-managed; no APScheduler job or `cron_runs` lease. |
 | **FOS Archive Parquet** | `HighScaleWorker._run_deletion_sweeps` / `HighScaleArchiveExpirer` | Selects expirable `high_scale_archive_manifests`, deletes archive artifacts, then marks `archive_expired_at`. | Worker sweep, bounded by its per-pass limit; failures remain eligible for a later sweep. |
 
 ---
@@ -43,7 +43,7 @@
    - `HighScaleArchiveExpirer` maps `data_retention_days` to the request archive and `rum_retention_days` to the RUM archives, adding `MARGIN_DAYS = 1`.
    - *Crucial Rule:* A setting of `0` means **keep forever**.
 3. **FOS Archive Unlinking:**
-   - Unlinks expired archive Parquet objects from `s3://{bucket}/{prefix}/archive/` and marks their manifest rows expired in PostgreSQL.
+   - Unlinks expired archive Parquet objects from `s3://{bucket}/high-scale/archive/` (`HIGH_SCALE_ARCHIVE_PREFIX`) and marks their manifest rows expired in PostgreSQL.
 4. **Quarantine Consistency (Local Metadata Only):**
    - Quarantine evidence is local-only, has no age-based expiry, and is capped at 1,000 items per service during ingestion writes. This job does not perform quarantine eviction.
 5. **Telemetry & Log Recording:**

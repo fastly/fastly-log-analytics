@@ -224,19 +224,33 @@ export function TrafficChart({
 
 const WORKER_THRESHOLD = 2000
 
-export function buildTrafficDataAsync(params: BuildTrafficDataParams): Promise<PlotlyTrace[]> {
+export function buildTrafficDataAsync(
+  params: BuildTrafficDataParams,
+  signal?: AbortSignal,
+): Promise<PlotlyTrace[]> {
   const n = params.aggregates?.time_series?.length ?? 0
   if (typeof window === 'undefined' || process.env.NODE_ENV === 'test' || n < WORKER_THRESHOLD) return Promise.resolve(buildTrafficData(params))
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
     let worker: Worker
     try { worker = new Worker(new URL('../../../lib/workers/chartDataWorker.ts', import.meta.url)) }
     catch { resolve(buildTrafficData(params)); return }
+    const onAbort = () => {
+      worker.terminate()
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     worker.onmessage = (event) => {
+      signal?.removeEventListener('abort', onAbort)
       worker.terminate()
       if (event.data?.success) resolve(event.data.data)
       else reject(new Error(event.data?.error ?? 'chartDataWorker failed'))
     }
     worker.onerror = () => {
+      signal?.removeEventListener('abort', onAbort)
       worker.terminate()
       try { resolve(buildTrafficData(params)) } catch (sync) { reject(sync) }
     }
@@ -451,10 +465,14 @@ function DashboardBody({
   React.useEffect(() => {
     if (transformed.params === trafficParams) return
     let cancelled = false
-    buildTrafficDataAsync(trafficParams)
+    const controller = new AbortController()
+    buildTrafficDataAsync(trafficParams, controller.signal)
       .then((traces) => { if (!cancelled) setTransformed({ params: trafficParams, traces }) })
       .catch(() => { if (!cancelled) setTransformed({ params: trafficParams, traces: buildTrafficData(trafficParams) }) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
   }, [trafficParams, transformed.params])
 
   const chartLayout = React.useMemo(

@@ -1,14 +1,14 @@
 """Cold-start disaster recovery from Fastly Object Storage (FOS) for High-Scale.
 
 Recovers a brand-new High-Scale installation with empty Postgres and empty ClickHouse
-using only the Fastly API key + bucket/service (with explicit FOS keys as a fallback):
+using ``FASTLY_API_KEY`` plus the bucket/service ID:
 
-1. Mints/rotates a fresh bucket-scoped FOS access key via ``ensure_fos_access_key``
-   (or uses explicit FOS credentials when both are provided).
+1. Mints/rotates a fresh bucket-scoped FOS access key via ``ensure_fos_access_key``.
 2. Reads ``meta/dr_state.json`` directly from FOS via SigV4 boto3 S3 (never through
-   direct FOS access before ``configs/{service_id}.json`` exists), reconstructs
-   and persists ``configs/{service_id}.json``, and idempotently restores Postgres
-   metadata tables (``views``, ``alerts``, ``scoring_labels``, ``audit_logs``).
+   direct FOS access before the service config exists), reconstructs and
+   persists the service configuration into PostgreSQL (``service_configs``), and
+   idempotently restores Postgres metadata tables (``views``, ``alerts``,
+   ``scoring_labels``, ``audit_logs``).
 3. Initializes the High-Scale Postgres control plane, scans committed archive manifests
    under ``archive/manifests/*.commit``, registers them with grace-window-aware states,
    and records their source objects in ``high_scale_source_objects`` to prevent
@@ -231,7 +231,7 @@ def reconstruct_service_config(
     fastly_api_key: str | None = None,
     dr_service_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a complete, valid ``configs/{service_id}.json`` payload from DR state + inputs."""
+    """Build a complete, valid service configuration payload from DR state + inputs."""
     cfg: dict[str, Any] = copy.deepcopy(dr_service_config) if isinstance(dr_service_config, dict) else {}
     clean_prefix = prefix.strip("/")
     cfg["service_id"] = service_id
@@ -968,6 +968,7 @@ def _rebuild_clickhouse_serving_domains(
     aggregates_publication: ClickHousePublication | None,
 ) -> dict[str, dict[str, Any]]:
     ch_client = clickhouse_client
+    owns_ch_client = False
     if ch_client is None and serving_publication is None:
         ch_client = get_clickhouse_client()
         if ch_client is None:
@@ -975,39 +976,44 @@ def _rebuild_clickhouse_serving_domains(
             if ch_cfg is None:
                 raise RuntimeError("ClickHouse is not configured")
             ch_client = ClickHouseClient(ch_cfg)
+            owns_ch_client = True
 
-    _ensure_clickhouse_schema(ch_client)
+    try:
+        _ensure_clickhouse_schema(ch_client)
 
-    if serving_publication is not None:
-        serving_pub = serving_publication
-        agg_pub = aggregates_publication
-    else:
-        if ch_client is None:
-            raise RuntimeError("ClickHouse client is not configured")
-        batch_store = PostgresBatchManifestStore(ctrl)
-        serving_pub = ClickHousePublication(batch_store, ClickHouseBatchAdapter(ch_client))
-        agg_pub = (
-            aggregates_publication
-            if aggregates_publication is not None
-            else ClickHousePublication(batch_store, AggregateBatchAdapter(ch_client))
-        )
+        if serving_publication is not None:
+            serving_pub = serving_publication
+            agg_pub = aggregates_publication
+        else:
+            if ch_client is None:
+                raise RuntimeError("ClickHouse client is not configured")
+            batch_store = PostgresBatchManifestStore(ctrl)
+            serving_pub = ClickHousePublication(batch_store, ClickHouseBatchAdapter(ch_client))
+            agg_pub = (
+                aggregates_publication
+                if aggregates_publication is not None
+                else ClickHousePublication(batch_store, AggregateBatchAdapter(ch_client))
+            )
 
-    warm_window = _compute_warm_window(manifests, observed, cfg)
-    domains_rebuilt: dict[str, dict[str, Any]] = {}
-    for domain in _RESTORE_DOMAINS:
-        report = rebuild_serving_state_from_fos(
-            ctrl,
-            archive_pub,
-            serving_pub,
-            service_id=sid,
-            domain=domain,
-            now=observed,
-            recent_window=_RECENT_WINDOW,
-            warm_window=warm_window,
-            aggregates_publication=agg_pub,
-        )
-        domains_rebuilt[domain] = _report_to_dict(report, active_secrets=active_secrets)
-    return domains_rebuilt
+        warm_window = _compute_warm_window(manifests, observed, cfg)
+        domains_rebuilt: dict[str, dict[str, Any]] = {}
+        for domain in _RESTORE_DOMAINS:
+            report = rebuild_serving_state_from_fos(
+                ctrl,
+                archive_pub,
+                serving_pub,
+                service_id=sid,
+                domain=domain,
+                now=observed,
+                recent_window=_RECENT_WINDOW,
+                warm_window=warm_window,
+                aggregates_publication=agg_pub,
+            )
+            domains_rebuilt[domain] = _report_to_dict(report, active_secrets=active_secrets)
+        return domains_rebuilt
+    finally:
+        if owns_ch_client and ch_client is not None:
+            ch_client.close()
 
 
 def restore_from_fos(
@@ -1054,15 +1060,14 @@ def restore_from_fos(
     )
 
     pending_exc: Exception | None = None
+    owns_s3_client = s3_client is None
+    direct_s3: Any = s3_client
     try:
         observed = (now or datetime.now(UTC)).astimezone(UTC)
 
         # Construct a direct SigV4 boto3 S3 client (never _get_fos_client before config exists)
-        direct_s3 = (
-            s3_client
-            if s3_client is not None
-            else _build_direct_fos_s3_client(access_key=ak, secret_key=sk, region=clean_region)
-        )
+        if direct_s3 is None:
+            direct_s3 = _build_direct_fos_s3_client(access_key=ak, secret_key=sk, region=clean_region)
 
         (
             cfg,
@@ -1127,6 +1132,9 @@ def restore_from_fos(
     except Exception as exc:
         scrubbed = scrub_secrets(str(exc), active_secrets)
         pending_exc = ValueError(scrubbed) if isinstance(exc, ValueError) else RuntimeError(scrubbed)
+    finally:
+        if owns_s3_client and direct_s3 is not None and hasattr(direct_s3, "close"):
+            direct_s3.close()
     if pending_exc is not None:
         raise pending_exc
     raise RuntimeError("Cold-start restore exited unexpectedly")

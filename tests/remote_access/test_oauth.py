@@ -526,8 +526,8 @@ def test_login_rejected_when_passcode_disabled(monkeypatch):
     monkeypatch.setenv("SHARE_PASSCODE_LOGIN_ENABLED", "0")
     tunnel.get_tunnel_manager().start_sharing(public_endpoint="https://testserver")
     share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=None,
@@ -536,7 +536,7 @@ def test_login_rejected_when_passcode_disabled(monkeypatch):
     with TestClient(_auth_app()) as c:
         r = c.post(
             "/api/share/login",
-            json={"email": "drew@example.com", "passcode": "ocean-breeze-cabin-42"},
+            json={"email": "alex@example.com", "passcode": "ocean-breeze-cabin-42"},
             headers=_REMOTE_HEADERS,
         )
     assert r.status_code == 403
@@ -615,8 +615,8 @@ def test_create_passcode_invite_still_works(monkeypatch):
         r = c.post(
             "/api/admin/share/invites",
             json={
-                "name": "Drew",
-                "email": "drew@corp.com",
+                "name": "Alex",
+                "email": "alex@corp.com",
                 "passcode": "ocean-breeze-cabin-42",
                 "service_ids": ["svcA"],
             },
@@ -1193,8 +1193,8 @@ def ra_client(app):
 
 def _seed_invite(service_ids=None, ip_whitelist=None) -> dict:
     invite = share_db.create_remote_invite(
-        name="Drew",
-        email="drew@example.com",
+        name="Alex",
+        email="alex@example.com",
         passcode="ocean-breeze-cabin-42",
         expires_at_utc=None,
         ip_whitelist=ip_whitelist,

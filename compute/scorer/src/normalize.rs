@@ -270,19 +270,29 @@ pub fn normalize(url: &str) -> Route {
     // 014: fully decode each segment AFTER the structural split, so an encoded
     // slash becomes a literal `/` *inside* a segment (data) without ever having
     // acted as a separator. Mirrors Python's per-segment `unquote`.
-    let raw_segments: Vec<Cow<'_, str>> = norm_segments.iter().map(|s| percent_decode(s)).collect();
-    let normalized: Vec<String> = raw_segments
-        .iter()
-        .map(|s| {
-            if looks_like_id(s) {
-                "*".to_string()
+    let mut canonical = String::with_capacity(decoded.len() + 1);
+    let mut first_raw_category: Option<&str> = None;
+    for raw in &norm_segments {
+        let seg = percent_decode(raw);
+        if first_raw_category.is_none() {
+            let cat = category_for(&seg);
+            canonical.push('/');
+            if looks_like_id(&seg) {
+                canonical.push('*');
             } else {
-                s.to_ascii_lowercase()
+                canonical.push_str(&seg.to_ascii_lowercase());
             }
-        })
-        .collect();
-    let canonical = format!("/{}", normalized.join("/"));
-    let category = category_for(&raw_segments[0]);
+            first_raw_category = Some(cat);
+        } else {
+            canonical.push('/');
+            if looks_like_id(&seg) {
+                canonical.push('*');
+            } else {
+                canonical.push_str(&seg.to_ascii_lowercase());
+            }
+        }
+    }
+    let category = first_raw_category.unwrap_or("other");
     Route {
         path: canonical,
         category,
@@ -503,8 +513,8 @@ mod tests {
     #[test]
     fn known_limitation_word_like_user_id() {
         // DEBT(FLA-DEBT-004): Word-like dynamic path segments (`/users/<handle>/profile`) do not collapse until per-service route templates exist.
-        let r = normalize("/users/drew/profile");
-        assert_eq!(r.path, "/users/drew/profile");
+        let r = normalize("/users/alex/profile");
+        assert_eq!(r.path, "/users/alex/profile");
         assert_eq!(r.category, "account");
     }
 
@@ -545,6 +555,9 @@ mod tests {
         let r3 = normalize("/a%2Fb");
         assert_eq!(r3.path, "/a/b");
         assert_eq!(r3.category, "other");
+
+        let r_utf8 = normalize("/products/caf%C3%A9");
+        assert_eq!(r_utf8.path, "/products/caf\u{00e9}");
     }
 
     #[test]

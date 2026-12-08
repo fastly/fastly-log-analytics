@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from fastapi import Depends, HTTPException, Query
 
@@ -53,7 +54,17 @@ _cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=_CACHE_TTL_SE
 _HEALTH_SNAPSHOT_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=10.0)
 _INGEST_STATUS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=8, ttl_seconds=10.0)
 _INGEST_STATUS_LOCK = threading.Lock()
-_locks: dict[str | None, asyncio.Lock] = {}
+_LOCK_STRIPES = 64
+_locks_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, list[asyncio.Lock]] = WeakKeyDictionary()
+
+
+def _metrics_lock_for(service_id: str | None) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    stripes = _locks_by_loop.get(loop)
+    if stripes is None:
+        stripes = [asyncio.Lock() for _ in range(_LOCK_STRIPES)]
+        _locks_by_loop[loop] = stripes
+    return stripes[hash(service_id) % _LOCK_STRIPES]
 
 
 async def sample_system_metrics_cached(service_id: str | None) -> dict[str, Any]:
@@ -63,7 +74,7 @@ async def sample_system_metrics_cached(service_id: str | None) -> dict[str, Any]
         if cached is not None:
             return cached
 
-    lock = _locks.setdefault(service_id, asyncio.Lock())
+    lock = _metrics_lock_for(service_id)
     async with lock:
         if _CACHE_TTL_SECONDS > 0:
             cached = _cache.get(service_id)
@@ -80,7 +91,7 @@ def reset_metrics_cache() -> None:
     _cache.clear()
     _HEALTH_SNAPSHOT_CACHE.clear()
     _INGEST_STATUS_CACHE.clear()
-    _locks.clear()
+    _locks_by_loop.clear()
 
 
 def sample_system_metrics(service_id: str | None) -> dict[str, Any]:
@@ -163,7 +174,7 @@ def _sample_system_jobs() -> dict[str, Any]:
 _CacheRegistry.register("routers.admin.health._cache", _cache)
 _CacheRegistry.register("routers.admin.health._HEALTH_SNAPSHOT_CACHE", _HEALTH_SNAPSHOT_CACHE)
 _CacheRegistry.register("routers.admin.health._INGEST_STATUS_CACHE", _INGEST_STATUS_CACHE)
-_CacheRegistry.register("routers.admin.health._locks", _locks)
+_CacheRegistry.register("routers.admin.health._locks_by_loop", _locks_by_loop)
 
 
 @router.get("/admin/system-metrics", response_model=HealthSnapshotResponse)

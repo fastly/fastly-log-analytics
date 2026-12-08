@@ -2,6 +2,7 @@
 name = "fastly-log-analytics"
 version = "3.0.0b1"
 description = "Interactive log analytics for Fastly logs stored in Fastly Object Storage, powered by ClickHouse"
+readme = "README.md"
 # The codebase uses PEP 695 type-parameter syntax (``def foo[T]``) and
 # ``from datetime import UTC``, which require 3.12 and 3.11 respectively; the
 # Docker image and CI both run 3.13. Declaring the true floor keeps a ``pip
@@ -49,8 +50,6 @@ dependencies = [
     "opentelemetry-api>=1.45.2",
     "opentelemetry-sdk>=1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.48b0",
-    "opentelemetry-instrumentation-botocore>=0.48b0",
-    "opentelemetry-instrumentation-aiohttp-client>=0.48b0",
     "structlog>=24.4",
     "aiodns>=3.2",
     "tenacity>=9.0",
@@ -78,6 +77,10 @@ dependencies = [
     "numpy>=2.1",
 ]
 
+[project.urls]
+Repository = "https://github.com/fastly/fastly-log-analytics"
+Security = "https://www.fastly.com/security/report-security-issue"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
@@ -85,7 +88,6 @@ dev = [
     "pytest-cov>=5.0",
     "httpx>=0.28",
     "mypy>=1.15",
-    "types-python-dateutil",
     "ruff>=0.11",
     "pre-commit>=4.0",
     "moto[s3,server]>=5.0",

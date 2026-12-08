@@ -167,7 +167,8 @@ spec:
           name: {{ include "clickhouse.fullname" . }}-keeper-config
       {{- if not .Values.keeper.persistence.enabled }}
       - name: data
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: {{ .Values.keeper.persistence.size | default "2Gi" }}
       {{- end }}
   {{- if .Values.keeper.persistence.enabled }}
   volumeClaimTemplates:

@@ -28,6 +28,7 @@ from backend.models.analytics import (
 )
 from backend.provision.session_scoring_orchestrator import SCORING_ENABLED_AT_KEY as _SCORING_ENABLED_AT_KEY
 from backend.utils.bounded_cache import BoundedTTLCache as _BoundedTTLCache
+from backend.utils.pii_masking import redact_error_text
 from backend.utils.router_utils import (
     load_service_config,
     query_errors,
@@ -190,7 +191,7 @@ def _push_matrix_to_kv_if_configured(
             _write_matrix_to_kv(matrix_store_id, service_id, resolved_token)
         return True
     except Exception as exc:
-        logger.warning(f"Could not write matrix to scoring_matrix KV: {exc}")
+        logger.warning(f"Could not write matrix to scoring_matrix KV: {redact_error_text(str(exc))}")
         if raise_on_error:
             raise
         return False
@@ -322,8 +323,11 @@ def scoring_retrain(
     ch_client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
     if ch_client is None:
         raise HTTPException(status_code=503, detail={"error": "ClickHouse client unavailable"})
+    from backend.high_scale._common import visible_publication_fence_sql
+
+    fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
     trace_rows = ch_client.execute(
-        """
+        f"""
         SELECT
             event_timestamp AS timestamp,
             client_ip AS ip,
@@ -336,10 +340,11 @@ def scoring_retrain(
             country,
             toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn
         FROM request_facts
-        WHERE service_id = {service_id:String}
-          AND publication_state = 'visible'
-          AND event_timestamp >= {start_time:DateTime64(3)}
+        WHERE service_id = {{service_id:String}}
+          AND {fence}
+          AND event_timestamp >= {{start_time:DateTime64(3)}}
         ORDER BY ip, ua, timestamp
+        LIMIT 250000
         """,
         {"service_id": service_id, "start_time": start},
     )
@@ -369,7 +374,7 @@ def scoring_retrain(
         local_saved = True
     except Exception as exc:
         local_saved = False
-        logger.warning(f"Could not write matrix.json locally: {exc}")
+        logger.warning(f"Could not write matrix.json locally: {redact_error_text(str(exc))}")
     fos_published = False
     try:
         from backend.core.metadata.base import publish_matrix_to_fos
@@ -377,7 +382,7 @@ def scoring_retrain(
         publish_matrix_to_fos(service_id, matrix_dict)
         fos_published = True
     except Exception as exc:
-        logger.warning(f"Could not publish matrix to FOS: {exc}")
+        logger.warning(f"Could not publish matrix to FOS: {redact_error_text(str(exc))}")
     import copy
 
     baseline_raw = svcconfig.snapshot_config(service_id)
