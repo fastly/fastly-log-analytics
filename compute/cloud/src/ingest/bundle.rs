@@ -350,7 +350,7 @@ fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when [`Acc::encode_partial`] changes outside the group layout [`Fold::layout`] spells out.
-const PARTIAL_VERSION: u32 = 2;
+const PARTIAL_VERSION: u32 = 3;
 
 /// The fingerprint a `partial=` name carries: its windows' and the fold's state layout, so a
 /// partial written by a build with another layout is never a candidate. Its decode reads
@@ -1689,6 +1689,8 @@ struct Acc {
     step: i64,
     /// Window summaries folded in, counting a resumed partial as the sources it covers.
     sources: u64,
+    /// Sources that prove they contain no requests, and therefore require no field coverage.
+    empty_sources: u64,
 }
 
 impl Default for Acc {
@@ -1750,6 +1752,7 @@ impl Acc {
                 Unit::Day => HOUR_S * 1000,
             },
             sources: 0,
+            empty_sources: 0,
         }
     }
 
@@ -1781,6 +1784,8 @@ impl Acc {
         let mut seen_field_ips = BTreeSet::new();
         let mut seen_groups = BTreeSet::new();
         let mut seen_pivots = BTreeSet::new();
+        let mut saw_overview = false;
+        let mut empty_overview = true;
         for batch in reader {
             let batch = batch.map_err(|_| "summary_unreadable".to_string())?;
             let cols = Cols::new(&batch);
@@ -1789,6 +1794,10 @@ impl Acc {
                     continue;
                 };
                 match bundle {
+                    "overview" => {
+                        saw_overview = true;
+                        empty_overview &= cols.i(C::Requests, i) == Some(0);
+                    }
                     "field_totals" => {
                         let f = cols.s(C::FieldName, i).unwrap_or_default();
                         if !seen.contains(f) {
@@ -1839,6 +1848,9 @@ impl Acc {
             acc.sources = acc.sources.saturating_add(weight);
         }
         self.sources = self.sources.saturating_add(weight);
+        if saw_overview && empty_overview {
+            self.empty_sources = self.empty_sources.saturating_add(weight);
+        }
         Ok(())
     }
 
@@ -2340,6 +2352,7 @@ impl Acc {
     fn encode_partial_ref_to(&self, out: &mut impl PartialSink) -> Result<(), String> {
         out.put(PARTIAL_MAGIC)?;
         Self::put_u64(out, self.sources)?;
+        Self::put_u64(out, self.empty_sources)?;
         Self::write_overview_section(out, &self.overview)?;
         Self::write_minutes_section(out, &self.minutes)?;
         Self::write_fields_section(out, &self.fields)?;
@@ -2356,6 +2369,7 @@ impl Acc {
     fn encode_partial_owned_to(mut self, out: &mut impl PartialSink) -> Result<(), String> {
         out.put(PARTIAL_MAGIC)?;
         Self::put_u64(out, self.sources)?;
+        Self::put_u64(out, self.empty_sources)?;
         {
             let overview = std::mem::take(&mut self.overview);
             Self::write_overview_section(out, &overview)?;
@@ -2553,6 +2567,10 @@ impl Acc {
             return Err("partial_unreadable".to_string());
         }
         let sources = cur.u64()?;
+        let empty_sources = cur.u64()?;
+        if empty_sources > sources {
+            return Err("partial_unreadable".to_string());
+        }
 
         let ov_len = cur.u32()? as usize;
         if ov_len > cur.remaining / 16 {
@@ -2789,6 +2807,7 @@ impl Acc {
             fields,
             sessions,
             sources,
+            empty_sources,
             ..acc
         })
     }
@@ -3193,8 +3212,13 @@ impl Acc {
                 let Some(acc) = fields.remove(&field) else {
                     continue;
                 };
+                let required_sources = if group.name == "ins_source" {
+                    sources.saturating_sub(self.empty_sources)
+                } else {
+                    sources
+                };
                 if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
-                    && acc.sources < sources
+                    && acc.sources < required_sources
                 {
                     continue;
                 }
@@ -5951,9 +5975,20 @@ mod tests {
         ALLOC_CAP.with(|cap| cap.set(64 * 1024 * 1024));
         let _guard = CapGuard;
 
+        let mut invalid_empty_sources = PARTIAL_MAGIC.to_vec();
+        invalid_empty_sources.extend_from_slice(&1u64.to_le_bytes());
+        invalid_empty_sources.extend_from_slice(&2u64.to_le_bytes());
+        assert_eq!(
+            Acc::decode_partial(&invalid_empty_sources, Unit::Hour)
+                .err()
+                .as_deref(),
+            Some("partial_unreadable")
+        );
+
         for count in [0x4000_0000u32, u32::MAX] {
             let mut raw_cells = PARTIAL_MAGIC.to_vec();
             raw_cells.extend_from_slice(&1u64.to_le_bytes()); // sources
+            raw_cells.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
             raw_cells.extend_from_slice(&1u32.to_le_bytes()); // ov_len = 1
             raw_cells.extend_from_slice(&0i64.to_le_bytes()); // hour = 0
             raw_cells.extend_from_slice(&count.to_le_bytes()); // cells len
@@ -5964,6 +5999,7 @@ mod tests {
 
             let mut raw_val = PARTIAL_MAGIC.to_vec();
             raw_val.extend_from_slice(&1u64.to_le_bytes()); // sources
+            raw_val.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
             raw_val.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
             raw_val.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
             raw_val.extend_from_slice(&1u32.to_le_bytes()); // fld_len = 1
@@ -5980,6 +6016,7 @@ mod tests {
 
             let mut raw_ses = PARTIAL_MAGIC.to_vec();
             raw_ses.extend_from_slice(&1u64.to_le_bytes()); // sources
+            raw_ses.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
             raw_ses.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
             raw_ses.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
             raw_ses.extend_from_slice(&0u32.to_le_bytes()); // fld_len = 0
@@ -5991,6 +6028,7 @@ mod tests {
 
             let mut raw_grp = PARTIAL_MAGIC.to_vec();
             raw_grp.extend_from_slice(&1u64.to_le_bytes()); // sources
+            raw_grp.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
             raw_grp.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
             raw_grp.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
             raw_grp.extend_from_slice(&0u32.to_le_bytes()); // fld_len = 0

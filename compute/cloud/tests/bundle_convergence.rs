@@ -498,8 +498,9 @@ fn resumed_hour_intersects_source_coverage_across_all_windows() {
     };
     let complete = make(false);
     let disabled = make(true);
+    let empty = summary::write_summary(&[], BASE).unwrap();
     let fake = Fake::default();
-    minute(&fake, BASE, &[complete, disabled]);
+    minute(&fake, BASE, &[empty, complete, disabled]);
     fake.now.set(BASE + 2 * HOUR);
     watermark(&fake, fake.now.get());
     let sources: Vec<Vec<u8>> = fake.bucket.borrow().values().cloned().collect();

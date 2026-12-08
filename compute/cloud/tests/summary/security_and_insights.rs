@@ -117,6 +117,24 @@ fn empty_legacy_batch_does_not_remove_other_batches_source_coverage() {
 }
 
 #[test]
+fn empty_legacy_summary_does_not_remove_other_sources_coverage() {
+    let marked = batch(&[json!({
+        "timestamp": iso(BASE * 1000),
+        "ip": "192.0.2.1",
+        "_fla_source_fields_v1": source_marker(None),
+    })]);
+    let marker_index = marked.schema().index_of("_fla_source_fields_v1").unwrap();
+    let legacy_indices: Vec<usize> = (0..marked.num_columns())
+        .filter(|&i| i != marker_index)
+        .collect();
+    let empty_legacy = marked.slice(0, 0).project(&legacy_indices).unwrap();
+    let full = summary::write_summary(&[&marked], BASE).unwrap();
+    let empty = summary::write_summary(&[&empty_legacy], BASE).unwrap();
+    let merged = bundle::merge(&[&full, &empty], BASE, bundle::Unit::Hour).unwrap();
+    assert!(has_source_marker(&read(&merged), "ip"));
+}
+
+#[test]
 fn insight_source_coverage_intersects_through_hour_and_day_bundles() {
     let make = |excluded: Option<&str>| {
         let row = json!({
