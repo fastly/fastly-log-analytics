@@ -62,6 +62,24 @@ COMMITTED_MANIFEST_INDEX_LOCK_KEY = 2080408
 MIGRATION_MEMBERSHIP_LOCK_KEY = 4_606_595_298_871_122_249
 INSIGHTS_MIGRATION_ID = "request_insight_hourly_v2:1"
 SOURCE_FRONTIER_LOCK_SEED = 2080409
+ARCHIVE_EXPIRY_MARGIN_DAYS = 1
+_PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
+    "request": "request",
+    "request_aggregate": "request",
+    "cmcd": "request",
+    "cmcd_aggregate": "request",
+    "origin_summary": "request",
+    "origin_dimensions": "request",
+    "performance_summary": "request",
+    "performance_dimensions": "request",
+    "performance_scatter": "request",
+    "security_dimensions": "request",
+    "network_dimensions": "request",
+    "rum_vitals": "rum_vitals",
+    "rum_vitals_aggregate": "rum_vitals",
+    "rum_errors": "rum_errors",
+    "rum_errors_aggregate": "rum_errors",
+}
 
 # Every pod runs this at boot. The transaction lock serializes them: concurrent CREATE TABLE IF NOT EXISTS races on
 # the catalog, and concurrent constraint swaps would each drop the other's constraint.
@@ -1457,20 +1475,26 @@ class PostgresControlPlane:
         service_id: str,
         *,
         min_age_seconds: float = 0.0,
+        after: tuple[datetime, str] | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
-        """Pending publication manifests older than ``min_age_seconds``, oldest first."""
+        """Pending publication manifests older than ``min_age_seconds``, oldest first, keyset-paged."""
         _require_text(service_id, "service_id")
+        sql = (
+            "SELECT batch_id, domain, generation, expected_rows, "
+            "EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)), updated_at, source_keys_json "
+            "FROM high_scale_publication_manifests "
+            "WHERE service_id=%s AND status='pending' "
+            "AND updated_at < clock_timestamp() - make_interval(secs => %s)"
+        )
+        params: list[Any] = [service_id, float(min_age_seconds)]
+        if after is not None:
+            sql += " AND (updated_at, batch_id) > (%s, %s)"
+            params.extend(after)
+        sql += " ORDER BY updated_at, batch_id LIMIT %s"
+        params.append(max(1, int(limit)))
         with self.transaction(read_only=True) as connection:
-            rows = connection.execute(
-                "SELECT batch_id, domain, generation, expected_rows, "
-                "EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)), updated_at, source_keys_json "
-                "FROM high_scale_publication_manifests "
-                "WHERE service_id=%s AND status='pending' "
-                "AND updated_at < clock_timestamp() - make_interval(secs => %s) "
-                "ORDER BY updated_at, batch_id LIMIT %s",
-                (service_id, float(min_age_seconds), max(1, int(limit))),
-            ).fetchall()
+            rows = connection.execute(sql, tuple(params)).fetchall()
         return [
             {
                 "batch_id": str(r[0]),
@@ -1484,22 +1508,32 @@ class PostgresControlPlane:
             for r in rows
         ]
 
-    def all_sources_durable(
+    def source_statuses_for_keys(
         self, service_id: str, source_domains: str | Sequence[str], object_keys: Sequence[str]
-    ) -> bool:
-        """Return True iff every ``object_key`` exists in ``source_domains`` with a durable status."""
+    ) -> dict[str, str]:
+        """Return ``{object_key: status}`` for ``object_keys`` tracked in ``source_domains``."""
         _require_text(service_id, "service_id")
         domains = [source_domains] if isinstance(source_domains, str) else [str(d) for d in source_domains if d]
         keys = sorted({str(k) for k in object_keys if k})
         if not domains or not keys:
-            return False
+            return {}
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT object_key, status FROM high_scale_source_objects "
                 "WHERE service_id=%s AND domain = ANY(%s) AND object_key = ANY(%s)",
                 (service_id, domains, keys),
             ).fetchall()
-        by_key = {str(r[0]): str(r[1]) for r in rows}
+        return {str(r[0]): str(r[1]) for r in rows}
+
+    def all_sources_durable(
+        self, service_id: str, source_domains: str | Sequence[str], object_keys: Sequence[str]
+    ) -> bool:
+        """Return True iff every ``object_key`` exists in ``source_domains`` with a durable status."""
+        _require_text(service_id, "service_id")
+        keys = sorted({str(k) for k in object_keys if k})
+        if not keys:
+            return False
+        by_key = self.source_statuses_for_keys(service_id, source_domains, keys)
         return len(by_key) == len(keys) and all(
             by_key[k] in {"appended", "acknowledged", "source_deleted"} for k in keys
         )
@@ -2460,6 +2494,139 @@ class PostgresControlPlane:
                 "updated_at = clock_timestamp() WHERE manifest_id = %s AND archive_expired_at IS NULL",
                 (manifest_id,),
             )
+
+    def prune_expired_ledger_rows(
+        self,
+        service_id: str,
+        domain_retention_days: Mapping[str, int],
+        *,
+        limit: int = 2000,
+    ) -> dict[str, int]:
+        """Delete bounded batches of expired archive, source, and settled publication ledger rows."""
+        _require_text(service_id, "service_id")
+        row_limit = int(limit)
+        if row_limit <= 0:
+            raise ValueError("limit must be positive")
+        counts = {
+            "archive_manifest_sources": 0,
+            "deletion_authorizations": 0,
+            "archive_manifests": 0,
+            "source_objects": 0,
+            "publication_manifests": 0,
+        }
+        retention_by_domain = {str(d): int(days) for d, days in domain_retention_days.items()}
+        prunable_base = {d: days for d, days in retention_by_domain.items() if days > 0}
+        prunable_pub: dict[str, int] = {}
+        for pub_domain, parent_domain in _PUBLICATION_PARENT_DOMAINS.items():
+            if pub_domain in retention_by_domain:
+                days = retention_by_domain[pub_domain]
+            else:
+                days = retention_by_domain.get(parent_domain, 0)
+            if days > 0:
+                prunable_pub[pub_domain] = days
+        for d, days in prunable_base.items():
+            prunable_pub.setdefault(d, days)
+
+        if not prunable_base and not prunable_pub:
+            return counts
+
+        with self.transaction() as connection:
+            if prunable_base:
+                base_domains = sorted(prunable_base)
+                # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
+                # cascades are bounded explicitly instead of deleting unbounded children in one statement.
+                cur = connection.execute(
+                    "DELETE FROM high_scale_archive_manifest_sources "
+                    "WHERE ctid IN ("
+                    "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
+                    "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
+                    "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                    "AND am.archive_expired_at IS NOT NULL "
+                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s"
+                    ")",
+                    (service_id, base_domains, row_limit),
+                )
+                counts["archive_manifest_sources"] = int(cur.rowcount or 0)
+
+                cur = connection.execute(
+                    "DELETE FROM high_scale_deletion_authorizations "
+                    "WHERE ctid IN ("
+                    "SELECT da.ctid FROM high_scale_deletion_authorizations da "
+                    "JOIN high_scale_archive_manifests am ON am.manifest_id = da.manifest_id "
+                    "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                    "AND am.archive_expired_at IS NOT NULL "
+                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s"
+                    ")",
+                    (service_id, base_domains, row_limit),
+                )
+                counts["deletion_authorizations"] = int(cur.rowcount or 0)
+
+                cur = connection.execute(
+                    "DELETE FROM high_scale_archive_manifests "
+                    "WHERE ctid IN ("
+                    "SELECT am.ctid FROM high_scale_archive_manifests am "
+                    "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                    "AND am.archive_expired_at IS NOT NULL "
+                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "AND NOT EXISTS (SELECT 1 FROM high_scale_archive_manifest_sources ms WHERE ms.manifest_id = am.manifest_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.manifest_id = am.manifest_id) "
+                    "ORDER BY am.archive_expired_at, am.manifest_id LIMIT %s"
+                    ")",
+                    (service_id, base_domains, row_limit),
+                )
+                counts["archive_manifests"] = int(cur.rowcount or 0)
+
+                source_cutoffs: dict[int, list[str]] = {}
+                for dom, days in sorted(prunable_base.items()):
+                    cutoff_days = days + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                    source_cutoffs.setdefault(cutoff_days, []).append(dom)
+                for cutoff_days, doms in source_cutoffs.items():
+                    remaining = row_limit - counts["source_objects"]
+                    if remaining <= 0:
+                        break
+                    cur = connection.execute(
+                        "DELETE FROM high_scale_source_objects "
+                        "WHERE ctid IN ("
+                        "SELECT so.ctid FROM high_scale_source_objects so "
+                        "WHERE so.service_id = %s AND so.domain = ANY(%s) "
+                        "AND so.status IN ('source_deleted', 'source_missing') "
+                        "AND so.updated_at < statement_timestamp() - make_interval(days => %s) "
+                        "AND (so.archive_manifest_id IS NULL OR NOT EXISTS ("
+                        "SELECT 1 FROM high_scale_archive_manifests am "
+                        "WHERE am.manifest_id = so.archive_manifest_id AND am.archive_expired_at IS NULL"
+                        ")) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.object_id = so.object_id"
+                        ") "
+                        "ORDER BY so.updated_at, so.object_id LIMIT %s"
+                        ")",
+                        (service_id, doms, cutoff_days, remaining),
+                    )
+                    counts["source_objects"] += int(cur.rowcount or 0)
+
+            pub_cutoffs: dict[int, list[str]] = {}
+            for dom, days in sorted(prunable_pub.items()):
+                cutoff_days = days + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                pub_cutoffs.setdefault(cutoff_days, []).append(dom)
+            for cutoff_days, doms in pub_cutoffs.items():
+                remaining = row_limit - counts["publication_manifests"]
+                if remaining <= 0:
+                    break
+                cur = connection.execute(
+                    "DELETE FROM high_scale_publication_manifests "
+                    "WHERE ctid IN ("
+                    "SELECT pm.ctid FROM high_scale_publication_manifests pm "
+                    "WHERE pm.service_id = %s AND pm.domain = ANY(%s) "
+                    "AND pm.status IN ('visible', 'superseded', 'abandoned') "
+                    "AND pm.updated_at < statement_timestamp() - make_interval(days => %s) "
+                    "ORDER BY pm.updated_at, pm.batch_id LIMIT %s"
+                    ")",
+                    (service_id, doms, cutoff_days, remaining),
+                )
+                counts["publication_manifests"] += int(cur.rowcount or 0)
+        return counts
 
     @staticmethod
     def _locked_claim_rows(

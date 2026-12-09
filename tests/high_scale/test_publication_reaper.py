@@ -1039,3 +1039,268 @@ def test_source_keys_json_migration_is_idempotent_and_coordinator_threads_source
     assert pending[0]["source_keys"] == (key,)
     manifest = seed.control.get_batch_manifest(pending[0]["batch_id"])
     assert manifest is not None and manifest.source_keys == (key,)
+
+
+def test_pending_publication_manifests_keyset_pagination_and_unblocked_reap_pages(seed, monkeypatch) -> None:
+    monkeypatch.delenv("HIGH_SCALE_PUBLICATION_REAPER_LIMIT", raising=False)
+    env_reaper = publication_reaper.reaper_from_environment(seed.control, MagicMock())
+    assert env_reaper is not None and env_reaper._limit == 1000
+    monkeypatch.setenv("HIGH_SCALE_PUBLICATION_REAPER_LIMIT", "450")
+    custom_reaper = publication_reaper.reaper_from_environment(seed.control, MagicMock())
+    assert custom_reaper is not None and custom_reaper._limit == 450
+
+    # Create 3 stuck archive orphans so committed_archive_manifests cursor is non-None at limit=2.
+    for i in range(3):
+        mid = f"stuck-arch-{i}"
+        seed.archive(mid, "request", age_hours=5 - i * 0.1)
+        seed.source(mid, f"raw/stuck-arch-{i}.gz", status="discovered", owner_manifest=None)
+        seed.publication(
+            publication_batch_id(mid, "request", "request"), "request", status="pending", age_hours=5 - i * 0.1
+        )
+
+    # Create 2 older stuck direct pending rows and 2 newer provable direct pending rows.
+    stuck_direct: list[str] = []
+    for i in range(2):
+        key = f"raw/request/head-stuck-{i}.gz"
+        _seed_source_object(seed, key, status="discovered", age_seconds=1800)
+        bid = build_batch_id_from_manifest_id(f"head-stuck-{i}")
+        stuck_direct.append(bid)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                bid, seed.sid, "request", "1", f"sha256:hs{i}", 2, PublicationStatus.PENDING, source_keys=(key,)
+            )
+        )
+        with seed.control.transaction() as conn:
+            conn.execute(
+                "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - make_interval(secs => %s) "
+                "WHERE batch_id = %s",
+                (4000 - i * 100, bid),
+            )
+
+    provable_direct: list[str] = []
+    for i in range(2):
+        key = f"raw/request/tail-ok-{i}.gz"
+        _seed_source_object(seed, key, status="appended", age_seconds=1800)
+        bid = build_batch_id_from_manifest_id(f"tail-ok-{i}")
+        provable_direct.append(bid)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                bid, seed.sid, "request", "1", f"sha256:to{i}", 2, PublicationStatus.PENDING, source_keys=(key,)
+            )
+        )
+        with seed.control.transaction() as conn:
+            conn.execute(
+                "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - make_interval(secs => %s) "
+                "WHERE batch_id = %s",
+                (2000 - i * 100, bid),
+            )
+
+    p1 = seed.control.pending_publication_manifests(seed.sid, min_age_seconds=300.0, limit=2)
+    assert len(p1) == 2
+    p2 = seed.control.pending_publication_manifests(
+        seed.sid, min_age_seconds=300.0, after=(p1[-1]["updated_at"], p1[-1]["batch_id"]), limit=2
+    )
+    assert len(p2) == 2
+    assert {r["batch_id"] for r in p1}.isdisjoint({r["batch_id"] for r in p2})
+
+    now = [1000.0]
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: True,
+        grace_seconds=300.0,
+        interval_seconds=60.0,
+        limit=2,
+        clock=lambda: now[0],
+    )
+    res1 = reaper.maybe_reap(seed.sid)
+    assert res1 is not None
+    assert res1.cursor is not None
+    assert res1.pending_cursor is not None
+    assert res1.superseded == ()
+
+    # Backlog catchup allows next pass after min(5.0, interval_seconds) = 5.0s, not 60.0s.
+    now[0] = 1004.0
+    assert reaper.maybe_reap(seed.sid) is None
+    now[0] = 1005.0
+    res2 = reaper.maybe_reap(seed.sid)
+    assert res2 is not None
+    # Keep stepping until both cursors drain; tail provable direct rows must be superseded.
+    superseded_all = set(res2.superseded)
+    for _ in range(5):
+        now[0] += 5.0
+        nxt = reaper.maybe_reap(seed.sid)
+        if nxt is not None:
+            superseded_all.update(nxt.superseded)
+    assert set(provable_direct) <= superseded_all
+    assert all(seed.status(bid) == "superseded" for bid in provable_direct)
+    assert all(seed.status(bid) == "pending" for bid in stuck_direct)
+
+    # Once caught up (cursors None and no changes), normal interval_seconds (60s) resumes.
+    idle = None
+    for _ in range(5):
+        now[0] += 5.0
+        candidate = reaper.maybe_reap(seed.sid)
+        if (
+            candidate is not None
+            and candidate.cursor is None
+            and candidate.pending_cursor is None
+            and candidate.applied == 0
+        ):
+            idle = candidate
+            break
+    assert idle is not None
+    now[0] += 30.0
+    assert reaper.maybe_reap(seed.sid) is None
+    now[0] += 31.0
+    assert reaper.maybe_reap(seed.sid) is not None
+
+
+def test_reaper_supersedes_direct_pending_row_with_source_keys_even_when_archive_manifest_exists(seed) -> None:
+    seed.archive("direct-with-arch", "request", state="manifest_committed", age_hours=2)
+    key = "raw/request/direct-reingested.gz"
+    _seed_source_object(seed, key, status="appended", age_seconds=900.0)
+    batch_id = publication_batch_id("direct-with-arch", "request", "request")
+    seed.control.put_batch_manifest(
+        BatchManifest(
+            batch_id,
+            seed.sid,
+            "request",
+            "1",
+            "sha256:da",
+            4,
+            PublicationStatus.PENDING,
+            source_keys=(key,),
+        )
+    )
+    with seed.control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '15 minutes' "
+            "WHERE batch_id = %s",
+            (batch_id,),
+        )
+
+    res = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: True,
+    ).reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert batch_id in res.superseded
+    assert seed.status(batch_id) == "superseded"
+
+
+def test_source_statuses_for_keys_and_auto_abandon_for_source_missing(seed) -> None:
+    _seed_source_object(seed, "raw/rum/v-ok.gz", domain="rum_vitals", status="appended", age_seconds=900.0)
+    _seed_source_object(seed, "raw/rum/e-miss.gz", domain="rum_errors", status="source_missing", age_seconds=900.0)
+    statuses = seed.control.source_statuses_for_keys(
+        seed.sid, ("rum_vitals", "rum_errors"), ("raw/rum/v-ok.gz", "raw/rum/e-miss.gz", "raw/rum/untracked.gz")
+    )
+    assert statuses == {"raw/rum/v-ok.gz": "appended", "raw/rum/e-miss.gz": "source_missing"}
+
+    # 1. Direct pending row with rum_vitals + rum_errors keys where one is source_missing.
+    b_direct_missing = build_batch_id_from_manifest_id("direct-rum-miss")
+    seed.control.put_batch_manifest(
+        BatchManifest(
+            b_direct_missing,
+            seed.sid,
+            "rum_vitals",
+            "1",
+            "sha256:rm",
+            5,
+            PublicationStatus.PENDING,
+            source_keys=("raw/rum/v-ok.gz", "raw/rum/e-miss.gz"),
+        )
+    )
+    # 2. Direct pending row with source_missing but ClickHouse still has rows -> kept as clickhouse_rows_present.
+    _seed_source_object(seed, "raw/request/miss-ch-rows.gz", status="source_missing", age_seconds=900.0)
+    b_direct_ch_rows = build_batch_id_from_manifest_id("direct-miss-ch-rows")
+    b_direct_ch_rows_uuid = publication_batch_uuid(seed.sid, "request", "1", b_direct_ch_rows)
+    seed.control.put_batch_manifest(
+        BatchManifest(
+            b_direct_ch_rows,
+            seed.sid,
+            "request",
+            "1",
+            "sha256:mc",
+            5,
+            PublicationStatus.PENDING,
+            source_keys=("raw/request/miss-ch-rows.gz",),
+        )
+    )
+    # 3. Archive orphan with one source_missing source and one acknowledged source -> auto-abandoned.
+    seed.archive("arch-miss", "request", age_hours=2)
+    seed.archive("arch-rep", "request", state="source_deleted", age_hours=1)
+    seed.source("arch-miss", "raw/request/am-1.gz", status="source_missing", owner_manifest=None)
+    seed.source("arch-miss", "raw/request/am-2.gz", status="acknowledged", owner_manifest="arch-rep")
+    b_arch_miss = publication_batch_id("arch-miss", "request", "request")
+    seed.publication(b_arch_miss, "request", status="pending", age_hours=2)
+    # 4. Archive orphan with one source_missing source and one discovered (still retrying) source -> kept pending.
+    seed.archive("arch-partial", "request", age_hours=2)
+    seed.source("arch-partial", "raw/request/ap-1.gz", status="source_missing", owner_manifest=None)
+    seed.source("arch-partial", "raw/request/ap-2.gz", status="discovered", owner_manifest=None)
+    b_arch_partial = publication_batch_id("arch-partial", "request", "request")
+    seed.publication(b_arch_partial, "request", status="pending", age_hours=2)
+
+    with seed.control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '15 minutes' "
+            "WHERE service_id = %s",
+            (seed.sid,),
+        )
+
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, uid: uid != b_direct_ch_rows_uuid,
+    )
+    dry = reaper.reap(seed.sid, apply=False, grace_seconds=300.0)
+    assert set(dry.abandoned) == {b_direct_missing, b_arch_miss}
+    assert dry.abandoned_applied == 0
+    assert seed.status(b_direct_missing) == "pending" and seed.status(b_arch_miss) == "pending"
+
+    applied = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert set(applied.abandoned) == {b_direct_missing, b_arch_miss}
+    assert applied.abandoned_applied == 2
+    assert seed.status(b_direct_missing) == "abandoned"
+    assert seed.status(b_arch_miss) == "abandoned"
+    assert seed.status(b_direct_ch_rows) == "pending"
+    assert seed.status(b_arch_partial) == "pending"
+    assert applied.kept.get("clickhouse_rows_present", 0) == 1
+    assert applied.kept.get("sources_not_republished", 0) == 1
+
+
+def test_cli_paginates_pending_cursor_to_completion_and_closes_clickhouse_clients(seed, monkeypatch, capsys) -> None:
+    keys = [f"raw/request/cli-p-{i}.gz" for i in range(3)]
+    batches: list[str] = []
+    for i, key in enumerate(keys):
+        _seed_source_object(seed, key, status="appended", age_seconds=7200)
+        bid = build_batch_id_from_manifest_id(f"cli-pend-{i}")
+        batches.append(bid)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                bid, seed.sid, "request", "1", f"sha256:cp{i}", 1, PublicationStatus.PENDING, source_keys=(key,)
+            )
+        )
+    with seed.control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '2 hours' "
+            "WHERE service_id = %s",
+            (seed.sid,),
+        )
+
+    vis_client = MagicMock()
+    zero_client = MagicMock()
+    vis_fn = lambda _s, _u: set()  # noqa: E731
+    vis_fn._clickhouse_client = vis_client  # type: ignore[attr-defined]
+    zero_fn = lambda _s, _d, _u: True  # noqa: E731
+    zero_fn._clickhouse_client = zero_client  # type: ignore[attr-defined]
+    monkeypatch.setattr(publication_reaper, "_visible_receipts_from_environment", lambda: vis_fn)
+    monkeypatch.setattr(publication_reaper, "_zero_rows_checker_from_environment", lambda: zero_fn)
+
+    assert publication_reaper.main(["--service-id", seed.sid, "--page-size", "2", "--apply"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["complete"] is True
+    assert report["applied"] == 3
+    assert all(seed.status(bid) == "superseded" for bid in batches)
+    vis_client.close.assert_called_once()
+    zero_client.close.assert_called_once()

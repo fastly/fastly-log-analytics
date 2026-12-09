@@ -40,7 +40,10 @@ VisibleReceipts = Callable[[str, frozenset[str]], set[str]]
 ZeroRowsChecker = Callable[[str, str, str], bool]
 
 _TERMINAL_SOURCE_STATUSES = frozenset({"acknowledged", "source_deleted"})
+_DURABLE_DIRECT_SOURCE_STATUSES = frozenset({"appended", "acknowledged", "source_deleted"})
+_SETTLED_OR_MISSING_SOURCE_STATUSES = _DURABLE_DIRECT_SOURCE_STATUSES | {"source_missing"}
 _LEGACY_DIRECT_MIN_AGE_SECONDS = 600.0
+_CATCHUP_INTERVAL_SECONDS = 5.0
 _PUBLICATION_SOURCE_DOMAINS: dict[str, tuple[str, ...]] = {
     "request": ("request",),
     "request_aggregate": ("request",),
@@ -159,6 +162,7 @@ class ReapResult:
     reconciled: tuple[str, ...] = ()
     reconciled_applied: int = 0
     reconciled_by_domain: dict[str, int] = field(default_factory=dict)
+    pending_cursor: tuple[datetime, str] | None = None
 
 
 class PublicationReaper:
@@ -183,12 +187,15 @@ class PublicationReaper:
         self._limit = limit
         self._clock = clock
         self._last_run: dict[str, float] = {}
+        self._next_interval: dict[str, float] = {}
         self._cursor: dict[str, tuple[datetime, str] | None] = {}
+        self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
 
     def maybe_reap(self, service_id: str) -> ReapResult | None:
         now = self._clock()
         last = self._last_run.get(service_id)
-        if last is not None and now - last < self._interval_seconds:
+        interval = self._next_interval.get(service_id, self._interval_seconds)
+        if last is not None and now - last < interval:
             return None
         self._last_run[service_id] = now
         result = self.reap(
@@ -198,9 +205,21 @@ class PublicationReaper:
             max_age_seconds=self.max_age_seconds,
             limit=self._limit,
             after=self._cursor.get(service_id),
+            pending_after=self._pending_cursor.get(service_id),
         )
         self._cursor[service_id] = result.cursor
-        if result.applied or result.reconciled_applied or result.kept:
+        self._pending_cursor[service_id] = result.pending_cursor
+        has_more_work = (
+            result.cursor is not None
+            or result.pending_cursor is not None
+            or result.applied > 0
+            or result.reconciled_applied > 0
+            or result.abandoned_applied > 0
+        )
+        self._next_interval[service_id] = (
+            min(_CATCHUP_INTERVAL_SECONDS, self._interval_seconds) if has_more_work else self._interval_seconds
+        )
+        if result.applied or result.reconciled_applied or result.abandoned_applied or result.kept:
             logger.info(
                 "high-scale publication reaper pass",
                 extra={
@@ -209,10 +228,26 @@ class PublicationReaper:
                     "superseded_by_domain": result.by_domain,
                     "reconciled_visible": result.reconciled_applied,
                     "reconciled_by_domain": result.reconciled_by_domain,
+                    "abandoned": result.abandoned_applied,
+                    "abandoned_by_domain": result.abandoned_by_domain,
                     "kept": result.kept,
                 },
             )
         return result
+
+    def _has_zero_clickhouse_rows(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
+        if self._zero_rows_checker is None:
+            return False
+        batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+        try:
+            return bool(self._zero_rows_checker(service_id, domain, batch_uuid))
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper zero-row check failed",
+                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                exc_info=True,
+            )
+            return False
 
     def reap(
         self,
@@ -223,10 +258,17 @@ class PublicationReaper:
         max_age_seconds: float | None = None,
         limit: int = 500,
         after: tuple[datetime, str] | None = None,
+        pending_after: tuple[datetime, str] | None = None,
         abandon_after_seconds: float | None = None,
+        scan_archives: bool = True,
+        scan_pending: bool = True,
     ) -> ReapResult:
-        orphans = self._control.committed_archive_manifests(
-            service_id, min_age_seconds=grace_seconds, max_age_seconds=max_age_seconds, after=after, limit=limit
+        orphans = (
+            self._control.committed_archive_manifests(
+                service_id, min_age_seconds=grace_seconds, max_age_seconds=max_age_seconds, after=after, limit=limit
+            )
+            if scan_archives
+            else []
         )
         cursor = (orphans[-1][2], orphans[-1][0]) if len(orphans) >= limit else None
         domains = self._control.pending_publication_domains(service_id)
@@ -242,9 +284,16 @@ class PublicationReaper:
         pending: dict[str, dict[str, Any]] = {b: s for b, s in states.items() if s["status"] == "pending"}
 
         pending_direct = (
-            self._control.pending_publication_manifests(service_id, min_age_seconds=grace_seconds, limit=limit)
-            if after is None
+            self._control.pending_publication_manifests(
+                service_id, min_age_seconds=grace_seconds, after=pending_after, limit=limit
+            )
+            if scan_pending
             else []
+        )
+        pending_cursor = (
+            (pending_direct[-1]["updated_at"], pending_direct[-1]["batch_id"])
+            if len(pending_direct) >= limit and pending_direct[-1].get("updated_at") is not None
+            else None
         )
         direct_batches: set[str] = set()
         for row in pending_direct:
@@ -260,9 +309,14 @@ class PublicationReaper:
                     "updated_at": row.get("updated_at"),
                     "source_keys": row.get("source_keys"),
                 }
+            else:
+                if row.get("updated_at") is not None:
+                    pending[b].setdefault("updated_at", row["updated_at"])
+                if row.get("source_keys") is not None:
+                    pending[b]["source_keys"] = row["source_keys"]
 
         if not pending:
-            return ReapResult((), {}, 0, len(orphans), cursor)
+            return ReapResult((), {}, 0, len(orphans), cursor, pending_cursor=pending_cursor)
 
         # Check ClickHouse visible receipts first for every stale pending publication so receipts
         # already visible in ClickHouse are reconciled in Postgres regardless of archive manifest state.
@@ -305,6 +359,8 @@ class PublicationReaper:
 
         kept: Counter[str] = Counter()
         unprovable: list[str] = []
+        auto_abandoned: list[str] = []
+        direct_fallback: list[str] = []
         provable_pending = [b for b in remaining_pending if b in candidates]
         sources = self._control.archive_manifest_source_states(
             service_id, sorted({candidates[b] for b in provable_pending})
@@ -312,17 +368,39 @@ class PublicationReaper:
         replacements: dict[str, frozenset[str]] = {}
         for batch_id in provable_pending:
             manifest_id = candidates[batch_id]
-            owners = _republished_under(manifest_id, sources.get(manifest_id, ()))
-            if owners is None:
-                kept["sources_not_republished"] += 1
-                unprovable.append(batch_id)
-            elif pending[batch_id]["age_seconds"] < grace_seconds:
-                kept["recently_updated"] += 1
-            else:
-                replacements[batch_id] = owners
+            manifest_sources = sources.get(manifest_id, ())
+            owners = _republished_under(manifest_id, manifest_sources)
+            if owners is not None:
+                if pending[batch_id]["age_seconds"] < grace_seconds:
+                    kept["recently_updated"] += 1
+                else:
+                    replacements[batch_id] = owners
+                continue
+            if batch_id in direct_batches and (
+                pending[batch_id].get("source_keys") is not None or not manifest_sources
+            ):
+                direct_fallback.append(batch_id)
+                continue
+            if _sources_settled_with_missing(manifest_sources):
+                info = pending[batch_id]
+                if info["age_seconds"] < grace_seconds:
+                    kept["recently_updated"] += 1
+                elif self._zero_rows_checker is None:
+                    kept["sources_not_republished"] += 1
+                    unprovable.append(batch_id)
+                elif self._has_zero_clickhouse_rows(service_id, info["domain"], info["generation"], batch_id):
+                    auto_abandoned.append(batch_id)
+                else:
+                    kept["clickhouse_rows_present"] += 1
+                    unprovable.append(batch_id)
+                continue
+            kept["sources_not_republished"] += 1
+            unprovable.append(batch_id)
+
         direct_proven: list[str] = []
+        direct_eval_set = set(direct_fallback)
         for batch_id in remaining_pending:
-            if batch_id not in candidates and batch_id in direct_batches:
+            if (batch_id not in candidates and batch_id in direct_batches) or batch_id in direct_eval_set:
                 info = pending[batch_id]
                 domain = info["domain"]
                 source_domains = _PUBLICATION_SOURCE_DOMAINS.get(domain)
@@ -337,38 +415,48 @@ class PublicationReaper:
                 if info["age_seconds"] < required_age:
                     kept["recently_updated"] += 1
                     continue
+                is_missing = False
                 if source_keys is not None:
-                    sources_ok = bool(source_keys) and self._control.all_sources_durable(
-                        service_id, source_domains, source_keys
-                    )
+                    unique_keys = sorted({str(k) for k in source_keys if k})
+                    if not unique_keys:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
+                    statuses_by_key = self._control.source_statuses_for_keys(service_id, source_domains, unique_keys)
+                    if len(statuses_by_key) != len(unique_keys):
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
+                    statuses_set = set(statuses_by_key.values())
+                    if statuses_set <= _DURABLE_DIRECT_SOURCE_STATUSES:
+                        is_missing = False
+                    elif statuses_set <= _SETTLED_OR_MISSING_SOURCE_STATUSES and "source_missing" in statuses_set:
+                        is_missing = True
+                    else:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
                 else:
                     updated_at = info.get("updated_at")
                     sources_ok = updated_at is not None and self._control.has_settled_durable_sources_before(
                         service_id, source_domains, cutoff=updated_at
                     )
-                if not sources_ok:
-                    kept["sources_not_republished"] += 1
-                    unprovable.append(batch_id)
-                    continue
+                    if not sources_ok:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
                 if self._zero_rows_checker is None:
-                    kept["clickhouse_rows_unverified"] += 1
+                    kept["sources_not_republished" if is_missing else "clickhouse_rows_unverified"] += 1
                     unprovable.append(batch_id)
                     continue
-                batch_uuid = publication_batch_uuid(service_id, domain, info["generation"], batch_id)
-                try:
-                    no_rows = bool(self._zero_rows_checker(service_id, domain, batch_uuid))
-                except Exception:
-                    logger.warning(
-                        "high-scale publication reaper zero-row check failed",
-                        extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
-                        exc_info=True,
-                    )
-                    no_rows = False
-                if not no_rows:
+                if not self._has_zero_clickhouse_rows(service_id, domain, info["generation"], batch_id):
                     kept["clickhouse_rows_present"] += 1
                     unprovable.append(batch_id)
                     continue
-                direct_proven.append(batch_id)
+                if is_missing:
+                    auto_abandoned.append(batch_id)
+                else:
+                    direct_proven.append(batch_id)
 
         replacement_domains = self._control.archive_manifest_domains(
             service_id, sorted({m for owners in replacements.values() for m in owners})
@@ -401,7 +489,7 @@ class PublicationReaper:
             else []
         )
         superseded = tuple(sorted(proven))
-        abandoned = tuple(sorted(stale))
+        abandoned = tuple(sorted({*stale, *auto_abandoned}))
         applied = self._control.mark_publications_superseded(service_id, superseded) if apply and superseded else 0
         abandoned_applied = (
             self._control.mark_publications_abandoned(service_id, abandoned) if apply and abandoned else 0
@@ -419,7 +507,20 @@ class PublicationReaper:
             reconciled,
             reconciled_applied,
             dict(sorted(Counter(pending[b]["domain"] for b in reconciled).items())),
+            pending_cursor=pending_cursor,
         )
+
+
+def _sources_settled_with_missing(sources: Sequence[tuple[str | None, str | None]]) -> bool:
+    if not sources:
+        return False
+    saw_missing = False
+    for status, _owner in sources:
+        if status not in _SETTLED_OR_MISSING_SOURCE_STATUSES:
+            return False
+        if status == "source_missing":
+            saw_missing = True
+    return saw_missing
 
 
 def _republished_under(manifest_id: str, sources: Sequence[tuple[str | None, str | None]]) -> frozenset[str] | None:
@@ -441,7 +542,10 @@ def _visible_receipts_from_environment() -> VisibleReceipts:
     settings = app_config.load_clickhouse_config()
     if settings is None:
         raise RuntimeError("publication reaper requires CLICKHOUSE_ENABLED=true")
-    return clickhouse_visible_receipts(ClickHouseClient(settings))
+    client = ClickHouseClient(settings)
+    fn = clickhouse_visible_receipts(client)
+    fn._clickhouse_client = client  # type: ignore[attr-defined]
+    return fn
 
 
 def _zero_rows_checker_from_environment() -> ZeroRowsChecker | None:
@@ -451,7 +555,10 @@ def _zero_rows_checker_from_environment() -> ZeroRowsChecker | None:
     settings = app_config.load_clickhouse_config()
     if settings is None:
         return None
-    return clickhouse_batch_has_no_rows(ClickHouseClient(settings))
+    client = ClickHouseClient(settings)
+    fn = clickhouse_batch_has_no_rows(client)
+    fn._clickhouse_client = client  # type: ignore[attr-defined]
+    return fn
 
 
 def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper | None:
@@ -465,6 +572,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
+        limit=max(1, int(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_LIMIT", "1000"))),
     )
 
 
@@ -496,54 +604,74 @@ def _main(argv: Sequence[str] | None) -> int:
         parser.error("--abandon-older-than-days must be positive")
     abandon_after = None if args.abandon_older_than_days is None else args.abandon_older_than_days * 86400
 
-    reaper = PublicationReaper(
-        control=PostgresControlPlane(),
-        visible_receipts=_visible_receipts_from_environment(),
-        zero_rows_checker=_zero_rows_checker_from_environment(),
-    )
-    by_domain: Counter[str] = Counter()
-    abandoned_by_domain: Counter[str] = Counter()
-    kept: Counter[str] = Counter()
-    applied = abandoned = scanned = pages = 0
-    cursor: tuple[datetime, str] | None = None
-    while pages < args.max_pages:
-        result = reaper.reap(
-            args.service_id,
-            apply=args.apply,
-            grace_seconds=args.grace_seconds,
-            max_age_seconds=args.max_age_seconds,
-            limit=args.page_size,
-            after=cursor,
-            abandon_after_seconds=abandon_after,
+    visible_receipts = _visible_receipts_from_environment()
+    zero_rows_checker: ZeroRowsChecker | None = None
+    try:
+        zero_rows_checker = _zero_rows_checker_from_environment()
+        reaper = PublicationReaper(
+            control=PostgresControlPlane(),
+            visible_receipts=visible_receipts,
+            zero_rows_checker=zero_rows_checker,
         )
-        pages += 1
-        by_domain.update(result.by_domain)
-        abandoned_by_domain.update(result.abandoned_by_domain)
-        abandoned += result.abandoned_applied
-        kept.update(result.kept)
-        applied += result.applied
-        scanned += result.scanned
-        cursor = result.cursor
-        if cursor is None:
-            break
-    sys.stdout.write(
-        json.dumps(
-            {
-                "service_id": args.service_id,
-                "apply": args.apply,
-                "scanned_archive_manifests": scanned,
-                "would_supersede": dict(sorted(by_domain.items())),
-                "applied": applied,
-                "would_abandon": dict(sorted(abandoned_by_domain.items())),
-                "abandoned": abandoned,
-                "kept": dict(sorted(kept.items())),
-                "complete": cursor is None,
-            },
-            indent=1,
+        by_domain: Counter[str] = Counter()
+        abandoned_by_domain: Counter[str] = Counter()
+        kept: Counter[str] = Counter()
+        applied = abandoned = scanned = pages = 0
+        cursor: tuple[datetime, str] | None = None
+        pending_cursor: tuple[datetime, str] | None = None
+        archives_done = False
+        pending_done = False
+        while pages < args.max_pages:
+            result = reaper.reap(
+                args.service_id,
+                apply=args.apply,
+                grace_seconds=args.grace_seconds,
+                max_age_seconds=args.max_age_seconds,
+                limit=args.page_size,
+                after=cursor,
+                pending_after=pending_cursor,
+                abandon_after_seconds=abandon_after,
+                scan_archives=not archives_done,
+                scan_pending=not pending_done,
+            )
+            pages += 1
+            by_domain.update(result.by_domain)
+            abandoned_by_domain.update(result.abandoned_by_domain)
+            abandoned += result.abandoned_applied
+            kept.update(result.kept)
+            applied += result.applied
+            scanned += result.scanned
+            cursor = result.cursor
+            pending_cursor = result.pending_cursor
+            if cursor is None:
+                archives_done = True
+            if pending_cursor is None:
+                pending_done = True
+            if archives_done and pending_done:
+                break
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "service_id": args.service_id,
+                    "apply": args.apply,
+                    "scanned_archive_manifests": scanned,
+                    "would_supersede": dict(sorted(by_domain.items())),
+                    "applied": applied,
+                    "would_abandon": dict(sorted(abandoned_by_domain.items())),
+                    "abandoned": abandoned,
+                    "kept": dict(sorted(kept.items())),
+                    "complete": archives_done and pending_done,
+                },
+                indent=1,
+            )
+            + "\n"
         )
-        + "\n"
-    )
-    return 0
+        return 0
+    finally:
+        for helper in (visible_receipts, zero_rows_checker):
+            client = getattr(helper, "_clickhouse_client", None)
+            if client is not None and callable(getattr(client, "close", None)):
+                client.close()
 
 
 if __name__ == "__main__":
