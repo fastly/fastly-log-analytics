@@ -2867,6 +2867,38 @@ describe("P2-5 summary-backed Insights detectors", () => {
     },
   );
 
+  it.each(["complete", "missing baseline", "missing window"])(
+    "preserves connection reuse source coverage for %s",
+    async (kind) => {
+      const make = (timestamp: number, baseline: boolean): SummaryRow[] => [
+        ...basePresenceRows(100).filter((row) =>
+          !(row.value === "ins_source" && row.field === "conn_requests"
+            && kind === (baseline ? "missing baseline" : "missing window"))),
+        { bundle: "dim_totals", bucket: null, field: "ip", value: "all_fields", truncated: false, count: 100 },
+        { bundle: "all_fields", bucket: timestamp, field: "ip", value: "192.0.2.1", count: 3 },
+        { bundle: "all_fields", bucket: timestamp, field: "ip", value: "", count: 97 },
+      ];
+      const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hconn-b.parquet";
+      const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hconn-w.parquet";
+      const bBuf = writeSummaryParquet(make(W0, true));
+      const wBuf = writeSummaryParquet(make(W1, false));
+      const files = [
+        { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+        { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+      ];
+      const src = { ...fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]),
+        cacheScope: `connection-abuse-coverage-${kind}` };
+      vi.useFakeTimers({ toFake: ["Date"], now: END });
+      const result = await insightsFromRollup(withSettings({
+        ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+      }), [], src, signal).finally(() => vi.useRealTimers());
+      const card = result!.insights.find((item) => item.id === "connection_abuse");
+      expect(card).toBeDefined();
+      expect(Boolean(card?.placeholder)).toBe(kind !== "complete");
+      expect(result!.deferred_detectors.includes("connection_abuse")).toBe(kind !== "complete");
+    },
+  );
+
   it.each([
     ["legacy baseline", true, false, false, false, false, false, false],
     ["legacy window", false, true, false, false, false, false, false],

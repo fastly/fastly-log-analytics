@@ -2143,6 +2143,9 @@ export async function insightsFromRollup(
     ...baselineDeferred,
   ].filter((id) =>
     (id === "connection_type_mix" && (windowDeferred.has(id) || baselineDeferred.has(id)))
+    || (id === "connection_abuse" && [wRollup, bRollup].some((rollup) =>
+      GENERATED_INSIGHT_SUMMARY_CONTRACT.connection_abuse.required_fields
+        .some((field) => !rollup.present?.has(`ins_source/${field}`))))
     || (!ipRuledOut.has(id) && !rawRuledOut.has(id)),
   ));
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
