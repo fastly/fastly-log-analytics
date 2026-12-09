@@ -3627,6 +3627,162 @@ def test_archive_expirer_leaves_a_manifest_unmarked_when_deletion_fails() -> Non
     assert expirer.expire("svc") == 1 and control.marked == ["good"]
 
 
+def test_archive_expirer_calls_prune_expired_ledger_rows_with_raw_retention() -> None:
+    control = MagicMock()
+    control.expirable_archive_manifests.return_value = ()
+    control.prune_expired_ledger_rows.return_value = {}
+    expirer = access.HighScaleArchiveExpirer(
+        control=control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30, "rum_vitals": 0, "rum_errors": 14},
+    )
+    assert expirer.expire("svc", limit=123) == 0
+    control.prune_expired_ledger_rows.assert_called_once_with(
+        "svc",
+        {"request": 30, "rum_vitals": 0, "rum_errors": 14},
+        limit=123,
+    )
+
+
+def test_prune_expired_ledger_rows_respects_retention_bounds_fks_and_pending() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-ledger-prune"
+
+    def _cleanup() -> None:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_deletion_authorizations WHERE manifest_id LIKE %s", (f"{sid}:%",))
+            conn.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_publication_manifests WHERE service_id = %s", (sid,))
+
+    def _insert_archive(mid: str, domain: str, *, expired_hours_ago: float | None) -> None:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, source_checksum, "
+                "source_size, artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
+                "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
+                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, archive_expired_at) VALUES "
+                "(%s, %s, %s, %s, 'c', 1, %s, 'c', 1, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
+                "clock_timestamp(), clock_timestamp(), 0, 1, 'source_deleted', "
+                "CASE WHEN %s::double precision IS NULL THEN NULL "
+                "ELSE clock_timestamp() - make_interval(secs => %s::double precision) END)",
+                (
+                    mid,
+                    sid,
+                    domain,
+                    f"raw/{mid}",
+                    f"s3://a/{mid}.parquet",
+                    None if expired_hours_ago is None else expired_hours_ago * 3600.0,
+                    0.0 if expired_hours_ago is None else expired_hours_ago * 3600.0,
+                ),
+            )
+
+    def _insert_source(
+        key: str,
+        domain: str,
+        status: str,
+        *,
+        age_days: float,
+        manifest_id: str | None = None,
+        with_auth_manifest: str | None = None,
+    ) -> None:
+        oid = f"{sid}:{key}"
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, size_bytes, "
+                "status, archive_manifest_id, updated_at) VALUES (%s, %s, %s, %s, 'c', 1, %s, %s, "
+                "clock_timestamp() - make_interval(days => %s))",
+                (oid, sid, domain, key, status, manifest_id, age_days),
+            )
+            if with_auth_manifest is not None:
+                conn.execute(
+                    "INSERT INTO high_scale_archive_manifest_sources (manifest_id, source_key, source_checksum, "
+                    "source_size, row_start, row_count, deletion_deadline) VALUES (%s, %s, 'c', 1, 0, 1, clock_timestamp())",
+                    (with_auth_manifest, key),
+                )
+                conn.execute(
+                    "INSERT INTO high_scale_deletion_authorizations (object_id, manifest_id, owner_epoch) "
+                    "VALUES (%s, %s, 1)",
+                    (oid, with_auth_manifest),
+                )
+
+    def _insert_pub(bid: str, domain: str, status: str, *, age_days: float) -> None:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_publication_manifests (batch_id, service_id, domain, generation, batch_digest, "
+                "expected_rows, visible_rows, status, updated_at) VALUES (%s, %s, %s, '1', 'sha256:x', 1, 0, %s, "
+                "clock_timestamp() - make_interval(days => %s))",
+                (bid, sid, domain, status, age_days),
+            )
+
+    _cleanup()
+    try:
+        m_old = f"{sid}:m-old"
+        m_recent = f"{sid}:m-recent"
+        m_live = f"{sid}:m-live"
+        m_rum_zero = f"{sid}:m-rum-zero"
+        _insert_archive(m_old, "request", expired_hours_ago=48.0)
+        _insert_archive(m_recent, "request", expired_hours_ago=2.0)
+        _insert_archive(m_live, "request", expired_hours_ago=None)
+        _insert_archive(m_rum_zero, "rum_vitals", expired_hours_ago=48.0)
+
+        # cutoff_days for request (retention=10) is 10 + 1 + 1 = 12.
+        _insert_source("k-old-del", "request", "source_deleted", age_days=15, manifest_id=m_old, with_auth_manifest=m_old)
+        _insert_source("k-old-miss", "request", "source_missing", age_days=15)
+        _insert_source("k-young-del", "request", "source_deleted", age_days=11)
+        _insert_source("k-recent-exp", "request", "source_deleted", age_days=15, manifest_id=m_recent, with_auth_manifest=m_recent)
+        _insert_source("k-live-arch", "request", "source_deleted", age_days=15, manifest_id=m_live, with_auth_manifest=m_live)
+        _insert_source("k-rum-zero", "rum_vitals", "source_deleted", age_days=90, manifest_id=m_rum_zero, with_auth_manifest=m_rum_zero)
+
+        # Publications: derived request domains & rum_errors_aggregate (retention=5 -> cutoff=7), plus pending & rum_vitals (0).
+        _insert_pub(f"{sid}:pub-req-vis", "request", "visible", age_days=13)
+        _insert_pub(f"{sid}:pub-cmcd-sup", "cmcd", "superseded", age_days=13)
+        _insert_pub(f"{sid}:pub-net-abn", "network_dimensions", "abandoned", age_days=13)
+        _insert_pub(f"{sid}:pub-perf-young", "performance_scatter", "visible", age_days=11)
+        _insert_pub(f"{sid}:pub-req-pending", "request", "pending", age_days=60)
+        _insert_pub(f"{sid}:pub-rumv-zero", "rum_vitals", "visible", age_days=90)
+        _insert_pub(f"{sid}:pub-rumva-zero", "rum_vitals_aggregate", "visible", age_days=90)
+        _insert_pub(f"{sid}:pub-rumea-old", "rum_errors_aggregate", "visible", age_days=8)
+
+        counts = control.prune_expired_ledger_rows(
+            sid, {"request": 10, "rum_vitals": 0, "rum_errors": 5}, limit=2000
+        )
+        assert counts["archive_manifests"] >= 1
+        assert counts["source_objects"] == 2
+        assert counts["publication_manifests"] == 4
+
+        with control.transaction(read_only=True) as conn:
+            remaining_archives = {
+                r[0]
+                for r in conn.execute("SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s", (sid,)).fetchall()
+            }
+            remaining_sources = {
+                r[0]
+                for r in conn.execute("SELECT object_key FROM high_scale_source_objects WHERE service_id = %s", (sid,)).fetchall()
+            }
+            remaining_pubs = {
+                r[0]
+                for r in conn.execute("SELECT batch_id FROM high_scale_publication_manifests WHERE service_id = %s", (sid,)).fetchall()
+            }
+        assert remaining_archives == {m_recent, m_live, m_rum_zero}
+        assert remaining_sources == {"k-young-del", "k-recent-exp", "k-live-arch", "k-rum-zero"}
+        assert remaining_pubs == {
+            f"{sid}:pub-perf-young",
+            f"{sid}:pub-req-pending",
+            f"{sid}:pub-rumv-zero",
+            f"{sid}:pub-rumva-zero",
+        }
+
+        # Verify bounded limit deletes at most `limit` rows per table.
+        for i in range(5):
+            _insert_pub(f"{sid}:pub-bounded-{i}", "request_aggregate", "visible", age_days=20)
+        bounded = control.prune_expired_ledger_rows(sid, {"request": 10}, limit=2)
+        assert bounded["publication_manifests"] == 2
+    finally:
+        _cleanup()
+
+
 def test_deletion_sweeper_also_runs_the_archive_expirer() -> None:
     expirer = MagicMock()
     controller = MagicMock()

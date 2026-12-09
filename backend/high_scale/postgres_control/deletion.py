@@ -19,7 +19,7 @@ from backend.high_scale.archive import (
 )
 
 logger = logging.getLogger("backend.high_scale.postgres_control")
-from backend.high_scale.postgres_control.control_plane import _observed_utc
+from backend.high_scale.postgres_control.control_plane import ARCHIVE_EXPIRY_MARGIN_DAYS, _observed_utc
 
 
 @dataclass(frozen=True)
@@ -318,7 +318,7 @@ class HighScaleArchiveExpirer:
     the archive until after the matching ClickHouse TTL.
     """
 
-    MARGIN_DAYS = 1
+    MARGIN_DAYS = ARCHIVE_EXPIRY_MARGIN_DAYS
 
     def __init__(
         self,
@@ -332,9 +332,8 @@ class HighScaleArchiveExpirer:
         self._retention_loader = retention_loader or _configured_domain_retention
 
     def expire(self, service_id: str, *, limit: int = 100) -> int:
-        retention = {
-            d: (days + self.MARGIN_DAYS if days > 0 else 0) for d, days in self._retention_loader(service_id).items()
-        }
+        domain_retention = dict(self._retention_loader(service_id))
+        retention = {d: (days + self.MARGIN_DAYS if days > 0 else 0) for d, days in domain_retention.items()}
         try:
             svc_cfg = config.load_config(service_id)
         except Exception:
@@ -358,6 +357,9 @@ class HighScaleArchiveExpirer:
                 )
                 continue
             expired += 1
+        prune = getattr(self._control, "prune_expired_ledger_rows", None)
+        if callable(prune):
+            prune(service_id, domain_retention, limit=limit)
         return expired
 
 
