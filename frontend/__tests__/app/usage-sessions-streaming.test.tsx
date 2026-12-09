@@ -725,7 +725,13 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(mockGet).toHaveBeenCalledWith(
       '/api/usage/current-storage',
       expect.objectContaining({
-        params: { query: { start: '2026-01-01T00:00:00Z', end: '2026-01-01T01:00:00Z' } },
+        params: {
+          query: {
+            start: '2026-01-01T00:00:00Z',
+            end: '2026-01-01T01:00:00Z',
+            include_intervals: false,
+          },
+        },
       }),
     )
   })

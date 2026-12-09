@@ -16392,6 +16392,16 @@
             }
           },
           {
+            "name": "include_intervals",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Intervals"
+            }
+          },
+          {
             "name": "service",
             "in": "query",
             "required": false,

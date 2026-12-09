@@ -2039,6 +2039,14 @@ def test_current_storage_uses_local_high_scale_intervals_and_ignores_platform(cl
         assert body["storage_intervals"] == []
         assert body["observed_at"] is not None
         platform_api.assert_not_called()
+
+        compact_resp = client.get(
+            "/api/usage/current-storage",
+            params={"start": "2026-11-20T10:00:00Z", "end": "2026-11-20T14:00:00Z", "include_intervals": "false"},
+            headers={"x-fastly-service-id": svc},
+        )
+        assert compact_resp.status_code == 200
+        assert compact_resp.json()["storage_intervals"] == []
     finally:
         app.dependency_overrides.pop(get_source, None)
         _STORAGE_INSPECTION_CACHE.pop((svc, "b", ""), None)

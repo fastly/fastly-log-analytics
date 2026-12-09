@@ -360,7 +360,12 @@ export function browserOpsSource(
     const callEpoch = opsCacheEpoch;
     const cache = await openFold(callEpoch, signal?.aborted === true);
     if (!cache || callEpoch !== opsCacheEpoch || signal?.aborted) return;
-    const bytes = serialize(fold);
+    let bytes: ArrayBuffer;
+    try {
+      bytes = serialize(fold);
+    } catch {
+      return;
+    }
     const writePromise = cache
       .put(
         url,

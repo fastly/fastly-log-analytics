@@ -159,6 +159,7 @@ export function UsagePageContent({
             query: {
               start: queryStartTime ?? undefined,
               end: queryEndTime ?? undefined,
+              include_intervals: false,
             },
           },
         }),

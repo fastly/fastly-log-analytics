@@ -651,6 +651,33 @@ describe("adapter.ts domain route dispatching", () => {
       live_bytes: body.live_bytes,
     });
     expect("storage_intervals" in compactBody).toBe(false);
+
+    const origStringify = JSON.stringify;
+    let threwOnce = false;
+    vi.spyOn(JSON, "stringify").mockImplementation((value, ...rest) => {
+      if (
+        !threwOnce &&
+        value &&
+        typeof value === "object" &&
+        "storage_intervals" in (value as Record<string, unknown>)
+      ) {
+        threwOnce = true;
+        throw new RangeError("Invalid string length");
+      }
+      return origStringify(value, ...(rest as [never, never]));
+    });
+    const fallbackResponse = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?${params}`),
+    );
+    expect(fallbackResponse?.status).toBe(200);
+    const fallbackBody = await fallbackResponse!.json();
+    expect(threwOnce).toBe(true);
+    expect(fallbackBody).toMatchObject({
+      deleted_bytes: 700,
+      total_billed_gb_hours: body.total_billed_gb_hours,
+      live_bytes: body.live_bytes,
+    });
+    expect("storage_intervals" in fallbackBody).toBe(false);
   });
 
   it("subtracts deleted Parquet keys from snapshotLive and includes compaction outputs in liveSinceSnapshot", async () => {

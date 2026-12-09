@@ -785,6 +785,7 @@ def prewarm_usage_storage(service_id: str) -> None:
 def usage_current_storage(
     start: str = Query(default=""),
     end: str = Query(default=""),
+    include_intervals: bool = Query(default=True),
     source: dict[str, Any] = Depends(get_source),
 ) -> CurrentStorageResponse:
     src = source
@@ -793,6 +794,13 @@ def usage_current_storage(
 
     from backend.core.storage_billing import StorageBillingInterval, calculate_storage_billing
     from backend.utils.date_utils import iso_z, parse_date_window, parse_window_str_to_dt
+
+    want_intervals = include_intervals if isinstance(include_intervals, bool) else True
+
+    def _shape_storage_response(data: dict[str, Any]) -> dict[str, Any]:
+        if want_intervals or not data.get("storage_intervals"):
+            return data
+        return {**data, "storage_intervals": []}
 
     now = datetime.now(UTC)
     observed_at = iso_z(now)
@@ -827,7 +835,7 @@ def usage_current_storage(
         storage_memo_key = f"{service_id}:{storage_memo_digest}"
         cached_storage = _USAGE_RESPONSE_MEMO.get_with_telemetry(storage_memo_key)
         if cached_storage is not None:
-            return CurrentStorageResponse.with_telemetry(**cached_storage)
+            return CurrentStorageResponse.with_telemetry(**_shape_storage_response(cached_storage))
 
         rolling_key = _rolling_storage_cache_key(
             service_id,
@@ -842,7 +850,7 @@ def usage_current_storage(
             fresh_rolling = _USAGE_ROLLING_STORAGE_CACHE.get(rolling_key)
             if fresh_rolling is not None:
                 return CurrentStorageResponse.with_telemetry(
-                    **{**fresh_rolling, "start": start_str, "end": end_str, "is_cached": True}
+                    **_shape_storage_response({**fresh_rolling, "start": start_str, "end": end_str, "is_cached": True})
                 )
 
         def _compute_storage() -> dict[str, Any]:
@@ -1207,11 +1215,11 @@ def usage_current_storage(
 
                     threading.Thread(target=_refresh_rolling_storage, name="usage-storage-swr", daemon=True).start()
                 return CurrentStorageResponse.with_telemetry(
-                    **{**stale_rolling, "start": start_str, "end": end_str, "is_cached": True}
+                    **_shape_storage_response({**stale_rolling, "start": start_str, "end": end_str, "is_cached": True})
                 )
 
         result_payload = _USAGE_RESPONSE_MEMO.coalesce(f"usage_current_storage:{storage_memo_key}", _compute_storage)
-        resp: CurrentStorageResponse = CurrentStorageResponse.with_telemetry(**result_payload)
+        resp: CurrentStorageResponse = CurrentStorageResponse.with_telemetry(**_shape_storage_response(result_payload))
         return resp
     except Exception as e:
         raise_internal(logger, e, code="usage_storage_failed")

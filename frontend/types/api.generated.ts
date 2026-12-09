@@ -28567,6 +28567,7 @@ export interface operations {
             query?: {
                 start?: string;
                 end?: string;
+                include_intervals?: boolean;
                 service?: string | null;
                 service_id?: string | null;
             };
