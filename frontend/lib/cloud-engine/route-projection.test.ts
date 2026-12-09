@@ -407,18 +407,23 @@ describe("Cloud route column projections", () => {
       network("/api/network/bundle", { sections: ["quality", "pop_health", "transport"] }),
       network("/api/network/bundle", {}),
     ]);
-    // All /network endpoints share the canonical NETWORK_SCAN_COLUMNS superset so concurrent
-    // calls coalesce onto a single file.scopedKey and single DuckDB registration.
+    // Each /network endpoint projects only its active scans' columns plus filters,
+    // falling back to NETWORK_SCAN_COLUMNS when the section list can't be parsed.
     const canonical = [...NETWORK_SCAN_COLUMNS].toSorted();
-    expect(networkScanColumns("/api/network/bundle", transport)?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-health", { ...page, sections: ["buckets", "cities", "map_buckets"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-health", { ...page, sections: ["buckets", "cities", "map_buckets"], map_asn: "600" })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-quality", {})?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput", "region", "asn_client"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/bundle", { sections: ["pop_health"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/bundle", { sections: ["transport"], filters: { host: ["a.example"] } })?.toSorted())
-      .toEqual([...NETWORK_SCAN_COLUMNS, "host"].toSorted());
+    expect(networkScanColumns("/api/network/bundle", transport)).not.toContain("city");
+    expect(networkScanColumns("/api/network-health", { ...page, sections: ["buckets", "cities", "map_buckets"] })).not.toContain("as_name");
+    expect(networkScanColumns("/api/network-health", { ...page, sections: ["buckets", "cities", "map_buckets"], map_asn: "600" })).toContain("asn");
+    expect(networkScanColumns("/api/network-health", { ...page, sections: ["shielding_analysis"] })?.toSorted()).toEqual([
+      "edge", "fastly_pop", "ottfb", "pop", "prid", "rid", "service_id", "timestamp", "ts_ms", "ttfb",
+    ]);
+    expect(networkScanColumns("/api/network-quality", {})).toContain("client_cwnd");
+    expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] })?.toSorted()).toEqual([
+      "elapsed", "resp_body_size", "resp_bytes", "service_id", "time_elapsed_usec", "timestamp", "ts_ms",
+    ]);
+    expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput", "region", "asn_client"] })).toContain("client_tcpi_rttvar");
+    expect(networkScanColumns("/api/network/bundle", { sections: ["pop_health"] })).not.toContain("delivery_rate");
+    expect(networkScanColumns("/api/network/bundle", { sections: ["transport"], filters: { host: ["a.example"] } }))
+      .toContain("host");
     expect(networkScanColumns("/api/network/bundle", { filters: "host" })).toBeNull();
     expect(networkScanColumns("/api/network/bundle", { sections: "transport" })?.toSorted()).toEqual(canonical);
   });

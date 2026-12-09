@@ -281,12 +281,22 @@ const settledOpsReads = new Map<string, SettledOpsRead>();
 
 interface InFlightFoldRead<T> {
   key: string;
+  scopeKey: string;
+  from: string;
+  to: string;
+  fromMs: number;
+  toMs: number;
   controller: AbortController;
   waiters: Set<Waiter>;
   promise: Promise<T>;
 }
 
 interface SettledFoldRead<T> {
+  scopeKey: string;
+  from: string;
+  to: string;
+  fromMs: number;
+  toMs: number;
   at: number;
   result: T;
 }
@@ -714,14 +724,16 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
   options?: {
     user?: string;
     role?: string;
+    coveringOk?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   };
+  sliceResult?: (result: T, fromMs: number, toMs: number) => T;
   inFlight: Map<string, InFlightFoldRead<T>>;
   settled: Map<string, SettledFoldRead<T>>;
   exec: (signal: AbortSignal, onProgress: (progress: RunProgress) => void, identity: OpsIdentity) => Promise<T>;
 }): Promise<T> {
-  const { op, range, extraKey, options, inFlight, settled, exec } = params;
+  const { op, range, extraKey, options, sliceResult, inFlight, settled, exec } = params;
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(abortError());
   const identity = currentOpsIdentity({
@@ -729,6 +741,14 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     role: options?.role,
   });
   const startEpoch = currentOpsCacheEpoch();
+  const scopeKey = JSON.stringify([
+    op,
+    identity.user,
+    identity.role,
+    activeOpsUser(),
+    dashboardCacheIdentity(),
+    startEpoch,
+  ]);
   const key = JSON.stringify([
     op,
     identity.user,
@@ -740,6 +760,8 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     range.to,
     ...extraKey,
   ]);
+  const fromMs = Date.parse(range.from);
+  const toMs = Date.parse(range.to);
   const now = Date.now();
   for (const [k, entry] of settled) {
     if (now - entry.at >= OPS_READ_TTL_MS) settled.delete(k);
@@ -747,12 +769,60 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
   const hit = settled.get(key);
   if (hit) return Promise.resolve(hit.result);
 
+  if (options?.coveringOk && Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
+    let bestSettled: SettledFoldRead<T> | null = null;
+    let bestSettledSpan = Number.POSITIVE_INFINITY;
+    for (const candidate of settled.values()) {
+      if (candidate.scopeKey !== scopeKey) continue;
+      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
+      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
+        const span = candidate.toMs - candidate.fromMs;
+        if (span < bestSettledSpan) {
+          bestSettled = candidate;
+          bestSettledSpan = span;
+        }
+      }
+    }
+    if (bestSettled) {
+      const res =
+        bestSettled.from === range.from && bestSettled.to === range.to
+          ? bestSettled.result
+          : sliceResult
+            ? sliceResult(bestSettled.result, fromMs, toMs)
+            : bestSettled.result;
+      return Promise.resolve(res);
+    }
+  }
+
   let entry = inFlight.get(key);
-  if (!entry) {
+  let coveringEntry: InFlightFoldRead<T> | null = null;
+  if (!entry && options?.coveringOk && Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
+    let bestSpan = Number.POSITIVE_INFINITY;
+    for (const candidate of inFlight.values()) {
+      if (candidate.scopeKey !== scopeKey) continue;
+      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
+      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
+        const span = candidate.toMs - candidate.fromMs;
+        if (span < bestSpan) {
+          coveringEntry = candidate;
+          bestSpan = span;
+        }
+      }
+    }
+  }
+  const targetEntry = entry ?? coveringEntry;
+  if (targetEntry) {
+    entry = targetEntry;
+  } else {
     const controller = new AbortController();
     const waiters = new Set<Waiter>();
     entry = {
       key,
+      scopeKey,
+      from: range.from,
+      to: range.to,
+      fromMs,
+      toMs,
       controller,
       waiters,
       promise: null as unknown as Promise<T>,
@@ -774,7 +844,15 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
             const oldest = settled.keys().next().value;
             if (oldest !== undefined) settled.delete(oldest);
           }
-          settled.set(key, { at: Date.now(), result: res });
+          settled.set(key, {
+            scopeKey,
+            from: range.from,
+            to: range.to,
+            fromMs,
+            toMs,
+            at: Date.now(),
+            result: res,
+          });
         }
         return res;
       })
@@ -797,8 +875,8 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     const onAbort = () => {
       cleanup();
       if (activeEntry.waiters.size === 0) {
-        if (inFlight.get(key) === activeEntry) {
-          inFlight.delete(key);
+        if (inFlight.get(activeEntry.key) === activeEntry) {
+          inFlight.delete(activeEntry.key);
         }
         activeEntry.controller.abort(signal?.reason ?? abortError());
       }
@@ -808,7 +886,19 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     activeEntry.promise.then(
       (res) => {
         cleanup();
-        resolve(res);
+        const isStrictSubset = activeEntry.from !== range.from || activeEntry.to !== range.to;
+        if (isStrictSubset && res.liveTruncated === true) {
+          sharedFoldRead({
+            ...params,
+            options: { ...options, coveringOk: false },
+          }).then(resolve, reject);
+          return;
+        }
+        resolve(
+          isStrictSubset && sliceResult
+            ? sliceResult(res, fromMs, toMs)
+            : res,
+        );
       },
       (err) => {
         cleanup();
@@ -825,6 +915,7 @@ export function readIngestLifecycle(
     role?: string;
     minimumBilledDays?: number;
     outputsFromMs?: number | null;
+    coveringOk?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   },
@@ -839,6 +930,12 @@ export function readIngestLifecycle(
     range,
     extraKey: [minimumBilledDays, outputsFromMs ?? null],
     options,
+    sliceResult: (res, fromMs, toMs) => ({
+      ...res,
+      convertedFiles: res.convertedFiles?.filter(
+        (file) => file.timestamp >= fromMs && file.timestamp <= toMs,
+      ),
+    }),
     inFlight: inFlightIngestLifecycle,
     settled: settledIngestLifecycle,
     exec: (signal, onProgress, identity) =>

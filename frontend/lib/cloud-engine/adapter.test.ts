@@ -14,7 +14,7 @@ import * as ops from "./telemetry/client";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { CACHE_COLLAPSE_COLUMNS, insightScanColumns } from "./insight-scans";
-import { NETWORK_SCAN_COLUMNS, networkScanColumns } from "./network";
+import { networkScanColumns } from "./network";
 import { VALUE_SCAN_COLUMNS } from "./value";
 import { ASSETS_SCAN_COLUMNS } from "./assets";
 import { SESSIONS_SCAN_COLUMNS } from "./sessions";
@@ -1597,14 +1597,54 @@ describe("adapter.ts domain route dispatching", () => {
     expect((await options("/api/network-quality", post({})))?.projection).toEqual(columns("/api/network-quality"));
     const transport = (await options("/api/network/bundle", post({ sections: ["transport"] })))?.projection;
     expect(transport).toEqual(columns("/api/network/bundle", { sections: ["transport"] }));
-    expect(transport?.columns?.toSorted()).toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
+    expect(transport?.columns).not.toContain("city");
     expect((await options("/api/network/bundle", post({ sections: ["pop_health"] })))?.projection)
       .toEqual(columns("/api/network/bundle", { sections: ["pop_health"] }));
     expect((await options("/api/network/bundle", post({})))?.projection?.columns?.toSorted())
-      .toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
+      .toEqual(columns("/api/network/bundle", {}).columns?.toSorted());
     expect((await options("/api/network-health", post({
       sections: ["summary"], filters: { host: { mode: "include", values: ["example.com"] } },
     })))?.projection?.columns).toEqual([...columns("/api/network-health", { sections: ["summary"] }).columns!, "host"]);
+  });
+
+  it("short-circuits /api/network-health shielding_analysis before downloading Parquet files when edge_only or fields are missing", async () => {
+    vi.mocked(ensureCloudRange).mockClear();
+    const edgeOnlyRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: true }),
+    }));
+    expect(edgeOnlyRes?.status).toBe(200);
+    expect(await edgeOnlyRes!.json()).toEqual({
+      available: true,
+      shielding_analysis: { has_data: false, edge_only: true, rows: [], total_routes: 0, truncated: false },
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "pop", "ttfb"]));
+    const missingFieldsRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: false }),
+    }));
+    expect(missingFieldsRes?.status).toBe(200);
+    expect(await missingFieldsRes!.json()).toEqual({
+      available: true,
+      shielding_analysis: { has_data: false, requires_fields: ["prid"], rows: [], total_routes: 0, truncated: false },
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "prid", "pop", "ottfb"]));
+    const presentRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: false }),
+    }));
+    expect(presentRes?.status).toBe(200);
+    expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection?.columns?.toSorted()).toEqual(
+      networkScanColumns("/api/network-health", { sections: ["shielding_analysis"] })?.toSorted(),
+    );
   });
 
   it("says which /network scan is over budget, the columns it reads and how to narrow it", async () => {
@@ -1909,7 +1949,8 @@ describe("adapter.ts domain route dispatching", () => {
     const [from, to, , , options] = vi.mocked(ensureCloudRange).mock.calls[0];
     expect([from, to]).toEqual([residual.start_time, residual.end_time]);
     expect(options?.projection?.columns).toEqual(networkScanColumns("/api/network-quality", residual));
-    expect(options?.projection?.columns?.toSorted()).toEqual([...NETWORK_SCAN_COLUMNS].toSorted());
+    expect(options?.projection?.columns).not.toContain("ttfb");
+    expect(options?.projection?.columns).not.toContain("country");
     expect(await res!.json()).toEqual({
       ...answer, by_asn: [{ asn: 13335, avg_rttvar_ms: 0, avg_ploss_pct: 0 }],
     });

@@ -609,17 +609,54 @@ describe("Feature F21 — Network cloud-engine", () => {
     }
   });
 
-  it("unifies networkScanColumns across all /api/network* endpoints on NETWORK_SCAN_COLUMNS plus dynamic filters", () => {
-    const canonical = [...NETWORK_SCAN_COLUMNS].toSorted();
-    expect(networkScanColumns("/api/network-health", { sections: ["summary"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-health", { sections: ["buckets", "cities", "map_buckets"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/bundle", { sections: ["pop_health"] })?.toSorted()).toEqual(canonical);
-    expect(networkScanColumns("/api/network/bundle", { sections: ["transport"] })?.toSorted()).toEqual(canonical);
+  it("narrows networkScanColumns to the requested /api/network* scans plus active filter columns", () => {
+    const shielding = networkScanColumns("/api/network-health", { sections: ["shielding_analysis"] });
+    expect(shielding?.toSorted()).toEqual([
+      "edge", "fastly_pop", "ottfb", "pop", "prid", "rid", "service_id", "timestamp", "ts_ms", "ttfb",
+    ]);
+    expect(
+      networkScanColumns("/api/network-health", {
+        sections: ["shielding_analysis"],
+        filter_country: "US",
+        filter_asn: 13335,
+        filter_pop: "IAD",
+      })?.toSorted(),
+    ).toEqual([
+      "asn", "client_asn", "country", "edge", "fastly_pop", "geo_country",
+      "ottfb", "pop", "prid", "rid", "service_id", "timestamp", "ts_ms", "ttfb",
+    ]);
+    const health = networkScanColumns("/api/network-health", { sections: ["summary"] });
+    expect(health).not.toContain("rid");
+    expect(health).not.toContain("delivery_rate");
+    expect(health).toContain("as_name");
+
+    const mapCols = networkScanColumns("/api/network-health", { sections: ["buckets", "cities", "map_buckets"] });
+    expect(mapCols).toContain("metro");
+    expect(mapCols).not.toContain("as_name");
+    expect(mapCols).not.toContain("rid");
+
+    const tpCols = networkScanColumns("/api/network-quality", { quality_parts: ["throughput"] });
+    expect(tpCols?.toSorted()).toEqual([
+      "elapsed", "resp_body_size", "resp_bytes", "service_id", "time_elapsed_usec", "timestamp", "ts_ms",
+    ]);
+
+    const popCols = networkScanColumns("/api/network/bundle", { sections: ["pop_health"] });
+    expect(popCols).toContain("fastly_pop");
+    expect(popCols).not.toContain("metro");
+    expect(popCols).not.toContain("delivery_rate");
+
+    const transportCols = networkScanColumns("/api/network/bundle", { sections: ["transport"] });
+    expect(transportCols).toContain("delivery_rate");
+    expect(transportCols).not.toContain("city");
+    expect(transportCols).not.toContain("rid");
+
     expect(networkScanColumns("/api/network/bundle", {
       sections: ["transport"],
       filters: { status: { mode: "include", values: ["200"] }, host: { mode: "include", values: ["a.example"] } },
-    })?.toSorted()).toEqual([...NETWORK_SCAN_COLUMNS, "host"].toSorted());
+    })).toEqual(expect.arrayContaining([...transportCols!, "status", "host"]));
+    expect(networkScanColumns("/api/network/bundle", { sections: "transport" })?.toSorted()).toEqual(
+      [...NETWORK_SCAN_COLUMNS].toSorted(),
+    );
     expect(networkScanColumns("/api/network/bundle", { filters: "invalid-json" })).toBeNull();
   });
 

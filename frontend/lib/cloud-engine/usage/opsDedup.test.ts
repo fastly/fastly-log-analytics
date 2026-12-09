@@ -22,6 +22,28 @@ class MockWorker {
   postMessage(message: Record<string, unknown>) {
     this.posted.push(message);
     if ("options" in message) {
+      const op = message.op as string | undefined;
+      if (op === "ingestLifecycle") {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              id: message.id,
+              type: "result",
+              result: {
+                intervals: [],
+                outputs: [],
+                deletedParquetKeys: [],
+                bytes: 0,
+                complete: true,
+                provenance: "cloud:ingest_files",
+                liveTruncated: false,
+                convertedFiles: [],
+              },
+            },
+          } as MessageEvent);
+        });
+        return;
+      }
       const opts = message.options as { kind: string; from: string; to: string };
       const rows =
         opts.kind === "storage_inventory"
@@ -64,7 +86,15 @@ class MockWorker {
   jobs(): Array<{ kind: string; from: string; to: string }> {
     return this.posted
       .filter((m) => "options" in m)
-      .map((m) => m.options as { kind: string; from: string; to: string });
+      .map((m) => {
+        const opts = m.options as { kind?: string; from: string; to: string };
+        const op = m.op as string | undefined;
+        return {
+          kind: op === "ingestLifecycle" ? "ingest_lifecycle" : op === "fosDeletions" ? "fos_deletions" : (opts.kind ?? "unknown"),
+          from: opts.from,
+          to: opts.to,
+        };
+      });
   }
 }
 
@@ -158,12 +188,14 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     );
 
     const { readLogs } = await import("../telemetry/client");
+    const { currentOpsIdentity } = await import("../telemetry/sources");
+    const { fetchIngestDeletedIntervals } = await import("./summary");
     const dayFrom = FLOOR_NOW - 86_400_000;
     const deletionFrom = dayFrom - 30 * 86_400_000;
 
     // Simulate the Cloud /usage initial wave:
-    // 1) prefill (7d cron_runs [T-7d, T+60s], 7d fos_usage/ingest_files after settings)
-    // 2) current-storage (31d fos_usage/ingest_files after settings, 2d storage_inventory, 24h summary)
+    // 1) prefill (7d cron_runs [T-7d, T+60s], 7d fos_usage/ingestLifecycle after settings)
+    // 2) current-storage (31d fos_usage/ingestLifecycle after settings, 2d storage_inventory, 24h summary)
     // 3) useLastSync (1h cron_runs [now-1h, now])
     const prefill = fetchEstimatePrefill();
     const billingSettings = fetch("/api/admin/usage-logging").then((r) => r.json());
@@ -174,10 +206,10 @@ describe("Cloud /usage ops deduplication and memoization", () => {
       }),
     );
     const storageIngest = billingSettings.then(() =>
-      readLogs("ingest_files", {
-        from: new Date(deletionFrom).toISOString(),
-        to: new Date(FLOOR_NOW).toISOString(),
-      }),
+      fetchIngestDeletedIntervals(
+        { from: deletionFrom, to: FLOOR_NOW },
+        currentOpsIdentity(),
+      ),
     );
     const inventory = fetchCloudStorageInventory({ now: FLOOR_NOW });
     const summary = fetchUsageSummary({ from: dayFrom, to: FLOOR_NOW });
@@ -198,7 +230,7 @@ describe("Cloud /usage ops deduplication and memoization", () => {
       api_telemetry: 1,
       storage_inventory: 1,
       fos_usage: 1,
-      ingest_files: 1,
+      ingest_lifecycle: 1,
     });
 
     // A second fetchEstimatePrefill() call within TTL makes zero additional ops or compute-billing calls.

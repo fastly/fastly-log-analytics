@@ -1155,6 +1155,59 @@ async function prepareInsightsScan(
   return prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch, followUpBudget);
 }
 
+async function cloudNetworkShieldingPreflight(
+  request: Request,
+): Promise<Response | null> {
+  const params = await readRequestParams(request);
+  const sections = params.sections;
+  if (!Array.isArray(sections) || sections.length !== 1 || sections[0] !== "shielding_analysis") {
+    return null;
+  }
+  const rawServiceId = params.service_id ?? request.headers.get("x-service-id");
+  const serviceId = rawServiceId ? decodeUriStrict(String(rawServiceId)) : undefined;
+  const edgeOnly = typeof params.edge_only === "boolean"
+    ? params.edge_only
+    : (await loadServiceRollupFlags(serviceId, request.signal)).edge_only;
+  if (edgeOnly === true) {
+    return jsonResponse(
+      {
+        available: true,
+        shielding_analysis: {
+          has_data: false,
+          edge_only: true,
+          rows: [],
+          total_routes: 0,
+          truncated: false,
+        },
+      },
+      request,
+    );
+  }
+  const enabled = await cloudActiveLogFieldIds(serviceId, request.signal).catch((error: unknown) => {
+    if (request.signal.aborted) throw error;
+    return null;
+  });
+  if (!enabled) return null;
+  const missing = ["edge", "rid", "prid", "pop"].filter((field) => !enabled.has(field));
+  if (!enabled.has("ottfb") && !enabled.has("ttfb")) missing.push("ttfb");
+  if (missing.length > 0) {
+    return jsonResponse(
+      {
+        available: true,
+        shielding_analysis: {
+          has_data: false,
+          requires_fields: missing,
+          rows: [],
+          total_routes: 0,
+          truncated: false,
+        },
+      },
+      request,
+    );
+  }
+  return null;
+}
+
 async function loadServiceRollupFlags(
   serviceId: string | undefined,
   signal: AbortSignal,
@@ -2977,6 +3030,11 @@ async function handleCloudRequestInner(
     }
     if (localScan && /\/scoring\//.test(path)) {
       const shortCircuit = await cloudScoringPreflight(request);
+      assertAdapterEpoch(request, entryMetaEpoch);
+      if (shortCircuit) return shortCircuit;
+    }
+    if (localScan && path === "/api/network-health") {
+      const shortCircuit = await cloudNetworkShieldingPreflight(request);
       assertAdapterEpoch(request, entryMetaEpoch);
       if (shortCircuit) return shortCircuit;
     }

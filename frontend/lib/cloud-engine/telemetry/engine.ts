@@ -1119,6 +1119,8 @@ const INGEST_RAW_LIFECYCLE_COLUMNS = [
   "timestamp",
   "raw_key",
   "raw_size",
+  "raw_bytes",
+  "rows",
   "status",
   "state_version",
   "raw_deleted",

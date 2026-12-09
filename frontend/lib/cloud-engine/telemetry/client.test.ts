@@ -753,4 +753,59 @@ describe("readLogs request sharing", () => {
     expect(p6).toEqual(lifecycleResult);
     expect(worker.jobs()).toHaveLength(3);
   });
+
+  it("coalesces coveringOk readIngestLifecycle calls onto wider in-flight and settled reads and slices convertedFiles", async () => {
+    const { readIngestLifecycle } = await load();
+    const wide = {
+      from: "2026-10-01T00:00:00.000Z",
+      to: "2026-10-31T00:00:00.000Z",
+    };
+    const sub = {
+      from: "2026-10-24T00:00:00.000Z",
+      to: "2026-10-31T00:00:00.000Z",
+    };
+    const identity = { user: "alice", role: "admin" };
+    const wideResult = {
+      intervals: [],
+      outputs: [],
+      deletedParquetKeys: [],
+      bytes: 0,
+      complete: true,
+      provenance: "cloud:ingest_files" as const,
+      liveTruncated: false,
+      convertedFiles: [
+        { timestamp: Date.parse("2026-10-10T00:00:00.000Z"), status: "converted" as const, raw_size: 100, rows: 5 },
+        { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted" as const, raw_size: 200, rows: 10 },
+      ],
+    };
+
+    const pWide = readIngestLifecycle(wide, {
+      ...identity,
+      minimumBilledDays: 30,
+      outputsFromMs: Date.parse("2026-10-30T18:00:00.000Z"),
+    });
+    const pSub = readIngestLifecycle(sub, {
+      ...identity,
+      coveringOk: true,
+    } as never);
+
+    const worker = MockWorker.instances[0];
+    expect(worker.jobs()).toHaveLength(1);
+    worker.emit({ id: worker.jobs()[0].id, type: "result", result: wideResult });
+
+    const [wideRes, subRes] = await Promise.all([pWide, pSub]);
+    expect((wideRes as { convertedFiles?: unknown[] }).convertedFiles).toHaveLength(2);
+    expect((subRes as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted", raw_size: 200, rows: 10 },
+    ]);
+
+    const pSubSettled = await readIngestLifecycle(sub, {
+      ...identity,
+      coveringOk: true,
+    } as never);
+    expect(worker.jobs()).toHaveLength(1);
+    expect((pSubSettled as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted", raw_size: 200, rows: 10 },
+    ]);
+  });
 });
