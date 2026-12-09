@@ -6092,11 +6092,12 @@ mod tests {
             acc.prune();
         }
         assert!(acc.sessions.len() == summary::SESSION_K && acc.fields["url"].truncated);
+        assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1"));
         let partial = acc.encode_partial();
         let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "797a963b3e025a3de872a16aa8d3b5a24ab6f1ab74aba053b2728364cbcb9bcd"
+            "30d2be347909cfbe0acaa4623f90be3b4e0de6cdcdbd698d6d4756986534d9a7"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
