@@ -8,10 +8,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from backend.config import ClickHouseConfig
+from backend.core.clickhouse.client import ClickHouseClient
 from backend.high_scale.aggregate_query import AggregateRequest, query_clickhouse_aggregate
 from backend.high_scale.archive import (
     ArchivePublication,
@@ -2263,6 +2266,30 @@ def test_maps_performance_projection_domains_to_allowlisted_tables(domain, table
         ] == [0, 0, 1]
     if domain == "performance_scatter":
         assert rows[0][columns.index("semantic_version")] == 2
+
+
+@pytest.mark.no_postgres
+def test_performance_summary_projection_passes_real_clickhouse_insert_validation() -> None:
+    projected = FakeHttpClickHouse()
+    AggregateBatchAdapter(projected).insert(_performance_batch("performance_summary"))
+    table, columns, rows = projected.inserts[1]
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    settings = ClickHouseConfig(host="localhost", port=8123, database="default", user="default", password="")
+    client = ClickHouseClient(settings, transport=httpx.MockTransport(handle))
+    try:
+        client.insert_rows(table, columns, rows)
+    finally:
+        client.close()
+
+    assert len(requests) == 1
+    sent_row = json.loads(requests[0].content)
+    assert sent_row[columns.index("first_byte_count")] == 0
+    assert sent_row[columns.index("last_byte_count")] == 0
 
 
 START = "2026-10-18T00:00:00Z"

@@ -153,6 +153,8 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "ploss_sum",
         "ploss_count",
         "component_count",
+        "first_byte_count",
+        "last_byte_count",
         "edge_processing_sum_ms",
         "origin_wait_sum_ms",
         "origin_download_sum_ms",
