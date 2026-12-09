@@ -12,6 +12,7 @@ import {
   SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE, wholeReadLimits,
 } from "./parquet-projection";
 import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader } from "./projected-read";
+import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
 import { valueScanColumns } from "../value";
 import { fetchLanes } from "../fetch-lanes";
 
@@ -1055,6 +1056,26 @@ describe("query schemas from footers", () => {
     expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(summaryFilteredCols), window)).toBe(false);
     expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(splitSummaryRawCols), window)).toBe(false);
     expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(fullSevenSectionCols), window)).toBe(true);
+
+    expect(effectiveProjectedColumnCount([
+      "resp_header_content_encoding", "content_encoding",
+      "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
+      "ploss", "client_ploss",
+      "rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar",
+      "retrans", "tcpi_total_retrans", "client_tcpi_delta_retrans",
+      "fastly_is_shield", "is_shield", "edge", "is_edge",
+    ])).toBe(6);
+
+    expect(effectiveProjectedColumnCount(ASSETS_SCAN_COLUMNS)).toBe(11);
+    expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(ASSETS_SCAN_COLUMNS), window)).toBe(false);
+    const filteredAssetsCols = assetsScanColumns([
+      { column: "status", operator: "=", value: "200" },
+      { column: "cache_status", operator: "=", value: "HIT" },
+      { column: "country", operator: "=", value: "US" },
+      { column: "pop", operator: "=", value: "IAD" },
+    ])!;
+    expect(effectiveProjectedColumnCount(filteredAssetsCols)).toBe(13);
+    expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(filteredAssetsCols), window)).toBe(false);
   });
 
   it("keeps >6 MiB compacts projected via ranges for filtered Summary valueScanColumns while preserving aliases", async () => {

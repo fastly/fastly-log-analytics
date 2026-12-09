@@ -1,7 +1,7 @@
 import { dashboardCacheIdentity } from "../dashboard/sources";
 import { createSharedRequests } from "../shared-request";
 import { getLoggedTraffic } from "../telemetry/admin";
-import { readLogs } from "../telemetry/client";
+import { readIngestLifecycle, readLogs } from "../telemetry/client";
 import {
   activeOpsUser,
   assertOpsEpoch,
@@ -114,7 +114,7 @@ async function computeEstimatePrefill(
   const billingPromise = isDefaultRead
     ? optional(usageComputeBilling(range, signal))
     : optional(fetchComputeBilling(range, signal));
-  const [settings, traffic, billing, runs, fos, files] = await Promise.all([
+  const [settings, traffic, billing, runs, fos, lifecycle, files] = await Promise.all([
     settingsPromise,
     optional(getLoggedTraffic(signal)),
     billingPromise,
@@ -126,41 +126,59 @@ async function computeEstimatePrefill(
           )
         : null,
     ),
-    afterStorageBillingStart.then(() =>
-      optional(
-        read("ingest_files", iso, {
-          ...resolvedIdentity,
-          signal,
-          columns: INGEST_PREFILL_COLUMNS,
-          dedupe: false,
-          sort: false,
-        }),
-      ),
-    ),
+    isDefaultRead
+      ? afterStorageBillingStart.then(() =>
+          optional(
+            readIngestLifecycle(iso, {
+              ...resolvedIdentity,
+              coveringOk: true,
+              signal,
+            }),
+          ),
+        )
+      : Promise.resolve(null),
+    isDefaultRead
+      ? Promise.resolve(null)
+      : afterStorageBillingStart.then(() =>
+          optional(
+            read("ingest_files", iso, {
+              ...resolvedIdentity,
+              signal,
+              columns: INGEST_PREFILL_COLUMNS,
+              dedupe: false,
+              sort: false,
+            }),
+          ),
+        ),
   ]);
   assertOpsEpoch(startOpsEpoch, signal);
   const ingest = (runs ?? []).filter(
     (run) => run.cron_kind === "request_ingest",
   );
   const rum = (runs ?? []).filter((run) => run.cron_kind === "rum_ingest");
+  const ingestFiles = isDefaultRead
+    ? (lifecycle?.convertedFiles ?? []).filter(
+        (file) => file.timestamp >= range.from && file.timestamp <= range.to,
+      )
+    : (files?.rows ?? [])
+        .filter((row) => {
+          const at = number(row.timestamp);
+          return at >= range.from && at <= range.to;
+        })
+        .map((row) => ({
+          timestamp: number(row.timestamp),
+          status: String(row.status ?? ""),
+          raw_size: number(row.raw_size),
+          raw_bytes: row.raw_bytes == null ? undefined : number(row.raw_bytes),
+          rows: number(row.rows),
+        }));
   const prefill = measureEstimate({
     days: UNIT_WINDOW_DAYS,
     service: traffic?.logging ?? null,
     traffic: traffic?.days ?? null,
     billing,
     fos,
-    files: (files?.rows ?? [])
-      .filter((row) => {
-        const at = number(row.timestamp);
-        return at >= range.from && at <= range.to;
-      })
-      .map((row) => ({
-        timestamp: number(row.timestamp),
-        status: String(row.status ?? ""),
-        raw_size: number(row.raw_size),
-        raw_bytes: row.raw_bytes == null ? undefined : number(row.raw_bytes),
-        rows: number(row.rows),
-      })),
+    files: ingestFiles,
     parquet: {
       bytes: ingest.reduce((sum, run) => sum + (run.bytes_written ?? 0), 0),
       rows: ingest.reduce((sum, run) => sum + (run.rows_written ?? 0), 0),

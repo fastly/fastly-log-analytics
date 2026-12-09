@@ -11,12 +11,22 @@ export const INGEST_LIFECYCLE_COLUMNS = [
   "timestamp",
   "raw_key",
   "raw_size",
+  "raw_bytes",
+  "rows",
   "status",
   "state_version",
   "output_keys_json",
   "raw_deleted",
   "raw_deleted_at",
 ] as const;
+
+export interface IngestConvertedEntry {
+  timestamp: number;
+  status: "converted" | "split";
+  raw_size: number;
+  raw_bytes?: number;
+  rows: number;
+}
 
 export interface IngestOutput {
   key: string;
@@ -45,12 +55,14 @@ export interface IngestLifecycleFold {
   deletedParquetKeys: Set<string>;
   seenOutputJson: Set<string>;
   seenDeletedJson: Set<string>;
+  convertedFiles: IngestConvertedEntry[];
 }
 
 export interface IngestLifecycleResult {
   intervals: StorageBillingInterval[];
   outputs: IngestOutput[];
   deletedParquetKeys: string[];
+  convertedFiles?: IngestConvertedEntry[];
   bytes: number;
   complete: boolean;
   provenance: "cloud:ingest_files" | "cloud:ingest_files_incomplete";
@@ -68,6 +80,7 @@ export function createIngestLifecycleFold(): IngestLifecycleFold {
     deletedParquetKeys: new Set(),
     seenOutputJson: new Set(),
     seenDeletedJson: new Set(),
+    convertedFiles: [],
   };
 }
 
@@ -110,6 +123,8 @@ function foldSingleRecord(
   rawDeletedAtVal: unknown,
   fromMs?: number,
   toMs?: number,
+  rawBytesVal?: unknown,
+  rowsVal?: unknown,
 ): void {
   const ts = parseTimestampMsValue(rawTs);
   if (fromMs !== undefined && toMs !== undefined) {
@@ -118,6 +133,20 @@ function foldSingleRecord(
   if (ts !== null) {
     if (ts < fold.minTs) fold.minTs = ts;
     if (ts > fold.maxTs) fold.maxTs = ts;
+  }
+  const size = parseNumericValue(rawSizeVal);
+  const validSize = Number.isFinite(size) && size >= 0 ? size : undefined;
+  if (ts !== null && (statusVal === "converted" || statusVal === "split")) {
+    const rawBytes = parseNumericValue(rawBytesVal);
+    const validRawBytes = Number.isFinite(rawBytes) && rawBytes >= 0 ? rawBytes : undefined;
+    const rowsNum = parseNumericValue(rowsVal);
+    fold.convertedFiles.push({
+      timestamp: ts,
+      status: statusVal,
+      raw_size: validSize ?? 0,
+      ...(validRawBytes !== undefined ? { raw_bytes: validRawBytes } : {}),
+      rows: Number.isFinite(rowsNum) && rowsNum >= 0 ? rowsNum : 0,
+    });
   }
 
   if (
@@ -174,8 +203,6 @@ function foldSingleRecord(
   const rawKey = typeof rawKeyVal === "string" ? rawKeyVal : "";
   if (!rawKey) return;
 
-  const size = parseNumericValue(rawSizeVal);
-  const validSize = Number.isFinite(size) && size >= 0 ? size : undefined;
   const deletedAt = parseTimestampMsValue(rawDeletedAtVal);
   const rowAt = deletedAt ?? ts ?? 0;
   const version =
@@ -236,6 +263,8 @@ export function foldIngestColumns(
   const tsCol = cols.get("timestamp");
   const rawKeyCol = cols.get("raw_key");
   const rawSizeCol = cols.get("raw_size");
+  const rawBytesCol = cols.get("raw_bytes");
+  const rowsCol = cols.get("rows");
   const statusCol = cols.get("status");
   const versionCol = cols.get("state_version");
   const outputJsonCol = cols.get("output_keys_json");
@@ -255,6 +284,8 @@ export function foldIngestColumns(
       deletedAtCol ? deletedAtCol[i] : undefined,
       fromMs,
       toMs,
+      rawBytesCol ? rawBytesCol[i] : undefined,
+      rowsCol ? rowsCol[i] : undefined,
     );
   }
 }
@@ -280,6 +311,8 @@ export function foldIngestRows(
       row.raw_deleted_at,
       fromMs,
       toMs,
+      row.raw_bytes,
+      row.rows,
     );
   }
 }
@@ -301,6 +334,9 @@ export function mergeIngestLifecycleFold(
   }
   for (const key of source.deletedParquetKeys) {
     target.deletedParquetKeys.add(key);
+  }
+  for (let i = 0; i < source.convertedFiles.length; i++) {
+    target.convertedFiles.push(source.convertedFiles[i]);
   }
   for (const [rawKey, src] of source.lifecycles) {
     const existing = target.lifecycles.get(rawKey);
@@ -387,6 +423,7 @@ export function finalizeIngestLifecycle(
     intervals,
     outputs: [...fold.outputs.values()],
     deletedParquetKeys: [...fold.deletedParquetKeys],
+    convertedFiles: fold.convertedFiles,
     bytes,
     complete,
     provenance: complete
@@ -400,18 +437,19 @@ export function finalizeIngestLifecycle(
 }
 
 type SerializedIngestFold = {
-  v: 1;
+  v: 2;
   r: number;
   min: number | null;
   max: number | null;
   l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number][];
   o: [string, number, number][];
   d: string[];
+  c: [number, 0 | 1, number, number | null, number][];
 };
 
 export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBuffer {
   const payload: SerializedIngestFold = {
-    v: 1,
+    v: 2,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -427,6 +465,13 @@ export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBu
     ]),
     o: [...fold.outputs.values()].map((o) => [o.key, o.bytes, o.createdAt]),
     d: [...fold.deletedParquetKeys],
+    c: fold.convertedFiles.map((f) => [
+      f.timestamp,
+      f.status === "split" ? 1 : 0,
+      f.raw_size,
+      f.raw_bytes ?? null,
+      f.rows,
+    ]),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -441,11 +486,12 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
   }
   if (
     !raw ||
-    raw.v !== 1 ||
+    raw.v !== 2 ||
     typeof raw.r !== "number" ||
     !Array.isArray(raw.l) ||
     !Array.isArray(raw.o) ||
-    !Array.isArray(raw.d)
+    !Array.isArray(raw.d) ||
+    !Array.isArray(raw.c)
   ) {
     return null;
   }
@@ -474,6 +520,16 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
   }
   for (let i = 0; i < raw.d.length; i++) {
     fold.deletedParquetKeys.add(raw.d[i]);
+  }
+  for (let i = 0; i < raw.c.length; i++) {
+    const [timestamp, statusCode, raw_size, raw_bytes, rows] = raw.c[i];
+    fold.convertedFiles.push({
+      timestamp,
+      status: statusCode === 1 ? "split" : "converted",
+      raw_size,
+      ...(raw_bytes !== null ? { raw_bytes } : {}),
+      rows,
+    });
   }
   return fold;
 }

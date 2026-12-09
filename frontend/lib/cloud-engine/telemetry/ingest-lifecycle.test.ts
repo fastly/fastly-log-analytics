@@ -480,4 +480,58 @@ describe("readIngestLifecycle", () => {
     });
     expect(maxInFlight).toBe(32);
   });
+
+  it("collects convertedFiles (raw_size, raw_bytes, rows) in IngestLifecycleFold and preserves them across serialize/deserialize", async () => {
+    const key = "processed/ops/ingest_files/year=2026/month=11/day=10/compact=29900000-29900060-c1-n2.parquet";
+    const buf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(BASE_DAY + 1000), new Date(BASE_DAY + 2000)] },
+        { name: "event_id", type: "STRING", data: ["c1", "c2"] },
+        { name: "raw_key", type: "STRING", data: ["raw/1.zst", "raw/2.zst"] },
+        { name: "raw_size", type: "INT64", data: [BigInt(1200), BigInt(800)] },
+        { name: "raw_bytes", type: "INT64", data: [BigInt(6000), BigInt(4000)] },
+        { name: "rows", type: "INT64", data: [BigInt(50), BigInt(30)] },
+        { name: "status", type: "STRING", data: ["converted", "raw_deleted"] },
+        { name: "state_version", type: "INT32", data: [1, 2] },
+        { name: "output_keys_json", type: "STRING", data: [null, null] },
+        { name: "raw_deleted", type: "BOOLEAN", data: [false, true] },
+        { name: "raw_deleted_at", type: "DOUBLE", data: [null, BASE_DAY + 2000] },
+      ],
+      codec: "SNAPPY",
+    });
+    const persisted = new Map<string, ArrayBuffer>();
+    const { src, fetchCalls } = makeSource({
+      files: { [key]: buf },
+      manifestFiles: [{ key, start: "", end: "", size: buf.byteLength, rows: 2 }],
+      cacheScope: "converted-fold-scope",
+    });
+    const persistentSrc: OpsSource = {
+      ...src,
+      async readIngestFold(k) {
+        const raw = persisted.get(k);
+        return raw ? deserializeIngestLifecycleFold(raw) : null;
+      },
+      async writeIngestFold(k, fold) {
+        persisted.set(k, serializeIngestLifecycleFold(fold));
+      },
+    };
+    const first = await readIngestLifecycle(persistentSrc, {
+      from: new Date(BASE_DAY).toISOString(),
+      to: new Date(BASE_DAY + DAY_MS).toISOString(),
+    });
+    expect((first as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: BASE_DAY + 1000, status: "converted", raw_size: 1200, raw_bytes: 6000, rows: 50 },
+    ]);
+    await new Promise((r) => setTimeout(r, 10));
+    clearOpsDecodedCache();
+    fetchCalls.length = 0;
+    const second = await readIngestLifecycle(persistentSrc, {
+      from: new Date(BASE_DAY).toISOString(),
+      to: new Date(BASE_DAY + DAY_MS).toISOString(),
+    });
+    expect(fetchCalls).toEqual([]);
+    expect((second as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: BASE_DAY + 1000, status: "converted", raw_size: 1200, raw_bytes: 6000, rows: 50 },
+    ]);
+  });
 });

@@ -25,11 +25,16 @@ const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["timestamp", "ts_ms"],
   ["resp_bytes", "resp_body_bytes", "resp_body_size"],
   ["content_type", "resp_header_content_type"],
-  ["fastly_is_shield", "is_shield", "edge"],
+  ["content_encoding", "resp_header_content_encoding"],
+  ["fastly_is_shield", "is_shield", "edge", "is_edge"],
   ["is_ssl", "tls_version", "tls"],
   ["waf_action", "ngwaf_decision"],
   ["bot_verified", "verified_bot"],
   ["_bot_name", "ngwaf_bot_name", "bot_category"],
+  ["tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt"],
+  ["ploss", "client_ploss"],
+  ["rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar"],
+  ["retrans", "tcpi_total_retrans", "client_tcpi_delta_retrans"],
 ];
 
 const PROJECTED_COLUMN_ALIAS_GROUPS: readonly (readonly string[])[] = [

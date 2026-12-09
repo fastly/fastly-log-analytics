@@ -476,6 +476,35 @@ export const NETWORK_SCAN_COLUMNS = [
 
 export type NetworkScan = "health" | "map" | "shielding" | "quality" | "pop_health" | "transport";
 
+const NETWORK_BASE_COLUMNS = ["timestamp", "ts_ms", "service_id"] as const;
+
+const NETWORK_SCAN_COLUMNS_BY_SCAN: Record<NetworkScan, readonly string[]> = {
+  shielding: ["edge", "rid", "prid", "pop", "fastly_pop", "ottfb", "ttfb"],
+  map: [
+    "status", "country", "geo_country", "city", "geo_city", "lat", "lon", "metro",
+    "asn", "client_asn", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt", "ploss", "client_ploss",
+  ],
+  health: [
+    "status", "country", "geo_country", "city", "geo_city", "lat", "lon", "metro",
+    "asn", "client_asn", "as_name", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt", "ploss", "client_ploss",
+  ],
+  quality: [
+    "cache", "cache_status", "resp_bytes", "resp_body_size", "elapsed", "time_elapsed_usec",
+    "proto", "protocol", "pop", "fastly_pop", "ttfb", "ttfb_ms", "country", "geo_country",
+    "region", "geo_region", "asn", "client_asn", "as_name", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
+    "ploss", "client_ploss", "client_cwnd", "rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar",
+    "retrans", "client_tcpi_delta_retrans",
+  ],
+  pop_health: [
+    "status", "cache", "cache_status", "resp_bytes", "resp_body_size", "pop", "fastly_pop",
+    "ttfb", "ttfb_ms", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt", "client_ploss",
+  ],
+  transport: [
+    "resp_bytes", "resp_body_size", "proto", "protocol", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
+    "ploss", "client_ploss", "retrans", "client_tcpi_delta_retrans", "delivery_rate", "tcpi_delivery_rate",
+  ],
+};
+
 /**
  * The /network-quality figures v3 summaries written before the `quality` rows
  * lack: the average throughput, the region table and the client-only ASN loss
@@ -483,6 +512,12 @@ export type NetworkScan = "health" | "map" | "shielding" | "quality" | "pop_heal
  */
 export const QUALITY_PARTS = ["throughput", "region", "asn_client"] as const;
 export type QualityPart = typeof QUALITY_PARTS[number];
+
+const QUALITY_PART_COLUMNS: Record<QualityPart, readonly string[]> = {
+  throughput: ["elapsed", "time_elapsed_usec", "resp_bytes", "resp_body_size"],
+  region: ["country", "geo_country", "region", "geo_region", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt"],
+  asn_client: ["asn", "client_asn", "client_tcpi_rttvar", "ploss", "client_ploss"],
+};
 
 function qualityParts(value: unknown): QualityPart[] | null {
   return Array.isArray(value) && value.length > 0 &&
@@ -521,14 +556,28 @@ export function networkScans(path: string, sections: unknown): NetworkScan[] | n
 }
 
 /**
- * The columns a projected /network load needs: the canonical NETWORK_SCAN_COLUMNS
- * superset plus any dynamic filter columns, so concurrent /network requests share
- * one `file.scopedKey` and DuckDB registration. Null when the filters can't name theirs.
+ * The columns a projected /network load needs: the union of columns required by
+ * `networkScans(path, params.sections)` (or `NETWORK_SCAN_COLUMNS` when scans
+ * can't be narrowed) plus active WHERE/filter columns. Null when filters can't name theirs.
  */
-export function networkScanColumns(_path: string, params: Record<string, unknown>): string[] | null {
+export function networkScanColumns(path: string, params: Record<string, unknown>): string[] | null {
   const filterCols = extractFilterFieldNames(params.filters, params.custom_filters);
   if (filterCols === null) return null;
-  return [...new Set([...NETWORK_SCAN_COLUMNS, ...filterCols])];
+  const whereCols: string[] = [];
+  if (params.filter_country) whereCols.push("country", "geo_country");
+  if (params.filter_asn !== undefined && params.filter_asn !== "" && Number.isFinite(Number(params.filter_asn))) {
+    whereCols.push("asn", "client_asn");
+  }
+  if (params.filter_pop) whereCols.push("pop", "fastly_pop");
+  const scans = networkScans(path, params.sections);
+  if (scans === null) return [...new Set([...NETWORK_SCAN_COLUMNS, ...whereCols, ...filterCols])];
+  const parts = path === "/api/network-quality" ? qualityParts(params.quality_parts) : null;
+  const scanCols = scans.flatMap((scan) =>
+    scan === "quality" && parts
+      ? parts.flatMap((part) => QUALITY_PART_COLUMNS[part])
+      : NETWORK_SCAN_COLUMNS_BY_SCAN[scan],
+  );
+  return [...new Set([...NETWORK_BASE_COLUMNS, ...scanCols, ...whereCols, ...filterCols])];
 }
 
 function buildWhereClause(params: NetworkQueryParams): string {
