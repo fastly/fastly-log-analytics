@@ -13,16 +13,23 @@ const end = "2026-01-03T00:00:00.000Z";
 const signal = new AbortController().signal;
 beforeEach(async () => { await engine.reset(); });
 
+async function seedCacheCollapse(marker: string) {
+  const endMs = Date.parse(end);
+  await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
+    SELECT 'baseline', epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000},
+      '/login', '192.0.2.1', 200, 'HIT', '${marker}' FROM range(100)`);
+  await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
+    SELECT 'current', epoch_ms(${endMs - 1800000}), ${endMs - 1800000},
+      '/login', '192.0.2.1', 401, 'MISS', '${marker}' FROM range(30)`);
+}
+
 describe("Cloud analytical wire bridges", () => {
   it("uses actual request aggregates and reports unimplemented detectors instead of clean cards", async () => {
-    const endMs = Date.parse(end);
-    const marker = fixtureSourceMarker(["timestamp", "url", "ip", "status", "cache"]);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
-      SELECT 'baseline', epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000},
-        '/login', '192.0.2.1', 200, 'HIT', '${marker}' FROM range(100)`);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
-      SELECT 'current', epoch_ms(${endMs - 1800000}), ${endMs - 1800000},
-        '/login', '192.0.2.1', 401, 'MISS', '${marker}' FROM range(30)`);
+    const marker = fixtureSourceMarker(
+      ["timestamp", "url", "ip", "status", "cache"],
+      { completeProbability: true },
+    );
+    await seedCacheCollapse(marker);
     const body = { window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
     const options = { signal, maskIps: false, filters: [] };
     const result = await queryCloudInsights(body, options);
@@ -36,6 +43,20 @@ describe("Cloud analytical wire bridges", () => {
     const detail = await queryCloudCacheCollapse({ ...body, url: "/login" }, options);
     expect(detail).toMatchObject({ window_hit_rate: 0, baseline_hit_rate: 100, has_data: true });
     expect(detail.recent_misses).toHaveLength(30);
+  });
+
+  it("does not claim cache collapse for legacy logs without sampling proof", async () => {
+    await seedCacheCollapse(fixtureSourceMarker(["timestamp", "url", "ip", "status", "cache"]));
+    const result = await queryCloudInsights(
+      { window_size_hrs: 1, baseline_hours: 48, clamp_end: end, detectors: ["cache_collapse"] },
+      { signal, maskIps: false, filters: [] },
+    );
+    expect(result.insights[0]).toMatchObject({
+      id: "cache_collapse",
+      severity: "info",
+      items: [],
+      not_evaluated: { reason: "sampling" },
+    });
   });
 
   it("returns measured RUM wire fields and limits live events to the requested range", async () => {
