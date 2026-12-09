@@ -9,6 +9,7 @@ import {
   buildPerfWaterfallSql,
   buildTtlBucketCaseSql,
   executePerformanceAggregates,
+  executePerformanceAggregatesChunked,
   expandPerformanceSections,
   handlePerformanceRequest,
   resolveSortColumn,
@@ -68,7 +69,7 @@ describe("performance cloud-engine module (F19)", () => {
       });
       expect(data.top_asns[0]).toMatchObject({ asn: 15169, requests: 12, avg: 100 });
       expect(data._approx).toBe(false);
-      expect(data.waterfall.avg).toMatchObject({ edge_processing: 15, client_download: 80 });
+      expect(data.waterfall.avg).toMatchObject({ edge_processing: 15, client_download: null });
       expect(data.scatter[0]).toEqual({ origin: 5, edge: 15, cache: "HIT" });
     } finally {
       await engine.reset();
@@ -204,10 +205,10 @@ describe("performance cloud-engine module (F19)", () => {
     expect(ttl[3]).toEqual({ bucket: "> 1d", count: 5 });
 
     expect(shapeWaterfallAvg(null)).toEqual({
-      edge_processing: 0,
-      origin_wait: 0,
-      origin_download: 0,
-      client_download: 0,
+      edge_processing: null,
+      origin_wait: null,
+      origin_download: null,
+      client_download: null,
     });
 
     const wf = shapeWaterfallAvg({
@@ -310,6 +311,97 @@ describe("performance cloud-engine module (F19)", () => {
         origin_download: 0,
         client_download: 75,
       });
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it.each([
+    ["missing MISS", "('MISS', NULL, NULL)", ["waterfall"]],
+    ["unknown cache", "(NULL, NULL, NULL)", ["waterfall"]],
+    ["mixed measured and missing MISS", "('MISS', 10000, 60000), ('MISS', NULL, NULL)", ["waterfall", "ttl_dist"]],
+  ])("does not report missing origin timing as zero for %s", async (_name, rows, sections) => {
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, ottfb, ottlb, cache, ttl)
+        SELECT 'wf-missing', 1700000000000, epoch_ms(1700000000000), 100000, 0.075,
+          ottfb, ottlb, cache, 300 FROM (VALUES ${rows}) AS input(cache, ottfb, ottlb)
+      `);
+      const res = await handlePerformanceRequest(
+        new Request("https://example.test/api/performance/aggregates", {
+          method: "POST",
+          body: JSON.stringify({
+            start_time: "2023-11-14T22:00:00Z",
+            end_time: "2023-11-14T23:00:00Z",
+            sections,
+          }),
+        }),
+      );
+      const data = await res!.json();
+      expect(data.waterfall.avg.origin_wait).toBeNull();
+      expect(data.waterfall.avg.edge_processing).toBeNull();
+      expect(data.waterfall.avg.origin_download).toBeNull();
+      if (sections.includes("ttl_dist")) {
+        expect(data.ttl_dist).toEqual([{ bucket: "1m - 1h", count: 2 }]);
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("uses a captured zero origin first-byte time in the MISS waterfall", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, ottfb, ottlb, cache)
+        VALUES ('wf-zero', 1700000000000, epoch_ms(1700000000000), 100000, 0.075, 0, 60000, 'MISS')
+      `);
+      const res = await handlePerformanceRequest(
+        new Request("https://example.test/api/performance/aggregates", {
+          method: "POST",
+          body: JSON.stringify({
+            start_time: "2023-11-14T22:00:00Z",
+            end_time: "2023-11-14T23:00:00Z",
+            sections: ["waterfall"],
+          }),
+        }),
+      );
+      const data = await res!.json();
+      expect(data.waterfall.avg).toMatchObject({
+        origin_wait: 0,
+        origin_download: 60,
+      });
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("preserves missing timing across chunks without losing captured zero", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, ottfb, ottlb, cache)
+        VALUES ('wf-chunks', 1700000000000, epoch_ms(1700000000000), 100000, 0.075, NULL, NULL, 'MISS')
+      `);
+      const request = {
+        start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z", sections: ["waterfall" as const],
+      };
+      const mixed = await executePerformanceAggregatesChunked(request, async (onChunk) => {
+        await onChunk(engine.readContext());
+        await engine.reset();
+        await engine.executeSql(`
+          INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, ottfb, ottlb, cache)
+          VALUES ('wf-chunks', 1700000000000, epoch_ms(1700000000000), 100000, 0.075, 0, 60000, 'MISS')
+        `);
+        await onChunk(engine.readContext());
+      });
+      expect(mixed.waterfall?.avg?.origin_wait).toBeNull();
+      expect(mixed.waterfall?.avg?.origin_download).toBeNull();
+      const measured = await executePerformanceAggregatesChunked(request, async (onChunk) => {
+        await onChunk(engine.readContext());
+      });
+      expect(measured.waterfall?.avg).toMatchObject({ origin_wait: 0, origin_download: 60 });
     } finally {
       await engine.reset();
     }

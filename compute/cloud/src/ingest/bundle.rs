@@ -350,7 +350,7 @@ fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when [`Acc::encode_partial`] changes outside the group layout [`Fold::layout`] spells out.
-const PARTIAL_VERSION: u32 = 3;
+const PARTIAL_VERSION: u32 = 4;
 
 /// The fingerprint a `partial=` name carries: its windows' and the fold's state layout, so a
 /// partial written by a build with another layout is never a candidate. Its decode reads
@@ -728,6 +728,8 @@ const OV_COLS: &[(C, Op)] = &[
     (C::RttHist, Merge),
     (C::OttfbHist, Merge),
     (C::OttlbHist, Merge),
+    (C::WaterfallFirstByteCount, Sum),
+    (C::WaterfallLastByteCount, Sum),
 ];
 
 const SESSION_COLS: &[(C, Op)] = &[
@@ -2579,7 +2581,11 @@ impl Acc {
         let mut overview = BTreeMap::new();
         for _ in 0..ov_len {
             let hour = cur.i64()?;
-            let cells = cur.cells()?;
+            let mut cells = cur.cells()?;
+            if cells.len() > OV_COLS.len() {
+                return Err("partial_unreadable".into());
+            }
+            cells.resize(OV_COLS.len(), Cell::Null);
             let hll = cur.hll()?;
             let capped = cur.u8()? != 0;
             overview.insert(hour, (cells, hll, capped));
@@ -5581,6 +5587,27 @@ mod tests {
             result.fold(output, 1).unwrap();
             assert_eq!(result.groups[group].contains_key(marker), expected);
         }
+    }
+
+    #[test]
+    fn waterfall_validity_survives_partial_resume_with_legacy_source() {
+        let legacy = include_bytes!(
+            "../../../../frontend/lib/cloud-engine/__fixtures__/origin-summaries/summary=1800000000-1800000900-p1s0-n203.parquet"
+        );
+        let line = b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"cache\":\"MISS\",\"ttfb\":0.075,\"elapsed\":100000,\"ottfb\":0,\"ottlb\":60000}\n";
+        let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let corrected = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        let mut partial = Acc::new(Unit::Hour);
+        partial.fold(legacy.to_vec(), 1).unwrap();
+        let mut resumed = Acc::decode_partial(&partial.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(corrected.clone(), 1).unwrap();
+        let hour = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let expected = merge(&[legacy.as_slice(), &corrected], 1_800_000_000, Unit::Hour).unwrap();
+        assert_eq!(hour, expected);
     }
 
     #[test]

@@ -125,10 +125,10 @@ export interface PerfTtlDistItem {
 }
 
 export interface PerfWaterfallAvg {
-  edge_processing: number;
-  origin_wait: number;
-  origin_download: number;
-  client_download: number;
+  edge_processing: number | null;
+  origin_wait: number | null;
+  origin_download: number | null;
+  client_download: number | null;
 }
 
 export interface PerfScatterItem {
@@ -359,28 +359,33 @@ export function buildPerfTtlDistSql(
   return { sql, params };
 }
 
+function waterfallOriginExpressions(availableColumns?: ReadonlySet<string>) {
+  const first = !availableColumns || availableColumns.has("ottfb") ? "TRY_CAST(ottfb AS DOUBLE)" : "NULL";
+  const last = !availableColumns || availableColumns.has("ottlb") ? "TRY_CAST(ottlb AS DOUBLE)" : "NULL";
+  const hit = !availableColumns || availableColumns.has("cache")
+    ? "UPPER(CAST(cache AS VARCHAR)) LIKE 'HIT%'"
+    : "FALSE";
+  const noOrigin = `(${first} IS NULL AND ${hit})`;
+  return {
+    first: `CASE WHEN ${first} >= 0 THEN ${first} / 1000.0 WHEN ${noOrigin} THEN 0.0 ELSE NULL END`,
+    last: `CASE WHEN ${noOrigin} THEN 0.0 WHEN ${first} >= 0 AND ${last} >= 0 THEN ${last} / 1000.0 ELSE NULL END`,
+  };
+}
+
 export function buildPerfWaterfallSql(
   req: PerformanceRequest,
   availableColumns?: ReadonlySet<string>,
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
-  const hasOttfb = !availableColumns || availableColumns.has("ottfb");
-  const hasOttlb = !availableColumns || availableColumns.has("ottlb");
-  const ottfbExpr = hasOttfb
-    ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-    : "0.0";
-  const ottlbExpr =
-    hasOttfb && hasOttlb
-      ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-      : "0.0";
+  const { first: ottfbExpr, last: ottlbExpr } = waterfallOriginExpressions(availableColumns);
 
   const sql = `
     SELECT
       COUNT(*) AS component_count,
-      SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) AS edge_processing,
-      SUM(ottfb_ms) / NULLIF(COUNT(*), 0) AS origin_wait,
-      SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) AS origin_download,
-      SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) / NULLIF(COUNT(*), 0) AS client_download
+      CASE WHEN COUNT(ottfb_ms) = COUNT(*) THEN SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) END AS edge_processing,
+      CASE WHEN COUNT(ottfb_ms) = COUNT(*) THEN SUM(ottfb_ms) / NULLIF(COUNT(*), 0) END AS origin_wait,
+      CASE WHEN COUNT(ottlb_ms) = COUNT(*) THEN SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) / NULLIF(COUNT(*), 0) END AS origin_download,
+      CASE WHEN COUNT(ottlb_ms) = COUNT(*) THEN SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) / NULLIF(COUNT(*), 0) END AS client_download
     FROM (
       SELECT
         TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
@@ -475,19 +480,12 @@ export function shapePerfTtlDistRows(rows: Record<string, unknown>[]): PerfTtlDi
 }
 
 export function shapeWaterfallAvg(row: Record<string, unknown> | null | undefined): PerfWaterfallAvg {
-  if (!row) {
-    return {
-      edge_processing: 0.0,
-      origin_wait: 0.0,
-      origin_download: 0.0,
-      client_download: 0.0,
-    };
-  }
+  const value = (v: unknown) => v == null ? null : Math.max(0.0, roundTo(toNum(v), 2));
   return {
-    edge_processing: Math.max(0.0, roundTo(toNum(row.edge_processing), 2)),
-    origin_wait: Math.max(0.0, roundTo(toNum(row.origin_wait), 2)),
-    origin_download: Math.max(0.0, roundTo(toNum(row.origin_download), 2)),
-    client_download: Math.max(0.0, roundTo(toNum(row.client_download), 2)),
+    edge_processing: value(row?.edge_processing),
+    origin_wait: value(row?.origin_wait),
+    origin_download: value(row?.origin_download),
+    client_download: value(row?.client_download),
   };
 }
 
@@ -604,15 +602,7 @@ export async function executePerformanceAggregates(
       (async () => {
         const { whereSql, params } = buildBaseWhere(req, availableColumns);
         const sortColumn = resolveSortColumn(req.sort_by);
-        const hasOttfb = !availableColumns || availableColumns.has("ottfb");
-        const hasOttlb = !availableColumns || availableColumns.has("ottlb");
-        const ottfbExpr = hasOttfb
-          ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-          : "0.0";
-        const ottlbExpr =
-          hasOttfb && hasOttlb
-            ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-            : "0.0";
+        const { first: ottfbExpr, last: ottlbExpr } = waterfallOriginExpressions(availableColumns);
 
         const consolidator = new QueryConsolidator(client);
         const selectCols = ["TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms"];
@@ -690,13 +680,13 @@ export async function executePerformanceAggregates(
             metrics: {
               component_count: "COUNT(*) FILTER (WHERE wf_ok)",
               edge_processing:
-                "SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+                "CASE WHEN COUNT(ottfb_ms) FILTER (WHERE wf_ok) = COUNT(*) FILTER (WHERE wf_ok) THEN SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0) END",
               origin_wait:
-                "SUM(ottfb_ms) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+                "CASE WHEN COUNT(ottfb_ms) FILTER (WHERE wf_ok) = COUNT(*) FILTER (WHERE wf_ok) THEN SUM(ottfb_ms) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0) END",
               origin_download:
-                "SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+                "CASE WHEN COUNT(ottlb_ms) FILTER (WHERE wf_ok) = COUNT(*) FILTER (WHERE wf_ok) THEN SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0) END",
               client_download:
-                "SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0)",
+                "CASE WHEN COUNT(ottlb_ms) FILTER (WHERE wf_ok) = COUNT(*) FILTER (WHERE wf_ok) THEN SUM(GREATEST(0.0, elapsed_ms - GREATEST(ottlb_ms, ttfb_ms))) FILTER (WHERE wf_ok) / NULLIF(COUNT(*) FILTER (WHERE wf_ok), 0) END",
             },
           });
         }
@@ -752,6 +742,8 @@ export async function executePerformanceAggregatesChunked(
   const asnMap = new Map<string, { reqCount: number; elapsedSum: number; digest: TDigest }>();
   const ttlMap = new Map<string, { count: number; minTtl: number }>();
   let wfCount = 0;
+  let wfFirstCount = 0;
+  let wfLastCount = 0;
   let wfEdge = 0;
   let wfOriginWait = 0;
   let wfOriginDown = 0;
@@ -859,14 +851,7 @@ export async function executePerformanceAggregatesChunked(
     }
 
     if (sections.has("waterfall")) {
-      const hasOttfb = !availableColumns || availableColumns.has("ottfb");
-      const hasOttlb = !availableColumns || availableColumns.has("ottlb");
-      const ottfbExpr = hasOttfb
-        ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 THEN TRY_CAST(ottfb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-        : "0.0";
-      const ottlbExpr = hasOttfb && hasOttlb
-        ? "CASE WHEN TRY_CAST(ottfb AS DOUBLE) > 0 AND TRY_CAST(ottlb AS DOUBLE) > 0 THEN TRY_CAST(ottlb AS DOUBLE) / 1000.0 ELSE 0.0 END"
-        : "0.0";
+      const { first: ottfbExpr, last: ottlbExpr } = waterfallOriginExpressions(availableColumns);
       const rows = await client.query(
         `WITH base AS (
           SELECT TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
@@ -876,6 +861,8 @@ export async function executePerformanceAggregatesChunked(
           FROM logs WHERE (${whereSql}) AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL
         )
         SELECT COUNT(*) AS component_count,
+          COUNT(ottfb_ms) AS first_byte_count,
+          COUNT(ottlb_ms) AS last_byte_count,
           SUM(GREATEST(0.0, ttfb_ms - ottfb_ms)) AS edge_sum,
           SUM(ottfb_ms) AS origin_wait_sum,
           SUM(GREATEST(0.0, ottlb_ms - ottfb_ms)) AS origin_down_sum,
@@ -887,6 +874,8 @@ export async function executePerformanceAggregatesChunked(
       const r = rows[0];
       if (r && Number(r.component_count ?? 0) > 0) {
         wfCount += Number(r.component_count);
+        wfFirstCount += Number(r.first_byte_count ?? 0);
+        wfLastCount += Number(r.last_byte_count ?? 0);
         wfEdge += Number(r.edge_sum ?? 0);
         wfOriginWait += Number(r.origin_wait_sum ?? 0);
         wfOriginDown += Number(r.origin_down_sum ?? 0);
@@ -945,10 +934,10 @@ export async function executePerformanceAggregatesChunked(
     response.waterfall = {
       avg: wfCount > 0
         ? shapeWaterfallAvg({
-            edge_processing: wfEdge / wfCount,
-            origin_wait: wfOriginWait / wfCount,
-            origin_download: wfOriginDown / wfCount,
-            client_download: wfClientDown / wfCount,
+            edge_processing: wfFirstCount === wfCount ? wfEdge / wfCount : null,
+            origin_wait: wfFirstCount === wfCount ? wfOriginWait / wfCount : null,
+            origin_download: wfLastCount === wfCount ? wfOriginDown / wfCount : null,
+            client_download: wfLastCount === wfCount ? wfClientDown / wfCount : null,
           })
         : null,
     };

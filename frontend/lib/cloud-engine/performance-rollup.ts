@@ -116,8 +116,8 @@ export function performanceRollupEligible(path: string, body: PerformanceRollupB
 /**
  * The requested /performance waterfall averages, TTL buckets, URL and network
  * rankings and scatter sample from merged summaries, shaped like
- * `executePerformanceAggregates`. The waterfall and TTL buckets are exact: the
- * waterfall sums the same per-row components, and TTL counts every value
+ * `executePerformanceAggregates`. Available waterfall components and TTL buckets are exact:
+ * completeness counts exclude legacy or missing timings, and TTL counts every value
  * unless a summary cut TTLs to its top K, when the buckets are lower bounds.
  * Ranking percentiles are approximate, and their counts lower bounds when a
  * summary cut URLs or networks to its top K. The scatter is labelled
@@ -153,10 +153,10 @@ export function performanceAggregatesFromRollup(
     const avg = (sum: number) => Math.max(0, roundTo(sum / n, 2));
     out.waterfall = {
       avg: waterfall && n > 0 ? {
-        edge_processing: avg(waterfall.edgeProcessing),
-        origin_wait: avg(waterfall.originWait),
-        origin_download: avg(waterfall.originDownload),
-        client_download: avg(waterfall.clientDownload),
+        edge_processing: waterfall.firstByteCount === n ? avg(waterfall.edgeProcessing) : null,
+        origin_wait: waterfall.firstByteCount === n ? avg(waterfall.originWait) : null,
+        origin_download: waterfall.lastByteCount === n ? avg(waterfall.originDownload) : null,
+        client_download: waterfall.lastByteCount === n ? avg(waterfall.clientDownload) : null,
       } : null,
     };
   }
@@ -193,7 +193,8 @@ export const PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "urls", "all_fields", "field_totals", "sample", "dim_totals"],
   columns: [
     "count", "requests", "elapsed_sum", "elapsed_count", "elapsed_hist", "waterfall_count", "edge_processing_sum",
-    "origin_wait_sum", "origin_download_sum", "client_download_sum", "ttfb_sum", "sample_key", "elapsed_us", "ottfb_us",
+    "origin_wait_sum", "origin_download_sum", "client_download_sum", "waterfall_first_byte_count",
+    "waterfall_last_byte_count", "ttfb_sum", "sample_key", "elapsed_us", "ottfb_us",
   ],
   only: {
     count: ["all_fields"],
@@ -202,6 +203,8 @@ export const PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
     elapsed_count: ["urls"],
     elapsed_hist: ["urls"],
     waterfall_count: ["overview"],
+    waterfall_first_byte_count: ["overview"],
+    waterfall_last_byte_count: ["overview"],
     edge_processing_sum: ["overview"],
     origin_wait_sum: ["overview"],
     origin_download_sum: ["overview"],

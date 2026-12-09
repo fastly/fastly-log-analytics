@@ -2257,6 +2257,10 @@ def test_maps_performance_projection_domains_to_allowlisted_tables(domain, table
     assert result.rows_inserted == 1
     inserted_table, columns, rows = client.inserts[1]
     assert inserted_table == table and column in columns and len(rows[0]) == len(columns)
+    if domain == "performance_summary":
+        assert [
+            rows[0][columns.index(name)] for name in ("first_byte_count", "last_byte_count", "semantic_version")
+        ] == [0, 0, 1]
     if domain == "performance_scatter":
         assert rows[0][columns.index("semantic_version")] == 2
 

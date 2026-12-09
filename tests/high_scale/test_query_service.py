@@ -1237,6 +1237,89 @@ def _perf_event(**overrides):
 
 
 @pytest.mark.no_postgres
+def test_waterfall_projection_distinguishes_zero_from_missing_origin_timing() -> None:
+    zero = build_performance_projection_rows(
+        (_perf_event(elapsed=100_000, ttfb=0.075, ottfb=0, ottlb=60_000),)
+    ).summary_rows[0]
+    missing = build_performance_projection_rows(
+        (_perf_event(elapsed=100_000, ttfb=0.075, ottfb=None, ottlb=60_000),)
+    ).summary_rows[0]
+
+    assert zero["origin_wait_sum_ms"] == 0
+    assert zero["origin_download_sum_ms"] == 60
+    assert (zero["first_byte_count"], zero["last_byte_count"], zero["semantic_version"]) == (1, 1, 2)
+    assert (missing["first_byte_count"], missing["last_byte_count"]) == (0, 0)
+    hit = build_performance_projection_rows(
+        (_perf_event(elapsed=100_000, ttfb=0.075, cache="HIT", ottfb=None, ottlb=None),)
+    ).summary_rows[0]
+    assert (hit["first_byte_count"], hit["last_byte_count"], hit["origin_wait_sum_ms"]) == (1, 1, 0)
+    first_only = build_performance_projection_rows(
+        (_perf_event(elapsed=100_000, ttfb=0.075, ottfb=0, ottlb=None),)
+    ).summary_rows[0]
+    assert (first_only["first_byte_count"], first_only["last_byte_count"]) == (1, 0)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("filtered", [False, True])
+def test_waterfall_response_preserves_unavailable_components(filtered: bool) -> None:
+    row = {
+        "component_count": 1,
+        "edge_processing": None,
+        "origin_wait": None,
+        "origin_download": None,
+        "client_download": 75.0,
+    }
+    filters = {"country": FilterSpec(mode="include", values=["US"])} if filtered else {}
+    response = _run_perf(_PerfClient({"waterfall": [row]}), _perf_req(filters=filters), sections={"waterfall"})
+
+    assert response.waterfall.avg is not None
+    assert response.waterfall.avg.model_dump() == {
+        "edge_processing": None,
+        "origin_wait": None,
+        "origin_download": None,
+        "client_download": 75.0,
+    }
+
+
+@pytest.mark.no_postgres
+def test_waterfall_queries_require_complete_semantically_current_summaries() -> None:
+    client = _PerfClient()
+    _run_perf(client, _perf_req(), sections={"waterfall"})
+    sql = client.sql_for("waterfall")[0]
+    assert "min(semantic_version) >= 2" in sql
+    assert "sum(first_byte_count) = sum(component_count)" in sql
+    assert "sum(last_byte_count) = sum(component_count)" in sql
+    filtered = _PerfClient()
+    _run_perf(
+        filtered, _perf_req(filters={"country": FilterSpec(mode="include", values=["US"])}), sections={"waterfall"}
+    )
+    sql = filtered.sql_for("waterfall")[0]
+    assert "custom_fields['cache']" in sql
+    assert "count(ottfb_ms) = count()" in sql
+    assert "count(ottlb_ms) = count()" in sql
+
+
+@pytest.mark.no_postgres
+def test_waterfall_retains_an_all_unavailable_result() -> None:
+    client = _PerfClient(
+        {
+            "waterfall": [
+                {
+                    "n_components": 1,
+                    "edge_processing": None,
+                    "origin_wait": None,
+                    "origin_download": None,
+                    "client_download": None,
+                }
+            ]
+        }
+    )
+    result = _run_perf(client, _perf_req(), sections={"waterfall"}).waterfall.avg
+    assert result is not None
+    assert all(value is None for value in result.model_dump().values())
+
+
+@pytest.mark.no_postgres
 def test_build_performance_projection_rows() -> None:
     events = (
         _perf_event(),
@@ -1247,8 +1330,8 @@ def test_build_performance_projection_rows() -> None:
     projection = build_performance_projection_rows(events)
     assert events == original
     assert projection.summary_rows == (
-        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "edge_processing_sum_ms": 110.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 250.0},
-        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0},
+        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 2, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0},
+        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 2, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0},
     )  # fmt: skip
 
     clamped = build_performance_projection_rows(

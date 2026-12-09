@@ -401,6 +401,8 @@ function addSums<T extends Record<string, number>>(into: T | undefined, from: T,
 
 export type RollupWaterfall = {
   count: number;
+  firstByteCount: number;
+  lastByteCount: number;
   edgeProcessing: number;
   originWait: number;
   originDownload: number;
@@ -409,6 +411,8 @@ export type RollupWaterfall = {
 
 const WATERFALL_COLUMNS = {
   count: "waterfall_count",
+  firstByteCount: "waterfall_first_byte_count",
+  lastByteCount: "waterfall_last_byte_count",
   edgeProcessing: "edge_processing_sum",
   originWait: "origin_wait_sum",
   originDownload: "origin_download_sum",

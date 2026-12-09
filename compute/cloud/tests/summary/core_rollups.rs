@@ -1,10 +1,82 @@
 use super::support::*;
 use fastly_log_analytics::ingest::{
-    convert,
+    bundle as summary_bundle, convert,
     summary::{self, Hll},
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn waterfall_keeps_download_when_origin_first_byte_is_zero() {
+    let rows = vec![json!({
+        "timestamp": iso(BASE * 1000),
+        "cache": "MISS",
+        "ttfb": 0.075,
+        "elapsed": 100_000,
+        "ottfb": 0,
+        "ottlb": 60_000
+    })];
+    let batch = batch(&rows);
+    let output = read(&summary::write_summary(&[&batch], BASE).unwrap());
+    let overview = bundle(&output, "overview");
+    assert_eq!(overview.len(), 1);
+    assert_eq!(mf(overview[0], "origin_wait_sum"), Some(0.0));
+    assert_eq!(mf(overview[0], "origin_download_sum"), Some(60.0));
+    assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(1));
+    assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(1));
+}
+
+#[test]
+fn waterfall_validity_counts_survive_hour_and_day_bundles() {
+    let rows = vec![
+        json!({"timestamp": iso(BASE * 1000), "cache": "HIT", "ttfb": 0.075, "elapsed": 100_000}),
+        json!({"timestamp": iso(BASE * 1000 + 1), "cache": "MISS", "ttfb": 0.075, "elapsed": 100_000}),
+        json!({"timestamp": iso(BASE * 1000 + 2), "cache": "MISS", "ttfb": 0.075, "elapsed": 100_000,
+            "ottfb": 0, "ottlb": 60_000}),
+        json!({"timestamp": iso(BASE * 1000 + 3), "cache": "MISS", "ttfb": 0.075, "elapsed": 100_000,
+            "ottfb": 10_000}),
+    ];
+    let batch = batch(&rows);
+    let window = summary::write_summary(&[&batch], BASE).unwrap();
+    let hour = summary_bundle::merge(&[&window], BASE, summary_bundle::Unit::Hour).unwrap();
+    let day = summary_bundle::merge(&[&hour], BASE, summary_bundle::Unit::Day).unwrap();
+    for data in [&window, &hour, &day] {
+        let output = read(data);
+        let overview = bundle(&output, "overview");
+        assert_eq!(mi(overview[0], "waterfall_count"), Some(4));
+        assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(3));
+        assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(2));
+        assert_eq!(mf(overview[0], "origin_download_sum"), Some(60.0));
+    }
+}
+
+#[test]
+fn legacy_waterfall_counts_remain_incomplete_through_bundling() {
+    let legacy = include_bytes!(
+        "../../../../frontend/lib/cloud-engine/__fixtures__/origin-summaries/summary=1800000000-1800000900-p1s0-n203.parquet"
+    );
+    let row = json!({
+        "timestamp": iso(BASE * 1000), "cache": "MISS", "ttfb": 0.075,
+        "elapsed": 100_000, "ottfb": 0, "ottlb": 60_000
+    });
+    let batch = batch(&[row]);
+    let corrected = summary::write_summary(&[&batch], BASE).unwrap();
+    let hour = summary_bundle::merge(
+        &[legacy.as_slice(), &corrected],
+        BASE,
+        summary_bundle::Unit::Hour,
+    )
+    .unwrap();
+    let day = summary_bundle::merge(&[&hour], BASE, summary_bundle::Unit::Day).unwrap();
+    for data in [&hour, &day] {
+        let output = read(data);
+        let overview = bundle(&output, "overview");
+        let total = mi(overview[0], "waterfall_count").unwrap();
+        assert!(total > 1);
+        assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(1));
+        assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(1));
+    }
+}
 
 #[test]
 fn asset_urls_rows_match_the_raw_tables() {
@@ -206,31 +278,39 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     let both = |r: &Value| r.get("ttfb").is_some() && r.get("elapsed").is_some();
     let ottfb_ms = |r: &Value| {
         f(r, "ottfb")
-            .filter(|&v| v > 0.0)
-            .map_or(0.0, |v| v / 1000.0)
+            .filter(|&v| v >= 0.0)
+            .map(|v| v / 1000.0)
+            .or_else(|| {
+                if f(r, "ottfb").is_none() && fla_hit(s(r, "cache")) {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            })
     };
     let ottlb_ms = |r: &Value| {
-        f(r, "ottfb")
-            .filter(|&v| v > 0.0)
-            .and_then(|_| f(r, "ottlb").filter(|&v| v > 0.0))
-            .map_or(0.0, |v| v / 1000.0)
+        if f(r, "ottfb").is_none() && fla_hit(s(r, "cache")) {
+            Some(0.0)
+        } else {
+            ottfb_ms(r).and_then(|_| f(r, "ottlb").filter(|&v| v >= 0.0).map(|v| v / 1000.0))
+        }
     };
     assert_eq!(ov["waterfall_count"], count(&both));
     close(
         &ov["edge_processing_sum"],
         sum(&both, &|r| {
-            Some((f(r, "ttfb")? * 1000.0 - ottfb_ms(r)).max(0.0))
+            Some((f(r, "ttfb")? * 1000.0 - ottfb_ms(r)?).max(0.0))
         }),
     );
-    close(&ov["origin_wait_sum"], sum(&both, &|r| Some(ottfb_ms(r))));
+    close(&ov["origin_wait_sum"], sum(&both, &ottfb_ms));
     close(
         &ov["origin_download_sum"],
-        sum(&both, &|r| Some((ottlb_ms(r) - ottfb_ms(r)).max(0.0))),
+        sum(&both, &|r| Some((ottlb_ms(r)? - ottfb_ms(r)?).max(0.0))),
     );
     close(
         &ov["client_download_sum"],
         sum(&both, &|r| {
-            Some((f(r, "elapsed")? / 1000.0 - ottlb_ms(r).max(f(r, "ttfb")? * 1000.0)).max(0.0))
+            Some((f(r, "elapsed")? / 1000.0 - ottlb_ms(r)?.max(f(r, "ttfb")? * 1000.0)).max(0.0))
         }),
     );
     let ips: BTreeSet<&str> = rows.iter().filter_map(|r| s(r, "ip")).collect();

@@ -582,6 +582,9 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
         "performance_minute_summary",
         (
             "component_count",
+            "first_byte_count",
+            "last_byte_count",
+            "semantic_version",
             "edge_processing_sum_ms",
             "origin_wait_sum_ms",
             "origin_download_sum_ms",
@@ -646,11 +649,16 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
+            defaults = (
+                {"first_byte_count": 0, "last_byte_count": 0, "semantic_version": 1}
+                if batch.domain == "performance_summary"
+                else {}
+            )
             mapped_rows = [
                 (
                     batch.service_id,
                     _bucket_start(row["bucket_start"]),
-                    *(row[col] for col in metric_columns),
+                    *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
                     batch_uuid,
                     "visible",
                 )

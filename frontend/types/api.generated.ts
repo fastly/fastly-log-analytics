@@ -12509,13 +12509,13 @@ export interface components {
         /** PerformanceWaterfallAvg */
         PerformanceWaterfallAvg: {
             /** Edge Processing */
-            edge_processing: number;
+            edge_processing: number | null;
             /** Origin Wait */
-            origin_wait: number;
+            origin_wait: number | null;
             /** Origin Download */
-            origin_download: number;
+            origin_download: number | null;
             /** Client Download */
-            client_download: number;
+            client_download: number | null;
         } & {
             [key: string]: unknown;
         };

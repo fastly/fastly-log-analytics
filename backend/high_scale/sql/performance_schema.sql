@@ -40,6 +40,10 @@ PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
 TTL bucket_start + INTERVAL 30 DAY;
 
+ALTER TABLE performance_minute_summary ADD COLUMN IF NOT EXISTS first_byte_count UInt64 DEFAULT 0;
+ALTER TABLE performance_minute_summary ADD COLUMN IF NOT EXISTS last_byte_count UInt64 DEFAULT 0;
+ALTER TABLE performance_minute_summary ADD COLUMN IF NOT EXISTS semantic_version UInt8 DEFAULT 1;
+
 CREATE TABLE IF NOT EXISTS performance_scatter_samples
 (
     service_id LowCardinality(String),

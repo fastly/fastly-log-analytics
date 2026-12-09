@@ -170,10 +170,10 @@ function PerformanceBody({
   const waterfallData = React.useMemo((): PlotlyTrace[] => {
     if (!avg) return []
     return [
-      { x: [avg.edge_processing || 0], y: ['Edge Processing'], type: 'bar', orientation: 'h', marker: { color: '#8b5cf6' }, showlegend: false },
-      { x: [avg.origin_wait || 0], y: ['Origin TTFB Wait'], type: 'bar', orientation: 'h', marker: { color: CHART_COLORS.warning }, showlegend: false },
-      { x: [avg.origin_download || 0], y: ['Origin Download'], type: 'bar', orientation: 'h', marker: { color: '#ec4899' }, showlegend: false },
-      { x: [avg.client_download || 0], y: ['Client Download'], type: 'bar', orientation: 'h', marker: { color: CHART_COLORS.success }, showlegend: false },
+      { x: [avg.edge_processing], y: ['Edge Processing'], type: 'bar', orientation: 'h', marker: { color: '#8b5cf6' }, showlegend: false },
+      { x: [avg.origin_wait], y: ['Origin TTFB Wait'], type: 'bar', orientation: 'h', marker: { color: CHART_COLORS.warning }, showlegend: false },
+      { x: [avg.origin_download], y: ['Origin Download'], type: 'bar', orientation: 'h', marker: { color: '#ec4899' }, showlegend: false },
+      { x: [avg.client_download], y: ['Client Download'], type: 'bar', orientation: 'h', marker: { color: CHART_COLORS.success }, showlegend: false },
     ]
   }, [avg])
 
@@ -203,6 +203,9 @@ function PerformanceBody({
             </div>
           }
         >
+          {avg && Object.values(avg).some((value) => value === null) && (
+            <p className="text-sm text-muted-foreground">Some timing components are unavailable for this range.</p>
+          )}
           <PlotlyChart data={waterfallData} layout={WATERFALL_LAYOUT} height="100%" />
         </AnalyticsCard>
       </div>

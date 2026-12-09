@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, rollupGroup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
@@ -13,6 +14,7 @@ import {
   performanceFromRollup,
   performanceRollupEligible,
 } from "./performance-rollup";
+import { PERFORMANCE_RESIDUAL } from "./performance-residual";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -38,6 +40,26 @@ const body = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+describe("performance residual timing coverage", () => {
+  it("counts captured zero and HIT without origin but not a missing MISS", async () => {
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1000), new Date(2000), new Date(3000)] },
+        { name: "cache", type: "STRING", data: ["MISS", "HIT", "MISS"] },
+        { name: "elapsed", type: "INT64", data: [BigInt(100000), BigInt(100000), BigInt(100000)] },
+        { name: "ttfb", type: "DOUBLE", data: [0.075, 0.075, 0.075] },
+        { name: "ottfb", type: "INT64", data: [BigInt(0), null, null] },
+        { name: "ottlb", type: "INT64", data: [BigInt(60000), null, null] },
+      ],
+    });
+    const accumulator = PERFORMANCE_RESIDUAL.accumulate(0, 4000);
+    await accumulator.add(raw);
+    expect(accumulator.finish().waterfall).toMatchObject({
+      count: 3, firstByteCount: 2, lastByteCount: 2, originWait: 0, originDownload: 60,
+    });
+  });
+});
+
 describe("performance rollup vs raw DuckDB over the same rows", () => {
   const engine = new ParquetEngine();
   const lease = engine.lease([]);
@@ -56,7 +78,7 @@ describe("performance rollup vs raw DuckDB over the same rows", () => {
     await engine.reset();
   });
 
-  it("matches the raw waterfall averages and TTL buckets exactly from windows, hour and day bundles", async () => {
+  it("leaves legacy waterfall values unknown while retaining exact TTL buckets", async () => {
     const want = await executePerformanceAggregates(
       { start_time: body().start_time, end_time: body().end_time, sections: ["ttl_dist", "waterfall"] },
       lease.readContext(),
@@ -67,9 +89,45 @@ describe("performance rollup vs raw DuckDB over the same rows", () => {
     expect(hours).toHaveLength(2);
     for (const [list, step] of [[WINDOWS, 300_000], [hours, 300_000], [files("day"), HOUR]] as const) {
       const got = performanceAggregatesFromRollup(await rollupOf([...list], step), body())!;
-      expect(got.waterfall).toEqual(want.waterfall);
+      expect(got.waterfall?.avg).toEqual({
+        edge_processing: null, origin_wait: null, origin_download: null, client_download: null,
+      });
       expect(got.ttl_dist).toEqual(want.ttl_dist);
     }
+  });
+
+  it.each([false, true])("does not trust old waterfall sums when source coverage is %s", async (captured) => {
+    const result = await rollupOf(WINDOWS);
+    const present = new Set(
+      [...result.rollup.present ?? []].filter((key) => !key.startsWith("ins_source/")),
+    );
+    if (captured) {
+      for (const field of ["cache", "ttfb", "ottfb", "ottlb", "elapsed"]) present.add(`ins_source/${field}`);
+    }
+    const out = performanceAggregatesFromRollup(
+      { ...result, rollup: { ...result.rollup, present } },
+      body({ sections: ["waterfall"] }),
+    );
+    expect(out === null || out.waterfall?.avg === null || out.waterfall?.avg?.origin_wait === null).toBe(true);
+  });
+
+  it("uses complete corrected sums but not mixed or partially captured sums", async () => {
+    const legacy = (await rollupOf(WINDOWS)).rollup;
+    const corrected: Rollup = {
+      ...legacy,
+      waterfall: { count: 1, firstByteCount: 1, lastByteCount: 1, edgeProcessing: 75,
+        originWait: 0, originDownload: 60, clientDownload: 25 },
+    };
+    const response = (rollup: Rollup) => performanceAggregatesFromRollup(
+      { rollup, dataFromMs: T0, dataThroughMs: T1 }, body({ sections: ["waterfall"] }),
+    )!.waterfall!.avg;
+    expect(response(corrected)).toEqual({
+      edge_processing: 75, origin_wait: 0, origin_download: 60, client_download: 25,
+    });
+    expect(response(mergeRollups([legacy, corrected]))?.origin_wait).toBeNull();
+    expect(response({ ...corrected, waterfall: { ...corrected.waterfall!, lastByteCount: 0 } })).toEqual({
+      edge_processing: 75, origin_wait: 0, origin_download: null, client_download: null,
+    });
   });
 
   const rawTops = (sort_by: string) => executePerformanceAggregates(

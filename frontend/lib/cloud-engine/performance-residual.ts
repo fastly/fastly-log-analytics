@@ -90,6 +90,8 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
     const ttlCounts = new Map<string, number>();
     const waterfall: RollupWaterfall = {
       count: 0,
+      firstByteCount: 0,
+      lastByteCount: 0,
       edgeProcessing: 0,
       originWait: 0,
       originDownload: 0,
@@ -149,16 +151,21 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
             const elapsedMs = elapsed / 1000;
             const ttfbMs = ttfb * 1000;
             const ottlbRaw = toFiniteNumber(ottlbCol[i]);
-            const ottfbMs = ottfbRaw !== null && ottfbRaw > 0 ? ottfbRaw / 1000 : 0;
-            const ottlbMs =
-              ottfbRaw !== null && ottfbRaw > 0 && ottlbRaw !== null && ottlbRaw > 0
-                ? ottlbRaw / 1000
-                : 0;
+            const cache = typeof cacheCol[i] === "string" ? (cacheCol[i] as string).toUpperCase() : "";
+            const noOrigin = ottfbRaw === null && cache.startsWith("HIT");
+            const ottfbMs = ottfbRaw !== null && ottfbRaw >= 0 ? ottfbRaw / 1000 : noOrigin ? 0 : null;
+            const ottlbMs = noOrigin ? 0 : ottfbMs !== null && ottlbRaw !== null && ottlbRaw >= 0 ? ottlbRaw / 1000 : null;
             waterfall.count += 1;
-            waterfall.edgeProcessing += Math.max(0, ttfbMs - ottfbMs);
-            waterfall.originWait += ottfbMs;
-            waterfall.originDownload += Math.max(0, ottlbMs - ottfbMs);
-            waterfall.clientDownload += Math.max(0, elapsedMs - Math.max(ottlbMs, ttfbMs));
+            if (ottfbMs !== null) {
+              waterfall.firstByteCount += 1;
+              waterfall.edgeProcessing += Math.max(0, ttfbMs - ottfbMs);
+              waterfall.originWait += ottfbMs;
+              if (ottlbMs !== null) {
+                waterfall.lastByteCount += 1;
+                waterfall.originDownload += Math.max(0, ottlbMs - ottfbMs);
+                waterfall.clientDownload += Math.max(0, elapsedMs - Math.max(ottlbMs, ttfbMs));
+              }
+            }
           }
 
           if (ttfb !== null) {

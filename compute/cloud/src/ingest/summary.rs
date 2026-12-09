@@ -300,6 +300,8 @@ columns! {
     MissTtfbSum = ("miss_ttfb_sum", F64),
     MissTtfbCount = ("miss_ttfb_count", I64),
     WaterfallCount = ("waterfall_count", I64),
+    WaterfallFirstByteCount = ("waterfall_first_byte_count", I64),
+    WaterfallLastByteCount = ("waterfall_last_byte_count", I64),
     EdgeProcessingSum = ("edge_processing_sum", F64),
     OriginWaitSum = ("origin_wait_sum", F64),
     OriginDownloadSum = ("origin_download_sum", F64),
@@ -1050,6 +1052,8 @@ struct Overview {
     hit_ttfb: (f64, i64),
     miss_ttfb: (f64, i64),
     waterfall: i64,
+    waterfall_first_byte: i64,
+    waterfall_last_byte: i64,
     edge_processing: f64,
     origin_wait: f64,
     origin_download: f64,
@@ -4308,19 +4312,28 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 }
             }
             if let (Some(t), Some(e)) = (ttfb, elapsed) {
-                let (ottfb_ms, ottlb_ms) = match ottfb.filter(|&v| v > 0) {
-                    Some(v) => (
-                        v as f64 / 1000.0,
-                        ottlb.filter(|&l| l > 0).map_or(0.0, |l| l as f64 / 1000.0),
-                    ),
-                    None => (0.0, 0.0),
+                let no_origin = ottfb.is_none() && dashboard_hit(cache);
+                let ottfb_ms = ottfb
+                    .filter(|&v| v >= 0)
+                    .map(|v| v as f64 / 1000.0)
+                    .or(if no_origin { Some(0.0) } else { None });
+                let ottlb_ms = if no_origin {
+                    Some(0.0)
+                } else {
+                    ottfb_ms.and_then(|_| ottlb.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0))
                 };
                 let ttfb_ms = t * 1000.0;
                 ov.waterfall += 1;
-                ov.edge_processing += (ttfb_ms - ottfb_ms).max(0.0);
-                ov.origin_wait += ottfb_ms;
-                ov.origin_download += (ottlb_ms - ottfb_ms).max(0.0);
-                ov.client_download += (e as f64 / 1000.0 - ottlb_ms.max(ttfb_ms)).max(0.0);
+                if let Some(first) = ottfb_ms {
+                    ov.waterfall_first_byte += 1;
+                    ov.edge_processing += (ttfb_ms - first).max(0.0);
+                    ov.origin_wait += first;
+                    if let Some(last) = ottlb_ms {
+                        ov.waterfall_last_byte += 1;
+                        ov.origin_download += (last - first).max(0.0);
+                        ov.client_download += (e as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0);
+                    }
+                }
             }
         }
     }
@@ -4349,6 +4362,8 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         (C::MissTtfbSum, V::F(ov.miss_ttfb.0)),
         (C::MissTtfbCount, V::I(ov.miss_ttfb.1)),
         (C::WaterfallCount, V::I(ov.waterfall)),
+        (C::WaterfallFirstByteCount, V::I(ov.waterfall_first_byte)),
+        (C::WaterfallLastByteCount, V::I(ov.waterfall_last_byte)),
         (C::EdgeProcessingSum, V::F(ov.edge_processing)),
         (C::OriginWaitSum, V::F(ov.origin_wait)),
         (C::OriginDownloadSum, V::F(ov.origin_download)),

@@ -149,6 +149,20 @@ function seededCloudQueryClient() {
 }
 
 describe('PerformanceClient on Cloud', () => {
+  it('distinguishes unavailable timing from a measured zero', async () => {
+    setCloudModeRuntime(true)
+    recordPosts('/api/performance/aggregates', () => ({
+      ttl_dist: [], waterfall: { avg: {
+        edge_processing: null, origin_wait: 0, origin_download: null, client_download: null,
+      } }, top_urls: [], top_asns: [], scatter: [], _approx: false,
+    }))
+    renderWithQuery(<PerformanceClient />, { withNuqs: true, queryClient: seededCloudQueryClient() })
+    expect(await screen.findByText('Some timing components are unavailable for this range.')).toBeInTheDocument()
+    const plots = screen.getAllByTestId('plot').map((plot) => plot.textContent)
+    expect(plots.some((plot) => plot?.includes(JSON.stringify([[null], ['Edge Processing']])))).toBe(true)
+    expect(plots.some((plot) => plot?.includes(JSON.stringify([[0], ['Origin TTFB Wait']])))).toBe(true)
+  })
+
   it('paints the waterfall, TTL buckets, rankings and scatter sample from one summary read', async () => {
     setCloudModeRuntime(true)
     const sections = recordPosts('/api/performance/aggregates', () => ({

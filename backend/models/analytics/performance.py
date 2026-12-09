@@ -57,10 +57,10 @@ class PerformanceScatterPoint(WireSafeModel):
 
 
 class PerformanceWaterfallAvg(WireSafeModel):
-    edge_processing: float
-    origin_wait: float
-    origin_download: float
-    client_download: float
+    edge_processing: float | None
+    origin_wait: float | None
+    origin_download: float | None
+    client_download: float | None
 
 
 class PerformanceWaterfall(WireSafeModel):

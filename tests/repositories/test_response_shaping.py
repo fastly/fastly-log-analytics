@@ -215,7 +215,7 @@ def test_latency_and_percentile_normalization() -> None:
     assert wf == {
         "avg": {
             "edge_processing": 1.5,
-            "origin_wait": 0.0,
+            "origin_wait": None,
             "origin_download": 3.25,
             "client_download": 0.0,
         }

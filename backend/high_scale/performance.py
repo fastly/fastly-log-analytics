@@ -69,6 +69,8 @@ class _Accumulator:
 @dataclass
 class _WaterfallSums:
     count: int = 0
+    first_byte_count: int = 0
+    last_byte_count: int = 0
     edge_processing: float = 0.0
     origin_wait: float = 0.0
     origin_download: float = 0.0
@@ -139,24 +141,30 @@ def _add_waterfall_and_scatter(
         return
     ttfb_ms = ttfb_s * 1000.0
     raw_ottfb = _finite_float(row.get("ottfb"))
-    ottfb_ms = (raw_ottfb / 1000.0) if raw_ottfb is not None and raw_ottfb > 0 else 0.0
+    no_origin = raw_ottfb is None and _text(row.get("cache")).upper().startswith("HIT")
+    ottfb_ms = raw_ottfb / 1000.0 if raw_ottfb is not None and raw_ottfb >= 0 else (0.0 if no_origin else None)
     raw_ottlb = _finite_float(row.get("ottlb"))
     ottlb_ms = (
-        (raw_ottlb / 1000.0)
-        if raw_ottfb is not None and raw_ottfb > 0 and raw_ottlb is not None and raw_ottlb > 0
-        else 0.0
+        0.0
+        if no_origin
+        else (raw_ottlb / 1000.0 if ottfb_ms is not None and raw_ottlb is not None and raw_ottlb >= 0 else None)
     )
     if elapsed_us is not None:
         elapsed_ms = elapsed_us / 1000.0
         sums = waterfalls[bucket]
         sums.count += 1
-        sums.edge_processing += max(0.0, ttfb_ms - ottfb_ms)
-        sums.origin_wait += ottfb_ms
-        sums.origin_download += max(0.0, ottlb_ms - ottfb_ms)
-        sums.client_download += max(0.0, elapsed_ms - max(ottlb_ms, ttfb_ms))
+        if ottfb_ms is not None:
+            sums.first_byte_count += 1
+            sums.edge_processing += max(0.0, ttfb_ms - ottfb_ms)
+            sums.origin_wait += ottfb_ms
+        if ottlb_ms is not None and ottfb_ms is not None:
+            sums.last_byte_count += 1
+            sums.origin_download += max(0.0, ottlb_ms - ottfb_ms)
+            sums.client_download += max(0.0, elapsed_ms - max(ottlb_ms, ttfb_ms))
     if raw_ottfb is None or raw_ottfb <= 0:
         return
-    edge_ms = ttfb_ms - ottfb_ms
+    origin_ms = raw_ottfb / 1000.0
+    edge_ms = ttfb_ms - origin_ms
     if edge_ms < 0:
         return
     sample_key = _sample_key(row, index)
@@ -169,7 +177,7 @@ def _add_waterfall_and_scatter(
             {
                 "bucket_start": bucket.isoformat(),
                 "sample_key": sample_key,
-                "origin_ms": ottfb_ms,
+                "origin_ms": origin_ms,
                 "edge_ms": edge_ms,
                 "cache": _text(row.get("cache")),
                 "semantic_version": SCATTER_SEMANTIC_VERSION,
@@ -189,6 +197,9 @@ def _summary_row(bucket: datetime, sums: _WaterfallSums) -> dict[str, Any]:
     return {
         "bucket_start": bucket.isoformat(),
         "component_count": sums.count,
+        "first_byte_count": sums.first_byte_count,
+        "last_byte_count": sums.last_byte_count,
+        "semantic_version": 2,
         "edge_processing_sum_ms": sums.edge_processing,
         "origin_wait_sum_ms": sums.origin_wait,
         "origin_download_sum_ms": sums.origin_download,
@@ -367,24 +378,29 @@ def _waterfall(
 ) -> dict[str, Any]:
     if filters:
         where, params = _facts_where(service.service_id, start_time, end_time, filters, end_inclusive=False)
+        first = "toFloat64OrNull(custom_fields['ottfb'])"
+        last = "toFloat64OrNull(custom_fields['ottlb'])"
+        hit_without_origin = f"isNull({first}) AND startsWith(upperUTF8(custom_fields['cache']), 'HIT')"
+        first_ms = f"if({first} >= 0, {first} / 1000.0, if({hit_without_origin}, 0.0, NULL))"
+        last_ms = f"if({hit_without_origin}, 0.0, if({first} >= 0 AND {last} >= 0, {last} / 1000.0, NULL))"
         sql = (
             "/* perf:waterfall */ SELECT count() AS component_count, "
-            "sum(greatest(0, ttfb_ms - ottfb_ms)) / nullIf(count(), 0) AS edge_processing, "
-            "sum(ottfb_ms) / nullIf(count(), 0) AS origin_wait, "
-            "sum(greatest(0, ottlb_ms - ottfb_ms)) / nullIf(count(), 0) AS origin_download, "
-            "sum(greatest(0, elapsed_ms - greatest(ottlb_ms, ttfb_ms))) / nullIf(count(), 0) AS client_download "
+            "if(count(ottfb_ms) = count(), sum(greatest(0, ttfb_ms - ottfb_ms)) / nullIf(count(), 0), NULL) AS edge_processing, "
+            "if(count(ottfb_ms) = count(), sum(ottfb_ms) / nullIf(count(), 0), NULL) AS origin_wait, "
+            "if(count(ottlb_ms) = count(), sum(greatest(0, ottlb_ms - ottfb_ms)) / nullIf(count(), 0), NULL) AS origin_download, "
+            "if(count(ottlb_ms) = count(), sum(greatest(0, elapsed_ms - greatest(ottlb_ms, ttfb_ms))) / nullIf(count(), 0), NULL) AS client_download "
             f"FROM (SELECT {_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
-            f"{_OTTFB_MS} AS ottfb_ms, {_OTTLB_MS} AS ottlb_ms FROM request_facts WHERE {where}) "
+            f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM request_facts WHERE {where}) "
             "WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL"
         )
     else:
         where, params = _where(service.service_id, "performance_summary", start_time, end_time)
         sql = (
             "/* perf:waterfall */ SELECT sum(component_count) AS n_components, "
-            "sum(edge_processing_sum_ms) / nullIf(sum(component_count), 0) AS edge_processing, "
-            "sum(origin_wait_sum_ms) / nullIf(sum(component_count), 0) AS origin_wait, "
-            "sum(origin_download_sum_ms) / nullIf(sum(component_count), 0) AS origin_download, "
-            "sum(client_download_sum_ms) / nullIf(sum(component_count), 0) AS client_download "
+            "if(min(semantic_version) >= 2 AND sum(first_byte_count) = sum(component_count), sum(edge_processing_sum_ms) / nullIf(sum(component_count), 0), NULL) AS edge_processing, "
+            "if(min(semantic_version) >= 2 AND sum(first_byte_count) = sum(component_count), sum(origin_wait_sum_ms) / nullIf(sum(component_count), 0), NULL) AS origin_wait, "
+            "if(min(semantic_version) >= 2 AND sum(last_byte_count) = sum(component_count), sum(origin_download_sum_ms) / nullIf(sum(component_count), 0), NULL) AS origin_download, "
+            "if(min(semantic_version) >= 2 AND sum(last_byte_count) = sum(component_count), sum(client_download_sum_ms) / nullIf(sum(component_count), 0), NULL) AS client_download "
             f"FROM performance_minute_summary WHERE {where}"
         )
     rows = service.client.execute(sql, params)

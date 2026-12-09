@@ -193,17 +193,22 @@ def shape_waterfall_avg(
     """Shape the performance waterfall average breakdown from a mapping or 4 positional values."""
     if isinstance(edge_processing, Mapping):
         row = edge_processing
-        if all(row.get(k, row.get(alias)) is None for k, alias in _WATERFALL_ALIAS_MAP):
+        if not (row.get("n_components") or row.get("component_count")) and all(
+            row.get(k, row.get(alias)) is None for k, alias in _WATERFALL_ALIAS_MAP
+        ):
             return _WaterfallDict({"avg": None})
-        shaped = {k: max(0.0, float_or_zero(row.get(k, row.get(alias)))) for k, alias in _WATERFALL_ALIAS_MAP}
+        shaped = {
+            k: None if row.get(k, row.get(alias)) is None else max(0.0, float_or_zero(row.get(k, row.get(alias))))
+            for k, alias in _WATERFALL_ALIAS_MAP
+        }
         return _WaterfallDict({"avg": shaped})
     if edge_processing is None and origin_wait is None and origin_download is None and client_download is None:
         return _WaterfallDict({"avg": None})
     shaped = {
-        "edge_processing": max(0.0, float_or_zero(edge_processing)),
-        "origin_wait": max(0.0, float_or_zero(origin_wait)),
-        "origin_download": max(0.0, float_or_zero(origin_download)),
-        "client_download": max(0.0, float_or_zero(client_download)),
+        "edge_processing": None if edge_processing is None else max(0.0, float_or_zero(edge_processing)),
+        "origin_wait": None if origin_wait is None else max(0.0, float_or_zero(origin_wait)),
+        "origin_download": None if origin_download is None else max(0.0, float_or_zero(origin_download)),
+        "client_download": None if client_download is None else max(0.0, float_or_zero(client_download)),
     }
     return _WaterfallDict({"avg": shaped})
 
