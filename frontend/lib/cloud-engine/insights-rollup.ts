@@ -40,7 +40,7 @@ import {
 } from "./insights";
 import type { NetworkRollupMeta } from "./network-rollup";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
-import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
+import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { loadAsnNames } from "./asn-names";
 import { stemsMatch } from "./bots/summarize";
 import {
@@ -104,6 +104,7 @@ function hasSummaryCoverage(
   const groups = [...requirement.all ?? [], ...(range === "window" ? requirement.window_all ?? [] : [])];
   return groups.every(hasGroup)
     && requirement.required_fields.every(hasSource)
+    && (!requirement.required_fields.includes("status") || rollup.present?.has(POSITIVE_STATUS_COVERAGE) === true)
     && (requirement.any?.some(({ group, field }) => (!fingerprint || field === fingerprint) && hasGroup(group) && hasSource(field)) ?? true)
     && (requirement.uncut?.every((group) => !rollup.truncated.has(group)) ?? true);
 }
@@ -2126,6 +2127,15 @@ export async function insightsFromRollup(
     ...insightsDeferredDetectors(wRollup, "window", fpCol),
     ...insightsDeferredDetectors(bRollup, "baseline", fpCol),
   ].filter((id) => !ipRuledOut.has(id) && !rawRuledOut.has(id)));
+  for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
+    if (requirement.required_fields.includes("status")
+      && (!wRollup.present?.has(POSITIVE_STATUS_COVERAGE)
+        || ((!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
+          && !bRollup.present?.has(POSITIVE_STATUS_COVERAGE)))) {
+      deferred.add(id);
+      notEvaluated.delete(id);
+    }
+  }
   const samplingDeferred = new Set(
     INSIGHT_DEFINITIONS.filter(({ id }) =>
       windowSamplingUnknown || (baselineSamplingUnknown

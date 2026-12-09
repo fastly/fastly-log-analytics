@@ -5555,7 +5555,7 @@ mod tests {
     #[test]
     fn sampling_coverage_survives_partial_resume_and_intersects_legacy_sources() {
         let line = format!(
-            "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"_fla_source_fields_v1\":\"{}80:\"}}\n",
+            "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"status\":200,\"_fla_source_fields_v1\":\"{}80:\"}}\n",
             "00".repeat(31),
         );
         let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
@@ -5563,10 +5563,12 @@ mod tests {
         let batch = rows.windows.into_values().next().unwrap();
         let certified = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
         let marker = "!sampling:unsampled_v2";
+        let status_marker = "!status:positive_v1";
         let group = group_index("ins_source").unwrap();
         let mut legacy_acc = Acc::new(Unit::Hour);
         legacy_acc.fold(certified.clone(), 1).unwrap();
         legacy_acc.groups[group].remove(marker);
+        legacy_acc.groups[group].remove(status_marker);
         let legacy = legacy_acc
             .write(1_800_000_000, Some(Unit::Hour), "hour")
             .unwrap();
@@ -5586,6 +5588,7 @@ mod tests {
             let mut result = Acc::new(Unit::Day);
             result.fold(output, 1).unwrap();
             assert_eq!(result.groups[group].contains_key(marker), expected);
+            assert_eq!(result.groups[group].contains_key(status_marker), expected);
         }
     }
 

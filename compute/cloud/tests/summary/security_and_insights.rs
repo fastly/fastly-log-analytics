@@ -43,6 +43,35 @@ fn has_source_marker(rows: &[Map<String, Value>], field: &str) -> bool {
 }
 
 #[test]
+fn usable_status_coverage_requires_positive_values_through_bundles() {
+    let make = |status: Value| {
+        summary::write_summary(
+            &[&batch(&[json!({
+                "timestamp": iso(BASE * 1000),
+                "status": status,
+                "_fla_source_fields_v1": source_marker(None)
+            })])],
+            BASE,
+        )
+        .unwrap()
+    };
+    let marker = "!status:positive_v1";
+    let complete = make(json!(200));
+    assert!(has_source_marker(&read(&complete), marker));
+    for status in [100, 599, 999] {
+        assert!(has_source_marker(&read(&make(json!(status))), marker));
+    }
+    for invalid in [Value::Null, json!(0), json!(-1)] {
+        let incomplete = make(invalid);
+        assert!(!has_source_marker(&read(&incomplete), marker));
+        let mixed = bundle::merge(&[&complete, &incomplete], BASE, bundle::Unit::Hour).unwrap();
+        assert!(!has_source_marker(&read(&mixed), marker));
+    }
+    let hour = bundle::merge(&[&complete, &complete], BASE, bundle::Unit::Hour).unwrap();
+    assert!(has_source_marker(&read(&hour), marker));
+}
+
+#[test]
 fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
     let source = source_marker(None);
     let (bits, custom) = source.split_once(':').unwrap();

@@ -218,12 +218,45 @@ describe("local Parquet insight scans", () => {
 
   it("accepts covered empty fields in both raw periods", async () => {
     const marker = sourceMarker(["timestamp", "url", "status"]);
-    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, _fla_source_fields_v1)
-      VALUES (epoch_ms(${endMs - 26 * 3_600_000}), ${endMs - 26 * 3_600_000}, '${marker}'),
-             (epoch_ms(${endMs - 1800_000}), ${endMs - 1800_000}, '${marker}')`);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, status, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 26 * 3_600_000}), ${endMs - 26 * 3_600_000}, 200, '${marker}'),
+             (epoch_ms(${endMs - 1800_000}), ${endMs - 1800_000}, 200, '${marker}')`);
     const result = await queryCloudInsights({ ...body, detectors: ["error_spikes"] }, options);
     expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated).toBeUndefined();
     expect(result.insights.find((card) => card.id === "error_spikes")?.items).toEqual([]);
+  });
+
+  it("does not rule out error spikes from captured but null statuses", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, oretries, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '/a', 200, 0, 1, '${marker}' FROM range(100)`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, oretries, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/a',
+        CASE WHEN range = 0 THEN 500 ELSE NULL END, 1, 1, '${marker}' FROM range(100)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes", "origin_retries"] }, options);
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated)
+      .toEqual({ reason: "value_coverage" });
+    expect(result.insights.find((card) => card.id === "origin_retries")).toMatchObject({
+      severity: "warning", items: [{ label: "/a", current_val: 1 }],
+    });
+  });
+
+  it.each([null, 0, -1])("rejects baseline status %s without blocking retries", async (status) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/a', ${status ?? "NULL"}, 0, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', 500, 1, 1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["error_spikes", "origin_retries"] }, options);
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated)
+      .toEqual({ reason: "value_coverage" });
+    expect(result.insights.find((card) => card.id === "origin_retries")?.not_evaluated).toBeUndefined();
   });
 
   it("intersects mixed raw window markers without blocking independent detectors", async () => {

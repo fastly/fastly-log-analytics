@@ -35,6 +35,7 @@ import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, type CloudBudgetDetail } from "./range-loader";
 import type { RollupResult } from "./dashboard/rollup-query";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
+import { POSITIVE_STATUS_COVERAGE } from "./insights-residual";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
@@ -353,30 +354,40 @@ export async function queryCloudInsights(
   sourceRequirements.add(fpCol);
   for (const filter of options.filters) sourceRequirements.add(GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   const hasReqs = Number(totals[0]?.observed_requests ?? 0) > 0;
-  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number }>(
+  const needsStatus = !body.detectors || body.detectors.some(
+    (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
+  );
+  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number }>(
     `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
       COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
-      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs
+      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
+      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses
       FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
   );
   const windowSources = new Set(sourceRequirements);
   const baselineSources = new Set(sourceRequirements);
   let windowSamplingUnknown = false;
   let baselineSamplingUnknown = false;
+  let windowStatusUnknown = false;
+  let baselineStatusUnknown = options.baseline ? !options.baseline.rollup.present?.has(POSITIVE_STATUS_COVERAGE) : false;
   if (markers.length > 256) {
     windowSources.clear();
     baselineSources.clear();
     windowSamplingUnknown = true;
     baselineSamplingUnknown = true;
+    windowStatusUnknown = true;
+    baselineStatusUnknown = true;
   } else {
-    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs } of markers) {
+    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs, invalid_statuses } of markers) {
       const enabled = sourceMarkerCompleteProbabilityV2(marker);
       const unknown = enabled == null || (enabled
         ? Number(null_probs) > 0 || Number(invalid_probs) > 0
         : Number(non_null_probs) > 0);
       if (unknown && is_window) windowSamplingUnknown = true;
       if (unknown && !is_window) baselineSamplingUnknown = true;
+      if (Number(invalid_statuses) > 0 && is_window) windowStatusUnknown = true;
+      if (Number(invalid_statuses) > 0 && !is_window) baselineStatusUnknown = true;
       const covered = sourceFieldsFromMarker(marker, sourceRequirements);
       const target = is_window ? windowSources : baselineSources;
       for (const field of target) if (!covered.has(field)) target.delete(field);
@@ -403,6 +414,9 @@ export async function queryCloudInsights(
   const samplingUnknownFor = (id: string) => windowSamplingUnknown || (
     baselineSamplingUnknown && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
   );
+  const statusUnknownFor = (id: string) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status")
+    && (windowStatusUnknown || (baselineStatusUnknown
+      && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")));
   const missingCoverage = new Set<string>();
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
@@ -415,7 +429,7 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const wanted = (id: string) => (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
+  const wanted = (id: string) => !statusUnknownFor(id) && (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
     && !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
@@ -502,6 +516,13 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
+  } : statusUnknownFor(card.id) && (windowStatusUnknown || !options.baseline || body.detectors) ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: response status values are missing, invalid, or not verifiable for this range.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "value_coverage" as const },
   } : card.id === "origin_retries" && windowSamplingUnknown && card.items.length > 0 ? {
     ...card,
     summary: "Origin retries were observed; counts are lower bounds because capture sampling is unknown.",

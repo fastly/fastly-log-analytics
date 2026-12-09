@@ -3711,6 +3711,16 @@ fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
     }
 }
 
+fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
+    if rows.iter().all(|row| {
+        row.live_rows
+            .iter()
+            .all(|&i| get_i(row.status, i).is_some_and(|status| status > 0))
+    }) {
+        push_total(out, bucket, "ins_source", "!status:positive_v1", 0, false);
+    }
+}
+
 /// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
 fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
@@ -4604,6 +4614,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_sample(&rows, sample, &mut out);
     write_insight_source_coverage(&rows, bucket, &mut out);
     write_insight_sampling_coverage(&rows, bucket, &mut out);
+    write_insight_status_coverage(&rows, bucket, &mut out);
 
     let batch = out.finish()?;
     convert::encode_record_batch(

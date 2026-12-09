@@ -101,10 +101,21 @@ it("uses detector-specific source fields instead of the group's union", async ()
   const { rollup } = await baselineRollup();
   const covered = {
     ...rollup,
-    present: new Set(["ins_url/url", "urls/url", "ins_source/url", "ins_source/status"]),
+    present: new Set(["ins_url/url", "urls/url", "ins_source/url", "ins_source/status", "ins_source/!status:positive_v1"]),
   };
   expect(insightsDeferredDetectors(covered).has("error_spikes")).toBe(false);
   expect(insightsDeferredDetectors(covered).has("cache_collapse")).toBe(true);
+});
+
+it("defers status-dependent detectors without usable-status proof", async () => {
+  const { rollup } = await baselineRollup();
+  const legacy = {
+    ...rollup,
+    present: new Set(["ins_url/url", "urls/url", "ins_source/url", "ins_source/status"]),
+  };
+  expect(insightsDeferredDetectors(legacy).has("error_spikes")).toBe(true);
+  legacy.present.add("ins_source/!status:positive_v1");
+  expect(insightsDeferredDetectors(legacy).has("error_spikes")).toBe(false);
 });
 
 it("requires a covered fingerprint alternative and an uncut session group", async () => {
@@ -129,7 +140,7 @@ it("requires the IP window group only for window coverage", async () => {
   const { rollup } = await baselineRollup();
   const covered = {
     ...rollup,
-    present: new Set(["ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status"]),
+    present: new Set(["ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status", "ins_source/!status:positive_v1"]),
   };
   expect(insightsDeferredDetectors(covered).has("credential_enumeration")).toBe(false);
   expect(insightsDeferredDetectors(covered, "window").has("credential_enumeration")).toBe(true);
@@ -175,6 +186,7 @@ it.each([
   rollup.present = new Set(groups);
   expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
   for (const field of fields) rollup.present.add(`ins_source/${field}`);
+  if ((fields as readonly string[]).includes("status")) rollup.present.add("ins_source/!status:positive_v1");
   expect(insightsDeferredDetectors(rollup).has(id)).toBe(false);
   rollup.present.delete(`ins_source/${fields[0]}`);
   expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
@@ -317,7 +329,10 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     expect(rolled.rollup!.approximate).toEqual(expect.arrayContaining(["city_surges", "city_error_spikes", "new_city_traffic"]));
     expect(rolled.window_total_requests).toBe(raw.window_total_requests);
     expect(rolled.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
-    expect(raw.insights.filter((c) => c.summary.includes("Not evaluated") || c.placeholder)).toEqual([]);
+    expect(raw.insights.filter((c) => c.not_evaluated?.reason === "value_coverage").map((c) => c.id)).toEqual([
+      "error_spikes", "credential_enumeration", "content_discovery", "city_error_spikes", "new_probe_urls",
+      "image_optimization_opportunities", "payload_compression_regression",
+    ]);
     const ids = raw.insights.map((c) => c.id);
     const deferredSet = insightsDeferredDetectors(baseline.rollup);
     const schemaUnevaluatedSet = insightsSchemaUnevaluatedDetectors(baseline.rollup);
@@ -366,8 +381,11 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "residential_fingerprint_dispersion",
     ]);
     expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
-    expect(rolled.deferred_detectors).toEqual(deferred);
-    expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
+    expect(rolled.deferred_detectors).toEqual(deferred.filter((id) =>
+      raw.insights.find((card) => card.id === id)?.not_evaluated?.reason !== "value_coverage",
+    ));
+    expect((rolled as { unevaluated_detectors?: { id: string; reason: string }[] })
+      .unevaluated_detectors?.filter((item) => item.reason === "summary_schema")).toEqual([
       { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
@@ -376,6 +394,10 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       items.map(({ baseline_label: _, baseline_val, ...rest }) => (dropBaseline ? rest : { ...rest, baseline_val }));
     for (const card of rolled.insights) {
       const rawCard = raw.insights.find((c) => c.id === card.id)!;
+      if (rawCard.not_evaluated?.reason === "value_coverage") {
+        expect(card, card.id).toMatchObject({ not_evaluated: { reason: "value_coverage" }, items: [] });
+        continue;
+      }
       if (deferred.includes(card.id)) {
         expect(card, card.id).toMatchObject({ severity: "info", summary: "Computing baseline…", items: [], placeholder: true });
         continue;
@@ -393,15 +415,15 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       const approximate = rolled.rollup!.approximate.includes(card.id);
       expect(card.severity, card.id).toBe(rawCard.severity);
       expect(strip(card.items, approximate), card.id).toEqual(strip(rawCard.items, approximate));
-      for (const [i, item] of card.items.entries()) {
+      for (const item of card.items) {
         const wantLabel = card.id === "tail_latency"
           ? (approximate ? "≈ P50" : "P50")
           : (approximate ? "≈ baseline" : undefined);
         expect(item.baseline_label, card.id).toBe(wantLabel);
-        if (card.id === "city_error_spikes") expect(item.baseline_val).toBeGreaterThanOrEqual(rawCard.items[i].baseline_val);
       }
     }
-    expect(rolled.insights.find((c) => c.id === "city_error_spikes")!.placeholder).toBe(true);
+    expect(rolled.insights.find((c) => c.id === "city_error_spikes")!.not_evaluated)
+      .toEqual({ reason: "value_coverage" });
   });
 
   it("labels detectors over cut top-K counts as lower bounds, or estimates for ratios", async () => {
@@ -482,7 +504,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
           ["urls", new Map([["url", urlsMap]])],
         ]),
         present: new Set([...(base.rollup.present ?? []), "ins_url/url", "urls/url",
-          "ins_source/url", "ins_source/status", "ins_source/cache", "ins_source/elapsed"]),
+          "ins_source/url", "ins_source/status", "ins_source/!status:positive_v1", "ins_source/cache", "ins_source/elapsed"]),
       },
     };
     const urlRows = [
@@ -559,7 +581,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       rollup: {
         ...base.rollup,
         groups: new Map([["ins_ip", new Map([["ip", insIpMap]])]]),
-        present: new Set([...(base.rollup.present ?? []), "ins_ip/ip", "ins_source/ip", "ins_source/status", "ins_source/url"]),
+        present: new Set([...(base.rollup.present ?? []), "ins_ip/ip", "ins_source/ip", "ins_source/status", "ins_source/!status:positive_v1", "ins_source/url"]),
       },
     };
     const ipRows = [
@@ -1952,7 +1974,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           { bundle: "all_fields_ip", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
-      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v2"].map((field) => ({
+      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v2", "!status:positive_v1"].map((field) => ({
         bundle: "dim_totals", bucket: null, field, value: "ins_source", truncated: false, count: null, requests: 0,
         errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
         ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
@@ -2607,6 +2629,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
 
   const basePresenceRows = (totalReqs: number, truncFlags: { insUrl?: boolean; ipSh?: boolean } = {}): SummaryRow[] => [
     { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v2", value: "ins_source" },
+    { bundle: "dim_totals", bucket: null, field: "!status:positive_v1", value: "ins_source" },
     ...fullCoverageFields.map((field) => ({ bundle: "dim_totals", bucket: null, field, value: "ins_source" })),
     { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", requests: totalReqs, errors: 0 },
     { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs },
@@ -2634,6 +2657,25 @@ describe("P2-5 summary-backed Insights detectors", () => {
     { bundle: "field_ip_totals", bucket: null, field: "ja4", value: null, count: 0 },
     { bundle: "field_ip_totals", bucket: null, field: "ja3", value: null, count: 0 },
   ];
+
+  it("defers status-dependent cards when legacy baseline has no usable-value proof", async () => {
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hlegacy-status.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hstatus.parquet";
+    const bBuf = writeSummaryParquet(basePresenceRows(100).filter((row) => row.field !== "!status:positive_v1"));
+    const wBuf = writeSummaryParquet(basePresenceRows(100));
+    const files = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+    ];
+    const src = fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]);
+    vi.useFakeTimers({ toFake: ["Date"], now: END });
+    const result = await insightsFromRollup(withSettings({
+      ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+    }), [], src, signal).finally(() => vi.useRealTimers());
+    expect(result!.insights.find((card) => card.id === "error_spikes")).toMatchObject({ placeholder: true, items: [] });
+    expect(result!.deferred_detectors).toContain("error_spikes");
+    expect(result!.deferred_detectors).not.toContain("origin_ip_failure");
+  });
 
   it.each([
     ["fractional p=0.4", 3],

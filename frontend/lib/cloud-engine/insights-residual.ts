@@ -16,6 +16,7 @@ import {
 const SERIES_STEP_MS = 300_000;
 const REF_STEM = "_ref_stem";
 export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v2";
+export const POSITIVE_STATUS_COVERAGE = "ins_source/!status:positive_v1";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -32,6 +33,7 @@ const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).
 
 const KEYS = new Set([
   UNSAMPLED_INSIGHT_COVERAGE,
+  POSITIVE_STATUS_COVERAGE,
   ...[...SOURCE_FIELDS].map((field) => `ins_source/${field}`),
   "dims/city",
   "dims/proto",
@@ -197,13 +199,14 @@ const containsAuthToken = (url: string) => {
  * histograms. Rows are never cut to a top K, so the residual is never truncated.
  */
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v8",
+  id: "insights-residual-v9",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     let sourceFields: Set<string> | undefined;
     let unsampled = true;
+    let positiveStatus = true;
     const cities = new Map<string, RollupAgg>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
@@ -328,6 +331,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             sourceFields = sourceFields ? new Set([...sourceFields].filter((field) => rowFields.has(field))) : rowFields;
           }
           const s = toNumber(status[i]);
+          if (s === null || !Number.isInteger(s) || s <= 0) positiveStatus = false;
           const elapsed = toNumber(elapsedCol[i]);
           const ost = toNumber(ostCol[i]);
           const c = cache[i] ?? null;
@@ -603,6 +607,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             ...PRESENT,
             ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
             ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
+            ...(positiveStatus ? [POSITIVE_STATUS_COVERAGE] : []),
           ]),
         };
       },

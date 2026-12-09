@@ -1058,6 +1058,7 @@ export type InsightNotEvaluated =
   | { reason: "scan_budget"; unit: "bytes" | "files"; needed: number; limit: number }
   | { reason: "summary_schema" }
   | { reason: "source_coverage" }
+  | { reason: "value_coverage" }
   | { reason: "sampling" };
 
 export interface InsightCard {

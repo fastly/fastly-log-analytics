@@ -41,6 +41,23 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("certifies positive status values only and intersects residual coverage", async () => {
+    const raw = (statuses: Array<bigint | null>) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: statuses.map(() => new Date(1_000)) },
+        { name: "status", type: "INT64", data: statuses },
+      ],
+    });
+    const marker = "ins_source/!status:positive_v1";
+    const complete = await residualOf([raw([100, 200, 599, 999].map(BigInt))]);
+    expect(complete.present?.has(marker)).toBe(true);
+    for (const status of [null, BigInt(0), BigInt(-1)]) {
+      const incomplete = await residualOf([raw([BigInt(200), status])]);
+      expect(incomplete.present?.has(marker)).toBe(false);
+      expect(mergeRollups([complete, incomplete]).present?.has(marker)).toBe(false);
+    }
+  });
+
   it("only certifies unsampled residual rows and intersects coverage on merge", async () => {
     const bits = new Uint8Array(32);
     bits[31] = 128;
