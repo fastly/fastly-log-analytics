@@ -134,7 +134,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
   const hasCdnStats = cdnBandwidthByHour !== undefined && cdnRequestsByHour !== undefined;
 
   return {
-    currentStorage(): CloudCurrentStorageResponse {
+    currentStorage(includeIntervals = !omitIntervals): CloudCurrentStorageResponse {
       const sb = storageBilling;
       const intervals = sb?.intervals ?? [];
       const liveIntervals = intervals.filter((i) => i.kind === "live");
@@ -177,9 +177,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         live_billed_gb_hours: sb?.summary.liveGbHours ?? 0,
         deleted_billed_gb_hours: (sb?.summary.deletedGbHours ?? 0) + (sb?.summary.minimumBilledGbHours ?? 0),
         minimum_billed_gb_hours: sb?.summary.minimumBilledGbHours ?? 0,
-        ...(omitIntervals
-          ? {}
-          : { storage_intervals: intervals.map(toSnakeCaseStorageInterval) }),
+        ...(includeIntervals ? { storage_intervals: intervals.map(toSnakeCaseStorageInterval) } : {}),
         observed_at: observedAtMs !== null ? new Date(observedAtMs).toISOString() : null,
         archive_bytes: archiveBytes,
         archive_objects: archiveObjects,
@@ -206,6 +204,11 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         reconciliation: summary.storage,
         seven_line_table: costLines.lines,
       };
+    },
+    *storageIntervals(): IterableIterator<CloudStorageIntervalWire> {
+      for (const interval of storageBilling?.intervals ?? []) {
+        yield toSnakeCaseStorageInterval(interval);
+      }
     },
 
     operations(): CloudUsageOperationsResponse {

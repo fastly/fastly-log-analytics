@@ -734,6 +734,7 @@ function jsonResponse(
     rows?: number;
   },
   status = 200,
+  streamedArray?: { field: string; values: Iterable<unknown> },
 ): Response {
   const wantsDebug =
     request.headers.get("x-debug-responses") === "1" ||
@@ -762,9 +763,46 @@ function jsonResponse(
       ],
     };
   }
+  const headers = { "content-type": "application/json" };
+  if (streamedArray) {
+    const prefix = JSON.stringify(payload);
+    const iterator = streamedArray.values[Symbol.iterator]();
+    const encoder = new TextEncoder();
+    let started = false;
+    let first = true;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        try {
+          request.signal.throwIfAborted();
+          let text = "";
+          if (!started) {
+            text = `${prefix.slice(0, -1)},"${streamedArray.field}":[`;
+            started = true;
+          }
+          for (let i = 0; i < 128; i++) {
+            const next = iterator.next();
+            if (next.done) {
+              controller.enqueue(encoder.encode(`${text}]}`));
+              controller.close();
+              return;
+            }
+            text += `${first ? "" : ","}${JSON.stringify(next.value)}`;
+            first = false;
+          }
+          controller.enqueue(encoder.encode(text));
+        } catch (error) {
+          controller.error(error);
+        }
+      },
+      cancel() {
+        iterator.return?.();
+      },
+    });
+    return new Response(stream, { status, headers });
+  }
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { "content-type": "application/json" },
+    headers,
   });
 }
 
@@ -3359,9 +3397,11 @@ async function dispatchCloudUsageRequest(
   }
 
   if (pathname === "/api/usage/current-storage") {
-    const payload = endpoints.currentStorage();
+    const payload = endpoints.currentStorage(false);
     const debug = usageDebug(resolvedStorageBilling?.intervals.length ?? 0);
-    return jsonResponse(payload, request, debug);
+    return jsonResponse(payload, request, debug, 200, omitIntervals
+      ? undefined
+      : { field: "storage_intervals", values: endpoints.storageIntervals() });
   }
   if (pathname === "/api/usage/operations") {
     const payload = endpoints.operations();

@@ -652,6 +652,20 @@ describe("adapter.ts domain route dispatching", () => {
     });
     expect("storage_intervals" in compactBody).toBe(false);
 
+    const stringifyWithoutWholeIntervals = JSON.stringify;
+    const wholePayloadGuard = vi.spyOn(JSON, "stringify").mockImplementation((value, ...rest) => {
+      if (value && typeof value === "object" && "storage_intervals" in (value as Record<string, unknown>)) {
+        throw new RangeError("whole interval payload is too large");
+      }
+      return stringifyWithoutWholeIntervals(value, ...(rest as [never, never]));
+    });
+    const streamedResponse = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?${params}`),
+    );
+    const streamedBody = await streamedResponse!.json();
+    expect(streamedBody).toEqual(body);
+    wholePayloadGuard.mockRestore();
+
     const origStringify = JSON.stringify;
     let threwOnce = false;
     vi.spyOn(JSON, "stringify").mockImplementation((value, ...rest) => {
@@ -659,19 +673,67 @@ describe("adapter.ts domain route dispatching", () => {
         !threwOnce &&
         value &&
         typeof value === "object" &&
-        "storage_intervals" in (value as Record<string, unknown>)
+        (value as Record<string, unknown>).id === "raw_request:raw/a.zst"
       ) {
         threwOnce = true;
         throw new RangeError("Invalid string length");
       }
       return origStringify(value, ...(rest as [never, never]));
     });
-    await expect(
-      handleCloudAnalyticalRequest(
-        new Request(`http://localhost/api/usage/current-storage?${params}`),
-      ),
-    ).rejects.toThrow("Invalid string length");
+    const failingResponse = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?${params}`),
+    );
+    await expect(failingResponse!.json()).rejects.toThrow("Invalid string length");
     expect(threwOnce).toBe(true);
+  });
+
+  it("streams every requested storage interval across bounded JSON chunks", async () => {
+    const now = fixtureUsageInput.now;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+    const summary = usage.summarizeUsage(fixtureUsageInput);
+    vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
+      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+    });
+    const intervals = Array.from({ length: 257 }, (_, index) => ({
+      id: `raw_request:raw/${index}.zst`,
+      dataset: "raw_request",
+      kind: "minimum_billed" as const,
+      bytes: index + 1,
+      createdAt: now - 3_600_000,
+      deletedAt: now - 60_000,
+      billedFrom: now - 3_600_000,
+      billedUntil: now + 86_400_000,
+      complete: true,
+      provenance: "cloud:ingest_files",
+    }));
+    vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
+      intervals: [], complete: true, snapshotId: "snap-1", observedAt: now,
+      provenance: "cloud:inventory",
+    });
+    vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({ rows: [], complete: true });
+    vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
+      outputs: [], intervals, bytes: 33153, complete: true, provenance: "cloud:ingest_files",
+    });
+    const params = new URLSearchParams({
+      start: new Date(now - 3_600_000).toISOString(),
+      end: new Date(now).toISOString(),
+    });
+    const response = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?${params}`),
+    );
+    const reader = response!.body!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    expect(chunks.length).toBeGreaterThan(1);
+    const parsed = JSON.parse(chunks.join(""));
+    expect(parsed.storage_intervals.map((interval: { id: string }) => interval.id))
+      .toEqual(intervals.map((interval) => interval.id));
   });
 
   it("subtracts deleted Parquet keys from snapshotLive and includes compaction outputs in liveSinceSnapshot", async () => {

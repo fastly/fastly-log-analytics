@@ -23,6 +23,8 @@ There is no capacity panel and no compaction toggle: compaction follows the logg
 
 On both Cloud and High-Scale, `/api/usage/current-storage` computes selected-period storage GB-hours from service-local lifecycle intervals (`StorageBillingInterval`): every live owned object plus every locally recorded deletion still inside its minimum billing window (30 days by default), integrated over the selected `[start, end)` range. Cloud reads the latest complete background `ops:storage_inventory` snapshot (never performing an on-demand full-bucket LIST on page load) together with `ops:ingest_files` and `fos_usage` deletion records; High-Scale reads Postgres `high_scale_source_objects`, `high_scale_archive_manifests`, and local cloud-copy deletion records. Both editions share the same response semantics (`total_billed_gb_hours`, `live_billed_gb_hours`, `deleted_billed_gb_hours`, `minimum_billed_gb_hours`, `storage_billing_complete`, `storage_billing_provenance`) and frontend calculator. Incomplete lifecycle coverage is marked `storage_billing_complete: false` and shown as partial, never fabricated as an exact zero.
 
+The Usage page requests `include_intervals=false` because it uses the calculated totals, not individual intervals. Cloud's in-browser endpoint streams the full interval array when requested; consumers of very large arrays need an incremental JSON reader, since `response.json()` still buffers the complete response and can exceed the browser's string limit.
+
 ## Roles
 
 - **High-Scale:** Admin only. `/api/usage/` is in `_ANALYST_BLOCKED_PREFIXES` and `AppLayout` hides/redirects analysts away from `/usage`.
@@ -59,7 +61,7 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 
 | Widget | Request | Data needed | High-Scale source | Cloud source |
 |---|---|---|---|---|
-| Stat cards, Storage Impact, Estimated Incurred Cost | `GET /api/usage/current-storage?start&end` (`UsageClient.tsx`) | Billed GB-hours, lifecycle intervals, incurred cost lines | `backend/routers/usage.py`: Postgres source-object and archive manifests plus the usage log; cached 60 s, served stale up to 24 h | `fetchUsageSummary` and `storageBillingIntervals` over the `ops:` datasets (`fos_usage`, `ingest_files`, `storage_inventory`) |
+| Stat cards, Storage Impact, Estimated Incurred Cost | `GET /api/usage/current-storage?start&end&include_intervals=false` (`UsageClient.tsx`) | Billed GB-hours, storage totals, incurred cost lines | `backend/routers/usage.py`: Postgres source-object and archive manifests plus the usage log; cached 60 s, served stale up to 24 h | `fetchUsageSummary` and `storageBillingIntervals` over the `ops:` datasets (`fos_usage`, `ingest_files`, `storage_inventory`) |
 | Class A / B operations cards and FOS Operations chart | `GET /api/usage/operations?start&end&by` | Operation counts over time | Usage log tables | `fos_usage` (`usage/endpoints.ts`) |
 | CDN Bandwidth chart | `GET /api/usage/bandwidth` | CDN bytes and requests over time | Fastly stats API, cached 60 s | Hourly CDN stats when they are available (`hasCdnStats` in `usage/endpoints.ts`); otherwise the chart is marked incomplete |
 | Log Activity (Processed) chart | `GET /api/usage/log-activity` | Rows and bytes over time | Ingest log merged with Fastly stats | `usage/endpoints.ts` `logActivity` (15 s `fetchUsageSummary` cache; `bytes` reports CDN `bytesOut` and is labelled `bytes reflect CDN Egress Bytes` in `UsageChartsGrid.tsx`) |
