@@ -1198,8 +1198,15 @@ fn recent_candidates<R: Runtime>(
     let (known, checked) =
         super::source_index::covered(ctx.store, root, &keys, ctx.reserve() + AFTER_DISPATCH + 5)?;
     let complete = checked == keys.len() && page.next_token.is_none();
+    let wrapped = complete && after > floor.as_str();
     let next = if complete {
-        String::new()
+        // A scan resuming past `floor` only checked `[after, end)`; wrap to `floor` once so
+        // below-cursor late arrivals are checked before clearing `raw_scan_due`.
+        if wrapped {
+            floor.clone()
+        } else {
+            String::new()
+        }
     } else {
         checked
             .checked_sub(1)
@@ -1221,13 +1228,14 @@ fn recent_candidates<R: Runtime>(
         if !write_watermark {
             return Ok(Some((Vec::new(), next)));
         }
+        let more_pending = !complete || wrapped;
         let mut updated = root.clone();
         updated["raw_scan"] = next.into();
         if ctx.options.sweep {
-            updated["raw_scan_due"] = (!complete).into();
+            updated["raw_scan_due"] = more_pending.into();
         }
         if updated == *root {
-            ctx.report.more_pending = !complete;
+            ctx.report.more_pending = more_pending;
             return Ok(None);
         }
         if !ctx
@@ -1236,7 +1244,7 @@ fn recent_candidates<R: Runtime>(
         {
             ctx.report.busy = true;
         }
-        ctx.report.more_pending = !complete;
+        ctx.report.more_pending = more_pending;
         return Ok(None);
     }
     Ok(Some((candidates, next)))

@@ -670,3 +670,108 @@ fn raw_scan_due_preserves_more_pending_when_width_room_is_exhausted() {
         "raw_scan_due must keep more_pending=true when width_room(5) == 0 so catchup tick drains immediately"
     );
 }
+
+#[test]
+fn sixty_second_clock_discovers_below_watermark_late_pop_in_active_tail() {
+    use fastly_log_analytics::admin::{clock_ttl_s, cron_audit_snapshot, schedule};
+
+    let fake = Fake::new(BASE + 12);
+    tick_runtime(&fake);
+    let mut svc = service();
+    svc.log_period = 60;
+    fake.kv.borrow_mut().insert(
+        format!("svc:{SID}"),
+        (1, serde_json::to_value(&svc).unwrap()),
+    );
+
+    let pop_a = put_raw(&fake, BASE, "10_POPA", &[line(BASE + 1, "pop-a")]);
+    fake.mtimes.borrow_mut().insert(pop_a.clone(), BASE + 10);
+
+    let probe_every_s = cron_audit_snapshot(&fake).clock_interval_s().max(1);
+    let mut cache_until = 0u64;
+    let mut continue_at: Option<u64> = None;
+    let mut pop_b_uploaded = false;
+    let mut pop_b_visible_at = None;
+
+    for t in (BASE as u64 + 12)..=(BASE as u64 + 140) {
+        fake.now.set(t);
+        if !pop_b_uploaded && t == BASE as u64 + 18 {
+            let pop_b = put_raw(&fake, BASE, "02_POPB", &[line(BASE + 2, "pop-b")]);
+            assert!(pop_b < pop_a, "expected late POP B key < watermark key");
+            fake.mtimes.borrow_mut().insert(pop_b, BASE + 18);
+            pop_b_uploaded = true;
+        }
+        let probe_due = (t - (BASE as u64 + 12)).is_multiple_of(probe_every_s);
+        let cont_due = continue_at == Some(t);
+        if cont_due || (probe_due && t >= cache_until) {
+            continue_at = None;
+            fake.new_request();
+            let ttl = clock_ttl_s(&fake, "/_tick");
+            cache_until = t + ttl;
+            run_tick(&fake);
+            if schedule::clock_continue_wanted(&fake, "/_tick") {
+                continue_at = Some(t + 1);
+            }
+            if discover_ips(&fake) == ["pop-a", "pop-b"] {
+                pop_b_visible_at = Some(t);
+                break;
+            }
+        }
+    }
+
+    let visible = pop_b_visible_at.expect("POP B never became visible by T+140s");
+    assert!(
+        visible <= BASE as u64 + 75,
+        "expected POP B visible within period + 15s (<= T+75s), got T+{}s (probe_every_s={probe_every_s})",
+        visible - BASE as u64
+    );
+}
+
+#[test]
+fn recent_candidates_wraps_partial_raw_scan_before_going_idle() {
+    let fake = Fake::new(BASE + 12);
+    tick_runtime(&fake);
+    let mut svc = service();
+    svc.log_period = 60;
+    fake.kv.borrow_mut().insert(
+        format!("svc:{SID}"),
+        (1, serde_json::to_value(&svc).unwrap()),
+    );
+
+    let pop_a = put_raw(&fake, BASE, "10_POPA", &[line(BASE + 1, "pop-a")]);
+    fake.mtimes.borrow_mut().insert(pop_a.clone(), BASE + 10);
+    let _ = finish_tick(&fake);
+    assert_eq!(discover_ips(&fake), ["pop-a"]);
+
+    // Simulate a prior partial recent scan pausing at POP A when late POP B (< POP A) lands.
+    {
+        let mut kv = fake.kv.borrow_mut();
+        let entry = kv.get_mut(ingest::WATERMARK_KEY).unwrap();
+        entry.0 += 1;
+        entry.1["raw_scan"] = pop_a.clone().into();
+        entry.1["raw_scan_due"] = true.into();
+    }
+    fake.now
+        .set(fastly_log_analytics::admin::schedule::next_ingest_at(
+            &fastly_log_analytics::admin::schedule::peek(
+                &fake,
+                fastly_log_analytics::admin::schedule::SCHED_KEY,
+            )
+            .unwrap()
+            .mirror,
+        ));
+    let pop_b = put_raw(&fake, BASE, "02_POPB", &[line(BASE + 2, "pop-b")]);
+    assert!(pop_b < pop_a);
+    fake.mtimes.borrow_mut().insert(pop_b, BASE + 18);
+
+    // Ensure the next active-tail tick picks up POP B immediately without waiting a full period.
+    let _ = finish_tick(&fake);
+    assert_eq!(
+        discover_ips(&fake),
+        ["pop-a", "pop-b"],
+        "finishing a partial raw_scan past POP B must wrap back to floor before clearing more_pending"
+    );
+    let wm = &fake.kv.borrow()[ingest::WATERMARK_KEY].1;
+    assert_eq!(wm["raw_scan"], "");
+    assert_eq!(wm["raw_scan_due"], false);
+}
