@@ -64,7 +64,8 @@ const fullCoverageFields = [...new Set(Object.values(GENERATED_INSIGHT_SUMMARY_C
 
 function sourceMarker(fields: readonly string[]): string {
   const slots = GENERATED_CLOUD_WIRE_SLOTS as Record<string, number>;
-  const bytes = new Uint8Array(Math.ceil((Math.max(...Object.values(slots)) + 1) / 8));
+  const bytes = new Uint8Array(32);
+  bytes[31] = 128;
   const custom: string[] = [];
   for (const field of fields) {
     const slot = slots[field];
@@ -1951,7 +1952,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           { bundle: "all_fields_ip", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
-      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v1"].map((field) => ({
+      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v2"].map((field) => ({
         bundle: "dim_totals", bucket: null, field, value: "ins_source", truncated: false, count: null, requests: 0,
         errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
         ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
@@ -2067,7 +2068,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       const shieldHist = new Histogram();
       shieldHist.add(50_000);
       const rows = [
-        { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v1", value: "ins_source", truncated: false, count: null, requests: 0, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null },
+        { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v2", value: "ins_source", truncated: false, count: null, requests: 0, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null },
         { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", truncated: false, count: 60, requests: 60, errors: 0, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
         { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, count: null, requests: 60, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
         { bundle: "dim_totals", bucket: null, field: "city", value: "dims", truncated: false, count: null, requests: 0, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
@@ -2557,7 +2558,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     });
 
   const basePresenceRows = (totalReqs: number, truncFlags: { insUrl?: boolean; ipSh?: boolean } = {}): SummaryRow[] => [
-    { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v1", value: "ins_source" },
+    { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v2", value: "ins_source" },
     ...fullCoverageFields.map((field) => ({ bundle: "dim_totals", bucket: null, field, value: "ins_source" })),
     { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", requests: totalReqs, errors: 0 },
     { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs },
@@ -2597,7 +2598,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
       { bundle: "all_fields", bucket: W0, field: "country", value: "US", count: 1000 },
     ]);
     const wBuf = writeSummaryParquet([
-      ...basePresenceRows(count).filter((row) => row.field !== "!sampling:unsampled_v1"),
+      ...basePresenceRows(count).filter((row) => row.field !== "!sampling:unsampled_v2"),
       { bundle: "all_fields", bucket: W1, field: "country", value: "CA", count },
       { bundle: "ins_ip", bucket: W1, field: "stale_browser", value: "Chrome 118", requests: count },
     ]);
@@ -2618,7 +2619,9 @@ describe("P2-5 summary-backed Insights detectors", () => {
   it("keeps window-only detectors available when only baseline sampling is unverified", async () => {
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hlegacy.parquet";
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hcurrent.parquet";
-    const bBuf = writeSummaryParquet(basePresenceRows(100).filter((row) => row.field !== "!sampling:unsampled_v1"));
+    const bBuf = writeSummaryParquet(basePresenceRows(100).map((row) =>
+      row.field === "!sampling:unsampled_v2" ? { ...row, field: "!sampling:unsampled_v1" } : row,
+    ));
     const wBuf = writeSummaryParquet([
       ...basePresenceRows(100),
       { bundle: "dims", bucket: null, field: "oip", value: "192.0.2.1", requests: 100, ost_total_count: 100, ost_5xx_count: 60 },

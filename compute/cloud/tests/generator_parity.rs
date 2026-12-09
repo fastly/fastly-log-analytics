@@ -360,6 +360,85 @@ fn client_ip_reset_remains_early_and_future_features_are_rejected() {
 }
 
 #[test]
+fn source_marker_metadata_bit_is_reserved_from_catalog_slots() {
+    assert!(catalog::source_marker_wire_slots_available(&[
+        json!({"wire_slot": 254})
+    ]));
+    assert!(!catalog::source_marker_wire_slots_available(&[
+        json!({"wire_slot": 255})
+    ]));
+    assert!(!catalog::source_marker_wire_slots_available(&[
+        json!({"wire_slot": 256})
+    ]));
+}
+
+#[test]
+fn capture_provenance_requires_full_rate_and_no_custom_condition() {
+    let format = |rate, condition: &str| {
+        logging::desired_logging_endpoints(&json!({
+            "sample_rate": rate, "custom_condition": condition, "wire_format": "array",
+            "log_fields": {"groups":["A"]}
+        }))
+        .unwrap()[0]["format"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(format(100, "").contains("req.http.x-fla-sample-prob"));
+    assert!(!format(50, "").contains("req.http.x-fla-sample-prob"));
+    assert!(!format(100, "req.url.path == \"/example\"").contains("req.http.x-fla-sample-prob"));
+    let marker = |log_format: &str, replacement: &str| {
+        let trailer = log_format.rsplit_once(",{").unwrap().1;
+        let mut trailer = format!("{{{}", &trailer[..trailer.len() - 1]);
+        if let Some(start) = trailer.find("%{if(") {
+            let end = trailer[start..].find("}V").unwrap() + start + 2;
+            trailer.replace_range(start..end, replacement);
+        }
+        serde_json::from_str::<Value>(&trailer).unwrap()["_fla_source_fields_v1"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        catalog::source_marker_complete_probability_v2(&marker(&format(100, ""), "8")),
+        Some(false)
+    );
+    assert_eq!(
+        catalog::source_marker_complete_probability_v2(&marker(&format(100, ""), "0")),
+        None
+    );
+    assert_eq!(
+        catalog::source_marker_complete_probability_v2(&marker(&format(50, ""), "8")),
+        None
+    );
+    let enabled = logging::desired_logging_endpoints(&json!({
+        "sample_rate": 100, "wire_format": "array",
+        "log_fields": {"groups":["A"], "field_overrides": {"sample_prob": true}}
+    }))
+    .unwrap();
+    let enabled = enabled[0]["format"].as_str().unwrap();
+    assert_eq!(
+        catalog::source_marker_complete_probability_v2(&marker(enabled, "8")),
+        Some(true)
+    );
+    let tail = enabled.rsplit_once("_fla_source_fields_v1").unwrap().1;
+    let pattern = tail
+        .split_once("~ \"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let pattern = regex::Regex::new(pattern).unwrap();
+    for value in ["1", "1.0", "0.4", "0.005"] {
+        assert!(pattern.is_match(value), "{value}");
+    }
+    for value in ["0", "0.0", "-1", "2", "garbage"] {
+        assert!(!pattern.is_match(value), "{value}");
+    }
+}
+
+#[test]
 fn invalid_limits_periods_and_sample_rates_fail_instead_of_generating_resources() {
     assert!(
         logging::generate_log_format(&json!({"groups":["A"],"field_limits":{"url":"oops"}}))

@@ -1679,6 +1679,30 @@ mod tests {
     }
 
     #[test]
+    fn positional_capture_proof_survives_appended_catalog_and_custom_changes() {
+        let schema = RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
+        }));
+        let builtin_len = schema.wire.len() - schema.custom.len();
+        let mut values = vec![Value::Null; builtin_len - 1];
+        values.push(Value::String("session".into()));
+        values.push(Value::String("removed".into()));
+        let marker = format!("{}80:edge_sid,old_field", "00".repeat(31));
+        values.push(serde_json::json!({"_fla_source_fields_v1": marker}));
+        let line = serde_json::to_vec(&values).unwrap();
+        let mut slots = vec![None; schema.kinds.len()];
+        assert!(decode_row(&schema, &line, &mut slots));
+        assert_eq!(show(&slots[schema.index["edge_sid"]]), "s:session");
+        let Some(Raw::Str(marker)) = &slots[schema.index["_fla_source_fields_v1"]] else {
+            panic!("missing marker");
+        };
+        assert_eq!(
+            crate::catalog::source_marker_complete_probability_v2(marker),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn positional_source_marker_survives_conversion_without_shifting_custom_fields() {
         let schema = RequestSchema::for_fields(&serde_json::json!({
             "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]

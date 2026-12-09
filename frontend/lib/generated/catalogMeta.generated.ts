@@ -568,6 +568,7 @@ export const GENERATED_CLOUD_WIRE_SLOTS: Record<string, number> = {
   "span_id": 75,
   "tls_cipher": 76
 };
+export const GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT = 255;
 
 export type GeneratedCardTint = { bg: string; border: string; dot: string };
 

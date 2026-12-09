@@ -44,11 +44,17 @@ fn has_source_marker(rows: &[Map<String, Value>], field: &str) -> bool {
 
 #[test]
 fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
+    let source = source_marker(None);
+    let (bits, custom) = source.split_once(':').unwrap();
+    let mut bits = hex::decode(bits).unwrap();
+    bits[31] |= 0x80;
+    let trusted = format!("{}:{custom}", hex::encode(bits));
     let make = |prob: f64| {
         summary::write_summary(
             &[&batch(&[json!({
                 "timestamp": iso(BASE * 1000),
                 "sample_prob": prob,
+                "_fla_source_fields_v1": trusted,
                 "country": "CA"
             })])],
             BASE,
@@ -58,7 +64,7 @@ fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
     let unsampled = make(1.0);
     let fractional = make(0.4);
     let small = make(0.005);
-    let marker = "!sampling:unsampled_v1";
+    let marker = "!sampling:unsampled_v2";
     assert!(has_source_marker(&read(&unsampled), marker));
     assert!(!has_source_marker(&read(&fractional), marker));
     assert!(!has_source_marker(&read(&small), marker));
@@ -68,6 +74,39 @@ fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
     assert!(!has_source_marker(&read(&mixed), marker));
     let day = bundle::merge(&[&hour, &mixed], BASE, bundle::Unit::Day).unwrap();
     assert!(!has_source_marker(&read(&day), marker));
+}
+
+#[test]
+fn sampling_coverage_requires_trusted_capture_provenance() {
+    let marker = "!sampling:unsampled_v2";
+    let source = source_marker(None);
+    let row = |prob: Value, provenance: &str| {
+        json!({
+            "timestamp": iso(BASE * 1000),
+            "_fla_source_fields_v1": provenance,
+            "sample_prob": prob,
+        })
+    };
+    let (bits, custom) = source.split_once(':').unwrap();
+    let mut bits = hex::decode(bits).unwrap();
+    bits[31] |= 0x80;
+    let trusted = format!("{}:{custom}", hex::encode(bits));
+    assert!(has_source_marker(
+        &source_marked_rollup(vec![row(json!(1.0), &trusted)]),
+        marker
+    ));
+    for (prob, provenance) in [
+        (json!(1.0), source.as_str()),
+        (Value::Null, trusted.as_str()),
+        (json!(0.0), trusted.as_str()),
+        (json!(-1.0), trusted.as_str()),
+        (json!(0.5), trusted.as_str()),
+    ] {
+        assert!(!has_source_marker(
+            &source_marked_rollup(vec![row(prob, provenance)]),
+            marker
+        ));
+    }
 }
 
 #[test]

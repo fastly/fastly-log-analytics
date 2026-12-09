@@ -43,11 +43,11 @@ type FixtureName = keyof typeof FIXTURES;
 const EDITS: Partial<Record<FixtureName, (rows: Record<string, unknown>[]) => Record<string, unknown>[]>> = {
   dashboard: (rows) => [
     ...rows,
-    { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v1", value: "ins_source", requests: BigInt(0), truncated: false },
+    { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
   ],
   origin: (rows) => [
     ...rows,
-    { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v1", value: "ins_source", requests: BigInt(0), truncated: false },
+    { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
   ],
   preValue: (rows) => rows.filter((row) => row.bundle !== "value" && !(row.bundle === "dim_totals" && row.value === "value")),
   ttlBuckets: (rows) => {

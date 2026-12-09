@@ -660,11 +660,21 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
 /// `convert_object_capped` populates `timestamp` directly from `ts_ms` without logging a redundant
 /// 28-byte ISO string.
 pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
+    generate_compact_log_format_with_capture(config, false)
+}
+
+fn generate_compact_log_format_with_capture(
+    config: &Value,
+    known_unsampled_condition: bool,
+) -> Result<String, String> {
     let enabled = catalog::resolve_enabled_fields(config);
     let fields = catalog::data()["fields"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    if !catalog::source_marker_wire_slots_available(fields) {
+        return Err("catalog wire slot collides with reserved source metadata bits".into());
+    }
     let custom = catalog::logged_custom_fields(config);
     let mut captured = enabled.clone();
     let mut custom_captured: Vec<String> = custom
@@ -867,7 +877,22 @@ pub fn generate_compact_log_format(config: &Value) -> Result<String, String> {
         }
     }
     let marker = format!("{}:{}", hex::encode(bits), custom_captured.join(","));
-    parts.push(serde_json::json!({"_fla_source_fields_v1": marker}).to_string());
+    let mut metadata = serde_json::json!({"_fla_source_fields_v1": marker}).to_string();
+    if known_unsampled_condition {
+        let bit = catalog::source_marker_complete_probability_v2_bit();
+        let nibble = (bit / 8) * 2 + usize::from(bit % 8 < 4);
+        let nibble_offset = "{\"_fla_source_fields_v1\":\"".len() + nibble;
+        let valid_header = if captured.contains("sample_prob") {
+            "^(0\\.0*[1-9][0-9]*|1(\\.0+)?)$"
+        } else {
+            "^1(\\.0+)?$"
+        };
+        metadata.replace_range(
+            nibble_offset..nibble_offset + 1,
+            &format!("%{{if(!req.http.x-fla-sample-prob || req.http.x-fla-sample-prob ~ \"{valid_header}\", \"8\", \"0\")}}V"),
+        );
+    }
+    parts.push(metadata);
     let format = format!("[{}]", parts.join(","))
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1504,11 +1529,28 @@ pub fn desired_logging_endpoints(state: &Value) -> Result<Value, String> {
                 }
             }
         }
+        let known_unsampled_condition = number(&state["sample_rate"], 100)? == 100
+            && text(state, "custom_condition", "").trim().is_empty();
+        let request_format = if array_wire && known_unsampled_condition {
+            if request_log_fields["groups"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+                && request_log_fields["preset"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+            {
+                request_log_fields["groups"] =
+                    crate::catalog::data()["presets"]["standard"]["groups"].clone();
+            }
+            generate_compact_log_format_with_capture(&request_log_fields, true)?
+        } else {
+            load_log_format(&request_log_fields)?
+        };
         let ep = json!({
             "name":text(state,"logging_endpoint_name","Fastly Log Analytics"), "type":"s3",
             "path":"raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/",
             "period":period, "response_condition":"log_analytics_condition",
-            "format":load_log_format(&request_log_fields)?,
+            "format":request_format,
             "placement":null, "response_object_name":"",
             "compression_codec":codec
         });

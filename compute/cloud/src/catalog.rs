@@ -4,6 +4,19 @@ use std::sync::OnceLock;
 
 pub const LOG_LINE_MAX_BYTES: i64 = 16_384;
 pub const LOG_FORMAT_MAX_BYTES: usize = 12_288;
+pub fn source_marker_complete_probability_v2_bit() -> usize {
+    static BIT: OnceLock<usize> = OnceLock::new();
+    *BIT.get_or_init(|| {
+        let metadata: Value =
+            serde_json::from_str(include_str!("logging/source_marker_metadata.json"))
+                .expect("checked-in source marker metadata must be valid JSON");
+        metadata["complete_probability_v2_bit"]
+            .as_u64()
+            .and_then(|bit| usize::try_from(bit).ok())
+            .filter(|&bit| bit == 255)
+            .expect("source marker metadata bit must fit the reserved 32-byte bitmap")
+    })
+}
 
 pub fn is_cloud_system_column(name: &str) -> bool {
     name == "fastly_req_id"
@@ -55,6 +68,62 @@ pub fn data() -> &'static Value {
         serde_json::from_str(include_str!("logging/catalog.json"))
             .expect("checked-in v3 catalog must be valid JSON")
     })
+}
+
+pub fn source_marker_wire_slots_available(fields: &[Value]) -> bool {
+    fields.iter().all(|field| {
+        field["wire_slot"]
+            .as_u64()
+            .is_none_or(|slot| slot < source_marker_complete_probability_v2_bit() as u64)
+    })
+}
+
+pub fn source_marker_complete_probability_v2(marker: &str) -> Option<bool> {
+    let (encoded, custom) = marker.split_once(':')?;
+    if encoded.len() != 64 || custom.len() > 64 * 50 {
+        return None;
+    }
+    if !custom.is_empty()
+        && custom.split(',').any(|entry| {
+            let name = entry.strip_prefix('!').unwrap_or(entry);
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        return None;
+    }
+    let bits = hex::decode(encoded).ok()?;
+    let reserved = source_marker_complete_probability_v2_bit();
+    if bits[reserved / 8] & (1 << (reserved % 8)) == 0 {
+        return None;
+    }
+    let mut allowed = [0u8; 32];
+    allowed[reserved / 8] |= 1 << (reserved % 8);
+    let mut sample_slot = None;
+    for field in data()["fields"].as_array()? {
+        let Some(slot) = field["wire_slot"].as_u64() else {
+            continue;
+        };
+        let slot = usize::try_from(slot).ok()?;
+        if slot >= reserved {
+            return None;
+        }
+        allowed[slot / 8] |= 1 << (slot % 8);
+        if field["id"] == "sample_prob" {
+            sample_slot = Some(slot);
+        }
+    }
+    if bits
+        .iter()
+        .zip(allowed)
+        .any(|(actual, valid)| actual & !valid != 0)
+    {
+        return None;
+    }
+    let slot = sample_slot?;
+    Some(bits[slot / 8] & (1 << (slot % 8)) != 0)
 }
 
 /// The VCL that logs a catalog field, or `None` for columns no log line carries (derived

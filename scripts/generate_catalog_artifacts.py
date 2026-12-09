@@ -17,6 +17,7 @@ from backend.core import catalog  # noqa: E402
 
 SCHEMA_PATH = ROOT / "catalog_data" / "request_log_schema.json"
 CATALOGS_PATH = ROOT / "catalog_data" / "catalogs.json"
+SOURCE_MARKER_METADATA_PATH = ROOT / "compute" / "cloud" / "src" / "logging" / "source_marker_metadata.json"
 TS_PATH = ROOT / "frontend" / "lib" / "generated" / "catalogMeta.generated.ts"
 REQUEST_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "request_schema.sql"
 RUM_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "rum_schema.sql"
@@ -116,6 +117,11 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
 
 def _render_ts() -> str:
     definitions = json.loads(CATALOGS_PATH.read_text(encoding="utf-8"))["insight_definitions"]
+    source_marker_bit = json.loads(SOURCE_MARKER_METADATA_PATH.read_text(encoding="utf-8"))[
+        "complete_probability_v2_bit"
+    ]
+    if source_marker_bit != 255:
+        raise ValueError("complete-probability marker must use the reserved 32-byte bitmap bit")
     schema_contract = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     known_fields = {str(entry["id"]) for entry in catalog.LOG_FIELD_CATALOG}
     known_fields.update(
@@ -212,6 +218,7 @@ def _render_ts() -> str:
         f"export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsightSummaryRequirement> = {json.dumps(insight_summary_contract, indent=2)};",
         "",
         f"export const GENERATED_CLOUD_WIRE_SLOTS: Record<string, number> = {json.dumps(cloud_wire_slots, indent=2)};",
+        f"export const GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT = {source_marker_bit};",
         "",
         "export type GeneratedCardTint = { bg: string; border: string; dot: string };",
         "",

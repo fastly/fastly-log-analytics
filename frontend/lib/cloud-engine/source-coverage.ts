@@ -1,4 +1,26 @@
-import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
+import {
+  GENERATED_CLOUD_WIRE_SLOTS,
+  GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT,
+} from "../generated/catalogMeta.generated";
+
+const SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT = GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT;
+const allowedBits = new Uint8Array(32);
+allowedBits[31] = 128;
+const hasReservedSlotCollision = Object.values(GENERATED_CLOUD_WIRE_SLOTS)
+  .some((slot) => slot >= SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT);
+for (const slot of Object.values(GENERATED_CLOUD_WIRE_SLOTS)) {
+  if (slot < SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT) allowedBits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+}
+
+export function sourceMarkerCompleteProbabilityV2(marker: unknown): boolean | null {
+  const match = typeof marker === "string" ? /^([0-9a-fA-F]{64}):((?:!?[a-z0-9_]+(?:,!?[a-z0-9_]+)*)?)$/.exec(marker) : null;
+  if (!match || match[2].length > 64 * 50) return null;
+  if (hasReservedSlotCollision) return null;
+  const bits = Uint8Array.from({ length: 32 }, (_, i) => parseInt(match[1].slice(i * 2, i * 2 + 2), 16));
+  if (!(bits[31] & 128) || bits.some((byte, i) => (byte & ~allowedBits[i]) !== 0)) return null;
+  const slot = GENERATED_CLOUD_WIRE_SLOTS.sample_prob;
+  return (bits[Math.floor(slot / 8)] & (1 << (slot % 8))) !== 0;
+}
 
 export class SourceCoverageError extends Error {
   constructor() {

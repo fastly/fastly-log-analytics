@@ -3,7 +3,7 @@ import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { readColumns } from "./dashboard/parquet";
 import { GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
-import { sourceFieldsFromMarker } from "./source-coverage";
+import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import type { Rollup, RollupAgg, RollupResidual } from "./dashboard/rollup-query";
 import {
   addElapsed,
@@ -15,7 +15,7 @@ import {
 
 const SERIES_STEP_MS = 300_000;
 const REF_STEM = "_ref_stem";
-export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v1";
+export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v2";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -197,7 +197,7 @@ const containsAuthToken = (url: string) => {
  * histograms. Rows are never cut to a top K, so the residual is never truncated.
  */
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v7",
+  id: "insights-residual-v8",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
@@ -277,6 +277,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const geoCity = str("geo_city");
         const sourceMarkers = str("_fla_source_fields_v1");
         const seenSourceMarkers = new Set<string | null | undefined>();
+        const samplingMarkers = new Map<string | null | undefined, boolean | null>();
         const urlKind = kinds.get("url") ?? null;
         const url = columns.get("url") ?? empty;
         const asnKind = kinds.get("asn") ?? null;
@@ -304,8 +305,19 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const t = toNumber(ts[i]);
           if (t === null || t < fromMs || t >= toMs) continue;
           const prob = sampleProb[i];
-          if ((kinds.has("sample_prob") && kinds.get("sample_prob") !== "f")
-            || (typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1)) unsampled = false;
+          if (unsampled) {
+            const marker = sourceMarkers[i];
+            if (!samplingMarkers.has(marker)) {
+              if (samplingMarkers.size >= 128) {
+                unsampled = false;
+              } else {
+                samplingMarkers.set(marker, sourceMarkerCompleteProbabilityV2(marker));
+              }
+            }
+            const enabled = samplingMarkers.get(marker);
+            if (enabled == null || (kinds.has("sample_prob") && kinds.get("sample_prob") !== "f")
+              || (enabled ? prob !== 1 : prob != null)) unsampled = false;
+          }
           const weight = typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1
             ? Math.round(1 / Math.max(prob, 0.01))
             : 1;

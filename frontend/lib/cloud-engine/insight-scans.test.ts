@@ -29,16 +29,17 @@ const signal = new AbortController().signal;
 const body = { service_id: "example", window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
 const options = { signal, maskIps: false, filters: [] };
 
-function sourceMarker(fields: string[]): string {
+function sourceMarker(fields: string[], trusted = true): string {
   const slots = fields.map((field) => GENERATED_CLOUD_WIRE_SLOTS[field]).filter((slot) => slot !== undefined);
-  const bytes = new Uint8Array(Math.floor(Math.max(0, ...slots) / 8) + 1);
+  const bytes = new Uint8Array(32);
   for (const slot of slots) bytes[Math.floor(slot / 8)] |= 1 << (slot % 8);
+  if (trusted) bytes[31] |= 128;
   const custom = fields.filter((field) => GENERATED_CLOUD_WIRE_SLOTS[field] === undefined);
   return `${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:${custom.join(",")}`;
 }
 
 function insertCovered(sql: string) {
-  const marker = sourceMarker([...SEEDED_FIELDS, "host", "sample_prob"]);
+  const marker = sourceMarker([...SEEDED_FIELDS, "host"]);
   const marked = sql.replace(/(INSERT INTO requests\s*\()([^)]*)(\)\s*SELECT\s+)/i,
     `$1_fla_source_fields_v1, $2$3'${marker}', `);
   return engine.executeSql(marked);
@@ -264,7 +265,7 @@ describe("local Parquet insight scans", () => {
     expect(allCountries.insights.find((card) => card.id === "credential_enumeration")?.severity).toBe("clean");
   });
 
-  it("weights sampled request totals and reports estimate metadata", async () => {
+  it("labels unproven request totals as observed, not weighted estimates", async () => {
     await engine.reset();
     const current = endMs - 30 * 60_000;
     await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache, sample_prob)
@@ -275,13 +276,71 @@ describe("local Parquet insight scans", () => {
 
     const result = await queryCloudInsights(body, options);
 
-    expect(result.window_total_requests).toBe(5);
+    expect(result.window_total_requests).toBe(2);
     expect(result).toMatchObject({
       _approx: true,
-      sampling: { weighted: true, min_sample_prob: 0.25 },
+      _approx_note: "Request totals cover observed logs only; capture sampling is unknown.",
       pending: false,
     });
+    expect(result.sampling).toBeUndefined();
   });
+
+  it("does not evaluate historical p=1 without trusted capture provenance", async () => {
+    const baseline = endMs - 12.5 * 3_600_000;
+    const current = endMs - 30 * 60_000;
+    const marker = sourceMarker(["timestamp", "country", "sample_prob"], false);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, country, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, 'US', 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, 'CA', 1, '${marker}')`);
+    settings.ids = new Set(["timestamp", "country"]);
+    const result = await queryCloudInsights(
+      { ...body, baseline_hours: 12, detectors: ["new_country_traffic"] }, options,
+    );
+    expect(result.insights[0]).toMatchObject({
+      items: [], not_evaluated: { reason: "sampling" },
+    });
+  });
+
+  it("uses a certified window but does not compare it with an unproven baseline", async () => {
+    const baseline = endMs - 12.5 * 3_600_000;
+    const current = endMs - 30 * 60_000;
+    const fields = ["timestamp", "url", "country", "oretries", "sample_prob"];
+    const old = sourceMarker(fields, false);
+    const trusted = sourceMarker(fields);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, country, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/a', 'US', 0, 1, '${old}')`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, country, oretries, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/a', 'CA', 1, 1, '${trusted}' FROM range(5)`);
+    settings.ids = new Set(["timestamp", "url", "country", "oretries"]);
+    const result = await queryCloudInsights(
+      { ...body, baseline_hours: 12, detectors: ["new_country_traffic", "origin_retries"] }, options,
+    );
+    expect(result.insights.find((card) => card.id === "new_country_traffic")?.not_evaluated)
+      .toEqual({ reason: "sampling" });
+    expect(result.insights.find((card) => card.id === "origin_retries")?.items[0])
+      .toMatchObject({ label: "/a", current_val: 1 });
+  });
+
+  it.each(["NULL", "'NaN'::DOUBLE", "'Infinity'::DOUBLE", "0", "-1", "2", "1e-20"])(
+    "does not evaluate a detector when a certified row has unusable probability %s",
+    async (probability) => {
+      const baseline = endMs - 12.5 * 3_600_000;
+      const current = endMs - 30 * 60_000;
+      const marker = sourceMarker(["timestamp", "country", "sample_prob"]);
+      await engine.executeSql(`INSERT INTO requests
+        (timestamp, ts_ms, country, sample_prob, _fla_source_fields_v1)
+        VALUES (epoch_ms(${baseline}), ${baseline}, 'US', 1, '${marker}'),
+               (epoch_ms(${current}), ${current}, 'CA', ${probability}, '${marker}')`);
+      settings.ids = new Set(["timestamp", "country"]);
+      const result = await queryCloudInsights(
+        { ...body, baseline_hours: 12, detectors: ["new_country_traffic"] }, options,
+      );
+      expect(result.insights[0]).toMatchObject({ items: [], not_evaluated: { reason: "sampling" } });
+    },
+  );
 
   it("weights sampled detector counts across a near-threshold boundary", async () => {
     await engine.reset();
@@ -322,6 +381,22 @@ describe("local Parquet insight scans", () => {
       { ...body, baseline_hours: 12, detectors: ["new_country_traffic"] }, options,
     );
     expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+  });
+
+  it("uses fractional request totals when comparing ASN traffic shares", async () => {
+    const baseline = endMs - 12.5 * 3_600_000;
+    const current = endMs - 30 * 60_000;
+    const marker = sourceMarker(["timestamp", "asn", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, asn, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, 64501, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, 64500, 0.4, '${marker}')`);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, asn, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, 64501, 1, '${marker}' FROM range(10)`);
+    settings.ids = new Set(["timestamp", "asn"]);
+    const result = await queryCloudInsights(
+      { ...body, baseline_hours: 12, detectors: ["asn_concentration"] }, options,
+    );
+    expect(result.insights[0].items.find((item) => item.meta.asn === 64500)?.current_val).toBe(20);
   });
 
   it("uses each row's historical probability in request-size averages", async () => {
@@ -433,9 +508,9 @@ describe("local Parquet insight scans", () => {
              (epoch_ms(${current}), ${current}, '/sampled', 503, 0.5, '${sampled}'),
              (epoch_ms(${current + 1}), ${current + 1}, '/sampled', 503, 0.5, '${sampled}'),
              (epoch_ms(${current + 2}), ${current + 2}, '/sampled', 200, NULL, '${unsampled}'),
-             (epoch_ms(${current + 3}), ${current + 3}, '/sampled', 200, 0, '${unsampled}'),
-             (epoch_ms(${current + 4}), ${current + 4}, '/sampled', 200, -1, '${unsampled}'),
-             (epoch_ms(${current + 5}), ${current + 5}, '/sampled', 200, 2, '${unsampled}')`);
+             (epoch_ms(${current + 3}), ${current + 3}, '/sampled', 200, NULL, '${unsampled}'),
+             (epoch_ms(${current + 4}), ${current + 4}, '/sampled', 200, NULL, '${unsampled}'),
+             (epoch_ms(${current + 5}), ${current + 5}, '/sampled', 200, NULL, '${unsampled}')`);
     settings.ids = new Set(["timestamp", "url", "status"]);
     if (currentlyEnabled) settings.ids.add("sample_prob");
     const result = await queryCloudInsights({ ...body, detectors: ["error_spikes"] }, options);
@@ -446,7 +521,7 @@ describe("local Parquet insight scans", () => {
     });
   });
 
-  it("counts invalid and non-finite sampling probabilities as unsampled", async () => {
+  it("reports invalid and non-finite sampling probabilities as unverified", async () => {
     const current = endMs - 1800_000;
     await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, sample_prob)
       VALUES (epoch_ms(${current}), ${current}, NULL),
@@ -460,6 +535,7 @@ describe("local Parquet insight scans", () => {
     const result = await queryCloudInsights(body, options);
     expect(result.window_total_requests).toBe(7);
     expect(result.sampling).toBeUndefined();
+    expect(result._approx_note).toContain("capture sampling is unknown");
   });
 
   it("runs only what the log field settings enable, whatever the files hold, and flags insufficient history", async () => {
@@ -534,7 +610,7 @@ describe("local Parquet insight scans", () => {
         ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column] ?? "VARCHAR"} AS "${column}"`).join(", ")}
         FROM (VALUES (${endMs - 1800_000}::BIGINT), (${endMs - 40 * 3_600_000}::BIGINT)) rows(ts_ms)`);
       await backend.query(`UPDATE requests SET host = 'example.com', url = '/a', status = 200, cache = 'MISS',
-        _fla_source_fields_v1 = '${sourceMarker([...SEEDED_FIELDS, "host", "sample_prob"])}'`);
+        _fla_source_fields_v1 = '${sourceMarker([...SEEDED_FIELDS, "host"])}'`);
       const sqls: string[] = [];
       const read = {
         executeSql: async (sql: string) => {

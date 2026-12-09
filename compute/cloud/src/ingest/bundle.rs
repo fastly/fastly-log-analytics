@@ -5548,8 +5548,15 @@ mod tests {
 
     #[test]
     fn sampling_coverage_survives_partial_resume_and_intersects_legacy_sources() {
-        let certified = window(0, false);
-        let marker = "!sampling:unsampled_v1";
+        let line = format!(
+            "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"_fla_source_fields_v1\":\"{}80:\"}}\n",
+            "00".repeat(31),
+        );
+        let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let certified = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        let marker = "!sampling:unsampled_v2";
         let group = group_index("ins_source").unwrap();
         let mut legacy_acc = Acc::new(Unit::Hour);
         legacy_acc.fold(certified.clone(), 1).unwrap();

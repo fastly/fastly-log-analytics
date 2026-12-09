@@ -35,7 +35,7 @@ import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, type CloudBudgetDetail } from "./range-loader";
 import type { RollupResult } from "./dashboard/rollup-query";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
-import { sourceFieldsFromMarker } from "./source-coverage";
+import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
 
@@ -302,13 +302,11 @@ export async function queryCloudInsights(
       body.detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")),
   );
   const scanFrom = (options.baseline || windowOnly) ? windowStartMs : start;
-  const sampleProb = `CASE
-    WHEN isfinite(try_cast(sample_prob AS DOUBLE))
-      AND try_cast(sample_prob AS DOUBLE) > 0
-      AND try_cast(sample_prob AS DOUBLE) <= 1
-    THEN try_cast(sample_prob AS DOUBLE)
-    ELSE 1.0
-  END`;
+  const validProb = `isfinite(try_cast(sample_prob AS DOUBLE))
+    AND try_cast(sample_prob AS DOUBLE) > 0 AND try_cast(sample_prob AS DOUBLE) <= 1
+    AND isfinite(1.0 / try_cast(sample_prob AS DOUBLE))
+    AND 1.0 / try_cast(sample_prob AS DOUBLE) <= 9007199254740991`;
+  const sampleProb = `CASE WHEN ${validProb} THEN try_cast(sample_prob AS DOUBLE) ELSE 1.0 END`;
   // The log field settings decide which detectors run; every built-in column exists in the files.
   const [enabledFields, presentCols] = await Promise.all([
     cloudActiveLogFieldIds(body.service_id, options.signal ?? new AbortController().signal),
@@ -322,17 +320,14 @@ export async function queryCloudInsights(
   )`;
   const totals = await engine.executeSql(
     `${baseScope} SELECT
-      ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs})) AS requests,
-      ROUND(SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs})) AS baseline_requests,
-      MIN(${sampleProb}) AS min_sample_prob,
+      SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
+      SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_requests,
+      COUNT(*) FILTER (WHERE ts_ms >= ${windowStartMs}) AS observed_requests,
+      COUNT(*) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_observed_requests,
+      MIN(${sampleProb}) FILTER (WHERE ts_ms >= ${windowStartMs}) AS window_min_sample_prob,
+      MIN(${sampleProb}) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_min_sample_prob,
       MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
       FROM cloud_insight_scope`, [], options.signal);
-  const sampled = Number(totals[0]?.min_sample_prob ?? 1) < 1;
-  const scope = sampled ? `WITH cloud_insight_scope AS (
-    SELECT *, 1.0 / (${sampleProb}) AS _sample_weight
-    FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
-  )` : baseScope;
-  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
   const requestedCols = body.detectors
     ? new Set(insightScanColumns([], body.detectors))
     : null;
@@ -341,7 +336,7 @@ export async function queryCloudInsights(
     : requestedCols ?? undefined;
   const availability = handleInsightAvailability(body.service_id, enabledFields, { edgeOnly: options.edgeOnly });
   const availableIds = new Set(availability.insights.filter((d) => d.available).map((d) => d.id));
-  const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_requests ?? 0);
+  const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_observed_requests ?? 0);
   const firstMs = options.baseline ? options.baseline.dataFromMs : totals[0]?.first_ms;
   const hasBaselineEvidence = options.baseline ? firstMs != null : (baselineReqs ?? 0) > 0 && firstMs != null;
   const effectiveFirstMs = !hasBaselineEvidence
@@ -357,23 +352,57 @@ export async function queryCloudInsights(
   ]));
   sourceRequirements.add(fpCol);
   for (const filter of options.filters) sourceRequirements.add(GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
-  const hasReqs = Number(totals[0]?.requests ?? 0) > 0;
-  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean }>(
-    `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window
+  const hasReqs = Number(totals[0]?.observed_requests ?? 0) > 0;
+  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number }>(
+    `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
+      COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
+      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
+      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs
       FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
   );
   const windowSources = new Set(sourceRequirements);
   const baselineSources = new Set(sourceRequirements);
+  let windowSamplingUnknown = false;
+  let baselineSamplingUnknown = false;
   if (markers.length > 256) {
     windowSources.clear();
     baselineSources.clear();
+    windowSamplingUnknown = true;
+    baselineSamplingUnknown = true;
   } else {
-    for (const { marker, is_window } of markers) {
+    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs } of markers) {
+      const enabled = sourceMarkerCompleteProbabilityV2(marker);
+      const unknown = enabled == null || (enabled
+        ? Number(null_probs) > 0 || Number(invalid_probs) > 0
+        : Number(non_null_probs) > 0);
+      if (unknown && is_window) windowSamplingUnknown = true;
+      if (unknown && !is_window) baselineSamplingUnknown = true;
       const covered = sourceFieldsFromMarker(marker, sourceRequirements);
       const target = is_window ? windowSources : baselineSources;
       for (const field of target) if (!covered.has(field)) target.delete(field);
     }
   }
+  if (Number(totals[0]?.observed_requests ?? 0) > 0
+    && (!Number.isFinite(Number(totals[0]?.requests)) || Number(totals[0]?.requests) > Number.MAX_SAFE_INTEGER)) {
+    windowSamplingUnknown = true;
+  }
+  if (Number(totals[0]?.baseline_observed_requests ?? 0) > 0
+    && (!Number.isFinite(Number(totals[0]?.baseline_requests)) || Number(totals[0]?.baseline_requests) > Number.MAX_SAFE_INTEGER)) {
+    baselineSamplingUnknown = true;
+  }
+  const windowMin = Number(totals[0]?.window_min_sample_prob ?? 1);
+  const baselineMin = Number(totals[0]?.baseline_min_sample_prob ?? 1);
+  const sampled = !windowSamplingUnknown && (
+    windowMin < 1 || (!baselineSamplingUnknown && baselineMin < 1)
+  );
+  const scope = sampled ? `WITH cloud_insight_scope AS (
+    SELECT *, 1.0 / (${sampleProb}) AS _sample_weight
+    FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
+  )` : baseScope;
+  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
+  const samplingUnknownFor = (id: string) => windowSamplingUnknown || (
+    baselineSamplingUnknown && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
+  );
   const missingCoverage = new Set<string>();
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
@@ -386,7 +415,8 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const wanted = (id: string) => !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
+  const wanted = (id: string) => (!samplingUnknownFor(id) || id === "impossible_distance")
+    && !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -422,7 +452,7 @@ export async function queryCloudInsights(
     scan(INSIGHT_SCANS.staleBrowser),
     scan(INSIGHT_SCANS.crawlerDisparity),
     needsRun(INSIGHT_SCANS.impossibleDistance.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      ? engine.executeSql(`${baseScope} SELECT * FROM (${_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, fpCol, colArg)})`, [], options.signal)
       : Promise.resolve([]),
     scan(INSIGHT_SCANS.repeatedPatterns),
     needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
@@ -458,14 +488,9 @@ export async function queryCloudInsights(
     impossibleDistanceRows,
     repeatedPatternsRows,
     repeatedPatternsFpRows,
-    windowTotalRequests: Number(totals[0]?.requests ?? 0),
-    baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.baseline_requests ?? 0),
-    ...(Number(totals[0]?.min_sample_prob ?? 1) < 1 ? {
-      sampling: {
-        weighted: true,
-        min_sample_prob: Number(totals[0]?.min_sample_prob),
-      },
-    } : {}),
+    windowTotalRequests: Number(totals[0]?.[sampled && !windowSamplingUnknown ? "requests" : "observed_requests"] ?? 0),
+    baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.[sampled && !baselineSamplingUnknown ? "baseline_requests" : "baseline_observed_requests"] ?? 0),
+    ...(sampled ? { sampling: { weighted: true, min_sample_prob: Math.min(windowMin, baselineSamplingUnknown ? 1 : baselineMin) } } : {}),
     baselineSource: summarized?.source,
   });
   // A follow-up's projection hides the columns other detectors need; only its own count.
@@ -477,6 +502,14 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
+  } : (samplingUnknownFor(card.id) || (card.id === "impossible_distance" && windowMin < 1))
+    && (card.id !== "impossible_distance" || card.items.length === 0) ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: capture sampling is unknown for this range.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "sampling" as const },
   } : sampled && SAMPLED_UNEVALUATED.has(card.id) ? {
     ...card,
     severity: "info" as const,
@@ -489,8 +522,24 @@ export async function queryCloudInsights(
     .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
       card.not_evaluated !== undefined)
     .map((card) => ({ id: card.id, ...card.not_evaluated }));
+  const observedDistance = (windowSamplingUnknown || windowMin < 1)
+    && envelope.insights.some((card) => card.id === "impossible_distance" && card.items.length > 0);
   return {
     ...envelope,
+    window_total_requests: Math.round(envelope.window_total_requests),
+    ...(windowSamplingUnknown ? {
+      _approx: true,
+      _approx_note: "Request totals cover observed logs only; capture sampling is unknown.",
+    } : {}),
+    ...(observedDistance ? {
+      _approx: true,
+      _approx_note: "Impossible-distance findings and counts cover observed requests only.",
+      estimates: {
+        approximate: envelope.estimates?.approximate ?? [],
+        deferred: envelope.estimates?.deferred ?? [],
+        lower_bound: [...new Set([...(envelope.estimates?.lower_bound ?? []), "impossible_distance"])],
+      },
+    } : {}),
     ...(summarized ? {
       rollup: summarized.meta,
       deferred_detectors: envelope.insights.filter((card) => card.placeholder).map((card) => card.id),

@@ -78,6 +78,7 @@ fn write_network_fixtures() {
             let (country, city, region, lat, lon) = CITIES[k % 6];
             let mut row = json!({
                 "timestamp": iso(ms),
+                "_fla_source_fields_v1": format!("{}80:", "00".repeat(31)),
                 "status": ([200, 200, 304, 404, 503, 500, 0, 302][k % 8]),
                 "cache": (["HIT", "MISS", "PASS", "HIT-STALE", "MISS"][k % 5]),
                 "resp_bytes": 100 + i * 7,

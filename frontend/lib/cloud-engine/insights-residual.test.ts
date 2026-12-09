@@ -5,6 +5,7 @@ import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashb
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, rustF64 } from "./insights-residual";
 import { INSIGHTS_SUMMARY_SPEC } from "./insights-rollup";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 
 const GROUPS = [["ins_url", "url"], ["ins_ip", "ip"], ["ins_lat", "city"], ["ins_lat", "pop"], ["ins_asn", "asn"], ["urls", "url"]];
 
@@ -41,13 +42,19 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 
 describe("INSIGHTS_RESIDUAL", () => {
   it("only certifies unsampled residual rows and intersects coverage on merge", async () => {
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    const slot = GENERATED_CLOUD_WIRE_SLOTS.sample_prob;
+    bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    const source = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
     const raw = (prob: number | null) => parquetWriteBuffer({
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
         { name: "sample_prob", type: "DOUBLE", data: [prob] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [source] },
       ],
     });
-    const marker = "ins_source/!sampling:unsampled_v1";
+    const marker = "ins_source/!sampling:unsampled_v2";
     const unsampled = await residualOf([raw(1)]);
     const fractional = await residualOf([raw(0.4)]);
     const small = await residualOf([raw(0.005)]);
@@ -55,6 +62,16 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(fractional.present?.has(marker)).toBe(false);
     expect(small.present?.has(marker)).toBe(false);
     expect(mergeRollups([unsampled, fractional]).present?.has(marker)).toBe(false);
+    for (const invalid of [null, 0, -1, 2, NaN, Infinity]) {
+      expect((await residualOf([raw(invalid)])).present?.has(marker)).toBe(false);
+    }
+    const legacy = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1] },
+      ],
+    });
+    expect((await residualOf([legacy])).present?.has(marker)).toBe(false);
   });
 
   it("does not certify residuals with an unsupported probability type", async () => {
@@ -64,7 +81,7 @@ describe("INSIGHTS_RESIDUAL", () => {
         { name: "sample_prob", type: "FLOAT", data: [0.4] },
       ],
     });
-    expect((await residualOf([raw])).present?.has("ins_source/!sampling:unsampled_v1")).toBe(false);
+    expect((await residualOf([raw])).present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
   });
 
   it("weights sampled residuals when merged with summaries without weighting distinct IPs", async () => {

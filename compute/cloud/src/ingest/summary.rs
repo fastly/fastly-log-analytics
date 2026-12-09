@@ -3661,22 +3661,46 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
 
 fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
     let unsampled = rows.iter().all(|row| {
-        row.live_rows.is_empty()
-            || (row.sample_prob.is_some()
-                || row.batch.schema().field_with_name("sample_prob").is_err())
-                && row.live_rows.iter().all(|&i| {
-                    row.sample_prob
-                        .filter(|prob| prob.is_valid(i))
-                        .map(|prob| prob.value(i))
-                        .is_none_or(|prob| !prob.is_finite() || prob <= 0.0 || prob >= 1.0)
-                })
+        if row.live_rows.is_empty() {
+            return true;
+        }
+        let Some(markers): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
+            return false;
+        };
+        if row.sample_prob.is_none() && row.batch.schema().field_with_name("sample_prob").is_ok() {
+            return false;
+        }
+        let mut previous = None;
+        let mut enabled = None;
+        row.live_rows.iter().all(|&i| {
+            if markers.is_null(i) {
+                return false;
+            }
+            let marker = markers.value(i);
+            if previous != Some(marker) {
+                enabled = crate::catalog::source_marker_complete_probability_v2(marker);
+                previous = Some(marker);
+            }
+            let Some(enabled) = enabled else {
+                return false;
+            };
+            let prob = row
+                .sample_prob
+                .filter(|prob| prob.is_valid(i))
+                .map(|prob| prob.value(i));
+            if enabled {
+                prob == Some(1.0)
+            } else {
+                prob.is_none()
+            }
+        })
     });
     if unsampled {
         push_total(
             out,
             bucket,
             "ins_source",
-            "!sampling:unsampled_v1",
+            "!sampling:unsampled_v2",
             0,
             false,
         );
