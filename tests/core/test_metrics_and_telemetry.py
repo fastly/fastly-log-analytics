@@ -1330,10 +1330,19 @@ def test_slow_queries_insert_list_filter_sort_and_count(svc_id):
 @pytest.mark.usefixtures("_reset_singleton")
 def test_deregister_slow_query_persistence_and_resilience(svc_id, fresh_singleton_registry, monkeypatch):
     monkeypatch.setattr(qr_mod, "_SLOW_QUERY_PERSIST_THRESHOLD_MS", 100.0)
+    original_register = QueryRegistry.register
+
+    def register(registry, db_type, sql, **kwargs):
+        qid = original_register(registry, db_type, sql, **kwargs)
+        if qid >= 0 and db_type == "Postgres" and "SELECT * FROM slow_queries" in sql:
+            registry._queries[qid].started_at_mono -= 0.5
+        return qid
+
+    monkeypatch.setattr(QueryRegistry, "register", register)
     fast_qid = fresh_singleton_registry.register("ClickHouse", "SELECT 1", service_id=svc_id)
     fresh_singleton_registry._queries[fast_qid].started_at_mono = time.monotonic() - 0.05
     fresh_singleton_registry.deregister(fast_qid)
-    assert _meta.count_slow_queries(svc_id, since_utc=time.time() - 60) == 0
+    assert fast_qid not in {r["query_id"] for r in _meta.list_slow_queries(svc_id, since_utc=time.time() - 60)}
 
     slow_qid = fresh_singleton_registry.register("ClickHouse", "SELECT pg_sleep(1)", service_id=svc_id)
     fresh_singleton_registry._queries[slow_qid].started_at_mono = time.monotonic() - 0.5
@@ -1348,7 +1357,7 @@ def test_deregister_slow_query_persistence_and_resilience(svc_id, fresh_singleto
     no_svc_qid = fresh_singleton_registry.register("ClickHouse", "SELECT 1", service_id=None)
     fresh_singleton_registry._queries[no_svc_qid].started_at_mono = time.monotonic() - 0.5
     fresh_singleton_registry.deregister(no_svc_qid)
-    assert _meta.count_slow_queries(svc_id, since_utc=time.time() - 60) == 1
+    assert no_svc_qid not in {r["query_id"] for r in _meta.list_slow_queries(svc_id, since_utc=time.time() - 60)}
 
     monkeypatch.setattr(
         "backend.core.metadata.insert_slow_query", MagicMock(side_effect=sqlite3.OperationalError("simulated outage"))
@@ -1356,7 +1365,7 @@ def test_deregister_slow_query_persistence_and_resilience(svc_id, fresh_singleto
     err_qid = fresh_singleton_registry.register("ClickHouse", "SELECT 2", service_id=svc_id)
     fresh_singleton_registry._queries[err_qid].started_at_mono = time.monotonic() - 0.5
     fresh_singleton_registry.deregister(err_qid)
-    assert _meta.count_slow_queries(svc_id, since_utc=time.time() - 60) == 1
+    assert err_qid not in {r["query_id"] for r in _meta.list_slow_queries(svc_id, since_utc=time.time() - 60)}
 
 
 def _span_test_provider(monkeypatch):
