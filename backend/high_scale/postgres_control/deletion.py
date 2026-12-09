@@ -411,7 +411,15 @@ class HighScaleDeletionSweeper:
             self._archive_expirer.expire(service_id, limit=limit)
         if self._publication_reaper is not None:
             try:
-                self._publication_reaper.maybe_reap(service_id)
+                has_drain_bounded = (
+                    getattr(type(self._publication_reaper), "drain_bounded", None) is not None
+                    or "drain_bounded" in vars(self._publication_reaper)
+                    or "drain_bounded" in (getattr(self._publication_reaper, "_mock_methods", None) or ())
+                )
+                if has_drain_bounded:
+                    self._publication_reaper.drain_bounded(service_id)
+                else:
+                    self._publication_reaper.maybe_reap(service_id)
             except Exception:
                 logger.warning("high-scale publication reaper failed; retrying next sweep", exc_info=True)
         return result

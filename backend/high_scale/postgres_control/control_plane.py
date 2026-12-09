@@ -1553,10 +1553,10 @@ class PostgresControlPlane:
             row = connection.execute(
                 "SELECT "
                 "COUNT(*) FILTER (WHERE status IN ('appended', 'acknowledged', 'source_deleted')), "
-                "COUNT(*) FILTER (WHERE status IN ('discovered', 'claimed', 'archived')) "
+                "COUNT(*) FILTER (WHERE status IN ('discovered', 'claimed', 'archived') AND discovered_at <= %s) "
                 "FROM high_scale_source_objects "
-                "WHERE service_id=%s AND domain = ANY(%s) AND discovered_at <= %s",
-                (service_id, domains, cutoff),
+                "WHERE service_id=%s AND domain = ANY(%s)",
+                (cutoff, service_id, domains),
             ).fetchone()
         if not row:
             return False
@@ -1614,6 +1614,20 @@ class PostgresControlPlane:
                 (service_id, list(manifest_ids)),
             ).fetchall()
         return {str(r[0]): str(r[1]) for r in rows}
+
+    def expired_archive_manifest_ids(self, service_id: str, manifest_ids: Sequence[str]) -> frozenset[str]:
+        """Return the subset of ``manifest_ids`` whose archive manifest has been marked expired."""
+        _require_text(service_id, "service_id")
+        ids = sorted({str(m) for m in manifest_ids if m})
+        if not ids:
+            return frozenset()
+        with self.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT manifest_id FROM high_scale_archive_manifests "
+                "WHERE service_id=%s AND manifest_id = ANY(%s) AND archive_expired_at IS NOT NULL",
+                (service_id, ids),
+            ).fetchall()
+        return frozenset(str(r[0]) for r in rows)
 
     def archive_manifest_domains_for_service(
         self, service_id: str, *, max_age_seconds: float | None = None

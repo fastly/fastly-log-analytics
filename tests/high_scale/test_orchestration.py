@@ -4755,3 +4755,16 @@ def test_worker_system_cleanups_uses_shared_slot_gate(monkeypatch: pytest.Monkey
     loop._last_system_cleanup = 0.0
     loop._run_system_cleanups()
     assert cleanup_calls == ["svc-clean"] and len(ch_calls) == 1
+
+
+@pytest.mark.no_postgres
+def test_deletion_sweeper_uses_drain_bounded_when_supported() -> None:
+    from backend.high_scale.publication_reaper import PublicationReaper
+
+    control = MagicMock()
+    control.deletable_sources.return_value = ()
+    reaper = MagicMock(spec=PublicationReaper)
+    sweeper = HighScaleDeletionSweeper(control=control, controller=MagicMock(), publication_reaper=reaper)
+    sweeper.sweep(service_id="svc")
+    reaper.drain_bounded.assert_called_once_with("svc")
+    reaper.maybe_reap.assert_not_called()

@@ -401,7 +401,8 @@ def test_reaper_keeps_every_row_it_cannot_prove_was_republished(seed) -> None:
     for kept in (missing, retrying, own, young, rep_pending, rep_absent):
         assert seed.status(kept) == "pending", kept
     assert result.kept == {
-        "sources_not_republished": 4,
+        "sources_not_republished": 3,
+        "clickhouse_rows_unverified": 1,
         "replacement_not_visible": 2,
     }
 
@@ -966,12 +967,18 @@ def test_reaper_from_environment_wires_clickhouse_zero_rows_checker(seed) -> Non
         )
 
     ch = MagicMock()
-    ch.execute.side_effect = [[], [{"row_count": 0}]]
+    ch.execute.side_effect = [[], [], [{"row_count": 0}]]
     env_reaper = publication_reaper.reaper_from_environment(seed.control, ch)
     assert env_reaper is not None
     res = env_reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
     assert res.superseded == (b_env,)
     assert seed.status(b_env) == "superseded"
+    assert any(
+        "SELECT DISTINCT toString(batch_id) AS batch_id FROM `request_facts`" in call.args[0]
+        for call in ch.execute.call_args_list
+    )
+    assert env_reaper._zero_rows_checker is not None
+    assert env_reaper._zero_rows_checker(seed.sid, "request", publication_batch_uuid(seed.sid, "request", "1", b_env))
     assert any("SELECT count() AS row_count FROM `request_facts`" in call.args[0] for call in ch.execute.call_args_list)
 
 
@@ -1304,3 +1311,265 @@ def test_cli_paginates_pending_cursor_to_completion_and_closes_clickhouse_client
     assert all(seed.status(bid) == "superseded" for bid in batches)
     vis_client.close.assert_called_once()
     zero_client.close.assert_called_once()
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> None:
+    from uuid import UUID
+
+    req_uuids = {str(UUID(int=i + 1)) for i in range(25)}
+    rum_uuids = {str(UUID(int=100 + i + 1)) for i in range(25)}
+    present_req = sorted(req_uuids)[:2]
+    present_rum = sorted(rum_uuids)[:1]
+    calls: list[tuple[str, dict | None]] = []
+
+    class _BatchClient:
+        def execute(self, sql: str, params: dict | None = None):
+            calls.append((sql, params))
+            if "`request_facts`" in sql:
+                return [{"batch_id": bid} for bid in present_req]
+            if "`rum_vitals_facts`" in sql:
+                return [{"batch_id": bid} for bid in present_rum]
+            return []
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_BatchClient())
+    empty = checker.batch("svc-b", {"request": req_uuids, "rum_vitals": rum_uuids})  # type: ignore[attr-defined]
+    assert len(calls) == 2
+    assert all("SELECT DISTINCT toString(batch_id) AS batch_id FROM `" in sql for sql, _ in calls)
+    assert empty == frozenset((req_uuids | rum_uuids) - set(present_req) - set(present_rum))
+
+    # Unknown domain fails closed without issuing a query.
+    calls.clear()
+    assert checker.batch("svc-b", {"unknown_domain": {str(UUID(int=999))}}) == frozenset()  # type: ignore[attr-defined]
+    assert calls == []
+
+    # Malformed / legacy mock responses fail closed for that chunk (zero UUIDs claimed empty).
+    for bad_response in (None, MagicMock(), [{"row_count": 0}], [{"batch_id": 123}], ["not-a-dict"]):
+        bad_client = MagicMock()
+        bad_client.execute.return_value = bad_response
+        bad_checker = publication_reaper.clickhouse_batch_has_no_rows(bad_client)
+        assert bad_checker.batch("svc-b", {"request": {str(UUID(int=1))}}) == frozenset()  # type: ignore[attr-defined]
+
+    # Query error inside PublicationReaper fails closed without superseding/abandoning.
+    err_client = MagicMock()
+    err_client.execute.side_effect = RuntimeError("ch timeout")
+    err_checker = publication_reaper.clickhouse_batch_has_no_rows(err_client)
+    reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=err_checker)
+    assert reaper._zero_rows_for_batches("svc-b", [("b1", "request", "1")]) == set()
+
+
+def test_reaper_batches_source_statuses_for_keys_per_source_domain_group(seed, monkeypatch: pytest.MonkeyPatch) -> None:
+    batches: list[str] = []
+    for i in range(5):
+        req_key = f"raw/request/batch-k-{i}.gz"
+        _seed_source_object(seed, req_key, domain="request", status="appended", age_seconds=1200.0)
+        b_req = build_batch_id_from_manifest_id(f"batch-req-{i}")
+        batches.append(b_req)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                b_req, seed.sid, "request", "1", f"sha256:br{i}", 2, PublicationStatus.PENDING, source_keys=(req_key,)
+            )
+        )
+        rum_key = f"raw/rum/batch-k-{i}.gz"
+        _seed_source_object(seed, rum_key, domain="rum_vitals", status="appended", age_seconds=1200.0)
+        b_rum = build_batch_id_from_manifest_id(f"batch-rum-{i}")
+        batches.append(b_rum)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                b_rum,
+                seed.sid,
+                "rum_vitals",
+                "1",
+                f"sha256:bu{i}",
+                2,
+                PublicationStatus.PENDING,
+                source_keys=(rum_key,),
+            )
+        )
+    with seed.control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '20 minutes' "
+            "WHERE service_id=%s",
+            (seed.sid,),
+        )
+
+    status_calls: list[tuple[str, tuple[str, ...], list[str]]] = []
+    orig = seed.control.source_statuses_for_keys
+
+    def _spy(service_id: str, source_domains, object_keys):
+        status_calls.append((service_id, tuple(source_domains), list(object_keys)))
+        return orig(service_id, source_domains, object_keys)
+
+    monkeypatch.setattr(seed.control, "source_statuses_for_keys", _spy)
+    ch = MagicMock()
+    ch.execute.return_value = []
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=publication_reaper.clickhouse_batch_has_no_rows(ch),
+    )
+    res = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert set(res.superseded) == set(batches)
+    assert len(status_calls) == 2
+    assert {domains for _, domains, _ in status_calls} == {("request",), ("rum_vitals", "rum_errors")}
+    assert len(ch.execute.call_args_list) == 2
+
+
+def test_reaper_auto_abandons_aged_unindexed_direct_rum_manifests(seed) -> None:
+    # Seed a settled durable RUM source so has_settled_durable_sources_before is True.
+    _seed_source_object(seed, "raw/rum/settled-recent.gz", domain="rum_vitals", status="appended", age_seconds=7200.0)
+    _seed_source_object(seed, "raw/rum/still-claimed.gz", domain="rum_errors", status="claimed", age_seconds=900.0)
+
+    def _direct(name: str, keys: tuple[str, ...], *, age_expr: str) -> str:
+        bid = build_batch_id_from_manifest_id(name)
+        seed.control.put_batch_manifest(
+            BatchManifest(
+                bid, seed.sid, "rum_vitals", "1", f"sha256:{name}", 3, PublicationStatus.PENDING, source_keys=keys
+            )
+        )
+        with seed.control.transaction() as conn:
+            conn.execute(
+                f"UPDATE high_scale_publication_manifests SET updated_at = clock_timestamp() - interval '{age_expr}' "
+                "WHERE batch_id=%s",
+                (bid,),
+            )
+        return bid
+
+    # 1. >1h unindexed keys + 0 CH rows -> auto_abandoned
+    b_aged_unindexed = _direct("rum-unidx-aged", ("raw/rum/pruned-a.gz", "raw/rum/pruned-b.gz"), age_expr="2 hours")
+    # 2. <1h unindexed keys + 0 CH rows -> kept
+    b_young_unindexed = _direct("rum-unidx-young", ("raw/rum/pruned-young.gz",), age_expr="20 minutes")
+    # 3. >1h unindexed keys + CH rows present -> kept (clickhouse_rows_present)
+    b_ch_present = _direct("rum-unidx-ch", ("raw/rum/pruned-ch.gz",), age_expr="2 hours")
+    ch_present_uuid = publication_batch_uuid(seed.sid, "rum_vitals", "1", b_ch_present)
+    # 4. >1h with 1 unindexed + 1 claimed -> kept (sources_not_republished)
+    b_claimed = _direct("rum-unidx-claimed", ("raw/rum/pruned-mix.gz", "raw/rum/still-claimed.gz"), age_expr="2 hours")
+
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, uid: uid != ch_present_uuid,
+    )
+    res = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert res.abandoned == (b_aged_unindexed,)
+    assert res.abandoned_applied == 1
+    assert seed.status(b_aged_unindexed) == "abandoned"
+    assert seed.status(b_young_unindexed) == "pending"
+    assert seed.status(b_ch_present) == "pending"
+    assert seed.status(b_claimed) == "pending"
+    assert res.kept.get("clickhouse_rows_present", 0) == 1
+    assert res.kept.get("sources_not_republished", 0) == 2
+
+
+def test_reaper_auto_abandons_expired_archive_orphans_and_reaps_pruned_legacy_direct(seed) -> None:
+    # 1. Expired archive (>1h) whose source settled under manifest_id itself + 0 CH rows -> auto_abandoned.
+    seed.archive("exp-old", "request", state="source_deleted", age_hours=2)
+    seed.source("exp-old", "raw/request/exp-old.gz", status="source_deleted", owner_manifest="exp-old")
+    b_exp_old = publication_batch_id("exp-old", "request", "request")
+    seed.publication(b_exp_old, "request", status="pending", age_hours=2)
+
+    # Expired archive (<1h) -> kept.
+    seed.archive("exp-young", "request", state="source_deleted", age_hours=0.3)
+    seed.source("exp-young", "raw/request/exp-young.gz", status="source_deleted", owner_manifest="exp-young")
+    b_exp_young = publication_batch_id("exp-young", "request", "request")
+    seed.publication(b_exp_young, "request", status="pending", age_hours=0.3)
+
+    # Expired archive (>1h) with CH rows present -> kept.
+    seed.archive("exp-ch", "request", state="source_deleted", age_hours=2)
+    seed.source("exp-ch", "raw/request/exp-ch.gz", status="source_deleted", owner_manifest="exp-ch")
+    b_exp_ch = publication_batch_id("exp-ch", "request", "request")
+    seed.publication(b_exp_ch, "request", status="pending", age_hours=2)
+    b_exp_ch_uuid = publication_batch_uuid(seed.sid, "request", "1", b_exp_ch)
+
+    # Non-expired archive (>1h) whose source settled under itself -> kept.
+    seed.archive("unexp-own", "request", state="source_deleted", age_hours=2)
+    seed.source("unexp-own", "raw/request/unexp-own.gz", status="source_deleted", owner_manifest="unexp-own")
+    b_unexp_own = publication_batch_id("unexp-own", "request", "request")
+    seed.publication(b_unexp_own, "request", status="pending", age_hours=2)
+
+    with seed.control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_archive_manifests SET archive_expired_at = clock_timestamp() - interval '1 day' "
+            "WHERE manifest_id IN ('exp-old', 'exp-young', 'exp-ch')"
+        )
+
+    assert seed.control.expired_archive_manifest_ids(seed.sid, ["exp-old", "unexp-own", "missing"]) == frozenset(
+        {"exp-old"}
+    )
+
+    # 2. Pruned >62d legacy source_keys=None row with newer durable sources + 0 active <= cutoff + 0 CH rows -> superseded.
+    _seed_source_object(seed, "raw/request/newer-durable.gz", status="appended", age_seconds=3600.0)
+    b_legacy_pruned = build_batch_id_from_manifest_id("legacy-pruned-65d")
+    seed.publication(b_legacy_pruned, "request", status="pending", age_hours=65 * 24)
+
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, uid: uid != b_exp_ch_uuid,
+    )
+    res = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert res.abandoned == (b_exp_old,)
+    assert res.abandoned_applied == 1
+    assert seed.status(b_exp_old) == "abandoned"
+    assert seed.status(b_exp_young) == "pending"
+    assert seed.status(b_exp_ch) == "pending"
+    assert seed.status(b_unexp_own) == "pending"
+    assert b_legacy_pruned in res.superseded
+    assert seed.status(b_legacy_pruned) == "superseded"
+
+
+@pytest.mark.no_postgres
+def test_publication_reaper_drain_bounded_caps_pages_per_sweep() -> None:
+    from datetime import UTC, datetime
+
+    now = [1000.0]
+    reaper = PublicationReaper(
+        control=MagicMock(),
+        visible_receipts=_no_receipts,
+        interval_seconds=60.0,
+        clock=lambda: now[0],
+    )
+    ts = datetime(2026, 12, 1, tzinfo=UTC)
+    pages = [
+        publication_reaper.ReapResult(
+            (f"b{i}",),
+            {},
+            1,
+            10,
+            (ts, f"m{i}") if i < 6 else None,
+            pending_cursor=(ts, f"p{i}") if i < 6 else None,
+        )
+        for i in range(7)
+    ]
+    call_idx = 0
+    calls: list[dict[str, object]] = []
+
+    def _fake_reap(service_id: str, **kwargs):
+        nonlocal call_idx
+        calls.append({"service_id": service_id, **kwargs})
+        res = pages[call_idx]
+        call_idx += 1
+        return res
+
+    reaper.reap = _fake_reap  # type: ignore[method-assign]
+
+    first_drain = reaper.drain_bounded("svc-d", max_pages=5)
+    assert first_drain is not None
+    assert len(calls) == 5
+    assert first_drain.applied == 5
+    assert first_drain.cursor == (ts, "m4")
+    assert first_drain.pending_cursor == (ts, "p4")
+    assert reaper._next_interval["svc-d"] == 5.0
+
+    # Throttled until catch-up interval elapses.
+    now[0] = 1004.0
+    assert reaper.drain_bounded("svc-d", max_pages=5) is None
+
+    # Next drain picks up remaining 2 pages and stops once both cursors become None.
+    now[0] = 1005.0
+    second_drain = reaper.drain_bounded("svc-d", max_pages=5)
+    assert second_drain is not None
+    assert len(calls) == 7
+    assert second_drain.applied == 2
+    assert second_drain.cursor is None
+    assert second_drain.pending_cursor is None
