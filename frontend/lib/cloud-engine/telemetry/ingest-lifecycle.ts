@@ -500,8 +500,22 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
   fold.minTs = typeof raw.min === "number" ? raw.min : Infinity;
   fold.maxTs = typeof raw.max === "number" ? raw.max : -Infinity;
   for (let i = 0; i < raw.l.length; i++) {
-    const [key, earliestTs, sawNonDeleted, knownSize, deleted, deletedAt, rowAt, version] =
-      raw.l[i];
+    const item = raw.l[i];
+    if (
+      !Array.isArray(item) ||
+      item.length !== 8 ||
+      typeof item[0] !== "string" ||
+      typeof item[1] !== "number" ||
+      (item[2] !== 0 && item[2] !== 1) ||
+      (item[3] !== null && typeof item[3] !== "number") ||
+      (item[4] !== 0 && item[4] !== 1) ||
+      (item[5] !== null && typeof item[5] !== "number") ||
+      typeof item[6] !== "number" ||
+      typeof item[7] !== "number"
+    ) {
+      return null;
+    }
+    const [key, earliestTs, sawNonDeleted, knownSize, deleted, deletedAt, rowAt, version] = item;
     fold.lifecycles.set(key, {
       earliestTs,
       sawNonDeleted: sawNonDeleted === 1,
@@ -515,14 +529,37 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
     });
   }
   for (let i = 0; i < raw.o.length; i++) {
-    const [key, size, createdAt] = raw.o[i];
+    const item = raw.o[i];
+    if (
+      !Array.isArray(item) ||
+      item.length !== 3 ||
+      typeof item[0] !== "string" ||
+      typeof item[1] !== "number" ||
+      typeof item[2] !== "number"
+    ) {
+      return null;
+    }
+    const [key, size, createdAt] = item;
     fold.outputs.set(key, { key, bytes: size, createdAt });
   }
   for (let i = 0; i < raw.d.length; i++) {
+    if (typeof raw.d[i] !== "string") return null;
     fold.deletedParquetKeys.add(raw.d[i]);
   }
   for (let i = 0; i < raw.c.length; i++) {
-    const [timestamp, statusCode, raw_size, raw_bytes, rows] = raw.c[i];
+    const item = raw.c[i];
+    if (
+      !Array.isArray(item) ||
+      item.length !== 5 ||
+      typeof item[0] !== "number" ||
+      (item[1] !== 0 && item[1] !== 1) ||
+      typeof item[2] !== "number" ||
+      (item[3] !== null && typeof item[3] !== "number") ||
+      typeof item[4] !== "number"
+    ) {
+      return null;
+    }
+    const [timestamp, statusCode, raw_size, raw_bytes, rows] = item;
     fold.convertedFiles.push({
       timestamp,
       status: statusCode === 1 ? "split" : "converted",

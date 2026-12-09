@@ -773,5 +773,78 @@ fn recent_candidates_wraps_partial_raw_scan_before_going_idle() {
     );
     let wm = &fake.kv.borrow()[ingest::WATERMARK_KEY].1;
     assert_eq!(wm["raw_scan"], "");
+    assert_eq!(wm["raw_scan_stop"], "");
     assert_eq!(wm["raw_scan_due"], false);
+}
+
+#[test]
+fn multi_page_recent_settle_window_terminates_without_infinite_wrap_loop() {
+    let fake = Fake::new(BASE + 70);
+    tick_runtime(&fake);
+    let mut svc = service();
+    svc.log_period = 60;
+    fake.kv.borrow_mut().insert(
+        format!("svc:{SID}"),
+        (1, serde_json::to_value(&svc).unwrap()),
+    );
+
+    // Seed 225 raw objects within the 60s settle window so `recent_candidates` exceeds
+    // LIST_PAGE (200) and requires multiple passes; it must finish and go idle cleanly.
+    for i in 0..225usize {
+        let pop = format!("p{i:03}");
+        let key = put_raw(
+            &fake,
+            BASE + 60,
+            &pop,
+            &[line(BASE + 61, &format!("ip-{i}"))],
+        );
+        fake.mtimes.borrow_mut().insert(key, BASE + 65);
+    }
+    let _ = finish_tick(&fake);
+    {
+        let wm_after_forward = fake.kv.borrow()[ingest::WATERMARK_KEY].1.clone();
+        assert_eq!(
+            wm_after_forward["raw_scan_due"], false,
+            "watermark after initial ingest should not be stuck in an infinite recent wrap loop"
+        );
+        assert_eq!(wm_after_forward["raw_scan"], "");
+        assert_eq!(wm_after_forward["raw_scan_stop"], "");
+    }
+
+    // Now force `recent_candidates` itself through >200 objects (starting from floor after a reset)
+    // and confirm multi-page scans terminate cleanly instead of looping floor -> next -> floor.
+    {
+        let mut kv = fake.kv.borrow_mut();
+        let entry = kv.get_mut(ingest::WATERMARK_KEY).unwrap();
+        entry.0 += 1;
+        entry.1["raw_scan"] = "".into();
+        entry.1["raw_scan_stop"] = "".into();
+        entry.1["raw_scan_due"] = true.into();
+    }
+    let late = put_raw(&fake, BASE, "000_LATE", &[line(BASE + 2, "late-multi")]);
+    fake.mtimes.borrow_mut().insert(late, BASE + 66);
+
+    let mut iterations = 0;
+    for _ in 0..15 {
+        iterations += 1;
+        fake.now.set(fake.now.get() + 5);
+        fake.new_request();
+        run_tick(&fake);
+        let cont = fastly_log_analytics::admin::schedule::clock_continue_wanted(&fake, "/_tick");
+        let wm = &fake.kv.borrow()[ingest::WATERMARK_KEY].1;
+        if !cont && wm["raw_scan_due"] != true {
+            break;
+        }
+    }
+    let wm = &fake.kv.borrow()[ingest::WATERMARK_KEY].1;
+    assert_eq!(
+        wm["raw_scan_due"], false,
+        "looped after {iterations} ticks: {wm}"
+    );
+    assert_eq!(wm["raw_scan"], "");
+    assert_eq!(wm["raw_scan_stop"], "");
+    assert!(
+        discover_ips(&fake).iter().any(|ip| ip == "late-multi"),
+        "expected late-multi to be discovered across multi-page scan"
+    );
 }

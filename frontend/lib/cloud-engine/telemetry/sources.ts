@@ -817,6 +817,7 @@ export function browserOpsSource(
       await Promise.all([
         (await open(callEpoch))?.delete(fileUrl(key)),
         foldCache?.delete(foldUrl(key)),
+        foldCache?.delete(foldUrl(`${key}\0raw-only`)),
         foldCache?.delete(fosDeletionsFoldUrl(key)),
       ]);
     },

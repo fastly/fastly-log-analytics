@@ -1,7 +1,7 @@
 import { dashboardCacheIdentity } from "../dashboard/sources";
 import { createSharedRequests } from "../shared-request";
 import { getLoggedTraffic } from "../telemetry/admin";
-import { readIngestLifecycle, readLogs } from "../telemetry/client";
+import { readIngestConvertedFiles, readLogs } from "../telemetry/client";
 import {
   activeOpsUser,
   assertOpsEpoch,
@@ -129,9 +129,8 @@ async function computeEstimatePrefill(
     isDefaultRead
       ? afterStorageBillingStart.then(() =>
           optional(
-            readIngestLifecycle(iso, {
+            readIngestConvertedFiles(iso, {
               ...resolvedIdentity,
-              coveringOk: true,
               signal,
             }),
           ),
@@ -157,7 +156,7 @@ async function computeEstimatePrefill(
   );
   const rum = (runs ?? []).filter((run) => run.cron_kind === "rum_ingest");
   const ingestFiles = isDefaultRead
-    ? (lifecycle?.convertedFiles ?? []).filter(
+    ? (lifecycle ?? []).filter(
         (file) => file.timestamp >= range.from && file.timestamp <= range.to,
       )
     : (files?.rows ?? [])

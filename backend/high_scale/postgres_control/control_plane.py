@@ -63,6 +63,9 @@ MIGRATION_MEMBERSHIP_LOCK_KEY = 4_606_595_298_871_122_249
 INSIGHTS_MIGRATION_ID = "request_insight_hourly_v2:1"
 SOURCE_FRONTIER_LOCK_SEED = 2080409
 ARCHIVE_EXPIRY_MARGIN_DAYS = 1
+FOS_MINIMUM_BILLING_DAYS = 30
+USAGE_BILLING_LOOKBACK_DAYS = 30
+BILLING_LEDGER_RETENTION_DAYS = FOS_MINIMUM_BILLING_DAYS + USAGE_BILLING_LOOKBACK_DAYS
 _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "request": "request",
     "request_aggregate": "request",
@@ -2533,6 +2536,8 @@ class PostgresControlPlane:
         with self.transaction() as connection:
             if prunable_base:
                 base_domains = sorted(prunable_base)
+                archive_expired_cutoff_days = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                archive_created_cutoff_days = BILLING_LEDGER_RETENTION_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
                 # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
                 # cascades are bounded explicitly instead of deleting unbounded children in one statement.
                 cur = connection.execute(
@@ -2542,10 +2547,11 @@ class PostgresControlPlane:
                     "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
                     "AND am.archive_expired_at IS NOT NULL "
-                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
+                    "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s"
                     ")",
-                    (service_id, base_domains, row_limit),
+                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["archive_manifest_sources"] = int(cur.rowcount or 0)
 
@@ -2556,10 +2562,11 @@ class PostgresControlPlane:
                     "JOIN high_scale_archive_manifests am ON am.manifest_id = da.manifest_id "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
                     "AND am.archive_expired_at IS NOT NULL "
-                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
+                    "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s"
                     ")",
-                    (service_id, base_domains, row_limit),
+                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["deletion_authorizations"] = int(cur.rowcount or 0)
 
@@ -2569,20 +2576,22 @@ class PostgresControlPlane:
                     "SELECT am.ctid FROM high_scale_archive_manifests am "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
                     "AND am.archive_expired_at IS NOT NULL "
-                    "AND am.archive_expired_at < statement_timestamp() - interval '1 day' "
+                    "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
+                    "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "AND NOT EXISTS (SELECT 1 FROM high_scale_archive_manifest_sources ms WHERE ms.manifest_id = am.manifest_id) "
                     "AND NOT EXISTS (SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.manifest_id = am.manifest_id) "
                     "ORDER BY am.archive_expired_at, am.manifest_id LIMIT %s"
                     ")",
-                    (service_id, base_domains, row_limit),
+                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["archive_manifests"] = int(cur.rowcount or 0)
 
-                source_cutoffs: dict[int, list[str]] = {}
+                source_cutoffs: dict[tuple[int, int], list[str]] = {}
                 for dom, days in sorted(prunable_base.items()):
-                    cutoff_days = days + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
-                    source_cutoffs.setdefault(cutoff_days, []).append(dom)
-                for cutoff_days, doms in source_cutoffs.items():
+                    updated_cutoff_days = max(days, FOS_MINIMUM_BILLING_DAYS) + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                    discovered_cutoff_days = max(days, BILLING_LEDGER_RETENTION_DAYS) + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                    source_cutoffs.setdefault((updated_cutoff_days, discovered_cutoff_days), []).append(dom)
+                for (updated_cutoff_days, discovered_cutoff_days), doms in source_cutoffs.items():
                     remaining = row_limit - counts["source_objects"]
                     if remaining <= 0:
                         break
@@ -2593,6 +2602,7 @@ class PostgresControlPlane:
                         "WHERE so.service_id = %s AND so.domain = ANY(%s) "
                         "AND so.status IN ('source_deleted', 'source_missing') "
                         "AND so.updated_at < statement_timestamp() - make_interval(days => %s) "
+                        "AND (so.discovered_at IS NULL OR so.discovered_at < statement_timestamp() - make_interval(days => %s)) "
                         "AND (so.archive_manifest_id IS NULL OR NOT EXISTS ("
                         "SELECT 1 FROM high_scale_archive_manifests am "
                         "WHERE am.manifest_id = so.archive_manifest_id AND am.archive_expired_at IS NULL"
@@ -2602,7 +2612,7 @@ class PostgresControlPlane:
                         ") "
                         "ORDER BY so.updated_at, so.object_id LIMIT %s"
                         ")",
-                        (service_id, doms, cutoff_days, remaining),
+                        (service_id, doms, updated_cutoff_days, discovered_cutoff_days, remaining),
                     )
                     counts["source_objects"] += int(cur.rowcount or 0)
 

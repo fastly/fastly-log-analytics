@@ -4,6 +4,7 @@ import { BaseWorkerRpcClient } from "../worker-rpc";
 import { beginCloudLoading } from "../loading-progress";
 import type { RunProgress } from "../dashboard/engine";
 import { dashboardCacheIdentity } from "../dashboard/sources";
+import type { IngestConvertedEntry } from "./ingest-lifecycle";
 import {
   normalizeOpsColumns,
   readFosDeletions as readFosDeletionsInline,
@@ -281,7 +282,7 @@ const settledOpsReads = new Map<string, SettledOpsRead>();
 
 interface InFlightFoldRead<T> {
   key: string;
-  scopeKey: string;
+  identityKey: string;
   from: string;
   to: string;
   fromMs: number;
@@ -292,7 +293,7 @@ interface InFlightFoldRead<T> {
 }
 
 interface SettledFoldRead<T> {
-  scopeKey: string;
+  identityKey: string;
   from: string;
   to: string;
   fromMs: number;
@@ -724,16 +725,14 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
   options?: {
     user?: string;
     role?: string;
-    coveringOk?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   };
-  sliceResult?: (result: T, fromMs: number, toMs: number) => T;
   inFlight: Map<string, InFlightFoldRead<T>>;
   settled: Map<string, SettledFoldRead<T>>;
   exec: (signal: AbortSignal, onProgress: (progress: RunProgress) => void, identity: OpsIdentity) => Promise<T>;
 }): Promise<T> {
-  const { op, range, extraKey, options, sliceResult, inFlight, settled, exec } = params;
+  const { op, range, extraKey, options, inFlight, settled, exec } = params;
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(abortError());
   const identity = currentOpsIdentity({
@@ -741,7 +740,7 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     role: options?.role,
   });
   const startEpoch = currentOpsCacheEpoch();
-  const scopeKey = JSON.stringify([
+  const identityKey = JSON.stringify([
     op,
     identity.user,
     identity.role,
@@ -769,56 +768,13 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
   const hit = settled.get(key);
   if (hit) return Promise.resolve(hit.result);
 
-  if (options?.coveringOk && Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
-    let bestSettled: SettledFoldRead<T> | null = null;
-    let bestSettledSpan = Number.POSITIVE_INFINITY;
-    for (const candidate of settled.values()) {
-      if (candidate.scopeKey !== scopeKey) continue;
-      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
-      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
-        const span = candidate.toMs - candidate.fromMs;
-        if (span < bestSettledSpan) {
-          bestSettled = candidate;
-          bestSettledSpan = span;
-        }
-      }
-    }
-    if (bestSettled) {
-      const res =
-        bestSettled.from === range.from && bestSettled.to === range.to
-          ? bestSettled.result
-          : sliceResult
-            ? sliceResult(bestSettled.result, fromMs, toMs)
-            : bestSettled.result;
-      return Promise.resolve(res);
-    }
-  }
-
   let entry = inFlight.get(key);
-  let coveringEntry: InFlightFoldRead<T> | null = null;
-  if (!entry && options?.coveringOk && Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs >= fromMs) {
-    let bestSpan = Number.POSITIVE_INFINITY;
-    for (const candidate of inFlight.values()) {
-      if (candidate.scopeKey !== scopeKey) continue;
-      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
-      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
-        const span = candidate.toMs - candidate.fromMs;
-        if (span < bestSpan) {
-          coveringEntry = candidate;
-          bestSpan = span;
-        }
-      }
-    }
-  }
-  const targetEntry = entry ?? coveringEntry;
-  if (targetEntry) {
-    entry = targetEntry;
-  } else {
+  if (!entry) {
     const controller = new AbortController();
     const waiters = new Set<Waiter>();
     entry = {
       key,
-      scopeKey,
+      identityKey,
       from: range.from,
       to: range.to,
       fromMs,
@@ -845,7 +801,7 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
             if (oldest !== undefined) settled.delete(oldest);
           }
           settled.set(key, {
-            scopeKey,
+            identityKey,
             from: range.from,
             to: range.to,
             fromMs,
@@ -886,19 +842,7 @@ function sharedFoldRead<T extends { liveTruncated?: boolean }>(params: {
     activeEntry.promise.then(
       (res) => {
         cleanup();
-        const isStrictSubset = activeEntry.from !== range.from || activeEntry.to !== range.to;
-        if (isStrictSubset && res.liveTruncated === true) {
-          sharedFoldRead({
-            ...params,
-            options: { ...options, coveringOk: false },
-          }).then(resolve, reject);
-          return;
-        }
-        resolve(
-          isStrictSubset && sliceResult
-            ? sliceResult(res, fromMs, toMs)
-            : res,
-        );
+        resolve(res);
       },
       (err) => {
         cleanup();
@@ -915,7 +859,6 @@ export function readIngestLifecycle(
     role?: string;
     minimumBilledDays?: number;
     outputsFromMs?: number | null;
-    coveringOk?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   },
@@ -930,12 +873,6 @@ export function readIngestLifecycle(
     range,
     extraKey: [minimumBilledDays, outputsFromMs ?? null],
     options,
-    sliceResult: (res, fromMs, toMs) => ({
-      ...res,
-      convertedFiles: res.convertedFiles?.filter(
-        (file) => file.timestamp >= fromMs && file.timestamp <= toMs,
-      ),
-    }),
     inFlight: inFlightIngestLifecycle,
     settled: settledIngestLifecycle,
     exec: (signal, onProgress, identity) =>
@@ -951,6 +888,184 @@ export function readIngestLifecycle(
         identity,
       ),
   });
+}
+
+/**
+ * Reads converted/split file summaries for `range`, reusing any covering settled
+ * or in-flight `ingestLifecycle` fold under the same identity/epoch regardless of
+ * `outputsFromMs` or `minimumBilledDays` because only `convertedFiles` is returned.
+ */
+export async function readIngestConvertedFiles(
+  range: LogsRange,
+  options?: {
+    user?: string;
+    role?: string;
+    signal?: AbortSignal;
+    onProgress?: (progress: RunProgress) => void;
+  },
+): Promise<IngestConvertedEntry[]> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw abortError();
+  const identity = currentOpsIdentity({
+    user: options?.user,
+    role: options?.role,
+  });
+  const startEpoch = currentOpsCacheEpoch();
+  const identityKey = JSON.stringify([
+    "ingestLifecycle",
+    identity.user,
+    identity.role,
+    activeOpsUser(),
+    dashboardCacheIdentity(),
+    startEpoch,
+  ]);
+  const inventoryPrefix = JSON.stringify([
+    "storage_inventory",
+    identity.user,
+    identity.role,
+    activeOpsUser(),
+    dashboardCacheIdentity(),
+    startEpoch,
+  ]).slice(0, -1);
+  const fromMs = Date.parse(range.from);
+  const toMs = Date.parse(range.to);
+  const sliceConverted = (
+    res: IngestLifecycleResult,
+    exact: boolean,
+  ): IngestConvertedEntry[] => {
+    const files = res.convertedFiles ?? [];
+    if (exact || !Number.isFinite(fromMs) || !Number.isFinite(toMs)) return files;
+    return files.filter((file) => file.timestamp >= fromMs && file.timestamp < toMs);
+  };
+  const findCovering = ():
+    | { kind: "settled"; entry: SettledFoldRead<IngestLifecycleResult>; exact: boolean }
+    | { kind: "inFlight"; entry: InFlightFoldRead<IngestLifecycleResult>; exact: boolean }
+    | null => {
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
+      return null;
+    }
+    const now = Date.now();
+    for (const [k, entry] of settledIngestLifecycle) {
+      if (now - entry.at >= OPS_READ_TTL_MS) settledIngestLifecycle.delete(k);
+    }
+    let bestSettled: SettledFoldRead<IngestLifecycleResult> | null = null;
+    let bestSettledSpan = Number.POSITIVE_INFINITY;
+    for (const candidate of settledIngestLifecycle.values()) {
+      if (candidate.identityKey !== identityKey) continue;
+      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
+      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
+        const exact = candidate.from === range.from && candidate.to === range.to;
+        if (!exact && candidate.result.liveTruncated === true) continue;
+        const span = candidate.toMs - candidate.fromMs;
+        if (span < bestSettledSpan) {
+          bestSettled = candidate;
+          bestSettledSpan = span;
+        }
+      }
+    }
+    if (bestSettled) {
+      return {
+        kind: "settled",
+        entry: bestSettled,
+        exact: bestSettled.from === range.from && bestSettled.to === range.to,
+      };
+    }
+    let bestInFlight: InFlightFoldRead<IngestLifecycleResult> | null = null;
+    let bestInFlightSpan = Number.POSITIVE_INFINITY;
+    for (const candidate of inFlightIngestLifecycle.values()) {
+      if (candidate.identityKey !== identityKey) continue;
+      if (!Number.isFinite(candidate.fromMs) || !Number.isFinite(candidate.toMs)) continue;
+      if (candidate.fromMs <= fromMs && candidate.toMs >= toMs) {
+        const span = candidate.toMs - candidate.fromMs;
+        if (span < bestInFlightSpan) {
+          bestInFlight = candidate;
+          bestInFlightSpan = span;
+        }
+      }
+    }
+    if (bestInFlight) {
+      return {
+        kind: "inFlight",
+        entry: bestInFlight,
+        exact: bestInFlight.from === range.from && bestInFlight.to === range.to,
+      };
+    }
+    return null;
+  };
+
+  let match = findCovering();
+  if (!match) {
+    const activeInventories = [...inFlightOpsReads].filter(
+      (entry) => entry.startEpoch === startEpoch && entry.scopeKey.startsWith(inventoryPrefix),
+    );
+    if (activeInventories.length > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(abortError());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        Promise.allSettled(activeInventories.map((entry) => entry.promise)).then(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+      await Promise.resolve();
+      if (signal?.aborted) throw abortError();
+      if (startEpoch === currentOpsCacheEpoch()) {
+        match = findCovering();
+      }
+    }
+  }
+
+  if (match?.kind === "settled") {
+    return sliceConverted(match.entry.result, match.exact);
+  }
+  if (match?.kind === "inFlight") {
+    const activeEntry = match.entry;
+    const waiter: Waiter = { onProgress: options?.onProgress };
+    activeEntry.waiters.add(waiter);
+    let res: IngestLifecycleResult;
+    try {
+      res = await new Promise<IngestLifecycleResult>((resolve, reject) => {
+        const onAbort = () => {
+          activeEntry.waiters.delete(waiter);
+          signal?.removeEventListener("abort", onAbort);
+          reject(abortError());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        activeEntry.promise.then(
+          (value) => {
+            activeEntry.waiters.delete(waiter);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (err) => {
+            activeEntry.waiters.delete(waiter);
+            signal?.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    } catch (err) {
+      activeEntry.waiters.delete(waiter);
+      throw err;
+    }
+    if (!match.exact && res.liveTruncated === true) {
+      const standalone = await readIngestLifecycle(range, {
+        ...options,
+        outputsFromMs: Number.isFinite(toMs) ? toMs : undefined,
+      });
+      return standalone.convertedFiles ?? [];
+    }
+    return sliceConverted(res, match.exact);
+  }
+
+  const standalone = await readIngestLifecycle(range, {
+    ...options,
+    outputsFromMs: Number.isFinite(toMs) ? toMs : undefined,
+  });
+  return standalone.convertedFiles ?? [];
 }
 
 export function readFosDeletions(

@@ -33,7 +33,8 @@ const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["_bot_name", "ngwaf_bot_name", "bot_category"],
   ["tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt"],
   ["ploss", "client_ploss"],
-  ["rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar"],
+  ["cwnd", "q_cwnd", "tcpi_snd_cwnd", "client_cwnd"],
+  ["rtt_var", "q_rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar"],
   ["retrans", "tcpi_total_retrans", "client_tcpi_delta_retrans"],
 ];
 

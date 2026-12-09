@@ -359,7 +359,14 @@ class HighScaleArchiveExpirer:
             expired += 1
         prune = getattr(self._control, "prune_expired_ledger_rows", None)
         if callable(prune):
-            prune(service_id, domain_retention, limit=limit)
+            try:
+                prune(service_id, domain_retention, limit=limit)
+            except Exception:
+                logger.warning(
+                    "high-scale ledger retention prune failed for %s; retrying next sweep",
+                    service_id,
+                    exc_info=True,
+                )
         return expired
 
 

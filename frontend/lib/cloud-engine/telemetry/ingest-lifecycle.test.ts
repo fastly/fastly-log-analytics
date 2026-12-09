@@ -534,4 +534,17 @@ describe("readIngestLifecycle", () => {
       { timestamp: BASE_DAY + 1000, status: "converted", raw_size: 1200, raw_bytes: 6000, rows: 50 },
     ]);
   });
+
+  it("rejects malformed tuple entries in deserializeIngestLifecycleFold without throwing", () => {
+    const encoder = new TextEncoder();
+    const badSamples = [
+      { v: 2, r: 1, min: 0, max: 1, l: [["bad-tuple"]], o: [], d: [], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [[123, 1, 2]], d: [], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [42], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [], c: ["not-a-tuple"] },
+    ];
+    for (const bad of badSamples) {
+      expect(deserializeIngestLifecycleFold(encoder.encode(JSON.stringify(bad)).buffer)).toBeNull();
+    }
+  });
 });

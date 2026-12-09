@@ -231,6 +231,8 @@ pub struct Plan {
     pub sweep_next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_stop: Option<String>,
     /// Segment shards: each holds one raw key and converts only this decompressed range.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub segments: BTreeMap<String, convert::Segment>,
@@ -899,6 +901,7 @@ fn plan_new<R: Runtime>(
     let start_after = watermark.and_then(|r| r.value["key"].as_str().map(str::to_owned));
     let now = runtime.now();
     let mut recent_after = None;
+    let mut recent_stop = None;
     let mut candidates = Vec::new();
     let scan_due = !ctx.rum()
         && ctx.options.sweep
@@ -938,25 +941,35 @@ fn plan_new<R: Runtime>(
     ctx.report.backlog_listing = next_token.is_some();
     ctx.report.backlog |= ctx.report.backlog_listing;
     ctx.report.more_pending = ctx.report.backlog_listing
-        || (scan_due && (candidates.len() >= LIST_PAGE / 2 || ctx.width_room(5) == 0));
+        || (scan_due
+            && (candidates.len() >= LIST_PAGE / 2
+                || ctx.width_room(5) == 0
+                || runtime.admin_remaining_calls() < ctx.reserve() + AFTER_DISPATCH + 9));
     let mut merged_recent_keys: BTreeSet<String> = BTreeSet::new();
-    let recent_initial_after =
-        watermark.and_then(|r| r.value["raw_scan"].as_str().map(str::to_owned));
+    let mut recent_start_after = None;
+    let mut recent_start_stop = None;
     if !ctx.report.more_pending && candidates.len() < LIST_PAGE / 2 {
         let forward_empty = candidates.is_empty();
         if !ctx.rum() {
-            if let Some((recent, after)) = recent_candidates(ctx, watermark, forward_empty)? {
+            if let Some(scan) = recent_candidates(ctx, watermark, forward_empty)? {
+                recent_start_after = Some(scan.start_after.clone());
+                recent_start_stop = Some(scan.start_stop.clone());
                 if forward_empty {
-                    merged_recent_keys = recent.iter().map(|object| object.key.clone()).collect();
-                    candidates = recent;
-                    ctx.report.more_pending |= !after.is_empty();
-                    recent_after = Some(after);
+                    merged_recent_keys = scan
+                        .candidates
+                        .iter()
+                        .map(|object| object.key.clone())
+                        .collect();
+                    candidates = scan.candidates;
+                    ctx.report.more_pending |= !scan.next_after.is_empty();
+                    recent_after = Some(scan.next_after);
+                    recent_stop = Some(scan.next_stop);
                 } else {
                     let mut seen: BTreeSet<String> =
                         candidates.iter().map(|object| object.key.clone()).collect();
                     let mut overflows = false;
                     let mut last_pushed_recent: Option<String> = None;
-                    for object in recent {
+                    for object in scan.candidates {
                         if seen.insert(object.key.clone()) {
                             if candidates.len() < LIST_PAGE {
                                 last_pushed_recent = Some(object.key.clone());
@@ -969,13 +982,17 @@ fn plan_new<R: Runtime>(
                         }
                     }
                     candidates.sort_by(|a, b| a.key.cmp(&b.key));
-                    let cursor = if overflows {
-                        last_pushed_recent.unwrap_or(after)
+                    let (cursor, stop) = if overflows {
+                        (
+                            last_pushed_recent.unwrap_or(scan.start_after),
+                            scan.start_stop,
+                        )
                     } else {
-                        after
+                        (scan.next_after, scan.next_stop)
                     };
                     ctx.report.more_pending |= !cursor.is_empty() || overflows;
                     recent_after = Some(cursor);
+                    recent_stop = Some(stop);
                 }
             }
         } else {
@@ -1098,6 +1115,7 @@ fn plan_new<R: Runtime>(
         lease_until: now + LEASE_S,
         created_at: now,
         recent_after,
+        recent_stop,
         ..Default::default()
     };
     fit_plan(&mut plan, json_len(&scope(ctx.store.service)));
@@ -1108,12 +1126,17 @@ fn plan_new<R: Runtime>(
             .filter(|k| merged_recent_keys.contains(k.as_str()))
             .count();
         if kept_recent < merged_recent_keys.len() {
-            plan.recent_after = plan
+            let truncated_cursor = plan
                 .raw_keys
                 .iter()
                 .rfind(|k| merged_recent_keys.contains(k.as_str()))
-                .cloned()
-                .or(recent_initial_after);
+                .cloned();
+            if let Some(cursor) = truncated_cursor {
+                plan.recent_after = Some(cursor);
+            } else {
+                plan.recent_after = recent_start_after.filter(|s| !s.is_empty());
+                plan.recent_stop = recent_start_stop;
+            }
         }
     }
     plan.version = plan_version(&plan.segments);
@@ -1140,15 +1163,27 @@ fn plan_new<R: Runtime>(
     dispatch(ctx, plan, watermark)
 }
 
+struct RecentScan {
+    candidates: Vec<Object>,
+    start_after: String,
+    start_stop: String,
+    next_after: String,
+    next_stop: String,
+}
+
 fn recent_candidates<R: Runtime>(
     ctx: &mut Ctx<'_, '_, R>,
     watermark: Option<&Record>,
     write_watermark: bool,
-) -> Result<Option<(Vec<Object>, String)>, String> {
+) -> Result<Option<RecentScan>, String> {
     let Some(watermark) = watermark else {
         return Ok(None);
     };
-    if ctx.elapsed() >= DISPATCH_BY || !ctx.within_vcpu() || ctx.width_room(5) == 0 {
+    if ctx.elapsed() >= DISPATCH_BY
+        || !ctx.within_vcpu()
+        || ctx.width_room(5) == 0
+        || ctx.runtime().admin_remaining_calls() < ctx.reserve() + AFTER_DISPATCH + 9
+    {
         if watermark.value["raw_scan_due"] == true {
             ctx.report.more_pending = true;
         }
@@ -1167,9 +1202,15 @@ fn recent_candidates<R: Runtime>(
             .is_none_or(|minute| minute < first_minute - first_minute.rem_euclid(60))
     {
         if write_watermark {
-            if root["raw_scan_due"] == true {
+            let has_cursor = root["raw_scan"].as_str().is_some_and(|s| !s.is_empty())
+                || root["raw_scan_stop"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty());
+            if root["raw_scan_due"] == true || has_cursor {
                 let mut updated = root.clone();
                 updated["raw_scan_due"] = false.into();
+                updated["raw_scan"] = "".into();
+                updated["raw_scan_stop"] = "".into();
                 if !ctx.runtime().admin_cas(
                     &ctx.watermark_key,
                     Some(&watermark.generation),
@@ -1183,39 +1224,99 @@ fn recent_candidates<R: Runtime>(
         return Ok(None);
     }
     let floor = format!("{prefix}{}", super::minute_dir(first_minute));
+    let stop = root["raw_scan_stop"]
+        .as_str()
+        .filter(|s| *s > floor.as_str())
+        .map(str::to_owned);
     let after = root["raw_scan"]
         .as_str()
         .filter(|after| *after >= floor.as_str())
-        .unwrap_or(&floor);
+        .unwrap_or(&floor)
+        .to_owned();
+    let start_stop = stop.clone().unwrap_or_default();
+    if stop
+        .as_deref()
+        .is_some_and(|ceiling| after.as_str() >= ceiling)
+    {
+        if !write_watermark {
+            return Ok(Some(RecentScan {
+                candidates: Vec::new(),
+                start_after: after,
+                start_stop,
+                next_after: String::new(),
+                next_stop: String::new(),
+            }));
+        }
+        let mut updated = root.clone();
+        updated["raw_scan"] = "".into();
+        updated["raw_scan_stop"] = "".into();
+        if ctx.options.sweep {
+            updated["raw_scan_due"] = false.into();
+        }
+        if updated != *root
+            && !ctx.runtime().admin_cas(
+                &ctx.watermark_key,
+                Some(&watermark.generation),
+                &updated,
+            )?
+        {
+            ctx.report.busy = true;
+        }
+        ctx.report.more_pending = false;
+        return Ok(None);
+    }
     let page = ctx
         .store
-        .list(&prefix, Some(after), None, LIST_PAGE, None)?;
-    let keys = page
-        .objects
+        .list(&prefix, Some(&after), None, LIST_PAGE, None)?;
+    let (page_objects, hit_ceiling) = match stop.as_deref() {
+        Some(ceiling) => {
+            let reached = page
+                .objects
+                .last()
+                .is_some_and(|o| o.key.as_str() >= ceiling)
+                || page.next_token.is_none();
+            let bounded = page
+                .objects
+                .into_iter()
+                .take_while(|o| o.key.as_str() <= ceiling)
+                .collect::<Vec<_>>();
+            (bounded, reached)
+        }
+        None => (page.objects, page.next_token.is_none()),
+    };
+    let keys = page_objects
         .iter()
         .map(|o| o.key.clone())
         .collect::<Vec<_>>();
     let (known, checked) =
         super::source_index::covered(ctx.store, root, &keys, ctx.reserve() + AFTER_DISPATCH + 5)?;
-    let complete = checked == keys.len() && page.next_token.is_none();
-    let wrapped = complete && after > floor.as_str();
-    let next = if complete {
-        // A scan resuming past `floor` only checked `[after, end)`; wrap to `floor` once so
-        // below-cursor late arrivals are checked before clearing `raw_scan_due`.
-        if wrapped {
-            floor.clone()
-        } else {
-            String::new()
+    let complete = checked == keys.len() && hit_ceiling;
+    let cursor = checked
+        .checked_sub(1)
+        .and_then(|i| keys.get(i))
+        .cloned()
+        .unwrap_or_else(|| after.clone());
+    let (next_after, next_stop, more_pending) = match stop.as_deref() {
+        Some(ceiling) => {
+            if complete {
+                (String::new(), String::new(), false)
+            } else {
+                (cursor, ceiling.to_owned(), true)
+            }
         }
-    } else {
-        checked
-            .checked_sub(1)
-            .and_then(|i| keys.get(i))
-            .cloned()
-            .unwrap_or_else(|| after.to_owned())
+        None => {
+            if complete && after.as_str() > floor.as_str() {
+                // Resuming past `floor` only checked `[after, end)`; wrap once to `[floor, after]`
+                // and bound by `raw_scan_stop` so multi-page settle windows cannot loop forever.
+                (floor.clone(), after.clone(), true)
+            } else if complete {
+                (String::new(), String::new(), false)
+            } else {
+                (cursor, String::new(), true)
+            }
+        }
     };
-    let candidates = page
-        .objects
+    let candidates = page_objects
         .into_iter()
         .take(checked)
         .filter(|object| {
@@ -1226,11 +1327,17 @@ fn recent_candidates<R: Runtime>(
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         if !write_watermark {
-            return Ok(Some((Vec::new(), next)));
+            return Ok(Some(RecentScan {
+                candidates: Vec::new(),
+                start_after: after,
+                start_stop,
+                next_after,
+                next_stop,
+            }));
         }
-        let more_pending = !complete || wrapped;
         let mut updated = root.clone();
-        updated["raw_scan"] = next.into();
+        updated["raw_scan"] = next_after.into();
+        updated["raw_scan_stop"] = next_stop.into();
         if ctx.options.sweep {
             updated["raw_scan_due"] = more_pending.into();
         }
@@ -1247,7 +1354,13 @@ fn recent_candidates<R: Runtime>(
         ctx.report.more_pending = more_pending;
         return Ok(None);
     }
-    Ok(Some((candidates, next)))
+    Ok(Some(RecentScan {
+        candidates,
+        start_after: after,
+        start_stop,
+        next_after,
+        next_stop,
+    }))
 }
 
 fn rum_recent_candidates<R: Runtime>(
@@ -2518,6 +2631,9 @@ fn commit<R: Runtime>(
     }
     if let Some(after) = &plan.recent_after {
         value["raw_scan"] = after.clone().into();
+    }
+    if let Some(stop) = &plan.recent_stop {
+        value["raw_scan_stop"] = stop.clone().into();
     }
     if !ctx.rum() && ctx.options.sweep {
         let first = now.saturating_sub(settle_s(ctx.log_period())) as i64;

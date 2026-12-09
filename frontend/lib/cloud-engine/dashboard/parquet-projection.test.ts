@@ -1321,4 +1321,10 @@ describe("query schemas from footers", () => {
     );
     expect(missingCol.rowGroups).toEqual([]);
   });
+
+  it("counts client_cwnd and q_rtt_var aliases once", () => {
+    expect(effectiveProjectedColumnCount(["fastly_is_shield", "is_shield", "edge", "is_edge"])).toBe(1);
+    expect(effectiveProjectedColumnCount(["cwnd", "q_cwnd", "tcpi_snd_cwnd", "client_cwnd"])).toBe(1);
+    expect(effectiveProjectedColumnCount(["rtt_var", "q_rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar"])).toBe(1);
+  });
 });

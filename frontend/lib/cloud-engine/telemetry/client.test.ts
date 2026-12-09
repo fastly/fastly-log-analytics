@@ -754,8 +754,41 @@ describe("readLogs request sharing", () => {
     expect(worker.jobs()).toHaveLength(3);
   });
 
-  it("coalesces coveringOk readIngestLifecycle calls onto wider in-flight and settled reads and slices convertedFiles", async () => {
+  it("does not coalesce readIngestLifecycle across mismatched minimumBilledDays or outputsFromMs", async () => {
     const { readIngestLifecycle } = await load();
+    const range = {
+      from: "2026-10-01T00:00:00.000Z",
+      to: "2026-10-31T00:00:00.000Z",
+    };
+    const identity = { user: "alice", role: "admin" };
+    const p1 = readIngestLifecycle(range, {
+      ...identity,
+      minimumBilledDays: 30,
+      outputsFromMs: Date.parse("2026-10-30T18:00:00.000Z"),
+    });
+    const p2 = readIngestLifecycle(range, {
+      ...identity,
+      minimumBilledDays: 7,
+      outputsFromMs: Date.parse("2026-10-30T18:00:00.000Z"),
+    });
+    const p3 = readIngestLifecycle(range, {
+      ...identity,
+      minimumBilledDays: 30,
+    });
+    const worker = MockWorker.instances[0];
+    expect(worker.jobs()).toHaveLength(3);
+    for (const job of worker.jobs()) {
+      worker.emit({
+        id: job.id,
+        type: "result",
+        result: { intervals: [], outputs: [], deletedParquetKeys: [], bytes: 0, complete: true, provenance: "cloud:ingest_files" },
+      });
+    }
+    await Promise.all([p1, p2, p3]);
+  });
+
+  it("readIngestConvertedFiles coalesces onto wider in-flight/settled reads, waits for concurrent storage_inventory, and uses half-open [from, to) slicing", async () => {
+    const { readIngestLifecycle, readIngestConvertedFiles, readLogs } = await load();
     const wide = {
       from: "2026-10-01T00:00:00.000Z",
       to: "2026-10-31T00:00:00.000Z",
@@ -776,6 +809,7 @@ describe("readLogs request sharing", () => {
       convertedFiles: [
         { timestamp: Date.parse("2026-10-10T00:00:00.000Z"), status: "converted" as const, raw_size: 100, rows: 5 },
         { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted" as const, raw_size: 200, rows: 10 },
+        { timestamp: Date.parse("2026-10-31T00:00:00.000Z"), status: "converted" as const, raw_size: 300, rows: 15 },
       ],
     };
 
@@ -784,28 +818,73 @@ describe("readLogs request sharing", () => {
       minimumBilledDays: 30,
       outputsFromMs: Date.parse("2026-10-30T18:00:00.000Z"),
     });
-    const pSub = readIngestLifecycle(sub, {
-      ...identity,
-      coveringOk: true,
-    } as never);
+    const pSub = readIngestConvertedFiles(sub, identity);
 
     const worker = MockWorker.instances[0];
     expect(worker.jobs()).toHaveLength(1);
     worker.emit({ id: worker.jobs()[0].id, type: "result", result: wideResult });
 
-    const [wideRes, subRes] = await Promise.all([pWide, pSub]);
-    expect((wideRes as { convertedFiles?: unknown[] }).convertedFiles).toHaveLength(2);
-    expect((subRes as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+    const [wideRes, subFiles] = await Promise.all([pWide, pSub]);
+    expect((wideRes as { convertedFiles?: unknown[] }).convertedFiles).toHaveLength(3);
+    expect(subFiles).toEqual([
       { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted", raw_size: 200, rows: 10 },
     ]);
 
-    const pSubSettled = await readIngestLifecycle(sub, {
-      ...identity,
-      coveringOk: true,
-    } as never);
+    const subHalfOpenSettled = await readIngestConvertedFiles(sub, identity);
     expect(worker.jobs()).toHaveLength(1);
-    expect((pSubSettled as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+    expect(subHalfOpenSettled).toEqual([
       { timestamp: Date.parse("2026-10-26T00:00:00.000Z"), status: "converted", raw_size: 200, rows: 10 },
+    ]);
+
+    // Cold concurrent wave: readIngestConvertedFiles waits for in-flight storage_inventory
+    // so storageBillingIntervals can register its 31d readIngestLifecycle first.
+    const nextRange = {
+      from: "2026-11-01T00:00:00.000Z",
+      to: "2026-12-01T00:00:00.000Z",
+    };
+    const nextSub = {
+      from: "2026-11-24T00:00:00.000Z",
+      to: "2026-12-01T00:00:00.000Z",
+    };
+    const invPromise = readLogs("storage_inventory", nextRange, identity);
+    const invJob = worker.jobs()[1];
+    const delayedLifecycle = invPromise.then(() =>
+      readIngestLifecycle(nextRange, {
+        ...identity,
+        minimumBilledDays: 30,
+        outputsFromMs: Date.parse("2026-11-30T23:55:00.000Z"),
+      }),
+    );
+    const racingConverted = readIngestConvertedFiles(nextSub, identity);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(worker.jobs()).toHaveLength(2);
+    worker.emit({
+      id: invJob.id,
+      type: "result",
+      result: { kind: "storage_inventory", rows: [], files: 0, totalRows: 0, truncated: false, liveTruncated: false, provenance: "ops_parquet", observedAt: Date.parse("2026-12-01T00:00:00.000Z"), range: nextRange },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(worker.jobs()).toHaveLength(3);
+    const lcJob = worker.jobs()[2];
+    worker.emit({
+      id: lcJob.id,
+      type: "result",
+      result: {
+        intervals: [],
+        outputs: [],
+        deletedParquetKeys: [],
+        bytes: 0,
+        complete: true,
+        provenance: "cloud:ingest_files" as const,
+        liveTruncated: false,
+        convertedFiles: [
+          { timestamp: Date.parse("2026-11-26T00:00:00.000Z"), status: "converted" as const, raw_size: 400, rows: 20 },
+        ],
+      },
+    });
+    await delayedLifecycle;
+    expect(await racingConverted).toEqual([
+      { timestamp: Date.parse("2026-11-26T00:00:00.000Z"), status: "converted", raw_size: 400, rows: 20 },
     ]);
   });
 });

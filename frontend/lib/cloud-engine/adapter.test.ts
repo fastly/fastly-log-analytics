@@ -1609,16 +1609,18 @@ describe("adapter.ts domain route dispatching", () => {
 
   it("short-circuits /api/network-health shielding_analysis before downloading Parquet files when edge_only or fields are missing", async () => {
     vi.mocked(ensureCloudRange).mockClear();
-    const edgeOnlyRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: true }),
-    }));
-    expect(edgeOnlyRes?.status).toBe(200);
-    expect(await edgeOnlyRes!.json()).toEqual({
-      available: true,
-      shielding_analysis: { has_data: false, edge_only: true, rows: [], total_routes: 0, truncated: false },
-    });
+    for (const endpoint of ["/api/network-health", "/api/network/bundle"]) {
+      const edgeOnlyRes = await handleCloudAnalyticalRequest(new Request(`http://localhost${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: true }),
+      }));
+      expect(edgeOnlyRes?.status).toBe(200);
+      expect(await edgeOnlyRes!.json()).toEqual({
+        available: true,
+        shielding_analysis: { has_data: false, edge_only: true, rows: [], total_routes: 0, truncated: false },
+      });
+    }
     expect(ensureCloudRange).not.toHaveBeenCalled();
 
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "pop", "ttfb"]));

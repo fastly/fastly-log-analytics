@@ -3033,7 +3033,7 @@ async function handleCloudRequestInner(
       assertAdapterEpoch(request, entryMetaEpoch);
       if (shortCircuit) return shortCircuit;
     }
-    if (localScan && path === "/api/network-health") {
+    if (localScan && (path === "/api/network-health" || path === "/api/network/bundle")) {
       const shortCircuit = await cloudNetworkShieldingPreflight(request);
       assertAdapterEpoch(request, entryMetaEpoch);
       if (shortCircuit) return shortCircuit;

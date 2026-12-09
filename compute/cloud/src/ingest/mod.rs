@@ -484,6 +484,7 @@ pub(crate) fn watermark_value(
     for field in [
         "raw_sources",
         "raw_scan",
+        "raw_scan_stop",
         "raw_scan_due",
         FLOOR_FIELD,
         RUM_STATS_FIELD,
