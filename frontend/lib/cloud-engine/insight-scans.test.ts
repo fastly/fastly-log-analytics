@@ -165,6 +165,31 @@ describe("local Parquet insight scans", () => {
       .toEqual({ reason: "source_coverage" });
   });
 
+  it("reports observed retry evidence as a lower bound when sampling is unknown", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "oretries"], false);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, oretries, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/example', range + 1, '${marker}' FROM range(5)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "warning",
+      summary: expect.stringContaining("observed"),
+      items: [{ label: "/example", current_val: 5, unit: "observed requests with retries" }],
+    });
+    expect(result.insights[0].not_evaluated).toBeUndefined();
+    expect(result.estimates?.lower_bound).toContain("origin_retries");
+  });
+
+  it("does not rule out retries from fewer than five observed requests when sampling is unknown", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "oretries"], false);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, oretries, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/example', 1, '${marker}' FROM range(4)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
+    expect(result.insights[0].items).toEqual([]);
+    expect(result.insights[0].not_evaluated).toEqual({ reason: "sampling" });
+  });
+
   it("checks raw window and baseline separately and accepts covered empty values", async () => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;

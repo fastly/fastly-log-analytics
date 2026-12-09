@@ -415,7 +415,7 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const wanted = (id: string) => (!samplingUnknownFor(id) || id === "impossible_distance")
+  const wanted = (id: string) => (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
     && !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
@@ -502,6 +502,14 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
+  } : card.id === "origin_retries" && windowSamplingUnknown && card.items.length > 0 ? {
+    ...card,
+    summary: "Origin retries were observed; counts are lower bounds because capture sampling is unknown.",
+    items: card.items.map((item) => ({
+      ...item,
+      current_val: Number(item.meta.samples),
+      unit: "observed requests with retries",
+    })),
   } : (samplingUnknownFor(card.id) || (card.id === "impossible_distance" && windowMin < 1))
     && (card.id !== "impossible_distance" || card.items.length === 0) ? {
     ...card,
@@ -524,6 +532,8 @@ export async function queryCloudInsights(
     .map((card) => ({ id: card.id, ...card.not_evaluated }));
   const observedDistance = (windowSamplingUnknown || windowMin < 1)
     && envelope.insights.some((card) => card.id === "impossible_distance" && card.items.length > 0);
+  const observedRetries = windowSamplingUnknown
+    && envelope.insights.some((card) => card.id === "origin_retries" && card.items.length > 0);
   return {
     ...envelope,
     window_total_requests: Math.round(envelope.window_total_requests),
@@ -531,13 +541,19 @@ export async function queryCloudInsights(
       _approx: true,
       _approx_note: "Request totals cover observed logs only; capture sampling is unknown.",
     } : {}),
-    ...(observedDistance ? {
+    ...(observedDistance || observedRetries ? {
       _approx: true,
-      _approx_note: "Impossible-distance findings and counts cover observed requests only.",
+      _approx_note: windowSamplingUnknown
+        ? "Findings and counts cover observed requests only; capture sampling is unknown."
+        : "Impossible-distance findings and counts cover observed requests only.",
       estimates: {
         approximate: envelope.estimates?.approximate ?? [],
         deferred: envelope.estimates?.deferred ?? [],
-        lower_bound: [...new Set([...(envelope.estimates?.lower_bound ?? []), "impossible_distance"])],
+        lower_bound: [...new Set([
+          ...(envelope.estimates?.lower_bound ?? []),
+          ...(observedDistance ? ["impossible_distance"] : []),
+          ...(observedRetries ? ["origin_retries"] : []),
+        ])],
       },
     } : {}),
     ...(summarized ? {

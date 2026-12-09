@@ -1388,7 +1388,7 @@ export async function handleInsights(
             const wCount = n(r, "oret_w_cnt");
             const avg = n(r, "oret_w_avg"), max = n(r, "oret_w_max");
             if (wCount >= 5) {
-              add(label, Math.round(avg * 100) / 100, 0, "avg retries", { max_retries: max, filters: { url: r.url } }, "warning");
+              add(label, Math.round(avg * 100) / 100, 0, "avg retries", { samples: wCount, max_retries: max, filters: { url: r.url } }, "warning");
             }
           } else if (d.id === "payload_compression_regression") {
             const wTotal = n(r, "pcr_w_total"), bTotal = n(r, "pcr_b_total");
