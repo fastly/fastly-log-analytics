@@ -130,6 +130,23 @@ def test_catalog_groups_and_duckdb_types_exclude_virtual_and_internal() -> None:
 SHIPPED_MAX_WIRE_SLOT = 76
 
 
+def test_shipped_wire_slot_identities_are_immutable() -> None:
+    shipped = tuple(
+        (
+            "timestamp ts_ms ip status elapsed cache resp_bytes host url method proto ua referer "
+            "req_bytes req_header_bytes resp_header_content_encoding ttl age hits digest pop backend "
+            "edge ttfb server_region is_ipv6 conn_requests tls country city region lat lon metro "
+            "asn tcp_rtt transport ploss rtt_min rtt_var retrans bw c_speed c_type delivery_rate "
+            "data_segs_out ja3 ja4 tls_ciphers_sha p_type p_desc waf waf_resp waf_ms waf_sig "
+            "waf_req_id q_rtt q_rtt_var q_lost q_cwnd ottfb ottlb oconnect_ms ost obytes oip "
+            "oretries rid prid io_input_bytes io_output_bytes io_input_format io_output_format "
+            "sample_prob trace_id span_id tls_cipher"
+        ).split()
+    )
+    actual = {f["wire_slot"]: f["id"] for f in catalog.LOG_FIELD_CATALOG if f["vcl"] is not None}
+    assert tuple(actual.get(slot) for slot in range(len(shipped))) == shipped
+
+
 def test_legacy_shipped_wire_slots_guards_tail_after_76() -> None:
     max_slot = max(int(f["wire_slot"]) for f in catalog.LOG_FIELD_CATALOG if f["vcl"] is not None)
     convert_rs = (ROOT / "compute" / "cloud" / "src" / "ingest" / "convert.rs").read_text(encoding="utf-8")
