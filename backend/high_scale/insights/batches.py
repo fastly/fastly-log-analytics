@@ -17,6 +17,7 @@ from typing import Any, Literal
 import orjson
 
 from backend.core.clickhouse.params import _parameter
+from backend.core.insight_definitions import insight_result_limit
 from backend.high_scale._common import visible_fact_clauses
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
 
@@ -861,7 +862,7 @@ def _extract_window_url(
     if "image_optimization_opportunities" in active:
         out["image_optimization_opportunities"] = sorted(img, key=lambda x: x[2], reverse=True)[:15]
     if "origin_retries" in active:
-        out["origin_retries"] = sorted(ret, key=lambda x: x[2], reverse=True)[:10]
+        out["origin_retries"] = sorted(ret, key=lambda x: (-x[2], x[0]))[: insight_result_limit("origin_retries")]
     return out
 
 

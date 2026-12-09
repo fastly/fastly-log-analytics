@@ -448,6 +448,7 @@
     {
       "id": "origin_retries",
       "cloud_rollup": {"raw_only": true, "window_only": true, "extra_fields": ["url"]},
+      "result_limit": 10,
       "category": "origin",
       "title": "Origin Retries Elevated",
       "description": "URLs experiencing frequent retries when fetching from origin, indicating backend instability",

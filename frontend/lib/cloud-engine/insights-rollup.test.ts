@@ -2298,6 +2298,42 @@ const defaultCtx = {
     expect(items).toMatchObject([{ label: "/a", current_val: 2 }]);
   });
 
+  it("orders and limits retry findings by their two-decimal average with deterministic ties", async () => {
+    const urlAggregateRows = Array.from({ length: 17 }, (_, i) => ({
+      url: `/a${String(16 - i).padStart(2, "0")}`,
+      oret_w_cnt: 8,
+      oret_w_avg: 2.344,
+      oret_w_max: 3,
+    }));
+    const env = await handleInsights(req, { ...defaultCtx, urlAggregateRows });
+    const items = env.insights.find((card) => card.id === "origin_retries")!.items;
+    expect(items.map((item) => item.label)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `/a${String(i).padStart(2, "0")}`),
+    );
+    expect(items.map((item) => item.current_val)).toEqual(Array(10).fill(2.34));
+  });
+
+  it("retains two decimal places for a fractional retry average", async () => {
+    const env = await handleInsights(req, {
+      ...defaultCtx,
+      urlAggregateRows: [{ url: "/fractional", oret_w_cnt: 8, oret_w_avg: 1.125, oret_w_max: 2 }],
+    });
+    expect(env.insights.find((card) => card.id === "origin_retries")?.items)
+      .toMatchObject([{ label: "/fractional", current_val: 1.12 }]);
+  });
+
+  it("breaks rounded retry ties in Unicode code-point order", async () => {
+    const env = await handleInsights(req, {
+      ...defaultCtx,
+      urlAggregateRows: [
+        { url: "/😀", oret_w_cnt: 8, oret_w_avg: 2.344, oret_w_max: 3 },
+        { url: "/\ue000", oret_w_cnt: 8, oret_w_avg: 2.341, oret_w_max: 3 },
+      ],
+    });
+    expect(env.insights.find((card) => card.id === "origin_retries")?.items.map((item) => item.label))
+      .toEqual(["/\ue000", "/😀"]);
+  });
+
   it("region_latency", async () => {
     const trigger = { dimension: "server_region", server_region: "US", w_lat_total: 5, b_lat_total: 20, w_p95: 1000, b_p95: 400 };
     const noFloor = { dimension: "server_region", server_region: "EU", w_lat_total: 5, b_lat_total: 20, w_p95: 500, b_p95: 400 };

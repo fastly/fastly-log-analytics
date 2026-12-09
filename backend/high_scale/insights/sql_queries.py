@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+from backend.core.insight_definitions import insight_result_limit
 from backend.high_scale._common import clickhouse_string_literal, pk_range_or_expr, visible_fact_clauses
 from backend.high_scale.sampling import clickhouse_sample_weight_sql, weight_clickhouse_counts
 from backend.repositories.insights.shaping import NEW_PROBES
@@ -684,8 +685,8 @@ DETECTIONS: dict[str, Detection] = {
             "url, count() AS requests, round(avg(oretries), 2) AS avg_retries, max(oretries) AS max_retries",
             "url",
             having="requests >= 5",
-            order_by="avg_retries DESC",
-            limit=10,
+            order_by="avg_retries DESC, coalesce(url, '') ASC",
+            limit=insight_result_limit("origin_retries"),
         ),
         row_filter="oretries > 0",
         window_only=True,

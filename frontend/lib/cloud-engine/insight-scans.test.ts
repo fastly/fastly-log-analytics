@@ -180,6 +180,18 @@ describe("local Parquet insight scans", () => {
     expect(result.estimates?.lower_bound).toContain("origin_retries");
   });
 
+  it("limits and rounds certified raw retry findings consistently", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, oretries, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/a' || lpad(CAST(g.range AS VARCHAR), 2, '0'),
+        CASE WHEN r.range = 0 THEN 2 ELSE 1 END, 1, '${marker}'
+      FROM range(17) g CROSS JOIN range(8) r`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
+    expect(result.insights[0].items.map((item) => [item.label, item.current_val]))
+      .toEqual(Array.from({ length: 10 }, (_, i) => [`/a${String(i).padStart(2, "0")}`, 1.12]));
+  });
+
   it("does not rule out retries from fewer than five observed requests when sampling is unknown", async () => {
     const current = endMs - 1800_000;
     const marker = sourceMarker(["timestamp", "url", "oretries"], false);

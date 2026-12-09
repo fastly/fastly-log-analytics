@@ -3532,6 +3532,7 @@
           "url"
         ]
       },
+      "result_limit": 10,
       "category": "origin",
       "title": "Origin Retries Elevated",
       "description": "URLs experiencing frequent retries when fetching from origin, indicating backend instability",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from backend.core.insight_definitions import insight_result_limit
 from backend.core.metric_expressions import coalesce
 from backend.repositories.insights import InsightCategory, InsightDefinition
 from backend.repositories.insights.definitions.sql_coalesced import (
@@ -119,12 +120,12 @@ ORIGIN_ERROR_RATE = """
           AND (t.w_5xx * 100.0 / NULLIF(t.w_total, 0)) > (t.b_5xx * 100.0 / NULLIF(t.b_total, 0)) * 2
     """
 
-ORIGIN_RETRIES = """
-        SELECT {url_col}, COUNT(*) AS requests, ROUND(AVG("oretries"), 2) AS avg_retries, MAX("oretries") AS max_retries
-        FROM {table_name}
+ORIGIN_RETRIES = f"""
+        SELECT {{url_col}}, COUNT(*) AS requests, ROUND_EVEN(AVG("oretries"), 2) AS avg_retries, MAX("oretries") AS max_retries
+        FROM {{table_name}}
         WHERE timestamp >= CAST(? AS TIMESTAMPTZ) AND "oretries" > 0
-        GROUP BY {url_col} HAVING requests >= 5
-        ORDER BY avg_retries DESC LIMIT 10
+        GROUP BY {{url_col}} HAVING requests >= 5
+        ORDER BY avg_retries DESC, COALESCE({{url_col}}, '') ASC LIMIT {insight_result_limit("origin_retries")}
     """
 
 ORIGIN_IP_FAILURE = """

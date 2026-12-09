@@ -26,3 +26,11 @@ def _i(
 
 
 INSIGHT_DEFINITIONS: list[dict[str, Any]] = CATALOGS["insight_definitions"]
+
+
+def insight_result_limit(insight_id: str) -> int:
+    definition = next(item for item in INSIGHT_DEFINITIONS if item["id"] == insight_id)
+    limit = definition["result_limit"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"{insight_id}: result_limit must be a positive integer")
+    return limit

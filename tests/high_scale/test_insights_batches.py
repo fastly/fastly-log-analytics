@@ -515,6 +515,23 @@ def test_single_enabled_member_falls_back_to_standalone_query(monkeypatch: pytes
     assert "batch_geo" not in queries and "SELECT 'batch_geo' AS _q" not in all_sql
 
 
+def test_origin_retries_batch_orders_equal_averages_by_url_before_limit() -> None:
+    rows = [{"url": f"/a{i:02}", "ret_cnt": 8, "ret_avg": 2.34, "ret_max": 3} for i in reversed(range(17))]
+    rows.append({"url": "/excluded", "ret_cnt": 4, "ret_avg": 9.0, "ret_max": 9})
+    result = batches._extract_window_url(rows, {"origin_retries"}, window_hours=1, baseline_hours=1)
+    assert result["origin_retries"] == [(f"/a{i:02}", 8, 2.34, 3) for i in range(10)]
+
+
+def test_origin_retries_standalone_sql_uses_the_catalog_limit_and_tie_break() -> None:
+    from backend.core.insight_definitions import INSIGHT_DEFINITIONS
+
+    definition = next(item for item in INSIGHT_DEFINITIONS if item["id"] == "origin_retries")
+    sql = sql_queries.DETECTIONS["origin_retries"].sql
+    assert definition["result_limit"] == 10
+    assert f"LIMIT {definition['result_limit']}" in sql
+    assert "ORDER BY avg_retries DESC, coalesce(url, '') ASC" in sql
+
+
 def test_remaining_batches_extract_and_shape_cards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda _sid, _asns: {7922: "Comcast"})
     rows: dict[str, list[dict[str, Any]]] = {

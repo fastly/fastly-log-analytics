@@ -50,6 +50,7 @@ export interface InsightDefinitionMeta {
   required_fields: string[];
   required_any_fields?: string[];
   required_groups: string[];
+  result_limit?: number;
 }
 
 /** Complete catalog of anomaly insight detectors shared with the backend. */
@@ -1328,9 +1329,16 @@ export async function handleInsights(
 
     const items: InsightItem[] = [];
     const add = (label: string, current: number, baseline: number, unit: string,
-      meta: Record<string, unknown>, severity: InsightItem["severity"] = "warning", itemBaselineLabel?: string) => {
+      meta: Record<string, unknown>, severity: InsightItem["severity"] = "warning", itemBaselineLabel?: string,
+      precision = 1) => {
       const effectiveLabel = itemBaselineLabel ?? baselineLabel;
-      items.push({ label, current_val: Math.round(current * 10) / 10,
+      const factor = 10 ** precision;
+      const scaledCurrent = current * factor;
+      const floor = Math.floor(scaledCurrent);
+      const rounded = precision === 2 && scaledCurrent - floor === 0.5
+        ? floor + (floor % 2)
+        : Math.round(scaledCurrent);
+      items.push({ label, current_val: rounded / factor,
         baseline_val: Math.round(baseline * 10) / 10,
         ...(effectiveLabel ? { baseline_label: effectiveLabel } : {}), unit, meta, severity });
     };
@@ -1388,7 +1396,7 @@ export async function handleInsights(
             const wCount = n(r, "oret_w_cnt");
             const avg = n(r, "oret_w_avg"), max = n(r, "oret_w_max");
             if (wCount >= 5) {
-              add(label, Math.round(avg * 100) / 100, 0, "avg retries", { samples: wCount, max_retries: max, filters: { url: r.url } }, "warning");
+              add(String(r.url || "(unknown)"), avg, 0, "avg retries", { samples: wCount, max_retries: max, filters: { url: r.url } }, "warning", undefined, 2);
             }
           } else if (d.id === "payload_compression_regression") {
             const wTotal = n(r, "pcr_w_total"), bTotal = n(r, "pcr_b_total");
@@ -1953,10 +1961,22 @@ export async function handleInsights(
       default:
         throw new Error(`Cloud detector ${d.id} is advertised without an implementation`);
     }
-    if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "residential_fingerprint_dispersion", "session_harvesting"].includes(d.id)) {
+    if (d.id === "origin_retries") {
+      items.sort((a, b) => {
+        const diff = b.current_val - a.current_val;
+        if (diff) return diff;
+        const url = (item: InsightItem) => String((item.meta.filters as { url?: unknown })?.url ?? "");
+        const left = Array.from(url(a), (char) => char.codePointAt(0)!);
+        const right = Array.from(url(b), (char) => char.codePointAt(0)!);
+        for (let i = 0; i < Math.min(left.length, right.length); i++) {
+          if (left[i] !== right[i]) return left[i] - right[i];
+        }
+        return left.length - right.length;
+      });
+    } else if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "residential_fingerprint_dispersion", "session_harvesting"].includes(d.id)) {
       items.sort((a, b) => Math.abs(b.current_val - b.baseline_val) - Math.abs(a.current_val - a.baseline_val));
     }
-    const findings = items.slice(0, 15);
+    const findings = items.slice(0, d.result_limit ?? 15);
     for (const item of findings) {
       const filters = item.meta.filters as Record<string, unknown> | undefined;
       const params = new URLSearchParams({ service: serviceId, start: windowStart, end: windowEnd });
