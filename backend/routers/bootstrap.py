@@ -18,6 +18,7 @@ from backend.models.common import (
     DEFAULT_ERROR_RESPONSES,
     BootstrapResponse,
     ClearSqliteResponse,
+    LogFieldInsightDefinition,
     LogFieldsCatalogResponse,
     RecentSqliteResponse,
     SchemaResponse,
@@ -865,7 +866,10 @@ def _compute_log_fields_catalog(service_id: str | None) -> dict:
     return {
         "groups": fr.get_groups_for_api(),
         "fields": fields,
-        "insights": fr.INSIGHT_DEFINITIONS,
+        "insights": [
+            LogFieldInsightDefinition.model_validate(definition).model_dump(exclude_unset=True)
+            for definition in fr.INSIGHT_DEFINITIONS
+        ],
         "presets": {
             name: {
                 "label": p["label"],

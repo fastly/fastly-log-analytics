@@ -7,7 +7,7 @@ import { resetBotSourceCacheForTests } from "./bots/classify";
 import { resetCloudMetadataCache } from "./metadata-cache";
 import { DashboardDuckDBClient } from "./dashboard/client";
 import { searchFieldValues } from "./dashboard/engine";
-import { fixtureSource, manifestEntry, parquetFixture } from "./dashboard/test-fixtures";
+import { fixtureSource, fixtureSourceMarker, manifestEntry, parquetFixture } from "./dashboard/test-fixtures";
 
 afterEach(() => {
   resetAsnNamesForTest();
@@ -60,6 +60,7 @@ describe("Cloud field-search wire", () => {
       { name: "timestamp", type: "TIMESTAMP", data: [new Date(from), new Date(from)] },
       { name: "tenant", type: "STRING", data: ["alpha", "other"] },
       { name: "plan", type: "DOUBLE", data: [2, 3] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(2).fill(fixtureSourceMarker(["timestamp", "tenant", "plan"])) },
     ] });
     const source = fixtureSource([{
       files: [manifestEntry(key, from, to, 2)], next_cursor: null, complete: true,
@@ -104,6 +105,7 @@ describe("Cloud field-search wire", () => {
         ],
       },
       { name: "asn", type: "INT64", data: [BigInt(15169), BigInt(15169), BigInt(7922), BigInt(64500)] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(4).fill(fixtureSourceMarker(["timestamp", "asn"])) },
     ] });
     const source = fixtureSource([{
       files: [manifestEntry(key, from, to, 4)],
@@ -171,6 +173,7 @@ describe("Cloud field-search wire", () => {
       },
       { name: "country", type: "STRING", data: ["DE", "US", "DE"] },
       { name: "pop", type: "STRING", data: ["DEN", "JFK", "DEN"] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(3).fill(fixtureSourceMarker(["timestamp", "country", "pop"])) },
     ] });
     const source = fixtureSource([{
       files: [manifestEntry(key, from, to, 3)],
@@ -233,6 +236,7 @@ describe("Cloud field-search wire", () => {
       },
       { name: "waf_sig", type: "STRING", data: ["SQLI, XSS", "SQLI", ""] },
       { name: "edge_score_reason", type: "STRING", data: ["cookie-missing, rare-transition", "cookie-missing", ""] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(3).fill(fixtureSourceMarker(["timestamp", "ua", "waf_sig", "edge_score_reason"])) },
     ] });
     const source = fixtureSource([{
       files: [manifestEntry(key, from, to, 3)],

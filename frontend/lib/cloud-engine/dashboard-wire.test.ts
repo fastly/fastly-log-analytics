@@ -8,7 +8,7 @@ import { ensureCloudRange } from "./range-loader";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { runDashboard, type DashboardResult } from "./dashboard/engine";
 import { fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
-import { fixtureSource, manifestEntry } from "./dashboard/test-fixtures";
+import { fixtureSource, fixtureSourceMarker, manifestEntry } from "./dashboard/test-fixtures";
 import { resetCloudMetadataCache } from "./metadata-cache";
 
 vi.mock("./dashboard/client", async (importOriginal) => ({
@@ -297,6 +297,7 @@ describe("Cloud dashboard response contract", () => {
       { name: "cache", type: "STRING", data: ["HIT", "MISS", "HIT"] },
       { name: "country", type: "STRING", data: ["US", "US", "DE"] },
       { name: "lt_run_id", type: "STRING", data: ["run-1", "run-1", null] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(3).fill(fixtureSourceMarker(["timestamp", "status", "cache", "country", "lt_run_id"])) },
     ] });
     const pages = [{
       files: [{ ...manifestEntry(key, start, "2026-10-29T10:01:00Z", 3), size: bytes.byteLength }],

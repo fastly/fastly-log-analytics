@@ -116,7 +116,10 @@ describe("answerFromRollup", () => {
       ]),
       rollup: { data_from: new Date(T0).toISOString(), data_through: new Date(T1).toISOString() },
     });
-    expect(answer).not.toHaveProperty("unevaluated_detectors");
+    expect(answer).toHaveProperty("unevaluated_detectors", [
+      { id: "botnet_grouping", reason: "summary_schema" },
+      { id: "shield_path_degradation", reason: "summary_schema" },
+    ]);
   });
 
   it("leaves paths summaries don't answer to the raw scan", async () => {

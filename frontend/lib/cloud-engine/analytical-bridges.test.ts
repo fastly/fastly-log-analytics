@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getDuckDBEngine } from "./dashboard/test-fixtures";
+import { fixtureSourceMarker, getDuckDBEngine } from "./dashboard/test-fixtures";
 
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["timestamp", "url", "ip", "status", "cache"]),
@@ -16,12 +16,13 @@ beforeEach(async () => { await engine.reset(); });
 describe("Cloud analytical wire bridges", () => {
   it("uses actual request aggregates and reports unimplemented detectors instead of clean cards", async () => {
     const endMs = Date.parse(end);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache)
+    const marker = fixtureSourceMarker(["timestamp", "url", "ip", "status", "cache"]);
+    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
       SELECT 'baseline', epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000},
-        '/login', '192.0.2.1', 200, 'HIT' FROM range(100)`);
-    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache)
+        '/login', '192.0.2.1', 200, 'HIT', '${marker}' FROM range(100)`);
+    await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
       SELECT 'current', epoch_ms(${endMs - 1800000}), ${endMs - 1800000},
-        '/login', '192.0.2.1', 401, 'MISS' FROM range(30)`);
+        '/login', '192.0.2.1', 401, 'MISS', '${marker}' FROM range(30)`);
     const body = { window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
     const options = { signal, maskIps: false, filters: [] };
     const result = await queryCloudInsights(body, options);

@@ -188,6 +188,7 @@ const PAGES: Record<string, Page> = {
     spec: INSIGHTS_SUMMARY_SPEC,
     fixtures: ["network", "dashboard", "origin"],
     answers: [insights],
+    elsewhere: ["group ins_source"],
     fixtureInert: [
       "auth_attempts",
       "auth_path_sketch",
@@ -290,6 +291,33 @@ it("projects the origin timing needed for performance scatter", async () => {
   expect([...(NETWORK_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(
     ["asn", "city", "country", "metro", "pop", "proto"],
   );
+});
+
+it("projects source coverage from its layout row group", async () => {
+  const fixture = FIXTURES.network;
+  const original = fixture.files("hour")[0];
+  const bytes = await withSummaryLayout(await editSummaryRows(fixture.buffers[original.key], (rows) => [
+    ...rows,
+    { ...rows[0], bundle: "dim_totals", field: "status", value: "ins_source", truncated: false },
+  ]));
+  const buffers = { [original.key]: bytes };
+  const source = projectingSource(fixtureSource([], buffers), buffers);
+  const file = { ...original, size: bytes.byteLength };
+  const result = await readSummaryProjection(source, file, INSIGHTS_SUMMARY_SPEC);
+  const decoded = (await decodeRollup(result.parts, 300_000, INSIGHTS_SUMMARY_SPEC))!;
+  expect(decoded.present!.has("ins_source/status")).toBe(true);
+
+  const reduced = defineSummarySpec({
+    groups: [...INSIGHTS_SUMMARY_SPEC.groups].filter((group) => group !== "ins_source"),
+    columns: [...INSIGHTS_SUMMARY_SPEC.columns],
+    only: Object.fromEntries([...INSIGHTS_SUMMARY_SPEC.only].map(([column, groups]) => [column, [...groups]])),
+    ...(INSIGHTS_SUMMARY_SPEC.fields
+      ? { fields: Object.fromEntries([...INSIGHTS_SUMMARY_SPEC.fields].map(([group, fields]) => [group, [...fields]])) }
+      : {}),
+  });
+  const reducedResult = await readSummaryProjection(source, file, reduced);
+  const reducedRollup = (await decodeRollup(reducedResult.parts, 300_000, reduced))!;
+  expect(() => reducedRollup.present!.has("ins_source/status")).toThrow(/ins_source/);
 });
 
 describe.each(Object.entries(PAGES))("%s from projected summaries", (_name, page) => {

@@ -1043,7 +1043,10 @@ describe("Cross-edition OpenAPI 3.1 contract parity (Cloud Edition)", () => {
     const wafEnabledCard = wafEnabledAvail.insights.find((i) => i.id === "waf_signal_spikes");
     expect(wafEnabledCard?.available).toBe(true);
 
-    const avail = handleInsightAvailability("svc-1", ["waf", "waf_sig", "timestamp"]);
+    expect(handleInsightAvailability("svc-1", ["waf_sig", "timestamp"]).insights
+      .find((i) => i.id === "waf_signal_spikes")?.available).toBe(true);
+
+    const avail = handleInsightAvailability("svc-1", ["waf", "timestamp"]);
     const wafCard = avail.insights.find((i) => i.id === "waf_signal_spikes");
     expect(wafCard?.available).toBe(false);
     expect(wafCard?.reason).toBe("missing_fields");
