@@ -174,7 +174,7 @@ describe("local Parquet insight scans", () => {
     expect(result.insights[0]).toMatchObject({
       severity: "warning",
       summary: expect.stringContaining("observed"),
-      items: [{ label: "/example", current_val: 5, unit: "observed requests with retries" }],
+      items: [{ label: "/example", current_val: 5, baseline_val: null, unit: "observed requests with retries" }],
     });
     expect(result.insights[0].not_evaluated).toBeUndefined();
     expect(result.estimates?.lower_bound).toContain("origin_retries");
@@ -190,6 +190,7 @@ describe("local Parquet insight scans", () => {
     const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
     expect(result.insights[0].items.map((item) => [item.label, item.current_val]))
       .toEqual(Array.from({ length: 10 }, (_, i) => [`/a${String(i).padStart(2, "0")}`, 1.12]));
+    expect(result.insights[0].items.map((item) => item.baseline_val)).toEqual(Array(10).fill(null));
   });
 
   it("does not rule out retries from fewer than five observed requests when sampling is unknown", async () => {

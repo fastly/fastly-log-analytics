@@ -390,7 +390,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
     expect(ids).toEqual(expect.arrayContaining(["city_surges", "new_country_traffic", "asn_concentration", "cache_hit_cliff"]));
-    const strip = (items: { baseline_val: number; baseline_label?: string }[], dropBaseline: boolean) =>
+    const strip = (items: { baseline_val: number | null; baseline_label?: string }[], dropBaseline: boolean) =>
       items.map(({ baseline_label: _, baseline_val, ...rest }) => (dropBaseline ? rest : { ...rest, baseline_val }));
     for (const card of rolled.insights) {
       const rawCard = raw.insights.find((c) => c.id === card.id)!;
@@ -898,7 +898,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       expect(rolled!.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
       expect(rolled!.unsupported_detectors).toEqual(raw.unsupported_detectors);
 
-      const strip = (items: { baseline_val: number; baseline_label?: string }[], dropBaseline: boolean) =>
+      const strip = (items: { baseline_val: number | null; baseline_label?: string }[], dropBaseline: boolean) =>
         items.map(({ baseline_label: _, baseline_val, ...rest }) => (dropBaseline ? rest : { ...rest, baseline_val }));
       for (const card of rolled!.insights) {
         const rawCard = raw.insights.find((c) => c.id === card.id)!;

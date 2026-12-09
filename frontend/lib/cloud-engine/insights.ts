@@ -1045,7 +1045,7 @@ export function threshold_checks(params: {
 export interface InsightItem {
   label: string;
   current_val: number;
-  baseline_val: number;
+  baseline_val: number | null;
   /** Set when the baseline is estimated (`≈`) or a lower bound (`≥`). */
   baseline_label?: string;
   unit: string;
@@ -1329,7 +1329,7 @@ export async function handleInsights(
       : source?.approximate.has(d.id) ? "≈ baseline" : undefined;
 
     const items: InsightItem[] = [];
-    const add = (label: string, current: number, baseline: number, unit: string,
+    const add = (label: string, current: number, baseline: number | null, unit: string,
       meta: Record<string, unknown>, severity: InsightItem["severity"] = "warning", itemBaselineLabel?: string,
       precision = 1) => {
       const effectiveLabel = itemBaselineLabel ?? baselineLabel;
@@ -1340,8 +1340,8 @@ export async function handleInsights(
         ? floor + (floor % 2)
         : Math.round(scaledCurrent);
       items.push({ label, current_val: rounded / factor,
-        baseline_val: Math.round(baseline * 10) / 10,
-        ...(effectiveLabel ? { baseline_label: effectiveLabel } : {}), unit, meta, severity });
+        baseline_val: baseline === null ? null : Math.round(baseline * 10) / 10,
+        ...(baseline !== null && effectiveLabel ? { baseline_label: effectiveLabel } : {}), unit, meta, severity });
     };
     const scan = (rows: Record<string, unknown>[] | undefined) => {
       if (!rows) throw new Error("Missing local aggregate input");
@@ -1397,7 +1397,7 @@ export async function handleInsights(
             const wCount = n(r, "oret_w_cnt");
             const avg = n(r, "oret_w_avg"), max = n(r, "oret_w_max");
             if (wCount >= 5) {
-              add(String(r.url || "(unknown)"), avg, 0, "avg retries", { samples: wCount, max_retries: max, filters: { url: r.url } }, "warning", undefined, 2);
+              add(String(r.url || "(unknown)"), avg, null, "avg retries", { samples: wCount, max_retries: max, filters: { url: r.url } }, "warning", undefined, 2);
             }
           } else if (d.id === "payload_compression_regression") {
             const wTotal = n(r, "pcr_w_total"), bTotal = n(r, "pcr_b_total");
@@ -1978,7 +1978,7 @@ export async function handleInsights(
         return Number(isNull(a)) - Number(isNull(b));
       });
     } else if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "residential_fingerprint_dispersion", "session_harvesting"].includes(d.id)) {
-      items.sort((a, b) => Math.abs(b.current_val - b.baseline_val) - Math.abs(a.current_val - a.baseline_val));
+      items.sort((a, b) => Math.abs(b.current_val - (b.baseline_val ?? 0)) - Math.abs(a.current_val - (a.baseline_val ?? 0)));
     }
     const findings = items.slice(0, d.result_limit ?? 15);
     for (const item of findings) {
