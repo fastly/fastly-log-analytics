@@ -1784,21 +1784,21 @@ describe("projected dashboard summaries", () => {
     return read.parts;
   };
 
-  it("decodes every summary from its projection as from the whole file, today's layout or the announced one", async () => {
-    for (const layout of [false, true]) {
-      for (const file of SUMMARIES) {
-        const bytes = layout ? await withSummaryLayout(BUFFERS[file.key]) : BUFFERS[file.key];
-        const whole = await decodeSummary(bytes, 0, 4e12);
-        expect(whole?.ipSketch, file.key).toBeTruthy();
-        expect(await decodeSummary(await projected(file, bytes), 0, 4e12), file.key).toEqual(whole);
-        const sliced = await decodeSummary(bytes, 0, 4e12, [], { slices: true });
-        expect(sliced?.slices?.get("status")?.values.size, file.key).toBeGreaterThan(1);
-        expect(
-          await decodeSummary(await projected(file, bytes, DASHBOARD_FILTERED_SUMMARY_SPEC), 0, 4e12, [], { slices: true }),
-          file.key,
-        ).toEqual(sliced);
-      }
-    }
+  it.each(SUMMARIES.flatMap((file) => [false, true].map((layout) => ({
+    file,
+    layout,
+    name: `${file.key} (${layout ? "announced" : "current"} layout)`,
+  }))))("decodes $name from its projection as from the whole file", async ({ file, layout }) => {
+    const bytes = layout ? await withSummaryLayout(BUFFERS[file.key]) : BUFFERS[file.key];
+    const whole = await decodeSummary(bytes, 0, 4e12);
+    expect(whole?.ipSketch, file.key).toBeTruthy();
+    expect(await decodeSummary(await projected(file, bytes), 0, 4e12), file.key).toEqual(whole);
+    const sliced = await decodeSummary(bytes, 0, 4e12, [], { slices: true });
+    expect(sliced?.slices?.get("status")?.values.size, file.key).toBeGreaterThan(1);
+    expect(
+      await decodeSummary(await projected(file, bytes, DASHBOARD_FILTERED_SUMMARY_SPEC), 0, 4e12, [], { slices: true }),
+      file.key,
+    ).toEqual(sliced);
   });
 
   it("needs every group and column of its spec", async () => {

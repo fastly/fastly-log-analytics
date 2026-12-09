@@ -1656,6 +1656,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoring_schema_hash_is_stable_across_type_aliases() {
+        let fields = crate::admin::scoring::scoring_custom_fields();
+        let mut committed = fields.clone();
+        for field in &mut committed {
+            field["committed"] = Value::Bool(true);
+        }
+        let mut sql_only = committed.clone();
+        for field in &mut sql_only {
+            field.as_object_mut().unwrap().remove("duckdb_type");
+        }
+        let schema = |custom_fields| {
+            RequestSchema::for_fields(&serde_json::json!({
+                "groups": ["A", "C"],
+                "custom_fields": custom_fields,
+            }))
+        };
+        let original = schema(fields);
+        assert_eq!(original.hash(), "b70dc4ba3f003e52");
+        assert_eq!(schema(committed).hash(), original.hash());
+        assert_eq!(schema(sql_only).hash(), original.hash());
+    }
+
+    #[test]
     fn positional_source_marker_survives_conversion_without_shifting_custom_fields() {
         let schema = RequestSchema::for_fields(&serde_json::json!({
             "custom_fields": [{"name": "edge_sid", "duckdb_type": "VARCHAR", "enabled": true}]
