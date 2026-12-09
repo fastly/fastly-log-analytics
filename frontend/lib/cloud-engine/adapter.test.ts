@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 import { handleCloudAnalyticalRequest, resetCloudPlatformBundleCache } from "./adapter";
 import popLocations from "../../../catalog_data/pop_locations.json";
 import { ORIGIN_SCAN_COLUMNS, setOriginSqlExecutor } from "./origin";
@@ -23,7 +25,7 @@ import { networkFromRollup } from "./network-rollup";
 import { originFromRollup } from "./origin-rollup";
 import { performanceFromRollup } from "./performance-rollup";
 import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollup";
-import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
+import { INSIGHTS_RESIDUAL, POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { securityFromRollup } from "./security-rollup";
 import { mergeRollups } from "./dashboard/rollup-query";
 import { resetCloudMetadataCache } from "./metadata-cache";
@@ -2426,12 +2428,28 @@ describe("adapter.ts domain route dispatching", () => {
       method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1" },
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {}, end_time: iso(end), detectors }),
     }));
-    const withIp = mergeRollups([]);
-    withIp.present = new Set([
-      "ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status",
-      POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE,
-    ]);
-    withIp.groups = new Map([["ins_ip", new Map([["ip", new Map()]])]]);
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    for (const field of ["ip", "url", "status", "sample_prob"] as const) {
+      const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
+      bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    }
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const residual = INSIGHTS_RESIDUAL.accumulate(end - 192 * hour, end - 24 * hour);
+    const bytes = (value: string) => Uint8Array.from(new TextEncoder().encode(value));
+    await residual.add(parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(end - 48 * hour)] },
+        { name: "ip", type: "STRING", data: [bytes("192.0.2.1")] },
+        { name: "url", type: "STRING", data: [bytes("/login")] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [bytes(marker)] },
+      ],
+    }));
+    const withIp = residual.finish();
+    expect(withIp.present?.has(POSITIVE_STATUS_COVERAGE)).toBe(true);
+    expect(withIp.present?.has(UNSAMPLED_INSIGHT_COVERAGE)).toBe(true);
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
       rollup: withIp, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
@@ -2442,7 +2460,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect((await res!.json() as { deferred_detectors?: string[] }).deferred_detectors).toEqual([]);
 
     vi.mocked(ensureCloudRange).mockClear();
-    const uncertified = { ...withIp, present: new Set([...withIp.present].filter((value) => value !== POSITIVE_STATUS_COVERAGE)) };
+    const uncertified = { ...withIp, present: new Set([...withIp.present!].filter((value) => value !== POSITIVE_STATUS_COVERAGE)) };
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
       rollup: uncertified, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
     });

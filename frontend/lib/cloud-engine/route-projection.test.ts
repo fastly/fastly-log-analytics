@@ -33,7 +33,7 @@ const statusMarker = `${Array.from(statusMarkerBits, (byte) => byte.toString(16)
 const DATA: Record<string, string> = {
   cache: cycle(["HIT", "MISS", "PASS", "HIT-CLUSTER", "MISS"]),
   cache_status: cycle([null, "", "hit", null]),
-  status: cycle([200, 304, 404, 503, 200]),
+  status: `CASE WHEN i % 3 = 1 THEN NULL ELSE ${cycle([200, 304, 404, 503, 200])} END`,
   _fla_source_fields_v1: cycle([statusMarker, "00:", null]),
   ost: cycle([200, 500, null, 404, 503, 200]),
   oip: "'10.0.0.' || (i % 5)::VARCHAR",
