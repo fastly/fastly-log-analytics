@@ -991,6 +991,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   const insIpCa = rollupGroup(rollup, "ins_ip", "ip_ca");
   const insIpSh = rollupGroup(rollup, "ins_ip", "ip_sh");
   const seenLsIps = new Set<string>();
+  let lowAndSlowAmbiguous = false;
   const ip: Row[] = (rows.ip ?? []).map((row) => {
     const key = row.ip == null ? null : String(row.ip);
     if (key != null) seenLsIps.add(key);
@@ -998,6 +999,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     const lsAgg = key == null ? undefined : insIpLs?.get(key);
     const lsHist = lsAgg ? (lsAgg.hists.elapsed ?? (lsAgg.elapsedHist ? Histogram.fromBytes(lsAgg.elapsedHist) : null)) : null;
     const wLsHits = Number(row.ls_hits ?? 0);
+    if (wLsHits > 0 && (lsAgg?.requests ?? 0) > 0) lowAndSlowAmbiguous = true;
     const lsMin = Math.min(
       wLsHits > 0 && row.ls_min_sec != null ? Number(row.ls_min_sec) : Infinity,
       lsHist && lsHist.count() > 0 ? lsHist.min : Infinity,
@@ -1161,6 +1163,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   })();
 
   const deferred = new Set(insightsDeferredDetectors(rollup, "baseline", fingerprint));
+  if (lowAndSlowAmbiguous) deferred.add("low_and_slow");
   const notEvaluated = insightsSchemaUnevaluatedDetectors(rollup, fingerprint);
   const skipped = new Set([...deferred, ...notEvaluated]);
   const approximate = new Set(ALWAYS_APPROXIMATE);

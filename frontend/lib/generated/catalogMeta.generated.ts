@@ -35,6 +35,9 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
     "all": [
       "ins_ip/ip_ls"
     ],
+    "uncut": [
+      "ins_ip/ip_ls"
+    ],
     "initially_deferred": true,
     "required_fields": [
       "ip",

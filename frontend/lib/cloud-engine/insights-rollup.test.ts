@@ -97,6 +97,18 @@ it("defers connection abuse when a legacy aggregate has no source-field coverage
   expect(insightsDeferredDetectors(knownEmpty).has("connection_abuse")).toBe(false);
 });
 
+it("defers low-and-slow when the baseline IP summary is truncated", async () => {
+  const { rollup } = await baselineRollup();
+  const truncated = {
+    ...rollup,
+    present: new Set([
+      ...rollup.present ?? [], "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp",
+    ]),
+    truncated: new Set(["ins_ip/ip_ls"]),
+  };
+  expect(insightsDeferredDetectors(truncated).has("low_and_slow")).toBe(true);
+});
+
 it("defers connection-type mix when either category aggregate is cut or lacks exact-speed proof", async () => {
   const { rollup } = await baselineRollup();
   const present = new Set([
@@ -905,6 +917,58 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     ) v(ip, url, status, timestamp, req_header_bytes))
     SELECT * FROM (${_coalesced_ip_security_aggregates("t", "2029-12-31T00:00:00Z", new Set(["ip", "url", "status", "timestamp", "req_header_bytes"]))})`, [], signal);
     expect(rows.map((r) => Number(r.ce_w_denied))).toEqual([2]);
+  });
+
+  it("preserves low-and-slow paths split across a summary baseline and raw window", async () => {
+    const split = new Date(WINDOW_START).toISOString();
+    const data = `SELECT * FROM (VALUES
+      ('192.0.2.1', '/.env', epoch_ms(${T0 + 100_000})),
+      ('192.0.2.1', '/.git/config', epoch_ms(${T0 + 200_000})),
+      ('192.0.2.1', '/.env', epoch_ms(${T0 + 300_000})),
+      ('192.0.2.1', '/wp-admin', epoch_ms(${WINDOW_START + 100_000})),
+      ('192.0.2.1', '/admin', epoch_ms(${WINDOW_START + 200_000})),
+      ('192.0.2.1', '/wp-admin', epoch_ms(${WINDOW_START + 300_000}))
+    ) v(ip, url, timestamp)`;
+    const columns = new Set(["ip", "url", "timestamp"]);
+    const sql = _coalesced_ip_security_aggregates("t", split, columns, true);
+    const allRows = await read.executeSql(`WITH t AS (${data}) SELECT * FROM (${sql})`, [], signal);
+    const windowRows = await read.executeSql(
+      `WITH raw AS (${data}), t AS (SELECT * FROM raw WHERE timestamp >= TIMESTAMPTZ '${split}')
+       SELECT * FROM (${sql})`, [], signal,
+    );
+    const baseline = await baselineRollup();
+    const sketch = new Hll();
+    sketch.add("/.env");
+    sketch.add("/.git/config");
+    const hist = new Histogram();
+    for (const ms of [T0 + 100_000, T0 + 200_000, T0 + 300_000]) hist.add(ms / 1000);
+    const agg = emptyAgg();
+    agg.requests = 3;
+    agg.sketches.authPath = sketch;
+    agg.hists.elapsed = hist;
+    baseline.rollup.groups ??= new Map();
+    baseline.rollup.groups.set("ins_ip", new Map([["ip_ls", new Map([["192.0.2.1", agg]])]]));
+    baseline.rollup.present = new Set([
+      ...baseline.rollup.present ?? [], "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp",
+    ]);
+    const hybrid = rollupInsightsBaseline(baseline, {
+      ip: windowRows, city: [], dimension: [], asn: [], scalar: [],
+    });
+    const ctx = {
+      now: new Date(T1), availableColumns: columns, availableHistoryHours: 1,
+      windowTotalRequests: 3, baselineTotalRequests: 3,
+    };
+    const req = { ...body, detectors: ["low_and_slow"] };
+    const raw = await handleInsights(req, { ...ctx, ipSecurityRows: allRows });
+    const mixed = await handleInsights(req, { ...ctx, ipSecurityRows: hybrid.rows.ip, baselineSource: hybrid.source });
+    expect(raw.insights[0].items).toMatchObject([{ label: "192.0.2.1", current_val: 4 }]);
+    expect(mixed.insights[0]).toMatchObject({ placeholder: true, items: [] });
+
+    const disjoint = rollupInsightsBaseline(baseline, {
+      ip: windowRows.map((row) => ({ ...row, ip: "192.0.2.2" })),
+      city: [], dimension: [], asn: [], scalar: [],
+    });
+    expect(disjoint.source.deferred.has("low_and_slow")).toBe(false);
   });
 
   it("serves from summaries only the detectors the log field settings enable, as the raw path does", async () => {
@@ -2759,6 +2823,49 @@ describe("P2-5 summary-backed Insights detectors", () => {
   const exactConnectionMix: SummaryRow = {
     bundle: "dim_totals", bucket: null, field: "!c_type_mix:exact_v1", value: "ins_source",
   };
+
+  it.each(["complete", "cut baseline", "cut window", "legacy baseline", "unknown baseline sampling"])(
+    "handles %s low-and-slow summary coverage honestly",
+    async (kind) => {
+      const make = (timestamp: number, baseline: boolean): SummaryRow[] => [
+        ...basePresenceRows(100).filter((row) =>
+          !(baseline && kind === "legacy baseline" && row.value === "ins_source" && row.field === "url")
+          && !(baseline && kind === "unknown baseline sampling" && row.field === "!sampling:unsampled_v2"),
+        ).map((row) => row.value === "ins_ip" && row.field === "ip_ls"
+          ? { ...row, truncated: kind === (baseline ? "cut baseline" : "cut window") }
+          : row),
+        { bundle: "ins_ip", bucket: timestamp, field: "ip_ls", value: "192.0.2.1", requests: 3,
+          auth_path_sketch: makeHll(baseline ? ["/.env", "/.git/config"] : ["/wp-admin", "/admin"]),
+          elapsed_hist: makeHist([timestamp / 1000 + 100, timestamp / 1000 + 300]) },
+      ];
+      const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hlsb.parquet";
+      const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hlsw.parquet";
+      const bBuf = writeSummaryParquet(make(W0, true));
+      const wBuf = writeSummaryParquet(make(W1, false));
+      const files = [
+        { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+        { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+      ];
+      const src = { ...fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]),
+        cacheScope: `low-and-slow-${kind}` };
+      vi.useFakeTimers({ toFake: ["Date"], now: END });
+      try {
+        const result = await insightsFromRollup(withSettings({
+          ...body, mask_ips: false, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+        }), [], src, signal);
+        const card = result!.insights.find((item) => item.id === "low_and_slow");
+        if (kind === "complete") {
+          expect(card?.items).toMatchObject([{ label: "192.0.2.1", current_val: 4 }]);
+          expect(result!.deferred_detectors).not.toContain("low_and_slow");
+        } else {
+          expect(card).toMatchObject({ placeholder: true, items: [] });
+          expect(result!.deferred_detectors).toContain("low_and_slow");
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each([
     ["legacy baseline", true, false, false, false, false, false, false],

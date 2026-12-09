@@ -493,6 +493,36 @@ describe("local Parquet insight scans", () => {
     });
   });
 
+  it("does not evaluate low-and-slow from sampled request counts and observed spans", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", "url", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, url, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(t), t, '192.0.2.1', url, 0.5, '${marker}' FROM (VALUES
+        (${baseline}, '/.env'), (${baseline + 1000}, '/.git/config'), (${baseline + 2000}, '/.env'),
+        (${current}, '/wp-admin'), (${current + 1000}, '/admin'), (${current + 2000}, '/wp-admin')
+      ) v(t, url)`);
+    settings.ids = new Set(["timestamp", "ip", "url"]);
+    const result = await queryCloudInsights({ ...body, detectors: ["low_and_slow"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      placeholder: false, items: [], not_evaluated: { reason: "sampling" },
+    });
+  });
+
+  it("does not evaluate low-and-slow when only the historical sampling evidence is invalid", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", "url", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, url, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '192.0.2.1', '/.env', NULL, '${marker}'),
+             (epoch_ms(${current}), ${current}, '192.0.2.1', '/.env', 1, '${marker}')`);
+    settings.ids = new Set(["timestamp", "ip", "url"]);
+    const result = await queryCloudInsights({ ...body, detectors: ["low_and_slow"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      placeholder: false, items: [], not_evaluated: { reason: "sampling" },
+    });
+  });
+
   it("weights filtered averages without counting null values in the denominator", async () => {
     const sql = weightInsightAggregateSql(`SELECT AVG(req_header_bytes) FILTER (WHERE is_w) AS avg_bytes
       FROM (VALUES (1000, 1.0, true), (9000, 10.0, true),

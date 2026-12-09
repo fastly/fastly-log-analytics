@@ -27,7 +27,7 @@ import { performanceFromRollup } from "./performance-rollup";
 import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollup";
 import { INSIGHTS_RESIDUAL, POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { securityFromRollup } from "./security-rollup";
-import { mergeRollups } from "./dashboard/rollup-query";
+import { emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { resetCloudMetadataCache } from "./metadata-cache";
 import { SCORING_CORE_COLUMNS } from "./scoring-reads";
 import { rumWaterfallColumns } from "./rum-wire";
@@ -2474,6 +2474,235 @@ describe("adapter.ts domain route dispatching", () => {
     expect((await followUp())?.status).toBe(200);
     expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 192 * hour)]);
   });
+
+  it.each(["truncated", "legacy"])(
+    "reports low-and-slow as over budget when its %s baseline cannot be merged safely",
+    async (kind) => {
+      const hour = 3_600_000;
+      const end = Date.parse("2026-11-06T00:00:00Z");
+      const rollup = mergeRollups([]);
+      rollup.present = new Set([
+        "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp", UNSAMPLED_INSIGHT_COVERAGE,
+      ]);
+      if (kind === "legacy") rollup.present.delete("ins_source/url");
+      if (kind === "truncated") rollup.truncated.add("ins_ip/ip_ls");
+      rollup.groups = new Map([["ins_ip", new Map([["ip_ls", new Map()]])]]);
+      vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
+        rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+      });
+      vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (from) => {
+        if (Date.parse(from) < end - 24 * hour) {
+          throw new CloudBudgetError("raw baseline exceeds budget", {
+            unit: "bytes", needed: 30 * 1024 * 1024, limit: 16 * 1024 * 1024,
+          });
+        }
+        return getDuckDBEngine().readContext();
+      });
+      try {
+        const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+          body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+            end_time: new Date(end).toISOString(), detectors: ["low_and_slow"] }),
+        }));
+        const result = await response!.json();
+        expect(result.unevaluated_detectors).toEqual([{
+          id: "low_and_slow", reason: "scan_budget", unit: "bytes",
+          needed: 30 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        }]);
+      } finally {
+        vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      }
+    },
+  );
+
+  it("uses an uncut empty low-and-slow baseline without scanning raw history", async () => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const rollup = mergeRollups([]);
+    rollup.present = new Set([
+      "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp", UNSAMPLED_INSIGHT_COVERAGE,
+    ]);
+    vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (from) => {
+      if (Date.parse(from) < end - 24 * hour) {
+        throw new CloudBudgetError("raw baseline exceeds budget", {
+          unit: "bytes", needed: 30 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        });
+      }
+      return getDuckDBEngine().readContext();
+    });
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: new Date(end).toISOString(), detectors: ["low_and_slow"] }),
+      }));
+      const result = await response!.json();
+      expect(result.unevaluated_detectors ?? []).toEqual([]);
+      expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from))
+        .toEqual([new Date(end - 24 * hour).toISOString()]);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it.each(["disjoint", "overlap-fits", "overlap-exact-budget", "overlap-over-budget", "overlap-aggregate-over-budget",
+    "window-only-over-budget", "overlap-file-budget",
+    "overlap-sampled", "multi-fits", "multi-over-budget",
+    "split-fits", "split-partial-next", "split-over-budget", "split-over-budget-next"])(
+    "handles %s low-and-slow window and baseline IPs within the budget",
+    async (scenario) => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const split = scenario.startsWith("split-");
+    const multi = split || scenario.startsWith("multi-");
+    const overBudget = scenario.includes("over-budget");
+    const next = scenario.endsWith("-next");
+    const rollup = mergeRollups([]);
+    rollup.present = new Set([
+      "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp", UNSAMPLED_INSIGHT_COVERAGE,
+    ]);
+    rollup.groups = new Map([["ins_ip", new Map([["ip_ls", new Map([
+      ["192.0.2.1", { ...emptyAgg(), requests: 3 }],
+    ])]])]]);
+    vi.mocked(insightsBaselineFromRollup).mockResolvedValue({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    for (const field of ["timestamp", "ip", "url", "oretries"] as const) {
+      const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
+      bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    }
+    if (scenario === "overlap-sampled") {
+      const slot = GENERATED_CLOUD_WIRE_SLOTS.sample_prob;
+      bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    }
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const engine = getDuckDBEngine();
+    let rawHistory = false;
+    const read = {
+      ...engine.readContext(),
+      getPresentColumns: async () => new Set(["timestamp", "ip", "url", "oretries"]),
+      executeSql: async (sql: string) => {
+        if (sql.includes("AS observed_requests")) return [{
+          observed_requests: 6, requests: 6, baseline_observed_requests: rawHistory ? 3 : 0,
+          baseline_requests: rawHistory ? 3 : 0, first_ms: rawHistory ? end - 48 * hour : null,
+          window_min_sample_prob: scenario === "overlap-sampled" ? 0.5 : 1,
+        }];
+        if (sql.includes("GROUP BY 1, 2 LIMIT 257")) return [{
+          marker, is_window: true, null_probs: scenario === "overlap-sampled" ? 0 : 6,
+          non_null_probs: scenario === "overlap-sampled" ? 6 : 0, invalid_probs: 0, invalid_statuses: 0,
+        }, ...(rawHistory ? [{
+          marker, is_window: false, null_probs: 3, non_null_probs: 0, invalid_probs: 0, invalid_statuses: 0,
+        }] : [])];
+        if (sql.includes("AS ls_hits")) return [{
+          ip: scenario === "disjoint" ? "192.0.2.2" : "192.0.2.1",
+          ls_hits: rawHistory ? 9 : 6, ls_distinct: 3, ls_min_sec: end / 1000 - 2000, ls_max_sec: end / 1000 - 1000,
+        }];
+        if (sql.includes("AS oret_w_cnt")) return rawHistory ? [] : [{
+          url: "/retry", oret_w_cnt: 6, oret_w_avg: 2, oret_w_max: 3,
+        }];
+        return [];
+      },
+    } as DuckDBReadContext;
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["timestamp", "ip", "url", "oretries"]));
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (from, _to, _signal, _datasets, options) => {
+      rawHistory = Date.parse(from) < end - 24 * hour;
+      const columns = options?.projection?.columns ?? [];
+      const originScan = columns.includes("oretries");
+      if (rawHistory && scenario === "overlap-file-budget") {
+        throw new CloudBudgetError("too many files", { unit: "files", needed: 400, limit: 300 });
+      }
+      if (split && originScan && columns.includes("ip")) {
+        throw new CloudBudgetError("combined scan exceeds budget", {
+          unit: "bytes", needed: 30 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        });
+      }
+      const needed = rawHistory ? (split ? (scenario === "split-fits" ? 11
+        : scenario === "split-partial-next" ? (columns.includes("tcp_rtt") ? 5 : 7) : 12)
+        : scenario === "overlap-fits" || scenario === "multi-fits" ? 8
+          : scenario === "overlap-exact-budget" ? 15
+          : scenario === "overlap-aggregate-over-budget" || scenario === "window-only-over-budget" ? 16 : 30)
+        : originScan && split ? 4 : 1;
+      if (rawHistory && (options?.projection?.maxBytes ?? 1024 * 1024 * 1024) < needed * 1024 * 1024) {
+        throw new CloudBudgetError("raw baseline exceeds budget", {
+          unit: "bytes", needed: needed * 1024 * 1024, limit: options?.projection?.maxBytes ?? 16 * 1024 * 1024,
+        });
+      }
+      options?.projection?.onMeasured?.(needed * 1024 * 1024);
+      return read;
+    });
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1",
+          ...(scenario === "window-only-over-budget" ? { "x-flp-insights-window-only": "1" }
+            : { "x-flp-insights-followup": "1" }) },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+          end_time: new Date(end).toISOString(),
+          detectors: multi ? ["low_and_slow", "origin_retries", ...(next ? ["asn_metro_performance"] : [])] : ["low_and_slow"] }),
+      }));
+      const result = await response!.json();
+      const low = result.insights.find((card: { id: string }) => card.id === "low_and_slow");
+      if (scenario === "overlap-sampled") {
+        expect(result.unevaluated_detectors).toEqual([{ id: "low_and_slow", reason: "sampling" }]);
+        expect(low).toMatchObject({ placeholder: false, items: [] });
+      } else if (scenario === "overlap-file-budget") {
+        expect(result.unevaluated_detectors).toEqual([{
+          id: "low_and_slow", reason: "scan_budget", unit: "files", needed: 400, limit: 300,
+        }]);
+        expect(low).toMatchObject({ placeholder: false, items: [] });
+      } else if (overBudget) {
+        expect(result.unevaluated_detectors).toEqual([{
+          id: "low_and_slow", reason: "scan_budget", unit: "bytes",
+          needed: (split || scenario === "overlap-aggregate-over-budget" || scenario === "window-only-over-budget" ? 17 : 31) * 1024 * 1024,
+          limit: 16 * 1024 * 1024,
+        }, ...(next ? [{
+          id: "asn_metro_performance", reason: "scan_budget", unit: "bytes",
+          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        }] : [])]);
+        expect(low).toMatchObject({ id: "low_and_slow", placeholder: false, items: [] });
+      } else {
+        expect(low).toMatchObject({
+          id: "low_and_slow", severity: "warning", items: [{ label: "192.0.2.xxx", current_val: 3 }],
+        });
+        expect(result.unevaluated_detectors ?? []).toEqual(scenario === "split-partial-next" ? [{
+          id: "asn_metro_performance", reason: "scan_budget", unit: "bytes",
+          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        }] : []);
+      }
+      if (multi) {
+        expect(result.insights.find((card: { id: string }) => card.id === "origin_retries"))
+          .toMatchObject({ severity: "warning", items: [{ label: "/retry", current_val: 2 }] });
+      }
+      const calls = vi.mocked(ensureCloudRange).mock.calls;
+      const rawCalls = calls.filter(([from]) => Date.parse(from) < end - 24 * hour);
+      expect(rawCalls).toHaveLength(
+        scenario === "disjoint" || scenario === "overlap-sampled" ? 0 : next ? 5 : 1,
+      );
+      if (split) {
+        const lowRaw = rawCalls.filter(([, , , , options]) => options?.projection?.columns.includes("ip"));
+        expect(lowRaw.at(-1)?.[4]?.projection?.maxBytes).toBe(11 * 1024 * 1024);
+        if (next) {
+          expect(rawCalls.at(-1)?.[4]?.projection?.maxBytes)
+            .toBe((scenario === "split-partial-next" ? 4 : 11) * 1024 * 1024);
+        }
+        if (scenario === "multi-fits") {
+          expect(rawCalls[0][4]?.projection?.columns).not.toContain("oretries");
+        }
+      }
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+    }
+    },
+  );
 
   it("uses a fingerprint baseline only when it covers the selected fingerprint", async () => {
     const hour = 3_600_000;

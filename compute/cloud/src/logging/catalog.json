@@ -3078,6 +3078,9 @@
         "all": [
           "ins_ip/ip_ls"
         ],
+        "uncut": [
+          "ins_ip/ip_ls"
+        ],
         "extra_fields": [
           "timestamp"
         ],

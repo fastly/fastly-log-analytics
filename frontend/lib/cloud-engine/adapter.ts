@@ -2173,6 +2173,7 @@ async function prepareCloudScan(
   insightBaseline?: RollupResult,
   entryMetaEpoch: number = currentStoreMetaEpoch(),
   followUpBudget?: FollowUpBudget,
+  allowWider = true,
 ): Promise<Request> {
   assertAdapterEpoch(request, entryMetaEpoch);
   const engine = getDuckDBEngine();
@@ -2372,7 +2373,7 @@ async function prepareCloudScan(
   const sessionsFrom = url.pathname === "/api/sessions"
     ? sessionsLoadFrom(params, Date.parse(scanStart), Date.parse(end)) : Date.parse(scanStart);
   const followUp = Boolean(detectors) && url.pathname === "/api/insights";
-  const widenFollowUp = followUp && !insightsSummaryWindows.includes(insightsWindowKey(decodedServiceId, end));
+  const widenFollowUp = allowWider && followUp && !insightsSummaryWindows.includes(insightsWindowKey(decodedServiceId, end));
   const scoringRequireAny = scoringRoute ? scoringRequiredAnyColumns(scoringRoute) : [];
   const rumLiveEvents = url.pathname.endsWith("/rum/live-events");
   const firstRumLiveWindow = rumLiveEvents && !params.since ? queryWindow(0) : null;
@@ -2380,6 +2381,7 @@ async function prepareCloudScan(
     firstRumLiveWindow ??
     (sessionsFrom > Date.parse(scanStart) ? new Date(sessionsFrom).toISOString() : scanStart);
   const isBoundedFollowUp = insights && (
+    Boolean(followUpBudget) ||
     request.headers.get("x-flp-insights-followup") === "1" ||
     request.headers.get("x-flp-insights-window-only") === "1"
   );
@@ -3065,9 +3067,13 @@ async function handleCloudRequestInner(
       try {
         await previous;
         assertAdapterEpoch(request, entryMetaEpoch);
+        const insightBudget: FollowUpBudget | undefined = path === "/api/insights"
+          && (request.headers.get("x-flp-insights-followup") === "1"
+            || request.headers.get("x-flp-insights-window-only") === "1")
+          ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
         let prepared: Request;
         try {
-          prepared = await prepareInsightsScan(request, entryMetaEpoch);
+          prepared = await prepareInsightsScan(request, entryMetaEpoch, insightBudget);
         } catch (error) {
           const skipped = error instanceof CloudBudgetError
             ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch)
@@ -3095,8 +3101,14 @@ async function handleCloudRequestInner(
                 loadRange: scoringScans.get(prepared),
                 maskIps: controlRoomPrivacy(prepared).maskIps,
               })
-            : await dispatchCloudRequest(prepared, origin, cloudReadContext(prepared), entryMetaEpoch);
-        cloudReadContext(prepared).assertCurrent();
+            : path === "/api/insights"
+              ? await (async () => {
+                  const initialRead = read!;
+                  read = undefined;
+                  return dispatchInsightsWithFallback(prepared, origin, initialRead, entryMetaEpoch, insightBudget);
+                })()
+              : await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch);
+        if (path !== "/api/insights") cloudReadContext(prepared).assertCurrent();
         assertAdapterEpoch(prepared, entryMetaEpoch);
         success = Boolean(response?.ok);
         return response ?? unsupportedCloudEndpoint(request);
@@ -3141,6 +3153,107 @@ async function handleCloudRequestInner(
   return stage ? withLoading(stage, work) : work();
 }
 
+async function dispatchInsightsWithFallback(
+  prepared: Request,
+  origin: CloudQueryContext | undefined,
+  initialRead: DuckDBReadContext,
+  entryMetaEpoch: number,
+  budget?: FollowUpBudget,
+): Promise<Response | null> {
+  let read: DuckDBReadContext | undefined = initialRead;
+  try {
+    const response = await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch);
+    read.assertCurrent();
+    assertAdapterEpoch(prepared, entryMetaEpoch);
+    if (!response?.ok || !insightBaselines.has(prepared)) return response;
+    const body = await prepared.clone().json() as Parameters<typeof insightsOverBudget>[0];
+    if (!body.detectors?.includes("low_and_slow")) return response;
+    type FallbackEnvelope = {
+      insights: InsightCard[];
+      deferred_detectors?: string[];
+      unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
+      unsupported_detectors?: Array<{ id: string } & Record<string, unknown>>;
+      unavailable_detectors?: Array<{ id: string } & Record<string, unknown>>;
+      estimates?: { approximate?: string[]; deferred?: string[]; lower_bound?: string[] };
+      sampling?: { weighted: boolean; min_sample_prob: number };
+      _approx?: boolean;
+      _approx_note?: string;
+    };
+    const data = await response.clone().json() as FallbackEnvelope;
+    if (!data.insights.some((card) => card.id === "low_and_slow" && card.placeholder)) return response;
+
+    if (budget) {
+      budget.remaining -= budget.measured;
+      budget.measured = 0;
+    }
+    read.release?.();
+    read = undefined;
+    const headers = new Headers(prepared.headers);
+    headers.delete("x-flp-insights-window-only");
+    const rawRequest = new Request(prepared.url, {
+      method: prepared.method,
+      headers,
+      signal: prepared.signal,
+      body: JSON.stringify({ ...body, detectors: ["low_and_slow"] }),
+    });
+    const merge = (replacement: FallbackEnvelope) => {
+      const card = replacement.insights.find((item) => item.id === "low_and_slow");
+      if (!card) throw new Error("Low-and-slow retry returned no detector result");
+      const mergeIds = (original: string[] | undefined, updated: string[] | undefined) =>
+        [...(original ?? []).filter((id) => id !== "low_and_slow"),
+          ...(updated?.includes("low_and_slow") ? ["low_and_slow"] : [])];
+      const mergeEntries = (
+        original: Array<{ id: string } & Record<string, unknown>> | undefined,
+        updated: Array<{ id: string } & Record<string, unknown>> | undefined,
+      ) => [...(original ?? []).filter((item) => item.id !== "low_and_slow"),
+        ...(updated ?? []).filter((item) => item.id === "low_and_slow")];
+      const estimates = data.estimates || replacement.estimates ? {
+        approximate: mergeIds(data.estimates?.approximate, replacement.estimates?.approximate),
+        deferred: mergeIds(data.estimates?.deferred, replacement.estimates?.deferred),
+        lower_bound: mergeIds(data.estimates?.lower_bound, replacement.estimates?.lower_bound),
+      } : undefined;
+      const notes = [...new Set([data._approx_note, replacement._approx_note].filter((note): note is string => Boolean(note)))];
+      return jsonResponse({
+        ...data,
+        insights: data.insights.map((item) => item.id === "low_and_slow" ? card : item),
+        deferred_detectors: mergeIds(data.deferred_detectors, replacement.deferred_detectors),
+        unevaluated_detectors: mergeEntries(data.unevaluated_detectors, replacement.unevaluated_detectors),
+        unsupported_detectors: mergeEntries(data.unsupported_detectors, replacement.unsupported_detectors),
+        unavailable_detectors: mergeEntries(data.unavailable_detectors, replacement.unavailable_detectors),
+        ...(estimates ? { estimates } : {}),
+        ...(replacement.sampling ? { sampling: data.sampling ? {
+          weighted: data.sampling.weighted || replacement.sampling.weighted,
+          min_sample_prob: Math.min(data.sampling.min_sample_prob, replacement.sampling.min_sample_prob),
+        } : replacement.sampling } : {}),
+        ...(replacement._approx ? { _approx: true } : {}),
+        ...(notes.length ? { _approx_note: notes.join(" ") } : {}),
+      }, prepared);
+    };
+    try {
+      const rawPrepared = await prepareCloudScan(rawRequest, undefined, entryMetaEpoch, budget, false);
+      read = cloudReadContext(rawPrepared);
+      const rawResponse = await dispatchCloudRequest(rawPrepared, origin, read, entryMetaEpoch);
+      read.assertCurrent();
+      assertAdapterEpoch(rawPrepared, entryMetaEpoch);
+      if (!rawResponse?.ok) return rawResponse;
+      return merge(await rawResponse.json() as FallbackEnvelope);
+    } catch (error) {
+      if (!(error instanceof CloudBudgetError) || !error.detail) throw error;
+      const detail = budget && error.detail.unit === "bytes"
+        ? {
+          unit: "bytes" as const,
+          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + error.detail.needed,
+          limit: FOLLOWUP_PROJECTION_BYTES,
+        }
+        : error.detail;
+      const skipped = insightsOverBudget({ ...body, detectors: ["low_and_slow"] }, detail);
+      return merge(skipped);
+    }
+  } finally {
+    read?.release?.();
+  }
+}
+
 /**
  * A detector follow-up is one section of an /insights page already rendered
  * from summaries: when its raw scan stays over budget after the baseline
@@ -3177,6 +3290,7 @@ async function insightsFollowUpOverBudget(
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
   // Only a bounded follow-up (the page's) has a budget to share; an unbounded one keeps the general scan budget per scan.
   const budget: FollowUpBudget | undefined = request.headers.get("x-flp-insights-followup") === "1"
+    || request.headers.get("x-flp-insights-window-only") === "1"
     ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
   for (const chunk of chunks.length > 1 ? chunks : []) {
     let detail = error.detail;
@@ -3195,11 +3309,11 @@ async function insightsFollowUpOverBudget(
         signal: request.signal,
         body: JSON.stringify({ ...body, detectors: chunk.ids }),
       }), entryMetaEpoch, budget);
-      if (budget) budget.remaining -= budget.measured;
       assertAdapterEpoch(prepared, entryMetaEpoch);
       read = cloudReadContext(prepared);
-      const response = await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch);
-      read.assertCurrent();
+      const initialRead = read;
+      read = undefined;
+      const response = await dispatchInsightsWithFallback(prepared, origin, initialRead, entryMetaEpoch, budget);
       assertAdapterEpoch(prepared, entryMetaEpoch);
       if (response?.ok) {
         evaluated.push((await response.json()) as FollowUpEnvelope);
@@ -3217,6 +3331,7 @@ async function insightsFollowUpOverBudget(
         : chunkError.detail ?? detail;
     } finally {
       read?.release?.();
+      if (budget) budget.remaining -= budget.measured;
     }
     skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
   }

@@ -44,7 +44,7 @@ const SAMPLED_UNEVALUATED = new Set([
   "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
   "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
   "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
-  "crawler_disparity",
+  "crawler_disparity", "low_and_slow",
 ]);
 
 export function weightInsightAggregateSql(sql: string): string {
