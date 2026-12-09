@@ -125,7 +125,7 @@ ORIGIN_RETRIES = f"""
         FROM {{table_name}}
         WHERE timestamp >= CAST(? AS TIMESTAMPTZ) AND "oretries" > 0
         GROUP BY {{url_col}} HAVING requests >= 5
-        ORDER BY avg_retries DESC, COALESCE({{url_col}}, '') ASC, ({{url_col}} IS NULL) ASC
+        ORDER BY avg_retries DESC, {coalesce("{url_col}", "''")} ASC, ({{url_col}} IS NULL) ASC
         LIMIT {insight_result_limit("origin_retries")}
     """
 
