@@ -1194,11 +1194,14 @@ mod summary_bundles {
 
     type Rows = Vec<Map<String, Value>>;
 
-    /// Pivot slice rows in a stable order, and the other rows in file order.
+    /// Pivot slices and source coverage rows in a stable order, and other rows in file order.
     fn split_slices(rows: Rows) -> (Rows, Rows) {
         let (mut slices, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
             let b = r["bundle"].as_str().unwrap();
-            b == "pivot_totals" || b.starts_with("slice_")
+            b == "pivot_totals"
+                || b.starts_with("slice_")
+                || (b == "dim_totals"
+                    && r.get("value").and_then(Value::as_str) == Some("ins_source"))
         });
         let sort_key = |r: &Map<String, Value>| {
             ["bundle", "pivot", "pivot_value", "field", "bucket", "value"]
@@ -1761,10 +1764,14 @@ mod summary_bundles {
         let refs: Vec<&RecordBatch> = batches.iter().collect();
         let want = read(&summary::write_summary(&refs, BASE).unwrap());
         let got = read(&fake.bucket.borrow()[&key]);
-        // Bundles write pivot slices as their own trailing row group; windows interleave them.
+        // The two writers emit pivot slices and source coverage in different positions.
         let (got_slices, got) = split_slices(got);
         let (want_slices, want) = split_slices(want);
         assert!(!want_slices.is_empty());
+        assert!(want_slices.iter().any(|row| {
+            row.get("field").and_then(Value::as_str) == Some("!c_type_mix:exact_v1")
+                && row.get("value").and_then(Value::as_str) == Some("ins_source")
+        }));
         assert_same(&got, &want);
         assert_same(&got_slices, &want_slices);
         let name = bundle::parse_name(&key).unwrap();

@@ -680,6 +680,17 @@ describe("queryRollup", () => {
     );
     expect([...result.rollup.dims.keys()].toSorted()).toEqual(["city", "proto"]);
     expect(result.rollup.present!.has("ins_url/url")).toBe(true);
+    const connectionMixProof = "ins_source/!c_type_mix:exact_v1";
+    const legacy = (await decodeRollup(BUFFERS[WINDOWS[1].key], 300_000))!;
+    expect(legacy.present!.has(connectionMixProof)).toBe(false);
+    const raw = INSIGHTS_RESIDUAL.accumulate(fromMs, T0 + 15 * 60_000);
+    await raw.add(BUFFERS[RAW[0].key]);
+    expect(raw.finish().present!.has(connectionMixProof)).toBe(true);
+    expect(result.rollup.present!.has(connectionMixProof)).toBe(false);
+    expect(result.missingRanges!.get(connectionMixProof)).toEqual({
+      startMs: T0 + 15 * 60_000,
+      endMs: T0 + 105 * 60_000,
+    });
     expect(
       [...result.missingRanges!.keys()].filter(
         (k) =>
@@ -688,7 +699,7 @@ describe("queryRollup", () => {
           !k.startsWith("ins_lat/") &&
           !k.startsWith("ins_asn/"),
       ),
-    ).toEqual([]);
+    ).toEqual([connectionMixProof]);
   });
 
   it("plans around a listed summary whose object is gone, exactly", async () => {
