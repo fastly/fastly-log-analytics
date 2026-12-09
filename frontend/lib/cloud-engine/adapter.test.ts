@@ -23,6 +23,7 @@ import { networkFromRollup } from "./network-rollup";
 import { originFromRollup } from "./origin-rollup";
 import { performanceFromRollup } from "./performance-rollup";
 import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollup";
+import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { securityFromRollup } from "./security-rollup";
 import { mergeRollups } from "./dashboard/rollup-query";
 import { resetCloudMetadataCache } from "./metadata-cache";
@@ -2426,7 +2427,10 @@ describe("adapter.ts domain route dispatching", () => {
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {}, end_time: iso(end), detectors }),
     }));
     const withIp = mergeRollups([]);
-    withIp.present = new Set(["ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status"]);
+    withIp.present = new Set([
+      "ins_ip/ip", "ins_source/ip", "ins_source/url", "ins_source/status",
+      POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE,
+    ]);
     withIp.groups = new Map([["ins_ip", new Map([["ip", new Map()]])]]);
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
@@ -2436,6 +2440,14 @@ describe("adapter.ts domain route dispatching", () => {
     expect(res?.status).toBe(200);
     expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 24 * hour)]);
     expect((await res!.json() as { deferred_detectors?: string[] }).deferred_detectors).toEqual([]);
+
+    vi.mocked(ensureCloudRange).mockClear();
+    const uncertified = { ...withIp, present: new Set([...withIp.present].filter((value) => value !== POSITIVE_STATUS_COVERAGE)) };
+    vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({
+      rollup: uncertified, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    expect((await followUp())?.status).toBe(200);
+    expect(vi.mocked(ensureCloudRange).mock.calls.map(([from]) => from)).toEqual([iso(end - 192 * hour)]);
 
     vi.mocked(ensureCloudRange).mockClear();
     vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce({

@@ -17,6 +17,7 @@ import { queryCloudScoring, scoringScanColumns } from "./scoring-reads";
 import { bindCloudReadContext } from "./range-loader";
 import { SCORING_OPTIONAL_COLUMNS } from "./sessions";
 import { useSessionRoleStore } from "@/stores/filterStore";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 
 type Backend = Awaited<ReturnType<typeof createNodeBackend>>;
 type Variant = { name: string; columns: string[] | null; run: (read: DuckDBReadContext) => Promise<unknown> };
@@ -26,10 +27,14 @@ const ROWS = 240;
 const RANGE = { start_time: new Date(START_MS).toISOString(), end_time: new Date(START_MS + ROWS * 60_000).toISOString() };
 const cycle = (values: readonly (string | number | null)[]) =>
   `(${JSON.stringify(values).replaceAll('"', "'").replaceAll("null", "NULL")})[1 + i % ${values.length}]`;
+const statusMarkerBits = new Uint8Array(32);
+statusMarkerBits[Math.floor(GENERATED_CLOUD_WIRE_SLOTS.status / 8)] = 1 << (GENERATED_CLOUD_WIRE_SLOTS.status % 8);
+const statusMarker = `${Array.from(statusMarkerBits, (byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
 const DATA: Record<string, string> = {
   cache: cycle(["HIT", "MISS", "PASS", "HIT-CLUSTER", "MISS"]),
   cache_status: cycle([null, "", "hit", null]),
   status: cycle([200, 304, 404, 503, 200]),
+  _fla_source_fields_v1: cycle([statusMarker, "00:", null]),
   ost: cycle([200, 500, null, 404, 503, 200]),
   oip: "'10.0.0.' || (i % 5)::VARCHAR",
   url: "'/assets/' || (i % 6)::VARCHAR || CASE WHEN i % 2 = 0 THEN '.js' ELSE '.png' END",
@@ -68,10 +73,10 @@ const DATA: Record<string, string> = {
 };
 
 const OPTIONAL_FIELDS = Object.keys(SCORING_OPTIONAL_COLUMNS).filter((column) => !(column in FIELD_DUCKDB_TYPES));
-const FIELDS = [...ALL_TABLE_FIELDS, ...OPTIONAL_FIELDS];
+const FIELDS = [...ALL_TABLE_FIELDS, ...OPTIONAL_FIELDS, "_fla_source_fields_v1"];
 
 function columnValue(column: string): string {
-  const type = FIELD_DUCKDB_TYPES[column] ?? SCORING_OPTIONAL_COLUMNS[column];
+  const type = FIELD_DUCKDB_TYPES[column] ?? SCORING_OPTIONAL_COLUMNS[column] ?? "VARCHAR";
   const custom = DATA[column];
   if (custom) return `${custom}::${type}`;
   if (type === "VARCHAR") return `CASE WHEN i % 11 = 3 THEN NULL ELSE '${column}-' || (i % 7)::VARCHAR END`;
@@ -98,7 +103,7 @@ describe("Cloud route column projections", () => {
   } as unknown as DuckDBReadContext;
   const view = (columns: readonly string[], nullFill = false) =>
     backend.query(`CREATE OR REPLACE VIEW requests AS SELECT ${(nullFill ? all : columns).map((c) => columns.includes(c)
-      ? `"${c}"` : `NULL::${{ ts_ms: "BIGINT", timestamp: "TIMESTAMPTZ" }[c] ?? FIELD_DUCKDB_TYPES[c] ?? SCORING_OPTIONAL_COLUMNS[c]} AS "${c}"`).join(", ")} FROM source`);
+      ? `"${c}"` : `NULL::${{ ts_ms: "BIGINT", timestamp: "TIMESTAMPTZ" }[c] ?? FIELD_DUCKDB_TYPES[c] ?? SCORING_OPTIONAL_COLUMNS[c] ?? "VARCHAR"} AS "${c}"`).join(", ")} FROM source`);
   const all = ["ts_ms", "timestamp", ...FIELDS];
 
   beforeAll(async () => {

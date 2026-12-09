@@ -18,7 +18,9 @@ import { NETWORK_SUMMARY_SPEC, networkFromRollup } from "./network-rollup";
 import {
   ORIGIN_SUMMARY_SPEC, originFromRollup, type OriginRollupBody,
 } from "./origin-rollup";
-import { PERFORMANCE_SUMMARY_SPEC, performanceFromRollup, type PerformanceRollupBody } from "./performance-rollup";
+import {
+  PERFORMANCE_SUMMARY_SPEC, performanceAggregatesFromRollup, performanceFromRollup, type PerformanceRollupBody,
+} from "./performance-rollup";
 import type { RollupAnswerSource } from "./rollup-answer";
 import { SECURITY_ROLLUP_SECTIONS, VALUE_ROLLUP_SECTIONS } from "./rollup-sections";
 import {
@@ -159,6 +161,12 @@ const PAGES: Record<string, Page> = {
       "column sample_key",
       "column elapsed_us",
       "column ottfb_us",
+      "column edge_processing_sum",
+      "column origin_wait_sum",
+      "column origin_download_sum",
+      "column client_download_sum",
+      "column waterfall_first_byte_count",
+      "column waterfall_last_byte_count",
     ],
   },
   assets: {
@@ -275,6 +283,56 @@ const LIMITS = { ...summaryProjectionLimits };
 afterAll(() => Object.assign(summaryProjectionLimits, LIMITS));
 
 const BASE = new Set(["bundle", "bucket", "field", "value", "truncated"]);
+
+it("projects corrected waterfall sums and their independent coverage counts", async () => {
+  const buf = parquetWriteBuffer({
+    kvMetadata: [{ key: "flp_summary", value: "3" }],
+    columnData: [
+      { name: "bundle", type: "STRING", data: ["overview"] },
+      { name: "bucket", type: "TIMESTAMP", data: [new Date(T0)] },
+      { name: "field", type: "STRING", data: [""] },
+      { name: "value", type: "STRING", data: [""] },
+      { name: "truncated", type: "BOOLEAN", data: [false] },
+      { name: "waterfall_count", type: "INT64", data: [BigInt(2)] },
+      { name: "waterfall_first_byte_count", type: "INT64", data: [BigInt(2)] },
+      { name: "waterfall_last_byte_count", type: "INT64", data: [BigInt(2)] },
+      { name: "edge_processing_sum", type: "DOUBLE", data: [50] },
+      { name: "origin_wait_sum", type: "DOUBLE", data: [100] },
+      { name: "origin_download_sum", type: "DOUBLE", data: [200] },
+      { name: "client_download_sum", type: "DOUBLE", data: [300] },
+    ],
+  });
+  const bytes = await withSummaryLayout(buf);
+  const file = { ...FIXTURES.origin.files("hour")[0], key: "corrected-waterfall", size: bytes.byteLength };
+  const buffers = { [file.key]: bytes };
+  const source = projectingSource(fixtureSource([], buffers), buffers);
+  const body = { sections: ["waterfall"] } as PerformanceRollupBody;
+  const response = async (spec: SummarySpec) => {
+    const projection = await readSummaryProjection(source, file, spec);
+    const rollup = (await decodeRollup(projection.parts, 300_000, spec))!;
+    return performanceAggregatesFromRollup({ rollup, dataFromMs: T0, dataThroughMs: T1 }, body)?.waterfall?.avg;
+  };
+  const full = await response(PERFORMANCE_SUMMARY_SPEC);
+  expect(full).toEqual({ edge_processing: 25, origin_wait: 50, origin_download: 100, client_download: 150 });
+  const missingResults = {
+    edge_processing_sum: { edge_processing: NaN, origin_wait: 50, origin_download: 100, client_download: 150 },
+    origin_wait_sum: { edge_processing: 25, origin_wait: NaN, origin_download: 100, client_download: 150 },
+    origin_download_sum: { edge_processing: 25, origin_wait: 50, origin_download: NaN, client_download: 150 },
+    client_download_sum: { edge_processing: 25, origin_wait: 50, origin_download: 100, client_download: NaN },
+    waterfall_first_byte_count: { edge_processing: null, origin_wait: null, origin_download: 100, client_download: 150 },
+    waterfall_last_byte_count: { edge_processing: 25, origin_wait: 50, origin_download: null, client_download: null },
+  };
+  for (const [column, expected] of Object.entries(missingResults)) {
+    const reduced = defineSummarySpec({
+      groups: [...PERFORMANCE_SUMMARY_SPEC.groups],
+      columns: [...PERFORMANCE_SUMMARY_SPEC.columns].filter((name) => name !== column),
+      only: Object.fromEntries([...PERFORMANCE_SUMMARY_SPEC.only].filter(([name]) => name !== column).map(
+        ([name, groups]) => [name, [...groups]],
+      )),
+    });
+    expect(await response(reduced), column).toEqual(expected);
+  }
+});
 
 it("projects the origin timing needed for performance scatter", async () => {
   expect(PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(true);
