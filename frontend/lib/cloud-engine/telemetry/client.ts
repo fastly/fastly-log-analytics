@@ -1031,6 +1031,12 @@ export async function readIngestConvertedFiles(
         const onAbort = () => {
           activeEntry.waiters.delete(waiter);
           signal?.removeEventListener("abort", onAbort);
+          if (activeEntry.waiters.size === 0) {
+            if (inFlightIngestLifecycle.get(activeEntry.key) === activeEntry) {
+              inFlightIngestLifecycle.delete(activeEntry.key);
+            }
+            activeEntry.controller.abort(signal?.reason ?? abortError());
+          }
           reject(abortError());
         };
         signal?.addEventListener("abort", onAbort, { once: true });

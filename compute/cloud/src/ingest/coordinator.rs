@@ -1126,17 +1126,13 @@ fn plan_new<R: Runtime>(
             .filter(|k| merged_recent_keys.contains(k.as_str()))
             .count();
         if kept_recent < merged_recent_keys.len() {
-            let truncated_cursor = plan
+            plan.recent_after = plan
                 .raw_keys
                 .iter()
                 .rfind(|k| merged_recent_keys.contains(k.as_str()))
-                .cloned();
-            if let Some(cursor) = truncated_cursor {
-                plan.recent_after = Some(cursor);
-            } else {
-                plan.recent_after = recent_start_after.filter(|s| !s.is_empty());
-                plan.recent_stop = recent_start_stop;
-            }
+                .cloned()
+                .or_else(|| recent_start_after.filter(|s| !s.is_empty()));
+            plan.recent_stop = recent_start_stop;
         }
     }
     plan.version = plan_version(&plan.segments);
