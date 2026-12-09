@@ -12,7 +12,7 @@ import {
 import { ManifestRequestError } from "./dashboard/catalog-manifest";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { cloudLoadingStore } from "./loading-progress";
-import { parquetFixture } from "./dashboard/test-fixtures";
+import { fixtureSourceMarker, parquetFixture } from "./dashboard/test-fixtures";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { cloudRumAnalytics, cloudRumLiveEvents, cloudRumUsage } from "./rum-wire";
 import { executePerformanceAggregates } from "./performance";
@@ -28,11 +28,14 @@ vi.mock("./active-log-fields", () => ({
 import { handleInsightAvailability, INSIGHT_DEFINITIONS } from "./insights";
 import * as sqlBuilder from "../sqlBuilder";
 import { insightsBaselineFromRollup } from "./insights-rollup";
-import { mergeRollups } from "./dashboard/rollup-query";
+import { emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
 import { valueScanColumns } from "./value";
 import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
+import { insightScanColumns } from "./insight-scans";
+import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
+import { resetCloudMetadataCache } from "./metadata-cache";
 
 const DEFAULT_WHOLE_READ_LIMITS = { ...wholeReadLimits };
 
@@ -101,9 +104,9 @@ beforeEach(async () => {
   cloudLoadingStore.reset();
   vi.mocked(fetchManifest).mockResolvedValue({ files: [file], complete: true });
 });
-afterEach(() => { Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS); vi.restoreAllMocks(); vi.unstubAllGlobals(); clearManifestCache(); cloudLoadingStore.reset(); });
+afterEach(() => { Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS); vi.restoreAllMocks(); vi.unstubAllGlobals(); clearManifestCache(); resetCloudMetadataCache(); cloudLoadingStore.reset(); });
 
-async function analyticalFiles(fixtures: (ManifestFile & { bytes: ArrayBuffer })[]) {
+async function analyticalFiles(fixtures: (ManifestFile & { bytes: ArrayBuffer })[], serviceId = "fixture-service") {
   const entries = fixtures.map((entry) => ({ ...entry, size: entry.bytes.byteLength }));
   source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) =>
     entries.find((candidate) => candidate.key === entry.key)!.bytes.slice(start, end));
@@ -111,7 +114,7 @@ async function analyticalFiles(fixtures: (ManifestFile & { bytes: ArrayBuffer })
   vi.mocked(fetchManifest).mockImplementation(actual.fetchManifest);
   source.fetchJson.mockImplementation(async (path: string) => {
     const url = new URL(path, "http://localhost");
-    expect(url.searchParams.get("service_id")).toBe("fixture-service");
+    expect(url.searchParams.get("service_id")).toBe(serviceId);
     const nativeSeconds = (name: string) => Math.floor(Date.parse(url.searchParams.get(name)!) / 1000) * 1000;
     return {
       files: filesOverlapping(entries.map(({ bytes: _bytes, ...entry }) => entry),
@@ -124,7 +127,7 @@ async function analyticalFiles(fixtures: (ManifestFile & { bytes: ArrayBuffer })
   }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
     String(input) === "/api/log-extents" ? Response.json({ latest_log_at: "2026-11-06T00:00:00Z" })
-      : String(input) === "/api/services" ? Response.json({ services: [{ service_id: "fixture-service" }] })
+      : String(input) === "/api/services" ? Response.json({ services: [{ service_id: serviceId }] })
         : Response.json({ fields: [], groups: [] })));
 }
 
@@ -609,6 +612,119 @@ describe("Cloud first-page analytical range loading", () => {
       detectors: ["error_spikes", "pop_latency_regression"] });
     expect(reads(windowFile.key)).toBe(windowReads);
     expect(reads(baselineFile.key)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    { megabytes: 1, overBudget: false },
+    { megabytes: 7, overBudget: true },
+  ])("shares the real projected-byte budget across a $megabytes MiB window and low-and-slow retry", async ({ megabytes, overBudget }) => {
+    resetCloudMetadataCache();
+    vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const serviceId = `insight-budget-${megabytes}`;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const hour = 3_600_000;
+    const marker = fixtureSourceMarker(["timestamp", "url", "ip", "oretries"], { completeProbability: true });
+    const noiseBytes = new Uint8Array(megabytes * 1024 * 1024);
+    let seed = 0x12345678;
+    for (let i = 0; i < noiseBytes.length; i++) {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      noiseBytes[i] = seed & 255;
+    }
+    const noise = Buffer.from(noiseBytes).toString("base64");
+    const noisyUrls = Array.from({ length: Math.floor(noise.length / 480) }, (_, i) =>
+      `/noise/${noise.slice(i * 480, (i + 1) * 480)}`);
+    const urls = ["/.env", "/wp-admin", "/.git/config", "/.env", "/wp-admin", "/.git/config",
+      ...Array(6).fill("/retry"), ...noisyUrls];
+    const windowMs = end - 12 * hour;
+    const windowBytes = parquetWriteBuffer({ codec: "SNAPPY", columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: urls.map((_, i) => new Date(windowMs + Math.min(i, 6) * 300_000)) },
+      { name: "url", type: "STRING", data: urls },
+      { name: "ip", type: "STRING", data: urls.map((_, i) => i < 6 ? "192.0.2.1" : "192.0.2.2") },
+      { name: "oretries", type: "INT32", data: urls.map((_, i) => i >= 6 && i < 12 ? 2 : 0) },
+      { name: "_fla_source_fields_v1", type: "STRING", data: urls.map(() => marker) },
+    ] });
+    const baselineBytes = parquetWriteBuffer({ codec: "SNAPPY", columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 3 }, (_, i) => new Date(end - 48 * hour + i * 300_000)) },
+      { name: "url", type: "STRING", data: Array(3).fill("/.env") },
+      { name: "ip", type: "STRING", data: Array(3).fill("192.0.2.1") },
+      { name: "oretries", type: "INT32", data: Array(3).fill(0) },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(3).fill(marker) },
+    ] });
+    const windowStart = new Date(end - 24 * hour).toISOString();
+    const endIso = new Date(end).toISOString();
+    const baselineStart = new Date(end - 192 * hour).toISOString();
+    await analyticalFiles([
+      { ...file, key: "processed/request/insight-window.parquet",
+        start: new Date(windowMs).toISOString(), end: new Date(windowMs + hour).toISOString(),
+        rows: urls.length, bytes: windowBytes },
+      { ...file, key: "processed/request/insight-baseline.parquet",
+        start: new Date(end - 48 * hour).toISOString(), end: new Date(end - 47 * hour).toISOString(),
+        rows: 3, bytes: baselineBytes },
+    ], serviceId);
+    const limit = 16 * 1024 * 1024;
+    const measured: number[] = [];
+    for (const [start, detectors] of [
+      [windowStart, ["low_and_slow", "origin_retries"]],
+      [baselineStart, ["low_and_slow"]],
+    ] as const) {
+      const read = await ensureCloudRange(start, endIso, signal, ["request"], {
+        serviceId,
+        projection: { columns: insightScanColumns([], detectors), maxBytes: limit, onMeasured: (bytes) => measured.push(bytes) },
+      });
+      read.release?.();
+    }
+    expect(measured).toHaveLength(2);
+    expect(measured[0]).toBeLessThanOrEqual(limit);
+    expect(measured[1]).toBeLessThanOrEqual(limit);
+    if (overBudget) expect(measured[0] + measured[1]).toBeGreaterThan(limit);
+    else expect(measured[0] + measured[1]).toBeLessThanOrEqual(limit);
+    await getDuckDBEngine().reset();
+    derived.clear();
+    source.fetchRange.mockClear();
+    source.writeDerivedFile.mockClear();
+
+    const rollup = mergeRollups([]);
+    rollup.present = new Set([
+      "ins_ip/ip_ls", "ins_source/ip", "ins_source/url", "ins_source/timestamp", UNSAMPLED_INSIGHT_COVERAGE,
+    ]);
+    rollup.groups = new Map([["ins_ip", new Map([["ip_ls", new Map([
+      ["192.0.2.1", { ...emptyAgg(), requests: 3 }],
+    ])]])]]);
+    vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-flp-insights-followup": "1" },
+      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
+        end_time: endIso, detectors: ["low_and_slow", "origin_retries"] }),
+    }));
+    expect(response?.status).toBe(200);
+    const result = await response!.json();
+    if (overBudget) {
+      expect(result.unevaluated_detectors).toEqual([{
+        id: "low_and_slow", reason: "scan_budget", unit: "bytes",
+        needed: expect.any(Number), limit,
+      }]);
+      expect(result.unevaluated_detectors[0].needed).toBe(measured[0] + measured[1]);
+    } else {
+      expect(result.unevaluated_detectors ?? []).toEqual([]);
+      expect(result.insights.find((card: { id: string }) => card.id === "low_and_slow")).toMatchObject({
+        severity: "warning", items: [{ label: "192.0.2.xxx", current_val: 3 }],
+      });
+      const baselineProjections = source.writeDerivedFile.mock.calls
+        .filter(([key, identity]) => key === "processed/request/insight-baseline.parquet"
+          && (JSON.parse(identity as string) as unknown[]).includes("projection"))
+        .map(([, identity]) => JSON.parse(identity as string) as unknown[]);
+      expect(baselineProjections).toHaveLength(1);
+      expect(baselineProjections[0]).not.toContain("oretries");
+    }
+    expect(result.insights.find((card: { id: string }) => card.id === "origin_retries")).toMatchObject({
+      severity: "warning", items: [{ label: "/retry", current_val: 2 }],
+    });
   });
 
   it("answers Insights availability from the log field settings, reading no files", async () => {
