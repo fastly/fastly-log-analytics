@@ -249,7 +249,7 @@ describe("cloud-engine insights module", () => {
     );
     expect(estimated).toMatchObject({
       _approx: true,
-      _approx_note: "Request counts are inverse-probability estimates from sample_prob.",
+      _approx_note: "Request counts are inverse-probability estimates from sample_prob. Distinct counts cover observed samples only and may use approximate sketches.",
       sampling: { weighted: true, min_sample_prob: 0.25 },
       estimates: {
         approximate: ["latency_regression"],

@@ -1056,7 +1056,8 @@ export interface InsightItem {
 export type InsightNotEvaluated =
   | { reason: "scan_budget"; unit: "bytes" | "files"; needed: number; limit: number }
   | { reason: "summary_schema" }
-  | { reason: "source_coverage" };
+  | { reason: "source_coverage" }
+  | { reason: "sampling" };
 
 export interface InsightCard {
   id: string;
@@ -1121,7 +1122,7 @@ export function build_insights_envelope(
     ...(approximate
       ? {
           _approx: true,
-          _approx_note: "Request counts are inverse-probability estimates from sample_prob.",
+          _approx_note: "Request counts are inverse-probability estimates from sample_prob. Distinct counts cover observed samples only and may use approximate sketches.",
         }
       : {}),
     ...metadata,

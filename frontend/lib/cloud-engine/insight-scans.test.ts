@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getDuckDBEngine } from "./dashboard/test-fixtures";
 import { ALL_TABLE_FIELDS, createNodeBackend, FIELD_DUCKDB_TYPES, type DuckDBReadContext } from "./dashboard/duckdb";
 import {
-  CLOUD_INSIGHT_DETECTORS, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights,
+  CLOUD_INSIGHT_DETECTORS, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
 } from "./insight-scans";
 import { handleInsightAvailability, INSIGHT_DEFINITIONS } from "./insights";
 import { escapeSqlLiteral } from "./sql-validator";
@@ -307,6 +307,118 @@ describe("local Parquet insight scans", () => {
       items: [{ label: "CA", current_val: 4 }],
     });
     expect(result.estimates?.approximate).toContain("new_country_traffic");
+  });
+
+  it("keeps fractional sampled country counts below the detector threshold", async () => {
+    const baseline = endMs - 12.5 * 3_600_000;
+    const current = endMs - 30 * 60_000;
+    const marker = sourceMarker(["timestamp", "country", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, country, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, 'US', 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, 'CA', 0.4, '${marker}')`);
+    settings.ids = new Set(["timestamp", "country"]);
+    const result = await queryCloudInsights(
+      { ...body, baseline_hours: 12, detectors: ["new_country_traffic"] }, options,
+    );
+    expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+  });
+
+  it("uses each row's historical probability in request-size averages", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", "req_header_bytes", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ip, req_header_bytes, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.1', 1000, 1, '${marker}' FROM range(50)`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ip, req_header_bytes, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '192.0.2.1', 1000, 1, '${marker}' FROM range(9)`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ip, req_header_bytes, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '192.0.2.1', 9000, 0.1, '${marker}')`);
+    settings.ids = new Set(["timestamp", "ip", "req_header_bytes"]);
+
+    const result = await queryCloudInsights({ ...body, detectors: ["request_size_anomaly"] }, options);
+
+    expect(result.insights[0].items[0]).toMatchObject({
+      label: "192.0.2.1", current_val: 5211, baseline_val: 1000,
+      meta: { window_requests: 19, baseline_requests: 50 },
+    });
+  });
+
+  it("weights filtered averages without counting null values in the denominator", async () => {
+    const sql = weightInsightAggregateSql(`SELECT AVG(req_header_bytes) FILTER (WHERE is_w) AS avg_bytes
+      FROM (VALUES (1000, 1.0, true), (9000, 10.0, true),
+        (NULL, 1000.0, true), (50000, 100.0, false)) AS t(req_header_bytes, _sample_weight, is_w)`);
+    const [row] = await engine.executeSql(sql);
+    expect(Number(row.avg_bytes)).toBeCloseTo(91000 / 11);
+  });
+
+  it("does not claim sampled percentile detectors were evaluated while retaining count detectors", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "elapsed", "country", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, elapsed, country, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/a', 1000, 'US', 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', 9000, 'CA', 0.1, '${marker}')`);
+    settings.ids = new Set(["timestamp", "url", "elapsed", "country"]);
+    const result = await queryCloudInsights(
+      { ...body, detectors: ["latency_regression", "new_country_traffic"] }, options,
+    );
+    expect(result.insights.find((card) => card.id === "latency_regression")).toMatchObject({
+      items: [], not_evaluated: { reason: "sampling" },
+    });
+    expect(result.insights.find((card) => card.id === "new_country_traffic")?.items[0])
+      .toMatchObject({ label: "CA", current_val: 10 });
+  });
+
+  it("counts low-probability historical rows for stale-browser thresholds", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ua", "ip", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ua, ip, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, 'Mozilla/5.0 Chrome/140.0', '192.0.2.1', 1, '${marker}')`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ua, ip, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, 'Mozilla/5.0 Chrome/118.0', '192.0.2.2', 0.005, '${marker}'
+      FROM range(3)`);
+    settings.ids = new Set(["timestamp", "ua", "ip"]);
+    const result = await queryCloudInsights({ ...body, detectors: ["stale_browser_version"] }, options);
+    expect(result.insights[0].items[0]).toMatchObject({ label: "Chrome 118", current_val: 600 });
+  });
+
+  it("weights numerator and denominator of sampled network-health averages", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "asn", "ploss", "rtt_var", "retrans", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, asn, ploss, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, 64500, 0.01, 1, '${marker}' FROM range(50)`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, asn, ploss, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, 64500, 0.01, 1, '${marker}' FROM range(9)`);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, asn, ploss, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, 64500, 0.2, 0.1, '${marker}')`);
+    settings.ids = new Set(["timestamp", "asn", "ploss", "rtt_var", "retrans"]);
+    const result = await queryCloudInsights({ ...body, detectors: ["network_asn_health"] }, options);
+    expect(result.insights[0].items[0]).toMatchObject({
+      current_val: 11, baseline_val: 1, unit: "% packet loss",
+    });
+  });
+
+  it("evaluates the supported sampled detectors together", async () => {
+    await seedRichHistory();
+    const current = endMs - 1800_000;
+    const marker = sourceMarker([...SEEDED_FIELDS, "host", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, ip, ua, country, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '/login', '192.0.2.2', 'Mozilla/5.0 Chrome/118.0', 'CA', 0.4, '${marker}')`);
+    const result = await queryCloudInsights(body, options);
+    expect(result.sampling).toEqual({ weighted: true, min_sample_prob: 0.4 });
+    expect(result.insights.find((card) => card.id === "new_country_traffic")?.not_evaluated).toBeUndefined();
   });
 
   it.each([false, true])("weights mixed historical rows regardless of current sampling setting (%s)", async (currentlyEnabled) => {

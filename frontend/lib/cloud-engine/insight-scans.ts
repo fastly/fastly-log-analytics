@@ -39,20 +39,35 @@ import { sourceFieldsFromMarker } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
 
+const SAMPLED_UNEVALUATED = new Set([
+  "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
+  "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
+  "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
+  "crawler_disparity",
+]);
+
 export function weightInsightAggregateSql(sql: string): string {
   return sql
     .replace(
-      /(\n\s*)(\(timestamp\s*[<>]=?)/i,
+      /(\n\s*)(\((?:[A-Za-z_][A-Za-z0-9_]*\.)?timestamp\s*[<>]=?)/i,
       "$1_sample_weight,$1$2",
     )
     .replace(/\bCOUNT\s*\(\s*\*\s*\)/gi, "SUM(_sample_weight)")
     .replace(
-      /\bCOUNT\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)/gi,
+      /\bCOUNT\s*\(\s*("[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_.]*)\s*\)/gi,
       "SUM(CASE WHEN $1 IS NOT NULL THEN _sample_weight ELSE 0 END)",
     )
     .replace(
       /\bSUM\s*\(\s*CASE\s+WHEN\s+([\s\S]*?)\s+THEN\s+1(?:\.0)?\s+ELSE\s+0(?:\.0)?\s+END\s*\)/gi,
       "SUM(CASE WHEN $1 THEN _sample_weight ELSE 0 END)",
+    )
+    .replace(
+      /\bSUM\s*\(\s*("[A-Za-z_][A-Za-z0-9_]*"|(?!_sample_weight\b)[A-Za-z_][A-Za-z0-9_]*)\s*\)(?=\s*FILTER\s*\()/gi,
+      "SUM($1 * _sample_weight)",
+    )
+    .replace(
+      /\bAVG\s*\(\s*("[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)\s*\)\s*FILTER\s*\(\s*WHERE\s+([^()]*)\)/gi,
+      "(SUM($1 * _sample_weight) FILTER (WHERE $2) / NULLIF(SUM(_sample_weight) FILTER (WHERE ($2) AND $1 IS NOT NULL), 0))",
     );
 }
 
@@ -371,7 +386,7 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const wanted = (id: string) => !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
+  const wanted = (id: string) => !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -462,6 +477,13 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
+  } : sampled && SAMPLED_UNEVALUATED.has(card.id) ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: this detector requires statistics that are not weighted for sampled requests.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "sampling" as const },
   } : card);
   const unevaluated = envelope.insights
     .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
