@@ -448,6 +448,7 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
         ("ratio", Kind::Float64),
         ("flag", Kind::Bool),
         ("empty", Kind::Utf8),
+        ("extension_probe", Kind::Utf8),
         ("cmcd_br", Kind::Int64),
         ("rum_lcp", Kind::Float64),
         ("edge_x", Kind::Utf8),
@@ -459,8 +460,10 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
         .map(|i| {
             let tenant = ["acme", "acme", "beta"][i as usize % 3];
             json!({"timestamp": iso(BASE * 1000 + i), "ip": format!("10.0.0.{i}"),
+                "_fla_source_fields_v1": "00:extension_probe",
                 "tenant": tenant, "score": i % 2,
-                "ratio": 0.5, "flag": i % 2 == 0, "cmcd_br": 3000, "rum_lcp": 1.5,
+                "ratio": 0.5, "flag": i % 2 == 0, "extension_probe": if i == 5 { None } else if i < 4 { Some("alpha") } else { Some("beta") },
+                "cmcd_br": 3000, "rum_lcp": 1.5,
                 "edge_x": "e", "fastly_req_id": format!("r{i}"),
                 "lt_run_id": "run-7", "lt_request_id": format!("q{i}")})
         })
@@ -480,6 +483,10 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
     assert_eq!(totals["score"], 6);
     assert_eq!(totals["ratio"], 6);
     assert_eq!(totals["flag"], 6);
+    assert_eq!(totals["extension_probe"], 5);
+    assert!(bundle(&out, "dim_totals")
+        .iter()
+        .any(|row| { row["value"] == "ins_source" && row["field"] == "extension_probe" }));
     assert_eq!(
         totals["empty"], 0,
         "an all-null custom column still gets a total"
@@ -520,6 +527,10 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
         BTreeMap::from([("false".into(), 3), ("true".into(), 3)])
     );
     assert_eq!(values("ratio"), BTreeMap::from([("0.5".into(), 6)]));
+    assert_eq!(
+        values("extension_probe"),
+        BTreeMap::from([("alpha".into(), 4), ("beta".into(), 1)])
+    );
     assert!(!bundle(&out, "all_fields_ip")
         .iter()
         .any(|r| r["field"] == "tenant"));

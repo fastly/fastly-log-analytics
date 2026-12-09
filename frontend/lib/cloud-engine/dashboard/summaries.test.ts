@@ -38,6 +38,8 @@ import { readColumns } from "./parquet";
 import { editSummaryRows, LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits } from "./summary-projection";
 import { fixtureSource, fixtureSourceMarker, parquetFixture, projectingSource, rangedReadsOnly } from "./test-fixtures";
+import { insightsDeferredDetectors } from "../insights-rollup";
+import { GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../../generated/catalogMeta.generated";
 
 async function decodeSummary(
   data: ArrayBuffer | readonly ArrayBuffer[],
@@ -649,6 +651,78 @@ describe("summary readers", () => {
     expect(
       await decodeSummary(write("2"), t, t + 3_600_000, custom),
     ).toBeNull();
+  });
+
+  it("projects a synthetic custom field and preserves its coverage through merging", async () => {
+    const t = Date.parse("2027-01-15T08:00:00Z");
+    const make = (captured: boolean, values: boolean) => {
+      const rows: [string, string | null, string | null, number][] = [
+        ["time_series", null, null, 6],
+        ["field_totals", "extension_probe", null, values ? 5 : 0],
+        ["field_totals", "decoy", null, 6],
+        ["all_fields", "decoy", "unrequested", 6],
+        ["dim_totals", "ip_win", "ins_ip", 0],
+      ];
+      if (captured) rows.push(["dim_totals", "extension_probe", "ins_source", 0]);
+      if (values) rows.push(["all_fields", "extension_probe", "alpha", 4], ["all_fields", "extension_probe", "beta", 1]);
+      return parquetWriteBuffer({
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r[0]) },
+          { name: "bucket", type: "TIMESTAMP", data: rows.map(() => new Date(t)) },
+          { name: "field", type: "STRING", data: rows.map((r) => r[1]) },
+          { name: "value", type: "STRING", data: rows.map((r) => r[2]) },
+          { name: "count", type: "INT64", data: rows.map((r) => r[0] === "time_series" ? null : BigInt(r[3])) },
+          { name: "requests", type: "INT64", data: rows.map((r) => r[0] === "time_series" ? BigInt(r[3]) : null) },
+        ],
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+      });
+    };
+    const requirementGroups = Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) =>
+      [...requirement.all ?? [], ...requirement.window_all ?? [], ...(requirement.any ?? []).map((choice) => choice.group)]
+        .map((key) => key.split("/")[0]),
+    );
+    const spec = defineSummarySpec({
+      groups: ["time_series", "all_fields", "field_totals", "field_ip_totals", "dim_totals", "ins_source", "ins_ip", ...requirementGroups],
+      columns: ["count", "requests"],
+      fields: { all_fields: ["extension_probe"], ins_source: ["extension_probe"] },
+    });
+    const decode = async (bytes: ArrayBuffer) => {
+      const key = "processed/summary/request/extension-probe.parquet";
+      const buffers = { [key]: bytes };
+      const source = projectingSource(fixtureSource([], buffers), buffers);
+      const projection = await readSummaryProjection(source, {
+        key, start: new Date(t).toISOString(), end: new Date(t + 300_000).toISOString(), size: bytes.byteLength, rows: 1,
+      }, spec);
+      expect(projection.whole).toBe(false);
+      const rollup = await decodeRollup(projection.parts, 300_000, spec);
+      expect(rollup).not.toBeNull();
+      return rollup!;
+    };
+    const savedLimits = { ...summaryProjectionLimits };
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: Infinity });
+    GENERATED_INSIGHT_SUMMARY_CONTRACT.extension_probe_detector = {
+      all: ["ins_ip/ip_win"], required_fields: ["extension_probe"],
+    };
+    try {
+      const captured = await decode(make(true, true));
+      const empty = await decode(make(true, false));
+      const unknown = await decode(make(false, false));
+      expect(rollupToDecodedSummary(captured, t, t + 300_000, [{ id: "extension_probe", type: "string" }]))
+        .toMatchObject({ rollup: { counts: { extension_probe: [["alpha", 4], ["beta", 1]] }, nonNull: { extension_probe: 5 } } });
+      expect(captured.fields.has("decoy")).toBe(false);
+      expect(captured.fieldTotals?.has("decoy")).toBe(false);
+      expect(empty.present?.has("ins_source/extension_probe")).toBe(true);
+      expect(empty.fieldTotals?.get("extension_probe")).toBe(0);
+      expect(unknown.present?.has("ins_source/extension_probe")).toBe(false);
+      expect(mergeRollups([captured, unknown]).present?.has("ins_source/extension_probe")).toBe(false);
+      expect(insightsDeferredDetectors(captured).has("extension_probe_detector")).toBe(false);
+      expect(insightsDeferredDetectors(empty).has("extension_probe_detector")).toBe(false);
+      expect(insightsDeferredDetectors(unknown).has("extension_probe_detector")).toBe(true);
+      expect(insightsDeferredDetectors(mergeRollups([captured, unknown])).has("extension_probe_detector")).toBe(true);
+    } finally {
+      delete GENERATED_INSIGHT_SUMMARY_CONTRACT.extension_probe_detector;
+      Object.assign(summaryProjectionLimits, savedLimits);
+    }
   });
 
   it("rejects a summary of another version or reaching outside the range", async () => {

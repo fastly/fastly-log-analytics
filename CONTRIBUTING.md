@@ -76,9 +76,14 @@ These settings checks do not prove that a field was captured throughout a
 historical window. Unfiltered cards and analytics panels do not all propagate
 Cloud source-coverage metadata, and High-Scale field settings describe the
 current configuration. Treat their historical completeness as unverified, not
-as an empty result. Other pages, including Cache, Performance, Logs, Query,
-Sessions and Streaming, require their own consumer checks when a field they use
-changes; the inventory above is not a guarantee for every page or widget.
+as an empty result. Cache is browser-storage diagnostics, not a request-field
+rollup. Logs shows the ingestion and schema views; Query discovers fields from
+the catalog and schema and reads the selected dataset.
+Performance has explicit raw columns, summary projections and reducers;
+Sessions has explicit list/detail columns and uses current settings for field
+flags. Streaming has its own CMCD columns and summaries. These pages still need
+individual checks for field changes and historical coverage; the inventory
+above is not a guarantee for every page or widget.
 
 Run `make cloud-sync-catalog` after changing catalog metadata, then run
 `uv run python scripts/generate_catalog_artifacts.py --check` and the focused

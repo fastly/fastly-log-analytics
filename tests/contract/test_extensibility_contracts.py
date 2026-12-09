@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -98,6 +99,98 @@ def test_cloud_catalog_json_exports_wire_slots_summary_and_sketches() -> None:
     from backend.provision.session_scoring.orchestrate import _SCORING_CUSTOM_FIELDS
 
     assert cloud_cat["scoring_fields"] == [{**cf, "duckdb_type": cf["sql_type"]} for cf in _SCORING_CUSTOM_FIELDS]
+
+
+def test_synthetic_catalog_field_reaches_generated_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    class MemoryFile:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def read_text(self, *, encoding: str) -> str:
+            return self.value
+
+        def write_text(self, value: str, *, encoding: str) -> None:
+            self.value = value
+
+    slot = max(entry["wire_slot"] for entry in catalog.LOG_FIELD_CATALOG if entry.get("wire_slot") is not None) + 1
+    field = catalog._f(
+        "extension_probe",
+        "A",
+        "Extension Probe",
+        "Synthetic field.",
+        '"extension_probe":"x"',
+        "VARCHAR",
+        16,
+        wire_slot=slot,
+        cloud_summary=True,
+        dashboard_category="request",
+        cloud_card_category="request",
+    )
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    schema = MemoryFile(generator.SCHEMA_PATH.read_text(encoding="utf-8"))
+    monkeypatch.setattr(generator, "SCHEMA_PATH", schema)
+    definitions = json.loads(generator.CATALOGS_PATH.read_text(encoding="utf-8"))
+    definitions["insight_definitions"].append(
+        {
+            "id": "extension_probe_detector",
+            "required_fields": ["extension_probe"],
+            "cloud_rollup": {"all": ["ins_ip/ip_win"]},
+        }
+    )
+    monkeypatch.setattr(generator, "CATALOGS_PATH", MemoryFile(json.dumps(definitions)))
+
+    assert any("extension_probe" in error for error in generator._check_schema_contracts())
+    assert generator._sync_missing_schema_fields()
+    assert generator._check_schema_contracts() == []
+    assert next(col for col in json.loads(schema.value)["shared"] if col["name"] == "extension_probe") == {
+        "name": "extension_probe",
+        "type": "VARCHAR",
+        "nullable": True,
+        "aliases": [],
+    }
+
+    rendered = generator._render_ts()
+
+    def generated(name: str) -> Any:
+        value = rendered.split(f"export const {name}:", 1)[1].split(" = ", 1)[1]
+        return json.JSONDecoder().raw_decode(value)[0]
+
+    assert generated("GENERATED_CLOUD_WIRE_SLOTS")["extension_probe"] == slot
+    assert generated("GENERATED_CLOUD_REQUEST_DUCKDB_TYPES")["extension_probe"] == "VARCHAR"
+    assert "extension_probe" in generated("GENERATED_CARD_FIELDS")
+    assert "extension_probe" in generated("GENERATED_CLOUD_SUMMARY_FIELDS")
+    assert generated("GENERATED_INSIGHT_SUMMARY_CONTRACT")["extension_probe_detector"] == {
+        "all": ["ins_ip/ip_win"],
+        "required_fields": ["extension_probe"],
+    }
+
+
+@pytest.mark.parametrize("category_key", ["cloud_card_category", "dashboard_category"])
+@pytest.mark.parametrize("category", ["requset", ""])
+def test_generator_rejects_unknown_card_category(
+    monkeypatch: pytest.MonkeyPatch, category_key: str, category: str
+) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    slot = max(entry["wire_slot"] for entry in catalog.LOG_FIELD_CATALOG if entry.get("wire_slot") is not None) + 1
+    field = catalog._f(
+        "extension_probe",
+        "A",
+        "Extension Probe",
+        "Synthetic field.",
+        '"extension_probe":"x"',
+        wire_slot=slot,
+        cloud_summary=True,
+    )
+    field[category_key] = category
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match=f"extension_probe.*{category_key}.*{category}"):
+        generator._render_ts()
+    if category_key == "cloud_card_category":
+        with pytest.raises(ValueError, match=f"extension_probe.*{category_key}.*{category}"):
+            catalog.get_cloud_summary_fields()
 
 
 def test_catalog_artifacts_generator_check_passes() -> None:

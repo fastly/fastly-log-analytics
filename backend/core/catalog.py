@@ -1009,9 +1009,12 @@ def get_cloud_ip_sketch_fields() -> list[str]:
 
 def _categories_for_key(key: str) -> list[dict[str, Any]]:
     by_cat: dict[str, list[tuple[int, str]]] = {}
+    valid_categories = {cat_id for cat_id, _, _ in _UI_CATEGORY_DEFS}
     for idx, entry in enumerate(LOG_FIELD_CATALOG):
         cat = entry.get(key)
-        if cat:
+        if cat is not None:
+            if not isinstance(cat, str) or cat not in valid_categories:
+                raise ValueError(f"{entry['id']}: invalid {key}: {cat!r}")
             by_cat.setdefault(str(cat), []).append((idx, str(entry["id"])))
     result: list[dict[str, Any]] = []
     for cat_id, label, tint in _UI_CATEGORY_DEFS:
