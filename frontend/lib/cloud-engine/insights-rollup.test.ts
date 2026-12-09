@@ -2334,6 +2334,18 @@ const defaultCtx = {
       .toEqual(["/\ue000", "/😀"]);
   });
 
+  it("places empty URL before null when retry groups tie at the limit", async () => {
+    const urlAggregateRows = [
+      { url: null, oret_w_cnt: 5, oret_w_avg: 1, oret_w_max: 1 },
+      { url: "", oret_w_cnt: 5, oret_w_avg: 1, oret_w_max: 2 },
+      ...Array.from({ length: 9 }, (_, i) => ({ url: `/${i}`, oret_w_cnt: 5, oret_w_avg: 2, oret_w_max: 2 })),
+    ];
+    const env = await handleInsights(req, { ...defaultCtx, urlAggregateRows });
+    const items = env.insights.find((card) => card.id === "origin_retries")!.items;
+    expect(items).toHaveLength(10);
+    expect(items[9].meta.filters).toEqual({ url: "" });
+  });
+
   it("region_latency", async () => {
     const trigger = { dimension: "server_region", server_region: "US", w_lat_total: 5, b_lat_total: 20, w_p95: 1000, b_p95: 400 };
     const noFloor = { dimension: "server_region", server_region: "EU", w_lat_total: 5, b_lat_total: 20, w_p95: 500, b_p95: 400 };

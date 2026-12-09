@@ -685,7 +685,7 @@ DETECTIONS: dict[str, Detection] = {
             "url, count() AS requests, round(avg(oretries), 2) AS avg_retries, max(oretries) AS max_retries",
             "url",
             having="requests >= 5",
-            order_by="avg_retries DESC, coalesce(url, '') ASC",
+            order_by="avg_retries DESC, coalesce(url, '') ASC, isNull(url) ASC",
             limit=insight_result_limit("origin_retries"),
         ),
         row_filter="oretries > 0",

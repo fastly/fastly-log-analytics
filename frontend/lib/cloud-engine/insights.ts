@@ -1971,7 +1971,10 @@ export async function handleInsights(
         for (let i = 0; i < Math.min(left.length, right.length); i++) {
           if (left[i] !== right[i]) return left[i] - right[i];
         }
-        return left.length - right.length;
+        const lengthDiff = left.length - right.length;
+        if (lengthDiff) return lengthDiff;
+        const isNull = (item: InsightItem) => (item.meta.filters as { url?: unknown })?.url == null;
+        return Number(isNull(a)) - Number(isNull(b));
       });
     } else if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "residential_fingerprint_dispersion", "session_harvesting"].includes(d.id)) {
       items.sort((a, b) => Math.abs(b.current_val - b.baseline_val) - Math.abs(a.current_val - a.baseline_val));

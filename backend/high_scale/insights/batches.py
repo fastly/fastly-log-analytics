@@ -829,7 +829,7 @@ def _extract_window_url(
     tail: list[tuple[str, float, float, float, int]] = []
     ttl: list[tuple[str, float, float, float, int]] = []
     img: list[tuple[str, int, int, float, float]] = []
-    ret: list[tuple[str, int, float, int]] = []
+    ret: list[tuple[str, int, float, int, bool]] = []
 
     for r in rows:
         url = str(r.get("url") or "")
@@ -853,7 +853,7 @@ def _extract_window_url(
         if "origin_retries" in active:
             ret_cnt = _int(r.get("ret_cnt"))
             if ret_cnt >= 5:
-                ret.append((url, ret_cnt, _float(r.get("ret_avg")), _int(r.get("ret_max"))))
+                ret.append((url, ret_cnt, _float(r.get("ret_avg")), _int(r.get("ret_max")), r.get("url") is None))
 
     if "tail_latency" in active:
         out["tail_latency"] = sorted(tail, key=lambda x: x[3], reverse=True)[:15]
@@ -862,7 +862,9 @@ def _extract_window_url(
     if "image_optimization_opportunities" in active:
         out["image_optimization_opportunities"] = sorted(img, key=lambda x: x[2], reverse=True)[:15]
     if "origin_retries" in active:
-        out["origin_retries"] = sorted(ret, key=lambda x: (-x[2], x[0]))[: insight_result_limit("origin_retries")]
+        out["origin_retries"] = [
+            row[:4] for row in sorted(ret, key=lambda x: (-x[2], x[0], x[4]))[: insight_result_limit("origin_retries")]
+        ]
     return out
 
 

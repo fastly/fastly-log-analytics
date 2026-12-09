@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 
 import pytest
 
@@ -21,6 +22,20 @@ from backend.repositories.insights.shaping import (
 from backend.repositories.security.watchdog import summarize_bot_efficiency_rows
 from backend.utils import bot_sources
 from backend.utils.bot_sources import load_source, resolve_bot_display_name
+
+
+def test_origin_retries_null_and_empty_tie_at_limit_is_deterministic() -> None:
+    from backend.repositories.insights.definitions.errors_and_cache import ORIGIN_RETRIES
+
+    conn = sqlite3.connect(":memory:")
+    conn.create_function("ROUND_EVEN", 2, round)
+    conn.execute("CREATE TABLE logs (url TEXT, timestamp TEXT, oretries INTEGER)")
+    for url, retries in [(None, 1), ("", 1), *((f"/{i}", 2) for i in range(9))]:
+        conn.executemany("INSERT INTO logs VALUES (?, '2026-01-01', ?)", [(url, retries)] * 5)
+    sql = ORIGIN_RETRIES.format(url_col='"url"', table_name="logs").replace("CAST(? AS TIMESTAMPTZ)", "?")
+    rows = conn.execute(sql, ("2025-01-01",)).fetchall()
+    assert len(rows) == 10
+    assert rows[-1][0] == ""
 
 
 def test_resolve_bot_display_name_and_efficiency_without_runtime_cache(tmp_path, monkeypatch) -> None:

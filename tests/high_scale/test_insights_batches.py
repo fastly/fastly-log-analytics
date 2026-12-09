@@ -522,6 +522,16 @@ def test_origin_retries_batch_orders_equal_averages_by_url_before_limit() -> Non
     assert result["origin_retries"] == [(f"/a{i:02}", 8, 2.34, 3) for i in range(10)]
 
 
+def test_origin_retries_batch_places_empty_before_null_at_the_limit() -> None:
+    rows = [
+        {"url": None, "ret_cnt": 5, "ret_avg": 1.0, "ret_max": 1},
+        {"url": "", "ret_cnt": 5, "ret_avg": 1.0, "ret_max": 2},
+        *[{"url": f"/{i}", "ret_cnt": 5, "ret_avg": 2.0, "ret_max": 2} for i in range(9)],
+    ]
+    result = batches._extract_window_url(rows, {"origin_retries"}, window_hours=1, baseline_hours=1)
+    assert result["origin_retries"][-1] == ("", 5, 1.0, 2)
+
+
 def test_origin_retries_standalone_sql_uses_the_catalog_limit_and_tie_break() -> None:
     from backend.core.insight_definitions import INSIGHT_DEFINITIONS
 
@@ -529,7 +539,7 @@ def test_origin_retries_standalone_sql_uses_the_catalog_limit_and_tie_break() ->
     sql = sql_queries.DETECTIONS["origin_retries"].sql
     assert definition["result_limit"] == 10
     assert f"LIMIT {definition['result_limit']}" in sql
-    assert "ORDER BY avg_retries DESC, coalesce(url, '') ASC" in sql
+    assert "ORDER BY avg_retries DESC, coalesce(url, '') ASC, isNull(url) ASC" in sql
 
 
 def test_remaining_batches_extract_and_shape_cards(monkeypatch: pytest.MonkeyPatch) -> None:
