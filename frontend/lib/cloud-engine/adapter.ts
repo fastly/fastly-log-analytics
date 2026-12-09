@@ -3361,15 +3361,7 @@ async function dispatchCloudUsageRequest(
   if (pathname === "/api/usage/current-storage") {
     const payload = endpoints.currentStorage();
     const debug = usageDebug(resolvedStorageBilling?.intervals.length ?? 0);
-    try {
-      return jsonResponse(payload, request, debug);
-    } catch (err) {
-      if (err instanceof RangeError && !omitIntervals && payload.storage_intervals) {
-        const { storage_intervals: _omitted, ...compactPayload } = payload;
-        return jsonResponse(compactPayload, request, debug);
-      }
-      throw err;
-    }
+    return jsonResponse(payload, request, debug);
   }
   if (pathname === "/api/usage/operations") {
     const payload = endpoints.operations();
