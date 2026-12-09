@@ -88,6 +88,7 @@ interface ReportShellProps {
   children: React.ReactNode
   isReadyOverride?: boolean
   requireService?: boolean
+  hideHeader?: boolean
   className?: string
   queryError?: { message: string; onRetry?: () => void } | null
 }
@@ -100,6 +101,7 @@ export function ReportShell({
   children,
   isReadyOverride,
   requireService = true,
+  hideHeader = false,
   className,
   queryError
 }: ReportShellProps) {
@@ -121,9 +123,11 @@ export function ReportShell({
 
   return (
     <div className={cn("space-y-6", className)}>
-      <PageHeader title={title} description={description}>
-        {headerActions}
-      </PageHeader>
+      {!hideHeader && (
+        <PageHeader title={title} description={description}>
+          {headerActions}
+        </PageHeader>
+      )}
 
       {queryError ? (
         <div
@@ -290,6 +294,7 @@ interface ReportLayoutProps {
   defaultInterval?: ChartInterval
   headerActions?: React.ReactNode
   serviceId?: string | null
+  hideHeader?: boolean
   /** Set false when the child page owns the ?metric= URL query param directly via nuqs (e.g. /origin). */
   syncMetricFromUrl?: boolean
   children: (props: ReportLayoutRenderProps) => React.ReactNode
@@ -303,6 +308,7 @@ export function ReportLayout({
   defaultInterval = '1 hour',
   headerActions,
   serviceId,
+  hideHeader = false,
   syncMetricFromUrl = true,
   children
 }: ReportLayoutProps) {
@@ -342,6 +348,7 @@ export function ReportLayout({
       description={description}
       icon={icon}
       headerActions={headerActions}
+      hideHeader={hideHeader}
     >
       {children({
         config,

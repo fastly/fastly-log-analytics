@@ -1,10 +1,11 @@
 // @vitest-environment node
 import { parquetMetadata } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetBotSourceCacheForTests } from "./bots/classify";
 import { type DuckDBReadContext, DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import { Hll } from "./dashboard/hll";
+import * as manifestModule from "./dashboard/manifest";
 import type { ManifestFile } from "./dashboard/manifest";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { MissingCloudFileError } from "./dashboard/file-errors";
@@ -19,7 +20,9 @@ import {
   type SecuritySectionName,
 } from "./security";
 import {
+  clearSecurityRollupCache,
   decodeSecuritySummary,
+  querySecurityRollup,
   SECURITY_SUMMARY_SPEC,
   SECURITY_THREAT_INTEL_SUMMARY_SPEC,
   SECURITY_TLS_SUMMARY_SPEC,
@@ -30,6 +33,8 @@ import {
   securityRollupEligible,
   threatIntelFromRollup,
 } from "./security-rollup";
+import { readSecurityResidual } from "./security-residual";
+import { rangedReadsOnly } from "./dashboard/test-fixtures";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -923,5 +928,169 @@ describe("securityFromRollup on projected summaries", () => {
     const full = await securityFromRollup("/api/security/threat-intel", body(),
       fixtureSource([fixturePage(SV_RAW)], SV.buffers, { json: [], files: [] }, [fixturePage(SV_LISTS[0][1])]));
     expect(got).toMatchObject({ data: (full as { data: unknown }).data });
+  });
+});
+
+describe("security rollup 24h day_compact residual & manifest dedup", () => {
+  afterEach(() => {
+    clearSecurityRollupCache();
+  });
+
+  it("plans 24h hour_bundles plus a bridging 20 MiB day_compact via residualWindows without double-counting bundled rows", async () => {
+    const day0 = Date.UTC(2027, 0, 15, 0, 0, 0);
+    const dayEnd = day0 + 24 * HOUR;
+    const summaryFiles: ManifestFile[] = [];
+    const buffers: Record<string, ArrayBuffer> = {};
+
+    for (let h = 0; h < 23; h++) {
+      const hStart = day0 + h * HOUR;
+      const hh = String(h).padStart(2, "0");
+      const key = `processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=${hh}-c4-n1-h0000000000000001.parquet`;
+      const row: Row = {
+        ts: hStart + 60_000,
+        ip: `10.1.0.${h + 1}`,
+        tls: `fp-hour-${hh}`,
+        cipher: "TLS_AES_128_GCM_SHA256",
+        hdr: 512,
+        conn: 1,
+        v6: false,
+        ptype: "public",
+        waf: null,
+      };
+      const buf = summaryParquet([row]);
+      buffers[key] = buf;
+      summaryFiles.push({
+        key,
+        start: new Date(hStart).toISOString(),
+        end: new Date(hStart + HOUR).toISOString(),
+        size: buf.byteLength,
+        rows: 1,
+        kind: "hour",
+        sources: 4,
+      });
+    }
+
+    const compactKey = `processed/request/year=2027/month=01/day=15/compact=${day0 / 1000}-${dayEnd / 1000}-c24-n6-abc.parquet`;
+    const compactRows: Row[] = [
+      // Hours already covered by hour_bundles: must NOT be double-counted.
+      { ts: day0 + 60_000, ip: "10.9.0.1", tls: "fp-bundled-dup", cipher: "TLS_AES_128_GCM_SHA256", hdr: 512, conn: 1, v6: false, ptype: "public", waf: null },
+      { ts: day0 + 12 * HOUR + 60_000, ip: "10.9.0.2", tls: "fp-bundled-dup", cipher: "TLS_AES_128_GCM_SHA256", hdr: 512, conn: 1, v6: false, ptype: "public", waf: null },
+      // Hour 23 uncovered by hour_bundles: MUST be counted.
+      { ts: day0 + 23 * HOUR + 60_000, ip: "10.9.0.3", tls: "fp-uncovered-h23", cipher: "TLS_AES_128_GCM_SHA256", hdr: 512, conn: 1, v6: true, ptype: "vpn", waf: null },
+      { ts: day0 + 23 * HOUR + 120_000, ip: "10.9.0.4", tls: "fp-uncovered-h23", cipher: "TLS_AES_128_GCM_SHA256", hdr: 512, conn: 1, v6: true, ptype: "vpn", waf: null },
+    ];
+    const compactBuf = rawParquet(compactRows);
+    buffers[compactKey] = compactBuf;
+    const rawFiles: ManifestFile[] = [{
+      key: compactKey,
+      start: new Date(day0).toISOString(),
+      end: new Date(dayEnd).toISOString(),
+      size: 20 * 1024 * 1024,
+      rows: compactRows.length,
+    }];
+
+    const src = fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage(summaryFiles)]);
+    const rollup = await querySecurityRollup(src, {
+      fromMs: day0,
+      toMs: dayEnd,
+      hourly: true,
+    });
+    expect(rollup).not.toBeNull();
+    const out = await securityAggregatesFromRollup(rollup!, {
+      start_time: new Date(day0).toISOString(),
+      end_time: new Date(dayEnd).toISOString(),
+      bucket_seconds: 3600,
+      sections: ["tls_fingerprints", "ipv6_adoption"],
+    });
+    expect(out).not.toBeNull();
+    const fpCounts = new Map(out!.tls_fingerprints!.map((r) => [r.fingerprint, r.request_count]));
+    expect(fpCounts.get("fp-bundled-dup")).toBeUndefined();
+    expect(fpCounts.get("fp-uncovered-h23")).toBe(2);
+    expect(fpCounts.get("fp-hour-00")).toBe(1);
+    expect(fpCounts.get("fp-hour-17")).toBe(1);
+    expect(out!.ipv6_adoption).toHaveLength(24);
+    expect(out!.ipv6_adoption![23].pct).toBe(100);
+
+    // Also verify readSecurityResidual uses residualWindows range projection on multi-row-group day_compact.
+    rangedReadsOnly();
+    const multiRgBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: compactRows.map((r) => new Date(r.ts!)) },
+        { name: "ts_ms", type: "INT64", data: compactRows.map((r) => BigInt(r.ts!)) },
+        { name: "ip", type: "STRING", data: compactRows.map((r) => r.ip) },
+        { name: "tls_ciphers_sha", type: "STRING", data: compactRows.map((r) => r.tls) },
+      ],
+      rowGroupSize: 2,
+    });
+    const rangedFile: ManifestFile = {
+      key: compactKey,
+      start: new Date(day0).toISOString(),
+      end: new Date(dayEnd).toISOString(),
+      size: multiRgBuf.byteLength,
+      rows: compactRows.length,
+    };
+    const rangedSrc = projectingSource(
+      fixtureSource([fixturePage([rangedFile])], { [compactKey]: multiRgBuf }),
+      { [compactKey]: multiRgBuf },
+    );
+    const residualWindows = new Map([[compactKey, [{ startMs: day0 + 23 * HOUR, endMs: dayEnd }]]]);
+    const residualParts = await (readSecurityResidual as (...args: unknown[]) => Promise<{ key: string; summary: SecurityRollup["files"][number]["summary"] }[]>)(
+      rangedSrc,
+      [rangedFile],
+      day0,
+      dayEnd,
+      SECURITY_TLS_SUMMARY_SPEC,
+      new AbortController().signal,
+      () => {},
+      residualWindows,
+    );
+    expect(residualParts).toHaveLength(1);
+    expect(residualParts[0].summary.requests).toBe(2);
+    expect(residualParts[0].summary.fields.get("tls_ciphers_sha")?.get("fp-uncovered-h23")).toBe(2);
+    expect(residualParts[0].summary.fields.get("tls_ciphers_sha")?.get("fp-bundled-dup")).toBeUndefined();
+  });
+
+  it("deduplicates concurrent fetchManifestWithSummaries calls across simultaneous securityFromRollup waves", async () => {
+    const fetchManifestSpy = vi.spyOn(manifestModule, "fetchManifestWithSummaries");
+    try {
+      let releaseManifest!: () => void;
+      const manifestGate = new Promise<void>((resolve) => { releaseManifest = resolve; });
+      const base = fixtureSource([fixturePage(SV_RAW)], SV.buffers, { json: [], files: [] }, [fixturePage(SV_LISTS[0][1])]);
+      const origFetchJson = base.fetchJson;
+      let jsonCalls = 0;
+      base.fetchJson = async (url, signal) => {
+        jsonCalls += 1;
+        await manifestGate;
+        signal?.throwIfAborted();
+        return origFetchJson(url, signal);
+      };
+
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const wave1 = securityFromRollup(
+        PATH,
+        body({ sections: ["wellknown_bots", "bot_efficiency", "top_ips_header"] }),
+        base,
+        ac1.signal,
+      );
+      const wave2 = securityFromRollup(
+        PATH,
+        body({ sections: ["tls_fingerprints", "ipv6_adoption"] }),
+        base,
+        ac2.signal,
+      );
+
+      await vi.waitFor(() => expect(jsonCalls).toBe(1));
+      // Aborting wave1 while wave2 is still waiting must not abort the shared manifest fetch.
+      ac1.abort();
+      await expect(wave1).rejects.toThrow();
+      releaseManifest();
+      const res2 = await wave2;
+      expect(res2).not.toBeNull();
+      expect(fetchManifestSpy).toHaveBeenCalledTimes(1);
+      expect(jsonCalls).toBe(1);
+    } finally {
+      fetchManifestSpy.mockRestore();
+    }
   });
 });

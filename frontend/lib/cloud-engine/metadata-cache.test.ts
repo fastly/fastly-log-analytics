@@ -198,7 +198,67 @@ describe("Cloud scan metadata", () => {
     expect((await handleCloudAnalyticalRequest(scan()))?.ok).toBe(true);
     const counts = calls(fetcher).reduce<Record<string, number>>((acc, path) => ({ ...acc, [path]: (acc[path] ?? 0) + 1 }), {});
     expect(counts["/api/services"] ?? 0).toBe(0);
+    expect(counts["/api/log-fields/catalog"] ?? 0).toBe(0);
     expect(counts["/api/log-extents"]).toBe(1);
+  });
+
+  it("seeds built-in /api/log-fields/catalog from /api/bootstrap without leaking active service custom fields", async () => {
+    const bootstrapWithCustom = {
+      ...nativeBootstrap,
+      services: [
+        {
+          service_id: "fixture-a",
+          name: "Fixture A",
+          active_log_field_ids: ["status", "custom_a"],
+          log_fields: { custom_fields: [{ name: "custom_a", enabled: true, sql_type: "VARCHAR" }] },
+        },
+        {
+          service_id: "fixture-b",
+          name: "Fixture B",
+          active_log_field_ids: ["status"],
+          log_fields: { custom_fields: [] },
+        },
+      ],
+      log_fields_catalog: {
+        groups: [{ id: "http", label: "HTTP" }],
+        fields: [
+          { id: "status", label: "Status" },
+          { id: "custom_a", label: "Custom A", is_custom: true },
+        ],
+      },
+    };
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const path = input instanceof Request ? new URL(input.url).pathname : String(input);
+      if (path === "/api/bootstrap") return Response.json(bootstrapWithCustom);
+      if (path === "/api/log-extents") return Response.json({ latest_log_at: "2026-11-02T00:00:00Z" });
+      if (path === "/api/log-fields/catalog") {
+        throw new Error("unexpected network fetch to /api/log-fields/catalog");
+      }
+      if (path === "/api/services") {
+        throw new Error("unexpected network fetch to /api/services");
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    expect((await handleCloudAnalyticalRequest(new Request("http://localhost/api/bootstrap")))?.ok).toBe(true);
+    expect((await handleCloudAnalyticalRequest(scan()))?.ok).toBe(true);
+
+    const catBRes = await handleCloudAnalyticalRequest(
+      new Request("http://localhost/api/log-fields/catalog?service_id=fixture-b"),
+    );
+    expect(catBRes?.ok).toBe(true);
+    const catB = await catBRes!.json() as { fields: Array<{ id: string }>; groups: Array<{ id: string }> };
+    expect(catB.groups).toEqual([{ id: "http", label: "HTTP" }]);
+    expect(catB.fields.map((f) => f.id)).toEqual(["status"]);
+
+    const catARes = await handleCloudAnalyticalRequest(
+      new Request("http://localhost/api/log-fields/catalog?service_id=fixture-a"),
+    );
+    expect(catARes?.ok).toBe(true);
+    const catA = await catARes!.json() as { fields: Array<{ id: string }> };
+    expect(catA.fields.map((f) => f.id)).toEqual(["status", "custom_a"]);
+    expect(calls(fetcher)).toEqual(["/api/bootstrap", "/api/log-extents"]);
   });
 });
 

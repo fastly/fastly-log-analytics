@@ -178,7 +178,7 @@ vi.mock('@/components/ReportLayout', async (importOriginal) => {
       <actual.ReportLayout {...props} />
     ) : (
       <div>
-        <h1>{props.title}</h1>
+        {!props.hideHeader && <h1>{props.title}</h1>}
         <div data-testid="header-actions">{props.headerActions}</div>
         {props.children(reportLayoutChildArgs)}
       </div>

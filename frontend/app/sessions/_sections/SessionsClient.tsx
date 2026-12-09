@@ -215,12 +215,17 @@ function SessionsBody({
   )
 }
 
-export function SessionsClient() {
+export interface SessionsClientProps {
+  hideHeader?: boolean
+}
+
+export function SessionsClient({ hideHeader = false }: SessionsClientProps) {
   return (
     <ReportLayout
       title="User Sessions"
       description="Track IP addresses and JA4 fingerprints generating high request volumes or errors."
       icon={Users}
+      hideHeader={hideHeader}
     >
       {({ startTime, endTime, activeServiceId, filterPayload }) => (
         <SessionsBody startTime={startTime} endTime={endTime} activeServiceId={activeServiceId} filterPayload={filterPayload} />

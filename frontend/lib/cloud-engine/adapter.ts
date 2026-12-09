@@ -902,6 +902,22 @@ async function processNativeCloudBootstrap(response: Response): Promise<Response
   await setDashboardCacheIdentity(cloudCacheIdentity(payload));
   if (!needsLogin) {
     seedCloudMetadata("/api/services", JSON.stringify({ services: payload.services }));
+    if (
+      payload.log_fields_catalog &&
+      typeof payload.log_fields_catalog === "object" &&
+      !Array.isArray(payload.log_fields_catalog)
+    ) {
+      const rawCatalog = payload.log_fields_catalog as Record<string, unknown>;
+      const baseCatalog = Array.isArray(rawCatalog.fields)
+        ? {
+            ...rawCatalog,
+            fields: rawCatalog.fields.filter(
+              (f) => !Boolean((f as Record<string, unknown> | null | undefined)?.is_custom),
+            ),
+          }
+        : rawCatalog;
+      seedCloudMetadata("/api/log-fields/catalog", JSON.stringify(baseCatalog));
+    }
   }
   await syncOpsCacheForSession({
     userId: needsLogin ? null : (userObj?.id ?? null),

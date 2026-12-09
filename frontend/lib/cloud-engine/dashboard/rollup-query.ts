@@ -1443,7 +1443,7 @@ export function planRollup(
   return { files: plan.summaries, dataFromMs, dataThroughMs };
 }
 
-function planSummaryFirstRollup(
+export function planSummaryFirstRollup(
   rawFiles: ManifestFile[],
   summaryFiles: ManifestFile[],
   fromMs: number,

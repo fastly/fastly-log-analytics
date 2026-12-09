@@ -1,0 +1,134 @@
+import React from 'react'
+import { act, cleanup, render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+let suspenseGate: Promise<void> | null = null
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn(), back: vi.fn() }),
+  useSearchParams: () => new URLSearchParams(),
+  usePathname: () => '/sessions',
+}))
+
+vi.mock('@/hooks/useSSE', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSSE')>()
+  return {
+    ...actual,
+    useTimezone: () => 'UTC',
+    useSSE: () => ({ connected: false, lastMessage: null }),
+  }
+})
+
+vi.mock('@/hooks/useBootstrap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useBootstrap')>()
+  return {
+    ...actual,
+    useEffectiveServiceId: () => 'svc-1',
+    useIsDataReady: () => {
+      if (suspenseGate) throw suspenseGate
+      return true
+    },
+    useBootstrapResolved: () => true,
+  }
+})
+
+vi.mock('@/hooks/useDashboardCards', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useDashboardCards')>()
+  return {
+    ...actual,
+    useTimeRange: () => ({ startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }),
+    useReportConfig: () => ({
+      config: { effectiveInterval: '1 hour', validIntervals: ['1 hour'] },
+      metric: 'requests',
+      setMetric: vi.fn(),
+      setChartInterval: vi.fn(),
+      trend: 'none',
+      setTrend: vi.fn(),
+    }),
+    useDebouncedFilterPayload: () => ({}),
+  }
+})
+
+vi.mock('@/components/SessionScoring/scoringHooks', () => ({
+  useScoringLabels: () => ({ data: { labels: [] } }),
+}))
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    client: {
+      ...actual.client,
+      GET: vi.fn(async () => ({ data: {} })),
+      POST: vi.fn(async () => ({
+        data: { sessions: [], total: 0, page: 1, limit: 100, window_start: '', window_end: '' },
+      })),
+    },
+  }
+})
+
+import SessionsPage, { SessionsClient } from '@/app/sessions/page'
+import { useServiceStore } from '@/stores/filterStore'
+
+function wrap(ui: React.ReactNode) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return (
+    <QueryClientProvider client={queryClient}>
+      <NuqsTestingAdapter>{ui}</NuqsTestingAdapter>
+    </QueryClientProvider>
+  )
+}
+
+describe('SessionsPage header stability across Suspense', () => {
+  beforeEach(() => {
+    suspenseGate = null
+    useServiceStore.setState({
+      services: [{ id: 'svc-1', name: 'Svc 1', active: true, capabilities: {} }] as never,
+      activeServiceId: 'svc-1',
+      isInitialized: true,
+    })
+  })
+
+  afterEach(() => {
+    suspenseGate = null
+    cleanup()
+  })
+
+  it('preserves the exact PageHeader DOM node across Suspense resolution', async () => {
+    let release!: () => void
+    suspenseGate = new Promise<void>((resolve) => {
+      release = () => {
+        suspenseGate = null
+        resolve()
+      }
+    })
+
+    render(wrap(<SessionsPage />))
+
+    const headingsBefore = screen.getAllByRole('heading', { name: 'User Sessions' })
+    expect(headingsBefore).toHaveLength(1)
+    const headingNodeBefore = headingsBefore[0]
+    expect(
+      screen.getByText('Track IP addresses and JA4 fingerprints generating high request volumes or errors.'),
+    ).toBeInTheDocument()
+
+    await act(async () => {
+      release()
+      await Promise.resolve()
+    })
+
+    const headingsAfter = screen.getAllByRole('heading', { name: 'User Sessions' })
+    expect(headingsAfter).toHaveLength(1)
+    expect(headingsAfter[0]).toBe(headingNodeBefore)
+  })
+
+  it('renders PageHeader by default on standalone SessionsClient', () => {
+    render(wrap(<SessionsClient />))
+    expect(screen.getByRole('heading', { name: 'User Sessions' })).toBeInTheDocument()
+    expect(
+      screen.getByText('Track IP addresses and JA4 fingerprints generating high request volumes or errors.'),
+    ).toBeInTheDocument()
+  })
+})

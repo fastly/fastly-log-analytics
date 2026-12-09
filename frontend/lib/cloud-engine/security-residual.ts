@@ -4,6 +4,7 @@ import { Hll } from "./dashboard/hll";
 import type { ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader } from "./dashboard/projected-read";
+import type { TimeInterval } from "./dashboard/rollup-query";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
 import type { CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
@@ -21,7 +22,7 @@ const PROXY_ROW_LIMIT = 5000;
 const RESIDUAL_READ_CONCURRENCY = 4;
 
 /** Maximum total listed bytes of unsummarized raw files rolled up on the client for /security. */
-export const SECURITY_RESIDUAL_MAX_BYTES = 16 * 1024 * 1024;
+export const SECURITY_RESIDUAL_MAX_BYTES = 32 * 1024 * 1024;
 
 const CUSTOM_FALLBACK_COLUMNS = [
   "client_ip",
@@ -210,10 +211,11 @@ export async function readSecurityResidual(
   spec: SummarySpec | null | undefined,
   signal: AbortSignal,
   assertActive: () => void,
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
 ): Promise<{ key: string; summary: SecuritySummary }[]> {
   if (files.length === 0) return [];
   const wanted = securityResidualColumns(spec);
-  const project = source.fetchRange
+  const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, wanted, signal, { fromMs, toMs })
     : null;
   const byHour = new Map<number, HourAcc>();
@@ -230,7 +232,7 @@ export async function readSecurityResidual(
   let next = 0;
   let fileSeq = 0;
 
-  const accumulate = async (bytes: ArrayBuffer, seq: number) => {
+  const accumulate = async (bytes: ArrayBuffer, seq: number, intervals: readonly TimeInterval[]) => {
     const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
     const presentCustom = CUSTOM_FALLBACK_COLUMNS.filter((c) => schemaNames.has(c));
     const colsToRead = wanted.filter((c) => schemaNames.has(c));
@@ -262,7 +264,7 @@ export async function readSecurityResidual(
     const touchedHours = new Set<HourAcc>();
     for (let i = 0; i < rows; i++) {
       const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
-      if (ts === null || ts < fromMs || ts >= toMs) continue;
+      if (ts === null || !intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
       const hourMs = Math.floor(ts / HOUR_MS) * HOUR_MS;
       const acc = getHour(hourMs);
       touchedHours.add(acc);
@@ -384,27 +386,41 @@ export async function readSecurityResidual(
       const file = files[next++];
       const seq = fileSeq++;
       assertActive();
-      const bytes = project && file.size > 0
-        ? (await (await project(file)).read()).bytes
-        : (
-            await fetchLanes.run(
-              rawLaneForBytes(file.size),
-              () => {
-                assertActive();
-                const lane = rawLaneForBytes(file.size);
-                return source.fetchFile(
-                  file.key,
-                  signal,
-                  lane === "large" ? { priority: "low" } : undefined,
-                );
-              },
-              signal,
-            )
-          ).bytes;
+      const intervals = residualWindows
+        ? (residualWindows.get(file.key) ?? [{ startMs: fromMs, endMs: toMs }])
+        : [{ startMs: fromMs, endMs: toMs }];
+      if (intervals.length === 0) continue;
+      let bytes: ArrayBuffer;
+      if (source.fetchRange && file.size > 0) {
+        const project = wholeProject ?? projectedReader(source, wanted, signal, {
+          fromMs: intervals[0].startMs,
+          toMs: intervals[intervals.length - 1].endMs,
+          intervals,
+        });
+        const projected = await project(file);
+        if (projected.empty) continue;
+        bytes = (await projected.read()).bytes;
+      } else {
+        bytes = (
+          await fetchLanes.run(
+            rawLaneForBytes(file.size),
+            () => {
+              assertActive();
+              const lane = rawLaneForBytes(file.size);
+              return source.fetchFile(
+                file.key,
+                signal,
+                lane === "large" ? { priority: "low" } : undefined,
+              );
+            },
+            signal,
+          )
+        ).bytes;
+      }
       assertActive();
       const add = added.then(() => {
         assertActive();
-        return accumulate(bytes, seq);
+        return accumulate(bytes, seq, intervals);
       });
       added = add;
       await add;

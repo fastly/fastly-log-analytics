@@ -153,12 +153,12 @@ export async function reportLayoutModuleMock(childArgs: ReportLayoutChildArgs) {
   return {
     ...actual,
     ReportLayout: ({
-      children, title, headerActions,
+      children, title, headerActions, hideHeader,
     }: {
-      children: (a: ReportLayoutChildArgs) => React.ReactNode; title: React.ReactNode; headerActions?: React.ReactNode
+      children: (a: ReportLayoutChildArgs) => React.ReactNode; title: React.ReactNode; headerActions?: React.ReactNode; hideHeader?: boolean
     }) => (
       <div>
-        <h1>{title}</h1>
+        {!hideHeader && <h1>{title}</h1>}
         <div data-testid="header-actions">{headerActions}</div>
         {children(childArgs)}
       </div>

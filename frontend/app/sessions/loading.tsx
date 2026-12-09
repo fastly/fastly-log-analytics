@@ -1,5 +1,13 @@
 import { TableSkeleton } from '@/components/ui/skeleton'
-export default function Loading() {
+
+interface LoadingProps {
+  hideHeader?: boolean
+}
+
+export default function Loading({ hideHeader = false }: LoadingProps) {
+  if (hideHeader) {
+    return <TableSkeleton rows={12} />
+  }
   return (
     <TableSkeleton
       title="User Sessions"

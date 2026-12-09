@@ -4,7 +4,7 @@ import type { FileSource } from "./dashboard/engine";
 import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
-import { bucketMs, planRollup } from "./dashboard/rollup-query";
+import { bucketMs, planSummaryFirstRollup } from "./dashboard/rollup-query";
 import { SUMMARY_VERSION } from "./dashboard/summaries";
 import {
   defineSummarySpec,
@@ -372,6 +372,15 @@ let securityRollupEpoch = 0;
 const activeSecurityRollupControllers = new Set<AbortController>();
 const decoded = new Map<string, Promise<SecuritySummary | null>>();
 
+type SecurityManifestResult = Awaited<ReturnType<typeof fetchManifestWithSummaries>>;
+type SharedSecurityManifest = {
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<SecurityManifestResult>;
+};
+const inflightSecurityManifests = new Map<string, SharedSecurityManifest>();
+
 function securityRollupAbortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
 }
@@ -382,7 +391,82 @@ export function clearSecurityRollupCache(): void {
     controller.abort(securityRollupAbortError());
   }
   activeSecurityRollupControllers.clear();
+  for (const shared of inflightSecurityManifests.values()) {
+    shared.controller.abort(securityRollupAbortError());
+  }
+  inflightSecurityManifests.clear();
   decoded.clear();
+}
+
+function fetchSecurityManifestShared(
+  source: Source,
+  from: string,
+  to: string,
+  signal: AbortSignal,
+  callEpoch: number,
+): Promise<SecurityManifestResult> {
+  signal.throwIfAborted();
+  if (callEpoch !== securityRollupEpoch) {
+    return Promise.reject(securityRollupAbortError());
+  }
+  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${from}\0${to}`;
+  let shared = inflightSecurityManifests.get(key);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const created: SharedSecurityManifest = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<SecurityManifestResult>,
+    };
+    created.promise = fetchManifestWithSummaries(
+      source.fetchJson,
+      from,
+      to,
+      controller.signal,
+    ).finally(() => {
+      created.settled = true;
+      if (inflightSecurityManifests.get(key) === created) {
+        inflightSecurityManifests.delete(key);
+      }
+    });
+    inflightSecurityManifests.set(key, created);
+    shared = created;
+  }
+  const active = shared;
+  active.waiters += 1;
+  let left = false;
+  const leave = (abortReason?: unknown) => {
+    if (left) return;
+    left = true;
+    active.waiters -= 1;
+    if (active.waiters === 0 && !active.settled) {
+      active.controller.abort(abortReason ?? securityRollupAbortError());
+    }
+  };
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      leave(signal.reason);
+      reject(signal.reason ?? securityRollupAbortError());
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    active.promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
 }
 
 function decodeCached(
@@ -464,7 +548,13 @@ export async function querySecurityRollup(
   try {
     const from = new Date(fromMs).toISOString();
     const to = new Date(toMs).toISOString();
-    const { raw, summaries } = await fetchManifestWithSummaries(source.fetchJson, from, to, controller.signal);
+    const { raw, summaries } = await fetchSecurityManifestShared(
+      source,
+      from,
+      to,
+      controller.signal,
+      callEpoch,
+    );
     controller.signal.throwIfAborted();
     if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
     if (!raw.complete || !summaries.complete) return null;
@@ -476,7 +566,7 @@ export async function querySecurityRollup(
     const missing = new Set<string>();
     for (;;) {
       const usable = summaries.files.filter((file) => !(hourly && isDayBundle(file.key)) && !missing.has(file.key));
-      const plan = planRollup(raw.files, usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
+      const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
       if (!plan || plan.files.length === 0) return null;
       const unbundledCount = plan.files.filter(
         (use) => !use.file.key.includes("/day_bundle=") && !use.file.key.includes("/hour_bundle="),
@@ -492,7 +582,16 @@ export async function querySecurityRollup(
           Promise.all(
             plan.files.map((use) => decodeCached(source, use.file, effectiveSpec, controller.signal, callEpoch)),
           ),
-          readSecurityResidual(source, plan.residual ?? [], fromMs, toMs, spec, controller.signal, assertActive),
+          readSecurityResidual(
+            source,
+            plan.residual ?? [],
+            fromMs,
+            toMs,
+            spec,
+            controller.signal,
+            assertActive,
+            plan.residualWindows,
+          ),
         ]);
       } catch (error) {
         assertActive();
