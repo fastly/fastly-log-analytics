@@ -1311,6 +1311,33 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
   const sampleDayBuf = BUFFERS[fixtureFiles("day")[0].key];
   const sampleHourBuf = BUFFERS[fixtureFiles("hour", (e) => e.sources === 4)[0].key];
 
+  it("does not use legacy unmarked summaries as an exact sampling baseline", async () => {
+    const END = Date.UTC(2025, 0, 9);
+    const { src } = makeMultiDayServer({ endMs: END, legacy: true });
+    const req = withSettings({
+      ...body, clamp_end: new Date(END).toISOString(),
+      window_size_hrs: 24, baseline_hours: 168,
+      earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+    });
+    expect(await insightsBaselineFromRollup(req, [], src, signal)).toBeNull();
+    await insightsFromRollup(req, [], src, signal);
+    expect(await insightsBaselineFromRollup(req, [], src, signal)).toBeNull();
+  });
+
+  it("defers sampling-sensitive detectors rather than trusting legacy window and baseline counts", async () => {
+    const END = Date.UTC(2025, 0, 9);
+    const { src } = makeMultiDayServer({ endMs: END, legacy: true });
+    const result = await insightsFromRollup(withSettings({
+      ...body, clamp_end: new Date(END).toISOString(),
+      window_size_hrs: 24, baseline_hours: 168,
+      earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+    }), [], src, signal);
+    expect(result!.deferred_detectors).toContain("new_country_traffic");
+    expect(result!.deferred_detectors).toContain("stale_browser_version");
+    expect(result!.deferred_detectors).toContain("tail_latency");
+    expect(result!._approx_note).toMatch(/unverified/i);
+  });
+
   function makeMultiDayServer(options: {
     endMs: number;
     dayCount?: number;
@@ -1320,12 +1347,22 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     rawTruncatedOverMs?: number;
     summaryIncomplete?: boolean;
     tailRawIncomplete?: boolean;
+    legacy?: boolean;
   }) {
     const dayCount = options.dayCount ?? 8;
     const startMs = options.endMs - dayCount * DAY;
     const dayBundles: { key: string; start: string; end: string; size: number; rows: number; kind: "day"; sources: number }[] = [];
     const hourBundles: { key: string; start: string; end: string; size: number; rows: number; kind: "hour"; sources: number }[] = [];
     const bufs: Record<string, ArrayBuffer> = {};
+    const legacyBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["dims", "dim_totals"] },
+        { name: "field", type: "STRING", data: ["proto", "proto"] },
+        { name: "value", type: "STRING", data: ["HTTP/2", "dims"] },
+        { name: "requests", type: "INT64", data: [BigInt(3), BigInt(3)] },
+      ],
+    });
     const tailStartMs = options.endMs - HOUR;
     const missingHours = new Set(options.missingHourStartsMs ?? []);
     if (options.missingLastHourBundle) missingHours.add(tailStartMs);
@@ -1355,7 +1392,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         kind: "day",
         sources: 24,
       });
-      bufs[dayKey] = sampleDayBuf;
+      bufs[dayKey] = options.legacy ? legacyBuf : sampleDayBuf;
       for (let h = 0; h < 24; h++) {
         const hStart = d + h * HOUR;
         if (missingHours.has(hStart)) {
@@ -1404,7 +1441,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           kind: "hour",
           sources: 4,
         });
-        bufs[hKey] = sampleHourBuf;
+        bufs[hKey] = options.legacy ? legacyBuf : sampleHourBuf;
       }
     }
 
@@ -1914,7 +1951,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           { bundle: "all_fields_ip", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
-      rows.push(...fullCoverageFields.map((field) => ({
+      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v1"].map((field) => ({
         bundle: "dim_totals", bucket: null, field, value: "ins_source", truncated: false, count: null, requests: 0,
         errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
         ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
@@ -2030,6 +2067,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       const shieldHist = new Histogram();
       shieldHist.add(50_000);
       const rows = [
+        { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v1", value: "ins_source", truncated: false, count: null, requests: 0, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null },
         { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", truncated: false, count: 60, requests: 60, errors: 0, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
         { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, count: null, requests: 60, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
         { bundle: "dim_totals", bucket: null, field: "city", value: "dims", truncated: false, count: null, requests: 0, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, overhead_hist: null },
@@ -2519,6 +2557,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     });
 
   const basePresenceRows = (totalReqs: number, truncFlags: { insUrl?: boolean; ipSh?: boolean } = {}): SummaryRow[] => [
+    { bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v1", value: "ins_source" },
     ...fullCoverageFields.map((field) => ({ bundle: "dim_totals", bucket: null, field, value: "ins_source" })),
     { bundle: "dims", bucket: null, field: "proto", value: "HTTP/2", requests: totalReqs, errors: 0 },
     { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs },
@@ -2546,6 +2585,60 @@ describe("P2-5 summary-backed Insights detectors", () => {
     { bundle: "field_ip_totals", bucket: null, field: "ja4", value: null, count: 0 },
     { bundle: "field_ip_totals", bucket: null, field: "ja3", value: null, count: 0 },
   ];
+
+  it.each([
+    ["fractional p=0.4", 3],
+    ["small p=0.005", 300],
+  ])("defers threshold-sensitive detectors for an unverified sampled window (%s)", async (_, count) => {
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp04b.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp04w.parquet";
+    const bBuf = writeSummaryParquet([
+      ...basePresenceRows(1000),
+      { bundle: "all_fields", bucket: W0, field: "country", value: "US", count: 1000 },
+    ]);
+    const wBuf = writeSummaryParquet([
+      ...basePresenceRows(count).filter((row) => row.field !== "!sampling:unsampled_v1"),
+      { bundle: "all_fields", bucket: W1, field: "country", value: "CA", count },
+      { bundle: "ins_ip", bucket: W1, field: "stale_browser", value: "Chrome 118", requests: count },
+    ]);
+    const files = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 1000, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: count, kind: "hour" as const, sources: 1 },
+    ];
+    const src = fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]);
+    vi.useFakeTimers({ toFake: ["Date"], now: END });
+    const result = await insightsFromRollup(withSettings({
+      ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+    }), [], src, signal).finally(() => vi.useRealTimers());
+    for (const id of ["new_country_traffic", "stale_browser_version"]) {
+      expect(result!.insights.find((card) => card.id === id)).toMatchObject({ placeholder: true, items: [] });
+    }
+  });
+
+  it("keeps window-only detectors available when only baseline sampling is unverified", async () => {
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hlegacy.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hcurrent.parquet";
+    const bBuf = writeSummaryParquet(basePresenceRows(100).filter((row) => row.field !== "!sampling:unsampled_v1"));
+    const wBuf = writeSummaryParquet([
+      ...basePresenceRows(100),
+      { bundle: "dims", bucket: null, field: "oip", value: "192.0.2.1", requests: 100, ost_total_count: 100, ost_5xx_count: 60 },
+    ]);
+    const files = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+    ];
+    const src = fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]);
+    const req = withSettings({ ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString() });
+    vi.useFakeTimers({ toFake: ["Date"], now: END });
+    try {
+      const result = await insightsFromRollup(req, [], src, signal);
+      expect(result!.deferred_detectors).toContain("new_country_traffic");
+      expect(result!.deferred_detectors).not.toContain("origin_ip_failure");
+      expect(await insightsBaselineFromRollup(req, [], src, signal)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("evaluates covered P2-5 detectors while deferring crawler bandwidth to raw", async () => {
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n1000-hp25b.parquet";

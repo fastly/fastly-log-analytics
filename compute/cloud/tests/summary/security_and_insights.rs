@@ -43,6 +43,34 @@ fn has_source_marker(rows: &[Map<String, Value>], field: &str) -> bool {
 }
 
 #[test]
+fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
+    let make = |prob: f64| {
+        summary::write_summary(
+            &[&batch(&[json!({
+                "timestamp": iso(BASE * 1000),
+                "sample_prob": prob,
+                "country": "CA"
+            })])],
+            BASE,
+        )
+        .unwrap()
+    };
+    let unsampled = make(1.0);
+    let fractional = make(0.4);
+    let small = make(0.005);
+    let marker = "!sampling:unsampled_v1";
+    assert!(has_source_marker(&read(&unsampled), marker));
+    assert!(!has_source_marker(&read(&fractional), marker));
+    assert!(!has_source_marker(&read(&small), marker));
+    let hour = bundle::merge(&[&unsampled, &unsampled], BASE, bundle::Unit::Hour).unwrap();
+    assert!(has_source_marker(&read(&hour), marker));
+    let mixed = bundle::merge(&[&unsampled, &fractional], BASE, bundle::Unit::Hour).unwrap();
+    assert!(!has_source_marker(&read(&mixed), marker));
+    let day = bundle::merge(&[&hour, &mixed], BASE, bundle::Unit::Day).unwrap();
+    assert!(!has_source_marker(&read(&day), marker));
+}
+
+#[test]
 fn insight_source_coverage_distinguishes_empty_disabled_and_legacy_windows() {
     let row = |marker: Option<String>| {
         let mut row = json!({"timestamp": iso(BASE * 1000), "ip": "192.0.2.1"});

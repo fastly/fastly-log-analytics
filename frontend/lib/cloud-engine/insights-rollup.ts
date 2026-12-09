@@ -27,6 +27,7 @@ import {
 import {
   BOTNET_MIN_WINDOW_IPS,
   CLOUD_INSIGHT_DETECTORS,
+  CURRENT_WINDOW_INSIGHT_DETECTORS,
   handleInsightAvailability,
   handleInsights,
   INSIGHT_DEFINITIONS,
@@ -39,7 +40,7 @@ import {
 } from "./insights";
 import type { NetworkRollupMeta } from "./network-rollup";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
-import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
+import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { loadAsnNames } from "./asn-names";
 import { stemsMatch } from "./bots/summarize";
 import {
@@ -62,6 +63,7 @@ export type InsightsBaselineSource = {
   lowerBound: ReadonlySet<string>;
   /** Detectors whose baseline the summaries do not keep; a raw follow-up computes them. */
   deferred: ReadonlySet<string>;
+  samplingDeferred?: ReadonlySet<string>;
   /** Detectors whose baseline fields are absent from older summaries; marked `not_evaluated` (`summary_schema`). */
   notEvaluated?: ReadonlySet<string>;
 };
@@ -612,13 +614,13 @@ export async function insightsBaselineFromRollup(
   const { start, windowStart } = resolveInsightWindow(body);
   const key = baselineCacheKey(source.cacheScope, start, windowStart, spec);
   const cached = getCachedBaselineRollup(key);
-  if (cached) return cached;
+  if (cached) return cached.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? cached : null;
   const manifest = await buildSummaryFirstManifest(source, start, windowStart, spec, signal);
   if (!manifest) return null;
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest);
   if (derivedHit) {
     setCachedBaselineRollup(key, derivedHit);
-    return derivedHit;
+    return derivedHit.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit : null;
   }
   const result = await queryRollup(source, {
     fromMs: start,
@@ -630,7 +632,7 @@ export async function insightsBaselineFromRollup(
   });
   await writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result);
   setCachedBaselineRollup(key, result);
-  return result;
+  return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
 }
 
 type Row = Record<string, unknown>;
@@ -1573,6 +1575,8 @@ export async function insightsFromRollup(
 
   const wRollup = windowResult.rollup;
   const bRollup = baselineResult.rollup;
+  const windowSamplingUnknown = !wRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
+  const baselineSamplingUnknown = !bRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
   const windowRequests = sumTotalRequests(wRollup);
   const baselineRequests = sumTotalRequests(bRollup);
 
@@ -2122,6 +2126,16 @@ export async function insightsFromRollup(
     ...insightsDeferredDetectors(wRollup, "window", fpCol),
     ...insightsDeferredDetectors(bRollup, "baseline", fpCol),
   ].filter((id) => !ipRuledOut.has(id) && !rawRuledOut.has(id)));
+  const samplingDeferred = new Set(
+    INSIGHT_DEFINITIONS.filter(({ id }) =>
+      windowSamplingUnknown || (baselineSamplingUnknown
+        && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")),
+    ).map(({ id }) => id),
+  );
+  for (const id of samplingDeferred) {
+    deferred.add(id);
+    notEvaluated.delete(id);
+  }
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [
     "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression", "cipher_spread",
@@ -2175,6 +2189,7 @@ export async function insightsFromRollup(
       approximate,
       lowerBound,
       deferred,
+      samplingDeferred,
       ...(notEvaluated.size ? { notEvaluated } : {}),
     },
   });
@@ -2184,6 +2199,10 @@ export async function insightsFromRollup(
     .map((card) => ({ id: card.id, ...card.not_evaluated }));
   return {
     ...envelope,
+    ...(windowSamplingUnknown ? {
+      _approx: true,
+      _approx_note: "Request counts use unverified summary sampling weights and may be inaccurate.",
+    } : {}),
     rollup: {
       data_from: new Date(baselineResult.dataFromMs).toISOString(),
       data_through: new Date(windowResult.dataThroughMs).toISOString(),

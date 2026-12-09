@@ -1275,6 +1275,12 @@ export async function handleInsights(
   const scaled = (count: number) => count * windowHours / baselineHours;
 
   const cards: InsightCard[] = availableDefs.map((d) => {
+    if (ctx.baselineSource?.samplingDeferred?.has(d.id)) {
+      return {
+        id: d.id, title: d.title, description: d.description, category: d.category,
+        severity: "info", summary: "Computing baseline…", items: [], placeholder: true,
+      };
+    }
     if (ctx.windowTotalRequests === 0) {
       return { id: d.id, title: d.title, description: d.description, category: d.category,
         severity: "info", summary: "No matching requests in the analysis window. Not evaluated.", items: [] };

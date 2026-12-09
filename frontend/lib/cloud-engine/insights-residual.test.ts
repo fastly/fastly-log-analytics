@@ -40,6 +40,33 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("only certifies unsampled residual rows and intersects coverage on merge", async () => {
+    const raw = (prob: number | null) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [prob] },
+      ],
+    });
+    const marker = "ins_source/!sampling:unsampled_v1";
+    const unsampled = await residualOf([raw(1)]);
+    const fractional = await residualOf([raw(0.4)]);
+    const small = await residualOf([raw(0.005)]);
+    expect(unsampled.present?.has(marker)).toBe(true);
+    expect(fractional.present?.has(marker)).toBe(false);
+    expect(small.present?.has(marker)).toBe(false);
+    expect(mergeRollups([unsampled, fractional]).present?.has(marker)).toBe(false);
+  });
+
+  it("does not certify residuals with an unsupported probability type", async () => {
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "FLOAT", data: [0.4] },
+      ],
+    });
+    expect((await residualOf([raw])).present?.has("ins_source/!sampling:unsampled_v1")).toBe(false);
+  });
+
   it("weights sampled residuals when merged with summaries without weighting distinct IPs", async () => {
     const probabilities = [null, 1, 0, -0.5, NaN, Infinity, 2, 0.4, 0.001];
     const { buffers, files } = loadSummaryFixtures("network-summaries");

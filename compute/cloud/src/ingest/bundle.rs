@@ -5547,6 +5547,36 @@ mod tests {
     }
 
     #[test]
+    fn sampling_coverage_survives_partial_resume_and_intersects_legacy_sources() {
+        let certified = window(0, false);
+        let marker = "!sampling:unsampled_v1";
+        let group = group_index("ins_source").unwrap();
+        let mut legacy_acc = Acc::new(Unit::Hour);
+        legacy_acc.fold(certified.clone(), 1).unwrap();
+        legacy_acc.groups[group].remove(marker);
+        let legacy = legacy_acc
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let line = b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"sample_prob\":0.005}\n";
+        let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let sampled = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        for (other, expected) in [(&certified, true), (&legacy, false), (&sampled, false)] {
+            let mut first = Acc::new(Unit::Hour);
+            first.fold(certified.clone(), 1).unwrap();
+            let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+            resumed.fold(other.clone(), 1).unwrap();
+            let output = resumed
+                .write(1_800_000_000, Some(Unit::Hour), "hour")
+                .unwrap();
+            let mut result = Acc::new(Unit::Day);
+            result.fold(output, 1).unwrap();
+            assert_eq!(result.groups[group].contains_key(marker), expected);
+        }
+    }
+
+    #[test]
     fn binary_partials_resume_v3_state_to_the_same_bytes() {
         let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
         let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();

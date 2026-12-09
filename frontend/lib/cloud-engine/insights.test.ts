@@ -159,6 +159,23 @@ describe("cloud-engine insights module", () => {
       .rejects.toThrow("Missing local aggregate input");
   });
 
+  it("defers unverified summary counts before interpreting an empty window or baseline", async () => {
+    const id = "cache_collapse";
+    const result = await handleInsights(
+      { window_size_hrs: 1, baseline_hours: 48 },
+      {
+        availableColumns: new Set(["url", "cache"]),
+        availableHistoryHours: 0,
+        windowTotalRequests: 0,
+        baselineSource: {
+          approximate: new Set(), lowerBound: new Set(),
+          deferred: new Set([id]), samplingDeferred: new Set([id]),
+        },
+      },
+    );
+    expect(result.insights.find((card) => card.id === id)).toMatchObject({ placeholder: true, items: [] });
+  });
+
   it("shapes /api/insights/cache-collapse-detail and masks recent_misses IPs", async () => {
     const detail = await handleCacheCollapseDetail(
       { url: "/assets/app.js" },

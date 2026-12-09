@@ -15,6 +15,7 @@ import {
 
 const SERIES_STEP_MS = 300_000;
 const REF_STEM = "_ref_stem";
+export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v1";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -30,6 +31,7 @@ const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).
 ]).concat([...INSIGHTS_RESIDUAL_FIELDS]));
 
 const KEYS = new Set([
+  UNSAMPLED_INSIGHT_COVERAGE,
   ...[...SOURCE_FIELDS].map((field) => `ins_source/${field}`),
   "dims/city",
   "dims/proto",
@@ -195,12 +197,13 @@ const containsAuthToken = (url: string) => {
  * histograms. Rows are never cut to a top K, so the residual is never truncated.
  */
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v6",
+  id: "insights-residual-v7",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     let sourceFields: Set<string> | undefined;
+    let unsampled = true;
     const cities = new Map<string, RollupAgg>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
@@ -301,6 +304,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const t = toNumber(ts[i]);
           if (t === null || t < fromMs || t >= toMs) continue;
           const prob = sampleProb[i];
+          if ((kinds.has("sample_prob") && kinds.get("sample_prob") !== "f")
+            || (typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1)) unsampled = false;
           const weight = typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1
             ? Math.round(1 / Math.max(prob, 0.01))
             : 1;
@@ -582,7 +587,11 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             ["urls", new Map([["url", urls]])],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set([...PRESENT, ...[...sourceFields ?? []].map((field) => `ins_source/${field}`)]),
+          present: new Set([
+            ...PRESENT,
+            ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
+            ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
+          ]),
         };
       },
     };
