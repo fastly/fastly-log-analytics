@@ -74,7 +74,7 @@ pub fn ingest_grace_s(_log_period_s: u64) -> u64 {
 }
 /// While recent uploads arrived, re-poll at this interval for one log period so unsynchronized
 /// POP flushes are picked up promptly without polling during idle periods.
-pub const INGEST_TAIL_POLL_S: u64 = 10;
+pub const INGEST_TAIL_POLL_S: u64 = 5;
 /// One maintenance stage dispatch per this many seconds (the 120 s clock's old cadence) ...
 pub const MAINT_INTERVAL_S: u64 = 120;
 /// ... or this many while `summary_bundle` has work left, so closed hours get their bundles
