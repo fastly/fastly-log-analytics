@@ -163,6 +163,19 @@ describe('PerformanceClient on Cloud', () => {
     expect(plots.some((plot) => plot?.includes(JSON.stringify([[0], ['Origin TTFB Wait']])))).toBe(true)
   })
 
+  it('omits the waterfall chart when all timing components are unavailable', async () => {
+    setCloudModeRuntime(true)
+    recordPosts('/api/performance/aggregates', () => ({
+      ttl_dist: [], waterfall: { avg: {
+        edge_processing: null, origin_wait: null, origin_download: null, client_download: null,
+      } }, top_urls: [], top_asns: [], scatter: [], _approx: false,
+    }))
+    renderWithQuery(<PerformanceClient />, { withNuqs: true, queryClient: seededCloudQueryClient() })
+    expect(await screen.findByText('Timing components are unavailable for this range.')).toBeInTheDocument()
+    const plots = screen.getAllByTestId('plot').map((plot) => plot.textContent)
+    expect(plots.some((plot) => plot?.includes('Edge Processing'))).toBe(false)
+  })
+
   it('paints the waterfall, TTL buckets, rankings and scatter sample from one summary read', async () => {
     setCloudModeRuntime(true)
     const sections = recordPosts('/api/performance/aggregates', () => ({

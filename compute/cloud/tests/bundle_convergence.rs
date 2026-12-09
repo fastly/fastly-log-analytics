@@ -2078,3 +2078,56 @@ fn rollover_second_open_hour_flags_more_pending_when_first_writes() {
         "deferring the second open hour on bytes_written must set more_pending: {first:?}"
     );
 }
+
+#[test]
+fn final_source_fold_stops_before_overshooting_write_budget() {
+    let fake = Fake::default();
+    let svc = service();
+    let sample = bodies();
+    for (idx, body) in sample[..2].iter().enumerate() {
+        fake.bucket.borrow_mut().insert(
+            summary::summary_key(WINDOWS, BASE, BASE + 60, &format!("p0s{idx}"), 4),
+            body.clone(),
+        );
+    }
+    fake.now.set(BASE + 2 * HOUR);
+    watermark(&fake, fake.now.get());
+    fake.fold_ms.set(320);
+
+    let first = run_with_cpu(&fake, &svc, 160);
+    assert_eq!(first.partials, 1, "{first:?}");
+    assert_eq!(first.sources, 1, "{first:?}");
+    assert_eq!(first.stopped, Some("vcpu"), "{first:?}");
+    assert!(fake.vcpu.get() <= VCPU_BUDGET_MS, "{} ms", fake.vcpu.get());
+    assert!(hour_bundle(&fake, BASE).is_none());
+
+    let second = run_with_cpu(&fake, &svc, 0);
+    assert_eq!(second.hours, 1, "{second:?}");
+    assert!(hour_bundle(&fake, BASE).is_some());
+}
+
+#[test]
+fn day_bundle_defers_final_write_below_day_write_vcpu_threshold() {
+    let fake = Fake::default();
+    let svc = service();
+    let day = BASE - BASE.rem_euclid(86_400);
+    minute(&fake, day, &bodies()[..2]);
+    fake.now.set(day + 86_400 + HOUR);
+    watermark(&fake, fake.now.get());
+
+    while hour_bundle(&fake, day).is_none() {
+        run(&fake, &svc);
+    }
+
+    fake.new_execution();
+    fake.vcpu.set(bundle::DAY_WRITE_VCPU_STOP_MS);
+    let report = bundle::summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
+    assert_eq!(report.days, 0, "{report:?}");
+    assert_eq!(report.partials, 1, "{report:?}");
+    assert_eq!(report.stopped, Some("vcpu"), "{report:?}");
+    assert!(report.more_pending, "{report:?}");
+
+    let next = run(&fake, &svc);
+    assert_eq!(next.days, 1, "{next:?}");
+    assert!(!fake.keys("day_bundle=").is_empty());
+}

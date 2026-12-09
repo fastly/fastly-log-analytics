@@ -126,6 +126,13 @@ const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 pub const VCPU_STOP_MS: u64 = 600;
 /// Start a final serialization (~250ms plus the tail) only below this, keeping it under 900ms.
 pub const WRITE_VCPU_STOP_MS: u64 = 630;
+/// Even on the final source (`done + 1 == limit`), never start a large fold that would overshoot
+/// 720 ms before the trailing partial encode (~170 ms) runs under 900 ms.
+const FINAL_FOLD_VCPU_STOP_MS: u64 = 720;
+/// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 106-column
+/// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 1,000ms.
+pub const DAY_VCPU_STOP_MS: u64 = 450;
+pub const DAY_WRITE_VCPU_STOP_MS: u64 = 420;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
 const HEAP_STOP_MIB: u32 = 84;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
@@ -3902,12 +3909,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if let Some(from) = fold_from {
                 fold_ms = self.vcpu_seen.saturating_sub(from);
             }
-            // Don't start another mid-batch fold if the observed per-fold vCPU would carry us
-            // past the write cutoff and push the trailing partial encode over 700 ms.
+            // Don't start another fold if the observed per-fold vCPU would carry us past the
+            // write cutoff mid-batch, overshoot `DAY_VCPU_STOP_MS` on day bundles, or push a
+            // final large source past `FINAL_FOLD_VCPU_STOP_MS` before trailing partial encode.
             if done > resumed
-                && done + 1 < limit
                 && fold_ms > 0
-                && self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
+                && ((job.unit == Unit::Day && self.vcpu_seen + fold_ms >= DAY_VCPU_STOP_MS)
+                    || (done + 1 < limit && self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS)
+                    || self.vcpu_seen + fold_ms >= FINAL_FOLD_VCPU_STOP_MS)
             {
                 self.report.stopped = Some("vcpu");
                 break;
@@ -3944,10 +3953,20 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let rows: u64 = sources[..done].iter().map(|k| name_rows(k)).sum();
         let heap_defer = done > resumed && self.final_memory_stop();
-        let defer_final =
-            job.final_key.is_some() && done == sources.len() && (self.write_stop() || heap_defer);
+        let wall_stop = self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP;
+        let day_write_stop =
+            job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_WRITE_VCPU_STOP_MS;
+        let defer_final = job.final_key.is_some()
+            && done == sources.len()
+            && (self.write_stop() || day_write_stop || heap_defer);
         if defer_final && self.report.stopped.is_none() {
-            self.report.stopped = Some(if heap_defer { "heap" } else { "vcpu" });
+            self.report.stopped = Some(if heap_defer {
+                "heap"
+            } else if wall_stop {
+                "wall_time"
+            } else {
+                "vcpu"
+            });
         }
         let open_due = open
             .as_ref()
@@ -4053,8 +4072,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 && !open_defer
                 // The PUT, then the state write.
                 && self.room(2);
-            if open_defer && due && self.report.stopped.is_none() {
-                self.report.stopped = Some("heap");
+            if due && !write && self.report.stopped.is_none() {
+                self.report.stopped = Some(if open_defer {
+                    "heap"
+                } else if self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP {
+                    "wall_time"
+                } else if self.write_stop() {
+                    "vcpu"
+                } else {
+                    "call_budget"
+                });
             }
             if write {
                 let end_ms = sources[..done]

@@ -1653,7 +1653,10 @@ fn bundle_stage<R: Runtime>(
             {
                 let left = crate::ingest::storage::WALL_STOP
                     .saturating_sub(runtime.admin_elapsed(store.started));
-                if left < MIN_COMPACT_PASS_WALL || !enough(runtime, 1) {
+                if left < MIN_COMPACT_PASS_WALL
+                    || !enough(runtime, 1)
+                    || runtime.vcpu_ms() >= crate::ingest::coordinator::VCPU_STOP_MS
+                {
                     break;
                 }
                 let wall = left.max(MIN_COMPACT_PASS_WALL);

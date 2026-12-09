@@ -95,7 +95,7 @@ export const urlColumns = makeLatencyColumns<PerformanceUrlRow>('url', 'URL', 'u
 export const asnColumns = makeLatencyColumns<PerformanceAsnRow>('label', 'ASN', 'asn')
 
 export const WATERFALL_LAYOUT: PlotlyLayout = {
-  xaxis: { title: 'Latency (ms)', ticksuffix: 'ms', separatethousands: true, exponentformat: 'none' },
+  xaxis: { title: 'Latency (ms)', ticksuffix: 'ms', separatethousands: true, exponentformat: 'none', rangemode: 'tozero' },
   yaxis: { autorange: 'reversed' },
   margin: { l: 140, r: 20, t: 20, b: 40 },
   showlegend: false,
