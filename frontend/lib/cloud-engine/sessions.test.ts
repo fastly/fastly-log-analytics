@@ -165,6 +165,7 @@ describe("cloud-engine sessions & session scoring module", () => {
             req_count: 1200,
             reqs_4xx: 50,
             reqs_5xx: 0,
+            flagged: true,
             edge_sid: "esid-99",
           },
         ],

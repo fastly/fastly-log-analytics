@@ -15961,7 +15961,7 @@ export interface components {
             /** Is Streaming */
             is_streaming?: boolean | null;
             /** Flagged */
-            flagged: boolean;
+            flagged: boolean | null;
             /** Session Token */
             session_token?: string | null;
         };

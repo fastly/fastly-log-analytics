@@ -767,6 +767,73 @@ def test_session_enrichment_includes_last_request() -> None:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("req_count", "known_status", "observed_4xx", "expected_4xx", "expected_flagged"),
+    [
+        (1, 1, 0, 0, False),
+        (1, 0, 0, None, None),
+        (2, 1, 0, None, None),
+        (3, 0, 0, None, True),
+        (2, 1, 1, None, True),
+    ],
+)
+def test_session_enrichment_preserves_unknown_status(
+    req_count: int, known_status: int, observed_4xx: int, expected_4xx: int | None, expected_flagged: bool | None
+) -> None:
+    class Client:
+        def execute(self, sql: str, params: dict) -> list[dict]:
+            self.sql = sql
+            return [
+                {
+                    "row_idx": 0,
+                    "en_reqs_4xx": observed_4xx,
+                    "en_reqs_5xx": 0,
+                    "en_status_known": known_status,
+                }
+            ]
+
+    client = Client()
+    row = _session_row(req_count=req_count)
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc", client=client),  # type: ignore[arg-type]
+        [row],
+        "1",
+        {"min_reqs_flag": 3, "min_4xx_pct_flag": 25},
+    )
+    assert row["reqs_4xx"] == expected_4xx
+    assert row["reqs_5xx"] == expected_4xx
+    assert row["flagged"] is expected_flagged
+    assert "countIf(toInt32OrNull(custom_fields['status']) > 0) AS en_status_known" in client.sql
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("sort_by", "flagged_only", "status_expression"),
+    [
+        ("req_count", True, "bitShiftLeft(toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0), 7)"),
+        (
+            "unique_urls",
+            False,
+            "if(toInt32OrNull(custom_fields['status']) > 0, toInt32OrNull(custom_fields['status']), NULL) AS status",
+        ),
+    ],
+)
+def test_session_queries_bind_thresholds_and_preserve_missing_status(
+    sort_by: str, flagged_only: bool, status_expression: str
+) -> None:
+    client = _SessClient()
+    _run_sess(client, sort_by=sort_by, flagged_only=flagged_only, min_reqs_flag=3, min_4xx_pct_flag=25)
+    sql, params = client.sql("sessions:page")
+    assert status_expression in sql
+    assert "if(status_missing = 0, observed_4xx, NULL) AS reqs_4xx" in sql
+    assert "if(status_missing = 0, observed_5xx, NULL) AS reqs_5xx" in sql
+    assert "status_missing > 0, CAST(NULL, 'Nullable(UInt8)')" in sql
+    assert params["min_reqs_flag"] == 3
+    assert params["min_4xx_pct_flag"] == 25
+    assert params["flagged_only"] == int(flagged_only)
+
+
+@pytest.mark.no_postgres
 def test_detail_and_two_phase_session_enrichment() -> None:
     client = _SessClient()
     client.execute = lambda sql, params=None: client.calls.append((sql, params or {})) or []  # type: ignore[method-assign]
@@ -4164,6 +4231,7 @@ def test_fast_publication_fence_sessions_index_fast_and_filtered_bundle_optimiza
                         "en_edge_sid": "es-1",
                         "en_reqs_4xx": 5,
                         "en_reqs_5xx": 1,
+                        "en_status_known": 10,
                         "en_total_bytes": 4096,
                         "en_edge_count": 8,
                         "en_shield_count": 2,
@@ -4287,6 +4355,7 @@ def test_sessions_long_window_avoids_minute_stride_sampling_and_decoder_expands_
                         "en_edge_sid": "",
                         "en_reqs_4xx": 1,
                         "en_reqs_5xx": 0,
+                        "en_status_known": 7,
                         "en_total_bytes": 1000,
                         "en_edge_count": 7,
                         "en_shield_count": 0,

@@ -8,6 +8,7 @@
 
 import { GENERATED_SCORING_ATTACH_FIELDS } from "../generated/catalogMeta.generated";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
+import { statusCoverageSql } from "./source-coverage";
 import { requireSafeIdent } from "./sql-validator";
 import { redactQueryRowsForPii } from "./query";
 import { maskIp } from "./pii-mask";
@@ -83,13 +84,13 @@ export type SessionSummaryRow = Schema<"Session"> & CloudSessionExtensions & {
   shield_count: number;
   asn: number | null;
   country: string;
-  reqs_4xx: number;
-  reqs_5xx: number;
+  reqs_4xx: number | null;
+  reqs_5xx: number | null;
   total_bytes: number;
   median_rtt_ms: number | null;
   ua: string;
   unique_urls: number;
-  flagged: boolean;
+  flagged: boolean | null;
   session_token: string;
 };
 
@@ -440,7 +441,7 @@ export function openSessionToken(
 /** Every request column the /api/sessions list reads, over both passes. */
 export const SESSIONS_SCAN_COLUMNS = [
   "timestamp", "ts_ms", "ip", "ja4", "cmcd_sid", "edge_sid", "edge", "asn", "country", "status", "resp_bytes",
-  "tcp_rtt", "ua", "url",
+  "tcp_rtt", "ua", "url", "_fla_source_fields_v1",
 ] as const;
 
 /** The columns `/api/sessions/detail` and `/sessions/stream` read. */
@@ -546,9 +547,10 @@ export function buildSessionsCteSql(options: {
   const countryExpr = cols.has("country")
     ? `MIN("country") AS country`
     : `NULL AS country`;
+  const statusKnown = cols.has("status") ? `(${statusCoverageSql(cols)} AND "status" > 0)` : "FALSE";
   const statusExpr = cols.has("status")
-    ? `SUM(CASE WHEN "status" >= 400 AND "status" < 500 THEN 1 ELSE 0 END) AS reqs_4xx, SUM(CASE WHEN "status" >= 500 THEN 1 ELSE 0 END) AS reqs_5xx`
-    : `0 AS reqs_4xx, 0 AS reqs_5xx`;
+    ? `COUNT(*) FILTER (WHERE status_known_row AND "status" >= 400 AND "status" < 500) AS observed_4xx, COUNT(*) FILTER (WHERE status_known_row AND "status" >= 500) AS observed_5xx, COUNT(*) FILTER (WHERE status_known_row) AS status_known`
+    : `0 AS observed_4xx, 0 AS observed_5xx, COUNT(*) FILTER (WHERE status_known_row) AS status_known`;
   const bytesExpr = cols.has("resp_bytes")
     ? `SUM("resp_bytes") AS total_bytes`
     : `0 AS total_bytes`;
@@ -600,7 +602,7 @@ export function buildSessionsCteSql(options: {
     ...(sortCol === "unique_urls" ? [] : [{ expr: urlExpr, name: "unique_urls", needs: "url" }]),
   ];
   const pageStats = pageStatExprs.some(({ needs }) => cols.has(needs));
-  const baseSelect = `${msSql} AS t, "ip", ${ja4Select}${rawColumns.map((column) => `, ${column}`).join("")}`;
+  const baseSelect = `${msSql} AS t, "ip", ${ja4Select}${rawColumns.map((column) => `, ${column}`).join("")}, ${statusKnown} AS status_known_row`;
   const rowsBetween = (fromMs: number, toMs: number) => `
       SELECT ${baseSelect}
       FROM ${tableName}
@@ -669,11 +671,13 @@ export function buildSessionsCteSql(options: {
       GROUP BY b.k, m.sid
     ),
     sessions_flagged AS (
-      SELECT c."ip", c."ja4", EPOCH_MS(a.start_t) AS session_start, EPOCH_MS(a.end_t) AS session_end, a.*,
-        (
-          req_count >= ${minReqsFlag}
-          OR ((reqs_4xx * 100.0 / NULLIF(req_count, 0)) >= ${min4xxPctFlag})
-        ) AS flagged
+      SELECT c."ip", c."ja4", EPOCH_MS(a.start_t) AS session_start, EPOCH_MS(a.end_t) AS session_end,
+        a.* EXCLUDE (observed_4xx, observed_5xx, status_known),
+        CASE WHEN status_known = req_count THEN observed_4xx ELSE NULL END AS reqs_4xx,
+        CASE WHEN status_known = req_count THEN observed_5xx ELSE NULL END AS reqs_5xx,
+        CASE WHEN req_count >= ${minReqsFlag}
+          OR ((observed_4xx * 100.0 / NULLIF(req_count, 0)) >= ${min4xxPctFlag}) THEN TRUE
+          WHEN status_known < req_count THEN NULL ELSE FALSE END AS flagged
       FROM sessions_agg a
       JOIN clients c ON a.k = c.k
     ),
@@ -964,13 +968,9 @@ export async function handleSessionsList(
       ? new Date(r.session_end).toISOString()
       : String(r.session_end ?? body.end_time);
     const reqCount = Number(r.req_count ?? 0);
-    const reqs4xx = Number(r.reqs_4xx ?? 0);
-    const reqs5xx = Number(r.reqs_5xx ?? 0);
-    const flagged =
-      typeof r.flagged === "boolean"
-        ? r.flagged
-        : reqCount >= minReqsFlag ||
-          (reqCount > 0 && (reqs4xx * 100.0) / reqCount >= min4xxPctFlag);
+    const reqs4xx = r.reqs_4xx == null ? null : Number(r.reqs_4xx);
+    const reqs5xx = r.reqs_5xx == null ? null : Number(r.reqs_5xx);
+    const flagged = r.flagged == null ? null : Boolean(r.flagged);
 
     // Seal token BEFORE masking IP so analyst_masked can still drill into `/api/sessions/detail`
     const token = sealSessionToken({
@@ -1103,6 +1103,7 @@ export async function handleSessionsListChunked(
     country: string | null;
     reqs4xx: number;
     reqs5xx: number;
+    statusKnown: number;
     totalBytes: number;
     rttDigest: TDigest;
     ua: string | null;
@@ -1125,6 +1126,7 @@ export async function handleSessionsListChunked(
     const hasAsn = chunkCols.has("asn");
     const hasCountry = chunkCols.has("country");
     const hasStatus = chunkCols.has("status");
+    const statusKnown = hasStatus ? `(${statusCoverageSql(chunkCols)} AND "status" > 0)` : "FALSE";
     const hasBytes = chunkCols.has("resp_bytes");
     const hasRtt = chunkCols.has("tcp_rtt");
     const hasUa = chunkCols.has("ua") && !ctx.loadRange;
@@ -1140,6 +1142,7 @@ export async function handleSessionsListChunked(
           ${hasAsn ? ', "asn"' : ""}
           ${hasCountry ? ', "country"' : ""}
           ${hasStatus ? ', "status"' : ""}
+          , ${statusKnown} AS status_known_row
           ${hasBytes ? ', "resp_bytes"' : ""}
           ${hasRtt ? ', "tcp_rtt"' : ""}
           ${hasUa ? ', "ua"' : ""}
@@ -1175,8 +1178,9 @@ export async function handleSessionsListChunked(
         ${hasEdge ? 'COUNT(*) FILTER (WHERE "edge" = FALSE)::BIGINT' : "0::BIGINT"} AS shield_count,
         ${hasAsn ? 'MIN("asn")::BIGINT' : "NULL::BIGINT"} AS asn,
         ${hasCountry ? 'MIN("country")' : "NULL::VARCHAR"} AS country,
-        ${hasStatus ? 'COUNT(*) FILTER (WHERE "status" >= 400 AND "status" < 500)::BIGINT' : "0::BIGINT"} AS reqs_4xx,
-        ${hasStatus ? 'COUNT(*) FILTER (WHERE "status" >= 500)::BIGINT' : "0::BIGINT"} AS reqs_5xx,
+        ${hasStatus ? 'COUNT(*) FILTER (WHERE status_known_row AND "status" >= 400 AND "status" < 500)::BIGINT' : "0::BIGINT"} AS reqs_4xx,
+        ${hasStatus ? 'COUNT(*) FILTER (WHERE status_known_row AND "status" >= 500)::BIGINT' : "0::BIGINT"} AS reqs_5xx,
+        COUNT(*) FILTER (WHERE status_known_row)::BIGINT AS status_known,
         ${hasBytes ? 'COALESCE(SUM("resp_bytes"), 0)::BIGINT' : "0::BIGINT"} AS total_bytes,
         ${hasRtt ? 'COUNT("tcp_rtt")::BIGINT AS rtt_n, MIN("tcp_rtt")::DOUBLE AS rtt_min, QUANTILE_CONT("tcp_rtt", [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs, MAX("tcp_rtt")::DOUBLE AS rtt_max' : "0::BIGINT AS rtt_n"},
         ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua
@@ -1243,6 +1247,7 @@ export async function handleSessionsListChunked(
         country: r.country == null ? null : String(r.country),
         reqs4xx: Number(r.reqs_4xx ?? 0),
         reqs5xx: Number(r.reqs_5xx ?? 0),
+        statusKnown: Number(r.status_known ?? 0),
         totalBytes: Number(r.total_bytes ?? 0),
         rttDigest: digest,
         ua: r.ua == null ? null : String(r.ua),
@@ -1256,8 +1261,8 @@ export async function handleSessionsListChunked(
   const mergedSessions: Array<{
     ip: string; ja4: string | null; session_start: string; session_end: string;
     req_count: number; streaming_reqs: number; edge_sid: string | null; edge_count: number; shield_count: number;
-    asn: number | null; country: string | null; reqs_4xx: number; reqs_5xx: number; total_bytes: number;
-    median_rtt_ms: number | null; ua: string | null; unique_urls: number; flagged: boolean;
+    asn: number | null; country: string | null; reqs_4xx: number | null; reqs_5xx: number | null; total_bytes: number;
+    median_rtt_ms: number | null; ua: string | null; unique_urls: number; flagged: boolean | null;
   }> = [];
 
   for (const list of byKey.values()) {
@@ -1277,6 +1282,7 @@ export async function handleSessionsListChunked(
         if (s.country != null && (prev.country == null || s.country < prev.country)) prev.country = s.country;
         prev.reqs4xx += s.reqs4xx;
         prev.reqs5xx += s.reqs5xx;
+        prev.statusKnown += s.statusKnown;
         prev.totalBytes += s.totalBytes;
         prev.rttDigest.merge(s.rttDigest);
         if (s.ua != null && (prev.ua == null || s.ua < prev.ua)) prev.ua = s.ua;
@@ -1286,7 +1292,8 @@ export async function handleSessionsListChunked(
       }
     }
     for (const s of coalesced) {
-      const flagged = s.reqCount >= minReqsFlag || (s.reqCount > 0 && (s.reqs4xx * 100.0) / s.reqCount >= min4xxPctFlag);
+      const flagged = s.reqCount >= minReqsFlag || (s.reqCount > 0 && (s.reqs4xx * 100.0) / s.reqCount >= min4xxPctFlag)
+        ? true : s.statusKnown < s.reqCount ? null : false;
       if (body.flagged_only && !flagged) continue;
       if (body.streaming_only && s.streamingReqs <= 0) continue;
       const medRttUs = s.rttDigest.quantile(0.5);
@@ -1302,8 +1309,8 @@ export async function handleSessionsListChunked(
         shield_count: s.shieldCount,
         asn: s.asn,
         country: s.country,
-        reqs_4xx: s.reqs4xx,
-        reqs_5xx: s.reqs5xx,
+        reqs_4xx: s.statusKnown === s.reqCount ? s.reqs4xx : null,
+        reqs_5xx: s.statusKnown === s.reqCount ? s.reqs5xx : null,
         total_bytes: s.totalBytes,
         median_rtt_ms: medRttUs == null ? null : medRttUs / 1000.0,
         ua: s.ua,
@@ -1341,9 +1348,9 @@ export async function handleSessionsListChunked(
     const sessionStart = String(r.session_start ?? body.start_time);
     const sessionEnd = String(r.session_end ?? body.end_time);
     const reqCount = Number(r.req_count ?? 0);
-    const reqs4xx = Number(r.reqs_4xx ?? 0);
-    const reqs5xx = Number(r.reqs_5xx ?? 0);
-    const flagged = Boolean(r.flagged);
+    const reqs4xx = r.reqs_4xx == null ? null : Number(r.reqs_4xx);
+    const reqs5xx = r.reqs_5xx == null ? null : Number(r.reqs_5xx);
+    const flagged = r.flagged == null ? null : Boolean(r.flagged);
     const token = sealSessionToken({ ip: rawIp, ja4: rawJa4 || null, s: sessionStart, e: sessionEnd, svc: serviceId });
     return {
       ip: maskIps ? maskIp(rawIp) : rawIp,

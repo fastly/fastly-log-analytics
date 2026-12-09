@@ -74243,7 +74243,14 @@
             "title": "Is Streaming"
           },
           "flagged": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Flagged"
           },
           "session_token": {

@@ -485,7 +485,7 @@ class Session(BaseModel):
     median_rtt_ms: float | None = None
     edge_sid: str | None = None
     is_streaming: bool | None = None
-    flagged: bool
+    flagged: bool | None
     session_token: str | None = None
 
 

@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["tcp_rtt", "ja4", "edge", "edge_sid", "cmcd_sid"]),
 }));
-import { getDuckDBEngine } from "./dashboard/duckdb";
-import { handleSessionsDetail, handleSessionsList, sessionsListColumns, type SessionsListRequest } from "./sessions";
+import { getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
+import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
+import { handleSessionsDetail, handleSessionsList, handleSessionsListChunked, sessionsListColumns, type SessionsListRequest } from "./sessions";
 import { sessionsEnrichSpans, sessionsLoadFrom } from "./sessions-window";
 
 const engine = getDuckDBEngine();
@@ -15,6 +16,94 @@ const end = "2026-11-01T02:00:00Z";
 beforeEach(async () => { await engine.reset(); });
 
 describe("Cloud session scans against actual Parquet", () => {
+  it.each(["single", "chunked"] as const)("distinguishes captured zero errors from missing status (%s)", async (mode) => {
+    const captured = fixtureSourceMarker(["timestamp", "ip", "status"]);
+    const missing = fixtureSourceMarker(["timestamp", "ip"]);
+    const rows = [
+      { ip: "192.0.2.1", status: 200, marker: captured },
+      { ip: "192.0.2.2", status: null, marker: missing },
+      { ip: "192.0.2.3", status: 200, marker: captured },
+      { ip: "192.0.2.3", status: null, marker: captured },
+      { ip: "192.0.2.4", status: null, marker: missing },
+      { ip: "192.0.2.4", status: null, marker: missing },
+      { ip: "192.0.2.4", status: null, marker: missing },
+      { ip: "192.0.2.5", status: 404, marker: captured },
+      { ip: "192.0.2.5", status: null, marker: missing },
+      { ip: "192.0.2.6", status: 200, marker: null },
+      { ip: "192.0.2.7", status: null, marker: null },
+      { ip: "192.0.2.8", status: 200, marker: "invalid" },
+      { ip: "192.0.2.10", status: null, marker: captured },
+      { ip: "192.0.2.11", status: 200, marker: captured },
+      { ip: "192.0.2.11", status: null, marker: missing },
+      { ip: "192.0.2.12", status: 0, marker: captured },
+      { ip: "192.0.2.13", status: 0, marker: null },
+    ];
+    const write = (begin: number, end: number) => parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: rows.slice(begin, end).map((_, i) => new Date(from + (begin + i) * 1000)) },
+      { name: "ip", type: "STRING", data: rows.slice(begin, end).map((row) => row.ip) },
+      { name: "status", type: "INT32", data: rows.slice(begin, end).map((row) => row.status) },
+      { name: "_fla_source_fields_v1", type: "STRING", data: rows.slice(begin, end).map((row) => row.marker) },
+    ] });
+    const request = {
+      start_time: start, end_time: end, sort_by: "session_start", sort_dir: "asc" as const,
+      min_reqs_flag: 3, min_4xx_pct_flag: 25,
+    };
+    const load = async (begin: number, end: number) => {
+      await engine.reset();
+      await engine.syncWindow([{ key: `session-status-${begin}`, bytes: write(begin, end) }]);
+    };
+    const list = async (flaggedOnly: boolean) => {
+      if (mode === "single") {
+        await load(0, rows.length);
+        return handleSessionsList({ ...request, flagged_only: flaggedOnly }, {
+          serviceId: "fixture-service", availableColumns: await engine.getPresentColumns(),
+          runSql: (sql) => engine.executeSql(sql),
+        });
+      }
+      return handleSessionsListChunked({ ...request, flagged_only: flaggedOnly }, { serviceId: "fixture-service" }, async (onChunk) => {
+        for (const [begin, end] of [[0, 3], [3, rows.length]]) {
+          await load(begin, end);
+          await onChunk(engine as unknown as DuckDBReadContext);
+        }
+      });
+    };
+    const result = await list(false);
+    if (!("sessions" in result.body)) throw new Error("Session scan failed");
+    expect(result.body.sessions).toMatchObject([
+      { ip: "192.0.2.1", req_count: 1, reqs_4xx: 0, reqs_5xx: 0, flagged: false },
+      { ip: "192.0.2.2", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.3", req_count: 2, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.4", req_count: 3, reqs_4xx: null, reqs_5xx: null, flagged: true },
+      { ip: "192.0.2.5", req_count: 2, reqs_4xx: null, reqs_5xx: null, flagged: true },
+      { ip: "192.0.2.6", req_count: 1, reqs_4xx: 0, reqs_5xx: 0, flagged: false },
+      { ip: "192.0.2.7", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.8", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.10", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.11", req_count: 2, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.12", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+      { ip: "192.0.2.13", req_count: 1, reqs_4xx: null, reqs_5xx: null, flagged: null },
+    ]);
+    const flagged = await list(true);
+    if (!("sessions" in flagged.body)) throw new Error("Flagged session scan failed");
+    expect(flagged.body.sessions.map((session) => session.ip)).toEqual(["192.0.2.4", "192.0.2.5"]);
+  });
+
+  it("does not infer zero errors when a legacy file has no status column", async () => {
+    const bytes = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(from)] },
+      { name: "ip", type: "STRING", data: ["192.0.2.9"] },
+    ] });
+    await engine.syncWindow([{ key: "session-without-status", bytes }]);
+    const result = await handleSessionsList({ start_time: start, end_time: end }, {
+      serviceId: "fixture-service", availableColumns: await engine.getPresentColumns(),
+      runSql: (sql) => engine.executeSql(sql),
+    });
+    if (!("sessions" in result.body)) throw new Error("Session scan failed");
+    expect(result.body.sessions).toMatchObject([
+      { ip: "192.0.2.9", reqs_4xx: null, reqs_5xx: null, flagged: null },
+    ]);
+  });
+
   it("sessionizes TIMESTAMPTZ rows at the strict inactivity boundary and exposes stream drill-down", async () => {
     const bytes = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [from, from + 1800000, from + 3600001].map((at) => new Date(at)) },
@@ -74,6 +163,7 @@ describe("Cloud session scans against actual Parquet", () => {
         const rtts = session.map((row) => row.tcp_rtt).filter((rtt): rtt is number => rtt != null).sort((a, b) => a - b);
         const mid = (rtts.length - 1) / 2;
         const reqs4xx = session.filter((row) => row.status != null && row.status >= 400 && row.status < 500).length;
+        const statusComplete = session.every((row) => row.status != null);
         return {
           ip: session[0].ip, ja4: session[0].ja4 ?? "",
           session_start: new Date(session[0].ts).toISOString(),
@@ -84,12 +174,13 @@ describe("Cloud session scans against actual Parquet", () => {
           edge_count: session.filter((row) => row.edge === true).length,
           shield_count: session.filter((row) => row.edge === false).length,
           asn: minOf(session.map((row) => row.asn)), country: minOf(session.map((row) => row.country)) ?? "",
-          reqs_4xx: reqs4xx, reqs_5xx: session.filter((row) => row.status != null && row.status >= 500).length,
+          reqs_4xx: statusComplete ? reqs4xx : null,
+          reqs_5xx: statusComplete ? session.filter((row) => row.status != null && row.status >= 500).length : null,
           total_bytes: session.reduce((sum, row) => sum + (row.resp_bytes ?? 0), 0),
           median_rtt_ms: rtts.length ? (rtts[Math.floor(mid)] + rtts[Math.ceil(mid)]) / 2 / 1000 : null,
           ua: minOf(session.map((row) => row.ua)) ?? "",
           unique_urls: new Set(session.map((row) => row.url).filter((url) => url != null)).size,
-          flagged: session.length >= 40 || reqs4xx * 100 / session.length >= 25,
+          flagged: session.length >= 40 || reqs4xx * 100 / session.length >= 25 ? true : statusComplete ? false : null,
         };
       });
     });

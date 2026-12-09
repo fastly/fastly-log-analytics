@@ -59,6 +59,9 @@ _HELPER_COLUMNS = (
     "streaming_reqs",
     "has_rtt_row",
     "has_edge_sid_row",
+    "observed_4xx",
+    "observed_5xx",
+    "status_missing",
 )
 _DETAIL_LIMIT = 500
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
@@ -125,8 +128,8 @@ _SESSIONS_INDEX_FAST_CTE = """
                 toUInt64(p_reqs),
                 toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_ts)) - toInt64(starts[sess_idx]) + 1), 0))
             ) AS req_count,
-            toUInt64(0) AS reqs_4xx,
-            toUInt64(0) AS reqs_5xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
             toUInt64(0) AS total_bytes,
             toUInt64(p_edge) AS edge_count,
             toUInt64(0) AS shield_count,
@@ -140,8 +143,8 @@ _SESSIONS_INDEX_FAST_CTE = """
     flagged_sessions AS (
         SELECT
             *,
-            ((req_count >= {{min_reqs_flag:UInt32}})
-                OR (req_count > 0 AND (reqs_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}})) AS flagged,
+            if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
+                toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
             (streaming_reqs > 0) AS is_streaming
         FROM sessions_agg
     )
@@ -200,8 +203,8 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
                 toUInt64(p_reqs),
                 toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_ts)) - toInt64(starts[sess_idx]) + 1), 0))
             ) AS req_count,
-            toUInt64(0) AS reqs_4xx,
-            toUInt64(0) AS reqs_5xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
             toUInt64(0) AS total_bytes,
             toUInt64(0) AS edge_count,
             toUInt64(0) AS shield_count,
@@ -215,8 +218,8 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
     flagged_sessions AS (
         SELECT
             *,
-            ((req_count >= {{min_reqs_flag:UInt32}})
-                OR (req_count > 0 AND (reqs_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}})) AS flagged,
+            if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
+                toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
             (streaming_reqs > 0) AS is_streaming
         FROM sessions_agg
     )
@@ -229,6 +232,7 @@ _SESSIONS_FAST_CTE = """
             toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
             toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
             (bitShiftLeft(toUInt64(toUnixTimestamp64Milli({request_timestamp})), 8)
+                + bitShiftLeft(toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0), 7)
                 + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500), 6)
                 + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 500), 5)
                 + bitShiftLeft(toUInt64(lower(custom_fields['edge']) IN ('1', 'true')), 4)
@@ -248,6 +252,7 @@ _SESSIONS_FAST_CTE = """
             count() AS p_reqs,
             sum(bitAnd(bitShiftRight(packed_ev, 6), 1)) AS p_4xx,
             sum(bitAnd(bitShiftRight(packed_ev, 5), 1)) AS p_5xx,
+            sum(bitAnd(bitShiftRight(packed_ev, 7), 1)) AS p_missing,
             sum(resp_bytes) AS p_bytes,
             sum(bitAnd(bitShiftRight(packed_ev, 4), 1)) AS p_edge,
             sum(bitAnd(bitShiftRight(packed_ev, 3), 1)) AS p_shield,
@@ -288,6 +293,7 @@ _SESSIONS_FAST_CTE = """
             p_reqs,
             p_4xx,
             p_5xx,
+            p_missing,
             p_bytes,
             p_edge,
             p_shield,
@@ -323,8 +329,9 @@ _SESSIONS_FAST_CTE = """
             fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(bitShiftRight(s_ev[1], 8))), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(bitShiftRight(s_ev[-1], 8))), 'UTC') AS session_end,
             if(sess_idx = 0, toUInt64(p_reqs), toUInt64(length(s_ev))) AS req_count,
-            if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 6), 1), s_ev))) AS reqs_4xx,
-            if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 5), 1), s_ev))) AS reqs_5xx,
+            if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 6), 1), s_ev))) AS observed_4xx,
+            if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 5), 1), s_ev))) AS observed_5xx,
+            if(sess_idx = 0, toUInt64(p_missing), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 7), 1), s_ev))) AS status_missing,
             if(sess_idx = 0, toUInt64(p_bytes), toUInt64(arraySum(s_bytes))) AS total_bytes,
             if(sess_idx = 0, toUInt64(p_edge), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 4), 1), s_ev))) AS edge_count,
             if(sess_idx = 0, toUInt64(p_shield), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 3), 1), s_ev))) AS shield_count,
@@ -337,8 +344,11 @@ _SESSIONS_FAST_CTE = """
     flagged_sessions AS (
         SELECT
             *,
-            ((req_count >= {{min_reqs_flag:UInt32}})
-                OR (req_count > 0 AND (reqs_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}})) AS flagged,
+            if(status_missing = 0, observed_4xx, NULL) AS reqs_4xx,
+            if(status_missing = 0, observed_5xx, NULL) AS reqs_5xx,
+            multiIf(req_count >= {{min_reqs_flag:UInt32}}
+                OR (req_count > 0 AND (observed_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}}),
+                toUInt8(1), status_missing > 0, CAST(NULL, 'Nullable(UInt8)'), toUInt8(0)) AS flagged,
             (streaming_reqs > 0) AS is_streaming
         FROM sessions_agg
     )
@@ -355,7 +365,7 @@ _SESSIONS_CTE = """
             custom_fields['edge'] AS edge,
             custom_fields['edge_sid'] AS edge_sid,
             custom_fields['ua'] AS ua,
-            toInt32OrZero(custom_fields['status']) AS status,
+            if(toInt32OrNull(custom_fields['status']) > 0, toInt32OrNull(custom_fields['status']), NULL) AS status,
             toInt64OrZero(custom_fields['resp_bytes']) AS resp_bytes,
             toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt,
             cmcd['sid'] AS cmcd_sid
@@ -374,8 +384,9 @@ _SESSIONS_CTE = """
             min(country) AS country,
             uniqState(url) AS url_state,
             min(ua) AS ua,
-            sum(if(status >= 400 AND status < 500, 1, 0)) AS reqs_4xx,
-            sum(if(status >= 500, 1, 0)) AS reqs_5xx,
+            sum(if(status >= 400 AND status < 500, 1, 0)) AS observed_4xx,
+            sum(if(status >= 500, 1, 0)) AS observed_5xx,
+            countIf(status IS NULL) AS status_missing,
             sum(resp_bytes) AS total_bytes,
             medianState(tcp_rtt) AS rtt_state,
             sum(if(lower(edge) IN ('1', 'true'), 1, 0)) AS edge_count,
@@ -411,8 +422,9 @@ _SESSIONS_CTE = """
             min(country) AS country,
             uniqMerge(url_state) AS unique_urls,
             min(ua) AS ua,
-            sum(reqs_4xx) AS reqs_4xx,
-            sum(reqs_5xx) AS reqs_5xx,
+            sum(observed_4xx) AS observed_4xx,
+            sum(observed_5xx) AS observed_5xx,
+            sum(status_missing) AS status_missing,
             sum(total_bytes) AS total_bytes,
             medianMerge(rtt_state) / 1000.0 AS median_rtt_ms,
             sum(edge_count) AS edge_count,
@@ -428,8 +440,11 @@ _SESSIONS_CTE = """
             *,
             toUInt8(median_rtt_ms IS NOT NULL) AS has_rtt_row,
             toUInt8(edge_sid != '') AS has_edge_sid_row,
-            ((req_count >= {{min_reqs_flag:UInt32}})
-                OR (req_count > 0 AND (reqs_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}})) AS flagged,
+            if(status_missing = 0, observed_4xx, NULL) AS reqs_4xx,
+            if(status_missing = 0, observed_5xx, NULL) AS reqs_5xx,
+            multiIf(req_count >= {{min_reqs_flag:UInt32}}
+                OR (req_count > 0 AND (observed_4xx * 100.0 / req_count) >= {{min_4xx_pct_flag:Float64}}),
+                toUInt8(1), status_missing > 0, CAST(NULL, 'Nullable(UInt8)'), toUInt8(0)) AS flagged,
             (streaming_reqs > 0) AS is_streaming
         FROM sessions_agg
     )
@@ -543,6 +558,7 @@ def _enrich_paginated_sessions(
         "    max(custom_fields['edge_sid']) AS en_edge_sid, "
         "    sum(if(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500, 1, 0)) AS en_reqs_4xx, "
         "    sum(if(toInt32OrZero(custom_fields['status']) >= 500, 1, 0)) AS en_reqs_5xx, "
+        "    countIf(toInt32OrNull(custom_fields['status']) > 0) AS en_status_known, "
         "    sum(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS en_total_bytes, "
         "    sum(if(lower(custom_fields['edge']) IN ('1', 'true'), 1, 0)) AS en_edge_count, "
         "    sum(if(lower(custom_fields['edge']) IN ('0', 'false'), 1, 0)) AS en_shield_count, "
@@ -567,17 +583,18 @@ def _enrich_paginated_sessions(
                 r_cnt = int(rows[idx].get("req_count") or 0)
                 r_4xx = int(en_row.get("en_reqs_4xx") or 0)
                 r_stream = int(en_row.get("en_streaming_reqs") or 0)
-                min_reqs = int(params.get("min_reqs_flag") or _DEFAULT_MIN_REQS_FLAG)
-                min_4xx_pct = float(params.get("min_4xx_pct_flag") or _DEFAULT_MIN_4XX_PCT_FLAG)
-                rows[idx]["reqs_4xx"] = r_4xx
-                rows[idx]["reqs_5xx"] = int(en_row.get("en_reqs_5xx") or 0)
+                min_reqs = int(params.get("min_reqs_flag", _DEFAULT_MIN_REQS_FLAG))
+                min_4xx_pct = float(params.get("min_4xx_pct_flag", _DEFAULT_MIN_4XX_PCT_FLAG))
+                status_known = int(en_row.get("en_status_known") or 0)
+                complete = status_known == r_cnt
+                rows[idx]["reqs_4xx"] = r_4xx if complete else None
+                rows[idx]["reqs_5xx"] = int(en_row.get("en_reqs_5xx") or 0) if complete else None
                 rows[idx]["total_bytes"] = int(en_row.get("en_total_bytes") or 0)
                 rows[idx]["edge_count"] = int(en_row.get("en_edge_count") or 0)
                 rows[idx]["shield_count"] = int(en_row.get("en_shield_count") or 0)
                 rows[idx]["streaming_reqs"] = r_stream
-                rows[idx]["flagged"] = bool(
-                    (r_cnt >= min_reqs) or (r_cnt > 0 and (r_4xx * 100.0 / r_cnt) >= min_4xx_pct)
-                )
+                proven = (r_cnt >= min_reqs) or (r_cnt > 0 and (r_4xx * 100.0 / r_cnt) >= min_4xx_pct)
+                rows[idx]["flagged"] = True if proven else False if complete else None
                 rows[idx]["is_streaming"] = bool(r_stream > 0)
 
 
@@ -722,7 +739,7 @@ def sessions_endpoint(
             session = {key: value for key, value in row.items() if key not in _HELPER_COLUMNS}
             session["session_start"] = _iso(session.get("session_start"))
             session["session_end"] = _iso(session.get("session_end"))
-            session["flagged"] = bool(session.get("flagged"))
+            session["flagged"] = None if session.get("flagged") is None else bool(session["flagged"])
             session["is_streaming"] = bool(session.get("is_streaming"))
             sessions.append(session)
         from backend import config as svcconfig

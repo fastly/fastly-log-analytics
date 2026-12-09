@@ -58,3 +58,18 @@ export function sourceFieldsFromRow(
 export function legacyFieldHasValueEvidence(field: string): boolean {
   return field === "status";
 }
+
+export function statusCoverageSql(columns: ReadonlySet<string>): string {
+  const legacy = columns.has("status") ? '"status" IS NOT NULL' : "FALSE";
+  if (!columns.has("_fla_source_fields_v1")) return `(${legacy})`;
+  const slot = GENERATED_CLOUD_WIRE_SLOTS.status;
+  const bit = slot % 8;
+  const position = Math.floor(slot / 8) * 2 + (bit < 4 ? 2 : 1);
+  const mask = 1 << (bit % 4);
+  const digits = [..."0123456789abcdef"].filter((_, n) => (n & mask) !== 0).join("");
+  return `(CASE WHEN "_fla_source_fields_v1" IS NULL THEN ${legacy}
+    WHEN regexp_full_match("_fla_source_fields_v1", '([0-9a-fA-F]{2})*:((!?[a-z0-9_]+)(,!?[a-z0-9_]+)*)?')
+    THEN strpos('${digits}', lower(substr("_fla_source_fields_v1", ${position}, 1))) > 0
+      AND length(split_part("_fla_source_fields_v1", ':', 1)) >= ${position}
+    ELSE FALSE END)`;
+}

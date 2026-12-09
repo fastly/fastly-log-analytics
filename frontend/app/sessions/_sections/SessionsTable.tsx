@@ -47,6 +47,7 @@ export function SessionsTable({
             <span className="font-medium">{row.getValue('ip') as string}</span>
             {row.original.is_streaming && <span title="Streaming Session"><Film className="h-3.5 w-3.5 text-blue-500 shrink-0" /></span>}
             {row.original.flagged && <span title="Flagged Session"><AlertTriangle className="h-3.5 w-3.5 text-yellow-500 shrink-0" /></span>}
+            {row.original.flagged == null && <span title="Flag status unavailable" className="text-muted-foreground">?</span>}
           </div>
         ),
       },
@@ -81,9 +82,9 @@ export function SessionsTable({
         accessorKey: 'reqs_4xx',
         header: '4xx%',
         cell: ({ row }) => {
-          const n4xx = (row.getValue('reqs_4xx') as number) ?? 0
+          const n4xx = row.getValue('reqs_4xx') as number | null | undefined
           const total = (row.original.req_count as number) ?? 0
-          if (!total) return '—'
+          if (!total || n4xx == null) return '—'
           const pct = (n4xx / total) * 100
           return <span className={pct >= 20 ? 'text-yellow-800 dark:text-yellow-400 font-semibold' : ''}>{pct.toFixed(1)}%</span>
         },

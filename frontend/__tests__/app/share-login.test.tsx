@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, fireEvent, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw/http'
 import {
@@ -1005,6 +1005,19 @@ describe('ShareLogin & Sessions Pages', () => {
       const rows = [makeRow({ ip: '10.0.0.1' }), makeRow({ ip: '10.0.0.2', country: 'CA' }), makeRow({ ip: '10.0.0.3', country: 'GB' })]
       rtlRender(<SessionsTable {...baseProps({ data: makeResponse(rows) })} />)
       for (const ip of ['10.0.0.1', '10.0.0.2', '10.0.0.3']) expect(screen.getByText(ip)).toBeInTheDocument()
+    })
+
+    it('distinguishes unknown 4xx coverage from a known zero rate', () => {
+      const rows = [
+        makeRow({ ip: '10.0.0.1', reqs_4xx: 0 }),
+        makeRow({ ip: '10.0.0.2', reqs_4xx: null, flagged: null }),
+      ]
+      rtlRender(<SessionsTable {...baseProps({ data: makeResponse(rows) })} />)
+      const known = screen.getByText('10.0.0.1').closest('tr')!
+      const unknown = screen.getByText('10.0.0.2').closest('tr')!
+      expect(within(known).getByText('0.0%')).toBeInTheDocument()
+      expect(within(unknown).getAllByRole('cell')[6]).toHaveTextContent('—')
+      expect(within(unknown).getByTitle('Flag status unavailable')).toBeInTheDocument()
     })
 
     it('clicking the row-level Details button opens the detail panel via onRowClick', () => {
