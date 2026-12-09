@@ -5614,6 +5614,79 @@ mod tests {
     }
 
     #[test]
+    fn status_and_waterfall_coverage_survive_partial_resume_together() {
+        let make_window = |status: serde_json::Value, timing: bool| {
+            let line = serde_json::json!({
+                "timestamp": "2027-01-15T08:00:00Z",
+                "status": status,
+                "cache": "MISS",
+                "ttfb": 0.075,
+                "elapsed": 100000,
+                "ottfb": timing.then_some(0),
+                "ottlb": timing.then_some(60000),
+            })
+            .to_string();
+            let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+            let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+            let batch = rows.windows.into_values().next().unwrap();
+            summary::write_summary(&[&batch], 1_800_000_000).unwrap()
+        };
+        let fresh = make_window(serde_json::json!(200), true);
+        let incomplete = make_window(serde_json::Value::Null, false);
+        let legacy = include_bytes!(
+            "../../../../frontend/lib/cloud-engine/__fixtures__/origin-summaries/summary=1800000000-1800000900-p1s0-n203.parquet"
+        );
+        let group = group_index("ins_source").unwrap();
+        let index = |column: C| {
+            OV_COLS
+                .iter()
+                .position(|(candidate, _)| *candidate as usize == column as usize)
+                .unwrap()
+        };
+        for (other, has_status, valid_count, expected_count) in [
+            (fresh.as_slice(), true, 2, Some(2)),
+            (incomplete.as_slice(), false, 1, Some(2)),
+            (legacy.as_slice(), false, 1, None),
+        ] {
+            let mut first = Acc::new(Unit::Hour);
+            first.fold(fresh.clone(), 1).unwrap();
+            let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+            resumed.fold(other.to_vec(), 1).unwrap();
+            let hour = resumed
+                .write(1_800_000_000, Some(Unit::Hour), "hour")
+                .unwrap();
+            assert_eq!(
+                hour,
+                merge(&[&fresh, other], 1_800_000_000, Unit::Hour).unwrap()
+            );
+            let mut day = Acc::new(Unit::Day);
+            day.fold(hour, 1).unwrap();
+            let day = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+            let mut result = Acc::new(Unit::Day);
+            result.fold(day, 1).unwrap();
+            assert_eq!(
+                result.groups[group].contains_key("!status:positive_v1"),
+                has_status
+            );
+            let count = |column| {
+                result
+                    .overview
+                    .values()
+                    .map(|(cells, _, _)| int(&cells[index(column)]))
+                    .sum::<i64>()
+            };
+            let total = count(C::WaterfallCount);
+            if let Some(expected) = expected_count {
+                assert_eq!(total, expected);
+            } else {
+                assert!(total > valid_count);
+            }
+            assert_eq!(count(C::WaterfallFirstByteCount), valid_count);
+            assert_eq!(count(C::WaterfallLastByteCount), valid_count);
+        }
+    }
+
+    #[test]
     fn binary_partials_resume_v3_state_to_the_same_bytes() {
         let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
         let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
