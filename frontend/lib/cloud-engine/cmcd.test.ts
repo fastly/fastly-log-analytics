@@ -1415,6 +1415,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       {
         start_time: new Date(t0).toISOString(),
         end_time: new Date(t1).toISOString(),
+        available: false,
       },
       {
         async fetchJson() {
@@ -1429,6 +1430,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         },
       },
     );
+    expect(partialRollup).toMatchObject({ available: false, has_data: true });
     expect(partialRollup?.overview.avg_bitrate).toBe(1833.67);
     expect(isCmcdPartial(partialRollup)).toBe(true);
     expect(getCmcdResidualSections(partialRollup)).toEqual(["bitrate_ladder", "stream_type_dist"]);
@@ -1501,6 +1503,81 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       },
     );
     expect(legacyResult).toBeNull();
+  });
+
+  it("falls back to legacy raw data when collection is disabled and summaries are absent", async () => {
+    const t0 = 1_800_000_000_000;
+    const t1 = t0 + 300_000;
+    const engine = new DuckDBAnalyticalEngine();
+    const source = {
+      async fetchJson(url: string) {
+        return {
+          files: url.includes("dataset=cmcd_summary") ? [] : [{
+            key: "processed/request/window=legacy.parquet",
+            start: new Date(t0).toISOString(),
+            end: new Date(t1).toISOString(),
+            size: 1024,
+            rows: 1,
+          }],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile() {
+        throw new Error("should not fetch any summary");
+      },
+    };
+    const params = {
+      start_time: new Date(t0).toISOString(),
+      end_time: new Date(t1).toISOString(),
+      available: false,
+    };
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_ot)
+        VALUES ('native', ${t0 + 1000}, 'historical-session', 'v')`);
+      expect(await cmcdFromRollup(params, source)).toBeNull();
+      const result = await queryCmcdAggregates({ ...params, engine, rollupSource: source });
+      expect(result).toMatchObject({
+        available: false,
+        has_data: true,
+        overview: { active_sessions: 1 },
+      });
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("keeps unavailable when collection is disabled and the complete catalog has no CMCD data", async () => {
+    const t0 = 1_800_000_000_000;
+    const t1 = t0 + 300_000;
+    const result = await cmcdFromRollup(
+      { start_time: new Date(t0).toISOString(), end_time: new Date(t1).toISOString(), available: false },
+      {
+        async fetchJson() {
+          return { files: [], next_cursor: null, complete: true };
+        },
+        async fetchFile() {
+          throw new Error("should not fetch any summary");
+        },
+      },
+    );
+    expect(result).toEqual(emptyCmcdAggregates(false));
+  });
+
+  it("rejects an incomplete raw manifest even if collection is disabled", async () => {
+    const t0 = 1_800_000_000_000;
+    const t1 = t0 + 300_000;
+    await expect(cmcdFromRollup(
+      { start_time: new Date(t0).toISOString(), end_time: new Date(t1).toISOString(), available: false },
+      {
+        async fetchJson(url) {
+          return { files: [], next_cursor: null, complete: url.includes("dataset=cmcd_summary") };
+        },
+        async fetchFile() {
+          throw new Error("should not fetch any summary");
+        },
+      },
+    )).rejects.toThrow("File manifest ended incomplete without a cursor");
   });
 
   it("computes bitrate_ladder and stream_type_dist in queryCmcdAggregatesChunked when projected for breakdown-only residual sections", async () => {

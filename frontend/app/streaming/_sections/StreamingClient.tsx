@@ -83,7 +83,7 @@ function StreamingBody({
 
   const data = cmcdQuery.data
   const overview = data?.overview
-  const hasStreamingData = Boolean(data?.available && data?.has_data)
+  const hasStreamingData = Boolean(data?.has_data)
   const residualSections = React.useMemo(() => getCmcdResidualSections(data), [data])
   const needsExtended =
     hasStreamingData &&
@@ -247,7 +247,7 @@ function StreamingBody({
     ? `/sessions?streaming=true&service=${encodeURIComponent(activeServiceId)}`
     : '/sessions?streaming=true'
 
-  if (data && !data.available) {
+  if (data && !data.available && !data.has_data) {
     return (
       <div className="flex flex-col items-center justify-center gap-4 py-16 text-center">
         <AlertTriangle className="h-12 w-12 text-muted-foreground" />

@@ -365,7 +365,6 @@ export async function cmcdFromRollup(
   if (!files) return null;
   if (files.length === 0) {
     const available = typeof params.available === "boolean" ? params.available : true;
-    if (!available) return emptyCmcdAggregates(false);
     const raw = await fetchManifest(source.fetchJson, fromIso, toIso, signal, "request", "raw");
     if (raw.complete && !hasLegacyUncatalogedFiles(raw.files)) {
       return emptyCmcdAggregates(available);

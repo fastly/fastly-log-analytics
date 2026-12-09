@@ -39,7 +39,7 @@ async function StreamingPageContent({
       : null
   const seedData = seed?.data as { available?: boolean; has_data?: boolean } | null | undefined
   const dehydratedState =
-    seed && seedData?.available && seedData?.has_data
+    seed && seedData?.has_data
       ? seedDehydratedState(
           analyticsReportQueryKey({
             namespace: ['cmcd', 'aggregates'],

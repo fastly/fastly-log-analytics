@@ -847,6 +847,14 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(screen.queryByText('Total Sessions')).not.toBeInTheDocument()
   })
 
+  test('shows historical streaming data after CMCD collection is disabled', async () => {
+    mockPost.mockResolvedValue({ data: { ...CMCD_FIXTURE, available: false } } as never)
+    renderWithQuery(<StreamingClient />, { queryClient })
+    expect(await screen.findByText('1,234')).toBeInTheDocument()
+    expect(screen.getByText('4.2%')).toBeInTheDocument()
+    expect(screen.queryByText('CMCD data not available')).not.toBeInTheDocument()
+  })
+
   test('a failed query leaves the page up with em-dash values instead of crashing', async () => {
     mockPost.mockResolvedValue({ error: { detail: 'boom' } } as never)
     renderWithQuery(<StreamingClient />, { queryClient })
