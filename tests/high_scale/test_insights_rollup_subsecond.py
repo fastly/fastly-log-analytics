@@ -148,6 +148,8 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
                 {
                     "earliest": now - timedelta(days=10),
                     "window_total": 5000,
+                    "window_invalid_status": 0,
+                    "baseline_invalid_status": 0,
                     "hours": hours,
                     "hour_rows": [10] * len(hours),
                     "hour_checksums": [str(h * 7) for h in hours],

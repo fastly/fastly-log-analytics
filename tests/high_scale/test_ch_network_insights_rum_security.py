@@ -485,7 +485,15 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
 
     def _eval_handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
+            return [
+                {
+                    "earliest": datetime.now(UTC) - timedelta(days=10),
+                    "window_total": 1000,
+                    "hours": [],
+                    "window_invalid_status": 0,
+                    "baseline_invalid_status": 0,
+                }
+            ]
         if "/* insight:fields */" in q:
             return [{"fields": ALL_FIELDS}]
         return []

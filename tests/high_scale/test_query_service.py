@@ -2832,7 +2832,14 @@ class _InsightsClient:
         if name in self._fail:
             raise RuntimeError("clickhouse unavailable")
         if name == "history":
-            return [{"earliest": params["window_end"] - timedelta(hours=self._history_hours), "window_total": 1234}]
+            return [
+                {
+                    "earliest": params["window_end"] - timedelta(hours=self._history_hours),
+                    "window_total": 1234,
+                    "window_invalid_status": 0,
+                    "baseline_invalid_status": 0,
+                }
+            ]
         if name == "fields":
             return [{"fields": self._fields}]
         if name.endswith("_candidates"):

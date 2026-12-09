@@ -4696,7 +4696,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** AsnConcentrationMeta */
         AsnConcentrationMeta: {
@@ -4732,7 +4733,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** AsnHostingShiftMeta */
         AsnHostingShiftMeta: {
@@ -4770,7 +4772,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** AsnMetroPerformanceMeta */
         AsnMetroPerformanceMeta: {
@@ -5327,7 +5330,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** BotnetGroupingMeta */
         BotnetGroupingMeta: {
@@ -5560,7 +5564,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CacheCollapseMeta */
         CacheCollapseMeta: {
@@ -5611,7 +5616,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CacheHitCliffMeta */
         CacheHitCliffMeta: {
@@ -5669,7 +5675,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CacheTtlMismatchMeta */
         CacheTtlMismatchMeta: {
@@ -5709,7 +5716,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CacheabilityRegressionMeta */
         CacheabilityRegressionMeta: {
@@ -5784,7 +5792,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CipherSpreadMeta */
         CipherSpreadMeta: {
@@ -5822,7 +5831,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CityErrorSpikesMeta */
         CityErrorSpikesMeta: {
@@ -5858,7 +5868,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CityLatencyRegressionsMeta */
         CityLatencyRegressionsMeta: {
@@ -5894,7 +5905,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CitySurgesMeta */
         CitySurgesMeta: {
@@ -6587,7 +6599,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ConnectionAbuseMeta */
         ConnectionAbuseMeta: {
@@ -6627,7 +6640,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ConnectionTypeMixMeta */
         ConnectionTypeMixMeta: {
@@ -6665,7 +6679,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ContentDiscoveryMeta */
         ContentDiscoveryMeta: {
@@ -6748,7 +6763,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CrawlerDisparityMeta */
         CrawlerDisparityMeta: {
@@ -6804,7 +6820,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** CredentialEnumerationMeta */
         CredentialEnumerationMeta: {
@@ -7484,7 +7501,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ErrorSpikesMeta */
         ErrorSpikesMeta: {
@@ -7901,7 +7919,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** HighScale5xxMeta */
         HighScale5xxMeta: {
@@ -8102,7 +8121,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** Http3FallbackMeta */
         Http3FallbackMeta: {
@@ -8232,7 +8252,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ImageOptimizationOpportunitiesMeta */
         ImageOptimizationOpportunitiesMeta: {
@@ -8270,7 +8291,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ImpossibleDistanceMeta */
         ImpossibleDistanceMeta: {
@@ -9897,11 +9919,52 @@ export interface components {
             /** Tooltip */
             tooltip?: string | null;
         };
+        /** InsightSampling */
+        InsightSampling: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            reason: "sampling";
+        };
+        /** InsightScanBudget */
+        InsightScanBudget: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            reason: "scan_budget";
+            /**
+             * Unit
+             * @enum {string}
+             */
+            unit: "bytes" | "files";
+            /** Needed */
+            needed: number;
+            /** Limit */
+            limit: number;
+        };
+        /** InsightSourceCoverage */
+        InsightSourceCoverage: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            reason: "source_coverage";
+        };
+        /** InsightSummarySchema */
+        InsightSummarySchema: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            reason: "summary_schema";
+        };
         /** InsightValueCoverage */
         InsightValueCoverage: {
             /**
-             * Reason
-             * @constant
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
              */
             reason: "value_coverage";
         };
@@ -10268,7 +10331,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** LatencyRegressionMeta */
         LatencyRegressionMeta: {
@@ -10685,7 +10749,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** LowAndSlowMeta */
         LowAndSlowMeta: {
@@ -10855,7 +10920,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** MethodDriftMeta */
         MethodDriftMeta: {
@@ -10891,7 +10957,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** MetroDeliveryDegradationMeta */
         MetroDeliveryDegradationMeta: {
@@ -10929,7 +10996,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** NetworkAsnHealthMeta */
         NetworkAsnHealthMeta: {
@@ -11480,7 +11548,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** NewAsnTrafficMeta */
         NewAsnTrafficMeta: {
@@ -11516,7 +11585,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** NewCityTrafficMeta */
         NewCityTrafficMeta: {
@@ -11548,7 +11618,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** NewCountryTrafficMeta */
         NewCountryTrafficMeta: {
@@ -11580,7 +11651,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** NewProbeUrlsMeta */
         NewProbeUrlsMeta: {
@@ -11889,7 +11961,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** OriginErrorRateMeta */
         OriginErrorRateMeta: {
@@ -11921,7 +11994,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** OriginIpFailureMeta */
         OriginIpFailureMeta: {
@@ -11989,7 +12063,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** OriginLatencySpikeMeta */
         OriginLatencySpikeMeta: {
@@ -12101,7 +12176,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** OriginRetriesMeta */
         OriginRetriesMeta: {
@@ -12267,7 +12343,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** OrphanedDeepCrawlMeta */
         OrphanedDeepCrawlMeta: {
@@ -12375,7 +12452,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** PayloadCompressionRegressionMeta */
         PayloadCompressionRegressionMeta: {
@@ -12643,7 +12721,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** PopLatencyRegressionMeta */
         PopLatencyRegressionMeta: {
@@ -13344,7 +13423,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ProxySurgeMeta */
         ProxySurgeMeta: {
@@ -13696,7 +13776,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** RefererMonocultureMeta */
         RefererMonocultureMeta: {
@@ -13742,7 +13823,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** RegionLatencyMeta */
         RegionLatencyMeta: {
@@ -13780,7 +13862,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** RepeatedPatternsFpMeta */
         RepeatedPatternsFpMeta: {
@@ -13834,7 +13917,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** RepeatedPatternsMeta */
         RepeatedPatternsMeta: {
@@ -13888,7 +13972,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** RequestSizeAnomalyMeta */
         RequestSizeAnomalyMeta: {
@@ -13955,7 +14040,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ResidentialFingerprintDispersionMeta */
         ResidentialFingerprintDispersionMeta: {
@@ -16081,7 +16167,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** SessionHarvestingMeta */
         SessionHarvestingMeta: {
@@ -16669,7 +16756,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** ShieldPathDegradationMeta */
         ShieldPathDegradationMeta: {
@@ -16818,7 +16906,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** StaleBrowserVersionMeta */
         StaleBrowserVersionMeta: {
@@ -17039,7 +17128,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** TailLatencyMeta */
         TailLatencyMeta: {
@@ -17136,7 +17226,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** TimeoutSplitMeta */
         TimeoutSplitMeta: {
@@ -17421,7 +17512,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** UaMonocultureMeta */
         UaMonocultureMeta: {
@@ -18141,7 +18233,8 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
-            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
         };
         /** WafSignalSpikesMeta */
         WafSignalSpikesMeta: {

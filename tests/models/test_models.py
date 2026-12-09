@@ -602,6 +602,26 @@ def _card_for(insight_id: str, items: list[dict]) -> dict:
 
 
 class TestWireInsights:
+    @pytest.mark.parametrize(
+        "detail",
+        [
+            {"reason": "value_coverage"},
+            {"reason": "source_coverage"},
+            {"reason": "summary_schema"},
+            {"reason": "sampling"},
+            {"reason": "scan_budget", "unit": "bytes", "needed": 32, "limit": 16},
+            {"reason": "scan_budget", "unit": "files", "needed": 12, "limit": 10},
+        ],
+    )
+    def test_not_evaluated_details_round_trip(self, detail):
+        card = {**_card_for("error_spikes", []), "not_evaluated": detail}
+        assert _dump_cards([card])[0]["not_evaluated"] == detail
+
+    def test_scan_budget_requires_details(self):
+        card = {**_card_for("error_spikes", []), "not_evaluated": {"reason": "scan_budget"}}
+        with pytest.raises(ValueError):
+            _dump_cards([card])
+
     def test_every_registered_insight_has_a_card_variant_and_a_row_case(self):
         registered = {d.id for d in registry.get_all()}
         assert registered == set(_ROWS), "add a synthetic producer row for the new insight"
@@ -641,7 +661,14 @@ class TestWireInsights:
         class _Client:
             def execute(self, query, params):
                 if "insight:history" in query:
-                    return [{"earliest": params["window_end"].replace(year=2020), "window_total": 9}]
+                    return [
+                        {
+                            "earliest": params["window_end"].replace(year=2020),
+                            "window_total": 9,
+                            "window_invalid_status": 0,
+                            "baseline_invalid_status": 0,
+                        }
+                    ]
                 if "insight:fields" in query:
                     return [{"fields": ["status", "elapsed", "cache"]}]
                 if "insight:group_rollup_standalone" in query:

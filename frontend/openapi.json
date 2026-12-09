@@ -39832,12 +39832,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -39953,12 +39980,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -40086,12 +40140,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -41694,12 +41775,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -42299,12 +42407,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -42465,12 +42600,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -42642,12 +42804,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -42773,12 +42962,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -43035,12 +43251,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -43168,12 +43411,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -43296,12 +43566,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -43424,12 +43721,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -45461,12 +45785,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -45592,12 +45943,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -45732,12 +46110,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -45966,12 +46371,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -46089,12 +46521,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -47790,12 +48249,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -48893,12 +49379,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -49537,12 +50050,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -49953,12 +50493,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -50086,12 +50653,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -55271,6 +55865,95 @@
         ],
         "title": "InsightItem[WafSignalSpikesMeta]"
       },
+      "InsightSampling": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "sampling",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "InsightSampling"
+      },
+      "InsightScanBudget": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "scan_budget",
+            "title": "Reason"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "bytes",
+              "files"
+            ],
+            "title": "Unit"
+          },
+          "needed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "title": "Needed"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "title": "Limit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason",
+          "unit",
+          "needed",
+          "limit"
+        ],
+        "title": "InsightScanBudget"
+      },
+      "InsightSourceCoverage": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "source_coverage",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "InsightSourceCoverage"
+      },
+      "InsightSummarySchema": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "summary_schema",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "InsightSummarySchema"
+      },
       "InsightValueCoverage": {
         "properties": {
           "reason": {
@@ -56679,12 +57362,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -58093,12 +58803,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -58592,12 +59329,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -58720,12 +59484,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -58846,12 +59637,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -60442,12 +61260,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -60563,12 +61408,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -60667,12 +61539,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -60771,12 +61670,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -61600,12 +62526,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -61704,12 +62657,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -61914,12 +62894,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -62231,12 +63238,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -62744,12 +63778,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -63084,12 +64145,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -63899,12 +64987,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -65902,12 +67017,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -66907,12 +68049,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -67038,12 +68207,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -67177,12 +68373,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -67343,12 +68566,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -67509,12 +68759,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -67667,12 +68944,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -74978,12 +76282,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -76624,12 +77955,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -77102,12 +78460,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -77757,12 +79142,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -78042,12 +79454,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -78862,12 +80301,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",
@@ -80932,12 +82398,39 @@
           "not_evaluated": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/InsightValueCoverage"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
               },
               {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Not Evaluated"
           }
         },
         "type": "object",

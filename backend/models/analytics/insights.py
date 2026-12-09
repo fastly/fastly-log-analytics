@@ -373,6 +373,31 @@ class InsightValueCoverage(BaseModel):
     reason: Literal["value_coverage"]
 
 
+class InsightSourceCoverage(BaseModel):
+    reason: Literal["source_coverage"]
+
+
+class InsightSummarySchema(BaseModel):
+    reason: Literal["summary_schema"]
+
+
+class InsightSampling(BaseModel):
+    reason: Literal["sampling"]
+
+
+class InsightScanBudget(BaseModel):
+    reason: Literal["scan_budget"]
+    unit: Literal["bytes", "files"]
+    needed: Num
+    limit: Num
+
+
+InsightNotEvaluated = Annotated[
+    InsightValueCoverage | InsightSourceCoverage | InsightSummarySchema | InsightSampling | InsightScanBudget,
+    Field(discriminator="reason"),
+]
+
+
 class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     id: str
     title: str
@@ -383,7 +408,7 @@ class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     category: str | None = None
     # True on the "Evaluating…" cards of a pending high-scale response; those are not results.
     placeholder: bool | None = None
-    not_evaluated: InsightValueCoverage | None = Field(default=None, exclude_if=lambda value: value is None)
+    not_evaluated: InsightNotEvaluated | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorSpikesInsightCard(InsightCardBase[ErrorSpikesMeta]):
