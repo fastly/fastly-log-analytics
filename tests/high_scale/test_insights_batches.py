@@ -60,6 +60,8 @@ class _BatchFakeClient:
             row: dict[str, Any] = {
                 "earliest": params["window_end"] - timedelta(hours=400),
                 "window_total": 5000,
+                "window_invalid_status": 0,
+                "baseline_invalid_status": 0,
             }
             if self._with_rollup and "groupArray(hour)" in sql:
                 hours = self._hours(params["baseline_start"], params["window_end"])
@@ -117,6 +119,36 @@ def _run(client: _BatchFakeClient, *, mask_ips: bool = False, window: float = 24
 
 def _cards(response: Any) -> dict[str, dict[str, Any]]:
     return {card["id"]: card for card in json.loads(response.model_dump_json(by_alias=True))["insights"]}
+
+
+@pytest.mark.parametrize(
+    ("window_invalid", "baseline_invalid"),
+    [(99, 0), (0, 1), (None, 0), (0, None)],
+)
+def test_missing_status_is_not_a_clean_error_spike(window_invalid: int | None, baseline_invalid: int | None) -> None:
+    class StatusClient(_BatchFakeClient):
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rows = super().execute(sql, params)
+            if "/* insight:history */" in sql:
+                rows[0].update(
+                    window_total=100, window_invalid_status=window_invalid, baseline_invalid_status=baseline_invalid
+                )
+            return rows
+
+    client = StatusClient()
+    cards = _cards(_run(client))
+    assert cards["error_spikes"]["severity"] == "info"
+    assert cards["error_spikes"]["not_evaluated"] == {"reason": "value_coverage"}
+    assert cards["origin_retries"]["severity"] == "clean"
+    if window_invalid == 0:
+        assert cards["image_optimization_opportunities"]["severity"] == "clean"
+    sql = client.queries()["history"][0]
+    assert "toInt32OrNull(custom_fields['status'])" in sql
+    assert "isNull(toInt32OrNull(custom_fields['status']))" in sql and "<= 0" in sql
+    assert "sum(h_win_invalid_status) AS window_invalid_status" in sql
+    assert "sum(h_invalid_status - h_win_invalid_status) AS baseline_invalid_status" in sql
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in sql
+    assert "error_spikes" not in client.queries()
 
 
 def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:

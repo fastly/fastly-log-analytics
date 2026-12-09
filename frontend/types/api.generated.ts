@@ -4696,6 +4696,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** AsnConcentrationMeta */
         AsnConcentrationMeta: {
@@ -4731,6 +4732,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** AsnHostingShiftMeta */
         AsnHostingShiftMeta: {
@@ -4768,6 +4770,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** AsnMetroPerformanceMeta */
         AsnMetroPerformanceMeta: {
@@ -5324,6 +5327,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** BotnetGroupingMeta */
         BotnetGroupingMeta: {
@@ -5556,6 +5560,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CacheCollapseMeta */
         CacheCollapseMeta: {
@@ -5606,6 +5611,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CacheHitCliffMeta */
         CacheHitCliffMeta: {
@@ -5663,6 +5669,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CacheTtlMismatchMeta */
         CacheTtlMismatchMeta: {
@@ -5702,6 +5709,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CacheabilityRegressionMeta */
         CacheabilityRegressionMeta: {
@@ -5776,6 +5784,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CipherSpreadMeta */
         CipherSpreadMeta: {
@@ -5813,6 +5822,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CityErrorSpikesMeta */
         CityErrorSpikesMeta: {
@@ -5848,6 +5858,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CityLatencyRegressionsMeta */
         CityLatencyRegressionsMeta: {
@@ -5883,6 +5894,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CitySurgesMeta */
         CitySurgesMeta: {
@@ -6575,6 +6587,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ConnectionAbuseMeta */
         ConnectionAbuseMeta: {
@@ -6614,6 +6627,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ConnectionTypeMixMeta */
         ConnectionTypeMixMeta: {
@@ -6651,6 +6665,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ContentDiscoveryMeta */
         ContentDiscoveryMeta: {
@@ -6733,6 +6748,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CrawlerDisparityMeta */
         CrawlerDisparityMeta: {
@@ -6788,6 +6804,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** CredentialEnumerationMeta */
         CredentialEnumerationMeta: {
@@ -7467,6 +7484,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ErrorSpikesMeta */
         ErrorSpikesMeta: {
@@ -7883,6 +7901,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** HighScale5xxMeta */
         HighScale5xxMeta: {
@@ -8083,6 +8102,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** Http3FallbackMeta */
         Http3FallbackMeta: {
@@ -8212,6 +8232,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ImageOptimizationOpportunitiesMeta */
         ImageOptimizationOpportunitiesMeta: {
@@ -8249,6 +8270,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ImpossibleDistanceMeta */
         ImpossibleDistanceMeta: {
@@ -9875,6 +9897,14 @@ export interface components {
             /** Tooltip */
             tooltip?: string | null;
         };
+        /** InsightValueCoverage */
+        InsightValueCoverage: {
+            /**
+             * Reason
+             * @constant
+             */
+            reason: "value_coverage";
+        };
         /** InsightsAvailabilityResponse */
         InsightsAvailabilityResponse: {
             /** Available */
@@ -10238,6 +10268,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** LatencyRegressionMeta */
         LatencyRegressionMeta: {
@@ -10654,6 +10685,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** LowAndSlowMeta */
         LowAndSlowMeta: {
@@ -10823,6 +10855,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** MethodDriftMeta */
         MethodDriftMeta: {
@@ -10858,6 +10891,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** MetroDeliveryDegradationMeta */
         MetroDeliveryDegradationMeta: {
@@ -10895,6 +10929,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** NetworkAsnHealthMeta */
         NetworkAsnHealthMeta: {
@@ -11445,6 +11480,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** NewAsnTrafficMeta */
         NewAsnTrafficMeta: {
@@ -11480,6 +11516,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** NewCityTrafficMeta */
         NewCityTrafficMeta: {
@@ -11511,6 +11548,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** NewCountryTrafficMeta */
         NewCountryTrafficMeta: {
@@ -11542,6 +11580,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** NewProbeUrlsMeta */
         NewProbeUrlsMeta: {
@@ -11850,6 +11889,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** OriginErrorRateMeta */
         OriginErrorRateMeta: {
@@ -11881,6 +11921,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** OriginIpFailureMeta */
         OriginIpFailureMeta: {
@@ -11948,6 +11989,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** OriginLatencySpikeMeta */
         OriginLatencySpikeMeta: {
@@ -12059,6 +12101,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** OriginRetriesMeta */
         OriginRetriesMeta: {
@@ -12224,6 +12267,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** OrphanedDeepCrawlMeta */
         OrphanedDeepCrawlMeta: {
@@ -12331,6 +12375,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** PayloadCompressionRegressionMeta */
         PayloadCompressionRegressionMeta: {
@@ -12598,6 +12643,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** PopLatencyRegressionMeta */
         PopLatencyRegressionMeta: {
@@ -13298,6 +13344,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ProxySurgeMeta */
         ProxySurgeMeta: {
@@ -13649,6 +13696,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** RefererMonocultureMeta */
         RefererMonocultureMeta: {
@@ -13694,6 +13742,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** RegionLatencyMeta */
         RegionLatencyMeta: {
@@ -13731,6 +13780,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** RepeatedPatternsFpMeta */
         RepeatedPatternsFpMeta: {
@@ -13784,6 +13834,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** RepeatedPatternsMeta */
         RepeatedPatternsMeta: {
@@ -13837,6 +13888,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** RequestSizeAnomalyMeta */
         RequestSizeAnomalyMeta: {
@@ -13903,6 +13955,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ResidentialFingerprintDispersionMeta */
         ResidentialFingerprintDispersionMeta: {
@@ -16028,6 +16081,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** SessionHarvestingMeta */
         SessionHarvestingMeta: {
@@ -16615,6 +16669,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** ShieldPathDegradationMeta */
         ShieldPathDegradationMeta: {
@@ -16763,6 +16818,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** StaleBrowserVersionMeta */
         StaleBrowserVersionMeta: {
@@ -16983,6 +17039,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** TailLatencyMeta */
         TailLatencyMeta: {
@@ -17079,6 +17136,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** TimeoutSplitMeta */
         TimeoutSplitMeta: {
@@ -17363,6 +17421,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** UaMonocultureMeta */
         UaMonocultureMeta: {
@@ -18082,6 +18141,7 @@ export interface components {
             category?: string | null;
             /** Placeholder */
             placeholder?: boolean | null;
+            not_evaluated?: components["schemas"]["InsightValueCoverage"] | null;
         };
         /** WafSignalSpikesMeta */
         WafSignalSpikesMeta: {

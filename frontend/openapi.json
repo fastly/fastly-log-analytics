@@ -39828,6 +39828,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -39939,6 +39949,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -40062,6 +40082,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -41660,6 +41690,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -42255,6 +42295,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -42411,6 +42461,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -42578,6 +42638,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -42699,6 +42769,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -42951,6 +43031,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -43074,6 +43164,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -43192,6 +43292,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -43310,6 +43420,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -45337,6 +45457,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -45458,6 +45588,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -45588,6 +45728,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -45812,6 +45962,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -45925,6 +46085,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -47616,6 +47786,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -48709,6 +48889,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -49343,6 +49533,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -49749,6 +49949,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -49872,6 +50082,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -55051,6 +55271,20 @@
         ],
         "title": "InsightItem[WafSignalSpikesMeta]"
       },
+      "InsightValueCoverage": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "const": "value_coverage",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reason"
+        ],
+        "title": "InsightValueCoverage"
+      },
       "InsightsAvailabilityResponse": {
         "properties": {
           "available": {
@@ -56441,6 +56675,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -57845,6 +58089,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -58334,6 +58588,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -58452,6 +58716,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -58568,6 +58842,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -60154,6 +60438,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -60265,6 +60559,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -60359,6 +60663,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -60453,6 +60767,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -61272,6 +61596,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -61366,6 +61700,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -61566,6 +61910,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -61873,6 +62227,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -62376,6 +62740,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -62706,6 +63080,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -63511,6 +63895,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -65504,6 +65898,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -66499,6 +66903,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -66620,6 +67034,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -66749,6 +67173,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -66905,6 +67339,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -67061,6 +67505,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -67209,6 +67663,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -74510,6 +74974,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -76146,6 +76620,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -76614,6 +77098,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -77259,6 +77753,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -77534,6 +78038,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -78344,6 +78858,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -80404,6 +80928,16 @@
               }
             ],
             "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InsightValueCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

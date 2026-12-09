@@ -240,9 +240,9 @@ def _evaluate(
     w_ts = int(window_start.timestamp())
     e_ts = int(now.timestamp())
     cutoff_ts = min(e_ts, int((now - timedelta(hours=2)).timestamp()))
-    first_full_h = ((b_ts + 3599) // 3600) * 3600
+    first_full_h = ((b_ts + 3599 + bool(baseline_start.microsecond)) // 3600) * 3600
     last_full_h_end = (cutoff_ts // 3600) * 3600
-    w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 else None
+    w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 or window_start.microsecond else None
     cached_hour_entries: dict[int, dict[str, Any]] = {}
     missing_completed_hours: set[int] = set()
     if use_rollup and first_full_h < last_full_h_end:
@@ -281,18 +281,27 @@ def _evaluate(
         history_sql = (
             "/* insight:history */ SELECT min(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
             "min(h_min_prob) AS min_sample_prob, "
+            "sum(h_win_invalid_status) AS window_invalid_status, "
+            "sum(h_invalid_status - h_win_invalid_status) AS baseline_invalid_status, "
             "groupArray(hour) AS hours, groupArray(h_rows) AS hour_rows, "
             "groupArray(h_checksum) AS hour_checksums, "
             "groupArray(h_earliest) AS hour_earliest, "
             "groupArray(h_total) AS hour_totals, "
-            "groupArray(h_min_prob) AS hour_min_probs FROM ("
+            "groupArray(h_min_prob) AS hour_min_probs, "
+            "groupArray(h_invalid_status) AS hour_invalid_status FROM ("
             "SELECT toUInt32(toUnixTimestamp(hour_bucket)) AS hour, "
-            "h_earliest, h_total, h_win_total, h_min_prob, h_rows, h_checksum FROM ("
+            "h_earliest, h_total, h_win_total, h_min_prob, h_rows, h_checksum, "
+            "h_invalid_status, h_win_invalid_status FROM ("
             "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
             "min(event_timestamp) AS h_earliest, "
             f"sum(1.0 / ({sample_prob})) AS h_total, "
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_total, "
             f"min({sample_prob}) AS h_min_prob, "
+            "countIf(isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) AS h_invalid_status, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp >= {window_start:DateTime64(3)}) AS h_win_invalid_status, "
             "count() AS h_rows, sum(cityHash64(batch_id)) AS h_checksum "
             f"FROM request_facts PREWHERE {scope} AND {in_range_expr} GROUP BY hour_bucket))"
         )
@@ -300,7 +309,13 @@ def _evaluate(
         history_sql = (
             "/* insight:history */ SELECT min(event_timestamp) AS earliest, "
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
-            f"min({sample_prob}) AS min_sample_prob "
+            f"min({sample_prob}) AS min_sample_prob, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp >= {window_start:DateTime64(3)}) AS window_invalid_status, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp < {window_start:DateTime64(3)}) AS baseline_invalid_status "
             f"FROM request_facts PREWHERE {scope} AND {in_range}"
         )
     history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf)
@@ -342,6 +357,7 @@ def _evaluate(
         raw_earliest = row.get("hour_earliest") or []
         raw_totals = row.get("hour_totals") or []
         raw_probs = row.get("hour_min_probs") or []
+        raw_invalid = row.get("hour_invalid_status") or []
         returned_by_h: dict[int, dict[str, Any]] = {}
         for idx, h_val in enumerate(raw_hours):
             h_int = int(h_val)
@@ -354,6 +370,7 @@ def _evaluate(
                 "min_sample_prob": float(raw_probs[idx])
                 if idx < len(raw_probs) and raw_probs[idx] is not None
                 else 1.0,
+                "invalid_status": int(raw_invalid[idx]) if idx < len(raw_invalid) else None,
             }
         for h in missing_completed_hours:
             entry = returned_by_h.get(h, {"empty": True})
@@ -367,6 +384,8 @@ def _evaluate(
         earliest_dt = _parse_dt(earliest_val)
         window_total_val = float(row.get("window_total") or 0.0)
         min_prob_val = float(row.get("min_sample_prob") or 1.0)
+        window_invalid = row.get("window_invalid_status")
+        baseline_invalid = row.get("baseline_invalid_status")
         for h, cached_h in cached_hour_entries.items():
             if cached_h.get("empty"):
                 continue
@@ -377,6 +396,17 @@ def _evaluate(
                 earliest_val = cached_h.get("earliest")
             if h >= w_ts:
                 window_total_val += float(cached_h.get("hour_total") or 0.0)
+                window_invalid = (
+                    int(window_invalid) + int(cached_h["invalid_status"])
+                    if window_invalid is not None and cached_h.get("invalid_status") is not None
+                    else None
+                )
+            else:
+                baseline_invalid = (
+                    int(baseline_invalid) + int(cached_h["invalid_status"])
+                    if baseline_invalid is not None and cached_h.get("invalid_status") is not None
+                    else None
+                )
             prob_c = float(cached_h.get("min_sample_prob") or 1.0)
             if prob_c < min_prob_val:
                 min_prob_val = prob_c
@@ -386,6 +416,8 @@ def _evaluate(
                 "earliest": earliest_val,
                 "window_total": window_total_val,
                 "min_sample_prob": min_prob_val,
+                "window_invalid_status": window_invalid,
+                "baseline_invalid_status": baseline_invalid,
                 "hours": sorted_hs,
                 "hour_rows": [combined_hours[h][0] for h in sorted_hs],
                 "hour_checksums": [combined_hours[h][1] for h in sorted_hs],
@@ -793,6 +825,11 @@ def _evaluate(
         )
     cards_by_id: dict[str, dict[str, Any]] = {}
     eligible: list[tuple[InsightDefinition, Detection]] = []
+
+    def _status_complete(period: str) -> bool:
+        value = history[0].get(f"{period}_invalid_status") if history else None
+        return value is not None and int(value) == 0
+
     for definition, detection in candidates:
         if detection.needs_baseline and history_hours < baseline_hours:
             cards_by_id[definition.id] = build_insufficient_baseline_card(
@@ -805,6 +842,18 @@ def _evaluate(
             )
         elif skip_shield_path and definition.id == "shield_path_degradation":
             cards_by_id[definition.id] = _shape(definition, [])
+        elif "status" in definition.required_fields and (
+            not _status_complete("window") or (not detection.window_only and not _status_complete("baseline"))
+        ):
+            cards_by_id[definition.id] = build_insight_card(
+                definition.id,
+                definition.title,
+                definition.description,
+                str(definition.category),
+                "info",
+                "Not evaluated: response status values are missing, invalid, or not verifiable for this range.",
+                [],
+            ) | {"not_evaluated": {"reason": "value_coverage"}}
         else:
             eligible.append((definition, detection))
     batches, standalone = plan_execution(eligible, enabled_set)

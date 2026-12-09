@@ -49,8 +49,14 @@ class _FakeClickHouseClient(ClickHouseClient):
         rewritten = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)
         self.calls.append((rewritten, dict(params or {}), dict(settings) if settings else None))
         if callable(self._handler):
-            return self._handler(rewritten, params or {})
-        return list(self._handler or [])
+            rows = self._handler(rewritten, params or {})
+        else:
+            rows = list(self._handler or [])
+        if "/* insight:history */" in rewritten:
+            for row in rows:
+                row.setdefault("window_invalid_status", 0)
+                row.setdefault("baseline_invalid_status", 0)
+        return rows
 
 
 def _hours(start: datetime, end: datetime) -> list[int]:
@@ -444,6 +450,102 @@ def test_install_clickhouse_schema_materializes_cf_sample_prob_when_parts_missin
     assert not any("MATERIALIZE COLUMN" in s for s in executed)
 
 
+@pytest.mark.parametrize(
+    ("invalid_before_boundary", "expected_window_invalid"), [(True, False), (False, True), (None, False)]
+)
+def test_fractional_hour_boundary_does_not_reuse_whole_hour_status(
+    monkeypatch: pytest.MonkeyPatch, invalid_before_boundary: bool | None, expected_window_invalid: bool
+) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    now = datetime(2026, 11, 28, 15, 0, 0, 500000, tzinfo=UTC)
+    boundary = now - timedelta(hours=3)
+    hour = int(boundary.timestamp())
+    baseline_start = boundary - timedelta(hours=48)
+    baseline_hour = int(baseline_start.timestamp())
+    old_hour = hour - 7200
+    records = [
+        (baseline_start - timedelta(milliseconds=400), 0),
+        (baseline_start, 200),
+        (boundary - timedelta(milliseconds=400), 0 if invalid_before_boundary is True else 200),
+        (boundary + timedelta(milliseconds=400), 0 if invalid_before_boundary is False else 200),
+    ]
+
+    def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            excludes_boundary = f"event_timestamp < toDateTime({hour}, 'UTC')" in sql
+            excludes_baseline = f"event_timestamp >= toDateTime({baseline_hour + 3600}, 'UTC')" in sql
+            observed = [
+                (t, status)
+                for t, status in records
+                if t >= baseline_start
+                and not (excludes_boundary and int(t.timestamp()) == hour)
+                and not (excludes_baseline and int(t.timestamp()) == baseline_hour)
+            ]
+            return [
+                {
+                    "earliest": min((t for t, _ in observed), default=None),
+                    "window_total": sum(t >= boundary for t, _ in observed),
+                    "min_sample_prob": 1.0,
+                    "window_invalid_status": sum(t >= boundary and status <= 0 for t, status in observed),
+                    "baseline_invalid_status": sum(t < boundary and status <= 0 for t, status in observed),
+                    "hours": [],
+                    "hour_rows": [],
+                    "hour_checksums": [],
+                    "hour_earliest": [],
+                    "hour_totals": [],
+                    "hour_min_probs": [],
+                    "hour_invalid_status": [],
+                }
+            ]
+        if "/* insight:fields */" in sql:
+            return [{"fields": ALL_FIELDS}]
+        return []
+
+    client = _FakeClickHouseClient(handler)
+    svc = HighScaleService(
+        service_id="fractional-status-boundary",
+        client=client,
+        cursor_secret=b"test-hour-cache-secret-32-bytes!",
+        request_watermark=lambda: now,
+    )
+    key = (svc.service_id, evaluator.client_cache_token(client), evaluator.batch_delete_generation())
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE[(*key, hour)] = {
+        "empty": False,
+        "row_count": 2,
+        "batch_checksum": "0",
+        "earliest": records[2][0],
+        "hour_total": 2.0,
+        "min_sample_prob": 1.0,
+        "invalid_status": int(invalid_before_boundary is not None),
+    }
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE[(*key, baseline_hour)] = {
+        "empty": False,
+        "row_count": 2,
+        "batch_checksum": "0",
+        "earliest": records[0][0],
+        "hour_total": 2.0,
+        "min_sample_prob": 1.0,
+        "invalid_status": 1,
+    }
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE[(*key, old_hour)] = {"empty": True}
+    result, _ = evaluator._evaluate(
+        svc, 3.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
+    )
+    cards = {card["id"]: card for card in result["insights"]}
+    assert (cards["error_spikes"].get("not_evaluated") == {"reason": "value_coverage"}) is (
+        invalid_before_boundary is not None
+    )
+    window_card = cards["image_optimization_opportunities"]
+    assert (window_card.get("not_evaluated") == {"reason": "value_coverage"}) is expected_window_invalid
+    history_sql = next(sql for sql, _, _ in client.calls if "/* insight:history */" in sql)
+    assert f"event_timestamp < toDateTime({hour}, 'UTC')" not in history_sql
+    assert f"event_timestamp >= toDateTime({baseline_hour + 3600}, 'UTC')" not in history_sql
+
+
 def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -459,6 +561,7 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
 
     now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    invalid_hour = int((now - timedelta(hours=36)).timestamp())
     seen_history_sqls: list[str] = []
 
     def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -490,12 +593,15 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
                     "earliest": b_dt,
                     "window_total": float(sum(20 for h in matched_h if datetime.fromtimestamp(h, UTC) >= w_dt)),
                     "min_sample_prob": 1.0,
+                    "window_invalid_status": 0,
+                    "baseline_invalid_status": sum(h == invalid_hour for h in matched_h),
                     "hours": matched_h,
                     "hour_rows": [20] * len(matched_h),
                     "hour_checksums": [str(h * 7) for h in matched_h],
                     "hour_earliest": [datetime.fromtimestamp(h, UTC).isoformat() for h in matched_h],
                     "hour_totals": [20.0] * len(matched_h),
                     "hour_min_probs": [1.0] * len(matched_h),
+                    "hour_invalid_status": [int(h == invalid_hour) for h in matched_h],
                 }
             ]
         if "/* insight:fields */" in sql:
@@ -525,19 +631,34 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
         cursor_secret=b"test-hour-cache-secret-32-bytes!",
         request_watermark=lambda: now,
     )
-    evaluator._evaluate(
+    first, _ = evaluator._evaluate(
         svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
     )
+    assert next(card for card in first["insights"] if card["id"] == "error_spikes")["not_evaluated"] == {
+        "reason": "value_coverage"
+    }
     assert seen_history_sqls
     first_sql = seen_history_sqls[-1]
     assert "toStartOfHour(event_timestamp) AS hour_bucket" in first_sql
     assert "groupArray(hour)" in first_sql
+    aligned_hour = int((now - timedelta(hours=24)).timestamp())
+    aligned_cache_key = (
+        svc.service_id,
+        evaluator.client_cache_token(client),
+        evaluator.batch_delete_generation(),
+        aligned_hour,
+    )
+    assert aligned_cache_key in evaluator._INSIGHTS_HOUR_HISTORY_CACHE
 
     evaluator._INSIGHTS_CACHE.clear()
-    evaluator._evaluate(
+    second, _ = evaluator._evaluate(
         svc, 24.0, 48.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
     )
+    assert next(card for card in second["insights"] if card["id"] == "error_spikes")["not_evaluated"] == {
+        "reason": "value_coverage"
+    }
     assert len(seen_history_sqls) == 2
+    assert aligned_cache_key in evaluator._INSIGHTS_HOUR_HISTORY_CACHE
     second_sql = seen_history_sqls[-1]
     oldest_cached_hour = int((now - timedelta(hours=36)).timestamp())
     assert f"toDateTime({oldest_cached_hour}" not in second_sql

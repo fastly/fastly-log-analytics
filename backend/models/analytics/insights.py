@@ -369,6 +369,10 @@ class InsightItem[MetaT: WireSafeModel](BaseModel):
     tooltip: str | None = None
 
 
+class InsightValueCoverage(BaseModel):
+    reason: Literal["value_coverage"]
+
+
 class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     id: str
     title: str
@@ -379,6 +383,7 @@ class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     category: str | None = None
     # True on the "Evaluating…" cards of a pending high-scale response; those are not results.
     placeholder: bool | None = None
+    not_evaluated: InsightValueCoverage | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorSpikesInsightCard(InsightCardBase[ErrorSpikesMeta]):
