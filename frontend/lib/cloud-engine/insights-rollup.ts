@@ -130,9 +130,19 @@ export function insightsDeferredDetectors(
   const out = new Set(INSIGHTS_DEFERRED);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     if (requirement.schema_unevaluated) continue;
-    const eligible = range === "baseline" && requirement.window_only
+    let eligible = range === "baseline" && requirement.window_only
       ? true
       : !requirement.raw_only && hasSummaryCoverage(rollup, requirement, range, fingerprint);
+    if (eligible && id === "connection_type_mix") {
+      let total = 0;
+      for (const agg of rollupGroup(rollup, "ins_asn", "c_type_mix")!.values()) {
+        total += agg.requests;
+        if (!Number.isSafeInteger(agg.requests) || agg.requests < 0 || !Number.isSafeInteger(total)) {
+          eligible = false;
+          break;
+        }
+      }
+    }
     if (eligible) out.delete(id);
     else out.add(id);
   }
@@ -896,7 +906,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     const ownCT = rows.dimension.filter((r) => r.dimension === "connection_type");
     for (const row of ownCT) {
       if (row.c_type == null || String(row.c_type) === "") continue;
-      const key = JSON.stringify([String(row.c_type), row.c_speed == null || row.c_speed === "" ? null : String(row.c_speed)]);
+      const key = JSON.stringify([String(row.c_type), row.c_speed == null ? null : String(row.c_speed)]);
       seenCT.add(key);
       dimension.push({ ...row, b_cnt: insAsnCTypeMix.get(key)?.requests ?? 0 });
     }
@@ -2121,12 +2131,17 @@ export async function insightsFromRollup(
     ...(!canBotnet && !botnetCheck.ruledOut ? ["botnet_grouping"] : []),
     ...(!hasShieldRoutes && !shieldRuledOut ? ["shield_path_degradation"] : []),
   ]);
+  const windowDeferred = insightsDeferredDetectors(wRollup, "window", fpCol);
+  const baselineDeferred = insightsDeferredDetectors(bRollup, "baseline", fpCol);
   const deferred = new Set<string>([
     ...INS_IP_DETECTORS,
     ...SUMMARY_WINDOW_DEFERRED,
-    ...insightsDeferredDetectors(wRollup, "window", fpCol),
-    ...insightsDeferredDetectors(bRollup, "baseline", fpCol),
-  ].filter((id) => !ipRuledOut.has(id) && !rawRuledOut.has(id)));
+    ...windowDeferred,
+    ...baselineDeferred,
+  ].filter((id) =>
+    (id === "connection_type_mix" && (windowDeferred.has(id) || baselineDeferred.has(id)))
+    || (!ipRuledOut.has(id) && !rawRuledOut.has(id)),
+  ));
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     if (requirement.required_fields.includes("status")
       && (!wRollup.present?.has(POSITIVE_STATUS_COVERAGE)

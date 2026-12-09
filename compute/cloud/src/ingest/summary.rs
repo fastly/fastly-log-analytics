@@ -4078,7 +4078,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                 }
             }
             if let Some(c_type) = r.net.c_type.get(i, true) {
-                let c_speed = r.net.c_speed.get(i, true);
+                let c_speed = r.net.c_speed.get(i, false);
                 *c_type_mix.entry((c_type, c_speed)).or_default() += 1;
             }
         }
@@ -4154,6 +4154,13 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         .collect();
     let (kept_ct, total, truncated) = top_untimed(c_type_map, |n| *n, DIM_K);
     push_total(out, bucket, "ins_asn", "c_type_mix", total, truncated);
+    if rows.iter().all(|r| {
+        r.live_rows.is_empty()
+            || (col::<StringArray>(r.batch, "c_type").is_some()
+                && col::<StringArray>(r.batch, "c_speed").is_some())
+    }) {
+        push_total(out, bucket, "ins_source", "!c_type_mix:exact_v1", 0, false);
+    }
     for (value, n) in &kept_ct {
         out.push(&[
             (C::Bundle, V::S("ins_asn")),

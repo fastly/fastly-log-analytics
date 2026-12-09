@@ -97,6 +97,104 @@ it("defers connection abuse when a legacy aggregate has no source-field coverage
   expect(insightsDeferredDetectors(knownEmpty).has("connection_abuse")).toBe(false);
 });
 
+it("defers connection-type mix when either category aggregate is cut or lacks exact-speed proof", async () => {
+  const { rollup } = await baselineRollup();
+  const present = new Set([
+    "ins_asn/c_type_mix", "ins_source/c_type", "ins_source/c_speed",
+    "ins_source/!c_type_mix:exact_v1",
+  ]);
+  const complete = { ...rollup, present, truncated: new Set<string>() };
+  expect(insightsDeferredDetectors(complete).has("connection_type_mix")).toBe(false);
+  for (const field of ["ins_source/c_type", "ins_source/c_speed"]) {
+    const incomplete = new Set(present);
+    incomplete.delete(field);
+    expect(insightsDeferredDetectors({ ...complete, present: incomplete }).has("connection_type_mix")).toBe(true);
+  }
+  expect(insightsDeferredDetectors({
+    ...complete, truncated: new Set(["ins_asn/c_type_mix"]),
+  }).has("connection_type_mix")).toBe(true);
+  present.delete("ins_source/!c_type_mix:exact_v1");
+  expect(insightsDeferredDetectors(complete).has("connection_type_mix")).toBe(true);
+});
+
+it("joins baseline connection categories without merging empty and null speeds", async () => {
+  const baseline = await baselineRollup();
+  const nullKey = JSON.stringify(["cellular", null]);
+  const emptyKey = JSON.stringify(["cellular", ""]);
+  baseline.rollup.present = new Set([
+    ...baseline.rollup.present ?? [], "ins_asn/c_type_mix", "ins_source/c_type", "ins_source/c_speed",
+    "ins_source/!c_type_mix:exact_v1",
+  ]);
+  baseline.rollup.groups ??= new Map();
+  baseline.rollup.groups.set("ins_asn", new Map([["c_type_mix", new Map([
+    [nullKey, { ...emptyAgg(), requests: 11 }],
+    [emptyKey, { ...emptyAgg(), requests: 19 }],
+  ])]]));
+  const filled = rollupInsightsBaseline(baseline, {
+    city: [], asn: [], scalar: [],
+    dimension: [
+      { dimension: "connection_type", c_type: "cellular", c_speed: null, w_cnt: 1 },
+      { dimension: "connection_type", c_type: "cellular", c_speed: "", w_cnt: 2 },
+    ],
+  });
+  const rows = filled.rows.dimension.filter((row) => row.dimension === "connection_type");
+  expect(rows.map((row) => [row.c_speed, row.b_cnt])).toEqual([[null, 11], ["", 19]]);
+});
+
+it("defers connection mix when its category counts or typed total exceed safe integer precision", async () => {
+  const { rollup } = await baselineRollup();
+  const present = new Set([
+    ...rollup.present ?? [], "ins_asn/c_type_mix", "ins_source/c_type", "ins_source/c_speed",
+    "ins_source/!c_type_mix:exact_v1",
+  ]);
+  for (const counts of [[Number.MAX_SAFE_INTEGER + 1], [2 ** 52, 2 ** 52]]) {
+    const groups = new Map(rollup.groups ?? []);
+    groups.set("ins_asn", new Map([["c_type_mix", new Map(counts.map((requests, i) => [
+      JSON.stringify(["cellular", String(i)]), { ...emptyAgg(), requests },
+    ]))]]));
+    expect(insightsDeferredDetectors({ ...rollup, present, groups, truncated: new Set() })
+      .has("connection_type_mix")).toBe(true);
+  }
+});
+
+it.each([
+  ["false clean", [
+    { dimension: "connection_type", c_type: "cellular", c_speed: "mobile", w_cnt: 20, b_cnt: 0 },
+    { dimension: "connection_type", c_type: "broadband", c_speed: "fast", w_cnt: 80, b_cnt: 100 },
+  ], [
+    { dimension: "connection_type", c_type: "broadband", c_speed: "fast", w_cnt: 80, b_cnt: 100 },
+  ], 1, 0],
+  ["false firing", [
+    { dimension: "connection_type", c_type: "cellular", c_speed: "mobile", w_cnt: 20, b_cnt: 10 },
+    { dimension: "connection_type", c_type: "broadband", c_speed: "fast", w_cnt: 80, b_cnt: 90 },
+  ], [
+    { dimension: "connection_type", c_type: "cellular", c_speed: "mobile", w_cnt: 20, b_cnt: 10 },
+    { dimension: "connection_type", c_type: "broadband", c_speed: "fast", w_cnt: 0, b_cnt: 90 },
+  ], 0, 1],
+] as const)("a cut category set can cause %s", async (_name, rows, cutRows, expectedFull, expectedCut) => {
+  const evaluate = async (dimensionAggregateRows: readonly Row[]) => {
+    const result = await handleInsights(
+      { window_size_hrs: 1, baseline_hours: 1, end_time: new Date(T1).toISOString() },
+      {
+        now: new Date(T1), availableHistoryHours: 2,
+        availableColumns: new Set(["c_type", "c_speed"]),
+        dimensionAggregateRows: [...dimensionAggregateRows],
+      },
+    );
+    return result.insights.find((card) => card.id === "connection_type_mix")!.items.length;
+  };
+  expect(await evaluate(rows)).toBe(expectedFull);
+  expect(await evaluate(cutRows)).toBe(expectedCut);
+  const { rollup } = await baselineRollup();
+  const present = new Set([
+    "ins_asn/c_type_mix", "ins_source/c_type", "ins_source/c_speed",
+    "ins_source/!c_type_mix:exact_v1",
+  ]);
+  expect(insightsDeferredDetectors({
+    ...rollup, present, truncated: new Set(["ins_asn/c_type_mix"]),
+  }).has("connection_type_mix")).toBe(true);
+});
+
 it("uses detector-specific source fields instead of the group's union", async () => {
   const { rollup } = await baselineRollup();
   const covered = {
@@ -2658,6 +2756,54 @@ describe("P2-5 summary-backed Insights detectors", () => {
     { bundle: "field_ip_totals", bucket: null, field: "ja3", value: null, count: 0 },
   ];
 
+  const exactConnectionMix: SummaryRow = {
+    bundle: "dim_totals", bucket: null, field: "!c_type_mix:exact_v1", value: "ins_source",
+  };
+
+  it.each([
+    ["legacy baseline", true, false, false, false, false, false, false],
+    ["legacy window", false, true, false, false, false, false, false],
+    ["cut baseline", false, false, true, false, false, false, false],
+    ["cut window", false, false, false, true, false, false, false],
+    ["legacy small window", false, true, false, false, true, false, false],
+    ["unverified baseline sampling", false, false, false, false, false, true, false],
+    ["unverified window sampling", false, false, false, false, false, false, true],
+  ])("defers connection mix for %s without deferring an independent detector", async (
+    _name, legacyBaseline, legacyWindow, cutBaseline, cutWindow, small, sampledBaseline, sampledWindow,
+  ) => {
+    const total = small ? 10 : 100;
+    const cellular = small ? 5 : 20;
+    const make = (timestamp: number, legacy: boolean, cut: boolean, unverifiedSampling: boolean) => [
+      ...basePresenceRows(total).filter((row) => !unverifiedSampling || row.field !== "!sampling:unsampled_v2").map((row) =>
+        row.value === "ins_asn" && row.field === "c_type_mix" ? { ...row, truncated: cut } : row,
+      ),
+      ...legacy ? [] : [exactConnectionMix],
+      { bundle: "ins_asn", bucket: timestamp, field: "c_type_mix",
+        value: JSON.stringify(["cellular", null]), requests: cellular },
+      { bundle: "ins_asn", bucket: timestamp, field: "c_type_mix",
+        value: JSON.stringify(["broadband", "fast"]), requests: total - cellular },
+      { bundle: "dims", bucket: null, field: "oip", value: "192.0.2.1",
+        requests: total, ost_total_count: total, ost_5xx_count: total * 0.6 },
+    ] satisfies SummaryRow[];
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hmixb.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hmixw.parquet";
+    const bBuf = writeSummaryParquet(make(W0, legacyBaseline, cutBaseline, sampledBaseline));
+    const wBuf = writeSummaryParquet(make(W1, legacyWindow, cutWindow, sampledWindow));
+    const files = [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(END).toISOString(), size: wBuf.byteLength, rows: 100, kind: "hour" as const, sources: 1 },
+    ];
+    const src = { ...fixtureSource([], { [bKey]: bBuf, [wKey]: wBuf }, { json: [], files: [] }, [fixturePage(files)]),
+      cacheScope: `connection-mix-${_name}` };
+    vi.useFakeTimers({ toFake: ["Date"], now: END });
+    const result = await insightsFromRollup(withSettings({
+      ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+    }), [], src, signal).finally(() => vi.useRealTimers());
+    expect(result!.deferred_detectors).toContain("connection_type_mix");
+    expect(result!.insights.find((card) => card.id === "connection_type_mix")).toMatchObject({ placeholder: true, items: [] });
+    if (!sampledWindow) expect(result!.deferred_detectors).not.toContain("origin_ip_failure");
+  });
+
   it("defers status-dependent cards when legacy baseline has no usable-value proof", async () => {
     const bKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=00-c1-n100-hlegacy-status.parquet";
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n100-hstatus.parquet";
@@ -2738,6 +2884,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const wKey = "processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=01-c1-n1000-hp25w.parquet";
     const bBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
+      exactConnectionMix,
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
       { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
@@ -2751,6 +2898,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     ]);
     const wBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
+      exactConnectionMix,
       { bundle: "ins_url", bucket: W1, field: "url", value: "/.env", requests: 8, errors: 8 },
       { bundle: "all_fields", bucket: W1, field: "ua", value: "BadScraper/1.0", count: 150 },
       { bundle: "all_fields_ip", bucket: W1, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.2"]) },
@@ -2834,6 +2982,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
 
     const bBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
+      exactConnectionMix,
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
       { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
@@ -2847,6 +2996,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     ]);
     const wSumBuf = writeSummaryParquet([
       ...basePresenceRows(100),
+      exactConnectionMix,
       { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 10 },
     ]);
     const rawRows: Array<{

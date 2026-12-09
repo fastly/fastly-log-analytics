@@ -17,6 +17,7 @@ const SERIES_STEP_MS = 300_000;
 const REF_STEM = "_ref_stem";
 export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v2";
 export const POSITIVE_STATUS_COVERAGE = "ins_source/!status:positive_v1";
+const CONNECTION_MIX_EXACT_COVERAGE = "ins_source/!c_type_mix:exact_v1";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -34,6 +35,7 @@ const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).
 const KEYS = new Set([
   UNSAMPLED_INSIGHT_COVERAGE,
   POSITIVE_STATUS_COVERAGE,
+  CONNECTION_MIX_EXACT_COVERAGE,
   ...[...SOURCE_FIELDS].map((field) => `ins_source/${field}`),
   "dims/city",
   "dims/proto",
@@ -199,7 +201,7 @@ const containsAuthToken = (url: string) => {
  * histograms. Rows are never cut to a top K, so the residual is never truncated.
  */
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v9",
+  id: "insights-residual-v10",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
@@ -207,6 +209,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
     let sourceFields: Set<string> | undefined;
     let unsampled = true;
     let positiveStatus = true;
+    let connectionMixExact = true;
     const cities = new Map<string, RollupAgg>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
@@ -281,6 +284,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const sourceMarkers = str("_fla_source_fields_v1");
         const seenSourceMarkers = new Set<string | null | undefined>();
         const samplingMarkers = new Map<string | null | undefined, boolean | null>();
+        const validConnectionColumns = kinds.get("c_type") === "s" && kinds.get("c_speed") === "s";
         const urlKind = kinds.get("url") ?? null;
         const url = columns.get("url") ?? empty;
         const asnKind = kinds.get("asn") ?? null;
@@ -307,6 +311,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         for (let i = 0; i < rows; i++) {
           const t = toNumber(ts[i]);
           if (t === null || t < fromMs || t >= toMs) continue;
+          if (!validConnectionColumns) connectionMixExact = false;
           const prob = sampleProb[i];
           if (unsampled) {
             const marker = sourceMarkers[i];
@@ -533,7 +538,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           }
           const cType = nonEmpty(cTypeCol[i]);
           if (cType !== null) {
-            const x = aggOf(insAsnCTypeMix, JSON.stringify([cType, nonEmpty(cSpeedCol[i])]));
+            const x = aggOf(insAsnCTypeMix, JSON.stringify([cType, cSpeedCol[i] ?? null]));
             x.requests += weight;
           }
 
@@ -608,6 +613,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
             ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
             ...(positiveStatus ? [POSITIVE_STATUS_COVERAGE] : []),
+            ...(connectionMixExact ? [CONNECTION_MIX_EXACT_COVERAGE] : []),
           ]),
         };
       },

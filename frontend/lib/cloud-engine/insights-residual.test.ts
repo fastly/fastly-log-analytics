@@ -2,9 +2,11 @@
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { describe, expect, it } from "vitest";
 import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashboard/rollup-query";
+import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, rustF64 } from "./insights-residual";
 import { INSIGHTS_SUMMARY_SPEC } from "./insights-rollup";
+import { _coalesced_dim_aggregates, handleInsights } from "./insights";
 import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 
 const GROUPS = [["ins_url", "url"], ["ins_ip", "ip"], ["ins_lat", "city"], ["ins_lat", "pop"], ["ins_asn", "asn"], ["urls", "url"]];
@@ -41,6 +43,67 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("matches raw connection-type findings when null and empty speed values coexist", async () => {
+    const baseline = 100;
+    const speed = [...Array<string>(baseline).fill("fast"), ...Array<null>(10).fill(null),
+      ...Array<string>(10).fill(""), ...Array<string>(80).fill("fast")];
+    const type = [...Array<string>(baseline).fill("broadband"), ...Array<string>(20).fill("cellular"),
+      ...Array<string>(80).fill("broadband")];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: speed.map((_, i) => new Date(i < baseline ? 1_000 : 3_601_000)) },
+        { name: "c_type", type: "STRING", data: type },
+        { name: "c_speed", type: "STRING", data: speed },
+      ],
+    });
+    const engine = new DuckDBAnalyticalEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile("connection-mix", "connection-mix.parquet", file, undefined, undefined, "request");
+      await lease.publishView();
+      const read = lease.readContext();
+      const rawRows = await read.executeSql(_coalesced_dim_aggregates(
+        "requests", new Date(3_600_000).toISOString(), new Set(["c_type", "c_speed"]),
+      ));
+      const w = await residualOf([file], 3_600_000, 7_200_000);
+      const b = await residualOf([file], 0, 3_600_000);
+      const wg = w.groups!.get("ins_asn")!.get("c_type_mix")!;
+      const bg = b.groups!.get("ins_asn")!.get("c_type_mix")!;
+      const residualRows = [...new Set([...wg.keys(), ...bg.keys()])].map((key) => {
+        const [c_type, c_speed] = JSON.parse(key) as [string, string | null];
+        return { dimension: "connection_type", c_type, c_speed,
+          w_cnt: wg.get(key)?.requests ?? 0, b_cnt: bg.get(key)?.requests ?? 0 };
+      });
+      const body = { window_size_hrs: 1, baseline_hours: 1, end_time: new Date(7_200_000).toISOString() };
+      const card = async (rows: typeof residualRows) => (await handleInsights(body, {
+        now: new Date(7_200_000), availableHistoryHours: 2,
+        availableColumns: new Set(["c_type", "c_speed"]), dimensionAggregateRows: rows,
+      })).insights.find((item) => item.id === "connection_type_mix")!;
+      expect((await card(rawRows as typeof residualRows)).items).toEqual([]);
+      expect((await card(residualRows)).items).toEqual([]);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
+  it("only certifies connection-mix residuals with both string columns for every contributing row", async () => {
+    const raw = (withSpeed: boolean) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "c_type", type: "STRING", data: ["cellular"] },
+        ...(withSpeed ? [{ name: "c_speed", type: "STRING" as const, data: [""] }] : []),
+      ],
+    });
+    const marker = "ins_source/!c_type_mix:exact_v1";
+    const exact = await residualOf([raw(true)]);
+    const missing = await residualOf([raw(false)]);
+    expect(exact.present?.has(marker)).toBe(true);
+    expect(exact.present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
+    expect(missing.present?.has(marker)).toBe(false);
+    expect(mergeRollups([exact, missing]).present?.has(marker)).toBe(false);
+  });
+
   it("certifies positive status values only and intersects residual coverage", async () => {
     const raw = (statuses: Array<bigint | null>) => parquetWriteBuffer({
       columnData: [

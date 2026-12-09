@@ -5580,6 +5580,133 @@ mod tests {
     }
 
     #[test]
+    fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
+        let line = concat!(
+            "{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":null}\n",
+            "{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n",
+        );
+        let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let source = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        let mix_group = group_index("ins_asn").unwrap();
+        let source_group = group_index("ins_source").unwrap();
+        let marker = "!c_type_mix:exact_v1";
+
+        let mut first = Acc::new(Unit::Hour);
+        first.fold(source.clone(), 1).unwrap();
+        let mix = &first.groups[mix_group]["c_type_mix"];
+        assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 1);
+        assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 1);
+        assert!(first.groups[source_group].contains_key(marker));
+        assert!(!first.groups[source_group].contains_key("!sampling:unsampled_v2"));
+
+        let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(source, 1).unwrap();
+        let hour = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let mut day = Acc::new(Unit::Day);
+        day.fold(hour, 1).unwrap();
+        let mix = &day.groups[mix_group]["c_type_mix"];
+        assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 2);
+        assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 2);
+        assert!(day.groups[source_group].contains_key(marker));
+        let bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(bundle, 1).unwrap();
+        assert!(result.groups[source_group].contains_key(marker));
+    }
+
+    #[test]
+    fn connection_mix_proof_is_lost_when_a_legacy_source_is_resumed() {
+        let line =
+            b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n";
+        let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let corrected = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        let group = group_index("ins_source").unwrap();
+        let marker = "!c_type_mix:exact_v1";
+        let mut legacy_acc = Acc::new(Unit::Hour);
+        legacy_acc.fold(corrected.clone(), 1).unwrap();
+        assert!(legacy_acc.groups[group].remove(marker).is_some());
+        let legacy = legacy_acc
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let mut first = Acc::new(Unit::Hour);
+        first.fold(corrected, 1).unwrap();
+        let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(legacy, 1).unwrap();
+        let hour = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let mut day = Acc::new(Unit::Day);
+        day.fold(hour, 1).unwrap();
+        assert!(!day.groups[group].contains_key(marker));
+    }
+
+    #[test]
+    fn connection_mix_proof_rejects_non_string_speed_column() {
+        let line =
+            b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n";
+        let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let schema = batch.schema();
+        let index = schema.index_of("c_speed").unwrap();
+        let mut fields = schema.fields().to_vec();
+        fields[index] = std::sync::Arc::new(arrow_schema::Field::new(
+            "c_speed",
+            arrow_schema::DataType::Int64,
+            true,
+        ));
+        let mut columns = batch.columns().to_vec();
+        columns[index] = std::sync::Arc::new(arrow_array::Int64Array::from(vec![Some(1)]));
+        let bad = arrow_array::RecordBatch::try_new(
+            std::sync::Arc::new(arrow_schema::Schema::new(fields)),
+            columns,
+        )
+        .unwrap();
+        let source = summary::write_summary(&[&bad], 1_800_000_000).unwrap();
+        let mut result = Acc::new(Unit::Hour);
+        result.fold(source, 1).unwrap();
+        assert!(
+            !result.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1")
+        );
+    }
+
+    #[test]
+    fn connection_mix_truncation_survives_partial_and_day_bundle() {
+        let mut lines = String::new();
+        for i in 0..=summary::DIM_K {
+            lines.push_str(&format!(
+                "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"speed-{i}\"}}\n"
+            ));
+        }
+        let compressed = zstd::stream::encode_all(lines.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let source = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        let group = group_index("ins_asn").unwrap();
+        let mut first = Acc::new(Unit::Hour);
+        first.fold(source.clone(), 1).unwrap();
+        assert!(first.groups[group]["c_type_mix"].truncated);
+        let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(source, 1).unwrap();
+        let hour = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let mut day = Acc::new(Unit::Day);
+        day.fold(hour, 1).unwrap();
+        assert!(day.groups[group]["c_type_mix"].truncated);
+        let day_bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(day_bundle, 1).unwrap();
+        assert!(result.groups[group]["c_type_mix"].truncated);
+    }
+
+    #[test]
     fn sampling_coverage_survives_partial_resume_and_intersects_legacy_sources() {
         let line = format!(
             "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"status\":200,\"_fla_source_fields_v1\":\"{}80:\"}}\n",

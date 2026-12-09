@@ -376,6 +376,10 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
   },
   "connection_type_mix": {
     "all": [
+      "ins_asn/c_type_mix",
+      "ins_source/!c_type_mix:exact_v1"
+    ],
+    "uncut": [
       "ins_asn/c_type_mix"
     ],
     "initially_deferred": true,
