@@ -270,6 +270,32 @@ export async function rumRowWeightExpr(
   }
 }
 
+export function isHexReqId(rid: unknown): boolean {
+  return typeof rid === "string" && /^[0-9a-fA-F]{24,}$/.test(rid);
+}
+
+export function isUsableReqId(rid: unknown): rid is string {
+  return typeof rid === "string" && rid.length > 0 && !isHexReqId(rid);
+}
+
+export function isTtfbVitalName(name: unknown): boolean {
+  const upper = String(name ?? "").toUpperCase();
+  return upper === "TTFB" || upper === "TIME_TO_FIRST_BYTE";
+}
+
+export function parseVitalTtfbMs(val: unknown): number | null {
+  const n = val != null ? Number(val) : NaN;
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const rounded = Math.round(n);
+  return rounded > 0 ? rounded : null;
+}
+
+export function parseRealEdgeTtfbMs(val: unknown): number | null {
+  const n = val != null ? Number(val) : NaN;
+  if (!Number.isFinite(n) || n < 0.005) return null;
+  return Math.trunc(n < 15 ? n * 1000 : n);
+}
+
 export async function queryRumLiveEvents(params: RumQueryParams = {}) {
   const engine = params.engine ?? getDuckDBEngine().readContext();
   const sinceMs = parseEpochMs(params.since) ?? 0;
@@ -336,15 +362,10 @@ export async function queryRumLiveEvents(params: RumQueryParams = {}) {
     .slice(0, limit);
 
   if (combined.length > 0) {
-    const isHexReqId = (rid: unknown) => typeof rid === "string" && /^[0-9a-fA-F]{24,}$/.test(rid);
     const needsNavRid = (row: Record<string, unknown>) =>
       row.event_type !== "resource" && (!row.req_id || isHexReqId(row.req_id));
-    const needsTtfb = (row: Record<string, unknown>) => {
-      const edgeVal = row.ttfb != null ? Number(row.ttfb) : NaN;
-      if (Number.isFinite(edgeVal) && edgeVal > 0) return false;
-      if (String(row.metric_name ?? "").toUpperCase() === "TTFB" && Number(row.metric_value) > 0) return false;
-      return true;
-    };
+    const needsTtfb = (row: Record<string, unknown>) =>
+      !(isTtfbVitalName(row.metric_name) && parseVitalTtfbMs(row.metric_value) !== null);
 
     const navNeedRows = combined.filter(needsNavRid);
     const ttfbNeedRows = combined.filter(needsTtfb);
@@ -355,6 +376,10 @@ export async function queryRumLiveEvents(params: RumQueryParams = {}) {
       if (tsValues.length > 0) {
         const minTs = Math.min(...tsValues);
         const maxTs = Math.max(...tsValues);
+        const enrichScope = [
+          rangeServiceSql({ ...params, service_id: undefined }),
+          ...(params.service_id ? [serviceScopeSql(params.service_id, "client_vitals")] : []),
+        ].join(" AND ");
         const enrichRows = await engine.executeSql<Record<string, unknown>>(
           `SELECT
             ts_ms,
@@ -368,12 +393,12 @@ export async function queryRumLiveEvents(params: RumQueryParams = {}) {
           FROM client_vitals
           WHERE ts_ms >= ${Math.floor(minTs) - 300_000}
             AND ts_ms <= ${Math.ceil(maxTs) + 60_000}
-            AND ${buildRumWhere(params, "client_vitals", { includeTtlb: true })}
+            AND ${enrichScope}
             AND (
               (metric_name = 'ttlb' AND COALESCE(NULLIF(req_id, ''), NULLIF(request_event_id, '')) IS NOT NULL
                 AND COALESCE(resource_url, '') = COALESCE(page_url, url, path, '/'))
-              OR upper(coalesce(metric_name, '')) = 'TTFB'
-              OR (ttfb IS NOT NULL AND ttfb > 0)
+              OR upper(coalesce(metric_name, '')) IN ('TTFB', 'TIME_TO_FIRST_BYTE')
+              OR (ttfb IS NOT NULL AND ttfb >= 0.005)
             )
           ORDER BY ts_ms DESC
           LIMIT 500`,
@@ -402,18 +427,37 @@ export async function queryRumLiveEvents(params: RumQueryParams = {}) {
           }
           if (bestRid) row.req_id = bestRid;
         }
-        const ttfbCandidates = enrichRows.filter((r) => {
-          const eVal = r.ttfb != null ? Number(r.ttfb) : NaN;
-          const mVal = String(r.metric_name ?? "").toUpperCase() === "TTFB" ? Number(r.metric_value) : NaN;
-          return (Number.isFinite(eVal) && eVal > 0) || (Number.isFinite(mVal) && mVal > 0);
-        });
-        for (const row of ttfbNeedRows) {
+        const vitalTtfbCandidates = enrichRows.filter(
+          (r) => isTtfbVitalName(r.metric_name) && parseVitalTtfbMs(r.metric_value) !== null,
+        );
+        const edgeTtfbCandidates = enrichRows.filter((r) => parseRealEdgeTtfbMs(r.ttfb) !== null);
+        const pickClosestTtfb = (
+          row: Record<string, unknown>,
+          candidates: Record<string, unknown>[],
+          extractMs: (cand: Record<string, unknown>) => number | null,
+        ): number | null => {
           const rowSid = String(row.session_id ?? "");
           const rowPath = String(row.raw_page_url ?? row.page_url ?? "/");
+          const rowReqId = isUsableReqId(row.req_id) ? row.req_id : "";
           const rowTs = Number(row.ts_ms ?? 0);
+          if (rowReqId) {
+            let bestByReq: number | null = null;
+            let bestReqDiff = Infinity;
+            for (const cand of candidates) {
+              if (String(cand.req_id ?? "") !== rowReqId) continue;
+              const ms = extractMs(cand);
+              if (!(ms !== null && ms > 0)) continue;
+              const diff = Math.abs(Number(cand.ts_ms ?? 0) - rowTs);
+              if (diff < bestReqDiff) {
+                bestReqDiff = diff;
+                bestByReq = ms;
+              }
+            }
+            if (bestByReq !== null) return bestByReq;
+          }
           let bestTtfbMs: number | null = null;
           let bestDiff = Infinity;
-          for (const cand of ttfbCandidates) {
+          for (const cand of candidates) {
             const candSid = String(cand.sid ?? "");
             const candPath = String(cand.purl ?? "/");
             if (rowSid) {
@@ -421,18 +465,24 @@ export async function queryRumLiveEvents(params: RumQueryParams = {}) {
             } else if (candPath !== rowPath || Number(cand.ts_ms ?? 0) !== rowTs) {
               continue;
             }
-            const eVal = cand.ttfb != null ? Number(cand.ttfb) : NaN;
-            const ms = Number.isFinite(eVal) && eVal > 0
-              ? Math.trunc(eVal < 15 ? eVal * 1000 : eVal)
-              : Math.round(Number(cand.metric_value));
-            if (!(Number.isFinite(ms) && ms > 0)) continue;
+            const ms = extractMs(cand);
+            if (!(ms !== null && ms > 0)) continue;
             const diff = Math.abs(Number(cand.ts_ms ?? 0) - rowTs);
             if (diff < bestDiff) {
               bestDiff = diff;
               bestTtfbMs = ms;
             }
           }
-          if (bestTtfbMs !== null) row.vital_ttfb_ms = bestTtfbMs;
+          return bestTtfbMs;
+        };
+        for (const row of ttfbNeedRows) {
+          const vitalMs = pickClosestTtfb(row, vitalTtfbCandidates, (c) => parseVitalTtfbMs(c.metric_value));
+          if (vitalMs !== null) {
+            row.vital_ttfb_ms = vitalMs;
+          } else if (parseRealEdgeTtfbMs(row.ttfb) === null) {
+            const edgeMs = pickClosestTtfb(row, edgeTtfbCandidates, (c) => parseRealEdgeTtfbMs(c.ttfb));
+            if (edgeMs !== null) row.edge_ttfb_ms = edgeMs;
+          }
         }
       }
     }
