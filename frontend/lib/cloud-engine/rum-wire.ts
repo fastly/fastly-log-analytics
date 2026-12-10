@@ -10,6 +10,10 @@ import {
   buildRumWhere,
   classifyCwvRating,
   CWV_THRESHOLDS,
+  isTtfbVitalName,
+  isUsableReqId,
+  parseRealEdgeTtfbMs,
+  parseVitalTtfbMs,
   queryRumLiveEvents,
   rumRowWeightExpr,
   type RumQueryParams,
@@ -17,7 +21,7 @@ import {
 import { serviceScopeSql } from "./query-params";
 import { queryRumWireFromRollup, type RumRollupSource } from "./rum-rollup";
 
-const BEACON_IDENTITY = `coalesce(nullif(request_event_id, ''),
+const BEACON_IDENTITY = `coalesce(nullif(req_id, ''), nullif(request_event_id, ''),
   CASE WHEN coalesce(client_id, '') <> ''
     THEN client_id || '_' || round(ts_ms / 1000.0)::BIGINT::VARCHAR
     ELSE event_id END)`;
@@ -808,26 +812,53 @@ export async function cloudRumAnalytics(
 
 export async function cloudRumLiveEvents(params: RumQueryParams) {
   const data = await queryRumLiveEvents(params);
-  const edgeTtfbToMs = (val: unknown): number | null => {
-    const n = val != null ? Number(val) : NaN;
-    return Number.isFinite(n) && n > 0 ? Math.trunc(n < 15 ? n * 1000 : n) : null;
+  type TimedTtfb = { tsMs: number; ms: number };
+  const pickClosest = (tsMs: number, candidates: TimedTtfb[] | undefined): number | null => {
+    if (!candidates || candidates.length === 0) return null;
+    let bestMs: number | null = null;
+    let bestDiff = Infinity;
+    for (const cand of candidates) {
+      const diff = Math.abs(cand.tsMs - tsMs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestMs = cand.ms;
+      }
+    }
+    return bestMs;
   };
-  const vitalTtfbToMs = (val: unknown): number | null => {
-    const n = val != null ? Number(val) : NaN;
-    return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+  const reqVitalTtfb = new Map<string, number>();
+  const cidVitalTtfb = new Map<string, TimedTtfb[]>();
+  const fallbackVitalTtfb = new Map<string, number>();
+  const reqEdgeTtfb = new Map<string, number>();
+  const cidEdgeTtfb = new Map<string, TimedTtfb[]>();
+  const fallbackEdgeTtfb = new Map<string, number>();
+  const pushCid = (map: Map<string, TimedTtfb[]>, sid: string, tsMs: number, ms: number) => {
+    let list = map.get(sid);
+    if (!list) {
+      list = [];
+      map.set(sid, list);
+    }
+    list.push({ tsMs, ms });
   };
-  const cidTtfb = new Map<string, number>();
   for (const row of data.events) {
     const sid = String(row.session_id || row.client_id || "");
+    const rid = isUsableReqId(row.req_id) ? row.req_id : null;
+    const tsMs = Number(row.ts_ms ?? 0);
     const fallbackKey = `${row.ts_ms}:${row.page_url ?? "/"}`;
-    const mName = typeof row.metric_name === "string" ? row.metric_name.toUpperCase() : "";
-    const ms =
-      edgeTtfbToMs(row.ttfb) ??
-      vitalTtfbToMs(row.vital_ttfb_ms) ??
-      (mName === "TTFB" ? vitalTtfbToMs(row.metric_value) : null);
-    if (ms === null) continue;
-    if (sid && !cidTtfb.has(sid)) cidTtfb.set(sid, ms);
-    if (!cidTtfb.has(fallbackKey)) cidTtfb.set(fallbackKey, ms);
+    const vitalMs =
+      (isTtfbVitalName(row.metric_name) ? parseVitalTtfbMs(row.metric_value) : null) ??
+      parseVitalTtfbMs(row.vital_ttfb_ms);
+    if (vitalMs !== null) {
+      if (rid && !reqVitalTtfb.has(rid)) reqVitalTtfb.set(rid, vitalMs);
+      if (sid) pushCid(cidVitalTtfb, sid, tsMs, vitalMs);
+      if (!fallbackVitalTtfb.has(fallbackKey)) fallbackVitalTtfb.set(fallbackKey, vitalMs);
+    }
+    const edgeMs = parseRealEdgeTtfbMs(row.ttfb) ?? parseVitalTtfbMs(row.edge_ttfb_ms);
+    if (edgeMs !== null) {
+      if (rid && !reqEdgeTtfb.has(rid)) reqEdgeTtfb.set(rid, edgeMs);
+      if (sid) pushCid(cidEdgeTtfb, sid, tsMs, edgeMs);
+      if (!fallbackEdgeTtfb.has(fallbackKey)) fallbackEdgeTtfb.set(fallbackKey, edgeMs);
+    }
   }
   const cleanEdgeMetaStr = (val: unknown): string => {
     if (val == null) return "";
@@ -880,12 +911,21 @@ export async function cloudRumLiveEvents(params: RumQueryParams) {
     const popCode = cleanEdgeMetaStr(row.pop);
     const tlsVersion = cleanEdgeMetaStr(row.tls);
     const sid = String(row.session_id || row.client_id || "");
+    const tsMs = Number(row.ts_ms ?? 0);
+    const usableReqId = isUsableReqId(reqId) ? reqId : null;
+    const fallbackKey = `${row.ts_ms}:${row.page_url ?? "/"}`;
+    const ownVitalMs = isTtfbVitalName(metricName) ? parseVitalTtfbMs(metricValue) : null;
     const ttfbMs =
-      edgeTtfbToMs(row.ttfb) ??
-      vitalTtfbToMs(row.vital_ttfb_ms) ??
-      (metricName?.toUpperCase() === "TTFB" ? vitalTtfbToMs(metricValue) : null) ??
-      (sid ? cidTtfb.get(sid) ?? null : null) ??
-      cidTtfb.get(`${row.ts_ms}:${row.page_url ?? "/"}`) ??
+      ownVitalMs ??
+      parseVitalTtfbMs(row.vital_ttfb_ms) ??
+      (usableReqId ? reqVitalTtfb.get(usableReqId) ?? null : null) ??
+      (sid ? pickClosest(tsMs, cidVitalTtfb.get(sid)) : null) ??
+      fallbackVitalTtfb.get(fallbackKey) ??
+      parseRealEdgeTtfbMs(row.ttfb) ??
+      parseVitalTtfbMs(row.edge_ttfb_ms) ??
+      (usableReqId ? reqEdgeTtfb.get(usableReqId) ?? null : null) ??
+      (sid ? pickClosest(tsMs, cidEdgeTtfb.get(sid)) : null) ??
+      fallbackEdgeTtfb.get(fallbackKey) ??
       null;
     const meta = {
       browser: { name: browser },
