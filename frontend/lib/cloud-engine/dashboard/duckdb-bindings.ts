@@ -485,8 +485,8 @@ export class ParquetBindingStore {
     const retransCounter = /^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(retransType)
       ? 'TRY_CAST("retrans" AS BIGINT)'
       : retransType === "VARCHAR"
-        ? `CASE WHEN regexp_full_match(trim("retrans"), '[0-9]+([.]0+)?')
-            THEN TRY_CAST(split_part(trim("retrans"), '.', 1) AS BIGINT) ELSE NULL::BIGINT END`
+        ? `CASE WHEN regexp_full_match(trim("retrans", ' '), '[0-9]+([.]0+)?')
+            THEN TRY_CAST(split_part(trim("retrans", ' '), '.', 1) AS BIGINT) ELSE NULL::BIGINT END`
         : "NULL::BIGINT";
     const columns = [
       `${scopedKey} AS scoped_key`,

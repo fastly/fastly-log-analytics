@@ -1145,7 +1145,7 @@ impl<'a> Num<'a> {
                     if a.is_null(i) {
                         return None;
                     }
-                    let text = a.value(i).trim();
+                    let text = a.value(i).trim_matches(' ');
                     let (whole, fraction) = text
                         .split_once('.')
                         .map_or((text, None), |(whole, frac)| (whole, Some(frac)));

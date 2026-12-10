@@ -76,7 +76,6 @@ const COLUMNS = [
   "client_tcpi_rttvar",
   "retrans",
   "_fla_source_fields_v1",
-  "client_tcpi_delta_retrans",
   "client_tcpi_total_retrans",
   "delivery_rate",
   "client_tcpi_delivery_rate",
@@ -102,7 +101,7 @@ function nonEmptyStr(v: unknown): string | null {
 
 function counter(value: unknown): number | null {
   if (typeof value === "string") {
-    const text = value.trim();
+    const text = value.replace(/^ +| +$/g, "");
     if (!/^[0-9]+([.]0+)?$/.test(text)) return null;
     const whole = text.split(".", 1)[0].replace(/^0+/, "") || "0";
     if (whole.length > MAX_RETRANS_COUNTER_TEXT.length
@@ -191,7 +190,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v6",
+  id: "network-residual-v7",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -255,7 +254,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const clientRttvarCol = columns.get("client_tcpi_rttvar") ?? empty;
         const retransCol = columns.get("retrans") ?? empty;
         const sourceMarkers = columns.get("_fla_source_fields_v1") ?? empty;
-        const clientRetransCol = columns.get("client_tcpi_delta_retrans") ?? columns.get("client_tcpi_total_retrans") ?? empty;
+        const clientRetransCol = columns.get("client_tcpi_total_retrans") ?? empty;
         const deliveryCol = columns.get("delivery_rate") ?? empty;
         const clientDeliveryCol = columns.get("client_tcpi_delivery_rate") ?? empty;
         const latCol = columns.get("lat") ?? empty;

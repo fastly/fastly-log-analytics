@@ -5,7 +5,7 @@ import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { mergeRollups } from "./dashboard/rollup-query";
 import { handleNetworkRequest, handleNetworkRequestChunked, queryNetworkQuality } from "./network";
-import { transportFromRollup } from "./network-rollup";
+import { qualityFromRollup, transportFromRollup } from "./network-rollup";
 import { NETWORK_RESIDUAL } from "./network-residual";
 
 const captured = fixtureSourceMarker(["transport", "retrans"], { completeProbability: true });
@@ -15,6 +15,33 @@ vi.mock("./active-log-fields", () => ({
 }));
 
 describe("retransmission values cannot borrow another field's capture proof", () => {
+  it.each([
+    [null, 2, 100],
+    [0, 2, 100],
+    [2, 0, 0],
+    [2, 2, 100],
+  ] as const)("preserves legacy residual total-counter semantics with delta=%s/total=%s", async (delta, total, expected) => {
+    const bytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
+        { name: "transport", type: "STRING", data: ["tcp"] },
+        { name: "rtt", type: "INT64", data: [BigInt(10000)] },
+        { name: "retrans", type: "INT64", data: [null] },
+        { name: "client_tcpi_delta_retrans", type: "DOUBLE", data: [delta] },
+        { name: "client_tcpi_total_retrans", type: "DOUBLE", data: [total] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [captured] },
+      ],
+    });
+    const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
+    await accumulator.add(bytes);
+    const result = { rollup: accumulator.finish(), dataFromMs: 0, dataThroughMs: 300_000 };
+    expect(qualityFromRollup(result, { active_log_field_ids: ["tcp_rtt"] })).toMatchObject({
+      available: true,
+      summary: { retrans_rate_pct: expected },
+    });
+    expect(transportFromRollup(result)).toHaveProperty("retrans_rate_pct", null);
+  });
+
   it.each(["SELECT", "quality"])("preserves legacy floating counters for %s without claiming metric coverage", async (consumer) => {
     const bytes = parquetWriteBuffer({
       columnData: [
@@ -55,6 +82,15 @@ describe("retransmission values cannot borrow another field's capture proof", ()
     ["canonical decimal string / zero alias", "0.99999999999999999", 0, "STRING", null],
     ["canonical exact string / positive alias", "0.000", 2, "STRING", 0],
     ["canonical exact string / zero alias", "2.000", 0, "STRING", 100],
+    ["ASCII-space-padded counter", " 2.000 ", 0, "STRING", 100],
+    ["tab-padded counter", "\t2\t", 0, "STRING", null],
+    ["newline-padded counter", "\n2\n", 0, "STRING", null],
+    ["mixed-space-and-tab counter", " \t2\t ", 0, "STRING", null],
+    ["nonbreaking-space-padded counter", "\u00a02\u00a0", 0, "STRING", null],
+    ["BOM-padded counter", "\ufeff2\ufeff", 0, "STRING", null],
+    ["trailing-linefeed counter", "2\n", 0, "STRING", null],
+    ["trailing-CRLF counter", "2\r\n", 0, "STRING", null],
+    ["trailing-line-separator counter", "2\u2028", 0, "STRING", null],
     ["maximum native i64 counter", BigInt("9223372036854775807"), 0, "INT64", 100],
     ["maximum string i64 counter", "9223372036854775807", 0, "STRING", 100],
     ["maximum integral-decimal i64 counter", "9223372036854775807.0", 0, "STRING", 100],
