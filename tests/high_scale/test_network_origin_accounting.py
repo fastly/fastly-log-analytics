@@ -86,7 +86,72 @@ def test_transport_cache_keeps_exact_window_and_filter(bundled: bool) -> None:
     calls = len(client.calls)
     assert read("2026-09-14T12:00:00.000Z", us) == 100.0
     assert read("2026-09-14T12:00:00+00:00", us) == 100.0
+    assert read("2026-09-14T13:00:00+01:00", us, "2026-09-14T13:00:30+01:00") == 100.0
+    assert read("2026-09-14T12:00:00", us, "2026-09-14T12:00:30") == 100.0
     assert len(client.calls) == calls
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_transport_mixed_timezone_window_is_consistent_cold_and_warm(bundled: bool) -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "proto_map" not in sql:
+            return []
+        assert params["start"] == datetime(2026, 9, 14, 12, 0, 0, tzinfo=UTC)
+        assert params["end"] == datetime(2026, 9, 14, 12, 0, 30, tzinfo=UTC)
+        return [{"total_reqs": 1, "total_bytes": 0, "rtt_quants": [None] * 4, "avg_retrans": 0, "proto_map": {}}]
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-mixed-zone", client=client, cursor_secret=b"s", request_watermark=None)
+    req = NetworkBundleRequest(sections=["transport"])
+
+    def read(start: str, end: str) -> float | None:
+        if bundled:
+            transport = network_bundle(svc, req, start, end).transport
+            assert transport is not None
+            return transport.retrans_rate_pct
+        return get_transport_metrics(svc, start, end).retrans_rate_pct
+
+    assert read("2026-09-14T12:00:00", "2026-09-14T12:00:30Z") == 0
+    calls = len(client.calls)
+    assert read("2026-09-14T13:00:00+01:00", "2026-09-14T12:00:30") == 0
+    assert len(client.calls) == calls
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_transport_cache_distinguishes_same_wall_time_at_different_offsets(bundled: bool) -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "proto_map" not in sql:
+            return []
+        return [
+            {
+                "total_reqs": 1,
+                "total_bytes": 0,
+                "rtt_quants": [None] * 4,
+                "avg_retrans": float(params["start"].hour == 12) * 100,
+                "proto_map": {},
+            }
+        ]
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-distinct-zones", client=client, cursor_secret=b"s", request_watermark=None)
+    req = NetworkBundleRequest(sections=["transport"])
+
+    def read(start: str, end: str) -> float | None:
+        if bundled:
+            transport = network_bundle(svc, req, start, end).transport
+            assert transport is not None
+            return transport.retrans_rate_pct
+        return get_transport_metrics(svc, start, end).retrans_rate_pct
+
+    assert read("2026-09-14T12:00:00Z", "2026-09-14T12:00:30Z") == 100
+    assert read("2026-09-14T12:00:00+01:00", "2026-09-14T12:00:30+01:00") == 0
+    assert len(client.calls) == 2
 
 
 @pytest.mark.no_postgres
@@ -118,6 +183,10 @@ def test_quality_cache_keeps_exact_window_when_called_from_bundle(bundled: bool)
 
     assert read("2026-09-14T12:00:01.000Z") == 1.0
     assert read("2026-09-14T12:00:02.000Z") == 2.0
+    calls = len(client.calls)
+    assert read("2026-09-14T13:00:02+01:00") == 2.0
+    assert read("2026-09-14T12:00:02") == 2.0
+    assert len(client.calls) == calls
 
 
 @pytest.mark.no_postgres
@@ -158,6 +227,10 @@ def test_pop_cache_keeps_exact_window_when_called_from_bundle(bundled: bool) -> 
 
     assert read("2026-09-14T12:00:01.000Z") == 1
     assert read("2026-09-14T12:00:02.000Z") == 2
+    calls = len(client.calls)
+    assert read("2026-09-14T13:00:02+01:00") == 2
+    assert read("2026-09-14T12:00:02") == 2
+    assert len(client.calls) == calls
 
 
 @pytest.mark.no_postgres
@@ -196,6 +269,10 @@ def test_shielding_cache_keeps_exact_window_when_called_from_bundle(
 
     assert read("2026-09-14T12:00:01.000Z") is False
     assert read("2026-09-14T12:00:02.000Z") is True
+    calls = len(client.calls)
+    assert read("2026-09-14T13:00:02+01:00") is True
+    assert read("2026-09-14T12:00:02") is True
+    assert len(client.calls) == calls
 
 
 @pytest.mark.no_postgres
@@ -231,6 +308,39 @@ def test_transport_pop_fact_cache_does_not_cross_windows() -> None:
     pop = get_pop_health(svc, datetime.fromisoformat("2026-09-14T12:00:02Z"), datetime.fromisoformat(end))
     assert pop.data[0].bandwidth_bytes == 200
     assert pop.data[0].cache_hit_rate == 0.0
+
+
+@pytest.mark.no_postgres
+def test_transport_pop_fact_cache_shares_equivalent_timezone_windows() -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "proto_map" in sql:
+            return [
+                {
+                    "total_reqs": 1,
+                    "total_bytes": 100,
+                    "rtt_quants": [None] * 4,
+                    "avg_retrans": 0.0,
+                    "proto_map": {"HTTP/2": 1},
+                    "pop_reqs_map": {"SJC": 1},
+                    "pop_hits_map": {"SJC": 1},
+                    "pop_bytes_map": {"SJC": 100},
+                }
+            ]
+        assert "request_facts" not in sql
+        if "network_minute_dimensions" in sql:
+            return [{"pop": "SJC", "req_count": 1, "errors": 0, "p50_rtt_us": 1, "p95_ttfb_ms": 1}]
+        return []
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-pop-shared-zones", client=client, cursor_secret=b"s", request_watermark=None)
+    get_transport_metrics(svc, "2026-09-14T12:00:01Z", "2026-09-14T12:00:30Z")
+    pop = get_pop_health(
+        svc, datetime.fromisoformat("2026-09-14T13:00:01+01:00"), datetime.fromisoformat("2026-09-14T12:00:30")
+    )
+    assert pop.data[0].bandwidth_bytes == 100
+    assert pop.data[0].cache_hit_rate == 100.0
 
 
 @pytest.mark.no_postgres

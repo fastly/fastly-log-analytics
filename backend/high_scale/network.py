@@ -53,6 +53,7 @@ from backend.repositories.utils.response_cache import (
     serialize_filters_for_key,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.date_utils import ensure_utc
 from backend.utils.date_utils import to_utc_epoch_s as _to_utc_epoch_s
 
 if TYPE_CHECKING:
@@ -671,7 +672,7 @@ def network_health(
     *,
     top_asn_fut: Future[list[int] | None] | None = None,
 ) -> NetworkHealthResponse:
-    start, end = parse_time_window(start_time, end_time)
+    start, end = parse_time_window(start_time, end_time, utc=True)
     bs = int(getattr(req, "bucket_seconds", 300) or 300)
     top_n = int(getattr(req, "top_n", 30) or 30)
     map_asn = str(getattr(req, "map_asn", "all") or "all")
@@ -1407,7 +1408,7 @@ def network_quality(
     pop_rollup_sink: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
     top_asn_sink: Future[list[int] | None] | None = None,
 ) -> NetworkQualityResponse:
-    start, end = parse_time_window(start_time, end_time)
+    start, end = parse_time_window(start_time, end_time, utc=True)
     region_country = getattr(req, "region_country", "US") or "US"
     is_real_ch = is_real_clickhouse_client(service.client)
     pop_rollup_cache_key: tuple[Any, ...] | None = (
@@ -1441,8 +1442,8 @@ def network_quality(
                 {
                     "ep": "hs_network_quality",
                     "cid": client_cache_token(service.client),
-                    "s": normalize_cache_bound(start_time),
-                    "e": normalize_cache_bound(end_time),
+                    "s": normalize_cache_bound(start),
+                    "e": normalize_cache_bound(end),
                     "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                     "rc": str(region_country),
                 },
@@ -1757,7 +1758,7 @@ def get_pop_health(
 ) -> PopHealthListResponse:
     end = end_time or datetime.now(UTC)
     start = start_time or (end - timedelta(hours=24))
-    start, end = (dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt for dt in (start, end))
+    start, end = (ensure_utc(dt) for dt in (start, end))
     filter_sql, filter_params = _filter_clause(filters)
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
@@ -2174,7 +2175,7 @@ def get_transport_metrics(
     *,
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
 ) -> TransportMetrics:
-    start, end = parse_time_window(start_time, end_time)
+    start, end = parse_time_window(start_time, end_time, utc=True)
     is_real_ch = is_real_clickhouse_client(service.client)
 
     def _finish_pop_fact(val: tuple[list[dict[str, Any]], int] | None) -> None:
@@ -2188,8 +2189,8 @@ def get_transport_metrics(
                 {
                     "ep": "hs_transport_metrics",
                     "cid": client_cache_token(service.client),
-                    "s": normalize_cache_bound(start_time),
-                    "e": normalize_cache_bound(end_time),
+                    "s": normalize_cache_bound(start),
+                    "e": normalize_cache_bound(end),
                     "f": serialize_filters_for_key(filters or {}),
                 },
                 {"name": service.service_id, "service_id": service.service_id},
@@ -2373,6 +2374,7 @@ def network_bundle(
     if is_real_ch and start_time is not None and end_time is not None:
         from backend import config as svcconfig
 
+        start, end = parse_time_window(start_time, end_time, utc=True)
         try:
             _svc_cfg = svcconfig.load_config(service.service_id) or {}
         except Exception:
@@ -2381,8 +2383,8 @@ def network_bundle(
             {
                 "ep": "hs_network_bundle",
                 "cid": client_cache_token(service.client),
-                "s": normalize_cache_bound(start_time),
-                "e": normalize_cache_bound(end_time),
+                "s": normalize_cache_bound(start),
+                "e": normalize_cache_bound(end),
                 "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                 "bs": int(getattr(req, "bucket_seconds", 300) or 300),
                 "tn": int(getattr(req, "top_n", 30) or 30),
