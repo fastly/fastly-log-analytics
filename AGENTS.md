@@ -367,6 +367,8 @@ Production runs `docker-compose.yml` plus `docker-compose.prod.yml` ([docs/deplo
 
 ## Extending Log Fields, Breakdown Widgets & Pages
 
+The [analytics objects and processing contract](docs/ARCHITECTURE.md#analytics-objects-and-processing) distinguishes current extension points from the desired cross-edition contract. Field enablement alone does not prove coverage or create arbitrary rollups; verify dependencies, historical availability, safety and edition-specific behavior.
+
 Never duplicate field lists, wire-slot indices, preset byte estimators, dimension breakdown loops, or route allowlists across Python, Rust, TypeScript, and VCL. Extend the canonical catalogs and shared engines below.
 
 ### 1. Adding a new log field (default-on or `default_off` opt-in)
