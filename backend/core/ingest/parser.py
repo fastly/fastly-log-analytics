@@ -9,9 +9,9 @@ import logging
 import re
 from typing import Any
 
-import orjson
 import zstandard as zstd
 
+from backend.core import json_compat
 from backend.core.log_fields import LOG_FIELD_CATALOG
 
 logger = logging.getLogger("backend.core.ingest")
@@ -288,9 +288,9 @@ def _scan_invalid_gzip_lines(paths: list[str]) -> list[tuple[str, str]]:
                 if not raw_line.strip():
                     continue
                 try:
-                    row = orjson.loads(raw_line)
+                    row = json_compat.loads(raw_line)
                     is_valid = isinstance(row, dict) and bool(row.get("timestamp"))
-                except (orjson.JSONDecodeError, UnicodeDecodeError, ValueError):
+                except ValueError:
                     is_valid = False
                 if not is_valid:
                     invalid_rows.append((path, raw_line.decode("utf-8", errors="replace").rstrip("\r\n")))

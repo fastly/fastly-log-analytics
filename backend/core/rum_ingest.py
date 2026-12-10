@@ -8,8 +8,7 @@ import threading
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-import orjson
-
+from backend.core import json_compat
 from backend.core.faro_versions import DEFAULT_FARO_VERSION  # noqa: F401
 from backend.core.ingest.parser import _sum_evidence_counts
 from backend.utils.date_utils import parse_iso_utc
@@ -428,9 +427,9 @@ def _parse_rum_line(log_data: dict, service_id: str) -> tuple[list[dict], list[d
         pass
     elif raw_body:
         try:
-            payload = orjson.loads(raw_body)
+            payload = json_compat.loads(raw_body)
             if isinstance(payload, str):
-                payload = orjson.loads(payload)
+                payload = json_compat.loads(payload)
             if isinstance(payload, dict):
                 extracted_metrics = extract_metrics_from_faro_payload(payload, log_data)
         except Exception:
@@ -555,8 +554,8 @@ def _parse_rum_beacon_file(local_path: str, service_id: str) -> tuple[list[dict]
             if not stripped_bytes:
                 continue
             try:
-                log_data = orjson.loads(stripped_bytes)
-            except (orjson.JSONDecodeError, ValueError):
+                log_data = json_compat.loads(stripped_bytes)
+            except ValueError:
                 stripped = stripped_bytes.decode("utf-8", errors="replace")
                 corrupt_lines.append((stripped, "invalid_json"))
                 corrupt_records.append((ordinal, current_offset, raw_line, "invalid_json"))

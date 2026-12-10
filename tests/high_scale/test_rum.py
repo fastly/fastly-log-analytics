@@ -2779,3 +2779,34 @@ def test_rum_status_and_settings_persist_log_period_and_retention_days(monkeypat
     assert updated_status.status_code == 200
     assert updated_status.json()["log_period"] == 60
     assert updated_status.json()["retention_days"] == 14
+
+
+def test_parse_rum_beacon_file_rejects_non_strict_json_lines(tmp_path):
+    f = tmp_path / "strict.json.gz"
+    _write_gz(
+        f,
+        [
+            VITALS_LINE,
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "rum_metric_value": NaN}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "rum_metric_value": -Infinity}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "\\ud800", "rum_metric_value": "1"}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "x": ' + "[" * 5000 + "]" * 5000 + "}",
+        ],
+    )
+    vitals, errors, corrupt = _parse_rum_beacon_file(str(f), PARSE_SVC)
+    assert len(vitals) == 1 and errors == []
+    assert [reason for _, reason in corrupt] == ["invalid_json"] * 4
+
+
+def test_parse_rum_line_ignores_non_strict_rum_body():
+    from backend.core.rum_ingest import _parse_rum_line
+
+    body = '{"measurements": [{"type": "web-vitals", "values": {"lcp": 9999, "cls": NaN}}]}'
+    log_data = {
+        "timestamp": "2026-08-27T11:00:00Z",
+        "rum_body": body,
+        "rum_metric_name": "LCP",
+        "rum_metric_value": "1200",
+    }
+    vitals, _ = _parse_rum_line(log_data, PARSE_SVC)
+    assert [(row["metric_name"], row["metric_value"]) for row in vitals] == [("LCP", 1200.0)]

@@ -17,7 +17,6 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
-import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
@@ -25,6 +24,7 @@ from botocore.exceptions import ClientError
 from cachetools import LRUCache
 
 from backend import config
+from backend.core import json_compat
 from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.clickhouse.constants import (
     _PARAM_NAME,
@@ -550,14 +550,15 @@ class ClickHouseClient:
             chunks: list[bytes] = []
             for row in rows:
                 for v in row:
-                    if isinstance(v, float) and not math.isfinite(v):
+                    if (isinstance(v, float) and not math.isfinite(v)) or (
+                        isinstance(v, int) and not -(2**63) <= v < 2**64
+                    ):
                         raise ValueError("invalid ClickHouse insert value")
                 chunks.append(
-                    orjson.dumps(
-                        row,
-                        default=_json_value,
-                        option=orjson.OPT_APPEND_NEWLINE | orjson.OPT_PASSTHROUGH_DATETIME,
-                    )
+                    json.dumps(
+                        row, default=_json_value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+                    ).encode()
+                    + b"\n"
                 )
             content = b"".join(chunks)
         except (ValueError, TypeError, UnicodeError):
@@ -792,7 +793,7 @@ class ClickHouseClient:
                 result = []
                 if response.content and not response.content.isspace():
                     payload = (
-                        orjson.loads(response.content)
+                        json_compat.loads(response.content)
                         if type(response) is httpx.Response and "json" not in response.__dict__
                         else response.json()
                     )
@@ -818,7 +819,7 @@ class ClickHouseClient:
             if summary_header:
                 # Statistics are observational: malformed metadata cannot break a write.
                 try:
-                    summary = orjson.loads(summary_header)
+                    summary = json_compat.loads(summary_header)
                     stats["rows_read"] = _safe_count(summary.get("read_rows"))
                     stats["bytes_read"] = _safe_count(summary.get("read_bytes"))
                 except (ValueError, AttributeError):

@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, urlparse
 
-import orjson
 import zstandard as zstd
 
+from backend.core import json_compat
 from backend.core.catalog import (
     _CANONICAL_SYSTEM_FIELD_SPECS,
     VALID_NAME_RE,
@@ -118,7 +118,7 @@ def decode_source_object(
         if not raw_line.strip():
             continue
         try:
-            value = orjson.loads(raw_line)
+            value = json_compat.loads(raw_line)
             if not isinstance(value, dict):
                 raise ValueError("record is not a JSON object")
             raw_json_str = raw_line.decode("utf-8")
@@ -424,9 +424,9 @@ def _expand_faro_rum_events(log_data: dict[str, Any], domain: str) -> list[dict[
         )
 
         try:
-            payload = orjson.loads(raw_body) if isinstance(raw_body, str) else raw_body
+            payload = json_compat.loads(raw_body) if isinstance(raw_body, str) else raw_body
             if isinstance(payload, str):
-                payload = orjson.loads(payload)
+                payload = json_compat.loads(payload)
             if not isinstance(payload, dict):
                 raise ValueError("Faro RUM body must be an object")
             extracted = extract_metrics_from_faro_payload(payload, log_data)

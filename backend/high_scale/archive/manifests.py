@@ -12,11 +12,11 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
 
+from backend.core import json_compat
 from backend.high_scale._common import read_bounded_s3_body
 from backend.utils.telemetry import atomic_temp_path, atomic_write_json
 
@@ -565,7 +565,7 @@ _PRIMITIVE_PARQUET_TYPES = (str, int, float, bool, type(None))
 
 def _canonical_json_bytes(event: Mapping[str, Any]) -> bytes:
     try:
-        return orjson.dumps(event, option=orjson.OPT_SORT_KEYS)
+        return json_compat.dumps(event, sort_keys=True)
     except (TypeError, ValueError):
         return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -596,7 +596,7 @@ def _sorted_canonical_events(
 
 def event_digest(events: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
     digest = hashlib.sha256()
-    dumps = orjson.dumps
+    dumps = json_compat.dumps
     for canonical in _sorted_canonical_events(events):
         try:
             encoded = dumps(canonical)
@@ -660,7 +660,7 @@ def write_batch_archive_checkpoint(
     canonical_events = _sorted_canonical_events(all_events)
     digest_hasher = hashlib.sha256()
     byte_count = 0
-    dumps = orjson.dumps
+    dumps = json_compat.dumps
     for event in canonical_events:
         try:
             encoded = dumps(event)

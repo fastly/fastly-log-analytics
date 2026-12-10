@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid5
 
-import orjson
 import structlog
 from cachetools import LRUCache
 
+from backend.core import json_compat
 from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES, get_clickhouse_client
 from backend.core.clickhouse import ClickHouseClient as HttpClickHouseClient
 
@@ -588,7 +588,7 @@ class HighScaleBatch:
             if i > 0:
                 h.update(b"\n")
             try:
-                h.update(orjson.dumps(row, option=orjson.OPT_SORT_KEYS))
+                h.update(json_compat.dumps(row, sort_keys=True))
             except (TypeError, ValueError):
                 h.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         return f"sha256:{h.hexdigest()}"

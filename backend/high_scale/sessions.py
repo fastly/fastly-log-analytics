@@ -7,8 +7,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-import orjson
-
+from backend.core import json_compat
 from backend.core.clickhouse.params import _date_value
 from backend.high_scale._common import (
     REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,
@@ -512,12 +511,12 @@ def _enrich_paginated_sessions(
         enrich_params["scan_start"] = min_start.replace(microsecond=0)
     if max_end is not None:
         enrich_params["end_time"] = max_end + timedelta(milliseconds=1)
-    enrich_params["en_idxs"] = orjson.dumps(pk_idxs).decode("utf-8")
-    enrich_params["en_ips"] = orjson.dumps(pk_ips).decode("utf-8")
-    enrich_params["en_ja4s"] = orjson.dumps(pk_ja4s).decode("utf-8")
-    enrich_params["en_starts"] = orjson.dumps(pk_starts).decode("utf-8")
-    enrich_params["en_ends"] = orjson.dumps(pk_ends).decode("utf-8")
-    enrich_params["en_uips"] = orjson.dumps(unique_ips).decode("utf-8")
+    enrich_params["en_idxs"] = json_compat.dumps(pk_idxs).decode("utf-8")
+    enrich_params["en_ips"] = json_compat.dumps(pk_ips).decode("utf-8")
+    enrich_params["en_ja4s"] = json_compat.dumps(pk_ja4s).decode("utf-8")
+    enrich_params["en_starts"] = json_compat.dumps(pk_starts).decode("utf-8")
+    enrich_params["en_ends"] = json_compat.dumps(pk_ends).decode("utf-8")
+    enrich_params["en_uips"] = json_compat.dumps(unique_ips).decode("utf-8")
     is_real_ch = is_real_clickhouse_client(service.client)
     use_prewhere = is_real_ch and "SELECT" not in where
     uip_in = "client_ip IN JSONExtract({en_uips:String}, 'Array(String)')"

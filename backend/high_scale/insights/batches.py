@@ -14,8 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-import orjson
-
+from backend.core import json_compat
 from backend.core.clickhouse.params import _parameter
 from backend.core.insight_definitions import insight_result_limit
 from backend.high_scale._common import visible_fact_clauses
@@ -78,7 +77,7 @@ def _candidate_in_clause(
     chunk: list[str] = []
     chunk_wire = 2
     for val in values:
-        item_wire = len(_parameter(orjson.dumps(val).decode("utf-8")).encode("utf-8"))
+        item_wire = len(_parameter(json_compat.dumps(val).decode("utf-8")).encode("utf-8"))
         sep = 1 if chunk else 0
         if chunk and chunk_wire + sep + item_wire > _CANDIDATE_JSON_MAX_WIRE_BYTES:
             chunks.append(chunk)
@@ -94,7 +93,7 @@ def _candidate_in_clause(
     for idx, ch in enumerate(chunks):
         pname = f"{prefix}_{idx}"
         if candidate_params is not None:
-            candidate_params[pname] = orjson.dumps(ch).decode("utf-8")
+            candidate_params[pname] = json_compat.dumps(ch).decode("utf-8")
         exprs.append(f"JSONExtract({{{pname}:String}}, 'Array(String)')")
     arr_sql = exprs[0] if len(exprs) == 1 else f"arrayConcat({', '.join(exprs)})"
     return f"{col_expr} IN {arr_sql}"
