@@ -20,6 +20,8 @@ ClickHouse users, `masked` (for invites with `mask_ips`) and `raw`, and each use
 The analyst's time window is still applied by the console through `additional_table_filters` keyed on the view
 name; it narrows rows inside the service the view already restricts. The router picks the identity from the
 invite's `mask_ips` policy (`mask_ips_for(analyst_session)`): masked invites can only ever query the masked views.
+SLO rollups include only buckets fully contained in the effective time window. A bucket that crosses either
+boundary is omitted, since its aggregate cannot be split into in-window and out-of-window events.
 
 Credentials are derived: `password = HMAC-SHA256(CLICKHOUSE_CONSOLE_SECRET, "console:<service_id>:<m|r>")`. Nothing
 per service is stored. User names are `fla_console_<first 16 hex of sha256(service_id)>_m` / `_r`; views are

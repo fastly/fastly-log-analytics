@@ -6954,7 +6954,8 @@ class ConsoleUnavailableError(PermissionError):
 
 
 _ARCHIVE_AUX_TABLES = frozenset({"archive_logs", "fla_cv_archive"})
-_SLO_MV_AUX_TABLES = frozenset({"slo_burn_5m", "slo_burn_hourly"})
+_SLO_MV_INTERVALS = {"slo_burn_5m": "5 MINUTE", "slo_burn_hourly": "1 HOUR"}
+_SLO_MV_AUX_TABLES = frozenset(_SLO_MV_INTERVALS)
 _ALL_AUX_TABLES = _ARCHIVE_AUX_TABLES | _SLO_MV_AUX_TABLES
 _SAFE_ARCHIVE_STEM_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _ARCHIVE_MAX_MANIFESTS = 100
@@ -7227,7 +7228,7 @@ def query_endpoint(
     max_rows = max(1, min(int(req.max_rows), MAX_QUERY_ROWS))
     svc_table = _safe_table(service.service_id)
     _archive_view_tables = frozenset({"archive_logs", "fla_cv_archive"})
-    _slo_mv_tables = frozenset({"slo_burn_5m", "slo_burn_hourly"})
+    _slo_mv_tables = _SLO_MV_AUX_TABLES
     allowed_tables = frozenset(
         {
             "logs",
@@ -7455,7 +7456,7 @@ def query_endpoint(
                 if mv_start is not None:
                     mv_clauses.append(f"window_start >= {_instant(mv_start)}")
                 if mv_end is not None:
-                    mv_clauses.append(f"window_start <= {_instant(mv_end)}")
+                    mv_clauses.append(f"window_start + INTERVAL {_SLO_MV_INTERVALS[mv_tbl]} <= {_instant(mv_end)}")
                 filter_entries.append(f"{_literal(mv_tbl)}: {_literal(' AND '.join(mv_clauses))}")
         if filter_entries:
             settings["additional_table_filters"] = "{" + ", ".join(filter_entries) + "}"

@@ -531,7 +531,62 @@ def test_slo_mv_tables_allowed_and_enforce_additional_table_filters():
     atf = captured["settings"]["additional_table_filters"]
     assert "slo_burn_5m" in atf
     assert r"service_id = \'svc123456789012345678\'" in atf
-    assert "window_start >=" in atf and "window_start <=" in atf
+    assert "window_start >=" in atf and "window_start + INTERVAL 5 MINUTE <=" in atf
+
+
+@pytest.mark.parametrize(
+    ("table", "duration"),
+    [("slo_burn_5m", "5 MINUTE"), ("slo_burn_hourly", "1 HOUR")],
+)
+def test_slo_console_end_scope_excludes_buckets_crossing_end(monkeypatch, table, duration):
+    captured = {}
+
+    class Client:
+        def execute(self, sql, params=None, settings=None, rewrite_cf=True):
+            if "FROM system.one" in sql:
+                return [{"n": 0}]
+            captured.update(settings)
+            return []
+
+    monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
+    service = SimpleNamespace(service_id="svc", client=Client())
+    query_endpoint(
+        service,
+        QueryRequest(sql=f"SELECT * FROM {table}"),
+        "2026-12-01T10:02:30Z",
+        "2026-12-01T11:02:30.123456Z",
+        mask_ips=True,
+    )
+
+    scope = captured["additional_table_filters"]
+    assert r"service_id = \'svc\'" in scope
+    assert "window_start >= " in scope
+    assert f"window_start + INTERVAL {duration} <= " in scope
+    assert r"2026-12-01 11:02:30.123456" in scope
+
+
+def test_slo_console_unbounded_query_keeps_each_table_unbounded(monkeypatch):
+    captured = {}
+
+    class Client:
+        def execute(self, sql, params=None, settings=None, rewrite_cf=True):
+            if "FROM system.one" in sql:
+                return [{"n": 0}]
+            captured.update(settings)
+            return []
+
+    monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
+    query_endpoint(
+        SimpleNamespace(service_id="svc", client=Client()),
+        QueryRequest(sql="SELECT * FROM slo_burn_5m a JOIN slo_burn_hourly b ON a.window_start = b.window_start"),
+        None,
+        None,
+        mask_ips=False,
+    )
+    scope = captured["additional_table_filters"]
+    assert "slo_burn_5m" in scope and "slo_burn_hourly" in scope
+    assert scope.count(r"service_id = \'svc\'") == 2
+    assert "window_start" not in scope
 
 
 def test_slo_burn_alert_cooldown_and_unconditional_payload():
@@ -579,7 +634,8 @@ def test_slo_alert_model_validation():
         Alert(service_id="svc-1", name="Bad", alert_type="slo_burn", config={"slo_objective": 0.99, "min_requests": 0})
 
 
-def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(monkeypatch):
+@pytest.mark.parametrize("role", ["analyst_masked", "analyst"])
+def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(monkeypatch, role):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -592,6 +648,7 @@ def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(
             if "FROM system.one" in sql:
                 return [{"n": 0}]
             captured["sql"] = sql
+            captured["settings"] = settings
             return [{"window_start": "2026-12-01T00:00:00Z", "total_requests": 10, "error_requests": 1}]
 
     hs_service = SimpleNamespace(service_id="svc123", client=_FakeClient())
@@ -602,11 +659,11 @@ def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(
     async def _inject_ctx(request, call_next):
         request.state.analyst_session = SimpleNamespace(
             session_id="sess-1",
-            role="analyst_masked",
+            role=role,
             service_ids=["svc123"],
-            pii_policy={"mask_ips": True},
-            query_start_time=None,
-            query_end_time=None,
+            pii_policy={"mask_ips": role == "analyst_masked"},
+            query_start_time="2026-12-01T00:00:00Z",
+            query_end_time="2026-12-01T00:07:00Z",
             query_window_hours=None,
         )
         return await call_next(request)
@@ -638,10 +695,17 @@ def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(
 
     c = TestClient(app)
     r = c.post(
-        "/api/query?service=svc123", json={"sql": "SELECT window_start, total_requests FROM slo_burn_5m LIMIT 5"}
+        "/api/query?service=svc123",
+        json={
+            "sql": "SELECT window_start, total_requests FROM slo_burn_5m LIMIT 5",
+            "end_time": "2026-12-01T01:00:00Z",
+        },
     )
     assert r.status_code == 200, r.text
     assert r.json()["row_count"] == 1
+    scope = captured["settings"]["additional_table_filters"]
+    assert "window_start + INTERVAL 5 MINUTE <=" in scope
+    assert "2026-12-01 00:07:00.000000" in scope
 
 
 def test_presets_and_schema_include_high_scale_auxiliary_tables(monkeypatch):
