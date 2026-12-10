@@ -105,7 +105,7 @@ dependencies = [
     "prometheus-client>=0.26.0",
     "zstandard>=0.23.0",
     "pytricia>=1.0.2",
-    "orjson>=3.10.0",
+    "pydantic-core>=2.23",
 ]
 
 [dependency-groups]

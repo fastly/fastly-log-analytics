@@ -2011,3 +2011,42 @@ def test_zstd_discovery_conversion_and_quarantine_end_to_end(tmp_path):
     assert q_res["corrupt_containers"] == 1
     assert capture_bad.call_args.args == (service_id, "request", object_key, bad_bytes)
     assert capture_bad.call_args.kwargs["error_category"] == "corrupt_container"
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        '{"timestamp": NaN, "status": 200, "url": "/nan"}',
+        '{"timestamp": "\\ud800", "status": 200, "url": "/lone-surrogate"}',
+    ],
+    ids=["nan", "lone_surrogate"],
+)
+def test_gzip_scan_fallback_rejects_non_strict_json_as_malformed(
+    fos_source, in_memory_duckdb, monkeypatch, tmp_path, bad_line
+):
+    log_dir = tmp_path / "mock_logs"
+    corrupt_key = "raw/request/2026-05-18/13/2026-05-18T13-00-00.s.gz"
+    (log_dir / corrupt_key).parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(log_dir / corrupt_key, "wt") as f:
+        f.write(json.dumps({"timestamp": "2026-05-18T13:01:00Z", "status": 200, "url": "/clean"}) + "\n")
+        f.write(json.dumps({"status": 200, "url": "/no-timestamp"}) + "\n")
+        f.write(bad_line + "\n")
+
+    monkeypatch.setattr(my_duckdb, "_configure_fos", lambda *a: None)
+    monkeypatch.setattr(my_duckdb, "get_memory_connection", lambda src: in_memory_duckdb)
+    monkeypatch.setattr(my_duckdb, "INGEST_CHUNK_SIZE", 50)
+    monkeypatch.setattr("time.sleep", lambda *a: None)
+    _install_mock_fos(monkeypatch, log_dir, keys=[corrupt_key])
+
+    real_execute = my_duckdb._execute_query_with_retry
+    monkeypatch.setattr(
+        "backend.core.ingest._execute_query_with_retry",
+        lambda con, q, **kw: (
+            (_ for _ in ()).throw(Exception("IO Error"))
+            if "read_csv" in q and "column0" in q
+            else real_execute(con, q, **kw)
+        ),
+    )
+    done = next(e for e in _drain(ingest(source={**fos_source})) if e["type"] == "done")
+    assert done["rows_inserted"] == 1
+    assert done["outcome_counters"]["malformed_records"] == 2

@@ -1069,3 +1069,29 @@ def test_main_reads_rotated_segment_and_purge_removes_both(tmp_path, capsys):
     assert awv.main(["--input", str(active), "--min-samples", "1", "--purge"]) == 0
     out = capsys.readouterr()
     assert "/old" in out.out and "/new" in out.out and not active.exists() and not rotated.exists()
+
+
+_BANNED_PACKAGES = {"orjson": "CDTOOL-1949: unpatched critical vulnerabilities, no fixed release"}
+
+
+@pytest.mark.parametrize("package", sorted(_BANNED_PACKAGES))
+def test_banned_package_is_not_imported_or_locked(package):
+    offenders = []
+    for root in ("backend", "scripts", "observability", "compute"):
+        for path in (_REPO_ROOT / root).rglob("*.py") if (_REPO_ROOT / root).is_dir() else ():
+            if ".venv" in path.parts or "node_modules" in path.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                names = (
+                    [a.name for a in node.names]
+                    if isinstance(node, ast.Import)
+                    else [node.module or ""]
+                    if isinstance(node, ast.ImportFrom)
+                    else []
+                )
+                if any(n == package or n.startswith(f"{package}.") for n in names):
+                    offenders.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno}")
+    assert offenders == [], f"{package} is banned ({_BANNED_PACKAGES[package]}): {offenders}"
+    lock = (_REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert f'name = "{package}"' not in lock, f"{package} is still in uv.lock ({_BANNED_PACKAGES[package]})"

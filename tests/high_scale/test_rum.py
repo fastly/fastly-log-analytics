@@ -3015,3 +3015,34 @@ def test_rum_beacon_health_enforces_15m_recency_and_counts_error_only_beacons() 
     assert "rum_vitals_facts" in facts_sql and "rum_error_facts" in facts_sql
     assert "domain='rum_vitals'" in facts_sql and "domain='rum_errors'" in facts_sql
     assert facts_params["cutoff"] == expected_cutoff
+
+
+def test_parse_rum_beacon_file_rejects_non_strict_json_lines(tmp_path):
+    f = tmp_path / "strict.json.gz"
+    _write_gz(
+        f,
+        [
+            VITALS_LINE,
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "rum_metric_value": NaN}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "rum_metric_value": -Infinity}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "\\ud800", "rum_metric_value": "1"}',
+            '{"timestamp": "2026-08-27T11:00:00Z", "rum_metric_name": "LCP", "x": ' + "[" * 5000 + "]" * 5000 + "}",
+        ],
+    )
+    vitals, errors, corrupt = _parse_rum_beacon_file(str(f), PARSE_SVC)
+    assert len(vitals) == 1 and errors == []
+    assert [reason for _, reason in corrupt] == ["invalid_json"] * 4
+
+
+def test_parse_rum_line_ignores_non_strict_rum_body():
+    from backend.core.rum_ingest import _parse_rum_line
+
+    body = '{"measurements": [{"type": "web-vitals", "values": {"lcp": 9999, "cls": NaN}}]}'
+    log_data = {
+        "timestamp": "2026-08-27T11:00:00Z",
+        "rum_body": body,
+        "rum_metric_name": "LCP",
+        "rum_metric_value": "1200",
+    }
+    vitals, _ = _parse_rum_line(log_data, PARSE_SVC)
+    assert [(row["metric_name"], row["metric_value"]) for row in vitals] == [("LCP", 1200.0)]
