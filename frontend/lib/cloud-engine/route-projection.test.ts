@@ -5,6 +5,7 @@ vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => ({ has: () => true }) as unknown as Set<string>,
 }));
 import { ALL_TABLE_FIELDS, createNodeBackend, FIELD_DUCKDB_TYPES, type DuckDBReadContext } from "./dashboard/duckdb";
+import { RETRANS_COUNTER_COLUMN } from "./dashboard/duckdb-bindings";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns, handleAssetsRequest } from "./assets";
 import { handleOriginRequest, originScanColumns } from "./origin";
 import { handlePerformanceRequest, performanceScanColumns } from "./performance";
@@ -103,7 +104,8 @@ describe("Cloud route column projections", () => {
   } as unknown as DuckDBReadContext;
   const view = (columns: readonly string[], nullFill = false) =>
     backend.query(`CREATE OR REPLACE VIEW requests AS SELECT ${(nullFill ? all : columns).map((c) => columns.includes(c)
-      ? `"${c}"` : `NULL::${{ ts_ms: "BIGINT", timestamp: "TIMESTAMPTZ" }[c] ?? FIELD_DUCKDB_TYPES[c] ?? SCORING_OPTIONAL_COLUMNS[c] ?? "VARCHAR"} AS "${c}"`).join(", ")} FROM source`);
+      ? `"${c}"` : `NULL::${{ ts_ms: "BIGINT", timestamp: "TIMESTAMPTZ" }[c] ?? FIELD_DUCKDB_TYPES[c] ?? SCORING_OPTIONAL_COLUMNS[c] ?? "VARCHAR"} AS "${c}"`).join(", ")},
+      NULL::BIGINT AS "${RETRANS_COUNTER_COLUMN}" FROM source`);
   const all = ["ts_ms", "timestamp", ...FIELDS];
 
   beforeAll(async () => {

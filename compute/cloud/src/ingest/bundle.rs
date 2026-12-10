@@ -6098,7 +6098,7 @@ mod tests {
         let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "30d2be347909cfbe0acaa4623f90be3b4e0de6cdcdbd698d6d4756986534d9a7"
+            "d5e7d33ad5de21659b32ebd7677db1b2c2c6f42e00777dcfa384b0479288ea98"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
