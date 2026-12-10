@@ -681,7 +681,7 @@ describe("networkFromRollup", () => {
     expect(byCity.get("BadMetro")).toBeNull();
   });
 
-  it("populates retrans_rate_pct and normalizes protocol_distribution in transportFromRollup plus leaderboard trend", async () => {
+  it("keeps historical retransmission coverage unknown while normalizing protocols and leaderboard trends", async () => {
     const rttHist = new Histogram();
     rttHist.min = 20_000;
     rttHist.max = 20_000;
@@ -707,7 +707,7 @@ describe("networkFromRollup", () => {
     const decoded = await decodeRollup(summaryBuf, 300_000);
     const rollupRes: RollupResult = { rollup: decoded!, dataFromMs: T0, dataThroughMs: T0 + 300_000 };
     const tr = transportFromRollup(rollupRes)! as { retrans_rate_pct?: number; protocol_distribution: { protocol: string; requests: number; share_pct: number }[] };
-    expect(tr.retrans_rate_pct).toBe(2);
+    expect(tr.retrans_rate_pct).toBeNull();
     expect(tr.protocol_distribution).toEqual([{ protocol: "HTTP/1.1", requests: 100, share_pct: 100 }]);
     const nh = networkHealthFromRollup(rollupRes, { bucket_seconds: 300 })! as { leaderboard: { health_score_1h_ago: unknown; trend?: string }[] };
     expect(nh.leaderboard[0].health_score_1h_ago).toEqual(expect.any(Number));

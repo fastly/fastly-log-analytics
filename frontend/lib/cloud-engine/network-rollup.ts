@@ -1,3 +1,4 @@
+import { UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
 import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
 import { queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
 import {
@@ -643,13 +644,17 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
   };
   const p50 = rtt(0.5);
   const lowerBound = result.rollup.truncated.has("transport/proto") ? ["protocol_distribution"] : [];
-  const dimsCountry = result.rollup.dims.get("country") ?? result.rollup.dims.get("asn");
-  const retransCount = Math.max(agg?.retrans ?? 0, dimsCountry ? sumAggs(dimsCountry.values()).retrans : 0);
+  const connections = rollupGroup(result.rollup, "transport", "connection");
+  const tcp = connections?.get("tcp");
+  const knownConnections = (tcp?.requests ?? 0) + (connections?.get("quic")?.requests ?? 0);
+  const retransCovered = !result.rollup.truncated.has("transport/connection")
+    && result.rollup.present?.has(UNSAMPLED_SOURCE_COVERAGE)
+    && knownConnections === total && tcp != null && tcp.requests > 0 && tcp.count === tcp.requests;
   const transportFields = ["tcp_rtt", "retrans", "ploss", "delivery_rate"] as const;
   const missingFields = Array.isArray(activeLogFieldIds)
     ? (() => {
         const enabled = new Set(activeLogFieldIds);
-        return transportFields.filter((f) => !enabled.has(f));
+        return [...transportFields, "transport"].filter((f) => !enabled.has(f));
       })()
     : (p50 == null ? ["tcp_rtt"] : []);
   return {
@@ -659,11 +664,11 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
     tcp_rtt_p90_ms: rtt(0.9),
     tcp_rtt_p95_ms: rtt(0.95),
     tcp_rtt_p99_ms: rtt(0.99),
-    retrans_rate_pct: total > 0 ? roundTo((retransCount * 100) / total, 2) : null,
+    retrans_rate_pct: retransCovered ? roundTo((tcp.retrans * 100) / tcp.requests, 2) : null,
     packet_loss_pct: agg?.plossCount ? (agg.plossSum / agg.plossCount) * 100 : null,
     delivery_rate_mbps: agg?.deliveryCount ? ((agg.deliverySum / agg.deliveryCount) * 8) / 1_000_000 : null,
     has_transport_data: Array.isArray(activeLogFieldIds)
-      ? missingFields.length < transportFields.length
+      ? transportFields.some((field) => !missingFields.includes(field))
       : total > 0,
     missing_fields: missingFields,
     protocol_distribution: normalizeProtocolDistribution(
@@ -713,15 +718,16 @@ export function networkRollupEligible(path: string, params: NetworkQueryParams):
  * the row groups that hold them.
  */
 export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals"],
+  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals", "ins_source"],
   columns: [
-    "label", "requests", "status_5xx", "cache_hits", "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
+    "label", "requests", "count", "status_5xx", "cache_hits", "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
     "ploss_count", "cwnd_sum", "cwnd_count", "rttvar_sum", "rttvar_count", "retrans_count", "lat_sum", "lon_sum",
     "geo_count", "delivery_rate_sum", "delivery_rate_count", "throughput_sum", "throughput_count", "ttfb_sum",
     "sample_key", "rtt_hist", "ttfb_hist",
   ],
   only: {
     label: ["dims", "series5", "quality"],
+    count: ["transport"],
     status_5xx: ["dims", "series5", "transport"],
     cache_hits: ["dims"],
     resp_bytes_sum: ["dims", "transport"],
@@ -748,7 +754,7 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
     dims: ["country", "asn", "metro", "city", "pop", "proto"],
     series5: ["overall", "asn", "city"],
     quality: ["overall", "region", "asn"],
-    transport: ["overall", "proto"],
+    transport: ["overall", "proto", "connection"],
   },
   wholeBelowBytes: 64 * 1024,
 });

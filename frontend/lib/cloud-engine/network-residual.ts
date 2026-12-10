@@ -1,6 +1,7 @@
 import { parquetMetadata } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
+import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2, UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
 import {
   type Rollup,
   type RollupAgg,
@@ -34,10 +35,14 @@ const PRESENT = [
   "quality/region",
   "transport/overall",
   "transport/proto",
+  "transport/connection",
   "shield_routes/route",
 ] as const;
 
-const KEYS = new Set<string>([...PRESENT, "sample"]);
+const RETRANS_SOURCE = new Set(["retrans"]);
+const MAX_RETRANS_COUNTER_TEXT = "9223372036854775807";
+const MAX_RETRANS_COUNTER = BigInt(MAX_RETRANS_COUNTER_TEXT);
+const KEYS = new Set<string>([...PRESENT, "sample", UNSAMPLED_SOURCE_COVERAGE]);
 
 const COLUMNS = [
   "timestamp",
@@ -57,6 +62,8 @@ const COLUMNS = [
   "pop",
   "proto",
   "protocol",
+  "transport",
+  "sample_prob",
   "rtt",
   "tcp_rtt",
   "client_rtt_us",
@@ -68,6 +75,7 @@ const COLUMNS = [
   "rttvar",
   "client_tcpi_rttvar",
   "retrans",
+  "_fla_source_fields_v1",
   "client_tcpi_total_retrans",
   "delivery_rate",
   "client_tcpi_delivery_rate",
@@ -89,6 +97,21 @@ const NON_EMPTY_STRING_POLICY = { empty: "reject" } as const;
 
 function nonEmptyStr(v: unknown): string | null {
   return toStringValue(v, NON_EMPTY_STRING_POLICY);
+}
+
+function counter(value: unknown): number | null {
+  if (typeof value === "string") {
+    const text = value.replace(/^ +| +$/g, "");
+    if (!/^[0-9]+([.]0+)?$/.test(text)) return null;
+    const whole = text.split(".", 1)[0].replace(/^0+/, "") || "0";
+    if (whole.length > MAX_RETRANS_COUNTER_TEXT.length
+        || (whole.length === MAX_RETRANS_COUNTER_TEXT.length && whole > MAX_RETRANS_COUNTER_TEXT)) return null;
+    return Number(whole);
+  }
+  if (typeof value === "bigint") {
+    return value >= 0 && value <= MAX_RETRANS_COUNTER ? Number(value) : null;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function isTsHit(cache: string | null): boolean {
@@ -167,7 +190,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v1",
+  id: "network-residual-v7",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -183,6 +206,9 @@ export const NETWORK_RESIDUAL: RollupResidual = {
     const qualityRegion = new Map<string, RollupAgg>();
     const transportOverall = new Map<string, RollupAgg>();
     const transportProto = new Map<string, RollupAgg>();
+    const transportConnection = new Map<string, RollupAgg>();
+    let unsampled = true;
+    const samplingMarkers = new Map<unknown, boolean | null>();
     const shieldRoutes = new Map<string, RollupAgg>();
     let samples: RollupSample[] = [];
 
@@ -213,6 +239,8 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const clientAsNameCol = columns.get("client_as_name") ?? empty;
         const popCol = columns.get("pop") ?? empty;
         const protoCol = columns.get("proto") ?? empty;
+        const connectionCol = columns.get("transport") ?? empty;
+        const probabilityCol = columns.get("sample_prob") ?? empty;
         const protocolCol = columns.get("protocol") ?? empty;
         const rttCol = columns.get("rtt") ?? empty;
         const tcpRttCol = columns.get("tcp_rtt") ?? empty;
@@ -225,6 +253,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const rttvarCol = columns.get("rttvar") ?? empty;
         const clientRttvarCol = columns.get("client_tcpi_rttvar") ?? empty;
         const retransCol = columns.get("retrans") ?? empty;
+        const sourceMarkers = columns.get("_fla_source_fields_v1") ?? empty;
         const clientRetransCol = columns.get("client_tcpi_total_retrans") ?? empty;
         const deliveryCol = columns.get("delivery_rate") ?? empty;
         const clientDeliveryCol = columns.get("client_tcpi_delivery_rate") ?? empty;
@@ -282,8 +311,29 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const cwnd = toFiniteNumber(cwndCol[i]) ?? toFiniteNumber(clientCwndCol[i]);
           const rttvar = toFiniteNumber(rttvarCol[i]) ?? toFiniteNumber(clientRttvarCol[i]);
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
+          const canonicalRetrans = counter(retransCol[i]);
           const retransVal = toFiniteNumber(retransCol[i]) ?? toFiniteNumber(clientRetransCol[i]);
+          const capturedRetrans = kinds.get("retrans") === "f" ? null : canonicalRetrans;
           const retrans = retransVal !== null && retransVal > 0;
+          if (unsampled) {
+            const marker = sourceMarkers[i];
+            let enabled = samplingMarkers.get(marker);
+            if (enabled === undefined) {
+              enabled = sourceMarkerCompleteProbabilityV2(marker);
+              if (samplingMarkers.size < 128) samplingMarkers.set(marker, enabled);
+            }
+            unsampled = enabled != null
+              && (!kinds.has("sample_prob") || kinds.get("sample_prob") === "f")
+              && (enabled ? probabilityCol[i] === 1 : probabilityCol[i] == null);
+          }
+          const connection = connectionCol[i] === "tcp" || connectionCol[i] === "quic" ? String(connectionCol[i]) : "Unknown";
+          const connectionAgg = getOrCreateAgg(transportConnection, connection);
+          connectionAgg.requests += 1;
+          if (connection === "tcp" && capturedRetrans !== null
+              && sourceFieldsFromMarker(sourceMarkers[i], RETRANS_SOURCE).has("retrans")) {
+            connectionAgg.count += 1;
+            if (capturedRetrans > 0) connectionAgg.retrans += 1;
+          }
           const deliveryRate = toFiniteNumber(deliveryCol[i]) ?? toFiniteNumber(clientDeliveryCol[i]);
           const lat = toFiniteNumber(latCol[i]);
           const lon = toFiniteNumber(lonCol[i]);
@@ -360,6 +410,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
             getOrCreateAgg(transportProto, transportProtoKey),
           ]) {
             tAgg.requests += 1;
+            if (retransVal !== null) tAgg.count += 1;
             tAgg.respBytes += bodyInt;
             if (transportRtt !== null) (tAgg.hists.rtt ??= new Histogram()).add(Math.round(transportRtt));
             if (ploss !== null) { tAgg.plossSum += ploss; tAgg.plossCount += 1; }
@@ -442,11 +493,12 @@ export const NETWORK_RESIDUAL: RollupResidual = {
               new Map([
                 ["overall", transportOverall],
                 ["proto", transportProto],
+                ["connection", transportConnection],
               ]),
             ],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set(PRESENT),
+          present: new Set([...PRESENT, ...(unsampled ? [UNSAMPLED_SOURCE_COVERAGE] : [])]),
           samples: trimSamples(samples),
         };
       },

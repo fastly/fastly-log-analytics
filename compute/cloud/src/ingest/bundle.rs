@@ -811,6 +811,7 @@ const BIN_COLS: &[(C, Op)] = &[(C::Requests, Sum)];
 
 const TRANSPORT_COLS: &[(C, Op)] = &[
     (C::Requests, Sum),
+    (C::Count, Sum),
     (C::RespBytesSum, Sum),
     (C::PlossSum, Sum),
     (C::PlossCount, Sum),

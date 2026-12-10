@@ -29,6 +29,28 @@ export class SourceCoverageError extends Error {
   }
 }
 
+export const UNSAMPLED_SOURCE_COVERAGE = "ins_source/!sampling:unsampled_v2";
+
+const unsampledBitmapPattern = Array.from({ length: 64 }, (_, position) => {
+  const mask = (allowedBits[Math.floor(position / 2)] >> (position % 2 ? 0 : 4)) & 15;
+  const reservedPosition = Math.floor(SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT / 8) * 2;
+  const digits = [..."0123456789abcdef"].filter((_, digit) =>
+    (digit & ~mask) === 0 && (position !== reservedPosition || (digit & 8) !== 0)).join("");
+  return `[${digits}]`;
+}).join("");
+
+export function unsampledCoverageSql(columns: ReadonlySet<string>): string {
+  if (!columns.has("_fla_source_fields_v1") || hasReservedSlotCollision) return "(FALSE)";
+  const probability = columns.has("sample_prob") ? '"sample_prob"' : "NULL::DOUBLE";
+  return `COALESCE((
+    regexp_full_match("_fla_source_fields_v1", '([0-9a-fA-F]{2})*:((!?[a-z0-9_]+)(,!?[a-z0-9_]+)*)?')
+    AND length(split_part("_fla_source_fields_v1", ':', 2)) <= 3200
+    AND regexp_full_match(lower(split_part("_fla_source_fields_v1", ':', 1)), '${unsampledBitmapPattern}')
+    AND CASE WHEN ${sourceFieldCoverageSql(columns, "sample_prob")}
+      THEN ${probability} = 1 ELSE ${probability} IS NULL END
+  ), FALSE)`;
+}
+
 export function sourceFieldsFromMarker(marker: unknown, fields: ReadonlySet<string>): Set<string> {
   const match = typeof marker === "string" ? /^((?:[0-9a-fA-F]{2})*):((?:!?[a-z0-9_]+(?:,!?[a-z0-9_]+)*)?)$/.exec(marker) : null;
   const custom = new Set(match?.[2].split(",").filter((field) => field && !field.startsWith("!")) ?? []);
@@ -60,9 +82,14 @@ export function legacyFieldHasValueEvidence(field: string): boolean {
 }
 
 export function statusCoverageSql(columns: ReadonlySet<string>): string {
-  const legacy = columns.has("status") ? '"status" IS NOT NULL' : "FALSE";
+  return sourceFieldCoverageSql(columns, "status");
+}
+
+export function sourceFieldCoverageSql(columns: ReadonlySet<string>, field: string): string {
+  const legacy = field === "status" && columns.has("status") ? '"status" IS NOT NULL' : "FALSE";
   if (!columns.has("_fla_source_fields_v1")) return `(${legacy})`;
-  const slot = GENERATED_CLOUD_WIRE_SLOTS.status;
+  const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
+  if (slot === undefined) return "(FALSE)";
   const bit = slot % 8;
   const position = Math.floor(slot / 8) * 2 + (bit < 4 ? 2 : 1);
   const mask = 1 << (bit % 4);

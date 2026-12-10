@@ -25,6 +25,7 @@ import {
   queryNetworkHealth,
 } from "./network";
 import { POP_COORDINATES } from "./origin";
+import { RETRANS_COUNTER_COLUMN } from "./dashboard/duckdb-bindings";
 import { resetAsnNamesForTest, setAsnNamesForTest } from "./asn-names";
 
 describe("Feature F21 — Network cloud-engine", () => {
@@ -190,7 +191,8 @@ describe("Feature F21 — Network cloud-engine", () => {
     try {
       const physical = NETWORK_SCAN_COLUMNS.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
-        ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
+        NULL::BIGINT AS "${RETRANS_COUNTER_COLUMN}",
+        ${physical.map((column) => `NULL::${column === "_fla_source_fields_v1" ? "VARCHAR" : FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
         FROM (VALUES (1700000100000::BIGINT), (1700000100001::BIGINT)) rows(ts_ms)`);
       await backend.query(`UPDATE requests SET edge = ts_ms = 1700000100000, rid = 'r' || ts_ms::VARCHAR,
         prid = CASE WHEN ts_ms = 1700000100001 THEN 'r1700000100000' END, pop = 'IAD', ttfb = 0.1, country = 'US',
@@ -550,7 +552,7 @@ describe("Feature F21 — Network cloud-engine", () => {
     }
   });
 
-  it("normalizes short protocol strings, populates retrans_rate_pct, numeric bandwidth_bytes, 1% worst floor, and leaderboard trend", async () => {
+  it("normalizes protocols, keeps historical retransmissions unknown, and preserves bandwidth, worst floor, and trend", async () => {
     expect([
       normalizeProtocolBucket("1.1"),
       normalizeProtocolBucket("1.0"),
@@ -587,7 +589,7 @@ describe("Feature F21 — Network cloud-engine", () => {
       const bundle = await queryNetworkBundle({ engine, bucket_seconds: 3600 });
       const tr = bundle.transport as Record<string, unknown>;
       expect(typeof tr.bandwidth_bytes).toBe("number");
-      expect(tr.retrans_rate_pct).toBeCloseTo((2 * 100) / 105, 1);
+      expect(tr.retrans_rate_pct).toBeNull();
       const protoMap = Object.fromEntries(
         bundle.transport.protocol_distribution.map((p: { protocol: string; requests: number }) => [p.protocol, p.requests]),
       );
@@ -702,7 +704,7 @@ describe("Feature F21 — Network cloud-engine", () => {
       expect(bundle.network_quality.scatter).toEqual([
         { rtt_ms: 10, ttfb_ms: 12.34, cache: "UNKNOWN" },
       ]);
-      expect(bundle.transport.missing_fields).toEqual(["retrans", "delivery_rate"]);
+      expect(bundle.transport.missing_fields).toEqual(["retrans", "delivery_rate", "transport"]);
 
       const spy = vi.spyOn(engine, "executeSql");
       const qualityParts = await handleNetworkRequest("/api/network-quality", {
