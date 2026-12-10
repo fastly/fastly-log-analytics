@@ -162,7 +162,15 @@ An extension should describe, as applicable:
   data, invalid records, retention, retries, schema changes and unfinished
   backfills can affect coverage. Surface gaps and approximation to consumers;
   use a semantically valid bounded fallback when available, otherwise report
-  unsupported or unavailable rather than a misleading answer.
+  unsupported or unavailable rather than a misleading answer. Capture proof
+  is separate from evidence that every contributor computed a supported,
+  semantically compatible recipe for the declared population, including
+  genuine zero contributions. Bind that evidence to recipe and contributor
+  identities. Preserve or explicitly invalidate derivation
+  evidence through compaction, partial/resume, publication and serving.
+  Current catalog membership, coarse format versions or source markers alone
+  cannot certify already-compacted legacy data; absent a tested compatibility
+  proof or bounded recomputation, its derivation coverage remains unknown.
 - **Lifecycle and safety:** define validation, provenance, migration,
   deprecation, retention and, where feasible, replay/backfill from retained
   inputs. Historical recovery cannot recreate values never captured or already
@@ -184,7 +192,10 @@ An extension should describe, as applicable:
   Verify with shared fixtures that compare exact results exactly and
   approximate results against their declared error or bounds, plus
   edition-specific tests for missing fields, partial windows, sampling,
-  retries, late arrivals, authorization and resource limits.
+  retries, late arrivals, authorization and resource limits. Acceptance
+  fixtures must exercise mixed old/new producers and compactors in both
+  directions, including previously compacted inputs and partial/resume, and
+  distinguish valid zero from missing or unsupported derivation evidence.
 
 Enabling a log field makes future capture possible; it does not prove that the
 producer emitted usable values, establish past coverage, or create every
