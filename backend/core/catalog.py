@@ -108,6 +108,10 @@ class _CatalogList(list[dict[str, Any]]):
         return default
 
 
+class _CustomFieldRef(str):
+    """An intentional service-defined custom-field prerequisite."""
+
+
 # fmt: off
 
 CONN_SPEED_ENCODE: dict[str, str] = {
@@ -274,6 +278,9 @@ def _v(
     prereq_message: str | None = None,
     filter_label: str | None = None,
 ) -> _CatalogEntry:
+    for key, fields in (("required_fields", required_fields), ("required_any_fields", required_any_fields)):
+        if fields is not None and not isinstance(fields, (list, tuple)):
+            raise ValueError(f"{id}: {key} must be a list or tuple of field references")
     return _f(
         id,
         "VIRTUAL",
@@ -405,7 +412,7 @@ LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
     _m("req_size", "Request Size", "Median total request size (headers + body).", "bytes", "DOUBLE", unit="B"),
     _m("ttfb_ms", "TTFB", "Median time to first byte (milliseconds).", "number", "DOUBLE", unit="ms"),
     _v("_bot_name", "Fastly Bots", "Virtual field derived from User-Agent and IP to identify known bots.", materialized_cf="LowCardinality(String)", dashboard_category="security", required_fields=("ua",), requires_capability="fastly_bots_available", prereq_message="Requires User-Agent field to be enabled in Fastly logging.", filter_label="Bot"),
-    _v("_ngwaf_bot_name", "NGWAF Verified Bots", "Virtual field enriched with NGWAF bot signal data.", dashboard_category="security", required_any_fields=("waf_sig", "ngwaf_action", "waf_req_id"), requires_capability="ngwaf_configured", prereq_message="Requires NGWAF fields to be enabled in Fastly logging.", filter_label="Fastly Verified Bot"),
+    _v("_ngwaf_bot_name", "NGWAF Verified Bots", "Virtual field enriched with NGWAF bot signal data.", dashboard_category="security", required_any_fields=("waf_sig", _CustomFieldRef("ngwaf_action"), "waf_req_id"), requires_capability="ngwaf_configured", prereq_message="Requires NGWAF fields to be enabled in Fastly logging.", filter_label="Fastly Verified Bot"),
     _v("waf_sig_ind", "NGWAF Signals", "Individual NGWAF signals extracted from the waf_sig list.", hs_dimension_col=True, cloud_summary=True, dashboard_category="security", csv_source_field="waf_sig", required_fields=("waf_sig",), requires_capability="ngwaf_configured", prereq_message="Requires NGWAF fields to be enabled in Fastly logging."),
     _v('edge_score_reason_ind', 'Score Reasons', "Individual scoring reasons extracted from the comma-separated edge_score_reason field (e.g. 'cookie-missing', 'impossibly-fast', 'robotic-consistency', 'rare-transition'). Lets the dashboard show top-N reason breakdowns and filter by a single reason even when one request triggers multiple.", dashboard_category="security", csv_source_field="edge_score_reason", required_fields=("edge_score_reason",)),
     _f('_source_file', 'INTERNAL', 'Source File', 'Original raw log file in Fastly Object Storage.', None, 'VARCHAR', 60),
@@ -1096,7 +1103,7 @@ def get_int_card_field_ids() -> frozenset[str]:
     )
 
 
-def _validate_virtual_csv_sources() -> None:
+def _virtual_source_fields() -> dict[str, dict[str, Any]]:
     sources = {
         str(entry["id"]): entry
         for entry in LOG_FIELD_CATALOG
@@ -1105,6 +1112,11 @@ def _validate_virtual_csv_sources() -> None:
     sources.update(
         (str(entry["name"]), entry) for entry in get_system_feature_custom_fields() if entry.get("vcl_log_expression")
     )
+    return sources
+
+
+def _validate_virtual_csv_sources() -> None:
+    sources = _virtual_source_fields()
     virtual_ids = {str(entry["id"]) for entry in LOG_FIELD_CATALOG if entry.get("group") == "VIRTUAL"}
     for entry in LOG_FIELD_CATALOG:
         if "csv_source_field" not in entry:
@@ -1131,10 +1143,22 @@ def get_virtual_csv_columns() -> dict[str, str]:
 
 def get_virtual_field_prereqs() -> dict[str, dict[str, Any]]:
     """Return prerequisite field activation rules and metadata for ``VIRTUAL`` catalog cards."""
+    catalog_ids = {str(entry["id"]) for entry in LOG_FIELD_CATALOG}
+    logged = _virtual_source_fields()
     out: dict[str, dict[str, Any]] = {}
     for entry in LOG_FIELD_CATALOG:
         if entry.get("group") != "VIRTUAL":
             continue
+        for key in ("required_by", "required_any_fields"):
+            fields = entry.get(key, [])
+            if not isinstance(fields, (list, tuple)):
+                raise ValueError(f"{entry['id']}: {key} must be a list or tuple of field references")
+            for field in fields:
+                if isinstance(field, _CustomFieldRef):
+                    if field in catalog_ids or validate_custom_field_entry({"name": field}, []):
+                        raise ValueError(f"{entry['id']}: invalid custom-field prerequisite {field!r}")
+                elif not isinstance(field, str) or field not in logged:
+                    raise ValueError(f"{entry['id']}: unknown or non-logged prerequisite {field!r}")
         req = [str(x) for x in entry.get("required_by", [])]
         source = entry.get("csv_source_field")
         if isinstance(source, str) and source and source not in req:

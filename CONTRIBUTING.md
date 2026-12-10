@@ -76,6 +76,13 @@ or a request system custom field with a Cloud string column, not another
 virtual card. It also makes that field a current-settings prerequisite, not
 proof of historical capture or compatibility with every consumer.
 
+For other virtual card prerequisites, use logged catalog or request system
+field IDs. Wrap an intentional service-defined custom-field name in
+`_CustomFieldRef(...)` in `required_fields` or `required_any_fields`.
+Generation rejects unknown unwrapped IDs and invalid custom names. These
+requirements check current settings, not the meaning or historical coverage
+of a custom field.
+
 When changing a field, check its consumers as well as ingestion:
 
 | Consumer | Dependency checks to inspect |

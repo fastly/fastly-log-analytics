@@ -136,6 +136,79 @@ def test_virtual_csv_source_reaches_generated_widget_prerequisites(monkeypatch: 
     assert prereqs["waf_sig_ind"]["required_fields"] == ["waf_sig"]
 
 
+@pytest.mark.parametrize(
+    ("requirement", "name"),
+    [
+        ("required_fields", "ngwaf_actoin"),
+        ("required_any_fields", "ngwaf_actoin"),
+        ("required_fields", "_bot_name"),
+        ("required_any_fields", "ngwaf_configured"),
+        ("required_fields", "requests"),
+        ("required_any_fields", ""),
+    ],
+)
+def test_widget_prerequisites_reject_unknown_or_unloggable_refs(
+    monkeypatch: pytest.MonkeyPatch, requirement: str, name: str
+) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v("extension_probe", "Probe", "Probe.", **{requirement: (name,)})
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_probe"):
+        generator._render_ts()
+
+
+@pytest.mark.parametrize("requirement", ["required_fields", "required_any_fields"])
+def test_widget_prerequisite_lists_reject_strings(requirement: str) -> None:
+    with pytest.raises(ValueError, match="extension_probe"):
+        catalog._v("extension_probe", "Probe", "Probe.", **{requirement: ""})
+
+
+@pytest.mark.parametrize("requirement", ["required_by", "required_any_fields"])
+def test_generated_widget_prerequisites_reject_strings(monkeypatch: pytest.MonkeyPatch, requirement: str) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v("extension_probe", "Probe", "Probe.")
+    field[requirement] = ""
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_probe"):
+        generator._render_ts()
+
+
+def test_dynamic_widget_requirements_preserve_wire_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v(
+        "extension_probe",
+        "Probe",
+        "Probe.",
+        required_fields=("ua", catalog._CustomFieldRef("arbitrary_customer_field")),
+        required_any_fields=("waf_sig", catalog._CustomFieldRef("ngwaf_action")),
+    )
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    rendered = generator._render_ts()
+    prereqs, _ = json.JSONDecoder().raw_decode(
+        rendered.split(
+            "export const GENERATED_VIRTUAL_FIELD_PREREQS: Record<string, GeneratedVirtualFieldPrereqs> = ", 1
+        )[1]
+    )
+    assert prereqs["extension_probe"] == {
+        "required_fields": ["ua", "arbitrary_customer_field"],
+        "required_any_fields": ["waf_sig", "ngwaf_action"],
+    }
+    assert prereqs["_ngwaf_bot_name"]["required_any_fields"] == ["waf_sig", "ngwaf_action", "waf_req_id"]
+
+
+@pytest.mark.parametrize("name", ["", "not valid", "status", "edge_score_reason", "_bot_name"])
+def test_dynamic_widget_requirements_reject_invalid_custom_names(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v("extension_probe", "Probe", "Probe.", required_any_fields=(catalog._CustomFieldRef(name),))
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_probe"):
+        generator._render_ts()
+
+
 @pytest.mark.parametrize("source", ["missing_field", "extension_signals", "waf_sig_ind", ""])
 def test_virtual_csv_source_must_be_a_logged_field(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
     field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field=source)
