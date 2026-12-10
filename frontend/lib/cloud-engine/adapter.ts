@@ -43,6 +43,7 @@ import { TDigest } from "./dashboard/tdigest";
 import {
   build_insights_envelope,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
+  fingerprintInputForInsight,
   handleInsightAvailability,
   INSIGHT_DEFINITIONS,
   type CacheCollapseDetailRequest,
@@ -1946,6 +1947,18 @@ async function cloudInsightsRollup(
   }
 }
 
+function needsRawFingerprintBaseline(detectors: readonly string[] | null | undefined): boolean {
+  return Boolean(detectors?.some((id) => INSIGHT_DEFINITIONS.some((definition) =>
+    definition.id === id && fingerprintInputForInsight(definition, "ja4") !== null
+    && !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id))));
+}
+
+function boundedInsightsRequest(request: Request, detectors: readonly string[] | null | undefined): boolean {
+  return request.headers.get("x-flp-insights-followup") === "1"
+    || request.headers.get("x-flp-insights-window-only") === "1"
+    || needsRawFingerprintBaseline(detectors);
+}
+
 /**
  * Merges the v3 summaries for an /insights baseline over the range the raw
  * scan would use, so only the window needs raw Parquet. A detector follow-up
@@ -1961,6 +1974,7 @@ async function cloudInsightsBaseline(
   const body = await request.clone().json() as Record<string, unknown>;
   assertAdapterEpoch(request, entryMetaEpoch);
   const detectors = Array.isArray(body.detectors) ? body.detectors as string[] : null;
+  if (needsRawFingerprintBaseline(detectors)) return null;
   if (detectors && detectors.length > 0 &&
     detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")) {
     return null;
@@ -1985,15 +1999,6 @@ async function cloudInsightsBaseline(
       const deferred = insightsDeferredDetectors(baseline.rollup);
       const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
       if (detectors.some((id) => deferred.has(id) || schemaUnevaluated.has(id))) return null;
-      if (detectors.some((id) => id === "residential_fingerprint_dispersion" || id === "botnet_grouping")) {
-        const enabledFields = await cloudActiveLogFieldIds(serviceId, request.signal);
-        assertAdapterEpoch(request, entryMetaEpoch);
-        const fingerprint = enabledFields.has("ja4") ? "ja4" : "ja3";
-        if (detectors.includes("residential_fingerprint_dispersion")
-          && insightsDeferredDetectors(baseline.rollup, "baseline", fingerprint).has("residential_fingerprint_dispersion")) return null;
-        if (detectors.includes("botnet_grouping")
-          && insightsSchemaUnevaluatedDetectors(baseline.rollup, fingerprint).has("botnet_grouping")) return null;
-      }
     }
     return baseline;
   } catch (error) {
@@ -2382,8 +2387,7 @@ async function prepareCloudScan(
     (sessionsFrom > Date.parse(scanStart) ? new Date(sessionsFrom).toISOString() : scanStart);
   const isBoundedFollowUp = insights && (
     Boolean(followUpBudget) ||
-    request.headers.get("x-flp-insights-followup") === "1" ||
-    request.headers.get("x-flp-insights-window-only") === "1"
+    boundedInsightsRequest(request, detectorsList)
   );
   const buildEnsureOptions = (wider: boolean): EnsureCloudRangeOptions => ({
     serviceId: decodedServiceId, customFields,
@@ -3067,16 +3071,17 @@ async function handleCloudRequestInner(
       try {
         await previous;
         assertAdapterEpoch(request, entryMetaEpoch);
+        const insightParams = path === "/api/insights" ? await readRequestParams(request) : null;
+        const insightDetectors = Array.isArray(insightParams?.detectors) ? insightParams.detectors.map(String) : undefined;
         const insightBudget: FollowUpBudget | undefined = path === "/api/insights"
-          && (request.headers.get("x-flp-insights-followup") === "1"
-            || request.headers.get("x-flp-insights-window-only") === "1")
+          && boundedInsightsRequest(request, insightDetectors)
           ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
         let prepared: Request;
         try {
           prepared = await prepareInsightsScan(request, entryMetaEpoch, insightBudget);
         } catch (error) {
           const skipped = error instanceof CloudBudgetError
-            ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch)
+            ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch, insightBudget)
             : null;
           if (!skipped) throw error;
           success = true;
@@ -3267,6 +3272,7 @@ async function insightsFollowUpOverBudget(
   error: CloudBudgetError,
   origin?: CloudQueryContext,
   entryMetaEpoch: number = currentStoreMetaEpoch(),
+  followUpBudget?: FollowUpBudget,
 ): Promise<Response | null> {
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
   const body = await request.clone().json() as Record<string, unknown>;
@@ -3288,10 +3294,9 @@ async function insightsFollowUpOverBudget(
   const chunks = insightFollowUpChunks(body.detectors.map(String));
   const evaluated: FollowUpEnvelope[] = [];
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
-  // Only a bounded follow-up (the page's) has a budget to share; an unbounded one keeps the general scan budget per scan.
-  const budget: FollowUpBudget | undefined = request.headers.get("x-flp-insights-followup") === "1"
-    || request.headers.get("x-flp-insights-window-only") === "1"
-    ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
+  const budget: FollowUpBudget | undefined = boundedInsightsRequest(request, body.detectors.map(String))
+    ? { remaining: (followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES) - (followUpBudget?.measured ?? 0), measured: 0 }
+    : undefined;
   for (const chunk of chunks.length > 1 ? chunks : []) {
     let detail = error.detail;
     let read: DuckDBReadContext | undefined;

@@ -77,6 +77,15 @@ export const CLOUD_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "repeated_patterns_fp", "residential_fingerprint_dispersion", "session_harvesting",
 ]);
 
+export const SELECTABLE_FINGERPRINT_INPUT_DETECTORS: ReadonlySet<string> = new Set(["botnet_grouping"]);
+
+export function fingerprintInputForInsight(
+  definition: InsightDefinitionMeta, preferred: "ja3" | "ja4",
+): "ja3" | "ja4" | null {
+  const required = definition.required_fields.find((field): field is "ja3" | "ja4" => field === "ja3" || field === "ja4");
+  return required ?? (SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id) ? preferred : null);
+}
+
 export const CURRENT_WINDOW_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "content_discovery",
   "tail_latency",
@@ -1210,6 +1219,8 @@ export interface CloudInsightsContext {
   urlAggregateRows?: Record<string, unknown>[];
   ipSecurityRows?: Record<string, unknown>[];
   fpAggregateRows?: Record<string, unknown>[];
+  fpAggregateRowsByDetector?: Readonly<Record<string, Record<string, unknown>[]>>;
+  selectedInputByDetector?: Readonly<Record<string, "ja3" | "ja4">>;
   wafSignalRows?: Record<string, unknown>[];
   originStatusRows?: Record<string, unknown>[];
   originIpRows?: Record<string, unknown>[];
@@ -1697,8 +1708,8 @@ export async function handleInsights(
       case "botnet_grouping":
       case "cipher_spread": {
         const isBotnet = d.id === "botnet_grouping";
-        const fpCol = ctx.availableColumns?.has("ja4") ? "ja4" : "ja3";
-        for (const r of scan(ctx.fpAggregateRows)) {
+        const fpCol = ctx.selectedInputByDetector?.[d.id] ?? (ctx.availableColumns?.has("ja4") ? "ja4" : "ja3");
+        for (const r of scan(ctx.fpAggregateRowsByDetector?.[d.id] ?? ctx.fpAggregateRows)) {
           const val = r[isBotnet ? "fp" : "cipher"];
           if (typeof val !== "string" || !val) continue;
           const wIps = n(r, "w_ips"), wReqs = n(r, "w_reqs"), bIps = n(r, "b_ips");
@@ -1996,7 +2007,8 @@ export async function handleInsights(
       category: d.category,
       severity: findings.some((i) => i.severity === "critical") ? "critical"
         : findings.some((i) => i.severity === "warning") ? "warning" : findings.length ? "info" : "clean",
-      summary: findings.length ? `${items.length} anomalies detected${items.length > findings.length ? `; showing ${findings.length}` : ""}` : `No ${d.title.toLowerCase()} detected`,
+      summary: (findings.length ? `${items.length} anomalies detected${items.length > findings.length ? `; showing ${findings.length}` : ""}` : `No ${d.title.toLowerCase()} detected`)
+        + (ctx.selectedInputByDetector?.[d.id] ? ` (using ${ctx.selectedInputByDetector[d.id].toUpperCase()})` : ""),
       items: findings,
     };
   });

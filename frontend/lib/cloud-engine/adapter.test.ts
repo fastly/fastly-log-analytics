@@ -2553,12 +2553,13 @@ describe("adapter.ts domain route dispatching", () => {
   it.each(["disjoint", "overlap-fits", "overlap-exact-budget", "overlap-over-budget", "overlap-aggregate-over-budget",
     "window-only-over-budget", "overlap-file-budget",
     "overlap-sampled", "multi-fits", "multi-over-budget",
-    "split-fits", "split-partial-next", "split-over-budget", "split-over-budget-next"])(
+    "split-fits", "split-partial-next", "split-over-budget", "split-over-budget-next", "headerless-fingerprint-split"])(
     "handles %s low-and-slow window and baseline IPs within the budget",
     async (scenario) => {
     const hour = 3_600_000;
     const end = Date.parse("2026-11-06T00:00:00Z");
-    const split = scenario.startsWith("split-");
+    const headerless = scenario === "headerless-fingerprint-split";
+    const split = scenario.startsWith("split-") || headerless;
     const multi = split || scenario.startsWith("multi-");
     const overBudget = scenario.includes("over-budget");
     const next = scenario.endsWith("-next");
@@ -2574,7 +2575,7 @@ describe("adapter.ts domain route dispatching", () => {
     });
     const bits = new Uint8Array(32);
     bits[31] = 128;
-    for (const field of ["timestamp", "ip", "url", "oretries"] as const) {
+    for (const field of ["timestamp", "ip", "url", "oretries", "ja4"] as const) {
       const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
       bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
     }
@@ -2589,6 +2590,25 @@ describe("adapter.ts domain route dispatching", () => {
       ...engine.readContext(),
       getPresentColumns: async () => new Set(["timestamp", "ip", "url", "oretries"]),
       executeSql: async (sql: string) => {
+        if (sql.includes("GROUPING SETS")) return [
+          {
+            summary_row: 1, marker: null, is_window: null,
+            observed_requests: 6, requests: 6, baseline_observed_requests: rawHistory ? 3 : 0,
+            baseline_requests: rawHistory ? 3 : 0, first_ms: rawHistory ? end - 48 * hour : null,
+            window_min_sample_prob: scenario === "overlap-sampled" ? 0.5 : 1,
+          },
+          {
+            summary_row: 0, marker, is_window: true,
+            null_probs: scenario === "overlap-sampled" ? 0 : 6,
+            non_null_probs: scenario === "overlap-sampled" ? 6 : 0, invalid_probs: 0, invalid_statuses: 0,
+            invalid_ja3: 0, valid_ja3: 0, valid_ja4: 0, filtered_count: 0,
+          },
+          ...(rawHistory ? [{
+            summary_row: 0, marker, is_window: false,
+            null_probs: 3, non_null_probs: 0, invalid_probs: 0, invalid_statuses: 0,
+            invalid_ja3: 0, valid_ja3: 0, valid_ja4: 0, filtered_count: 0,
+          }] : []),
+        ];
         if (sql.includes("AS observed_requests")) return [{
           observed_requests: 6, requests: 6, baseline_observed_requests: rawHistory ? 3 : 0,
           baseline_requests: rawHistory ? 3 : 0, first_ms: rawHistory ? end - 48 * hour : null,
@@ -2610,7 +2630,7 @@ describe("adapter.ts domain route dispatching", () => {
         return [];
       },
     } as DuckDBReadContext;
-    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["timestamp", "ip", "url", "oretries"]));
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["timestamp", "ip", "url", "oretries", "ja4"]));
     vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (from, _to, _signal, _datasets, options) => {
       rawHistory = Date.parse(from) < end - 24 * hour;
       const columns = options?.projection?.columns ?? [];
@@ -2623,7 +2643,7 @@ describe("adapter.ts domain route dispatching", () => {
           unit: "bytes", needed: 30 * 1024 * 1024, limit: 16 * 1024 * 1024,
         });
       }
-      const needed = rawHistory ? (split ? (scenario === "split-fits" ? 11
+      const needed = rawHistory ? (split ? (headerless ? 13 : scenario === "split-fits" ? 11
         : scenario === "split-partial-next" ? (columns.includes("tcp_rtt") ? 5 : 7) : 12)
         : scenario === "overlap-fits" || scenario === "multi-fits" ? 8
           : scenario === "overlap-exact-budget" ? 15
@@ -2641,13 +2661,24 @@ describe("adapter.ts domain route dispatching", () => {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
         headers: { "content-type": "application/json", "x-service-id": "svc-1",
-          ...(scenario === "window-only-over-budget" ? { "x-flp-insights-window-only": "1" }
+          ...(headerless ? {} : scenario === "window-only-over-budget" ? { "x-flp-insights-window-only": "1" }
             : { "x-flp-insights-followup": "1" }) },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: new Date(end).toISOString(),
-          detectors: multi ? ["low_and_slow", "origin_retries", ...(next ? ["asn_metro_performance"] : [])] : ["low_and_slow"] }),
+          detectors: headerless ? ["botnet_grouping", "origin_retries"]
+            : multi ? ["low_and_slow", "origin_retries", ...(next ? ["asn_metro_performance"] : [])] : ["low_and_slow"] }),
       }));
       const result = await response!.json();
+      if (headerless) {
+        expect(result.insights.find((card: { id: string }) => card.id === "origin_retries"))
+          .toMatchObject({ severity: "warning", items: [{ label: "/retry", current_val: 2 }] });
+        expect(result.unevaluated_detectors).toContainEqual({
+          id: "botnet_grouping", reason: "scan_budget", unit: "bytes",
+          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+        });
+        expect(vi.mocked(ensureCloudRange).mock.calls.at(-1)?.[4]?.projection?.maxBytes).toBe(12 * 1024 * 1024);
+        return;
+      }
       const low = result.insights.find((card: { id: string }) => card.id === "low_and_slow");
       if (scenario === "overlap-sampled") {
         expect(result.unevaluated_detectors).toEqual([{ id: "low_and_slow", reason: "sampling" }]);
@@ -2704,7 +2735,11 @@ describe("adapter.ts domain route dispatching", () => {
     },
   );
 
-  it("uses a fingerprint baseline only when it covers the selected fingerprint", async () => {
+  it.each([
+    ["botnet_grouping", true], ["botnet_grouping", false],
+    ["residential_fingerprint_dispersion", true], ["residential_fingerprint_dispersion", false],
+  ] as const)(
+    "loads a bounded raw baseline for %s (follow-up header: %s)", async (detector, followUpHeader) => {
     const hour = 3_600_000;
     const end = Date.parse("2026-11-06T00:00:00Z");
     const iso = (ms: number) => new Date(ms).toISOString();
@@ -2715,9 +2750,10 @@ describe("adapter.ts domain route dispatching", () => {
     ]);
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["ja4", "ja3", "ip", "asn", "p_type", "timestamp"]));
     const followUp = () => handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
-      method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+      method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1",
+        ...(followUpHeader ? { "x-flp-insights-followup": "1" } : {}) },
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
-        end_time: iso(end), detectors: ["residential_fingerprint_dispersion"] }),
+        end_time: iso(end), detectors: [detector] }),
     }));
     try {
       vi.mocked(ensureCloudRange).mockClear();
@@ -2729,15 +2765,17 @@ describe("adapter.ts domain route dispatching", () => {
 
       rollup.present.add("ins_ip/rfd_ja4");
       rollup.present.add("ins_source/ja4");
+      rollup.present.add("all_fields_ip/ja4");
       vi.mocked(ensureCloudRange).mockClear();
       vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
         rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
       });
       expect((await followUp())?.status).toBe(200);
-      expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(iso(end - 24 * hour));
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][0]).toBe(iso(end - 192 * hour));
       expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection?.maxBytes).toBe(16 * 1024 * 1024);
     } finally {
       vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
     }
   });
 
