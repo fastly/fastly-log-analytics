@@ -21,6 +21,212 @@ Architectural decisions are recorded under [`docs/adr/`](adr/) — see the [ADR 
 | **Auth & Sharing** | WebAuthn passkeys for both admins and invited analysts (`analyst` / `analyst_masked` one-time registration links), signed HMAC CDN cookies (`__Host-flp_cdn`) for edge-verified Parquet & admin-shell caching | Admin gateway / local auth, live direct-mode HTTPS `public_endpoint` sharing with passcode or OAuth/OIDC invites, `RemoteAccessMiddleware` isolation, IP allowlists & PII masking |
 | **Target Scale** | Zero-origin serverless analytics (1 monitored service per install; bounded by 32 backend calls / execution) | Single-host laptop Docker Compose (~2–4 GiB RAM, measured at ~2,175 RPS/worker) up to multi-pod Kubernetes; 1,000,000 RPS bursts have been measured on the documented benchmark topology, while larger capacity figures remain modelled qualification goals |
 
+## Analytics objects and processing
+
+The following is a conceptual map, not a claim that the app has a unified
+object registry or a general extension API today.
+
+| Concept | Meaning |
+|---|---|
+| Source | A producer and scope of data, such as a service's request logs or RUM beacons. A storage object can contain many events. |
+| Event and field | An event is an observed request, vital, error, or other record. Its fields describe it, including event time and optional attributes. A custom log field is a configured way to capture an additional value; a derived field need not be logged. |
+| Dimension | An attribute used to group or filter events, such as country or status. Its normalization, missing values and cardinality affect results and cost. |
+| Metric | A measurement or calculation over events, such as request count, error rate or latency percentile. It has a unit, population, aggregation and sampling semantics; it is not necessarily a stored field. |
+| Widget, page and view | A widget presents a query or metric; a page composes widgets and interactions; a saved view records a selection such as filters and time range. These are not the underlying events. |
+| Insight and alert | An insight evaluates a detection against data and, where applicable, a baseline; an alert evaluates a condition and can notify. Both depend on available inputs and time coverage. |
+| User and policy | An administrator or analyst acts within an access scope. Policies determine which services, operations and sensitive values that person can access; a UI control alone is not an authorization boundary. |
+
+These concepts are related but not interchangeable. An event can have many
+fields; a field can support a dimension or contribute to a metric; several
+metrics and dimensions can feed a widget, insight or alert. Not every field is
+present in every event, and not every combination is supported by a given
+query or precomputed summary.
+
+In the current code, the [field catalog](../backend/core/catalog.py) maps
+selected fields to High-Scale dimensions, while
+[dashboard card definitions](../frontend/hooks/useDashboardCardDefinitions.ts)
+combine catalog metadata, field settings and capability prerequisites. The
+High-Scale [product roles](../backend/core/product_role.py) include admin,
+analyst and masked analyst; its
+[request context](../backend/core/request_context.py) enforces analyst service
+access. These are separate mechanisms, not a single general-purpose object
+contract.
+
+### Ingest, compaction and rollups
+
+**Ingestion** discovers and reads source data, parses and validates it, maps
+fields to the serving representation and publishes usable records. It handles
+identity, retries and invalid input; it is more than creating a file.
+High-Scale workers write canonical Archive Parquet and publish verified
+ClickHouse batches behind a visibility gate. Cloud workers produce Parquet
+windows and summaries, with a coordinator managing the ingest plan and commit.
+See the [High-Scale pipeline](#stateless-ingest-pipeline--atomic-publication-guarantees)
+and [Cloud ingest worker](cloud/crons/ingest-worker.md).
+In High-Scale's deferred-archive path, the
+[coordinator](../backend/high_scale/ingest_controller/coordinator.py) derives
+a publication identity from the service, domain, schema and transform versions,
+and source keys and checksums, and checks the owner epoch before publishing.
+
+**Compaction** reorganizes retained data into fewer or better-sized objects for
+efficient storage and reads; it is not inherently an aggregation. For example,
+Cloud request and RUM compaction combines eligible Parquet windows, and readers
+prefer a valid compact over the windows it covers. **Rollups** instead summarize
+events by chosen time buckets, dimensions and measures. They can discard
+detail, cap top values or use sketches; a rollup can answer only questions its
+stored shape and statistics support. Bundling summaries and compacting event
+files are different operations even when both reduce object counts.
+
+Today Cloud writes per-window summaries and folds them into larger bundles;
+its browser uses summaries for supported queries and DuckDB-WASM over Parquet
+for others. High-Scale serves ClickHouse facts and selected projections and
+rollups. For example, its [Insights hourly rollup](runbooks/high-scale-insights-rollup.md)
+supports specific count-only detections and checks coverage before using
+eligible baseline hours; other portions read facts. These are examples of
+edition-specific behavior, not a promise that every query has a fallback.
+Cloud also tracks source-field coverage for some consumers, including filtered
+dashboard queries and Insights. A missing historical marker is unknown, not
+proof that a field was empty. Coverage handling is not yet universal across
+pages; see the [contributor field-change guidance](../CONTRIBUTING.md#adding-log-fields-and-insights).
+The Cloud [summary producer](../compute/cloud/src/ingest/summary.rs) defines
+the supported summary groups and their limits;
+[compaction](../compute/cloud/src/ingest/compaction.rs) handles event files
+separately.
+
+### Desired extensibility contract
+
+This section describes a **target**, not a currently implemented plugin system,
+schema or API. The goal is to make adding and changing the concepts above and
+their processing actions predictable across both editions, without prescribing
+a registry, plugin framework, storage engine or execution architecture.
+Current extension points are partial: the
+[field catalog and generated artifacts](../AGENTS.md#1-adding-a-new-log-field-default-on-or-default_off-opt-in),
+dimension breakdown specifications, route catalog and insight definitions each
+cover different surfaces. Adding a field or an entry to one of them does not
+automatically implement all the others.
+
+The central goal is **one authoritative definition per concept where
+practical**. From it, compatible collection, schemas, aggregation recipes,
+rollup planning, consumers and permissions should be derived or validated
+automatically across editions, minimizing manual edits and drift. Derivation
+must respect declared dependencies, supported query shapes, resource bounds
+and coverage evidence. It must not infer arbitrary dimension/metric
+cross-products or claim that historical values were captured.
+Shared definitions or templates are distinct from per-install or per-service
+settings and from runtime state and results. A service-specific custom field,
+for example, needs a scoped definition and settings; its values and coverage
+are runtime data, not a global definition.
+
+An extension should describe, as applicable:
+
+- **Identity and meaning:** stable identity, owner, version, scope, type, unit,
+  event time, event and metric grain, null/invalid behavior, sensitivity and
+  valid relationships or joins to other objects. Metric definitions identify
+  the population, filters, aggregation, sampling weights and whether the
+  result is exact or approximate. Version semantic changes so retained history
+  is not silently combined under a new meaning; declare compatible historical
+  versions or require migration,
+  recomputation from available inputs, or an explicit unavailable result.
+- **Inputs and outputs:** required and optional sources, events, fields,
+  dimensions and capabilities; produced data or effects; ordering and
+  dependencies; schema and compatibility requirements. A widget or detection
+  declares what it needs rather than assuming a field exists everywhere.
+- **Aggregation recipes:** declare grain, grouping dimensions, bucket
+  boundaries and timezone, eligible filters and time ranges, and how partial
+  buckets are handled. Store or derive mergeable state suitable for the
+  measure: for example, merge a ratio's numerator and denominator rather than
+  averaging ratios. A zero denominator yields an undefined result, not zero;
+  expose it as null or an equivalent explicit state, distinct from missing
+  coverage. Reject or explicitly reconcile joins and calculations that would
+  introduce fanout or mix incompatible populations, sampling weights or
+  coverage. Declare sketch algorithm, parameters, version and error or
+  truncation semantics; do not merge incompatible states or represent an
+  estimate as exact.
+- **Processing actions:** ingest, validate, transform, enrich, compact,
+  aggregate, serve, evaluate and notify are distinct actions. Each declares
+  its input/output semantics, execution scope, resource and cardinality
+  bounds, failure behavior, observability and permissions. Mutating actions
+  need explicit authorization, safe retries or idempotency, and a defined
+  publication boundary. Define source identity and visibility across retries,
+  replacements and late arrivals; ensure readers do not count both originals
+  and their compacted replacements or mix overlapping published generations.
+  Declare how late events revise or invalidate published results and caches,
+  the accepted lateness or retention bounds, and how events beyond those
+  bounds are reported. An estimated watermark is not proof of finality:
+  label results provisional unless finality is established by a valid source
+  guarantee or an explicit policy, and expose any policy-limited completeness.
+- **Coverage and history:** identify the service/source, event-time interval,
+  input identities and versions, field, schema, transform and metric versions,
+  sampling, freshness and completeness of the available inputs and derived
+  results. Preserve this provenance through processing and serving. Distinguish
+  complete, partial, unavailable and unknown coverage from a valid zero. Late
+  data, invalid records, retention, retries, schema changes and unfinished
+  backfills can affect coverage. Surface gaps and approximation to consumers;
+  use a semantically valid bounded fallback when available, otherwise report
+  unsupported or unavailable rather than a misleading answer. Capture proof
+  is separate from evidence that every contributor computed a supported,
+  semantically compatible recipe for the declared population, including
+  genuine zero contributions. Bind that evidence to recipe and contributor
+  identities. Preserve or explicitly invalidate derivation
+  evidence through compaction, partial/resume, publication and serving.
+  Current catalog membership, coarse format versions or source markers alone
+  cannot certify already-compacted legacy data; absent a tested compatibility
+  proof or bounded recomputation, its derivation coverage remains unknown.
+- **Lifecycle and safety:** define validation, provenance, migration,
+  deprecation, retention and, where feasible, replay/backfill from retained
+  inputs. Historical recovery cannot recreate values never captured or already
+  expired. Derivation must not implicitly grant access: missing policy fails
+  closed. Enforce service isolation, least privilege and sensitive-field
+  handling at every read and action, including exports, caches and derived
+  results; authorize cache hits and scope or invalidate caches when
+  authorization changes. Aggregates can reveal sensitive information even
+  without raw fields. Define deletion propagation and the limits of removing
+  individual contributions from non-invertible aggregates, sketches, backups
+  and already exported data;
+  do not promise deletion where it cannot be verified. Bound work and reject
+  unsafe expressions or unbounded operations; never expose credentials in
+  outputs or diagnostics.
+- **Both editions:** state which actions and query shapes each edition
+  supports, their limits, and any differences in exactness, freshness or
+  history. Equivalent supported requests should have equivalent semantics;
+  unsupported combinations must be explicit, not silently approximated.
+  Verify with shared fixtures that compare exact results exactly and
+  approximate results against their declared error or bounds, plus
+  edition-specific tests for missing fields, partial windows, sampling,
+  retries, late arrivals, authorization and resource limits. Acceptance
+  fixtures must exercise mixed old/new producers and compactors in both
+  directions, including previously compacted inputs and partial/resume, and
+  distinguish valid zero from missing or unsupported derivation evidence.
+
+Enabling a log field makes future capture possible; it does not prove that the
+producer emitted usable values, establish past coverage, or create every
+possible aggregation. For example, country and status fields alone do not
+make a country-by-status error-rate rollup: that query needs compatible
+grouping and numerator/denominator statistics, or an available bounded scan
+of suitable retained events. A top-K list, percentile or distinct-count
+estimate cannot generally be reconstructed exactly from unrelated totals.
+Historical results require evidence of the relevant inputs and processing
+coverage for the requested interval.
+
+For contributors, the target workflow is to define or update the concept and
+its processing dependencies once, declare supported edition-specific
+capabilities and bounds, then generate or validate compatible downstream
+artifacts. Contract validation should catch missing or incompatible producers,
+schemas, recipes, consumers and permissions, and exercise both editions,
+including unavailable or partial history and bounded failure. A representative
+end-to-end fixture should extend a service-specific dimension into a metric and
+widget, validate collection through serving in both editions, and verify that
+missing history or policy fails closed rather than returning a fabricated
+result. Where automation does not exist today, implement and test the affected
+paths explicitly using the
+[current field and Insights workflow](../CONTRIBUTING.md#adding-log-fields-and-insights).
+
+Further reading: [dbt metrics and grain](https://docs.getdbt.com/docs/build/metrics-overview),
+[BigQuery mergeable sketches](https://docs.cloud.google.com/bigquery/docs/sketches),
+[Iceberg reliable publication](https://iceberg.apache.org/docs/1.11.0/reliability/),
+and [Beam event-time watermarks](https://beam.apache.org/releases/javadoc/current/org/apache/beam/sdk/transforms/windowing/AfterWatermark.html).
+These describe other systems and inform the target; they do not imply their
+implementations or guarantees are present here.
+
 ---
 
 ## 1. High-Scale edition architecture (Kubernetes / Docker)

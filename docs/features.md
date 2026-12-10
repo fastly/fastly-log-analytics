@@ -12,7 +12,7 @@ Detailed reference for every feature in the app. The [README](../README.md) has 
 Raw `.gz` / `.zst` log files are discovered, claimed under fenced owner epochs in PostgreSQL (`high_scale_source_objects`, `high_scale_publication_manifests`), decoded in memory, written as merged canonical Parquet archives to FOS, and published into ClickHouse through a strict `pending` → `visible` publication gate (`high_scale_batch_publications`). Readers query only `visible` batches, so an interrupted worker or row-count mismatch never exposes partial or duplicate data. Automated ledger sweeps (`ledger_sweep`, `ledger_rum_sweep`) recover expired claims on restart or worker failover.
 
 ### Schema evolution
-JSON log fields are mapped to typed schema columns and custom field maps. New fields are absorbed seamlessly; missing fields default cleanly. Invalid or corrupt log lines are isolated into `quarantine_evidence` and surfaced in the admin UI rather than failing the batch.
+JSON log fields are mapped to typed schema columns and custom field maps. Missing fields and invalid values need to be handled by the relevant reader; a schema column alone does not establish that historical records contain usable values. In High-Scale, invalid or corrupt log lines can be captured in `quarantine_evidence` and surfaced in the admin UI; an excessive dead-letter ratio can fail a batch. See [analytics objects and processing](ARCHITECTURE.md#analytics-objects-and-processing) for the distinction between current extension points and the desired coverage contract.
 
 ### Automated retention & archive maintenance
 Expired ClickHouse partitions are pruned natively by MergeTree TTLs and expired FOS archive batches are swept by the stateless worker (`HighScaleArchiveExpirer`), while operational metadata tables (`cron_runs`, `usage_log`, `ingested_files`, `slow_queries`) are pruned daily (`metadata_cleanup`).
@@ -37,7 +37,7 @@ A single command (or button in the UI) removes everything provisioning created: 
 ## Log Field Configuration
 
 ### Built-in field groups
-The **Fields** button on each service card opens a configurator with core HTTP fields (always on) plus thirteen optional groups (A through M): Request Identity, Cache Deep-Dive, Infrastructure, Geolocation (basic + precision), Network Quality (core + deep), TLS Fingerprinting, Proxy & Anonymization, WAF / NGWAF, QUIC / HTTP3, Origin Metrics, and Image Optimizer Metrics. Each group toggles a curated set of fields and unlocks the corresponding analytics on the Insights and dedicated analysis pages.
+The **Fields** button on each service card opens a configurator with core HTTP fields (always on) plus thirteen optional groups (A through M): Request Identity, Cache Deep-Dive, Infrastructure, Geolocation (basic + precision), Network Quality (core + deep), TLS Fingerprinting, Proxy & Anonymization, WAF / NGWAF, QUIC / HTTP3, Origin Metrics, and Image Optimizer Metrics. Each group toggles a curated set of fields used by analytics on the Insights and dedicated analysis pages. Enabling fields does not establish historical coverage or provide every possible aggregation.
 
 ### Edge Data Capture VCL snippets
 For high-fidelity metrics (TTFB / TTLB, network quality, edge timings) the tool generates VCL capture snippets that read the right variables at the network edge before shielding or backend fetches can mask the data. The **Logging Settings** modal can deploy the updated format and VCL snippets to your Fastly service when you change field selections.

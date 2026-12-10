@@ -1840,9 +1840,9 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       expect(Object.fromEntries(result.current.map(c => [c.id, c.inActiveFormat]))).toEqual({
         status: false,
         method: false,
-        _bot_name: true,
-        _ngwaf_bot_name: true,
-        waf_sig_ind: true,
+        _bot_name: false,
+        _ngwaf_bot_name: false,
+        waf_sig_ind: false,
       })
 
       useBootstrapMock.mockReturnValue({ data: { active_log_field_ids: ['status'], ngwaf_configured: true } })
@@ -1851,10 +1851,47 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       expect(byId).toEqual({
         status: true,
         method: false,
-        _bot_name: true,
-        _ngwaf_bot_name: true,
-        waf_sig_ind: true,
+        _bot_name: false,
+        _ngwaf_bot_name: false,
+        waf_sig_ind: false,
       })
+    })
+
+    it('requires the declared fields even when a virtual card id or its capability is active', () => {
+      const fields = [
+        { id: '_bot_name', label: 'Bot', group: 'VIRTUAL' },
+        { id: '_ngwaf_bot_name', label: 'NGWAF Bot', group: 'VIRTUAL' },
+        { id: 'waf_sig_ind', label: 'Signal', group: 'VIRTUAL' },
+        { id: 'edge_score_reason_ind', label: 'Reason', group: 'VIRTUAL' },
+      ]
+      useLogFieldsCatalogMock.mockReturnValue({ data: { fields } })
+      const bootstrap = {
+        fastly_bots_available: true,
+        ngwaf_configured: true,
+        active_log_field_ids: fields.map(f => f.id),
+      }
+      useBootstrapMock.mockReturnValue({ data: bootstrap })
+      const { result, rerender } = renderHook(() => useDashboardCards())
+      expect(result.current.map(c => c.inActiveFormat)).toEqual([false, false, false, false])
+
+      useBootstrapMock.mockReturnValue({
+        data: { ...bootstrap, active_log_field_ids: ['ua', 'waf_req_id', 'edge_score_reason'] },
+      })
+      rerender()
+      expect(result.current.map(c => c.inActiveFormat)).toEqual([true, true, false, true])
+
+      useBootstrapMock.mockReturnValue({
+        data: { ...bootstrap, active_log_field_ids: ['ua', 'waf_sig', 'edge_score_reason'] },
+      })
+      rerender()
+      expect(result.current.map(c => c.inActiveFormat)).toEqual([true, true, true, true])
+
+      useLogFieldsCatalogMock.mockReturnValue({ data: { fields: [] } })
+      useBootstrapMock.mockReturnValue({
+        data: { ...bootstrap, custom_dashboard_cards: [{ id: '_bot_name', label: 'Stale bot card' }] },
+      })
+      rerender()
+      expect(result.current).toEqual([{ id: '_bot_name', label: 'Stale bot card', inActiveFormat: false }])
     })
 
     it.each([false, undefined])('excludes NGWAF cards when attachment is %s, even with WAF fields', (configured) => {
@@ -1913,7 +1950,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       for (const highScale of [logged, { ...logged, fastly_bots_available: true }]) {
         useBootstrapMock.mockReturnValue({ data: highScale })
         rerender()
-        expect(result.current.find(c => c.id === '_bot_name')).toEqual({ id: '_bot_name', label: 'Fastly Bots', inActiveFormat: true })
+        expect(result.current.find(c => c.id === '_bot_name')).toEqual({ id: '_bot_name', label: 'Fastly Bots', inActiveFormat: false })
       }
     })
   })
