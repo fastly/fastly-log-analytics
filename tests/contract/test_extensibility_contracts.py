@@ -164,6 +164,36 @@ def test_widget_prerequisite_lists_reject_strings(requirement: str) -> None:
         catalog._v("extension_probe", "Probe", "Probe.", **{requirement: ""})
 
 
+@pytest.mark.parametrize("all_fields", [(), ("ua",)])
+def test_widget_explicit_empty_any_is_rejected(monkeypatch: pytest.MonkeyPatch, all_fields: tuple[str, ...]) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v("extension_probe", "Probe", "Probe.", required_fields=all_fields, required_any_fields=())
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_probe.*required_any_fields"):
+        generator._render_ts()
+
+
+def test_widget_omitted_any_and_empty_all_are_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    fields = [
+        catalog._v("extension_omitted", "Omitted", "Probe."),
+        catalog._v("extension_empty_all", "Empty all", "Probe.", required_fields=()),
+        catalog._v("extension_nonempty_any", "Nonempty any", "Probe.", required_fields=(), required_any_fields=("ua",)),
+    ]
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, *fields]))
+    rendered = generator._render_ts()
+    prereqs, _ = json.JSONDecoder().raw_decode(
+        rendered.split(
+            "export const GENERATED_VIRTUAL_FIELD_PREREQS: Record<string, GeneratedVirtualFieldPrereqs> = ", 1
+        )[1]
+    )
+    assert prereqs["extension_omitted"] == {}
+    assert prereqs["extension_empty_all"] == {}
+    assert prereqs["extension_nonempty_any"] == {"required_any_fields": ["ua"]}
+
+
 @pytest.mark.parametrize("requirement", ["required_by", "required_any_fields"])
 def test_generated_widget_prerequisites_reject_strings(monkeypatch: pytest.MonkeyPatch, requirement: str) -> None:
     from scripts import generate_catalog_artifacts as generator

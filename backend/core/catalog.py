@@ -1153,6 +1153,8 @@ def get_virtual_field_prereqs() -> dict[str, dict[str, Any]]:
             fields = entry.get(key, [])
             if not isinstance(fields, (list, tuple)):
                 raise ValueError(f"{entry['id']}: {key} must be a list or tuple of field references")
+            if key == "required_any_fields" and key in entry and not fields:
+                raise ValueError(f"{entry['id']}: {key} must contain at least one field reference")
             for field in fields:
                 if isinstance(field, _CustomFieldRef):
                     if field in catalog_ids or validate_custom_field_entry({"name": field}, []):
