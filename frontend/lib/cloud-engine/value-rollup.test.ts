@@ -6,7 +6,8 @@ import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, type RollupResult, type RollupValue } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
-import { fixtureSource } from "./dashboard/test-fixtures";
+import { fixtureSource, fixtureSourceMarker } from "./dashboard/test-fixtures";
+import { VALUE_SUMMARY_TAB_RESIDUAL } from "./value-residual";
 import { queryValueSummary } from "./value";
 import { VALUE_ROLLUP_SECTIONS } from "./rollup-sections";
 import {
@@ -104,14 +105,17 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
         const want = await raw(fixture, params);
         expect(want.network!.total_requests).toBeGreaterThan(1000);
         for (const [list, step] of bundles(fixture)) {
-          const got = valueSummaryFromRollup(await rollupOf(fixture, [...list], step), params);
+          const result = await rollupOf(fixture, [...list], step);
+          const got = valueSummaryFromRollup(result, params);
           const label = `${fixture} ${chart_interval} ${list[0].key}`;
           if (chart_interval === "5 minutes" && step === HOUR && want.network!.protocol_time_series!.length) {
             expect(got, label).toBeNull();
             continue;
           }
           const { rollup, ...sections } = got!;
-          expect(sections, label).toEqual(want);
+          const expected = structuredClone(want);
+          if (!result.rollup.present?.has("ins_source/!sampling:unsampled_v2")) expected.network!.ipv6_pct = null;
+          expect(sections, label).toEqual(expected);
           expect(rollup.data_through).toBe(new Date(T1).toISOString());
         }
       }
@@ -141,10 +145,13 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
       const want = await raw(fixture, params);
       for (const [list, step] of bundles(fixture)) {
         const label = `${fixture} ${list[0].key}`;
-        const got = valueSummaryFromRollup(await rollupOf(fixture, [...list], step), params);
+        const result = await rollupOf(fixture, [...list], step);
+        const got = valueSummaryFromRollup(result, params);
         expect(got, label).not.toBeNull();
         const { rollup: meta, ...sections } = got!;
-        expect(comparable(sections), label).toEqual(comparable(want));
+        const expected = structuredClone(want);
+        if (!result.rollup.present?.has("ins_source/!sampling:unsampled_v2")) expected.network!.ipv6_pct = null;
+        expect(comparable(sections), label).toEqual(comparable(expected));
         expect(meta.lower_bound, label).toEqual([]);
         const p99 = want.performance!.p99_latency_ms;
         if (p99 == null) {
@@ -218,6 +225,69 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
 
 describe("valueSummaryFromRollup", () => {
   it.each([
+    ["sampled summary and unsampled tail", 10, false, 1, true, null],
+    ["unsampled summary and sampled tail", 1, true, 0.1, true, null],
+    ["unknown legacy summary", 1, false, 1, true, null],
+    ["unknown legacy tail", 1, true, 1, false, null],
+    ["invalid tail probability", 1, true, 0, true, null],
+    ["missing enabled tail probability", 1, true, null, true, null],
+    ["proven unsampled", 1, true, 1, true, 50],
+  ])("does not mix sampled counts for IPv6: %s", async (
+    _name, summaryCount, summaryProof, tailProbability, tailProof, expected,
+  ) => {
+    const bucket = new Date(T0);
+    const rows = [
+      { bundle: "overview", field: "", value: "", requests: summaryCount, count: null },
+      { bundle: "all_fields", field: "is_ipv6", value: "true", requests: null, count: summaryCount },
+      ...(summaryProof ? [{ bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: null, count: null }] : []),
+    ];
+    const summary = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((row) => row.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map(() => bucket) },
+        { name: "field", type: "STRING", data: rows.map((row) => row.field) },
+        { name: "value", type: "STRING", data: rows.map((row) => row.value) },
+        { name: "requests", type: "INT64", data: rows.map((row) => row.requests === null ? null : BigInt(row.requests)) },
+        { name: "count", type: "INT64", data: rows.map((row) => row.count === null ? null : BigInt(row.count)) },
+      ],
+    });
+    const marker = fixtureSourceMarker(["is_ipv6", "sample_prob"], { completeProbability: true });
+    const tail = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0 + 1000)] },
+      { name: "is_ipv6", type: "BOOLEAN", data: [false] },
+      { name: "sample_prob", type: "DOUBLE", data: [tailProbability] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: [tailProof ? marker : null] },
+    ] });
+    const accumulator = VALUE_SUMMARY_TAB_RESIDUAL.accumulate(T0, T1);
+    await accumulator.add(tail);
+    const decoded = (await decodeRollup(summary, 300_000, VALUE_SUMMARY_TAB_SPEC))!;
+    const merged = mergeRollups([decoded, accumulator.finish()]);
+    expect(merged.overview?.requests).toBe(summaryCount + 1);
+    const answer = valueSummaryFromRollup(
+      { rollup: merged, dataFromMs: T0, dataThroughMs: T1 }, body({ sections: ["network"] }),
+    );
+    expect(answer!.network!.ipv6_pct).toBe(expected);
+  });
+
+  it("accepts a trusted residual with sampling disabled and no probability column", async () => {
+    const tail = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0)] },
+      { name: "is_ipv6", type: "BOOLEAN", data: [false] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: [
+        fixtureSourceMarker(["is_ipv6"], { completeProbability: true }),
+      ] },
+    ] });
+    const accumulator = VALUE_SUMMARY_TAB_RESIDUAL.accumulate(T0, T1);
+    await accumulator.add(tail);
+    const result = valueSummaryFromRollup(
+      { rollup: mergeRollups([accumulator.finish()]), dataFromMs: T0, dataThroughMs: T1 },
+      body({ sections: ["network"] }),
+    );
+    expect(result!.network!.ipv6_pct).toBe(0);
+  });
+
+  it.each([
     ["complete zero", ["false", "false"], 0],
     ["complete mixed", ["true", "false"], 50],
     ["partial", ["true", null], null],
@@ -228,11 +298,11 @@ describe("valueSummaryFromRollup", () => {
       const bytes = parquetWriteBuffer({
         kvMetadata: [{ key: "flp_summary", value: "3" }],
         columnData: [
-          { name: "bundle", data: field ? ["overview", "all_fields"] : ["overview"], type: "STRING" },
-          { name: "field", data: field ? ["", "is_ipv6"] : [""], type: "STRING" },
-          { name: "value", data: field ? ["", value] : [""], type: "STRING" },
-          { name: "requests", data: field ? [BigInt(1), null] : [BigInt(1)], type: "INT64" },
-          { name: "count", data: field ? [null, BigInt(1)] : [null], type: "INT64" },
+          { name: "bundle", data: field ? ["overview", "all_fields", "dim_totals"] : ["overview", "dim_totals"], type: "STRING" },
+          { name: "field", data: field ? ["", "is_ipv6", "!sampling:unsampled_v2"] : ["", "!sampling:unsampled_v2"], type: "STRING" },
+          { name: "value", data: field ? ["", value, "ins_source"] : ["", "ins_source"], type: "STRING" },
+          { name: "requests", data: field ? [BigInt(1), null, null] : [BigInt(1), null], type: "INT64" },
+          { name: "count", data: field ? [null, BigInt(1), null] : [null, null], type: "INT64" },
         ],
       });
       return (await decodeRollup(bytes, 300_000))!;

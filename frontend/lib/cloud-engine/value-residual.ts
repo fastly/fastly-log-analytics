@@ -1,5 +1,6 @@
 import { parquetMetadata } from "hyparquet";
 import { readColumns } from "./dashboard/parquet";
+import { sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import {
   type Rollup,
   type RollupAgg,
@@ -29,10 +30,12 @@ export const VALUE_ALL_FIELDS_BASE = [
 
 const SERIES_STEP_MS = 300_000;
 const DAY_MS = 86_400_000;
+export const VALUE_UNSAMPLED_COVERAGE = "ins_source/!sampling:unsampled_v2";
 
 const PRESENT = ["value/cache", "value/shield"] as const;
 const KEYS = new Set<string>([
   "overview",
+  VALUE_UNSAMPLED_COVERAGE,
   "series5/overall",
   "series5/proto",
   ...PRESENT,
@@ -45,6 +48,8 @@ const COLUMNS = [
   "elapsed",
   "edge",
   "waf_resp",
+  "sample_prob",
+  "_fla_source_fields_v1",
   ...VALUE_ALL_FIELDS_BASE,
 ] as const;
 
@@ -120,6 +125,8 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
     const series = new Map<string, Map<string, Map<number, RollupAgg>>>();
     const fields = new Map<string, Map<string, number>>();
     const value = new Map<string, Map<string, Map<number, RollupValue>>>();
+    let unsampled = true;
+    const samplingMarkers = new Map<unknown, boolean | null>();
     const overview: RollupOverview = {
       requests: 0,
       totalBandwidth: 0,
@@ -149,6 +156,8 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
         const protoCol = columns.get("proto") ?? empty;
         const wafCol = columns.get("waf") ?? empty;
         const wafRespCol = columns.get("waf_resp") ?? empty;
+        const sampleProb = columns.get("sample_prob") ?? empty;
+        const sourceMarkers = columns.get("_fla_source_fields_v1") ?? empty;
         const presentFieldCols = VALUE_ALL_FIELDS_BASE
           .map((name) => [name, columns.get(name)] as const)
           .filter((entry): entry is readonly [typeof VALUE_ALL_FIELDS_BASE[number], ArrayLike<unknown>] => entry[1] !== undefined);
@@ -156,6 +165,18 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
         for (let i = 0; i < rows; i++) {
           const tsMs = toFiniteNumber(ts[i]);
           if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
+
+          if (unsampled) {
+            const marker = sourceMarkers[i];
+            if (!samplingMarkers.has(marker)) {
+              if (samplingMarkers.size >= 128) unsampled = false;
+              else samplingMarkers.set(marker, sourceMarkerCompleteProbabilityV2(marker));
+            }
+            const enabled = samplingMarkers.get(marker);
+            const prob = sampleProb[i];
+            if (enabled == null || (kinds.has("sample_prob") && kinds.get("sample_prob") !== "f")
+              || (enabled ? prob !== 1 : prob != null)) unsampled = false;
+          }
 
           const body = toFiniteNumber(respBytesCol[i]);
           const bodyInt = body !== null ? Math.trunc(body) : 0;
@@ -219,7 +240,7 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
           fields,
           truncated: new Set(),
           groups: new Map(),
-          present: new Set(PRESENT),
+          present: new Set([...PRESENT, ...(unsampled ? [VALUE_UNSAMPLED_COVERAGE] : [])]),
           overview,
           value,
         };

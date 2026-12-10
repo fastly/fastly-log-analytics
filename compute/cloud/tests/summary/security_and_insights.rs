@@ -106,6 +106,48 @@ fn sampling_semantics_coverage_requires_unsampled_rows_through_bundles() {
 }
 
 #[test]
+fn sampled_ipv6_counts_and_provenance_survive_hour_and_day_bundles() {
+    let source = source_marker(None);
+    let (bits, custom) = source.split_once(':').unwrap();
+    let mut bits = hex::decode(bits).unwrap();
+    bits[31] |= 0x80;
+    let trusted = format!("{}:{custom}", hex::encode(bits));
+    let make = |ipv6: bool, prob: f64| {
+        summary::write_summary(
+            &[&batch(&[json!({
+                "timestamp": iso(BASE * 1000),
+                "is_ipv6": ipv6,
+                "sample_prob": prob,
+                "_fla_source_fields_v1": trusted,
+            })])],
+            BASE,
+        )
+        .unwrap()
+    };
+    let sampled = make(true, 0.1);
+    let unsampled = make(false, 1.0);
+    let hour = bundle::merge(&[&sampled, &unsampled], BASE, bundle::Unit::Hour).unwrap();
+    let day = bundle::merge(&[&hour], BASE, bundle::Unit::Day).unwrap();
+    for data in [&hour, &day] {
+        let rows = read(data);
+        let count = |bundle_name: &str, field_name: &str, value_name: &str, column: &str| {
+            rows.iter()
+                .find(|row| {
+                    row.get("bundle").and_then(Value::as_str) == Some(bundle_name)
+                        && row.get("field").and_then(Value::as_str).unwrap_or("") == field_name
+                        && row.get("value").and_then(Value::as_str).unwrap_or("") == value_name
+                })
+                .and_then(|row| row.get(column))
+                .and_then(Value::as_i64)
+        };
+        assert_eq!(count("overview", "", "", "requests"), Some(11));
+        assert_eq!(count("all_fields", "is_ipv6", "true", "count"), Some(10));
+        assert_eq!(count("all_fields", "is_ipv6", "false", "count"), Some(1));
+        assert!(!has_source_marker(&rows, "!sampling:unsampled_v2"));
+    }
+}
+
+#[test]
 fn sampling_coverage_requires_trusted_capture_provenance() {
     let marker = "!sampling:unsampled_v2";
     let source = source_marker(None);

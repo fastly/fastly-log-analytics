@@ -19,6 +19,7 @@ import {
   VALUE_ALL_FIELDS_BASE,
   VALUE_RAW_ALIASES as RAW_ALIASES,
   VALUE_SUMMARY_TAB_RESIDUAL,
+  VALUE_UNSAMPLED_COVERAGE,
 } from "./value-residual";
 
 export { VALUE_ALL_FIELDS_BASE };
@@ -450,7 +451,8 @@ export function valueSummaryFromRollup(
       http3_pct: pct(protocolSamples, countWhere(proto, (value) => isH3(value.toUpperCase()))),
       h2_pct: pct(protocolSamples, countWhere(proto, (value) => isH2(value.toUpperCase()))),
       tls_pct: pct(tlsSamples, countWhere(tls, (value) => value !== "")),
-      ipv6_pct: ipv6Samples === total ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
+      ipv6_pct: rollup.present?.has(VALUE_UNSAMPLED_COVERAGE) && ipv6Samples === total
+        ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
       protocol_time_series: series,
     };
   }
@@ -510,7 +512,7 @@ const VALUE_SUMMARY_ONLY = {
 
 /** The summary groups and columns /fastly-value reads unfiltered. */
 export const VALUE_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["overview", "series5", "all_fields", "field_totals", "dim_totals", "value", "bins", "assets"],
+  groups: ["overview", "series5", "all_fields", "field_totals", "dim_totals", "value", "bins", "assets", "ins_source"],
   columns: [
     "count", "requests", "resp_bytes_sum", "total_bandwidth_bytes", "threats_blocked",
     "hit_elapsed_sum", "hit_elapsed_count", "miss_elapsed_sum", "miss_elapsed_count",
@@ -524,12 +526,13 @@ export const VALUE_SUMMARY_SPEC = defineSummarySpec({
     series5: ["overall", "proto"],
     all_fields: [...VALUE_ALL_FIELDS_BASE, "ua"],
     bins: ["verified_bot"],
+    ins_source: ["!sampling:unsampled_v2"],
   },
 });
 
 /** Narrower summary spec for unfiltered Summary-tab reads (`overview`, `caching`, `network`). */
 export const VALUE_SUMMARY_TAB_SPEC = defineSummarySpec({
-  groups: ["overview", "series5", "all_fields", "field_totals", "dim_totals", "value"],
+  groups: ["overview", "series5", "all_fields", "field_totals", "dim_totals", "value", "ins_source"],
   columns: [
     "count", "requests", "resp_bytes_sum", "total_bandwidth_bytes", "threats_blocked",
     "hit_elapsed_sum", "hit_elapsed_count", "miss_elapsed_sum", "miss_elapsed_count",
@@ -540,6 +543,7 @@ export const VALUE_SUMMARY_TAB_SPEC = defineSummarySpec({
     series5: ["overall", "proto"],
     all_fields: VALUE_ALL_FIELDS_BASE,
     value: ["cache", "shield"],
+    ins_source: ["!sampling:unsampled_v2"],
   },
 });
 
