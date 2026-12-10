@@ -21,3 +21,28 @@ make cloud-test     # Rust workspace + infras + browser engine tests
 make cloud-build    # Frozen-source frontend export + Compute package build
 make cloud-deploy   # Verify provenance, deploy Compute + front VCL, purge HTML
 ```
+
+## Summary partial replay identity
+
+Request-summary maintenance binds durable partial names to the existing request
+schema identity, ordered categorical-count and IP-sketch field selections, count
+and sketch limits, summary version, and enum normalization tables. These inputs
+come from the existing producer/catalog; there is no second field registry.
+The descriptor is hashed once per process and joins the existing partial layout
+and source-name fingerprint. Fixed processing changes still require a
+`PARTIAL_VERSION` bump.
+
+The maintenance consumer does not resume a partial from a different or unknown
+catalog plan, including the older layout-only identity. It re-folds retained
+source summaries through the existing per-execution I/O/CPU/memory bounds.
+This intentionally repeats an invalidated partial's already-folded prefix once;
+compatible replay retains its existing request count. Final summary rows,
+metadata, keys and analytical reader behavior are unchanged.
+
+This is a replay-safety precursor to the
+[processing contract](../../docs/ARCHITECTURE.md#analytics-objects-and-processing),
+not per-recipe derivation evidence. It does not certify legacy summaries,
+reconstruct missing counts, bind replaced source contents beyond existing source
+identities, or enable a new Insight. Persisted derivation/population certificates,
+serving gates, publication-plan compatibility and safe legacy-history migration
+remain separate work. High-Scale behavior is unchanged.

@@ -356,11 +356,11 @@ fn unreadable(error: &str) -> bool {
     matches!(error, "cdn_body_too_large" | "get_body_too_large")
 }
 
-/// Bump when the encoded state or its semantics change outside [`Fold::layout`]'s group layout.
+/// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
 const PARTIAL_VERSION: u32 = 5;
 
-/// The fingerprint a `partial=` name carries: its windows' and the fold's state layout, so a
-/// partial written by a build with another layout is never a candidate. Its decode reads
+/// The fingerprint a `partial=` name carries: its windows, state layout and catalog plan, so a
+/// partial written by a build with another plan is never a candidate. Its decode reads
 /// fields by position and can misread such a partial, or fail on it every execution.
 fn partial_fp<'a>(layout: &str, names: impl IntoIterator<Item = &'a str>) -> u64 {
     compute_common::crypto::fnv1a64(
@@ -375,6 +375,48 @@ fn partial_fp<'a>(layout: &str, names: impl IntoIterator<Item = &'a str>) -> u64
 /// [`partial_fp`] of a request summary partial.
 pub fn partial_fingerprint<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
     partial_fp(&Acc::layout(), names)
+}
+
+fn request_catalog_plan_id(
+    schema: &str,
+    fields: &[&str],
+    ip_fields: &[&str],
+    catalog: &serde_json::Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let plan = serde_json::json!({
+        "version": 1,
+        "request_schema": schema,
+        "summary_version": summary::SUMMARY_VERSION,
+        "categorical_counts": {
+            "fields": fields,
+            "window_top_k": summary::TOP_K,
+            "hour_top_k": HOUR_TOP_K,
+            "day_top_k": DAY_TOP_K,
+        },
+        "ip_sketches": {
+            "fields": ip_fields,
+            "top_k": summary::IP_TOP_K,
+            "sample_cap": summary::IP_SAMPLE_CAP,
+            "precision": summary::HLL_P,
+        },
+        "enum_encodings": catalog["enum_encodings"],
+        "enum_field_tables": catalog["enum_field_tables"],
+    });
+    hex::encode(Sha256::digest(plan.to_string().as_bytes()))
+}
+
+/// Replay identity only, not a certificate of the input summaries' historical derivation.
+fn current_request_catalog_plan_id() -> &'static str {
+    static PLAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PLAN.get_or_init(|| {
+        request_catalog_plan_id(
+            super::convert::schema_hash(),
+            summary::fields(),
+            summary::ip_sketch_fields(),
+            crate::catalog::data(),
+        )
+    })
 }
 
 /// `{scope}processed/summary_bundle/{table}/`, holding hour and day bundles.
@@ -3395,6 +3437,8 @@ impl Fold for Acc {
     }
     fn layout() -> String {
         let mut layout = format!("request:v{PARTIAL_VERSION}");
+        layout.push_str("|catalog_plan:");
+        layout.push_str(current_request_catalog_plan_id());
         for group in &GROUPS {
             layout.push_str(&format!("|{}:{}", group.name, u8::from(group.timed)));
             for (c, _) in group.cols {
@@ -7054,6 +7098,51 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("partial_unreadable")
+        );
+    }
+
+    #[test]
+    fn catalog_plan_changes_invalidate_durable_partial_identity() {
+        let schema = super::super::convert::schema_hash();
+        let catalog = crate::catalog::data();
+        let fields = summary::fields();
+        let ips = summary::ip_sketch_fields();
+        let current = current_request_catalog_plan_id();
+        let mut fewer_fields = fields.to_vec();
+        fewer_fields.pop();
+        let mut reversed_fields = fields.to_vec();
+        reversed_fields.reverse();
+        let mut fewer_ips = ips.to_vec();
+        fewer_ips.pop();
+        let mut changed_enum = catalog.clone();
+        changed_enum["enum_encodings"]["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
+        let changed = [
+            request_catalog_plan_id(schema, &fewer_fields, ips, catalog),
+            request_catalog_plan_id(schema, &reversed_fields, ips, catalog),
+            request_catalog_plan_id(schema, fields, &fewer_ips, catalog),
+            request_catalog_plan_id("other-schema", fields, ips, catalog),
+            request_catalog_plan_id(schema, fields, ips, &changed_enum),
+        ];
+        let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+        for plan in changed {
+            assert_ne!(plan, current);
+            let other_layout = Acc::layout().replace(current, &plan);
+            assert_ne!(partial_fp(&other_layout, names), partial_fingerprint(names));
+        }
+    }
+
+    #[test]
+    fn catalog_plan_identity_ignores_presentation_metadata() {
+        let mut catalog = crate::catalog::data().clone();
+        catalog["fields"][0]["label"] = serde_json::json!("A different display label");
+        assert_eq!(
+            request_catalog_plan_id(
+                super::super::convert::schema_hash(),
+                summary::fields(),
+                summary::ip_sketch_fields(),
+                &catalog,
+            ),
+            current_request_catalog_plan_id()
         );
     }
 
