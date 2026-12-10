@@ -13626,6 +13626,8 @@ export interface components {
             accelerated: boolean;
             /** Acceleration Source */
             acceleration_source?: string | null;
+            /** Slo Window May Be Incomplete */
+            slo_window_may_be_incomplete?: boolean | null;
         } & {
             [key: string]: unknown;
         };

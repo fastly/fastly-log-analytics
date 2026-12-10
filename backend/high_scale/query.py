@@ -7346,6 +7346,9 @@ def query_endpoint(
     non_cte_tables = _collect_non_cte_base_tables(post_val.parse_tree)
     archive_tables = non_cte_tables & _archive_view_tables
     mv_tables = non_cte_tables & _slo_mv_tables
+    slo_coverage = (
+        {"slo_window_may_be_incomplete": True} if mv_tables and (start_time is not None or end_time is not None) else {}
+    )
     resolved_scope_tables = {tbl.lower() for tbl in fact_tables} | archive_tables | mv_tables
     if non_cte_tables and (
         (not fact_tables and not archive_tables and not mv_tables) or not non_cte_tables.issubset(resolved_scope_tables)
@@ -7391,6 +7394,7 @@ def query_endpoint(
                 explain_plan=None,
                 accelerated=False,
                 acceleration_source=None,
+                **slo_coverage,
             )
         archive_manifests_truncated = raw_manifest_ids is not None and len(raw_manifest_ids) > _ARCHIVE_MAX_MANIFESTS
         manifest_ids = raw_manifest_ids[:_ARCHIVE_MAX_MANIFESTS] if raw_manifest_ids is not None else None
@@ -7537,6 +7541,7 @@ def query_endpoint(
                 explain_plan=None,
                 accelerated=False,
                 acceleration_source=None,
+                **slo_coverage,
             )
         raise RuntimeError(err_msg) from e
     timer.mark("execute", t0)
@@ -7599,6 +7604,7 @@ def query_endpoint(
         explain_plan=explain_plan,
         accelerated=accelerated,
         acceleration_source=acceleration_source,
+        **slo_coverage,
     )
     if cache_key is not None:
         _HS_QUERY_RESULT_CACHE[cache_key] = dict(out)

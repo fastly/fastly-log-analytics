@@ -550,7 +550,7 @@ def test_slo_console_end_scope_excludes_buckets_crossing_end(monkeypatch, table,
 
     monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
     service = SimpleNamespace(service_id="svc", client=Client())
-    query_endpoint(
+    result = query_endpoint(
         service,
         QueryRequest(sql=f"SELECT * FROM {table}"),
         "2026-12-01T10:02:30Z",
@@ -563,6 +563,7 @@ def test_slo_console_end_scope_excludes_buckets_crossing_end(monkeypatch, table,
     assert "window_start >= " in scope
     assert f"window_start + INTERVAL {duration} <= " in scope
     assert r"2026-12-01 11:02:30.123456" in scope
+    assert result["slo_window_may_be_incomplete"] is True
 
 
 def test_slo_console_unbounded_query_keeps_each_table_unbounded(monkeypatch):
@@ -576,7 +577,7 @@ def test_slo_console_unbounded_query_keeps_each_table_unbounded(monkeypatch):
             return []
 
     monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
-    query_endpoint(
+    result = query_endpoint(
         SimpleNamespace(service_id="svc", client=Client()),
         QueryRequest(sql="SELECT * FROM slo_burn_5m a JOIN slo_burn_hourly b ON a.window_start = b.window_start"),
         None,
@@ -587,6 +588,48 @@ def test_slo_console_unbounded_query_keeps_each_table_unbounded(monkeypatch):
     assert "slo_burn_5m" in scope and "slo_burn_hourly" in scope
     assert scope.count(r"service_id = \'svc\'") == 2
     assert "window_start" not in scope
+    assert not result.get("slo_window_may_be_incomplete", False)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-12-01T10:02:30Z", None),
+        (None, "2026-12-01T11:00:00Z"),
+    ],
+)
+def test_slo_console_warns_for_each_bounded_edge(monkeypatch, start, end):
+    class Client:
+        def execute(self, sql, params=None, settings=None, rewrite_cf=True):
+            return [{"n": 0}] if "FROM system.one" in sql else []
+
+    monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
+    result = query_endpoint(
+        SimpleNamespace(service_id="svc", client=Client()),
+        QueryRequest(sql="SELECT sum(total_requests) FROM slo_burn_5m"),
+        start,
+        end,
+        mask_ips=False,
+    )
+    assert result["slo_window_may_be_incomplete"] is True
+
+
+def test_slo_console_warns_when_empty_archive_short_circuits_mixed_query(monkeypatch):
+    monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
+    monkeypatch.setattr(
+        "backend.core.fos_client.get_source_for_service",
+        lambda _service_id: {"endpoint": "example.invalid", "bucket": "bucket"},
+    )
+    monkeypatch.setattr("backend.high_scale.query._resolve_archive_manifest_ids", lambda *_args: ())
+    result = query_endpoint(
+        SimpleNamespace(service_id="svc", client=MagicMock()),
+        QueryRequest(sql="SELECT * FROM slo_burn_5m a JOIN archive_logs b ON a.service_id = b.service_id"),
+        "2026-12-01T10:02:30Z",
+        "2026-12-01T11:02:30Z",
+        mask_ips=False,
+    )
+    assert result["row_count"] == 0
+    assert result["slo_window_may_be_incomplete"] is True
 
 
 def test_slo_burn_alert_cooldown_and_unconditional_payload():
@@ -703,6 +746,7 @@ def test_analyst_auxiliary_query_routes_through_high_scale_client_and_masks_ips(
     )
     assert r.status_code == 200, r.text
     assert r.json()["row_count"] == 1
+    assert r.json()["slo_window_may_be_incomplete"] is True
     scope = captured["settings"]["additional_table_filters"]
     assert "window_start + INTERVAL 5 MINUTE <=" in scope
     assert "2026-12-01 00:07:00.000000" in scope

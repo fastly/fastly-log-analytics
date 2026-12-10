@@ -48,6 +48,12 @@ export function ResultsTable({
         </span>
       </div>
 
+      {data.slo_window_may_be_incomplete && (
+        <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+          SLO rollup results may omit events at the requested time boundaries.
+        </p>
+      )}
+
       <div className="border rounded-lg bg-card overflow-hidden">
         <DataTable
           tableCaption="Log Explorer Data Results"

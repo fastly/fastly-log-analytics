@@ -416,6 +416,7 @@ class QueryResponse(WireSafeModel):
     explain_plan: str | None = None
     accelerated: bool = False
     acceleration_source: str | None = None
+    slo_window_may_be_incomplete: bool | None = None
 
 
 class PresetQuery(WireSafeModel):

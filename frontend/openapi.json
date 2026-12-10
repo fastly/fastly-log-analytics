@@ -67600,6 +67600,17 @@
               }
             ],
             "title": "Acceleration Source"
+          },
+          "slo_window_may_be_incomplete": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slo Window May Be Incomplete"
           }
         },
         "additionalProperties": true,
