@@ -14,6 +14,7 @@ import { parseEpochMs, roundTo } from "./engine-utils";
 import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from "./query-params";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
+import { sourceFieldCoverageSql } from "./source-coverage";
 export { parseEpochMs, roundTo };
 
 export const TCP_FIELDS = [
@@ -502,6 +503,7 @@ const NETWORK_SCAN_COLUMNS_BY_SCAN: Record<NetworkScan, readonly string[]> = {
   transport: [
     "resp_bytes", "resp_body_size", "proto", "protocol", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
     "ploss", "client_ploss", "retrans", "client_tcpi_delta_retrans", "delivery_rate", "tcpi_delivery_rate",
+    "_fla_source_fields_v1",
   ],
 };
 
@@ -1382,12 +1384,14 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
   const engine = params.engine ?? getDuckDBEngine().readContext();
   params = { ...params, customColumnTypes: engine.getCustomColumnTypes?.() };
   const where = buildWhereClause(params);
+  const retransCoverage = sourceFieldCoverageSql(await engine.getPresentColumns(), "retrans");
   const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
       SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
         COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
         COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
         COALESCE(client_ploss, ploss) AS ploss_value,
         COALESCE(retrans, client_tcpi_delta_retrans) AS retrans_value,
+        ${retransCoverage} AS retrans_covered,
         COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
       FROM requests WHERE ${where}
     ), grouped AS (
@@ -1395,7 +1399,9 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
         COUNT(*) AS total_requests,
         SUM(bytes) AS bandwidth_bytes,
         QUANTILE_CONT(rtt_us, [0.5, 0.9, 0.95, 0.99]) AS rtt_quantiles,
-        COUNT(*) FILTER (WHERE retrans_value > 0) * 100.0 / NULLIF(COUNT(*), 0) AS retrans_rate_pct,
+        CASE WHEN BOOL_AND(retrans_covered AND retrans_value IS NOT NULL)
+          THEN COUNT(*) FILTER (WHERE retrans_value > 0) * 100.0 / NULLIF(COUNT(*), 0)
+          ELSE NULL END AS retrans_rate_pct,
         AVG(ploss_value) * 100.0 AS packet_loss_pct,
         AVG(delivery_rate_value) * 8.0 / 1000000.0 AS delivery_rate_mbps
       FROM scoped GROUP BY GROUPING SETS ((), (protocol_key))
@@ -1556,6 +1562,7 @@ export async function handleNetworkRequestChunked(
 
   let tTotal = 0; let tBandwidth = 0; let tRetrans = 0; let tPlossSum = 0; let tPlossCnt = 0;
   let tDeliverySum = 0; let tDeliveryCnt = 0;
+  let tRetransCovered = true;
   const tRtt = new TDigest();
   const tProtos = new Map<string, number>();
 
@@ -1909,12 +1916,14 @@ export async function handleNetworkRequestChunked(
     }
 
     if (wantTransport) {
+      const retransCoverage = sourceFieldCoverageSql(await engine.getPresentColumns(), "retrans");
       const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
           SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
             COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
             COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
             COALESCE(client_ploss, ploss) AS ploss_value,
             COALESCE(retrans, client_tcpi_delta_retrans) AS retrans_value,
+            ${retransCoverage} AS retrans_covered,
             COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
           FROM requests WHERE ${where}
         )
@@ -1924,6 +1933,7 @@ export async function handleNetworkRequestChunked(
           QUANTILE_CONT(rtt_us / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
           MAX(rtt_us) / 1000.0 AS rtt_max,
           COUNT(*) FILTER (WHERE retrans_value > 0) AS retrans_cnt,
+          BOOL_AND(retrans_covered AND retrans_value IS NOT NULL) AS retrans_covered,
           SUM(ploss_value) AS ploss_sum, COUNT(ploss_value) AS ploss_n,
           SUM(delivery_rate_value) AS deliv_sum, COUNT(delivery_rate_value) AS deliv_n
         FROM scoped GROUP BY GROUPING SETS ((), (protocol_key))`, [], params.signal);
@@ -1932,6 +1942,7 @@ export async function handleNetworkRequestChunked(
           tTotal += Number(r.total_requests ?? 0);
           tBandwidth += Number(r.bandwidth_bytes ?? 0);
           tRetrans += Number(r.retrans_cnt ?? 0);
+          if (Number(r.total_requests ?? 0) > 0) tRetransCovered &&= r.retrans_covered === true;
           tPlossSum += Number(r.ploss_sum ?? 0); tPlossCnt += Number(r.ploss_n ?? 0);
           tDeliverySum += Number(r.deliv_sum ?? 0); tDeliveryCnt += Number(r.deliv_n ?? 0);
           addDigest(tRtt, r, "rtt");
@@ -2271,7 +2282,7 @@ export async function handleNetworkRequestChunked(
       tcp_rtt_p90_ms: tRtt.quantile(0.9),
       tcp_rtt_p95_ms: tRtt.quantile(0.95),
       tcp_rtt_p99_ms: tRtt.quantile(0.99),
-      retrans_rate_pct: tTotal > 0 ? roundTo((tRetrans * 100) / tTotal, 2) : null,
+      retrans_rate_pct: tTotal > 0 && tRetransCovered ? roundTo((tRetrans * 100) / tTotal, 2) : null,
       packet_loss_pct: tPlossCnt > 0 ? (tPlossSum / tPlossCnt) * 100 : null,
       delivery_rate_mbps: tDeliveryCnt > 0 ? (tDeliverySum / tDeliveryCnt) * 8 / 1_000_000 : null,
       has_transport_data: Array.isArray(params.active_log_field_ids) ? missingFields.length < transportFields.length : tTotal > 0,

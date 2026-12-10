@@ -17,6 +17,37 @@ fn ttfb_us(r: &Value) -> Option<i64> {
     f(r, "ttfb").map(|t| (t * 1e6).round() as i64)
 }
 
+#[test]
+fn transport_preserves_retransmission_sample_counts_including_zero() {
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
+
+    let rows = [
+        json!({"timestamp": iso(BASE * 1000), "retrans": 0}),
+        json!({"timestamp": iso(BASE * 1000 + 1), "retrans": 2}),
+        json!({"timestamp": iso(BASE * 1000 + 2)}),
+    ];
+    let b = batch(&rows);
+    let bytes = summary::write_summary(&[&b], BASE).unwrap();
+    let out = read(&bytes);
+    let transport = bundle(&out, "transport");
+    let overall = transport
+        .iter()
+        .find(|row| row["field"] == "overall")
+        .unwrap();
+    assert_eq!(overall["requests"], 3);
+    assert_eq!(overall["count"], 2);
+    assert_eq!(overall["retrans_count"], 1);
+    let hour = bundles::merge(&[&bytes], BASE, Unit::Hour).unwrap();
+    let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+    for bytes in [&hour, &day] {
+        let out = read(bytes);
+        for row in bundle(&out, "transport") {
+            assert_eq!(row["count"], 2);
+            assert_eq!(row["retrans_count"], 1);
+        }
+    }
+}
+
 /// The /network keys and sums for one group of rows.
 fn check_net_group(row: &Map<String, Value>, group: &[&Value], what: &str) {
     let n = |pred: &dyn Fn(&Value) -> bool| group.iter().filter(|r| pred(r)).count() as i64;

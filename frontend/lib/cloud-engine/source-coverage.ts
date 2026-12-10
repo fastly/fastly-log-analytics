@@ -60,9 +60,14 @@ export function legacyFieldHasValueEvidence(field: string): boolean {
 }
 
 export function statusCoverageSql(columns: ReadonlySet<string>): string {
-  const legacy = columns.has("status") ? '"status" IS NOT NULL' : "FALSE";
+  return sourceFieldCoverageSql(columns, "status");
+}
+
+export function sourceFieldCoverageSql(columns: ReadonlySet<string>, field: string): string {
+  const legacy = field === "status" && columns.has("status") ? '"status" IS NOT NULL' : "FALSE";
   if (!columns.has("_fla_source_fields_v1")) return `(${legacy})`;
-  const slot = GENERATED_CLOUD_WIRE_SLOTS.status;
+  const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
+  if (slot === undefined) return "(FALSE)";
   const bit = slot % 8;
   const position = Math.floor(slot / 8) * 2 + (bit < 4 ? 2 : 1);
   const mask = 1 << (bit % 4);

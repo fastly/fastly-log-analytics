@@ -1598,6 +1598,7 @@ struct Transport {
     ploss: (f64, i64),
     delivery: (f64, i64),
     retrans: i64,
+    retrans_samples: i64,
 }
 
 impl Transport {
@@ -1607,7 +1608,7 @@ impl Transport {
         rtt: Option<(i64, i16)>,
         ploss: Option<f64>,
         rate: Option<f64>,
-        retrans: bool,
+        retrans: Option<f64>,
     ) {
         self.requests += 1;
         self.bytes += bytes;
@@ -1622,7 +1623,8 @@ impl Transport {
             self.delivery.0 += r;
             self.delivery.1 += 1;
         }
-        self.retrans += i64::from(retrans);
+        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
+        self.retrans_samples += i64::from(retrans.is_some());
     }
 
     fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
@@ -1639,6 +1641,7 @@ impl Transport {
             (C::DeliveryRateSum, V::F(self.delivery.0)),
             (C::DeliveryRateCount, V::I(self.delivery.1)),
             (C::RetransCount, V::I(self.retrans)),
+            (C::Count, V::I(self.retrans_samples)),
         ];
         push_hists(&mut row, &[C::RttHist], std::slice::from_ref(&rtt));
         out.push(&row);
@@ -2685,13 +2688,13 @@ fn write_v3<'a>(
                 lat(c.transport_rtt.get(i).map(|v| v.round() as i64)),
                 c.delivery.get(i),
             );
-            transport.add(body, t_rtt, n.ploss, rate, n.retrans);
+            transport.add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
             by_transport
                 .entry(Cow::Borrowed(
                     c.transport_proto.get(i, false).unwrap_or("Unknown"),
                 ))
                 .or_default()
-                .add(body, t_rtt, n.ploss, rate, n.retrans);
+                .add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
             for (k, col) in filter_cols.iter().enumerate() {
                 if let Some(col) = col {
                     col.for_each_key(i, true, |key| {

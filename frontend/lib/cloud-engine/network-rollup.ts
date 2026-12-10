@@ -659,7 +659,8 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
     tcp_rtt_p90_ms: rtt(0.9),
     tcp_rtt_p95_ms: rtt(0.95),
     tcp_rtt_p99_ms: rtt(0.99),
-    retrans_rate_pct: total > 0 ? roundTo((retransCount * 100) / total, 2) : null,
+    retrans_rate_pct: total > 0 && agg?.count === total && result.rollup.present?.has("ins_source/retrans")
+      ? roundTo((retransCount * 100) / total, 2) : null,
     packet_loss_pct: agg?.plossCount ? (agg.plossSum / agg.plossCount) * 100 : null,
     delivery_rate_mbps: agg?.deliveryCount ? ((agg.deliverySum / agg.deliveryCount) * 8) / 1_000_000 : null,
     has_transport_data: Array.isArray(activeLogFieldIds)
@@ -713,15 +714,16 @@ export function networkRollupEligible(path: string, params: NetworkQueryParams):
  * the row groups that hold them.
  */
 export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals"],
+  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals", "ins_source"],
   columns: [
-    "label", "requests", "status_5xx", "cache_hits", "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
+    "label", "requests", "count", "status_5xx", "cache_hits", "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
     "ploss_count", "cwnd_sum", "cwnd_count", "rttvar_sum", "rttvar_count", "retrans_count", "lat_sum", "lon_sum",
     "geo_count", "delivery_rate_sum", "delivery_rate_count", "throughput_sum", "throughput_count", "ttfb_sum",
     "sample_key", "rtt_hist", "ttfb_hist",
   ],
   only: {
     label: ["dims", "series5", "quality"],
+    count: ["transport"],
     status_5xx: ["dims", "series5", "transport"],
     cache_hits: ["dims"],
     resp_bytes_sum: ["dims", "transport"],

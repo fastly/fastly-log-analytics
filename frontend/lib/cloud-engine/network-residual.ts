@@ -1,6 +1,7 @@
 import { parquetMetadata } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
+import { sourceFieldsFromMarker } from "./source-coverage";
 import {
   type Rollup,
   type RollupAgg,
@@ -37,7 +38,8 @@ const PRESENT = [
   "shield_routes/route",
 ] as const;
 
-const KEYS = new Set<string>([...PRESENT, "sample"]);
+const RETRANS_SOURCE = new Set(["retrans"]);
+const KEYS = new Set<string>([...PRESENT, "sample", "ins_source/retrans"]);
 
 const COLUMNS = [
   "timestamp",
@@ -68,6 +70,8 @@ const COLUMNS = [
   "rttvar",
   "client_tcpi_rttvar",
   "retrans",
+  "_fla_source_fields_v1",
+  "client_tcpi_delta_retrans",
   "client_tcpi_total_retrans",
   "delivery_rate",
   "client_tcpi_delivery_rate",
@@ -167,7 +171,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v1",
+  id: "network-residual-v2",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -185,6 +189,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
     const transportProto = new Map<string, RollupAgg>();
     const shieldRoutes = new Map<string, RollupAgg>();
     let samples: RollupSample[] = [];
+    let retransCovered = true;
 
     return {
       async add(file) {
@@ -225,7 +230,8 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const rttvarCol = columns.get("rttvar") ?? empty;
         const clientRttvarCol = columns.get("client_tcpi_rttvar") ?? empty;
         const retransCol = columns.get("retrans") ?? empty;
-        const clientRetransCol = columns.get("client_tcpi_total_retrans") ?? empty;
+        const sourceMarkers = columns.get("_fla_source_fields_v1") ?? empty;
+        const clientRetransCol = columns.get("client_tcpi_delta_retrans") ?? columns.get("client_tcpi_total_retrans") ?? empty;
         const deliveryCol = columns.get("delivery_rate") ?? empty;
         const clientDeliveryCol = columns.get("client_tcpi_delivery_rate") ?? empty;
         const latCol = columns.get("lat") ?? empty;
@@ -284,6 +290,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
           const retransVal = toFiniteNumber(retransCol[i]) ?? toFiniteNumber(clientRetransCol[i]);
           const retrans = retransVal !== null && retransVal > 0;
+          retransCovered &&= sourceFieldsFromMarker(sourceMarkers[i], RETRANS_SOURCE).has("retrans");
           const deliveryRate = toFiniteNumber(deliveryCol[i]) ?? toFiniteNumber(clientDeliveryCol[i]);
           const lat = toFiniteNumber(latCol[i]);
           const lon = toFiniteNumber(lonCol[i]);
@@ -360,6 +367,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
             getOrCreateAgg(transportProto, transportProtoKey),
           ]) {
             tAgg.requests += 1;
+            if (retransVal !== null) tAgg.count += 1;
             tAgg.respBytes += bodyInt;
             if (transportRtt !== null) (tAgg.hists.rtt ??= new Histogram()).add(Math.round(transportRtt));
             if (ploss !== null) { tAgg.plossSum += ploss; tAgg.plossCount += 1; }
@@ -446,7 +454,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
             ],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set(PRESENT),
+          present: new Set([...PRESENT, ...(retransCovered ? ["ins_source/retrans"] : [])]),
           samples: trimSamples(samples),
         };
       },

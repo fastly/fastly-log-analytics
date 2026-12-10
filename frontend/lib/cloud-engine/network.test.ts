@@ -550,7 +550,7 @@ describe("Feature F21 — Network cloud-engine", () => {
     }
   });
 
-  it("normalizes short protocol strings, populates retrans_rate_pct, numeric bandwidth_bytes, 1% worst floor, and leaderboard trend", async () => {
+  it("normalizes protocols, keeps historical retransmissions unknown, and preserves bandwidth, worst floor, and trend", async () => {
     expect([
       normalizeProtocolBucket("1.1"),
       normalizeProtocolBucket("1.0"),
@@ -587,7 +587,7 @@ describe("Feature F21 — Network cloud-engine", () => {
       const bundle = await queryNetworkBundle({ engine, bucket_seconds: 3600 });
       const tr = bundle.transport as Record<string, unknown>;
       expect(typeof tr.bandwidth_bytes).toBe("number");
-      expect(tr.retrans_rate_pct).toBeCloseTo((2 * 100) / 105, 1);
+      expect(tr.retrans_rate_pct).toBeNull();
       const protoMap = Object.fromEntries(
         bundle.transport.protocol_distribution.map((p: { protocol: string; requests: number }) => [p.protocol, p.requests]),
       );
