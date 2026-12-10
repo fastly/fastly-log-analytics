@@ -2553,6 +2553,27 @@ async function collectAggregator(
             ? await reader(file)
             : null;
         assertActive();
+        if (projected?.empty) {
+          const emptyRead = await projected.read();
+          assertActive();
+          const footerDownloaded = emptyRead.downloaded ?? 0;
+          if (footerDownloaded > 0) {
+            downloaded = true;
+            stats.bytes += footerDownloaded;
+            progress.downloadedBytes += footerDownloaded;
+          }
+          if (downloaded) {
+            stats.fetched++;
+            if (footerDownloaded > 0) {
+              progress.rangedFiles = (progress.rangedFiles ?? 0) + 1;
+            }
+          } else {
+            stats.cached++;
+            progress.cachedBytes += file.size;
+          }
+          finishFile();
+          return;
+        }
         const held = projected ? projected.bytes : file.size;
         await acquireWhole(held);
         wholeBytes = held;

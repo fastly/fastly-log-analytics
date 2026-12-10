@@ -1791,6 +1791,34 @@ def test_get_pg_pool_passes_open_true_explicitly():
         setattr(pg_pool_mod, "_pool", orig_pool)
 
 
+@pytest.mark.no_postgres
+def test_get_pg_pool_enables_libpq_tcp_keepalives(monkeypatch):
+    import backend.core.metadata.pg_pool as pg_pool_mod
+
+    orig_pool = pg_pool_mod._pool
+    captured_kwargs: dict = {}
+
+    class _FakePool:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        def close(self, timeout=1.0):
+            pass
+
+    try:
+        monkeypatch.setenv("METADATA_DSN", "postgresql://user:pass@localhost:5432/db")
+        setattr(pg_pool_mod, "_pool", None)
+        with patch.object(pg_pool_mod, "ConnectionPool", _FakePool):
+            pg_pool_mod.get_pg_pool()
+        pool_kwargs = captured_kwargs.get("kwargs") or {}
+        assert pool_kwargs.get("keepalives") == 1
+        assert pool_kwargs.get("keepalives_idle") == 30
+        assert pool_kwargs.get("keepalives_interval") == 10
+        assert pool_kwargs.get("keepalives_count") == 3
+    finally:
+        setattr(pg_pool_mod, "_pool", orig_pool)
+
+
 def test_close_pg_pool_returns_this_threads_connection_and_the_next_use_opens_a_fresh_pool(monkeypatch):
     import weakref
 

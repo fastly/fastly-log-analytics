@@ -82,7 +82,14 @@ def get_pg_pool() -> ConnectionPool:
         min_size = min(int(os.environ.get("METADATA_PG_POOL_MIN", "2")), max_size)
         _pool = ConnectionPool(
             conninfo=dsn,
-            kwargs={"row_factory": _compat_row_factory, "autocommit": True},
+            kwargs={
+                "row_factory": _compat_row_factory,
+                "autocommit": True,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
             min_size=min_size,
             max_size=max_size,
             timeout=float(os.environ.get("METADATA_PG_POOL_TIMEOUT", "30")),

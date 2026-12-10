@@ -551,6 +551,18 @@ _ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX_DDL = (
     "INCLUDE (artifact_size, archive_expired_at) "
     "WHERE state <> 'artifact_uploading' AND archive_expired_at IS NOT NULL"
 )
+DELETION_AUTHORIZATIONS_MANIFEST_INDEX = "high_scale_deletion_authorizations_manifest_idx"
+_DELETION_AUTHORIZATIONS_MANIFEST_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {DELETION_AUTHORIZATIONS_MANIFEST_INDEX} "
+    "ON high_scale_deletion_authorizations (manifest_id, object_id)"
+)
+PUBLICATION_MANIFESTS_PRUNE_INDEX = "high_scale_publication_manifests_prune_idx"
+_PUBLICATION_MANIFESTS_PRUNE_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {PUBLICATION_MANIFESTS_PRUNE_INDEX} "
+    "ON high_scale_publication_manifests (service_id, updated_at, batch_id) "
+    "INCLUDE (domain) "
+    "WHERE status IN ('visible', 'superseded', 'abandoned')"
+)
 _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (SOURCE_OBJECTS_BILLING_INDEX, _SOURCE_OBJECTS_BILLING_INDEX_DDL),
     (SOURCE_OBJECTS_UPDATED_BILLING_INDEX, _SOURCE_OBJECTS_UPDATED_BILLING_INDEX_DDL),
@@ -562,6 +574,8 @@ _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (SOURCE_OBJECTS_DELETED_BILLING_INDEX, _SOURCE_OBJECTS_DELETED_BILLING_INDEX_DDL),
     (ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX, _ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX_DDL),
     (ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX, _ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX_DDL),
+    (DELETION_AUTHORIZATIONS_MANIFEST_INDEX, _DELETION_AUTHORIZATIONS_MANIFEST_INDEX_DDL),
+    (PUBLICATION_MANIFESTS_PRUNE_INDEX, _PUBLICATION_MANIFESTS_PRUNE_INDEX_DDL),
 )
 # A concurrent build waits for every older transaction in the database; an idle-in-transaction session would
 # otherwise stall the booting worker forever. Timing out leaves an INVALID index the next boot rebuilds.
@@ -2548,6 +2562,8 @@ class PostgresControlPlane:
             return counts
 
         with self.transaction() as connection:
+            connection.execute("SET LOCAL lock_timeout = '5s'")
+            connection.execute("SET LOCAL statement_timeout = '30s'")
             if prunable_base:
                 base_domains = sorted(prunable_base)
                 archive_expired_cutoff_days = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
@@ -2563,7 +2579,8 @@ class PostgresControlPlane:
                     "AND am.archive_expired_at IS NOT NULL "
                     "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
                     "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
-                    "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s"
+                    "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s "
+                    "FOR UPDATE OF ms SKIP LOCKED"
                     ")",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
@@ -2578,7 +2595,8 @@ class PostgresControlPlane:
                     "AND am.archive_expired_at IS NOT NULL "
                     "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
                     "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
-                    "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s"
+                    "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s "
+                    "FOR UPDATE OF da SKIP LOCKED"
                     ")",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
@@ -2594,7 +2612,8 @@ class PostgresControlPlane:
                     "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "AND NOT EXISTS (SELECT 1 FROM high_scale_archive_manifest_sources ms WHERE ms.manifest_id = am.manifest_id) "
                     "AND NOT EXISTS (SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.manifest_id = am.manifest_id) "
-                    "ORDER BY am.archive_expired_at, am.manifest_id LIMIT %s"
+                    "ORDER BY am.archive_expired_at, am.manifest_id LIMIT %s "
+                    "FOR UPDATE OF am SKIP LOCKED"
                     ")",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
@@ -2624,7 +2643,8 @@ class PostgresControlPlane:
                         "AND NOT EXISTS ("
                         "SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.object_id = so.object_id"
                         ") "
-                        "ORDER BY so.updated_at, so.object_id LIMIT %s"
+                        "ORDER BY so.updated_at, so.object_id LIMIT %s "
+                        "FOR UPDATE OF so SKIP LOCKED"
                         ")",
                         (service_id, doms, updated_cutoff_days, discovered_cutoff_days, remaining),
                     )
@@ -2645,7 +2665,8 @@ class PostgresControlPlane:
                     "WHERE pm.service_id = %s AND pm.domain = ANY(%s) "
                     "AND pm.status IN ('visible', 'superseded', 'abandoned') "
                     "AND pm.updated_at < statement_timestamp() - make_interval(days => %s) "
-                    "ORDER BY pm.updated_at, pm.batch_id LIMIT %s"
+                    "ORDER BY pm.updated_at, pm.batch_id LIMIT %s "
+                    "FOR UPDATE OF pm SKIP LOCKED"
                     ")",
                     (service_id, doms, cutoff_days, remaining),
                 )

@@ -63,6 +63,56 @@ def test_concurrent_billing_indexes_include_all_five_partial_covering_indexes() 
             assert frag in ddl
 
 
+def test_concurrent_prune_indexes_registered_outside_schema_ddl() -> None:
+    idx_map = dict(cp_mod._CONCURRENT_BILLING_INDEXES)
+    expected = {
+        cp_mod.DELETION_AUTHORIZATIONS_MANIFEST_INDEX: (
+            "high_scale_deletion_authorizations_manifest_idx",
+            "ON high_scale_deletion_authorizations (manifest_id, object_id)",
+        ),
+        cp_mod.PUBLICATION_MANIFESTS_PRUNE_INDEX: (
+            "high_scale_publication_manifests_prune_idx",
+            "ON high_scale_publication_manifests (service_id, updated_at, batch_id) INCLUDE (domain)",
+            "WHERE status IN ('visible', 'superseded', 'abandoned')",
+        ),
+    }
+    for const_name, fragments in expected.items():
+        assert const_name == fragments[0]
+        assert const_name in idx_map
+        ddl = idx_map[const_name]
+        assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+        for frag in fragments[1:]:
+            assert frag in ddl
+        assert fragments[0] not in cp_mod.SCHEMA_DDL
+
+
+def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
+    executed: list[str] = []
+
+    class _FakeCur:
+        rowcount = 0
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCur:
+            executed.append(sql)
+            return _FakeCur()
+
+    class _FakeControl:
+        @contextmanager
+        def transaction(self):
+            yield _FakeConn()
+
+        prune_expired_ledger_rows = cp_mod.PostgresControlPlane.prune_expired_ledger_rows
+
+    _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 10}, limit=50)
+    assert any("SET LOCAL lock_timeout" in s for s in executed)
+    assert any("SET LOCAL statement_timeout" in s for s in executed)
+    deletes = [s for s in executed if s.startswith("DELETE FROM ")]
+    assert len(deletes) == 5
+    for alias in ("ms", "da", "am", "so", "pm"):
+        assert any(f"FOR UPDATE OF {alias} SKIP LOCKED" in s for s in deletes)
+
+
 def test_usage_swr_caches_use_24h_stale_ttl_and_prewarm_covers_7d_and_30d(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
