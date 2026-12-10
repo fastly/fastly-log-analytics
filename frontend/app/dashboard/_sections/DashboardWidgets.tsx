@@ -4,7 +4,7 @@ import React from 'react'
 import dynamic from 'next/dynamic'
 import type { components } from '@/types/api.generated'
 import {
-  CARD_CATEGORIES, CATEGORIZED_CARD_IDS, CUSTOM_TINT,
+  CARD_CATEGORIES, CATEGORIZED_CARD_IDS, CLOUD_ONLY_CARD_IDS, CUSTOM_TINT,
   type DashboardCard,
 } from '@/hooks/useDashboardCards'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
@@ -65,7 +65,10 @@ export function CardGrid({
     if (isReady) return null
     return (
       <div className="flex flex-col gap-4">
-        {CARD_CATEGORIES.map((cat) => (
+        {CARD_CATEGORIES.map(cat => ({
+          ...cat,
+          cardIds: cat.cardIds.filter(id => !CLOUD_ONLY_CARD_IDS.has(id)),
+        })).filter(cat => cat.cardIds.length > 0).map((cat) => (
           <section key={`skel-${cat.id}`} className={cn('rounded-lg border', cat.tint.bg, cat.tint.border)}>
             <div className="w-full flex items-center gap-2 px-4 py-2.5">
               <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />

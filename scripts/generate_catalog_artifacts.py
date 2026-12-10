@@ -135,6 +135,7 @@ def _render_ts() -> str:
     )
     insight_summary_contract = _insight_summary_contract(definitions, known_fields)
     ui_cats = catalog.get_ui_card_categories()
+    cloud_only_cards = catalog.get_cloud_only_dashboard_card_ids()
     cloud_cats = catalog.get_cloud_card_categories()
     cloud_ids = [fid for cat in cloud_cats for fid in cat["cardIds"]]
     by_id = {str(entry["id"]): entry for entry in catalog.LOG_FIELD_CATALOG}
@@ -252,6 +253,8 @@ def _render_ts() -> str:
         "};",
         "",
         f"export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = {json.dumps(ui_cats, indent=2)};",
+        "",
+        f"export const GENERATED_CLOUD_ONLY_CARD_IDS: string[] = {json.dumps(cloud_only_cards, indent=2)};",
         "",
         f"export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = {json.dumps(cloud_cats, indent=2)};",
         "",

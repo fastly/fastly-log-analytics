@@ -404,6 +404,80 @@ def test_generator_rejects_unknown_card_category(
             catalog.get_cloud_summary_fields()
 
 
+def test_cloud_only_card_reaches_ui_with_generated_edition_restriction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._f(
+        "extension_cloud_card",
+        "A",
+        "Cloud Card",
+        "Synthetic logged field.",
+        '"extension_cloud_card":"x"',
+        cloud_card_category="request",
+        dashboard_cloud_only=True,
+    )
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    rendered = generator._render_ts()
+
+    def generated(name: str) -> Any:
+        value = rendered.split(f"export const {name}:", 1)[1].split(" = ", 1)[1]
+        return json.JSONDecoder().raw_decode(value)[0]
+
+    ui = generated("GENERATED_UI_CARD_CATEGORIES")
+    assert "extension_cloud_card" in next(category["cardIds"] for category in ui if category["id"] == "request")
+    assert "extension_cloud_card" in generated("GENERATED_TOP_N_CARD_IDS")
+    assert generated("GENERATED_CLOUD_ONLY_CARD_IDS") == ["extension_cloud_card"]
+
+
+@pytest.mark.parametrize("value", [0, "", None])
+def test_cloud_only_card_rejects_nonboolean_falsy_declarations(value: Any) -> None:
+    with pytest.raises(ValueError, match="extension_cloud_card.*dashboard_cloud_only.*boolean"):
+        catalog._f("extension_cloud_card", "A", "Card", "Synthetic field.", '"x":"y"', dashboard_cloud_only=value)
+
+
+@pytest.mark.parametrize(("vcl", "category"), [('"x":"y"', None), (None, "request")])
+def test_cloud_only_card_requires_logged_cloud_card(
+    monkeypatch: pytest.MonkeyPatch, vcl: str | None, category: str | None
+) -> None:
+    field = catalog._f(
+        "extension_cloud_card",
+        "A",
+        "Card",
+        "Synthetic field.",
+        vcl,
+        cloud_card_category=category,
+        dashboard_cloud_only=True,
+    )
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_cloud_card.*requires a logged Cloud card"):
+        catalog.get_ui_card_categories()
+
+
+@pytest.mark.parametrize(
+    ("group", "vcl"),
+    [
+        ("METRICS", '"x":"y"'),
+        ("INTERNAL", '"x":"y"'),
+        ("VIRTUAL", '"x":"y"'),
+        ("custom", '"x":"y"'),
+        ("A", ""),
+    ],
+)
+def test_cloud_only_card_rejects_non_loggable_fields(monkeypatch: pytest.MonkeyPatch, group: str, vcl: str) -> None:
+    field = catalog._f(
+        "extension_cloud_card",
+        group,
+        "Card",
+        "Synthetic field.",
+        vcl,
+        cloud_card_category="request",
+        dashboard_cloud_only=True,
+    )
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_cloud_card.*requires a logged Cloud card"):
+        catalog.get_ui_card_categories()
+
+
 def test_catalog_artifacts_generator_check_passes() -> None:
     import subprocess
     import sys

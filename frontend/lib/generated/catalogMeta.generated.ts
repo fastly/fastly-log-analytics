@@ -767,6 +767,8 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
   }
 ];
 
+export const GENERATED_CLOUD_ONLY_CARD_IDS: string[] = [];
+
 export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
   {
     "id": "request",

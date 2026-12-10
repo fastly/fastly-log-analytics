@@ -44,6 +44,12 @@ when the field needs a shared query column, and add the storage and query suppor
 needed by each edition. Catalog flags such as `cloud_summary` describe generic
 summaries; they do not implement a custom aggregate.
 
+For a logged dashboard card supported only by Cloud, set
+`cloud_card_category` and `dashboard_cloud_only=True` on the field. The
+generated UI metadata registers the card for Cloud without exposing it in
+High-Scale. This declaration does not implement collection, query support or
+historical coverage.
+
 Define an Insight's field requirements in `catalog_data/catalogs.json`. For a
 Cloud Insight backed by specialized summary groups, declare its `cloud_rollup`
 requirements alongside them: `all` and `window_all` identify required groups,

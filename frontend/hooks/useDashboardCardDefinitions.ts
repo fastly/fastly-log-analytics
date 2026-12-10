@@ -4,11 +4,13 @@ import { useState, useCallback, useMemo } from 'react'
 import { useBootstrap, useLogFieldsCatalog, useMounted } from '@/hooks/useBootstrap'
 import {
   GENERATED_TOP_N_CARD_IDS,
+  GENERATED_CLOUD_ONLY_CARD_IDS,
   GENERATED_UI_CARD_CATEGORIES,
   GENERATED_VIRTUAL_FIELD_PREREQS,
 } from '@/lib/generated/catalogMeta.generated'
 import { isSystemCustomFieldName, NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { parseFromInput } from '@/lib/utils'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { PlotlyRelayoutEvent } from '@/types/api'
 
 export type CardTint = {
@@ -33,6 +35,7 @@ export const CUSTOM_TINT: CardTint = {
 }
 
 export const CATEGORIZED_CARD_IDS = new Set(CARD_CATEGORIES.flatMap(c => c.cardIds))
+export const CLOUD_ONLY_CARD_IDS = new Set(GENERATED_CLOUD_ONLY_CARD_IDS)
 
 export interface DashboardCard {
   id: string
@@ -104,6 +107,9 @@ export function useDashboardCards(): DashboardCard[] {
   return useMemo(() => {
     if (!catalog?.fields || !bootstrap) return []
 
+    const runtimeMode = (bootstrap as { runtime_mode?: string }).runtime_mode
+    const edition = bootstrap.capabilities?.edition ?? runtimeMode
+    const cloud = edition === 'cloud' || (edition !== 'high_scale' && isCloudMode())
     const activity = {
       activeFieldsReady,
       isFieldActive,
@@ -141,6 +147,7 @@ export function useDashboardCards(): DashboardCard[] {
 
     const seen = new Set<string>()
     return [...standardCards, ...customCards].filter(c => {
+      if (CLOUD_ONLY_CARD_IDS.has(c.id) && !cloud) return false
       const cap = GENERATED_VIRTUAL_FIELD_PREREQS[c.id]?.requires_capability
       if (!isCapabilityAvailable(cap, bootstrap)) return false
       if (NON_LOGGABLE_GROUPS.has(c.id)) return false

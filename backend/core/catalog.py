@@ -175,6 +175,7 @@ def _f(
     cloud_ip_sketch: bool = False,
     dashboard_category: str | None = None,
     cloud_card_category: str | None = None,
+    dashboard_cloud_only: bool = False,
     filter_common: bool = False,
     duckdb_type: str | None = None,
     formatter: str | None = None, precision: int | None = None, unit: str | None = None,
@@ -230,6 +231,10 @@ def _f(
         d["dashboard_category"] = dashboard_category
     if cloud_card_category is not None:
         d["cloud_card_category"] = cloud_card_category
+    if not isinstance(dashboard_cloud_only, bool):
+        raise ValueError(f"{id}: dashboard_cloud_only must be a boolean")
+    if dashboard_cloud_only:
+        d["dashboard_cloud_only"] = dashboard_cloud_only
     if filter_common:
         d["filter_common"] = True
     if duckdb_type is not None:
@@ -1019,6 +1024,8 @@ def _categories_for_key(key: str) -> list[dict[str, Any]]:
     valid_categories = {cat_id for cat_id, _, _ in _UI_CATEGORY_DEFS}
     for idx, entry in enumerate(LOG_FIELD_CATALOG):
         cat = entry.get(key)
+        if key == "dashboard_category" and cat is None and entry.get("dashboard_cloud_only"):
+            cat = entry.get("cloud_card_category")
         if cat is not None:
             if not isinstance(cat, str) or cat not in valid_categories:
                 raise ValueError(f"{entry['id']}: invalid {key}: {cat!r}")
@@ -1034,7 +1041,26 @@ def _categories_for_key(key: str) -> list[dict[str, Any]]:
 
 def get_ui_card_categories() -> list[dict[str, Any]]:
     """Return UI dashboard card categories derived from ``LOG_FIELD_CATALOG``."""
+    get_cloud_only_dashboard_card_ids()
     return _categories_for_key("dashboard_category")
+
+
+def get_cloud_only_dashboard_card_ids() -> list[str]:
+    """Return explicitly Cloud-only logged dashboard cards."""
+    ids = []
+    for entry in LOG_FIELD_CATALOG:
+        cloud_only = entry.get("dashboard_cloud_only", False)
+        if not isinstance(cloud_only, bool):
+            raise ValueError(f"{entry['id']}: dashboard_cloud_only must be a boolean")
+        if cloud_only:
+            if (
+                not entry.get("cloud_card_category")
+                or not entry.get("vcl")
+                or entry.get("group") in ("VIRTUAL", "METRICS", "INTERNAL", "custom")
+            ):
+                raise ValueError(f"{entry['id']}: dashboard_cloud_only requires a logged Cloud card")
+            ids.append(str(entry["id"]))
+    return ids
 
 
 def get_cloud_card_categories() -> list[dict[str, Any]]:
