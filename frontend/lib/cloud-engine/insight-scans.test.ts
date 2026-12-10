@@ -316,6 +316,85 @@ describe("local Parquet insight scans", () => {
     expect(card?.items[0]).toMatchObject({ label: "ja3_spike", meta: { filters: { ja3: "ja3_spike" } } });
   });
 
+  it.each(["ja3", "ja4"] as const)("evaluates filtered botnet findings using enabled %s", async (fingerprint) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", fingerprint, "country"]);
+    settings.ids = new Set(["ip", fingerprint, "country"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, country, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.' || range, '${fingerprint}_spike', 'US', '${marker}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || range, '${fingerprint}_spike', 'US', '${marker}' FROM range(10)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '198.51.100.' || range, '${fingerprint}_spike', 'CA', '${marker}' FROM range(30)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, {
+      ...options, filters: [{ field: "country", mode: "include", value: "US" }],
+    });
+    expect(result.insights[0]).toMatchObject({
+      severity: "warning",
+      items: [{ label: `${fingerprint}_spike`, current_val: 10, baseline_val: 2,
+        meta: { filters: { [fingerprint]: `${fingerprint}_spike` } } }],
+    });
+  });
+
+  it.each([
+    ["ja3", "fingerprint"], ["ja4", "fingerprint"], ["ja3", "filter"], ["ja4", "filter"],
+  ] as const)("does not evaluate %s when historical %s coverage is missing", async (fingerprint, missing) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", fingerprint, "country"];
+    const baselineMarker = sourceMarker(fields.filter((field) => field !== (missing === "filter" ? "country" : fingerprint)));
+    const windowMarker = sourceMarker(fields);
+    settings.ids = new Set(["ip", fingerprint, "country"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, country, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.1', 'fp', 'US', '${baselineMarker}'
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || range, 'fp', 'US', '${windowMarker}' FROM range(10)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, {
+      ...options, filters: [{ field: "country", mode: "include", value: "US" }],
+    });
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "source_coverage" },
+    });
+  });
+
+  it("does not report a clean detection from incomplete sampled observations", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "ip", "ja3", "sample_prob"]);
+    settings.ids = new Set(["url", "status", "ip", "ja3"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, ip, ja3, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/ok', 200, '192.0.2.1', 'fp', 0.1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/ok', 200, '192.0.2.2', 'fp', 0.1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping", "error_spikes"] }, options);
+    for (const card of result.insights) {
+      expect(card).toMatchObject({ severity: "info", items: [], not_evaluated: { reason: "sampling" } });
+    }
+    expect(result.insights.map((card) => card.id).sort()).toEqual(["botnet_grouping", "error_spikes"]);
+  });
+
+  it("does not let sampled baseline data invalidate a window-only detector", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "oretries", "elapsed", "ip", "ua", "ja3", "sample_prob"]);
+    settings.ids = new Set(["url", "status", "oretries", "elapsed", "ip", "ua", "ja3"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, oretries, elapsed, ip, ua, ja3, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '/ok', 200, 0, 100000, '192.0.2.1', 'agent', 'fp', 0.1, '${marker}'
+      UNION ALL SELECT epoch_ms(${current} + range * 1000), ${current} + range * 1000, '/ok', 200, 0,
+        CASE WHEN range = 0 THEN 4000000 ELSE 100000 END, '192.0.2.2', 'agent', 'fp', 1, '${marker}' FROM range(50)`);
+    const result = await queryCloudInsights({
+      ...body, detectors: ["origin_retries", "tail_latency", "error_spikes", "repeated_patterns", "repeated_patterns_fp"],
+    }, options);
+    expect(result.insights.find((card) => card.id === "origin_retries")).toMatchObject({ severity: "clean", items: [] });
+    expect(result.insights.find((card) => card.id === "tail_latency")).toMatchObject({
+      severity: "critical", items: [{ label: "/ok" }],
+    });
+    expect(result.insights.find((card) => card.id === "repeated_patterns")).toMatchObject({
+      severity: "critical", items: [{ label: "192.0.2.2" }],
+    });
+    expect(result.insights.find((card) => card.id === "repeated_patterns_fp")).toMatchObject({
+      severity: "critical", items: [{ label: "fp" }],
+    });
+    expect(result.insights.find((card) => card.id === "error_spikes")?.not_evaluated).toEqual({ reason: "sampling" });
+  });
+
   it("executes WAF and region detectors without unrelated optional fields", async () => {
     await seedRichHistory();
     settings.ids = new Set(["timestamp", "waf_sig", "server_region", "elapsed"]);
@@ -451,7 +530,9 @@ describe("local Parquet insight scans", () => {
     const result = await queryCloudInsights(
       { ...body, baseline_hours: 12, detectors: ["new_country_traffic"] }, options,
     );
-    expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "sampling" },
+    });
   });
 
   it("uses fractional request totals when comparing ASN traffic shares", async () => {
