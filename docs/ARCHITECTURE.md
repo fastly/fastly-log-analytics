@@ -129,7 +129,9 @@ An extension should describe, as applicable:
   boundaries and timezone, eligible filters and time ranges, and how partial
   buckets are handled. Store or derive mergeable state suitable for the
   measure: for example, merge a ratio's numerator and denominator rather than
-  averaging ratios. Declare sketch algorithm, parameters, version and error or
+  averaging ratios. A zero denominator yields an undefined result, not zero;
+  expose it as null or an equivalent explicit state, distinct from missing
+  coverage. Declare sketch algorithm, parameters, version and error or
   truncation semantics; do not merge incompatible states or represent an
   estimate as exact.
 - **Processing actions:** ingest, validate, transform, enrich, compact,
@@ -140,6 +142,11 @@ An extension should describe, as applicable:
   publication boundary. Define source identity and visibility across retries,
   replacements and late arrivals; ensure readers do not count both originals
   and their compacted replacements or mix overlapping published generations.
+  Declare how late events revise or invalidate published results and caches,
+  the accepted lateness or retention bounds, and how events beyond those
+  bounds are reported. An estimated watermark is not proof of finality:
+  label results provisional unless finality is established by a valid source
+  guarantee or an explicit policy, and expose any policy-limited completeness.
 - **Coverage and history:** identify the service/source, event-time interval,
   input identities and versions, field, schema, transform and metric versions,
   sampling, freshness and completeness of the available inputs and derived
@@ -188,6 +195,13 @@ schemas, recipes, consumers and permissions, and exercise both editions,
 including unavailable or partial history and bounded failure. Where automation
 does not exist today, implement and test the affected paths explicitly using
 the [current field and Insights workflow](../CONTRIBUTING.md#adding-log-fields-and-insights).
+
+Further reading: [dbt metrics and grain](https://docs.getdbt.com/docs/build/metrics-overview),
+[BigQuery mergeable sketches](https://docs.cloud.google.com/bigquery/docs/sketches),
+[Iceberg reliable publication](https://iceberg.apache.org/docs/1.11.0/reliability/),
+and [Beam event-time watermarks](https://beam.apache.org/releases/javadoc/current/org/apache/beam/sdk/transforms/windowing/AfterWatermark.html).
+These describe other systems and inform the target; they do not imply their
+implementations or guarantees are present here.
 
 ---
 
