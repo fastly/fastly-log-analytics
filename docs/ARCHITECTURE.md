@@ -149,6 +149,10 @@ An extension should describe, as applicable:
   publication boundary. Define source identity and visibility across retries,
   replacements and late arrivals; ensure readers do not count both originals
   and their compacted replacements or mix overlapping published generations.
+  Bind each advertised input revision to the bytes read and to cached or
+  derived results reused for it. A replaceable object key and size alone do
+  not prove byte identity; if that binding cannot be verified, do not certify
+  coverage from that input.
   Declare how late events revise or invalidate published results and caches,
   the accepted lateness or retention bounds, and how events beyond those
   bounds are reported. An estimated watermark is not proof of finality:
@@ -158,9 +162,13 @@ An extension should describe, as applicable:
   input identities and versions, field, schema, transform and metric versions,
   sampling, freshness and completeness of the available inputs and derived
   results. Preserve this provenance through processing and serving. Distinguish
-  complete, partial, unavailable and unknown coverage from a valid zero. Late
-  data, invalid records, retention, retries, schema changes and unfinished
-  backfills can affect coverage. Surface gaps and approximation to consumers;
+  complete, partial, unavailable and unknown coverage from a valid zero.
+  Preserve the distinction between captured empty values, uncaptured fields
+  and unknown capture when it affects a result. An empty aggregate alone
+  cannot prove capture; if the necessary evidence was lost, coverage remains
+  unknown rather than becoming a valid zero. Late data, invalid records,
+  retention, retries, schema changes and unfinished backfills can affect
+  coverage. Surface gaps and approximation to consumers;
   use a semantically valid bounded fallback when available, otherwise report
   unsupported or unavailable rather than a misleading answer. Capture proof
   is separate from evidence that every contributor computed a supported,

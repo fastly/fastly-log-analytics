@@ -123,13 +123,12 @@ export function TransportSection({ externalData, externalLoading }: {
         >
           <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
           <div className="flex-1">
-            <span className="font-semibold">Optional transport fields not logged: </span>
+            <span className="font-semibold">Transport fields may be disabled or lack data: </span>
             <code className="text-[11px] font-mono bg-amber-500/20 px-1 py-0.5 rounded">{missingFields.join(', ')}</code>
-            . Enable these fields under{' '}
+            . Check current log settings under{' '}
             <Link href="/admin" className="underline font-medium hover:text-amber-900 dark:hover:text-amber-200">
               Service Configuration
-            </Link>{' '}
-            to unlock edge TCP latency percentiles, packet retransmissions, and delivery rates.
+            </Link>. Historical availability depends on the selected time range.
           </div>
         </div>
       )}
