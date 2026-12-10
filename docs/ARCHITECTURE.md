@@ -111,15 +111,20 @@ automatically across editions, minimizing manual edits and drift. Derivation
 must respect declared dependencies, supported query shapes, resource bounds
 and coverage evidence. It must not infer arbitrary dimension/metric
 cross-products or claim that historical values were captured.
+Shared definitions or templates are distinct from per-install or per-service
+settings and from runtime state and results. A service-specific custom field,
+for example, needs a scoped definition and settings; its values and coverage
+are runtime data, not a global definition.
 
 An extension should describe, as applicable:
 
 - **Identity and meaning:** stable identity, owner, version, scope, type, unit,
-  event time, null/invalid behavior, sensitivity and relationships to other
-  objects. Metric definitions identify the population, filters, aggregation,
-  sampling weights and whether the result is exact or approximate. Version
-  semantic changes so retained history is not silently combined under a new
-  meaning; declare compatible historical versions or require migration,
+  event time, event and metric grain, null/invalid behavior, sensitivity and
+  valid relationships or joins to other objects. Metric definitions identify
+  the population, filters, aggregation, sampling weights and whether the
+  result is exact or approximate. Version semantic changes so retained history
+  is not silently combined under a new meaning; declare compatible historical
+  versions or require migration,
   recomputation from available inputs, or an explicit unavailable result.
 - **Inputs and outputs:** required and optional sources, events, fields,
   dimensions and capabilities; produced data or effects; ordering and
@@ -131,6 +136,8 @@ An extension should describe, as applicable:
   measure: for example, merge a ratio's numerator and denominator rather than
   averaging ratios. A zero denominator yields an undefined result, not zero;
   expose it as null or an equivalent explicit state, distinct from missing
+  coverage. Reject or explicitly reconcile joins and calculations that would
+  introduce fanout or mix incompatible populations, sampling weights or
   coverage. Declare sketch algorithm, parameters, version and error or
   truncation semantics; do not merge incompatible states or represent an
   estimate as exact.
@@ -159,12 +166,14 @@ An extension should describe, as applicable:
 - **Lifecycle and safety:** define validation, provenance, migration,
   deprecation, retention and, where feasible, replay/backfill from retained
   inputs. Historical recovery cannot recreate values never captured or already
-  expired. Enforce service isolation, least privilege and sensitive-field
+  expired. Derivation must not implicitly grant access: missing policy fails
+  closed. Enforce service isolation, least privilege and sensitive-field
   handling at every read and action, including exports, caches and derived
-  results; scope or invalidate caches when authorization changes. Aggregates
-  can reveal sensitive information even without raw fields. Define deletion
-  propagation and the limits of removing individual contributions from
-  non-invertible aggregates, sketches, backups and already exported data;
+  results; authorize cache hits and scope or invalidate caches when
+  authorization changes. Aggregates can reveal sensitive information even
+  without raw fields. Define deletion propagation and the limits of removing
+  individual contributions from non-invertible aggregates, sketches, backups
+  and already exported data;
   do not promise deletion where it cannot be verified. Bound work and reject
   unsafe expressions or unbounded operations; never expose credentials in
   outputs or diagnostics.
@@ -192,9 +201,13 @@ its processing dependencies once, declare supported edition-specific
 capabilities and bounds, then generate or validate compatible downstream
 artifacts. Contract validation should catch missing or incompatible producers,
 schemas, recipes, consumers and permissions, and exercise both editions,
-including unavailable or partial history and bounded failure. Where automation
-does not exist today, implement and test the affected paths explicitly using
-the [current field and Insights workflow](../CONTRIBUTING.md#adding-log-fields-and-insights).
+including unavailable or partial history and bounded failure. A representative
+end-to-end fixture should extend a service-specific dimension into a metric and
+widget, validate collection through serving in both editions, and verify that
+missing history or policy fails closed rather than returning a fabricated
+result. Where automation does not exist today, implement and test the affected
+paths explicitly using the
+[current field and Insights workflow](../CONTRIBUTING.md#adding-log-fields-and-insights).
 
 Further reading: [dbt metrics and grain](https://docs.getdbt.com/docs/build/metrics-overview),
 [BigQuery mergeable sketches](https://docs.cloud.google.com/bigquery/docs/sketches),
