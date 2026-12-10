@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import type { components } from '../../types/api.generated'
+import { insightTabBoxes } from '../insight-tab-geometry'
 import {
   assertIntrinsicCount, assertNoWcagViolations, assertPostTelemetry, assertRouteAndFooter,
   assertTimePresetsNo500, assertWarmPerfBudget, assertZeroErrorCards, type DebugResponse,
@@ -665,13 +666,13 @@ test.describe('Insights Page Contract (/insights)', () => {
   test('4. Instant client-side tab switching across all 5 category tabs and All', async ({ page }) => {
     await gotoHeading(page, '/insights', 'Anomaly Detection')
     const tabKeys = ['all', 'security', 'origin', 'edge', 'network', 'traffic'] as const
-    const boxes = await Promise.all(
+    await Promise.all(
       tabKeys.map(async (tabKey) => {
         const trigger = page.locator(`button[data-tab="${tabKey}"]`).or(page.locator(`button[data-alias="${tabKey}"]`)).first()
         await expect(trigger).toBeVisible({ timeout: 10_000 })
-        return trigger.boundingBox()
       }),
     )
+    const boxes = await insightTabBoxes(page, tabKeys)
     for (const box of boxes) {
       expect(box).not.toBeNull()
       expect(Math.abs(box!.y - boxes[0]!.y)).toBeLessThanOrEqual(1)
