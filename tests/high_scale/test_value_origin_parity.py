@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,78 @@ def _empty_service(client: Any, service_id: str = "svc-parity-test") -> SimpleNa
         watermark=lambda: empty_wm,
         watermark_for=lambda domain="request": empty_wm,
     )
+
+
+@pytest.mark.parametrize(
+    ("buckets", "expected"),
+    [
+        ([], None),
+        ([{"total": 2, "ipv6_cnt": 0, "ipv6_sample_cnt": 0}], None),
+        ([{"total": 2, "ipv6_cnt": 1, "ipv6_sample_cnt": 1}], None),
+        ([{"total": 2, "ipv6_cnt": 0, "ipv6_sample_cnt": 2}], 0.0),
+        (
+            [
+                {"total": 1, "ipv6_cnt": 1, "ipv6_sample_cnt": 1},
+                {"total": 1, "ipv6_cnt": 0, "ipv6_sample_cnt": 1},
+            ],
+            50.0,
+        ),
+    ],
+)
+def test_value_summary_ipv6_coverage_across_buckets(buckets, expected) -> None:
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            return [{"bucket": "2026-11-24T16:00:00Z", **bucket} for bucket in buckets]
+
+    req = ValueSummaryRequest(filters={}, sections=["network"])
+    result = value_summary(_empty_service(_Client()), req, None, None, sections={"network"})
+    assert result.network is not None
+    assert result.network.model_dump()["ipv6_pct"] == expected
+
+
+@pytest.mark.parametrize(
+    ("records", "expected"),
+    [
+        ([], None),
+        ([("16:00", {}), ("16:01", {"is_ipv6": None})], None),
+        ([("16:00", {"is_ipv6": "true"}), ("16:01", {})], None),
+        ([("16:00", {"is_ipv6": "true"}), ("16:00", {"is_ipv6": None})], None),
+        ([("16:00", {"is_ipv6": "false"}), ("16:01", {"is_ipv6": "-"})], None),
+        ([("16:00", {"is_ipv6": False}), ("16:01", {"ipv6": "0"})], 0.0),
+        ([("16:00", {"is_ipv6": "", "ipv6": "TRUE"}), ("16:01", {"is_ipv6": "0"})], 50.0),
+    ],
+)
+def test_value_summary_ipv6_requires_complete_coverage(records, expected) -> None:
+    chdb = pytest.importorskip("chdb")
+    from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            assert "value:combined_buckets" in sql
+            sources = []
+            for time, fields in records:
+                field_map = _extract_custom_fields({"custom_fields": fields})
+                args = ", ".join(f"'{key}', '{value}'" for key, value in field_map.items())
+                sources.append(
+                    f"SELECT toDateTime('2026-11-24 {time}:00', 'UTC') AS event_timestamp, "
+                    f"CAST(map({args}), 'Map(String, String)') AS custom_fields"
+                )
+            source = " UNION ALL ".join(sources) or (
+                "SELECT toDateTime('2026-11-24 16:00:00', 'UTC') AS event_timestamp, "
+                "CAST(map(), 'Map(String, String)') AS custom_fields WHERE 0"
+            )
+            select, _ = sql.split(" FROM request_facts WHERE ", 1)
+            query = f"{select} FROM ({source}) GROUP BY bucket ORDER BY bucket"
+            output = str(chdb.query(query, "JSONEachRow"))
+            return [json.loads(line) for line in output.splitlines()]
+
+    req = ValueSummaryRequest(filters={}, sections=["network"], chart_interval="1 minute")
+    result = value_summary(
+        _empty_service(_Client()), req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", sections={"network"}
+    )
+    assert result.network is not None
+    assert result.network.total_requests == len(records)
+    assert result.network.ipv6_pct == expected
 
 
 def test_projection_where_uses_half_open_end_bound() -> None:

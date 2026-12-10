@@ -785,6 +785,7 @@ def value_summary(
                         f"countIf({proto_expr} NOT IN ('3.0', '3', 'HTTP/3', 'h3', '2.0', '2', 'HTTP/2', 'h2', '1.1', 'HTTP/1.1', 'http/1.1')) AS other_proto_cnt",
                         "countIf(lower(custom_fields['is_ssl']) IN ('true', '1') OR (custom_fields['tls'] != '' AND custom_fields['tls'] != '-')) AS tls_cnt",
                         f"countIf(lower({ipv6_expr}) IN ('true', '1')) AS ipv6_cnt",
+                        f"countIf(lower({ipv6_expr}) IN ('true', '1', 'false', '0')) AS ipv6_sample_cnt",
                     ]
                 )
             if need_bots_inline:
@@ -928,7 +929,8 @@ def value_summary(
                 total_requests,
                 has_protocol=True,
                 has_is_ssl=True,
-                has_ipv6=True,
+                has_ipv6=total_requests > 0
+                and sum(int(b.get("ipv6_sample_cnt") or 0) for b in buckets) == total_requests,
             )
 
         if "bots" in wanted:
