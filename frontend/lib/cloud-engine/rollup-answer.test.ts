@@ -108,16 +108,19 @@ describe("answerFromRollup", () => {
     expect(structuredClone(answer)).toStrictEqual(answer);
     expect(answer).toMatchObject({
       deferred_detectors: expect.arrayContaining([
+        "botnet_grouping",
         "credential_enumeration",
         "content_discovery",
         "low_and_slow",
         "repeated_patterns",
         "repeated_patterns_fp",
       ]),
+      insights: expect.arrayContaining([
+        expect.objectContaining({ id: "botnet_grouping", placeholder: true, items: [] }),
+      ]),
       rollup: { data_from: new Date(T0).toISOString(), data_through: new Date(T1).toISOString() },
     });
     expect(answer).toHaveProperty("unevaluated_detectors", [
-      { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
   });
