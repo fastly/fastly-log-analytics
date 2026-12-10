@@ -702,7 +702,7 @@ describe("Feature F21 — Network cloud-engine", () => {
       expect(bundle.network_quality.scatter).toEqual([
         { rtt_ms: 10, ttfb_ms: 12.34, cache: "UNKNOWN" },
       ]);
-      expect(bundle.transport.missing_fields).toEqual(["retrans", "delivery_rate"]);
+      expect(bundle.transport.missing_fields).toEqual(["retrans", "delivery_rate", "transport"]);
 
       const spy = vi.spyOn(engine, "executeSql");
       const qualityParts = await handleNetworkRequest("/api/network-quality", {

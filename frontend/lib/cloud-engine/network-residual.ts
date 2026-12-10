@@ -35,11 +35,12 @@ const PRESENT = [
   "quality/region",
   "transport/overall",
   "transport/proto",
+  "transport/connection",
   "shield_routes/route",
 ] as const;
 
 const RETRANS_SOURCE = new Set(["retrans"]);
-const KEYS = new Set<string>([...PRESENT, "sample", "ins_source/retrans"]);
+const KEYS = new Set<string>([...PRESENT, "sample"]);
 
 const COLUMNS = [
   "timestamp",
@@ -59,6 +60,7 @@ const COLUMNS = [
   "pop",
   "proto",
   "protocol",
+  "transport",
   "rtt",
   "tcp_rtt",
   "client_rtt_us",
@@ -93,6 +95,13 @@ const NON_EMPTY_STRING_POLICY = { empty: "reject" } as const;
 
 function nonEmptyStr(v: unknown): string | null {
   return toStringValue(v, NON_EMPTY_STRING_POLICY);
+}
+
+function counter(value: unknown): number | null {
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") return null;
+  if (typeof value === "string" && !/^[0-9]+([.]0+)?$/.test(value.trim())) return null;
+  const parsed = toFiniteNumber(value);
+  return parsed !== null && Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 function isTsHit(cache: string | null): boolean {
@@ -171,7 +180,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v2",
+  id: "network-residual-v3",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -187,9 +196,9 @@ export const NETWORK_RESIDUAL: RollupResidual = {
     const qualityRegion = new Map<string, RollupAgg>();
     const transportOverall = new Map<string, RollupAgg>();
     const transportProto = new Map<string, RollupAgg>();
+    const transportConnection = new Map<string, RollupAgg>();
     const shieldRoutes = new Map<string, RollupAgg>();
     let samples: RollupSample[] = [];
-    let retransCovered = true;
 
     return {
       async add(file) {
@@ -218,6 +227,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const clientAsNameCol = columns.get("client_as_name") ?? empty;
         const popCol = columns.get("pop") ?? empty;
         const protoCol = columns.get("proto") ?? empty;
+        const connectionCol = columns.get("transport") ?? empty;
         const protocolCol = columns.get("protocol") ?? empty;
         const rttCol = columns.get("rtt") ?? empty;
         const tcpRttCol = columns.get("tcp_rtt") ?? empty;
@@ -288,9 +298,16 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const cwnd = toFiniteNumber(cwndCol[i]) ?? toFiniteNumber(clientCwndCol[i]);
           const rttvar = toFiniteNumber(rttvarCol[i]) ?? toFiniteNumber(clientRttvarCol[i]);
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
-          const retransVal = toFiniteNumber(retransCol[i]) ?? toFiniteNumber(clientRetransCol[i]);
+          const retransVal = counter(retransCol[i]) ?? counter(clientRetransCol[i]);
           const retrans = retransVal !== null && retransVal > 0;
-          retransCovered &&= sourceFieldsFromMarker(sourceMarkers[i], RETRANS_SOURCE).has("retrans");
+          const connection = connectionCol[i] === "tcp" || connectionCol[i] === "quic" ? String(connectionCol[i]) : "Unknown";
+          const connectionAgg = getOrCreateAgg(transportConnection, connection);
+          connectionAgg.requests += 1;
+          if (connection === "tcp" && retransVal !== null
+              && sourceFieldsFromMarker(sourceMarkers[i], RETRANS_SOURCE).has("retrans")) {
+            connectionAgg.count += 1;
+            if (retransVal > 0) connectionAgg.retrans += 1;
+          }
           const deliveryRate = toFiniteNumber(deliveryCol[i]) ?? toFiniteNumber(clientDeliveryCol[i]);
           const lat = toFiniteNumber(latCol[i]);
           const lon = toFiniteNumber(lonCol[i]);
@@ -450,11 +467,12 @@ export const NETWORK_RESIDUAL: RollupResidual = {
               new Map([
                 ["overall", transportOverall],
                 ["proto", transportProto],
+                ["connection", transportConnection],
               ]),
             ],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set([...PRESENT, ...(retransCovered ? ["ins_source/retrans"] : [])]),
+          present: new Set(PRESENT),
           samples: trimSamples(samples),
         };
       },

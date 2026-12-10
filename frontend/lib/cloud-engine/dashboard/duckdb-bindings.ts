@@ -505,6 +505,12 @@ export class ParquetBindingStore {
         let cast: string;
         if (!source || !shape?.types.has(source)) {
           cast = `NULL::${type}`;
+        } else if (shape.table === "requests" && name === "retrans"
+            && !/^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(shape.types.get(source) ?? "")) {
+          // Validate before integer casts can turn fractions or booleans into valid counters.
+          const value = quoteDuckIdent(source);
+          cast = `CASE WHEN regexp_full_match(trim(CAST(${value} AS VARCHAR)), '[0-9]+([.]0+)?')
+            THEN TRY_CAST(${value} AS ${type}) ELSE NULL::${type} END`;
         } else if (shape.table !== "requests" && name === "asn" && type === "BIGINT") {
           cast = `TRY_CAST(NULLIF(regexp_replace(CAST(${quoteDuckIdent(source)} AS VARCHAR), '^AS', '', 'i'), '') AS BIGINT)`;
         } else if (shape.table !== "requests") {

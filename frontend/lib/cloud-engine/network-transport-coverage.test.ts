@@ -7,16 +7,21 @@ import { handleNetworkRequest, handleNetworkRequestChunked } from "./network";
 import { NETWORK_SUMMARY_SPEC, transportFromRollup } from "./network-rollup";
 import { NETWORK_RESIDUAL } from "./network-residual";
 
-const captured = fixtureSourceMarker(["retrans"]);
-const disabled = fixtureSourceMarker([]);
+const captured = fixtureSourceMarker(["transport", "retrans"]);
+const disabled = fixtureSourceMarker(["transport"]);
 
-async function summary(covered: boolean, retrans = 0, samples: number | null = 2): Promise<RollupResult> {
+async function summary(covered: boolean, retrans = 0, samples: number | null = 2, quic = 0): Promise<RollupResult> {
   const rows = [
     ["dim_totals", "overall", "transport", 2, null],
     ["dim_totals", "proto", "transport", 2, null],
     ["transport", "overall", "", 2, retrans],
-    ["transport", "proto", "HTTP/2", 2, retrans],
-    ...(covered ? [["dim_totals", "retrans", "ins_source", 0, null]] : []),
+    ["transport", "proto", "HTTP/2", 2 - quic, retrans],
+    ...(quic ? [["transport", "proto", "HTTP/3", quic, 0]] : []),
+    ...(covered ? [
+      ["dim_totals", "connection", "transport", 2, null],
+      ["transport", "connection", "tcp", 2 - quic, retrans],
+      ...(quic ? [["transport", "connection", "quic", quic, 0]] : []),
+    ] : []),
   ];
   const bytes = parquetWriteBuffer({
     kvMetadata: [{ key: "flp_summary", value: "3" }],
@@ -26,7 +31,8 @@ async function summary(covered: boolean, retrans = 0, samples: number | null = 2
       { name: "field", type: "STRING", data: rows.map((r) => r[1] as string) },
       { name: "value", type: "STRING", data: rows.map((r) => r[2] as string) },
       { name: "requests", type: "INT64", data: rows.map((r) => BigInt(r[3] as number)) },
-      { name: "count", type: "INT64", data: rows.map((r) => r[0] === "transport" && samples != null ? BigInt(samples) : null) },
+      { name: "count", type: "INT64", data: rows.map((r) => r[0] !== "transport" || samples == null
+        ? null : BigInt(r[1] === "connection" && r[2] === "quic" ? 0 : samples)) },
       { name: "retrans_count", type: "INT64", data: rows.map((r) => r[4] == null ? null : BigInt(r[4] as number)) },
       { name: "truncated", type: "BOOLEAN", data: rows.map(() => false) },
     ],
@@ -48,10 +54,11 @@ describe("Network Transport retransmission source coverage", () => {
     "%s is honest in raw and chunked reads", async (_name, markers, expected, retrans = 0) => {
       const engine = new DuckDBAnalyticalEngine();
       try {
+        await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
         if (markers.length) {
           await engine.executeSql(`INSERT INTO requests
-            (scoped_key, ts_ms, retrans, _fla_source_fields_v1)
-            VALUES ('coverage', 1700000100000, 0, ?), ('coverage', 1700000100001, ?, ?)`,
+            (scoped_key, ts_ms, transport, retrans, _fla_source_fields_v1)
+            VALUES ('coverage', 1700000100000, 'tcp', 0, ?), ('coverage', 1700000100001, 'tcp', ?, ?)`,
           [markers[0], retrans, markers[1]]);
         } else {
           await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms)
@@ -74,8 +81,9 @@ describe("Network Transport retransmission source coverage", () => {
     const engines = [new DuckDBAnalyticalEngine(), new DuckDBAnalyticalEngine()];
     try {
       for (const [i, engine] of engines.entries()) {
+        await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
         await engine.executeSql(`INSERT INTO requests
-          (scoped_key, ts_ms, retrans, _fla_source_fields_v1) VALUES ('coverage', 1700000100000, 0, ?)`,
+          (scoped_key, ts_ms, transport, retrans, _fla_source_fields_v1) VALUES ('coverage', 1700000100000, 'tcp', 0, ?)`,
         [i === 0 ? null : captured]);
       }
       const result = await handleNetworkRequestChunked("/api/network/bundle", { sections: ["transport"] }, async (read) => {
@@ -88,36 +96,114 @@ describe("Network Transport retransmission source coverage", () => {
     }
   });
 
-  it("keeps a sampled TCP/QUIC range unknown instead of treating QUIC null as zero", async () => {
+  it("excludes QUIC from the sampled TCP request denominator without treating its null as zero", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {
       await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS sample_prob DOUBLE");
+      await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
       await engine.executeSql(`INSERT INTO requests
-        (scoped_key, ts_ms, proto, retrans, sample_prob, _fla_source_fields_v1)
-        VALUES ('mixed', 1700000100000, 'HTTP/2', 0, 0.25, ?),
-               ('mixed', 1700000100001, 'HTTP/3', NULL, 0.25, ?)`, [captured, captured]);
+        (scoped_key, ts_ms, proto, transport, retrans, sample_prob, _fla_source_fields_v1)
+        VALUES ('mixed', 1700000100000, 'HTTP/2', 'tcp', 2, 0.25, ?),
+               ('mixed', 1700000100001, 'HTTP/3', 'quic', NULL, 0.25, ?)`, [captured, captured]);
       const params = { engine, sections: ["transport"] };
       const raw = await handleNetworkRequest("/api/network/bundle", params);
       const chunked = await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
         await read(engine.readContext());
       });
       expect(raw).toHaveProperty("transport.total_requests", 2);
-      expect(raw).toHaveProperty("transport.retrans_rate_pct", null);
-      expect(chunked).toHaveProperty("transport.retrans_rate_pct", null);
+      expect(raw).toHaveProperty("transport.retrans_rate_pct", 100);
+      expect(chunked).toHaveProperty("transport.retrans_rate_pct", 100);
+      expect(transportFromRollup(await summary(true, 1, 1, 1))).toHaveProperty("retrans_rate_pct", 100);
+      expect(transportFromRollup(await summary(true, 0, 0, 2))).toHaveProperty("retrans_rate_pct", null);
       const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
       await accumulator.add(parquetWriteBuffer({
         columnData: [
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1), new Date(2)] },
           { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/3"] },
-          { name: "retrans", type: "DOUBLE", data: [0, null] },
+          { name: "transport", type: "STRING", data: ["tcp", "quic"] },
+          { name: "retrans", type: "DOUBLE", data: [2, null] },
           { name: "sample_prob", type: "DOUBLE", data: [0.25, 0.25] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [captured, captured] },
         ],
       }));
-      const known = await summary(true);
+      const known = await summary(true, 2);
       expect(transportFromRollup({
         ...known, rollup: mergeRollups([known.rollup, accumulator.finish()]),
-      })).toHaveProperty("retrans_rate_pct", null);
+      })).toHaveProperty("retrans_rate_pct", 100);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it.each([
+    ["tcp", 0, 0],
+    ["tcp", 2, 100],
+    ["tcp", null, null],
+    ["tcp", -1, null],
+    ["tcp", 0.5, null],
+    ["tcp", -0.5, null],
+    ["tcp", "0.99999999999999999", null],
+    ["tcp", "-0.00000000000000001", null],
+    ["tcp", "2.000", 100],
+    ["tcp", true, null],
+    ["tcp", false, null],
+    ["quic", null, null],
+    ["quic", 2, null],
+    [null, 2, null],
+    ["", 0, null],
+    ["TCP", 0, null],
+  ] as const)("requires explicit transport and valid TCP deltas: %s/%s", async (connection, retrans, expected) => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
+      const type = typeof retrans === "string" ? "VARCHAR" : typeof retrans === "boolean" ? "BOOLEAN" : "DOUBLE";
+      await engine.executeSql(`ALTER TABLE requests ADD COLUMN IF NOT EXISTS retrans ${type}`);
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, proto, transport, retrans, _fla_source_fields_v1)
+        VALUES ('classification', 1700000100000, 'HTTP/2', ?, ?, ?)`, [connection, retrans, captured]);
+      const params = { engine, sections: ["transport"] };
+      expect(await handleNetworkRequest("/api/network/bundle", params)).toHaveProperty("transport.retrans_rate_pct", expected);
+      expect(await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
+        await read(engine.readContext());
+      })).toHaveProperty("transport.retrans_rate_pct", expected);
+      const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
+      const kind = typeof retrans === "string" ? "STRING" : typeof retrans === "boolean" ? "BOOLEAN" : "DOUBLE";
+      await accumulator.add(parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
+          { name: "transport", type: "STRING", data: [connection] },
+          { name: "retrans", type: kind, data: [retrans] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [captured] },
+        ],
+      }));
+      expect(transportFromRollup({
+        rollup: accumulator.finish(), dataFromMs: 0, dataThroughMs: 300_000,
+      })).toHaveProperty("retrans_rate_pct", expected);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("reports missing transport without making classification alone count as measurement data", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      for (const [active, missing, hasData] of [
+        [["tcp_rtt", "retrans", "ploss", "delivery_rate"], ["transport"], true],
+        [["transport"], ["tcp_rtt", "retrans", "ploss", "delivery_rate"], false],
+      ] as const) {
+        const params = { engine, sections: ["transport"], active_log_field_ids: [...active] };
+        const raw = await handleNetworkRequest("/api/network/bundle", params);
+        const chunked = await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
+          await read(engine.readContext());
+        });
+        const rollup = transportFromRollup(await summary(true), active);
+        for (const result of [raw, chunked]) {
+          expect(result).toHaveProperty("transport.missing_fields", missing);
+          expect(result).toHaveProperty("transport.has_transport_data", hasData);
+        }
+        expect(rollup).toHaveProperty("missing_fields", missing);
+        expect(rollup).toHaveProperty("has_transport_data", hasData);
+      }
     } finally {
       await engine.reset();
     }
@@ -148,6 +234,7 @@ describe("Network Transport retransmission source coverage", () => {
         columnData: [
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
           { name: "retrans", type: "DOUBLE", data: [0] },
+          { name: "transport", type: "STRING", data: ["tcp"] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
         ],
       }));

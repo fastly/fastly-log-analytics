@@ -62,8 +62,8 @@ export function TransportSection({ externalData, externalLoading }: {
           {
             title: 'TCP Retransmissions', icon: ArrowDownUp, loadingMessage: 'Calculating retransmission rate...',
             value: transport?.retrans_rate_pct != null ? <span className="font-mono">{transport.retrans_rate_pct.toFixed(2)}<span className="text-xs text-muted-foreground font-normal ml-0.5">%</span></span> : '—',
-            sub: 'Average packet retransmit rate', helpTitle: 'TCP Retransmission Rate',
-            helpContent: 'Percentage of TCP segments retransmitted due to network congestion or packet drop.',
+            sub: 'TCP requests with retransmissions', helpTitle: 'TCP Request Retransmission Rate',
+            helpContent: 'Percentage of TCP requests with a positive retransmission delta, not the percentage of TCP segments. QUIC requests are excluded. Unavailable when transport classification or TCP measurements are incomplete. Sampled data is approximate; multiplexed connections cannot attribute retransmissions precisely to individual requests.',
           },
           {
             title: 'Packet Loss', icon: Wifi, loadingMessage: 'Evaluating packet loss...',

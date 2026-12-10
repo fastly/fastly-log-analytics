@@ -78,9 +78,9 @@ pub fn source_marker_wire_slots_available(fields: &[Value]) -> bool {
     })
 }
 
-pub fn source_marker_complete_probability_v2(marker: &str) -> Option<bool> {
+fn source_marker_bytes(marker: &str) -> Option<Vec<u8>> {
     let (encoded, custom) = marker.split_once(':')?;
-    if encoded.len() != 64 || custom.len() > 64 * 50 {
+    if encoded.len() > 64 || custom.len() > 64 * 50 {
         return None;
     }
     if !custom.is_empty()
@@ -94,7 +94,31 @@ pub fn source_marker_complete_probability_v2(marker: &str) -> Option<bool> {
     {
         return None;
     }
-    let bits = hex::decode(encoded).ok()?;
+    hex::decode(encoded).ok()
+}
+
+pub fn source_marker_has_field(marker: &str, id: &str) -> bool {
+    let Some(bits) = source_marker_bytes(marker) else {
+        return false;
+    };
+    data()["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|field| field["id"] == id)
+        .and_then(|field| field["wire_slot"].as_u64())
+        .and_then(|slot| {
+            let slot = usize::try_from(slot).ok()?;
+            bits.get(slot / 8).map(|byte| byte & (1 << (slot % 8)) != 0)
+        })
+        .unwrap_or(false)
+}
+
+pub fn source_marker_complete_probability_v2(marker: &str) -> Option<bool> {
+    let bits = source_marker_bytes(marker)?;
+    if bits.len() != 32 {
+        return None;
+    }
     let reserved = source_marker_complete_probability_v2_bit();
     if bits[reserved / 8] & (1 << (reserved % 8)) == 0 {
         return None;

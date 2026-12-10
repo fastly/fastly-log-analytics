@@ -17,14 +17,30 @@ fn ttfb_us(r: &Value) -> Option<i64> {
     f(r, "ttfb").map(|t| (t * 1e6).round() as i64)
 }
 
+fn transport_source_marker() -> String {
+    let format = fastly_log_analytics::logging::generate_log_format(
+        &json!({"groups": ["G"], "wire_format": "array"}),
+    )
+    .unwrap();
+    format
+        .split("\"_fla_source_fields_v1\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn transport_preserves_retransmission_sample_counts_including_zero() {
     use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
 
+    let marker = transport_source_marker();
     let rows = [
-        json!({"timestamp": iso(BASE * 1000), "proto": "HTTP/2", "retrans": 0, "sample_prob": 0.25}),
-        json!({"timestamp": iso(BASE * 1000 + 1), "proto": "HTTP/2", "retrans": 2, "sample_prob": 0.25}),
-        json!({"timestamp": iso(BASE * 1000 + 2), "proto": "HTTP/3", "retrans": null, "sample_prob": 0.25}),
+        json!({"timestamp": iso(BASE * 1000), "transport": "tcp", "retrans": 0, "sample_prob": 0.25, "_fla_source_fields_v1": marker}),
+        json!({"timestamp": iso(BASE * 1000 + 1), "transport": "tcp", "retrans": 2, "sample_prob": 0.25, "_fla_source_fields_v1": marker}),
+        json!({"timestamp": iso(BASE * 1000 + 2), "transport": "quic", "retrans": null, "sample_prob": 0.25, "_fla_source_fields_v1": marker}),
         json!({"timestamp": iso(BASE * 1000 + 3)}),
     ];
     let b = batch(&rows);
@@ -50,6 +66,99 @@ fn transport_preserves_retransmission_sample_counts_including_zero() {
         assert_eq!(overall["requests"], 13);
         assert_eq!(overall["count"], 8);
         assert_eq!(overall["retrans_count"], 4);
+        let tcp = transport
+            .iter()
+            .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+            .unwrap();
+        assert_eq!(tcp["requests"], 8);
+        assert_eq!(tcp["count"], 8);
+        assert_eq!(tcp["retrans_count"], 4);
+        let unknown = transport
+            .iter()
+            .find(|row| row["field"] == "connection" && row["value"] == "Unknown")
+            .unwrap();
+        assert_eq!(unknown["requests"], 1);
+    }
+}
+
+#[test]
+fn transport_tcp_request_denominator_excludes_quic_through_compaction() {
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
+
+    let marker = transport_source_marker();
+    for (delta, source, samples, retrans) in [
+        (json!(2), marker.as_str(), 4, 4),
+        (json!(0), marker.as_str(), 4, 0),
+        (json!(null), marker.as_str(), 0, 0),
+        (json!(-1), marker.as_str(), 0, 0),
+        (json!(0.5), marker.as_str(), 0, 0),
+        (json!(-0.5), marker.as_str(), 0, 0),
+        (json!("0.99999999999999999"), marker.as_str(), 0, 0),
+        (json!(false), marker.as_str(), 0, 0),
+        (json!(true), marker.as_str(), 0, 0),
+        (json!(2), "broken", 0, 0),
+    ] {
+        let b = batch(&[
+            json!({"timestamp": iso(BASE * 1000), "transport": "tcp", "retrans": delta, "sample_prob": 0.25, "_fla_source_fields_v1": source}),
+            json!({"timestamp": iso(BASE * 1000 + 1), "transport": "quic", "retrans": null, "sample_prob": 0.25, "_fla_source_fields_v1": marker}),
+        ]);
+        let minute = summary::write_summary(&[&b], BASE).unwrap();
+        let hour = bundles::merge(&[&minute], BASE, Unit::Hour).unwrap();
+        let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+        for bytes in [&minute, &hour, &day] {
+            let out = read(bytes);
+            let rows = bundle(&out, "transport");
+            let tcp = rows
+                .iter()
+                .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+                .unwrap();
+            let quic = rows
+                .iter()
+                .find(|row| row["field"] == "connection" && row["value"] == "quic")
+                .unwrap();
+            assert_eq!(tcp["requests"], 4);
+            assert_eq!(tcp["count"], samples);
+            assert_eq!(tcp["retrans_count"], retrans);
+            assert_eq!(quic["requests"], 4);
+            assert_eq!(quic["count"], 0);
+        }
+    }
+}
+
+#[test]
+fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
+    use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let marker = transport_source_marker();
+    for (counter, samples, retrans) in [
+        ("0.99999999999999999", 0, 0),
+        ("-0.00000000000000001", 0, 0),
+        ("2.000", 1, 1),
+        ("0.000", 1, 0),
+    ] {
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(vec![BASE * 1000])),
+            ),
+            ("transport", Arc::new(StringArray::from(vec!["tcp"]))),
+            ("retrans", Arc::new(StringArray::from(vec![counter]))),
+            (
+                "_fla_source_fields_v1",
+                Arc::new(StringArray::from(vec![marker.as_str()])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let bytes = summary::write_summary(&[&batch], BASE).unwrap();
+        let rows = read(&bytes);
+        let tcp = bundle(&rows, "transport")
+            .into_iter()
+            .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+            .unwrap();
+        assert_eq!(tcp["requests"], 1);
+        assert_eq!(tcp["count"], samples);
+        assert_eq!(tcp["retrans_count"], retrans);
     }
 }
 

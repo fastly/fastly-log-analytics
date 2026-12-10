@@ -1134,6 +1134,34 @@ impl<'a> Num<'a> {
             v.is_finite().then_some(v * scale)
         })
     }
+
+    fn counter(&self, i: usize) -> Option<f64> {
+        self.0.iter().find_map(|&(col, scale)| {
+            let value = match col {
+                AnyNum::I(a) => a.is_valid(i).then(|| a.value(i) as f64),
+                AnyNum::F(a) => a.is_valid(i).then(|| a.value(i)),
+                AnyNum::S(a) => {
+                    if a.is_null(i) {
+                        return None;
+                    }
+                    let text = a.value(i).trim();
+                    let (whole, fraction) = text
+                        .split_once('.')
+                        .map_or((text, None), |(whole, frac)| (whole, Some(frac)));
+                    if whole.is_empty()
+                        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+                        || fraction.is_some_and(|frac| {
+                            frac.is_empty() || !frac.bytes().all(|byte| byte == b'0')
+                        })
+                    {
+                        return None;
+                    }
+                    whole.parse::<f64>().ok()
+                }
+            }? * scale;
+            (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value)
+        })
+    }
 }
 
 /// `COALESCE` over string columns; with `skip_empty`, `NULLIF(col, '')` each.
@@ -2510,6 +2538,7 @@ fn write_v3<'a>(
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
     let mut transport = Transport::default();
     let mut by_transport: FastMap<Cow<str>, Transport> = FastMap::default();
+    let mut by_connection: FastMap<&str, Transport> = FastMap::default();
     let mut origin_all = Origin::default();
     let mut origin_legs: FastMap<Cow<str>, Origin> = FastMap::default();
     let mut origin_pops: FastMap<Cow<str>, Origin> = FastMap::default();
@@ -2526,6 +2555,10 @@ fn write_v3<'a>(
 
     for (at, r) in rows.iter().enumerate() {
         let c = &r.net;
+        let connection: Option<&StringArray> = col(r.batch, "transport");
+        let source: Option<&StringArray> = col(r.batch, "_fla_source_fields_v1");
+        let mut previous_source = None;
+        let mut retrans_captured = false;
         let field_cols = FIELD_DIMS.map(|d| FieldCol::resolve(r.batch, d));
         let filter_cols = &filter_cols[at];
         let (url_col, asn_col, pop_col) = (
@@ -2534,6 +2567,12 @@ fn write_v3<'a>(
             FieldCol::resolve(r.batch, "pop"),
         );
         for i in r.live() {
+            let marker = get_s(source, i);
+            if marker != previous_source {
+                previous_source = marker;
+                retrans_captured = marker
+                    .is_some_and(|value| crate::catalog::source_marker_has_field(value, "retrans"));
+            }
             let ts = r.ts.value(i);
             let step = ts.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
             let status = get_i(r.status, i);
@@ -2695,6 +2734,18 @@ fn write_v3<'a>(
                 ))
                 .or_default()
                 .add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
+            let connection = match get_s(connection, i) {
+                Some("tcp") => "tcp",
+                Some("quic") => "quic",
+                _ => "Unknown",
+            };
+            let retrans = (connection == "tcp" && retrans_captured)
+                .then(|| c.retrans.counter(i))
+                .flatten();
+            by_connection
+                .entry(connection)
+                .or_default()
+                .add(0, None, None, None, retrans);
             for (k, col) in filter_cols.iter().enumerate() {
                 if let Some(col) = col {
                     col.for_each_key(i, true, |key| {
@@ -2956,6 +3007,18 @@ fn write_v3<'a>(
         t.push(out, bucket, "proto", value);
     }
     drop(kept);
+
+    push_total(
+        out,
+        bucket,
+        "transport",
+        "connection",
+        transport.requests,
+        false,
+    );
+    for (connection, values) in by_connection {
+        values.push(out, bucket, "connection", connection);
+    }
 
     push_total(out, bucket, "origin", "overall", origin_all.requests, false);
     origin_all.push(out, bucket, "overall", "", true);
