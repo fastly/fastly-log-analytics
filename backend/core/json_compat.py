@@ -11,7 +11,6 @@ import dataclasses
 import enum
 import json
 import math
-import re
 import uuid
 from datetime import date, datetime, time
 from typing import Any
@@ -20,8 +19,21 @@ from pydantic_core import from_json, to_json
 
 _I64_MIN = -(2**63)
 _U64_MAX = 2**64 - 1
-# Only a digit run this long or a 3-digit exponent can leave orjson's int range or overflow a double.
-_WIDE_NUMBER = re.compile(rb"\d{19,}|[eE][+-]?\d{3,}")
+# Only a 19+ digit run or a 3+ digit positive exponent can leave orjson's int range or overflow a double
+# (negative exponents underflow to 0.0 in both). Folding digits first keeps this to two substring searches.
+_DIGITS_AS_ZERO = bytes.maketrans(b"0123456789E", b"0000000000e")
+_WIDE_INT = b"0" * 19
+_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_STR_TYPE = frozenset({str})
+
+
+def _has_wide_number(raw: bytes) -> bool:
+    shape = raw.translate(_DIGITS_AS_ZERO, b"+")
+    return _WIDE_INT in shape or b"e000" in shape
+
+
+def _has_wide_int(encoded: bytes) -> bool:
+    return _WIDE_INT in encoded.translate(_DIGITS_AS_ZERO)
 
 
 _MAX_DEPTH = 1024
@@ -37,7 +49,7 @@ def loads(data: bytes | bytearray | str) -> Any:
             raise
         return _loads_deep(data)
     raw = data.encode("utf-8", "surrogatepass") if isinstance(data, str) else bytes(data)
-    if _WIDE_NUMBER.search(raw):
+    if _has_wide_number(raw):
         value = _narrow_numbers(value)
     return value
 
@@ -106,34 +118,60 @@ def _narrow_numbers(value: Any) -> Any:
 
 def dumps(value: Any, *, sort_keys: bool = False) -> bytes:
     """Serialize like ``orjson.dumps`` (optionally ``OPT_SORT_KEYS``); unsupported values raise ``TypeError``."""
+    normalized = _normalize(value, sort_keys)
     try:
-        return to_json(_normalize(value, sort_keys), inf_nan_mode="null")
+        encoded = to_json(normalized, inf_nan_mode="null")
     except ValueError as exc:
         raise TypeError(str(exc)) from None
+    # Ints outside orjson's 64-bit range print as 19+ digit runs; only then walk to confirm and reject.
+    if _has_wide_int(encoded):
+        _reject_wide_ints(normalized)
+    return encoded
+
+
+def _reject_wide_ints(value: Any) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        kind = type(item)
+        if kind is int and not _I64_MIN <= item <= _U64_MAX:
+            raise TypeError("Integer exceeds 64-bit range")
+        if kind is dict:
+            stack.extend(item.values())
+        elif kind is list:
+            stack.extend(item)
 
 
 def _normalize(value: Any, sort_keys: bool) -> Any:
     kind = type(value)
-    if value is None or kind is bool or kind is float:
+    if kind in _SCALAR_TYPES:
         return value
-    if kind is str:
-        return value
-    if kind is int:
-        if not _I64_MIN <= value <= _U64_MAX:
-            raise TypeError("Integer exceeds 64-bit range")
-        return value
-    if kind is dict or (isinstance(value, dict) and not isinstance(value, enum.Enum)):
+    if kind is dict and set(map(type, value)) <= _STR_TYPE:
+        scalars_only = set(map(type, value.values())) <= _SCALAR_TYPES
+        if scalars_only and not sort_keys:
+            return value
+        normalized = {key: value[key] for key in sorted(value)} if sort_keys else dict(value)
+        if not scalars_only:
+            for key, item in normalized.items():
+                if type(item) not in _SCALAR_TYPES:
+                    normalized[key] = _normalize(item, sort_keys)
+        return normalized
+    if kind is list or kind is tuple:
+        return [item if type(item) in _SCALAR_TYPES else _normalize(item, sort_keys) for item in value]
+    return _normalize_other(value, sort_keys)
+
+
+def _normalize_other(value: Any, sort_keys: bool) -> Any:
+    if isinstance(value, dict) and not isinstance(value, enum.Enum):
         return _normalize_dict(value, sort_keys)
-    if kind is list or kind is tuple or isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple)):
         return [_normalize(item, sort_keys) for item in value]
     if isinstance(value, enum.Enum):
         return _normalize(value.value, sort_keys)
-    if isinstance(value, bool):
-        return bool(value)
     if isinstance(value, str):
         return str(value)
     if isinstance(value, int):
-        return _normalize(int(value), sort_keys)
+        return int(value)
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, date):
@@ -147,12 +185,12 @@ def _normalize(value: Any, sort_keys: bool) -> Any:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         # orjson emits dataclass fields in definition order, even with OPT_SORT_KEYS.
         return {f.name: _normalize(getattr(value, f.name), sort_keys) for f in dataclasses.fields(value)}
-    raise TypeError(f"Type is not JSON serializable: {kind.__name__}")
+    raise TypeError(f"Type is not JSON serializable: {type(value).__name__}")
 
 
 def _normalize_dict(value: dict, sort_keys: bool) -> dict[str, Any]:
     for key in value:
-        if type(key) is not str and not isinstance(key, str):
+        if not isinstance(key, str):
             raise TypeError("Dict key must be str")
     items = sorted(value.items(), key=lambda item: item[0]) if sort_keys else value.items()
     return {str(key): _normalize(item, sort_keys) for key, item in items}
