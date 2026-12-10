@@ -321,33 +321,8 @@ export async function queryCloudInsights(
     SELECT *
     FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
   )`;
-  const totals = await engine.executeSql(
-    `${baseScope} SELECT
-      SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
-      SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_requests,
-      COUNT(*) FILTER (WHERE ts_ms >= ${windowStartMs}) AS observed_requests,
-      COUNT(*) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_observed_requests,
-      MIN(${sampleProb}) FILTER (WHERE ts_ms >= ${windowStartMs}) AS window_min_sample_prob,
-      MIN(${sampleProb}) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_min_sample_prob,
-      MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms
-      FROM cloud_insight_scope`, [], options.signal);
-  const requestedCols = body.detectors
-    ? new Set(insightScanColumns([], body.detectors))
-    : null;
-  const colArg = presentCols && presentCols.size > 0
-    ? (requestedCols ? new Set([...presentCols].filter((c) => requestedCols.has(c))) : presentCols)
-    : requestedCols ?? undefined;
   const availability = handleInsightAvailability(body.service_id, enabledFields, { edgeOnly: options.edgeOnly });
   const availableIds = new Set(availability.insights.filter((d) => d.available).map((d) => d.id));
-  const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_observed_requests ?? 0);
-  const firstMs = options.baseline ? options.baseline.dataFromMs : totals[0]?.first_ms;
-  const hasBaselineEvidence = options.baseline ? firstMs != null : (baselineReqs ?? 0) > 0 && firstMs != null;
-  const effectiveFirstMs = !hasBaselineEvidence
-    ? null
-    : options.earliestLogAtMs != null && Number.isFinite(options.earliestLogAtMs)
-      ? Math.min(Number(firstMs), options.earliestLogAtMs)
-      : Number(firstMs);
-  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
   const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
   const fingerprintDefs = INSIGHT_DEFINITIONS.filter((definition) =>
     (!body.detectors || body.detectors.includes(definition.id))
@@ -360,6 +335,83 @@ export async function queryCloudInsights(
     && definition.required_any_fields.includes("ja4")
     && enabledFields.has("ja3") && enabledFields.has("ja4"),
   );
+  const needsStatus = !body.detectors || body.detectors.some(
+    (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
+  );
+  const totalsSelect = `SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
+      SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_requests,
+      COUNT(*) FILTER (WHERE ts_ms >= ${windowStartMs}) AS observed_requests,
+      COUNT(*) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_observed_requests,
+      MIN(${sampleProb}) FILTER (WHERE ts_ms >= ${windowStartMs}) AS window_min_sample_prob,
+      MIN(${sampleProb}) FILTER (WHERE ts_ms < ${windowStartMs}) AS baseline_min_sample_prob,
+      MIN(ts_ms) FILTER (WHERE ts_ms < ${windowStartMs}) AS first_ms`;
+  const markerSelect = `COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
+      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
+      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
+      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses,
+      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND (ja3 IS NULL OR trim(ja3) = ''))` : "0"} AS invalid_ja3,
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja3 IS NOT NULL AND trim(ja3) <> '')` : "0"} AS valid_ja3,
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}))` : "0"} AS filtered_count`;
+  const totalsSql = `${baseScope} SELECT ${totalsSelect} FROM cloud_insight_scope`;
+  const markersSql = `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
+      ${markerSelect}
+      FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`;
+  type InsightScanMetadata = {
+    summary_row?: number | null;
+    marker?: unknown;
+    is_window?: boolean | null;
+    requests?: number | null;
+    baseline_requests?: number | null;
+    observed_requests?: number | null;
+    baseline_observed_requests?: number | null;
+    window_min_sample_prob?: number | null;
+    baseline_min_sample_prob?: number | null;
+    first_ms?: number | null;
+    null_probs?: number | null;
+    non_null_probs?: number | null;
+    invalid_probs?: number | null;
+    invalid_statuses?: number | null;
+    invalid_ja3?: number | null;
+    valid_ja3?: number | null;
+    valid_ja4?: number | null;
+    filtered_count?: number | null;
+  };
+  let totals: InsightScanMetadata[];
+  let markers: InsightScanMetadata[];
+  if (options.filters.length === 0) {
+    const metadata = await engine.executeSql<InsightScanMetadata>(
+      `SELECT GROUPING(_fla_source_fields_v1) AS summary_row,
+        _fla_source_fields_v1 AS marker,
+        MIN(ts_ms >= ${windowStartMs}) AS is_window,
+        ${totalsSelect},
+        ${markerSelect}
+        FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end}
+        GROUP BY GROUPING SETS ((_fla_source_fields_v1, ts_ms >= ${windowStartMs}), ())
+        ORDER BY summary_row DESC LIMIT 258`,
+      [], options.signal,
+    );
+    totals = metadata.filter((row) => Number(row.summary_row) === 1);
+    markers = metadata.filter((row) => Number(row.summary_row) === 0);
+  } else {
+    totals = await engine.executeSql<InsightScanMetadata>(totalsSql, [], options.signal);
+    markers = await engine.executeSql<InsightScanMetadata>(markersSql, [], options.signal);
+  }
+  const requestedCols = body.detectors
+    ? new Set(insightScanColumns([], body.detectors))
+    : null;
+  const colArg = presentCols && presentCols.size > 0
+    ? (requestedCols ? new Set([...presentCols].filter((c) => requestedCols.has(c))) : presentCols)
+    : requestedCols ?? undefined;
+  const baselineReqs = options.baseline ? null : Number(totals[0]?.baseline_observed_requests ?? 0);
+  const firstMs = options.baseline ? options.baseline.dataFromMs : totals[0]?.first_ms;
+  const hasBaselineEvidence = options.baseline ? firstMs != null : (baselineReqs ?? 0) > 0 && firstMs != null;
+  const effectiveFirstMs = !hasBaselineEvidence
+    ? null
+    : options.earliestLogAtMs != null && Number.isFinite(options.earliestLogAtMs)
+      ? Math.min(Number(firstMs), options.earliestLogAtMs)
+      : Number(firstMs);
+  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
   const sourceRequirements = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
     ...requirement.required_fields,
     ...requirement.any?.map(({ field }) => field) ?? [],
@@ -367,21 +419,6 @@ export async function queryCloudInsights(
   sourceRequirements.add(fpCol);
   for (const filter of options.filters) sourceRequirements.add(GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   const hasReqs = Number(totals[0]?.observed_requests ?? 0) > 0;
-  const needsStatus = !body.detectors || body.detectors.some(
-    (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
-  );
-  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number; invalid_ja3: number; valid_ja3: number; valid_ja4: number; filtered_count: number }>(
-    `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
-      COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
-      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
-      COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
-      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses,
-      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND (ja3 IS NULL OR trim(ja3) = ''))` : "0"} AS invalid_ja3,
-      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja3 IS NOT NULL AND trim(ja3) <> '')` : "0"} AS valid_ja3,
-      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
-      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}))` : "0"} AS filtered_count
-      FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
-  );
   const windowSources = new Set(sourceRequirements);
   const baselineSources = new Set(sourceRequirements);
   let windowSamplingUnknown = false;

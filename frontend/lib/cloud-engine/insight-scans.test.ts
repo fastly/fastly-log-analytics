@@ -163,6 +163,53 @@ describe("local Parquet insight scans", () => {
     }
   });
 
+  it("uses one request scan for unfiltered Insight totals and coverage metadata", async () => {
+    const current = endMs - 1800_000;
+    const baseline = endMs - 26 * 3_600_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, sample_prob, _fla_source_fields_v1)
+      VALUES
+        (epoch_ms(${baseline}), ${baseline}, '/baseline', 200, 1, '${marker}'),
+        (epoch_ms(${current}), ${current}, '/current', 200, 1, '${marker}')`);
+
+    settings.ids = new Set();
+    const readContext = engine.readContext();
+    const executeSql = vi.spyOn(readContext, "executeSql");
+    try {
+      const result = await queryCloudInsights(body, { ...options, engine: readContext });
+      const metadataScans = executeSql.mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => sql.includes("FROM requests")
+          && (sql.includes("window_min_sample_prob") || sql.includes("_fla_source_fields_v1 AS marker")));
+
+      expect(metadataScans).toHaveLength(1);
+      expect(result.window_total_requests).toBe(1);
+    } finally {
+      executeSql.mockRestore();
+    }
+  });
+
+  it.each([
+    { markerCount: 256, expectedReason: undefined },
+    { markerCount: 257, expectedReason: "source_coverage" },
+  ])("keeps marker coverage conservative at $markerCount groups", async ({ markerCount, expectedReason }) => {
+    const current = endMs - 1800_000;
+    const values = Array.from({ length: markerCount }, (_, index) => {
+      const ts = current + index;
+      const marker = sourceMarker(["timestamp", "url", "oretries", "sample_prob", `custom_${index}`]);
+      return `(epoch_ms(${ts}), ${ts}, '/example', 1, 1, '${marker}')`;
+    });
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES ${values.join(",")}`);
+
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, options);
+    expect(result.insights.map((card) => card.id)).toContain("origin_retries");
+    expect(result.insights.find((card) => card.id === "origin_retries")?.not_evaluated)
+      .toEqual(expectedReason ? { reason: expectedReason } : undefined);
+  });
+
   it("does not claim a definitive raw follow-up when historical source coverage is unknown", async () => {
     const current = endMs - 1800_000;
     await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, oretries)
@@ -979,7 +1026,7 @@ describe("local Parquet insight scans", () => {
     const recent = await queryCloudInsights(body, { ...options, engine: read });
     expect(recent.insights.length).toBeGreaterThan(0);
     expect(recent.insights.every((card) => card.severity === "info" && card.summary.includes("Not evaluated"))).toBe(true);
-    expect(execute.mock.calls).toHaveLength(2);
+    expect(execute.mock.calls).toHaveLength(1);
     execute.mockRestore();
   });
 
