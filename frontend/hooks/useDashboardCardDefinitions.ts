@@ -104,6 +104,12 @@ export function useDashboardCards(): DashboardCard[] {
   return useMemo(() => {
     if (!catalog?.fields || !bootstrap) return []
 
+    const isCardActive = (id: string) => isVirtualOrCatalogFieldActive(id, {
+      activeFieldsReady,
+      isFieldActive,
+      bootstrap: bootstrap as unknown as Record<string, unknown>,
+    })
+
     const standardCards: DashboardCard[] = catalog.fields
       .filter(f => {
         if (f.group === 'METRICS' || f.group === 'INTERNAL') {
@@ -117,27 +123,10 @@ export function useDashboardCards(): DashboardCard[] {
         return CATEGORIZED_CARD_IDS.has(f.id) && TOP_N_CARD_IDS.has(f.id)
       })
       .map(f => {
-        const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[f.id]
-        let inActiveFormat: boolean
-        if (prereq) {
-          if (!activeFieldsReady || prereq.requires_capability) {
-            inActiveFormat = true
-          } else {
-            const reqAll = prereq.required_fields ?? []
-            const reqAny = prereq.required_any_fields ?? []
-            inActiveFormat =
-              isFieldActive(f.id) ||
-              ((reqAll.length > 0 || reqAny.length > 0) &&
-                reqAll.every((req) => isFieldActive(req)) &&
-                (reqAny.length === 0 || reqAny.some((req) => isFieldActive(req))))
-          }
-        } else {
-          inActiveFormat = !activeFieldsReady || isFieldActive(f.id)
-        }
         return {
           id: f.id,
           label: f.label || f.id,
-          inActiveFormat,
+          inActiveFormat: isCardActive(f.id),
         }
       })
 
@@ -146,7 +135,7 @@ export function useDashboardCards(): DashboardCard[] {
       .map(c => ({
         id: c.id,
         label: c.label,
-        inActiveFormat: !activeFieldsReady || isFieldActive(c.id),
+        inActiveFormat: isCardActive(c.id),
       }))
 
     const seen = new Set<string>()
