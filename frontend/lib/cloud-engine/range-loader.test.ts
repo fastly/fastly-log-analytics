@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CloudBudgetError, ensureCloudRange, scopedFetchJson } from "./range-loader";
+import { CloudBudgetError, cloudFileSource, ensureCloudRange, scopedFetchJson } from "./range-loader";
 import {
   clearManifestCache,
   fetchManifest,
@@ -29,7 +29,7 @@ vi.mock("./active-log-fields", () => ({
 import { handleInsightAvailability, INSIGHT_DEFINITIONS } from "./insights";
 import * as sqlBuilder from "../sqlBuilder";
 import { insightsBaselineFromRollup } from "./insights-rollup";
-import { emptyAgg, mergeRollups } from "./dashboard/rollup-query";
+import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
 import { valueScanColumns } from "./value";
@@ -39,6 +39,9 @@ import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { resetCloudMetadataCache } from "./metadata-cache";
 import { setCloudModeRuntime } from "./mode";
 import { client } from "../api";
+import { answerFromRollup } from "./rollup-answer";
+import * as dashboardClient from "./dashboard/client";
+import { BaseWorkerRpcClient, createWorkerRpcHost } from "./worker-rpc";
 
 const DEFAULT_WHOLE_READ_LIMITS = { ...wholeReadLimits };
 
@@ -2601,6 +2604,147 @@ describe("Cloud first-page analytical range loading", () => {
     expect(source.fetchJson).toHaveBeenCalledTimes(1);
     expect(source.fetchFile).not.toHaveBeenCalled();
     expect(source.fetchRange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { worker: false, path: "/api/performance/aggregates", fallback: false },
+    { worker: true, path: "/api/performance/aggregates", fallback: false, apiCaller: true },
+    { worker: true, path: "/api/network-quality", fallback: false },
+    { worker: true, path: "/api/insights/rollup", fallback: false },
+    { worker: true, path: "/api/insights", fallback: false },
+    { worker: false, path: "/api/timeseries", fallback: false },
+    { worker: false, path: "/api/dashboard/aggregates", fallback: false },
+    { worker: false, path: "/api/timeseries", fallback: true },
+    { worker: false, path: "/api/performance/aggregates", fallback: true },
+    { worker: true, path: "/api/performance/aggregates", fallback: true },
+  ])("keeps catalog floors terminal through real rollups (worker=$worker, $path, fallback=$fallback)", async ({ worker: useWorker, path, fallback, apiCaller }) => {
+    const serviceId = "fixture-service";
+    const filtered = path === "/api/timeseries" || path === "/api/dashboard/aggregates";
+    await analyticalFiles([], serviceId);
+    clearRollupQueryCache();
+    setCloudModeRuntime(true);
+    const events: Array<Record<string, unknown>> = [];
+    const target = new EventTarget();
+    target.addEventListener("fla:cloud-query", (event) => {
+      events.push((event as CustomEvent<Record<string, unknown>>).detail);
+    });
+    vi.stubGlobal("dispatchEvent", target.dispatchEvent.bind(target));
+    vi.stubGlobal("location", { origin: "http://localhost", pathname: "/query", search: "" });
+    source.withOptions.mockReturnValue({ ...source, fetchJson: scopedFetchJson(serviceId) });
+    const scoped = cloudFileSource(serviceId);
+    let requests = 0;
+    let rawRequests = 0;
+    source.fetchJson.mockReset().mockImplementation(async (url: string) => {
+      requests++;
+      const params = new URL(url, "http://localhost").searchParams;
+      const isRaw = params.get("view") !== "summary";
+      if (isRaw) rawRequests++;
+      if (fallback && requests === 1)
+        throw new ManifestRequestError(503, "catalog_discovery_unavailable");
+      return {
+        files: [], summary_files: [], next_cursor: null, complete: true,
+        catalog_generation: isRaw && rawRequests === 1 ? 7 : 8,
+        ...(params.has("since_generation") ? {
+          base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [],
+        } : {}),
+      };
+    });
+    observeManifestCommit(scoped.fetchJson, { type: "ready", generation: 8 });
+    if (path === "/api/insights") {
+      const actual = await vi.importActual<typeof import("./insights-rollup")>("./insights-rollup");
+      vi.mocked(insightsBaselineFromRollup).mockImplementationOnce(actual.insightsBaselineFromRollup);
+    }
+    const host = createWorkerRpcHost<{ id: number; path: string; params: Record<string, unknown> }>(async (message, ctx) => {
+      const result = await answerFromRollup(message.path, message.params, scoped, ctx.signal);
+      ctx.post({ id: message.id, type: "rollupResult", result });
+    });
+    const transport = {
+      onmessage: null as ((event: MessageEvent) => void) | null,
+      onerror: null,
+      postMessage: (message: unknown) => void host({ data: structuredClone(message) } as MessageEvent),
+      terminate: vi.fn(),
+    };
+    vi.stubGlobal("Worker", filtered ? undefined : class {});
+    const replies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("self", {
+      postMessage: (message: Record<string, unknown>) => {
+        replies.push(structuredClone(message));
+        transport.onmessage?.({ data: structuredClone(message) } as MessageEvent);
+      },
+    });
+    const callbacks = new Map<number, (value: unknown) => void>();
+    class RpcClient extends BaseWorkerRpcClient<{ id: number; type: string; result?: unknown }> {
+      run(route: string, params: Record<string, unknown>): Promise<unknown> {
+        const target = this.getWorker((message) => {
+          const resolve = callbacks.get(message.id);
+          if (this.finishJob(message.id)) resolve?.(message.result);
+        })!;
+        const id = this.allocateId();
+        return new Promise((resolve, reject) => {
+          callbacks.set(id, resolve);
+          this.registerJob(id, target, undefined, reject, () => { callbacks.delete(id); });
+          target.postMessage({ id, path: route, params });
+        });
+      }
+    }
+    const rpc = new RpcClient(() => transport as unknown as Worker);
+    const route = vi.spyOn(dashboardClient, "answerRollupInWorker").mockImplementation((route, params) =>
+      useWorker ? rpc.run(route, params) : null);
+    vi.spyOn(dashboardClient, "prewarmRollupWorker").mockImplementation(() => {});
+    try {
+      const publicPath = path === "/api/insights/rollup" ? "/api/insights" : path;
+      if (apiCaller) {
+        await expect(client.POST("/api/performance/aggregates", {
+          body: { start_time: from, end_time: to, sections: ["waterfall"], filters: {}, sort_by: "p99" },
+          headers: { "x-service-id": serviceId }, parseAs: "text",
+        })).rejects.toMatchObject({
+          status: 503, response: { status: 503 }, message: expect.stringMatching(/Retry this query/),
+        });
+      } else {
+        const response = await handleCloudAnalyticalRequest(new Request(`http://localhost${publicPath}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-service-id": serviceId },
+          body: JSON.stringify({
+            start_time: from, end_time: to, clamp_end: to, window_size_hrs: 1,
+            ...(path === "/api/performance/aggregates" ? { sections: ["waterfall"] } : {}),
+            ...(path === "/api/insights" ? { detectors: [] } : {}),
+            ...(filtered ? {
+              metric: "requests", interval: "5m", filters: { status: { mode: "include", values: ["200"] } },
+              fields: [], include_time_series: true, include_map_data: false,
+            } : {}),
+          }),
+        }));
+        expect(response?.status).toBe(fallback ? 200 : 503);
+        if (!fallback) {
+          expect(await response!.json()).toMatchObject({
+            detail: { error: "catalog_head_behind", retryable: true },
+          });
+        }
+      }
+      expect(route).toHaveBeenCalledTimes(filtered ? 0 : 1);
+      if (!filtered) expect(route.mock.calls[0][0]).toBe(path);
+      if (useWorker && !fallback) {
+        expect(replies).toMatchObject([{
+          type: "error", manifestError: { status: 503, code: "catalog_head_behind" },
+        }]);
+      }
+      if (!fallback) {
+        expect(events.filter((event) => event.section === `api.${publicPath}`)).toMatchObject([
+          { state: "pending" }, { state: "error", status: 503 },
+        ]);
+      }
+      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 3 : path === "/api/insights" ? 2 : 1);
+      expect(rawRequests).toBe(fallback ? 2 : 1);
+      if (path === "/api/insights/rollup") {
+        expect(source.fetchJson.mock.calls.map(([url]) => new URL(url, "http://localhost").searchParams.get("view") ?? "raw"))
+          .toEqual(["summary", "summary", "raw"]);
+      }
+      expect(source.fetchFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+    } finally {
+      rpc.terminate();
+      clearRollupQueryCache();
+    }
   });
 
   it("converts incomplete or >6h 503 raw manifest errors and maxFiles overflows to CloudBudgetError", async () => {

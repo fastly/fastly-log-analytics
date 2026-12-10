@@ -1,8 +1,15 @@
 import { SourceCoverageError } from "./source-coverage";
+import { ManifestRequestError } from "./manifest-error";
 
 export type WorkerCancelMsg = { id: number; type: "cancel" };
 
-export type WorkerErrorMsg = { id: number; type: "error"; message: string; code?: "source_coverage" };
+export type WorkerErrorMsg = {
+  id: number;
+  type: "error";
+  message: string;
+  code?: "source_coverage";
+  manifestError?: { status: number; code?: string };
+};
 
 export type PendingJob = {
   reject: (err: Error) => void;
@@ -44,7 +51,9 @@ export class BaseWorkerRpcClient<TMsg extends { id: number; type: string }> {
             const error = msg as unknown as WorkerErrorMsg;
             job.reject(error.code === "source_coverage"
               ? new SourceCoverageError()
-              : new Error(error.message ?? "Worker error"));
+              : error.manifestError
+                ? new ManifestRequestError(error.manifestError.status, error.manifestError.code)
+                : new Error(error.message ?? "Worker error"));
           }
           return;
         }
@@ -157,6 +166,9 @@ export function createWorkerRpcHost<
           type: "error",
           message: err instanceof Error ? err.message : String(err),
           ...(err instanceof SourceCoverageError ? { code: "source_coverage" as const } : {}),
+          ...(err instanceof ManifestRequestError
+            ? { manifestError: { status: err.status, code: err.code } }
+            : {}),
         };
         (self as unknown as Worker).postMessage(errMsg);
       }

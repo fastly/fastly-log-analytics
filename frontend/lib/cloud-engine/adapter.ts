@@ -33,7 +33,7 @@ import {
   matchesPopSearch,
 } from "./asn-names";
 import { fetchManifest, type Manifest } from "./dashboard/manifest";
-import { ManifestRequestError } from "./dashboard/catalog-manifest";
+import { isCatalogHeadBehindError } from "./manifest-error";
 import type { MinuteBucket } from "./dashboard/engine";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
@@ -1326,7 +1326,7 @@ async function cloudNetworkRollup(
     }, serviceId, request.signal);
     assertAdapterEpoch(request, entryMetaEpoch);
   } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
     console.warn("flp: /network summaries failed; reading raw Parquet", error);
@@ -1761,7 +1761,8 @@ async function cloudSectionRollup(
       request.signal.aborted ||
       entryMetaEpoch !== currentStoreMetaEpoch() ||
       isAdapterAbortError(error) ||
-      error instanceof InvalidUriEncodingError
+      error instanceof InvalidUriEncodingError ||
+      isCatalogHeadBehindError(error)
     ) {
       throw error;
     }
@@ -1940,7 +1941,7 @@ async function cloudInsightsRollup(
     }
     return jsonResponse(answer, request);
   } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
     console.warn("flp: /insights summaries failed; reading raw Parquet", error);
@@ -2003,7 +2004,7 @@ async function cloudInsightsBaseline(
     }
     return baseline;
   } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError) {
+    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
     console.warn("flp: /insights baseline summaries failed; reading raw Parquet", error);
@@ -2574,7 +2575,7 @@ export async function handleCloudAnalyticalRequest(
         { status: 400 },
       );
     }
-    if (error instanceof ManifestRequestError && error.status === 503 && error.code === "catalog_head_behind") {
+    if (isCatalogHeadBehindError(error)) {
       return Response.json(
         { detail: { error: error.code, message: "The catalog is catching up. Retry this query.", retryable: true } },
         { status: 503 },
@@ -2961,7 +2962,10 @@ async function handleCloudRequestInner(
               metric,
               filter,
               request.signal,
-            ).catch(() => null);
+            ).catch((error: unknown) => {
+              if (isCatalogHeadBehindError(error)) throw error;
+              return null;
+            });
             assertAdapterEpoch(request, entryMetaEpoch);
             if (filteredRollupAnswer) {
               const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);

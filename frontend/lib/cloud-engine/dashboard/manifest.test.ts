@@ -201,6 +201,49 @@ describe("closed-hour manifest cache", () => {
     expect(fetchJson).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { narrowed: false, headBehind: true },
+    { narrowed: true, headBehind: true },
+    { narrowed: false, headBehind: false },
+    { narrowed: true, headBehind: false },
+  ])("keeps a failed owner's catalog floor terminal across summaries sharing ($narrowed, $headBehind)", async ({ narrowed, headBehind }) => {
+    await drainCatalogManifestStore();
+    const fresh = file(T0 + H + H / 2);
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const listing = new Promise<void>((resolve) => { started = resolve; });
+    let calls = 0;
+    const fetchJson = Object.assign(vi.fn(async () => {
+      const request = ++calls;
+      if (request === 1) {
+        started();
+        await waiting;
+        if (!headBehind)
+          throw new ManifestRequestError(503, "catalog_discovery_unavailable");
+      }
+      return {
+        files: [fresh], summary_files: [], next_cursor: null, complete: true,
+        catalog_generation: request === 1 ? 7 : 8,
+      };
+    }), { manifestCacheScope: () => JSON.stringify(["failed-owner-floor", narrowed, headBehind]) });
+    observeManifestCommit(fetchJson, { type: "ready", generation: 8 });
+    const owner = fetchManifest(fetchJson, iso(T0), iso(T0 + 2 * H), undefined, undefined, undefined, true);
+    await listing;
+    const raw = fetchManifest(fetchJson, iso(T0 + (narrowed ? H : 0)), iso(T0 + 2 * H));
+    const results = Promise.allSettled([owner, raw]);
+    release();
+    const [ownerResult, rawResult] = await results;
+    expect(ownerResult).toMatchObject({
+      status: "rejected",
+      reason: { status: 503, code: headBehind ? "catalog_head_behind" : "catalog_discovery_unavailable" },
+    });
+    expect(rawResult).toMatchObject(headBehind
+      ? { status: "rejected", reason: { status: 503, code: "catalog_head_behind" } }
+      : { status: "fulfilled", value: { files: [fresh], catalogGeneration: 8 } });
+    expect(fetchJson).toHaveBeenCalledTimes(headBehind ? 1 : 2);
+  });
+
   it("falls back when a covering listing lacks summaries before checking its generation", async () => {
     fakeManifestCacheStorage();
     await drainCatalogManifestStore();

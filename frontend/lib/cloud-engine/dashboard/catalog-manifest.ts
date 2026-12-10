@@ -6,6 +6,9 @@ import {
   readManifestSnapshotWithAge,
 } from "./manifest-store";
 import { CARD_FIELDS } from "./summaries";
+import { isCatalogHeadBehindError, ManifestRequestError } from "../manifest-error";
+
+export { ManifestRequestError } from "../manifest-error";
 
 export const FIELD_GROUP_BY_COLUMN: Readonly<Record<string, string>> =
   Object.fromEntries(CARD_FIELDS.map((field) => [field, field]));
@@ -65,15 +68,6 @@ type Recent = {
   required: number | undefined;
 };
 const recent = new Map<string, Recent>();
-
-export class ManifestRequestError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code?: string,
-  ) {
-    super(`Request failed (${status})${code ? `: ${code}` : ""}`);
-  }
-}
 
 export class IncompleteManifestError extends Error {
   constructor(message: string) {
@@ -725,6 +719,7 @@ export async function fetchCatalogManifest(
         manifest = await join(shared, signal);
       } catch (error) {
         signal?.throwIfAborted();
+        if (isCatalogHeadBehindError(error)) throw error;
         // A failed summaries listing may still leave raw listing possible.
         if (!isAbort(error) && candidate === shareKey) throw error;
         continue;
@@ -753,6 +748,7 @@ export async function fetchCatalogManifest(
           manifest = await join(shared, signal);
         } catch (error) {
           signal?.throwIfAborted();
+          if (isCatalogHeadBehindError(error)) throw error;
           if (!isAbort(error) && candidateKey === key) throw error;
           continue;
         }
