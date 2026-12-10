@@ -566,6 +566,26 @@ describe("local Parquet insight scans", () => {
     });
   });
 
+  it("keeps unfiltered fingerprint counts separate by marker and period", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const sampled = sourceMarker(["timestamp", "ip", "ja3", "ja4", "sample_prob"]);
+    const unsampled = sourceMarker(["timestamp", "ip", "ja3", "ja4"]);
+    settings.ids = new Set(["ip", "ja3", "ja4", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ip, ja3, ja4, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.' || (range + 1), 'shared3', 'shared4', 0.5, '${sampled}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${baseline}), ${baseline}, '198.51.100.' || (range + 1), 'shared3', 'shared4', NULL, '${unsampled}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '203.0.113.' || (range + 1), 'shared3', 'shared4', 1, '${sampled}' FROM range(50)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || (range + 101), 'shared3', 'shared4', NULL, '${unsampled}' FROM range(50)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, options);
+
+    expect(result.sampling).toEqual({ weighted: true, min_sample_prob: 0.5 });
+    expect(result.insights[0]).toMatchObject({
+      items: [{ label: "shared4", meta: { filters: { ja4: "shared4" } } }],
+    });
+  });
+
   it("chooses fingerprint values within the requested filter", async () => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;

@@ -2590,6 +2590,25 @@ describe("adapter.ts domain route dispatching", () => {
       ...engine.readContext(),
       getPresentColumns: async () => new Set(["timestamp", "ip", "url", "oretries"]),
       executeSql: async (sql: string) => {
+        if (sql.includes("GROUPING SETS")) return [
+          {
+            summary_row: 1, marker: null, is_window: null,
+            observed_requests: 6, requests: 6, baseline_observed_requests: rawHistory ? 3 : 0,
+            baseline_requests: rawHistory ? 3 : 0, first_ms: rawHistory ? end - 48 * hour : null,
+            window_min_sample_prob: scenario === "overlap-sampled" ? 0.5 : 1,
+          },
+          {
+            summary_row: 0, marker, is_window: true,
+            null_probs: scenario === "overlap-sampled" ? 0 : 6,
+            non_null_probs: scenario === "overlap-sampled" ? 6 : 0, invalid_probs: 0, invalid_statuses: 0,
+            invalid_ja3: 0, valid_ja3: 0, valid_ja4: 0, filtered_count: 0,
+          },
+          ...(rawHistory ? [{
+            summary_row: 0, marker, is_window: false,
+            null_probs: 3, non_null_probs: 0, invalid_probs: 0, invalid_statuses: 0,
+            invalid_ja3: 0, valid_ja3: 0, valid_ja4: 0, filtered_count: 0,
+          }] : []),
+        ];
         if (sql.includes("AS observed_requests")) return [{
           observed_requests: 6, requests: 6, baseline_observed_requests: rawHistory ? 3 : 0,
           baseline_requests: rawHistory ? 3 : 0, first_ms: rawHistory ? end - 48 * hour : null,
