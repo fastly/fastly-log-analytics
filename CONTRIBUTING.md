@@ -60,6 +60,9 @@ window and baseline coverage checks through compaction and queries. Test
 disabled, empty, mixed-version, and truncated inputs as well as successful
 results. Dashboard filters and field searches check coverage before filtering;
 cached results must preserve coverage or be treated as unknown.
+When an Insight can use alternative inputs, compare the same selected input
+across the window and baseline and identify it in the result. Combine raw and
+summary evidence only when the summary proves the same input and recipe.
 
 High-Scale request facts can omit empty top-level fields from `custom_fields`,
 and archive canonicalization can pad absent keys with null when reconciling

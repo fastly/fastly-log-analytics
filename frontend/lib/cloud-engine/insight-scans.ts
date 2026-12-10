@@ -24,6 +24,7 @@ import {
   handleCacheCollapseDetail,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
   INSIGHT_DEFINITIONS,
+  SELECTABLE_FINGERPRINT_INPUT_DETECTORS,
   build_insights_envelope,
   min_Baseline,
   resolveInsightWindow,
@@ -347,6 +348,13 @@ export async function queryCloudInsights(
       : Number(firstMs);
   const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
   const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
+  const alternativeDefs = options.baseline ? [] : INSIGHT_DEFINITIONS.filter((definition) =>
+    (!body.detectors || body.detectors.includes(definition.id))
+    && SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id)
+    && definition.required_any_fields?.includes("ja3")
+    && definition.required_any_fields.includes("ja4")
+    && enabledFields.has("ja3") && enabledFields.has("ja4"),
+  );
   const sourceRequirements = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
     ...requirement.required_fields,
     ...requirement.any?.map(({ field }) => field) ?? [],
@@ -357,12 +365,15 @@ export async function queryCloudInsights(
   const needsStatus = !body.detectors || body.detectors.some(
     (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
   );
-  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number }>(
+  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number; invalid_ja3: number; valid_ja4: number; filtered_count: number }>(
     `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
       COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
-      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses
+      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses,
+      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND (ja3 IS NULL OR trim(ja3) = ''))` : "0"} AS invalid_ja3,
+      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
+      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}))` : "0"} AS filtered_count
       FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
   );
   const windowSources = new Set(sourceRequirements);
@@ -371,6 +382,9 @@ export async function queryCloudInsights(
   let baselineSamplingUnknown = false;
   let windowStatusUnknown = false;
   let baselineStatusUnknown = options.baseline ? !options.baseline.rollup.present?.has(POSITIVE_STATUS_COVERAGE) : false;
+  const invalidJa3 = { window: false, baseline: false };
+  const seenFingerprint = { window: false, baseline: false };
+  const validJa4 = { window: false, baseline: false };
   if (markers.length > 256) {
     windowSources.clear();
     baselineSources.clear();
@@ -378,8 +392,10 @@ export async function queryCloudInsights(
     baselineSamplingUnknown = true;
     windowStatusUnknown = true;
     baselineStatusUnknown = true;
+    invalidJa3.window = true;
+    invalidJa3.baseline = true;
   } else {
-    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs, invalid_statuses } of markers) {
+    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs, invalid_statuses, invalid_ja3, valid_ja4, filtered_count } of markers) {
       const enabled = sourceMarkerCompleteProbabilityV2(marker);
       const unknown = enabled == null || (enabled
         ? Number(null_probs) > 0 || Number(invalid_probs) > 0
@@ -391,7 +407,27 @@ export async function queryCloudInsights(
       const covered = sourceFieldsFromMarker(marker, sourceRequirements);
       const target = is_window ? windowSources : baselineSources;
       for (const field of target) if (!covered.has(field)) target.delete(field);
+      const period = is_window ? "window" : "baseline";
+      invalidJa3[period] ||= Number(invalid_ja3) > 0;
+      seenFingerprint[period] ||= Number(filtered_count) > 0;
+      validJa4[period] ||= Number(valid_ja4) > 0;
     }
+  }
+  const selectedInputs: Record<string, "ja3" | "ja4"> = {};
+  const missingAlternativeValues = new Set<string>();
+  for (const definition of alternativeDefs) {
+    const needsBaseline = !CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery";
+    const covered = (["ja4", "ja3"] as const).filter((field) =>
+      windowSources.has(field) && (!needsBaseline || baselineSources.has(field)),
+    );
+    const selected = covered.includes("ja4")
+      && (!seenFingerprint.window || validJa4.window)
+      && (!needsBaseline || !seenFingerprint.baseline || validJa4.baseline)
+      ? "ja4"
+      : covered.includes("ja3") && !invalidJa3.window
+        && (!needsBaseline || !invalidJa3.baseline) ? "ja3" : undefined;
+    if (selected) selectedInputs[definition.id] = selected;
+    else if (covered.length) missingAlternativeValues.add(definition.id);
   }
   if (Number(totals[0]?.observed_requests ?? 0) > 0
     && (!Number.isFinite(Number(totals[0]?.requests)) || Number(totals[0]?.requests) > Number.MAX_SAFE_INTEGER)) {
@@ -425,7 +461,9 @@ export async function queryCloudInsights(
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     const fields = [...requirement.required_fields, ...filterFields];
-    if (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp") fields.push(fpCol);
+    if (!missingAlternativeValues.has(id) && (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp")) {
+      fields.push(selectedInputs[id] ?? fpCol);
+    }
     const windowCovered = fields.every((field) => windowSources.has(field));
     const baselineCovered = options.baseline || (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")
       || fields.every((field) => baselineSources.has(field));
@@ -434,7 +472,8 @@ export async function queryCloudInsights(
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
   const wanted = (id: string) => !statusUnknownFor(id) && (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
-    && !(sampled && sampledFor(id) && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
+    && !(sampled && sampledFor(id) && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id)
+    && !missingAlternativeValues.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -453,12 +492,13 @@ export async function queryCloudInsights(
   const [
     urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
     asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
+    alternativeFpRows,
   ] = await Promise.all([
     scan(INSIGHT_SCANS.url),
     needsRun(INSIGHT_SCANS.ip.ids)
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_ip_security_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
       : Promise.resolve([]),
-    needsRun(INSIGHT_SCANS.fp.ids)
+    INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] !== "ja3" && needsRun([id]))
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
       : Promise.resolve([]),
     scan(INSIGHT_SCANS.waf, false), scan(INSIGHT_SCANS.ost, false), scan(INSIGHT_SCANS.oip, false), scan(INSIGHT_SCANS.shield, false),
@@ -476,6 +516,9 @@ export async function queryCloudInsights(
     needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
       : Promise.resolve([]),
+    Object.entries(selectedInputs).some(([id, field]) => field !== fpCol && needsRun([id]))
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, "ja3", colArg))})`, [], options.signal)
+      : Promise.resolve([]),
   ]);
   const summarized = options.baseline && rollupInsightsBaseline(options.baseline, {
     url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
@@ -491,6 +534,10 @@ export async function queryCloudInsights(
     urlAggregateRows: summarized?.rows.url ?? urlRows,
     ipSecurityRows: summarized?.rows.ip ?? ipRows,
     fpAggregateRows: summarized?.rows.fp ?? fpRows,
+    fpAggregateRowsByDetector: Object.fromEntries(
+      Object.entries(selectedInputs).filter(([, field]) => field !== fpCol).map(([id]) => [id, alternativeFpRows]),
+    ),
+    selectedInputByDetector: selectedInputs,
     wafSignalRows: summarized?.rows.waf ?? wafRows,
     originStatusRows: summarized?.rows.ost ?? ostRows,
     originIpRows: summarized?.rows.oip ?? oipRows,
@@ -520,6 +567,13 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
+  } : missingAlternativeValues.has(card.id) ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: alternative input values are missing or invalid for this range.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "value_coverage" as const },
   } : statusUnknownFor(card.id) && (windowStatusUnknown || !options.baseline || body.detectors) ? {
     ...card,
     severity: "info" as const,

@@ -2255,7 +2255,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       expect(botnet.items[0]).toMatchObject({ label: "t13d_spike", current_val: 20, baseline_val: 2 });
 
       for (const fingerprint of ["ja3", "ja4"] as const) {
-        const run = async (variant: { missingSource?: boolean; missingSketch?: boolean; sampled?: boolean } = {}) => {
+        const run = async (variant: { missingSource?: boolean; missingSketch?: boolean; sampled?: boolean; bothEnabled?: boolean } = {}) => {
           const pair: Record<string, ArrayBuffer> = {
             [bKey]: await mkFullInsightsSummary({
               fromMs: W0, toMs: W1, ip: "198.51.100.44", denied: 0, authAttempts: 0, c404: 0,
@@ -2271,7 +2271,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           const source = fixtureSource([], pair, { json: [], files: [] }, [fixturePage(files)]);
           const request = {
             ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
-            enabled_log_fields: ["ip", fingerprint],
+            enabled_log_fields: variant.bothEnabled ? ["ip", "ja3", "ja4"] : ["ip", fingerprint],
           };
           const result = await insightsFromRollup(request, [], source, signal);
           const card = result!.insights.find((item) => item.id === "botnet_grouping")!;
@@ -2287,6 +2287,15 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           });
         }
         expect(await run({ sampled: true })).toMatchObject({ placeholder: true, items: [] });
+        if (fingerprint === "ja3") {
+          expect(await run({ bothEnabled: true })).toMatchObject({
+            placeholder: false, items: [], not_evaluated: { reason: "summary_schema" },
+          });
+        } else {
+          expect(await run({ bothEnabled: true })).toMatchObject({
+            items: [{ label: "t13d_spike", meta: { filters: { ja4: "t13d_spike" } } }],
+          });
+        }
       }
     } finally {
       vi.useRealTimers();
