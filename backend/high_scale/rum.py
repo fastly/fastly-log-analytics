@@ -141,7 +141,7 @@ _decode_pct = decode_pct
 
 
 _BEACON_IDENTITY = (
-    "coalesce(nullIf(toString(request_event_id), ''), "
+    "coalesce(nullIf(req_id, ''), nullIf(toString(request_event_id), ''), "
     "ifNull(concat(nullIf(client_id, ''), '_', "
     "toString(toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0)))), toString(event_id)))"
 )
@@ -787,17 +787,50 @@ def rum_beacons_by_date(service: HighScaleService, start_time: str | None, end_t
     return {str(row["date"]): int(row["beacons"]) for row in rows}
 
 
-def _ttfb_ms(value: Any) -> int | None:
-    """Beacons report TTFB in seconds or milliseconds; the live feed always shows whole milliseconds."""
+def _parse_ttfb_ms(value: Any, *, min_value: float = 0.0, scale_lt: float = 1.0, truncate: bool = False) -> int | None:
+    """Convert TTFB in seconds or milliseconds to whole ms (`None` below ``min_value`` or <= 0)."""
     if value is None:
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number <= 0:
+    if number <= 0 or number < min_value:
         return None
-    return int(number * 1000) if number < 15 else int(number)
+    ms = number * 1000 if number < scale_lt else number
+    whole = int(ms) if truncate else round(ms)
+    return whole if whole > 0 else None
+
+
+def _ttfb_ms(value: Any) -> int | None:
+    return _parse_ttfb_ms(value, min_value=0.0, scale_lt=1.0)
+
+
+def _edge_ttfb_ms(value: Any) -> int | None:
+    """Convert edge beacon TTFB to whole ms, ignoring sub-5ms synthetic 204 beacon responses."""
+    return _parse_ttfb_ms(value, min_value=0.005, scale_lt=15.0, truncate=True)
+
+
+def _is_ttfb_vital(name: Any) -> bool:
+    return str(name or "").upper() in ("TTFB", "TIME_TO_FIRST_BYTE")
+
+
+def _usable_req_id(raw_req_id: Any) -> str:
+    val = str(raw_req_id or "").strip()
+    return "" if _needs_nav_rid_backfill(val) else val
+
+
+def _pick_closest_ttfb(ts: Any, candidates: list[tuple[Any, int]] | None) -> int | None:
+    if not candidates:
+        return None
+    best_ms: int | None = None
+    best_diff = float("inf")
+    for cand_ts, ms in candidates:
+        diff = _ts_diff_seconds(cand_ts, ts)
+        if diff < best_diff:
+            best_diff = diff
+            best_ms = ms
+    return best_ms if best_ms is not None else candidates[0][1]
 
 
 _HEX_REQ_ID_RE = _re.compile(r"^[0-9a-fA-F]{24,}$")
@@ -987,15 +1020,83 @@ def _rum_live_events_compute(
                     if matched:
                         d["req_id"] = matched
 
-    cid_ttfb: dict[str, int] = {}
+    req_vital_ttfb: dict[str, int] = {}
+    cid_vital_candidates: dict[str, list[tuple[Any, int]]] = {}
+    req_edge_ttfb: dict[str, int] = {}
+    cid_edge_candidates: dict[str, list[tuple[Any, int]]] = {}
     for d in res:
-        c = d.get("cid")
-        if c and str(c) not in cid_ttfb:
-            ms = _ttfb_ms(d.get("ttfb"))
-            if ms is None and str(d.get("metric_name") or "").upper() == "TTFB" and d.get("metric_value") is not None:
-                ms = _ttfb_ms(d.get("metric_value"))
+        rid = _usable_req_id(d.get("req_id"))
+        cid_str = str(d.get("cid") or "")
+        ts = d.get("timestamp")
+        if _is_ttfb_vital(d.get("metric_name")) and d.get("metric_value") is not None:
+            ms = _ttfb_ms(d.get("metric_value"))
             if ms is not None:
-                cid_ttfb[str(c)] = ms
+                if rid and rid not in req_vital_ttfb:
+                    req_vital_ttfb[rid] = ms
+                if cid_str:
+                    cid_vital_candidates.setdefault(cid_str, []).append((ts, ms))
+        edge_ms = _edge_ttfb_ms(d.get("ttfb"))
+        if edge_ms is not None:
+            if rid and rid not in req_edge_ttfb:
+                req_edge_ttfb[rid] = edge_ms
+            if cid_str:
+                cid_edge_candidates.setdefault(cid_str, []).append((ts, edge_ms))
+
+    needed_rids: list[str] = []
+    needed_cids: list[str] = []
+    for d in res:
+        if _is_ttfb_vital(d.get("metric_name")) and _ttfb_ms(d.get("metric_value")) is not None:
+            continue
+        rid = _usable_req_id(d.get("req_id"))
+        cid_str = str(d.get("cid") or "")
+        if rid:
+            if rid not in req_vital_ttfb and rid not in needed_rids:
+                needed_rids.append(rid)
+        elif cid_str and cid_str not in cid_vital_candidates and cid_str not in needed_cids:
+            needed_cids.append(cid_str)
+
+    if needed_rids or needed_cids:
+        ttfb_timestamps = [
+            ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+            for d in res
+            if isinstance((ts := d.get("timestamp")), datetime)
+        ]
+        if ttfb_timestamps:
+            min_ts = min(ttfb_timestamps)
+            max_ts = max(ttfb_timestamps)
+            match_clauses: list[str] = []
+            backfill_params: dict[str, Any] = {
+                "service_id": service.service_id,
+                "ttfb_start": min_ts - timedelta(minutes=5),
+                "ttfb_end": max_ts + timedelta(minutes=1),
+            }
+            if needed_rids:
+                match_clauses.append("req_id IN {needed_rids:Array(String)}")
+                backfill_params["needed_rids"] = needed_rids
+            if needed_cids:
+                match_clauses.append("client_id IN {needed_cids:Array(String)}")
+                backfill_params["needed_cids"] = needed_cids
+            fetched_ttfb = service.client.execute(
+                f"/* rum_live_ttfb_backfill */ SELECT event_timestamp AS timestamp, client_id AS cid, "
+                f"coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, metric_value "
+                f"FROM rum_vitals_facts PREWHERE {' AND '.join(visible_fact_clauses('rum_vitals'))} "
+                f"AND event_timestamp >= {{ttfb_start:DateTime64(3, 'UTC')}} "
+                f"AND event_timestamp <= {{ttfb_end:DateTime64(3, 'UTC')}} "
+                f"AND lower(metric_name) IN ('ttfb', 'time_to_first_byte') AND metric_value > 0 "
+                f"AND ({' OR '.join(match_clauses)}) "
+                f"ORDER BY event_timestamp DESC LIMIT 500",
+                backfill_params,
+            )
+            for row in fetched_ttfb:
+                ms = _ttfb_ms(row.get("metric_value"))
+                if ms is None:
+                    continue
+                rid = _usable_req_id(row.get("req_id"))
+                cid_str = str(row.get("cid") or "")
+                if rid and rid not in req_vital_ttfb:
+                    req_vital_ttfb[rid] = ms
+                if cid_str:
+                    cid_vital_candidates.setdefault(cid_str, []).append((row.get("timestamp"), ms))
 
     events: list[dict[str, Any]] = []
     for d in res:
@@ -1010,13 +1111,19 @@ def _rum_live_events_compute(
         )
         pop_c = clean_edge_meta_str(d.get("pop"))
         tls_c = clean_edge_meta_str(d.get("tls"))
-        ttfb_ms = _ttfb_ms(d.get("ttfb"))
-        if ttfb_ms is None and mname and str(mname).upper() == "TTFB" and mval is not None:
-            ttfb_ms = _ttfb_ms(mval)
-        if ttfb_ms is None and d.get("cid") and str(d.get("cid")) in cid_ttfb:
-            ttfb_ms = cid_ttfb[str(d.get("cid"))]
-        res_url = _decode_pct(d.get("resource_url") or "")
+        ts = d.get("timestamp")
         req_id = str(d.get("req_id") or "")
+        usable_rid = _usable_req_id(req_id)
+        cid_str = str(d.get("cid") or "")
+        ttfb_ms = (
+            (_ttfb_ms(mval) if (_is_ttfb_vital(mname) and mval is not None) else None)
+            or (req_vital_ttfb.get(usable_rid) if usable_rid else None)
+            or _pick_closest_ttfb(ts, cid_vital_candidates.get(cid_str))
+            or _edge_ttfb_ms(d.get("ttfb"))
+            or (req_edge_ttfb.get(usable_rid) if usable_rid else None)
+            or _pick_closest_ttfb(ts, cid_edge_candidates.get(cid_str))
+        )
+        res_url = _decode_pct(d.get("resource_url") or "")
         meta = {
             "browser": {"name": browser},
             "os": {"name": os_name},

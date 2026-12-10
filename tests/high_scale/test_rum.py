@@ -876,6 +876,184 @@ def test_anonymous_beacon_identity_falls_back_to_row_event_id() -> None:
     assert "toString(event_id)" in _BEACON_IDENTITY
 
 
+@pytest.mark.no_postgres
+def test_beacon_identity_prefers_req_id_before_request_event_id_and_client_second(monkeypatch) -> None:
+    from backend.high_scale import rum as hs_rum
+
+    assert hs_rum._BEACON_IDENTITY.startswith("coalesce(nullIf(req_id, ''), nullIf(toString(request_event_id), ''), ")
+
+    mock_client = _EnvClient()
+    rum_analytics(service_for(mock_client), START, END)
+    rum_beacons_by_date(service_for(mock_client), START, END)
+    for marker in ("rum_analytics_counts", "rum_analytics_environments", "rum_analytics_trends", "rum_beacons_by_date"):
+        sql, _ = mock_client.sql(marker)
+        assert "nullIf(req_id, '')" in sql, f"{marker} missing req_id beacon identity"
+
+    class _LiveEnvClient(_EnvClient):
+        def execute(self, sql, params=None):
+            if "rum_analytics_counts_trends_pages" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"kind": "count", "beacons": 1, "pageviews": 1, "interactions": 0, "errors": 0, "sampled": 0}]
+            return super().execute(sql, params)
+
+    live_client = _LiveEnvClient()
+    monkeypatch.setattr(hs_rum, "_is_live_clickhouse_client", lambda _c: True)
+    rum_analytics(service_for(live_client), START, END)
+    live_sql, _ = live_client.sql("rum_analytics_counts_trends_pages")
+    assert "nullIf(req_id, '')" in live_sql
+
+
+@pytest.mark.no_postgres
+def test_live_events_ignore_synthetic_beacon_ttfb_and_prefer_req_id_vital_ttfb() -> None:
+    rows = [
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 4, tzinfo=UTC),
+            "pathname": "/ping-test",
+            "type": "pageview",
+            "metric_name": "CLS",
+            "metric_value": 0.01,
+            "metric_rating": "good",
+            "cid": "cid-orphan",
+            "req_id": "orphan01",
+            "ttfb": 0.001,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 3, tzinfo=UTC),
+            "pathname": "/products",
+            "type": "error",
+            "metric_name": "",
+            "metric_value": None,
+            "metric_rating": "",
+            "error_message": "TypeError: oops",
+            "cid": "cid-shared",
+            "req_id": "WhaHaifX",
+            "ttfb": 0.001,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 2, tzinfo=UTC),
+            "pathname": "/products",
+            "type": "pageview",
+            "metric_name": "LCP",
+            "metric_value": 210.0,
+            "metric_rating": "good",
+            "cid": "cid-shared",
+            "req_id": "WhaHaifX",
+            "ttfb": 0.006,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 1, tzinfo=UTC),
+            "pathname": "/products",
+            "type": "pageview",
+            "metric_name": "ttfb",
+            "metric_value": 120.4,
+            "metric_rating": "good",
+            "cid": "cid-shared",
+            "req_id": "WhaHaifX",
+            "ttfb": 0.001,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 30, 50, tzinfo=UTC),
+            "pathname": "/checkout",
+            "type": "pageview",
+            "metric_name": "CLS",
+            "metric_value": 0.02,
+            "metric_rating": "good",
+            "cid": "cid-shared",
+            "req_id": "mbpyszei",
+            "ttfb": 0.0,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 30, 49, tzinfo=UTC),
+            "pathname": "/checkout",
+            "type": "pageview",
+            "metric_name": "TTFB",
+            "metric_value": 135.2,
+            "metric_rating": "good",
+            "cid": "cid-shared",
+            "req_id": "mbpyszei",
+            "ttfb": 0.0,
+        },
+    ]
+    events = rum_live_events(service_for(_EnvClient(live_rows=rows)), START, END, 50)
+    by_req = lambda rid: [e for e in events if e["raw_log"].get("req_id") == rid]  # noqa: E731
+    assert all(e["raw_log"]["ttfb"] == 120 for e in by_req("WhaHaifX"))
+    assert all(e["raw_log"]["ttfb"] == 135 for e in by_req("mbpyszei"))
+    assert by_req("orphan01")[0]["raw_log"]["ttfb"] is None
+
+    # Verify out-of-window backfill runs scoped by req_id, handles sub-15ms TIME_TO_FIRST_BYTE, and skips extra query when already resolved
+    class _BackfillClient(_EnvClient):
+        def execute(self, sql, params=None):
+            self.calls.append((sql, params or {}))
+            if "rum_live_ttfb_backfill" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 1, 30, 58, tzinfo=UTC),
+                        "cid": "cid-backfill",
+                        "req_id": "req-bf-1",
+                        "metric_value": 8.0,
+                    }
+                ]
+            return self._live_rows if "rum_live_events" in sql else []
+
+    bf_rows = [
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 0, tzinfo=UTC),
+            "pathname": "/cached",
+            "type": "pageview",
+            "metric_name": "LCP",
+            "metric_value": 900.0,
+            "metric_rating": "good",
+            "cid": "cid-backfill",
+            "req_id": "req-bf-1",
+            "ttfb": 0.001,
+        }
+    ]
+    bf_client = _BackfillClient(live_rows=bf_rows)
+    bf_events = rum_live_events(service_for(bf_client), START, END, 50)
+    assert bf_events[0]["raw_log"]["ttfb"] == 8
+    bf_sql, bf_params = bf_client.sql("rum_live_ttfb_backfill")
+    assert "req_id IN {needed_rids:Array(String)}" in bf_sql
+    assert bf_params["needed_rids"] == ["req-bf-1"]
+
+    already_resolved_rows = [
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 1, tzinfo=UTC),
+            "pathname": "/cached",
+            "type": "pageview",
+            "metric_name": "CLS",
+            "metric_value": 0.01,
+            "metric_rating": "good",
+            "cid": "cid-ok",
+            "req_id": "",
+            "ttfb": 0.001,
+        },
+        dict.fromkeys(_LIVE_STR_KEYS, "")
+        | {
+            "timestamp": datetime(2026, 9, 1, 1, 31, 0, tzinfo=UTC),
+            "pathname": "/cached",
+            "type": "pageview",
+            "metric_name": "TIME_TO_FIRST_BYTE",
+            "metric_value": 9.0,
+            "metric_rating": "good",
+            "cid": "cid-ok",
+            "req_id": "",
+            "ttfb": 0.001,
+        },
+    ]
+    no_extra_client = _BackfillClient(live_rows=already_resolved_rows)
+    resolved_events = rum_live_events(service_for(no_extra_client), START, END, 50)
+    assert all(e["raw_log"]["ttfb"] == 9 for e in resolved_events)
+    assert not any("rum_live_ttfb_backfill" in sql for sql, _ in no_extra_client.calls)
+
+
 def _ch_vital(ts: str, metric: str, value: float, **kwargs: Any) -> dict[str, Any]:
     return _ch_fact(ts, metric_name=metric, metric_value=value, metric_rating="good", **kwargs)
 
@@ -978,6 +1156,37 @@ def run_analytics() -> Iterator[Callable[..., dict[str, Any]]]:
     yield run
     for c in clients:
         c.close()
+
+
+@_skip_unless_real_ch
+def test_real_sql_beacon_identity_groups_multi_flush_page_visit_by_req_id(run_analytics) -> None:
+    vitals = [
+        _ch_vital("2026-09-01T12:00:00Z", "page_load", 950, client_id="cid-1", req_id="Cwnaat1v", browser="Chrome"),
+        _ch_vital("2026-09-01T12:00:00Z", "fcp", 420, client_id="cid-1", req_id="Cwnaat1v", browser="Chrome"),
+        _ch_vital("2026-09-01T12:00:00Z", "ttfb", 120, client_id="cid-1", req_id="Cwnaat1v", browser="Chrome"),
+        _ch_vital("2026-09-01T12:00:03Z", "lcp", 1100, client_id="cid-1", req_id="Cwnaat1v", browser="Chrome"),
+        _ch_vital("2026-09-01T12:00:03Z", "cls", 0.02, client_id="cid-1", req_id="Cwnaat1v", browser="Chrome"),
+        _ch_vital(
+            "2026-09-01T12:00:03Z",
+            "event_faro_rum_demo_view",
+            1,
+            client_id="cid-1",
+            req_id="Cwnaat1v",
+            browser="Chrome",
+        ),
+    ]
+    errors = [_ch_error("2026-09-01T12:00:01Z", client_id="cid-1", req_id="Cwnaat1v", browser="Chrome")]
+    result = run_analytics(vitals, errors, start="2026-09-01T11:00:00Z", end="2026-09-01T13:00:00Z")
+    assert result["beacon_count"] == 1
+    assert result["pageview_count"] == 1
+    assert result["interaction_count"] == 1
+    assert result["error_count"] == 1
+    assert result["worst_pages"][0]["views"] == 1
+    assert result["worst_pages"][0]["error_rate"] == 50.0
+    assert result["environments"]["browsers"] == {"Chrome": 1}
+    assert run_analytics(
+        vitals, errors, start="2026-09-01T11:00:00Z", end="2026-09-01T13:00:00Z", beacons_by_date=True
+    ) == {"2026-09-01": 1}
 
 
 @_skip_unless_real_ch

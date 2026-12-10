@@ -1289,4 +1289,63 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       await chunk2.reset();
     }
   });
+
+  it("ignores synthetic sub-5ms /rum-beacon edge ttfb and resolves page TTFB per req_id before session_id", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO client_vitals
+        (scoped_key, ts_ms, metric_name, metric_value, page_url, req_id, session_id, ttfb)
+        VALUES
+          ('v-orphan', 1700000040000, 'CLS', 0.01, '/ping-test', 'orphan01', 'cid-orphan', 0.001),
+          ('v-a-lcp', 1700000030000, 'LCP', 210, '/products', 'WhaHaifX', 'cid-shared', 0.006),
+          ('v-a-cls', 1700000025000, 'CLS', 0.02, '/products', 'WhaHaifX', 'cid-shared', 0.001),
+          ('v-a-ttfb', 1700000020000, 'ttfb', 120.4, '/products', 'WhaHaifX', 'cid-shared', 0.001),
+          ('v-b-cls', 1700000010000, 'CLS', 0.01, '/checkout', 'mbpyszei', 'cid-shared', NULL),
+          ('v-b-ttfb', 1700000009000, 'TTFB', 135.2, '/checkout', 'mbpyszei', 'cid-shared', 0)`);
+      await engine.executeSql(`INSERT INTO client_errors
+        (scoped_key, ts_ms, error_message, page_url, req_id, session_id, ttfb)
+        VALUES ('e-a', 1700000035000, 'TypeError: oops', '/products', 'WhaHaifX', 'cid-shared', 0.001)`);
+
+      const events = await cloudRumLiveEvents({ engine });
+      const whaEvents = events.filter((e) => e.req_id === "WhaHaifX");
+      const mbpEvents = events.filter((e) => e.req_id === "mbpyszei");
+      const orphanEv = events.find((e) => e.req_id === "orphan01");
+
+      expect(whaEvents).toHaveLength(4);
+      expect(whaEvents.every((e) => e.raw_log?.ttfb === 120)).toBe(true);
+      expect(mbpEvents).toHaveLength(2);
+      expect(mbpEvents.every((e) => e.raw_log?.ttfb === 135)).toBe(true);
+      expect(orphanEv?.raw_log?.ttfb).toBeNull();
+
+      // Active metric filter + limit still backfills out-of-window TIME_TO_FIRST_BYTE vital via enrichRows.
+      await engine.executeSql(`INSERT INTO client_vitals
+        (scoped_key, ts_ms, metric_name, metric_value, page_url, req_id, session_id, ttfb)
+        VALUES
+          ('v-flt-ttfb', 1700000039000, 'time_to_first_byte', 88.6, '/filtered', 'rid-flt-1', 'cid-flt-1', 0.001),
+          ('v-flt-lcp', 1700000045000, 'LCP', 1500, '/filtered', 'rid-flt-1', 'cid-flt-1', 0.001)`);
+      const filteredLive = await cloudRumLiveEvents({
+        engine,
+        limit: 1,
+        filters: { metric_name: { mode: "include", values: ["LCP"] } },
+      });
+      expect(filteredLive).toHaveLength(1);
+      expect(filteredLive[0]?.raw_log?.ttfb).toBe(89);
+
+      // Multi-second flushes sharing req_id (without request_event_id) group as 1 beacon.
+      await engine.executeSql(`INSERT INTO client_vitals
+        (scoped_key, ts_ms, metric_name, metric_value, page_url, req_id, request_event_id, client_id)
+        VALUES
+          ('b1-a', 1700000100000, 'FCP', 400, '/grouped', 'req-multi-1', NULL, 'cid-g1'),
+          ('b1-b', 1700000104000, 'LCP', 1100, '/grouped', 'req-multi-1', NULL, 'cid-g1')`);
+      const groupedWire = await cloudRumAnalytics({
+        engine,
+        start_time: 1700000090000,
+        end_time: 1700000110000,
+      });
+      expect(groupedWire.beacon_count).toBe(1);
+      expect(groupedWire.pageview_count).toBe(1);
+    } finally {
+      await engine.reset();
+    }
+  });
 });
