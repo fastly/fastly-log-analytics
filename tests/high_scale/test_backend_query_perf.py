@@ -107,10 +107,15 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
     _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 10}, limit=50)
     assert any("SET LOCAL lock_timeout" in s for s in executed)
     assert any("SET LOCAL statement_timeout" in s for s in executed)
-    deletes = [s for s in executed if s.startswith("DELETE FROM ")]
+    deletes = [s for s in executed if "DELETE FROM " in s]
     assert len(deletes) == 5
     for alias in ("ms", "da", "am", "so", "pm"):
-        assert any(f"FOR UPDATE OF {alias} SKIP LOCKED" in s for s in deletes)
+        assert any(
+            "WITH doomed AS MATERIALIZED (" in s
+            and "USING doomed WHERE target.ctid = doomed.ctid" in s
+            and f"FOR UPDATE OF {alias} SKIP LOCKED" in s
+            for s in deletes
+        )
 
 
 def test_usage_swr_caches_use_24h_stale_ttl_and_prewarm_covers_7d_and_30d(

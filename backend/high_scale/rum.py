@@ -1044,59 +1044,67 @@ def _rum_live_events_compute(
 
     needed_rids: list[str] = []
     needed_cids: list[str] = []
+    ttfb_timestamps: list[datetime] = []
     for d in res:
+        ts = d.get("timestamp")
+        if not isinstance(ts, datetime):
+            continue
         if _is_ttfb_vital(d.get("metric_name")) and _ttfb_ms(d.get("metric_value")) is not None:
             continue
         rid = _usable_req_id(d.get("req_id"))
         cid_str = str(d.get("cid") or "")
+        has_in_batch_ttfb = (
+            (bool(rid) and (rid in req_vital_ttfb or rid in req_edge_ttfb))
+            or (not rid and bool(cid_str) and (cid_str in cid_vital_candidates or cid_str in cid_edge_candidates))
+            or _edge_ttfb_ms(d.get("ttfb")) is not None
+        )
+        if has_in_batch_ttfb:
+            continue
         if rid:
-            if rid not in req_vital_ttfb and rid not in needed_rids:
+            if rid not in needed_rids:
                 needed_rids.append(rid)
-        elif cid_str and cid_str not in cid_vital_candidates and cid_str not in needed_cids:
-            needed_cids.append(cid_str)
+            ttfb_timestamps.append(ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC))
+        elif cid_str:
+            if cid_str not in needed_cids:
+                needed_cids.append(cid_str)
+            ttfb_timestamps.append(ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC))
 
-    if needed_rids or needed_cids:
-        ttfb_timestamps = [
-            ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
-            for d in res
-            if isinstance((ts := d.get("timestamp")), datetime)
-        ]
-        if ttfb_timestamps:
-            min_ts = min(ttfb_timestamps)
-            max_ts = max(ttfb_timestamps)
-            match_clauses: list[str] = []
-            backfill_params: dict[str, Any] = {
-                "service_id": service.service_id,
-                "ttfb_start": min_ts - timedelta(minutes=5),
-                "ttfb_end": max_ts + timedelta(minutes=1),
-            }
-            if needed_rids:
-                match_clauses.append("req_id IN {needed_rids:Array(String)}")
-                backfill_params["needed_rids"] = needed_rids
-            if needed_cids:
-                match_clauses.append("client_id IN {needed_cids:Array(String)}")
-                backfill_params["needed_cids"] = needed_cids
-            fetched_ttfb = service.client.execute(
-                f"/* rum_live_ttfb_backfill */ SELECT event_timestamp AS timestamp, client_id AS cid, "
-                f"coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, metric_value "
-                f"FROM rum_vitals_facts PREWHERE {' AND '.join(visible_fact_clauses('rum_vitals'))} "
-                f"AND event_timestamp >= {{ttfb_start:DateTime64(3, 'UTC')}} "
-                f"AND event_timestamp <= {{ttfb_end:DateTime64(3, 'UTC')}} "
-                f"AND lower(metric_name) IN ('ttfb', 'time_to_first_byte') AND metric_value > 0 "
-                f"AND ({' OR '.join(match_clauses)}) "
-                f"ORDER BY event_timestamp DESC LIMIT 500",
-                backfill_params,
-            )
-            for row in fetched_ttfb:
-                ms = _ttfb_ms(row.get("metric_value"))
-                if ms is None:
-                    continue
-                rid = _usable_req_id(row.get("req_id"))
-                cid_str = str(row.get("cid") or "")
-                if rid and rid not in req_vital_ttfb:
-                    req_vital_ttfb[rid] = ms
-                if cid_str:
-                    cid_vital_candidates.setdefault(cid_str, []).append((row.get("timestamp"), ms))
+    if ttfb_timestamps and (needed_rids or needed_cids):
+        min_ts = min(ttfb_timestamps)
+        max_ts = max(ttfb_timestamps)
+        match_clauses: list[str] = []
+        backfill_params: dict[str, Any] = {
+            "service_id": service.service_id,
+            "ttfb_start": min_ts - timedelta(minutes=5),
+            "ttfb_end": max_ts + timedelta(minutes=1),
+        }
+        if needed_rids:
+            match_clauses.append("req_id IN {needed_rids:Array(String)}")
+            backfill_params["needed_rids"] = needed_rids
+        if needed_cids:
+            match_clauses.append("client_id IN {needed_cids:Array(String)}")
+            backfill_params["needed_cids"] = needed_cids
+        fetched_ttfb = service.client.execute(
+            f"/* rum_live_ttfb_backfill */ SELECT event_timestamp AS timestamp, client_id AS cid, "
+            f"coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, metric_value "
+            f"FROM rum_vitals_facts PREWHERE {' AND '.join(visible_fact_clauses('rum_vitals'))} "
+            f"AND event_timestamp >= {{ttfb_start:DateTime64(3, 'UTC')}} "
+            f"AND event_timestamp <= {{ttfb_end:DateTime64(3, 'UTC')}} "
+            f"AND lower(metric_name) IN ('ttfb', 'time_to_first_byte') AND metric_value > 0 "
+            f"AND ({' OR '.join(match_clauses)}) "
+            f"ORDER BY event_timestamp DESC LIMIT 500",
+            backfill_params,
+        )
+        for row in fetched_ttfb:
+            ms = _ttfb_ms(row.get("metric_value"))
+            if ms is None:
+                continue
+            rid = _usable_req_id(row.get("req_id"))
+            cid_str = str(row.get("cid") or "")
+            if rid and rid not in req_vital_ttfb:
+                req_vital_ttfb[rid] = ms
+            if cid_str:
+                cid_vital_candidates.setdefault(cid_str, []).append((row.get("timestamp"), ms))
 
     events: list[dict[str, Any]] = []
     for d in res:
