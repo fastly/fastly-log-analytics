@@ -1106,32 +1106,33 @@ pub fn convert_object_capped(
 fn enum_decode_maps() -> &'static BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
     static MAPS: OnceLock<BTreeMap<&'static str, BTreeMap<&'static str, &'static str>>> =
         OnceLock::new();
-    MAPS.get_or_init(|| {
-        let data = crate::catalog::data();
-        let invert = |table_name: &str| -> BTreeMap<&'static str, &'static str> {
-            let obj = data["enum_encodings"][table_name]
-                .as_object()
-                .or_else(|| data[table_name].as_object());
-            obj.into_iter()
-                .flatten()
-                .filter_map(|(full_str, code_val)| Some((code_val.as_str()?, full_str.as_str())))
-                .collect()
-        };
-        let mut out = BTreeMap::new();
-        if let Some(tables) = data["enum_field_tables"].as_object() {
-            for (field_id, table_val) in tables {
-                if let Some(table_name) = table_val.as_str() {
-                    out.insert(field_id.as_str(), invert(table_name));
-                }
+    MAPS.get_or_init(|| effective_enum_decode_maps(crate::catalog::data()))
+}
+
+pub(super) fn effective_enum_decode_maps(data: &Value) -> BTreeMap<&str, BTreeMap<&str, &str>> {
+    let invert = |table_name: &str| -> BTreeMap<&str, &str> {
+        let obj = data["enum_encodings"][table_name]
+            .as_object()
+            .or_else(|| data[table_name].as_object());
+        obj.into_iter()
+            .flatten()
+            .filter_map(|(full_str, code_val)| Some((code_val.as_str()?, full_str.as_str())))
+            .collect()
+    };
+    let mut out = BTreeMap::new();
+    if let Some(tables) = data["enum_field_tables"].as_object() {
+        for (field_id, table_val) in tables {
+            if let Some(table_name) = table_val.as_str() {
+                out.insert(field_id.as_str(), invert(table_name));
             }
         }
-        if out.is_empty() {
-            out.insert("c_speed", invert("CONN_SPEED_ENCODE"));
-            out.insert("p_type", invert("PROXY_TYPE_ENCODE"));
-            out.insert("p_desc", invert("PROXY_DESC_ENCODE"));
-        }
-        out
-    })
+    }
+    if out.is_empty() {
+        out.insert("c_speed", invert("CONN_SPEED_ENCODE"));
+        out.insert("p_type", invert("PROXY_TYPE_ENCODE"));
+        out.insert("p_desc", invert("PROXY_DESC_ENCODE"));
+    }
+    out
 }
 
 /// Looks up a 1-character VCL enum code (`CONN_SPEED_ENCODE`, `PROXY_TYPE_ENCODE`,

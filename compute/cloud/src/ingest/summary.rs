@@ -754,15 +754,28 @@ fn top<'a, T>(
     ranked
 }
 
+pub(super) fn effective_virtual_csv_columns(catalog: &serde_json::Value) -> BTreeMap<&str, &str> {
+    let mut sources = BTreeMap::from([
+        ("waf_sig_ind", "waf_sig"),
+        ("edge_score_reason_ind", "edge_score_reason"),
+    ]);
+    if let Some(columns) = catalog["virtual_csv_columns"].as_object() {
+        sources.extend(
+            columns
+                .iter()
+                .filter_map(|(field, source)| Some((field.as_str(), source.as_str()?))),
+        );
+    }
+    sources
+}
+
 fn virtual_csv_source(field: &str) -> Option<&'static str> {
-    if let Some(src) = crate::catalog::data()["virtual_csv_columns"][field].as_str() {
-        return Some(src);
-    }
-    match field {
-        "waf_sig_ind" => Some("waf_sig"),
-        "edge_score_reason_ind" => Some("edge_score_reason"),
-        _ => None,
-    }
+    static SOURCES: std::sync::OnceLock<BTreeMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    SOURCES
+        .get_or_init(|| effective_virtual_csv_columns(crate::catalog::data()))
+        .get(field)
+        .copied()
 }
 
 /// One column resolved and downcast once per batch outside the row loop. All-null columns resolve

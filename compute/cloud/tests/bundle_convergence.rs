@@ -444,6 +444,19 @@ fn prior_execution_cpu_prevents_the_first_fold_without_losing_inputs() {
 
 #[test]
 fn legacy_plan_partial_is_rebuilt_from_retained_sources() {
+    assert_unknown_plan_partial_is_rebuilt(
+        "processed/summary/request/year=2027/month=01/day=15/hour=08/partial=c4-n16-he42713aab907c055.parquet",
+    );
+}
+
+#[test]
+fn previous_catalog_plan_partial_is_rebuilt_from_retained_sources() {
+    assert_unknown_plan_partial_is_rebuilt(
+        "processed/summary/request/year=2027/month=01/day=15/hour=08/partial=c4-n16-ha55a6b728c99d9bf.parquet",
+    );
+}
+
+fn assert_unknown_plan_partial_is_rebuilt(legacy: &str) {
     let fake = Fake::default();
     let svc = service();
     minute(&fake, BASE, &bodies());
@@ -465,7 +478,6 @@ fn legacy_plan_partial_is_rebuilt_from_retained_sources() {
     let partials = fake.keys("partial=");
     assert_eq!(partials.len(), 1);
     let bytes = fake.bucket.borrow_mut().remove(&partials[0]).unwrap();
-    let legacy = "processed/summary/request/year=2027/month=01/day=15/hour=08/partial=c4-n16-he42713aab907c055.parquet";
     fake.bucket.borrow_mut().insert(legacy.into(), bytes);
     fake.fetched_partials.borrow_mut().clear();
     run_with_cpu(&fake, &svc, bundle::VCPU_STOP_MS - 50);
@@ -487,7 +499,7 @@ fn legacy_plan_partial_is_rebuilt_from_retained_sources() {
             .borrow()
             .iter()
             .any(|key| key == legacy),
-        "layout-only legacy state was resumed without a derivation plan"
+        "a prior incompatible catalog plan was resumed"
     );
     let key = hour_bundle(&fake, BASE).expect("retained sources rebuild within bounded turns");
     assert_eq!(fake.bucket.borrow()[&key], expected);

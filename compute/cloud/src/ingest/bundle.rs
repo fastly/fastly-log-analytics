@@ -384,8 +384,19 @@ fn request_catalog_plan_id(
     catalog: &serde_json::Value,
 ) -> String {
     use sha2::{Digest, Sha256};
+    let source_marker_fields: Vec<_> = catalog["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|field| {
+            serde_json::json!({
+                "id": field["id"].as_str(),
+                "wire_slot": field["wire_slot"].as_u64(),
+            })
+        })
+        .collect();
     let plan = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "request_schema": schema,
         "summary_version": summary::SUMMARY_VERSION,
         "categorical_counts": {
@@ -400,8 +411,9 @@ fn request_catalog_plan_id(
             "sample_cap": summary::IP_SAMPLE_CAP,
             "precision": summary::HLL_P,
         },
-        "enum_encodings": catalog["enum_encodings"],
-        "enum_field_tables": catalog["enum_field_tables"],
+        "virtual_csv_columns": summary::effective_virtual_csv_columns(catalog),
+        "enum_decode_maps": super::convert::effective_enum_decode_maps(catalog),
+        "source_marker_fields": source_marker_fields,
     });
     hex::encode(Sha256::digest(plan.to_string().as_bytes()))
 }
@@ -7132,9 +7144,103 @@ mod tests {
     }
 
     #[test]
+    fn catalog_plan_tracks_effective_virtual_csv_sources() {
+        let schema = super::super::convert::schema_hash();
+        let fields = summary::fields();
+        let ips = summary::ip_sketch_fields();
+        let mut catalog = crate::catalog::data().clone();
+        catalog["virtual_csv_columns"]["waf_sig_ind"] = serde_json::json!("edge_score_reason");
+        assert_eq!(
+            summary::effective_virtual_csv_columns(&catalog)["waf_sig_ind"],
+            "edge_score_reason"
+        );
+        assert_ne!(
+            request_catalog_plan_id(schema, fields, ips, &catalog),
+            current_request_catalog_plan_id(),
+            "a virtual categorical counter must not resume a different source column"
+        );
+        catalog["virtual_csv_columns"] = serde_json::Value::Null;
+        assert_eq!(
+            request_catalog_plan_id(schema, fields, ips, &catalog),
+            current_request_catalog_plan_id(),
+            "explicit built-in mappings and their fallback have identical semantics"
+        );
+        catalog["virtual_csv_columns"] = serde_json::json!({"waf_sig_ind": false});
+        assert_eq!(
+            summary::effective_virtual_csv_columns(&catalog)["waf_sig_ind"],
+            "waf_sig"
+        );
+        assert_eq!(
+            request_catalog_plan_id(schema, fields, ips, &catalog),
+            current_request_catalog_plan_id(),
+            "non-string mappings use the same production fallback"
+        );
+    }
+
+    #[test]
+    fn catalog_plan_tracks_effective_legacy_enum_tables() {
+        let mut catalog = crate::catalog::data().clone();
+        catalog["enum_encodings"] = serde_json::Value::Null;
+        catalog["enum_field_tables"] = serde_json::Value::Null;
+        let identity = |catalog: &serde_json::Value| {
+            request_catalog_plan_id(
+                super::super::convert::schema_hash(),
+                summary::fields(),
+                summary::ip_sketch_fields(),
+                catalog,
+            )
+        };
+        let before = identity(&catalog);
+        assert_eq!(
+            super::super::convert::effective_enum_decode_maps(&catalog)["c_speed"]["B"],
+            "broadband"
+        );
+        assert_eq!(
+            before,
+            current_request_catalog_plan_id(),
+            "explicit and legacy fallback tables decode the same values"
+        );
+        catalog["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
+        assert_eq!(
+            super::super::convert::effective_enum_decode_maps(&catalog)["c_speed"]["Z"],
+            "broadband"
+        );
+        assert_ne!(
+            identity(&catalog),
+            before,
+            "the production decoder also supports legacy top-level enum tables"
+        );
+    }
+
+    #[test]
+    fn catalog_plan_tracks_marker_slots_outside_the_logged_wire_layout() {
+        let mut catalog = crate::catalog::data().clone();
+        let field = catalog["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|field| field["id"] == "waf_sig_ind")
+            .unwrap();
+        assert!(crate::catalog::logged_vcl(field).is_none());
+        field["wire_slot"] = serde_json::json!(254);
+        assert_ne!(
+            request_catalog_plan_id(
+                super::super::convert::schema_hash(),
+                summary::fields(),
+                summary::ip_sketch_fields(),
+                &catalog,
+            ),
+            current_request_catalog_plan_id(),
+            "capture-marker interpretation is not limited to logged wire columns"
+        );
+    }
+
+    #[test]
     fn catalog_plan_identity_ignores_presentation_metadata() {
         let mut catalog = crate::catalog::data().clone();
         catalog["fields"][0]["label"] = serde_json::json!("A different display label");
+        catalog["fields"][0]["description"] = serde_json::json!("Different help text");
+        catalog["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
         assert_eq!(
             request_catalog_plan_id(
                 super::super::convert::schema_hash(),

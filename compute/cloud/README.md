@@ -26,8 +26,12 @@ make cloud-deploy   # Verify provenance, deploy Compute + front VCL, purge HTML
 
 Request-summary maintenance binds durable partial names to the existing request
 schema identity, ordered categorical-count and IP-sketch field selections, count
-and sketch limits, summary version, and enum normalization tables. These inputs
-come from the existing producer/catalog; there is no second field registry.
+and sketch limits, summary version, effective virtual CSV sources and enum
+decoding maps, and capture-marker field/slot interpretations. The producer and
+descriptor share the CSV and enum resolvers, including their legacy fallbacks;
+presentation metadata and shadowed fallback values do not change the identity.
+These inputs come from the existing producer/catalog; there is no second field
+registry.
 The descriptor is hashed once per process and joins the existing partial layout
 and source-name fingerprint. Fixed processing changes still require a
 `PARTIAL_VERSION` bump.
