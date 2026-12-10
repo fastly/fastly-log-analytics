@@ -2109,6 +2109,9 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       includeBotnetSketch?: boolean;
       includeShieldRoutes?: boolean;
       shieldReqs?: number;
+      fingerprint?: "ja3" | "ja4";
+      sourceCoverage?: boolean;
+      unsampled?: boolean;
     }) => {
       const authHll = new Hll();
       authHll.add("/login");
@@ -2119,6 +2122,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       for (let i = 0; i < opts.ja4Ips; i++) ja4Hll.add(`192.0.2.${i}`);
       const includeBotnet = opts.includeBotnetSketch ?? true;
       const includeShield = opts.includeShieldRoutes ?? true;
+      const fingerprint = opts.fingerprint ?? "ja4";
       const shieldHist = new Histogram();
       shieldHist.add(50_000);
       const ja4Reqs = opts.ja4Reqs ?? opts.totalReqs;
@@ -2145,14 +2149,18 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         ...(opts.denied || opts.c404 || opts.totalReqs ? [
           { bundle: "ins_ip", bucket: opts.fromMs, field: "ip_win", value: opts.ip, truncated: null, count: opts.c404, requests: opts.denied + opts.c404, errors: opts.denied, auth_attempts: opts.authAttempts, ip_total_reqs: opts.totalReqs, auth_path_sketch: authHll.toBytes(), not_found_path_sketch: nfHll.toBytes(), ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
-        { bundle: "all_fields", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+        { bundle: "all_fields", bucket: opts.fromMs, field: fingerprint, value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ...(includeBotnet ? [
-          { bundle: "field_ip_totals", bucket: opts.fromMs, field: "ja4", value: null, truncated: null, count: opts.ja4Ips, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
-          { bundle: "field_ip_totals", bucket: opts.fromMs, field: "ja3", value: null, truncated: null, count: 0, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
-          { bundle: "all_fields_ip", bucket: opts.fromMs, field: "ja4", value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+          { bundle: "field_ip_totals", bucket: opts.fromMs, field: fingerprint, value: null, truncated: null, count: opts.ja4Ips, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+          { bundle: "all_fields_ip", bucket: opts.fromMs, field: fingerprint, value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
-      rows.push(...[...fullCoverageFields, "!sampling:unsampled_v2", "!status:positive_v1"].map((field) => ({
+      rows.push(...[
+        ...fullCoverageFields.filter((field) =>
+          (!opts.fingerprint || field !== (fingerprint === "ja3" ? "ja4" : "ja3"))
+          && (opts.sourceCoverage !== false || field !== fingerprint)),
+        ...(opts.unsampled === false ? [] : ["!sampling:unsampled_v2"]), "!status:positive_v1",
+      ].map((field) => ({
         bundle: "dim_totals", bucket: null, field, value: "ins_source", truncated: false, count: null, requests: 0,
         errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
         ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
@@ -2245,6 +2253,41 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       const botnet = res.insights.find((c) => c.id === "botnet_grouping")!;
       expect(botnet.placeholder).toBeFalsy();
       expect(botnet.items[0]).toMatchObject({ label: "t13d_spike", current_val: 20, baseline_val: 2 });
+
+      for (const fingerprint of ["ja3", "ja4"] as const) {
+        const run = async (variant: { missingSource?: boolean; missingSketch?: boolean; sampled?: boolean } = {}) => {
+          const pair: Record<string, ArrayBuffer> = {
+            [bKey]: await mkFullInsightsSummary({
+              fromMs: W0, toMs: W1, ip: "198.51.100.44", denied: 0, authAttempts: 0, c404: 0,
+              totalReqs: 60, nfUrls: 0, ja4Ips: 2, fingerprint,
+              sourceCoverage: !variant.missingSource, includeBotnetSketch: !variant.missingSketch,
+            }),
+            [wKey]: await mkFullInsightsSummary({
+              fromMs: W1, toMs: END, ip: "198.51.100.44", denied: 0, authAttempts: 0, c404: 0,
+              totalReqs: 65, nfUrls: 0, ja4Ips: 20, fingerprint, unsampled: !variant.sampled,
+            }),
+          };
+          const files = sumFiles.map((file) => ({ ...file, size: pair[file.key].byteLength }));
+          const source = fixtureSource([], pair, { json: [], files: [] }, [fixturePage(files)]);
+          const request = {
+            ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+            enabled_log_fields: ["ip", fingerprint],
+          };
+          const result = await insightsFromRollup(request, [], source, signal);
+          const card = result!.insights.find((item) => item.id === "botnet_grouping")!;
+          return card;
+        };
+        expect(await run()).toMatchObject({
+          items: [{ label: "t13d_spike", current_val: 20, baseline_val: 2,
+            meta: { filters: { [fingerprint]: "t13d_spike" } } }],
+        });
+        for (const variant of [{ missingSource: true }, { missingSketch: true }]) {
+          expect(await run(variant)).toMatchObject({
+            placeholder: false, items: [], not_evaluated: { reason: "summary_schema" },
+          });
+        }
+        expect(await run({ sampled: true })).toMatchObject({ placeholder: true, items: [] });
+      }
     } finally {
       vi.useRealTimers();
     }

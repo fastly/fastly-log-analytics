@@ -410,10 +410,14 @@ export async function queryCloudInsights(
     SELECT *, 1.0 / (${sampleProb}) AS _sample_weight
     FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} AND (${filters || "TRUE"})
   )` : baseScope;
-  const weightedSql = (sql: string) => sampled ? weightInsightAggregateSql(sql) : sql;
   const samplingUnknownFor = (id: string) => windowSamplingUnknown || (
     baselineSamplingUnknown && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
   );
+  const sampledFor = (id: string) => windowMin < 1 || (
+    baselineMin < 1 && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
+  );
+  const weightedSql = (sql: string, ids?: readonly string[]) =>
+    sampled && (!ids || ids.some(sampledFor)) ? weightInsightAggregateSql(sql) : sql;
   const statusUnknownFor = (id: string) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status")
     && (windowStatusUnknown || (baselineStatusUnknown
       && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")));
@@ -430,7 +434,7 @@ export async function queryCloudInsights(
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
   const wanted = (id: string) => !statusUnknownFor(id) && (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
-    && !(sampled && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
+    && !(sampled && sampledFor(id) && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -441,7 +445,7 @@ export async function queryCloudInsights(
   ) =>
     needsRun(entry.ids)
       ? engine.executeSql(
-        `${scope} SELECT * FROM (${weightedSql(entry.build("cloud_insight_scope", windowStart, useCols ? colArg : undefined))})`,
+        `${scope} SELECT * FROM (${weightedSql(entry.build("cloud_insight_scope", windowStart, useCols ? colArg : undefined), entry.ids)})`,
         [],
         options.signal,
       )
@@ -470,7 +474,7 @@ export async function queryCloudInsights(
       : Promise.resolve([]),
     scan(INSIGHT_SCANS.repeatedPatterns),
     needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
       : Promise.resolve([]),
   ]);
   const summarized = options.baseline && rollupInsightsBaseline(options.baseline, {
@@ -539,10 +543,17 @@ export async function queryCloudInsights(
     items: [],
     placeholder: false,
     not_evaluated: { reason: "sampling" as const },
-  } : sampled && SAMPLED_UNEVALUATED.has(card.id) ? {
+  } : sampled && sampledFor(card.id) && SAMPLED_UNEVALUATED.has(card.id) ? {
     ...card,
     severity: "info" as const,
     summary: "Not evaluated: this detector requires statistics that are not weighted for sampled requests.",
+    items: [],
+    placeholder: false,
+    not_evaluated: { reason: "sampling" as const },
+  } : sampled && sampledFor(card.id) && card.severity === "clean" ? {
+    ...card,
+    severity: "info" as const,
+    summary: "Not evaluated: sampled observations cannot rule out this detector.",
     items: [],
     placeholder: false,
     not_evaluated: { reason: "sampling" as const },
