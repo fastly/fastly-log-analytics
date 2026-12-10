@@ -6,7 +6,7 @@ import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, type RollupResult, type RollupValue } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
-import { fixtureSource, fixtureSourceMarker } from "./dashboard/test-fixtures";
+import { fixtureSource, fixtureSourceMarker, manifestEntry } from "./dashboard/test-fixtures";
 import { VALUE_SUMMARY_TAB_RESIDUAL } from "./value-residual";
 import { queryValueSummary } from "./value";
 import { VALUE_ROLLUP_SECTIONS } from "./rollup-sections";
@@ -360,6 +360,56 @@ describe("valueSummaryFromRollup", () => {
 describe("valueFromRollup", () => {
   const { buffers, files } = FIXTURES.network;
   const source = () => fixtureSource([fixturePage(files("raw"))], buffers, { json: [], files: [] }, [fixturePage(files("window"))]);
+
+  it.each([
+    ["sampled mixed", true, [true, false], 50],
+    ["sampled zero", true, [false, false], 0],
+    ["sampled missing", true, [true, null], null],
+    ["sampled all missing", true, [null, null], null],
+    ["legacy mixed", false, [true, false], 50],
+    ["legacy zero", false, [false, false], 0],
+    ["legacy missing", false, [true, null], null],
+    ["legacy all missing", false, [null, null], null],
+  ])("returns observed IPv6 counts for residual-only %s", async (_label, sampled, flags, expected) => {
+    const key = "processed/request/window=raw-ipv6.parquet";
+    const bytes = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0 + 1000), new Date(T0 + 2000)] },
+      { name: "is_ipv6", type: "BOOLEAN", data: flags },
+      ...(sampled ? [
+        { name: "sample_prob", type: "DOUBLE" as const, data: [0.1, 1] },
+        { name: "_fla_source_fields_v1", type: "STRING" as const, data: [
+          fixtureSourceMarker(["is_ipv6", "sample_prob"], { completeProbability: true }),
+          fixtureSourceMarker(["is_ipv6", "sample_prob"], { completeProbability: true }),
+        ] },
+      ] : []),
+    ] });
+    const raw = { ...manifestEntry(key, new Date(T0).toISOString(), new Date(T1).toISOString(), 2), size: bytes.byteLength };
+    const src = fixtureSource([fixturePage([raw])], { [key]: bytes });
+    const result = await valueFromRollup("/api/value/summary", body({ sections: ["network"] }), src);
+    expect(src.log.files).toEqual([key]);
+    expect(result!.network!.total_requests).toBe(2);
+    expect(result!.network!.ipv6_pct).toBe(expected);
+  });
+
+  it("keeps raw-only provenance when multiple residual files are merged", async () => {
+    const raw = [true, false].map((ipv6, i) => {
+      const start = T0 + i * 300_000;
+      const key = `processed/request/window=raw-ipv6-${i}.parquet`;
+      const bytes = parquetWriteBuffer({ columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(start + 1000)] },
+        { name: "is_ipv6", type: "BOOLEAN", data: [ipv6] },
+      ] });
+      return {
+        key,
+        bytes,
+        file: { ...manifestEntry(key, new Date(start).toISOString(), new Date(start + 300_000).toISOString(), 1), size: bytes.byteLength },
+      };
+    });
+    const src = fixtureSource([fixturePage(raw.map(({ file }) => file))], Object.fromEntries(raw.map(({ key, bytes }) => [key, bytes])));
+    const result = await valueFromRollup("/api/value/summary", body({ sections: ["network"] }), src);
+    expect(src.log.files.sort()).toEqual(raw.map(({ key }) => key).sort());
+    expect(result!.network!.ipv6_pct).toBe(50);
+  });
 
   it("answers every section from summaries without reading raw files", async () => {
     const s = source();

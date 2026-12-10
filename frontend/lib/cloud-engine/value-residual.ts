@@ -31,11 +31,13 @@ export const VALUE_ALL_FIELDS_BASE = [
 const SERIES_STEP_MS = 300_000;
 const DAY_MS = 86_400_000;
 export const VALUE_UNSAMPLED_COVERAGE = "ins_source/!sampling:unsampled_v2";
+export const VALUE_RAW_ONLY = "ins_source/!value:raw_only";
 
 const PRESENT = ["value/cache", "value/shield"] as const;
 const KEYS = new Set<string>([
   "overview",
   VALUE_UNSAMPLED_COVERAGE,
+  VALUE_RAW_ONLY,
   "series5/overall",
   "series5/proto",
   ...PRESENT,
@@ -117,7 +119,7 @@ function getOrCreateValue(
  * summary path instead of falling back to raw DuckDB.
  */
 export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
-  id: "value-summary-tab-residual-v1",
+  id: "value-summary-tab-residual-v2",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -240,7 +242,8 @@ export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
           fields,
           truncated: new Set(),
           groups: new Map(),
-          present: new Set([...PRESENT, ...(unsampled ? [VALUE_UNSAMPLED_COVERAGE] : [])]),
+          // Intersecting presence across parts removes this marker if a summary contributes.
+          present: new Set([...PRESENT, VALUE_RAW_ONLY, ...(unsampled ? [VALUE_UNSAMPLED_COVERAGE] : [])]),
           overview,
           value,
         };

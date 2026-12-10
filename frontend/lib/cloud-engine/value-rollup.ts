@@ -18,6 +18,7 @@ import type { LoggedHour } from "./value-stats";
 import {
   VALUE_ALL_FIELDS_BASE,
   VALUE_RAW_ALIASES as RAW_ALIASES,
+  VALUE_RAW_ONLY,
   VALUE_SUMMARY_TAB_RESIDUAL,
   VALUE_UNSAMPLED_COVERAGE,
 } from "./value-residual";
@@ -451,7 +452,7 @@ export function valueSummaryFromRollup(
       http3_pct: pct(protocolSamples, countWhere(proto, (value) => isH3(value.toUpperCase()))),
       h2_pct: pct(protocolSamples, countWhere(proto, (value) => isH2(value.toUpperCase()))),
       tls_pct: pct(tlsSamples, countWhere(tls, (value) => value !== "")),
-      ipv6_pct: rollup.present?.has(VALUE_UNSAMPLED_COVERAGE) && ipv6Samples === total
+      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && ipv6Samples === total
         ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
       protocol_time_series: series,
     };
