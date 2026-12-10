@@ -8,6 +8,7 @@ import {
 } from "./manifest";
 import {
   accountManifestPage,
+  drainCatalogManifestStore,
   MAX_IDENTITIES,
   MAX_MANIFEST_BYTES,
   ManifestRequestError,
@@ -86,6 +87,174 @@ describe("closed-hour manifest cache", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { initial: undefined, target: true, generation: 8, expected: 8 },
+    { initial: 7, target: true, generation: 8, expected: 8 },
+    { initial: 7, target: true, generation: 7, expected: 7 },
+    { initial: 7, target: false, generation: 8, expected: 7 },
+  ])("rechecks the handoff floor after hydration ($initial → $generation, same scope=$target)", async ({ initial, target, generation, expected }) => {
+    const { cache } = fakeManifestCacheStorage();
+    await drainCatalogManifestStore();
+    const scope = JSON.stringify(["handoff-floor", initial, target, generation]);
+    const cacheKey = JSON.stringify([scope, "request", "raw", true]);
+    const from = iso(T0);
+    const to = iso(T0 + H);
+    const oldFile = file(T0);
+    const freshFile = file(T0 + H / 2);
+    await persistManifestSnapshot(cacheKey, {
+      from, to, generation: 7,
+      manifest: {
+        files: [oldFile], complete: true, catalogGeneration: 7,
+        summaryFiles: [], summaryRange: { from, to },
+      },
+    });
+    const fetchJson = Object.assign(vi.fn(async () => ({
+      files: [oldFile, freshFile], complete: true, catalog_generation: 8,
+      next_cursor: null,
+    })), { manifestCacheScope: () => scope });
+    if (initial !== undefined)
+      observeManifestCommit(fetchJson, { type: "ready", generation: initial });
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    const originalMatch = cache.match.bind(cache);
+    cache.match = vi.fn(async (url: string) => {
+      const saved = await originalMatch(url);
+      if (url === manifestSnapshotUrl(cacheKey)) {
+        started();
+        await waiting;
+      }
+      return saved;
+    }) as unknown as Cache["match"];
+    const pending = fetchManifest(fetchJson, from, to);
+    await reading;
+    try {
+      const observer = target ? fetchJson : Object.assign(
+        vi.fn(), { manifestCacheScope: () => `${scope}:other` },
+      );
+      observeManifestCommit(observer, { type: "commit", generation });
+    } finally {
+      release();
+    }
+    const manifest = await pending;
+    expect(manifest.catalogGeneration).toBe(expected);
+    expect(manifest.files).toEqual(expected === 8 ? [oldFile, freshFile] : [oldFile]);
+    expect(fetchJson).toHaveBeenCalledTimes(expected === 8 ? 1 : 0);
+  });
+
+  it.each([
+    { summaries: false, narrowed: false, advanced: true },
+    { summaries: true, narrowed: false, advanced: true },
+    { summaries: true, narrowed: true, advanced: true },
+    { summaries: false, narrowed: false, advanced: false },
+  ])("enforces each joined caller's floor during persistence ($summaries, $narrowed, $advanced)", async ({ summaries, narrowed, advanced }) => {
+    const { cache } = fakeManifestCacheStorage();
+    await drainCatalogManifestStore();
+    const scope = JSON.stringify(["persisted-flight-floor", summaries, narrowed, advanced]);
+    const cacheKey = JSON.stringify([scope, "request", "raw", summaries]);
+    const original = file(T0 + H / 2);
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const persisting = new Promise<void>((resolve) => { started = resolve; });
+    const originalPut = cache.put.bind(cache);
+    let held = false;
+    cache.put = vi.fn(async (url: string, value: Response) => {
+      if (!held && url === manifestSnapshotUrl(cacheKey)) {
+        held = true;
+        started();
+        await waiting;
+      }
+      return originalPut(url, value);
+    }) as unknown as Cache["put"];
+    const fetchJson = Object.assign(vi.fn(async (url: string) => ({
+      files: [original], complete: true, next_cursor: null, catalog_generation: 7,
+      ...(new URL(url, "http://local").searchParams.get("summaries") === "1"
+        ? { summary_files: [] } : {}),
+    })), { manifestCacheScope: () => scope });
+    observeManifestCommit(fetchJson, { type: "ready", generation: 7 });
+    const old = fetchManifest(
+      fetchJson, iso(T0), iso(T0 + H), undefined, undefined, undefined, summaries,
+    );
+    await persisting;
+    observeManifestCommit(fetchJson, { type: "commit", generation: advanced ? 8 : 7 });
+    const from = iso(T0 + (narrowed ? H / 4 : 0));
+    const to = iso(T0 + (narrowed ? 3 * H / 4 : H));
+    const newer = [
+      fetchManifest(fetchJson, from, to),
+      fetchManifest(fetchJson, from, to),
+    ];
+    const results = Promise.allSettled([old, ...newer]);
+    release();
+    const [oldResult, ...joined] = await results;
+    expect(oldResult).toMatchObject({
+      status: "fulfilled", value: { files: [original], catalogGeneration: 7 },
+    });
+    for (const result of joined) {
+      expect(result).toMatchObject(advanced
+        ? { status: "rejected", reason: { status: 503, code: "catalog_head_behind" } }
+        : { status: "fulfilled", value: { files: [original], catalogGeneration: 7 } });
+    }
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back when a covering listing lacks summaries before checking its generation", async () => {
+    fakeManifestCacheStorage();
+    await drainCatalogManifestStore();
+    const scope = "covering-missing-summaries-floor";
+    const original = file(T0 + H / 2);
+    const fresh = file(T0 + H / 2 + 60_000);
+    const summary = { ...original, key: "fresh-summary", kind: "hour" as const };
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const persisting = new Promise<void>((resolve) => { started = resolve; });
+    vi.stubGlobal("navigator", {
+      storage: {
+        estimate: async () => {
+          started();
+          await waiting;
+          return {};
+        },
+      },
+    });
+    const fetchJson = Object.assign(
+      vi.fn()
+        .mockResolvedValueOnce({
+          files: [original], complete: true, next_cursor: null, catalog_generation: 7,
+        })
+        .mockResolvedValue({
+          files: [original, fresh], summary_files: [summary],
+          complete: true, next_cursor: null, catalog_generation: 8,
+        }),
+      { manifestCacheScope: () => scope },
+    );
+    observeManifestCommit(fetchJson, { type: "ready", generation: 7 });
+    const old = fetchManifest(
+      fetchJson, iso(T0), iso(T0 + H), undefined, undefined, undefined, true,
+    );
+    await persisting;
+    observeManifestCommit(fetchJson, { type: "commit", generation: 8 });
+    const newer = [0, 1].map(() => fetchManifest(
+      fetchJson, iso(T0 + H / 4), iso(T0 + 3 * H / 4),
+      undefined, undefined, undefined, true,
+    ));
+    const results = Promise.allSettled([old, ...newer]);
+    release();
+    const [oldResult, ...joined] = await results;
+    expect(oldResult).toMatchObject({
+      status: "fulfilled", value: { files: [original], catalogGeneration: 7 },
+    });
+    for (const result of joined) {
+      expect(result).toMatchObject({
+        status: "fulfilled",
+        value: { files: [original, fresh], summaryFiles: [summary], catalogGeneration: 8 },
+      });
+    }
+    expect(fetchJson).toHaveBeenCalledTimes(2);
   });
 
   it("hydrates a complete persisted range and uses a delta instead of re-listing", async () => {

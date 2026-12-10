@@ -658,6 +658,15 @@ export async function fetchCatalogManifest(
       ? { catalogGeneration: manifest.catalogGeneration }
       : {}),
   });
+  const checkSharedGeneration = (manifest: Manifest): void => {
+    if (
+      incremental &&
+      required !== undefined &&
+      manifest.catalogGeneration !== undefined &&
+      manifest.catalogGeneration < required
+    )
+      throw new ManifestRequestError(503, "catalog_head_behind");
+  };
   const now = Date.now();
   for (const candidate of [shareKey, withSummaries]) {
     const young = candidate ? recent.get(candidate) : undefined;
@@ -711,14 +720,17 @@ export async function fetchCatalogManifest(
   for (const candidate of [shareKey, withSummaries]) {
     const shared = candidate ? inFlight.get(candidate) : undefined;
     if (shared && !shared.settled && shared.reset === reset) {
+      let manifest: Manifest;
       try {
-        const manifest = await join(shared, signal);
-        return candidate === shareKey ? manifest : rawOnly(manifest);
+        manifest = await join(shared, signal);
       } catch (error) {
         signal?.throwIfAborted();
         // A failed summaries listing may still leave raw listing possible.
         if (!isAbort(error) && candidate === shareKey) throw error;
+        continue;
       }
+      checkSharedGeneration(manifest);
+      return candidate === shareKey ? manifest : rawOnly(manifest);
     }
   }
   if (Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs <= toMs) {
@@ -736,29 +748,32 @@ export async function fetchCatalogManifest(
           (summaries && !shared.summaries)
         )
           continue;
+        let manifest: Manifest;
         try {
-          const manifest = await join(shared, signal);
-          if (!manifest.complete) continue;
-          if (summaries && manifest.summaryFiles === undefined) continue;
-          return {
-            files: manifest.files.filter((file) => overlaps(file, from, to)),
-            complete: manifest.complete,
-            ...(manifest.catalogGeneration !== undefined
-              ? { catalogGeneration: manifest.catalogGeneration }
-              : {}),
-            ...(summaries && manifest.summaryFiles !== undefined
-              ? {
-                  summaryFiles: manifest.summaryFiles.filter((file) =>
-                    overlaps(file, from, to),
-                  ),
-                  summaryRange: { from, to },
-                }
-              : {}),
-          };
+          manifest = await join(shared, signal);
         } catch (error) {
           signal?.throwIfAborted();
           if (!isAbort(error) && candidateKey === key) throw error;
+          continue;
         }
+        if (!manifest.complete) continue;
+        if (summaries && manifest.summaryFiles === undefined) continue;
+        checkSharedGeneration(manifest);
+        return {
+          files: manifest.files.filter((file) => overlaps(file, from, to)),
+          complete: manifest.complete,
+          ...(manifest.catalogGeneration !== undefined
+            ? { catalogGeneration: manifest.catalogGeneration }
+            : {}),
+          ...(summaries && manifest.summaryFiles !== undefined
+            ? {
+                summaryFiles: manifest.summaryFiles.filter((file) =>
+                  overlaps(file, from, to),
+                ),
+                summaryRange: { from, to },
+              }
+            : {}),
+        };
       }
     }
     // Cross-thread handoff: when the worker just persisted a fresh summaries listing
@@ -778,10 +793,11 @@ export async function fetchCatalogManifest(
       ) {
         throw new Error("File manifest cache identity changed during discovery");
       }
+      const currentRequired = requirements.get(identity)?.generation;
       if (
         saved &&
         now - saved.savedAt < SNAPSHOT_REUSE_MS &&
-        (required === undefined || saved.snapshot.generation >= required)
+        (currentRequired === undefined || saved.snapshot.generation >= currentRequired)
       ) {
         const sFrom = Date.parse(saved.snapshot.from);
         const sTo = Date.parse(saved.snapshot.to);

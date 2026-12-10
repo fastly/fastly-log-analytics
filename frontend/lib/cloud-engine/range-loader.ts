@@ -402,7 +402,7 @@ export async function ensureCloudRange(
         error instanceof IncompleteManifestError ||
         (error instanceof ManifestRequestError && (
           error.status === 413 ||
-          (error.status === 503 && rangeSpanMs > 6 * 3_600_000)
+          (error.status === 503 && error.code !== "catalog_head_behind" && rangeSpanMs > 6 * 3_600_000)
         ))
       ) {
         throw overBudget(

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CloudBudgetError, ensureCloudRange } from "./range-loader";
+import { CloudBudgetError, ensureCloudRange, scopedFetchJson } from "./range-loader";
 import {
   clearManifestCache,
   fetchManifest,
@@ -9,7 +9,8 @@ import {
   observeManifestCommit,
   type ManifestFile,
 } from "./dashboard/manifest";
-import { ManifestRequestError } from "./dashboard/catalog-manifest";
+import { drainCatalogManifestStore, ManifestRequestError } from "./dashboard/catalog-manifest";
+import { manifestSnapshotUrl } from "./dashboard/manifest-store";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { cloudLoadingStore } from "./loading-progress";
 import { fixtureSourceMarker, parquetFixture } from "./dashboard/test-fixtures";
@@ -36,6 +37,8 @@ import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
 import { insightScanColumns } from "./insight-scans";
 import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { resetCloudMetadataCache } from "./metadata-cache";
+import { setCloudModeRuntime } from "./mode";
+import { client } from "../api";
 
 const DEFAULT_WHOLE_READ_LIMITS = { ...wholeReadLimits };
 
@@ -105,6 +108,7 @@ beforeEach(async () => {
   vi.mocked(fetchManifest).mockResolvedValue({ files: [file], complete: true });
 });
 afterEach(() => { Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS); vi.restoreAllMocks(); vi.unstubAllGlobals(); clearManifestCache(); resetCloudMetadataCache(); cloudLoadingStore.reset(); });
+afterEach(() => setCloudModeRuntime(false));
 
 async function analyticalFiles(fixtures: (ManifestFile & { bytes: ArrayBuffer })[], serviceId = "fixture-service") {
   const entries = fixtures.map((entry) => ({ ...entry, size: entry.bytes.byteLength }));
@@ -2493,6 +2497,110 @@ describe("Cloud first-page analytical range loading", () => {
       prewarmSpy.mockRestore();
       beginSpy.mockRestore();
     }
+  });
+
+  it.each(["range", "analytical API", "API caller"])("preserves a joined catalog generation 503 in the 24h $0 path", async (entry) => {
+    const serviceId = "fixture-service";
+    const listTo = new Date(Date.parse(to) + (entry === "range" ? 0 : 1000)).toISOString();
+    await analyticalFiles([], serviceId);
+    setCloudModeRuntime(true);
+    const events: Array<Record<string, unknown>> = [];
+    const target = new EventTarget();
+    target.addEventListener("fla:cloud-query", (event) => {
+      events.push((event as CustomEvent<Record<string, unknown>>).detail);
+    });
+    vi.stubGlobal("dispatchEvent", target.dispatchEvent.bind(target));
+    vi.stubGlobal("location", { origin: "http://localhost", pathname: "/query", search: "" });
+    source.fetchJson.mockReset().mockResolvedValue({
+      files: [], next_cursor: null, complete: true, catalog_generation: 7,
+    });
+    const entries = new Map<string, Response>();
+    let release!: () => void;
+    let started!: () => void;
+    let joined!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const persisting = new Promise<void>((resolve) => { started = resolve; });
+    const joining = new Promise<void>((resolve) => { joined = resolve; });
+    const observer = Object.assign(vi.fn(), {
+      manifestCacheScope: () => dashboardManifestCacheScope("http://localhost/", serviceId),
+    });
+    const cacheKey = JSON.stringify([observer.manifestCacheScope(), "request", "raw", false]);
+    let held = false;
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        match: async (url: string) => entries.get(url)?.clone(),
+        put: async (url: string, value: Response) => {
+          if (!held && url === manifestSnapshotUrl(cacheKey)) {
+            held = true;
+            started();
+            await waiting;
+          }
+          entries.set(url, value.clone());
+        },
+        delete: async (url: string) => entries.delete(url),
+      }),
+      delete: async () => { entries.clear(); return true; },
+    });
+    await drainCatalogManifestStore();
+    const actual = await vi.importActual<typeof import("./dashboard/manifest")>("./dashboard/manifest");
+    vi.mocked(fetchManifest).mockImplementation((...args) => {
+      const pending = actual.fetchManifest(...args);
+      joined();
+      return pending;
+    });
+    observeManifestCommit(observer, { type: "ready", generation: 7 });
+    const old = actual.fetchManifest(
+      scopedFetchJson(serviceId), new Date(from).toISOString(), listTo,
+      undefined, "request", "raw",
+    );
+    await persisting;
+    observeManifestCommit(observer, { type: "commit", generation: 8 });
+    const body = {
+      sql: "SELECT count(*) AS n FROM logs", dataset: "logs" as const,
+      max_rows: 100, explain: false, start_time: from, end_time: to,
+    };
+    const newer = entry === "range"
+      ? ensureCloudRange(from, to, signal, ["request"], { serviceId })
+      : entry === "API caller"
+        ? client.POST("/api/query", { body, headers: { "x-service-id": serviceId }, parseAs: "text" })
+        : handleCloudAnalyticalRequest(new Request("http://localhost/api/query", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-service-id": serviceId },
+          body: JSON.stringify(body),
+        }));
+    const results = Promise.allSettled([old, newer]);
+    try {
+      await joining;
+    } finally {
+      release();
+    }
+    const [oldResult, currentResult] = await results;
+    expect(oldResult).toMatchObject({ status: "fulfilled", value: { catalogGeneration: 7 } });
+    expect(vi.mocked(fetchManifest).mock.calls.map((args) => [args[1], args[2], args[4], args[5]]))
+      .toEqual([[new Date(from).toISOString(), listTo, "request", "raw"]]);
+    if (entry === "analytical API") {
+      expect(currentResult).toMatchObject({ status: "fulfilled", value: { status: 503, ok: false } });
+      if (currentResult.status !== "fulfilled" || !(currentResult.value instanceof Response))
+        throw new Error("Expected an HTTP response");
+      expect(await currentResult.value.json()).toMatchObject({
+        detail: { error: "catalog_head_behind", retryable: true, message: expect.stringMatching(/Retry this query/) },
+      });
+    } else {
+      expect(currentResult).toMatchObject({
+        status: "rejected",
+        reason: entry === "range"
+          ? { status: 503, code: "catalog_head_behind" }
+          : { status: 503, response: { status: 503 }, message: expect.stringMatching(/Retry this query/) },
+      });
+    }
+    if (entry !== "range") {
+      expect(events.filter((event) => event.section === "api./api/query")).toMatchObject([
+        { state: "pending" }, { state: "error", status: 503 },
+      ]);
+    }
+    expect(source.fetchJson).toHaveBeenCalledTimes(1);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(source.fetchRange).not.toHaveBeenCalled();
   });
 
   it("converts incomplete or >6h 503 raw manifest errors and maxFiles overflows to CloudBudgetError", async () => {

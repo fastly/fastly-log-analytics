@@ -33,6 +33,7 @@ import {
   matchesPopSearch,
 } from "./asn-names";
 import { fetchManifest, type Manifest } from "./dashboard/manifest";
+import { ManifestRequestError } from "./dashboard/catalog-manifest";
 import type { MinuteBucket } from "./dashboard/engine";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
@@ -2571,6 +2572,12 @@ export async function handleCloudAnalyticalRequest(
       return Response.json(
         { detail: { error: "invalid_uri_encoding", message: error.message } },
         { status: 400 },
+      );
+    }
+    if (error instanceof ManifestRequestError && error.status === 503 && error.code === "catalog_head_behind") {
+      return Response.json(
+        { detail: { error: error.code, message: "The catalog is catching up. Retry this query.", retryable: true } },
+        { status: 503 },
       );
     }
     if (!(error instanceof CloudBudgetError)) throw error;
