@@ -545,7 +545,7 @@ describe("DuckDB browser assets", () => {
             executeSql: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
               const adapted = sql
                 .replace(/\bFROM client_vitals\b/g, "FROM (SELECT ts_ms, service_id, 's1' AS session_id, country, url AS page_url, url, url AS path, 'desktop' AS device_type, 'LCP' AS metric_name, 100.0 AS metric_value, 'good' AS rating, 'good' AS metric_rating, 'c1' AS client_id, 'e1' AS request_event_id, 'e1' AS event_id, 'Chrome' AS browser_name, 'Mac' AS os_name, '4g' AS connection_type, 13335 AS asn, NULL::VARCHAR AS as_name, NULL::DOUBLE AS elapsed, NULL::DOUBLE AS ttfb, NULL::VARCHAR AS resource_url, NULL::VARCHAR AS req_id FROM requests)")
-                .replace(/\bFROM client_errors\b/g, "FROM (SELECT ts_ms, service_id, 's1' AS session_id, country, url AS page_url, url, url AS path, 'desktop' AS device_type, 'err' AS error_message, 'err' AS message, 'f.js' AS filename, 'f.js' AS source, 1 AS lineno, 1 AS colno, 'c1' AS client_id, 'e1' AS request_event_id, 'e1' AS event_id, 'Chrome' AS browser_name, 'Mac' AS os_name, '4g' AS connection_type FROM requests WHERE FALSE)");
+                .replace(/\bFROM client_errors\b/g, "FROM (SELECT ts_ms, service_id, 's1' AS session_id, country, url AS page_url, url, url AS path, 'desktop' AS device_type, 'err' AS error_message, 'err' AS message, 'f.js' AS filename, 'f.js' AS source, 1 AS lineno, 1 AS colno, 'c1' AS client_id, 'e1' AS request_event_id, 'e1' AS event_id, 'Chrome' AS browser_name, 'Mac' AS os_name, '4g' AS connection_type, NULL::VARCHAR AS req_id FROM requests WHERE FALSE)");
               return ctx.executeSql<T>(adapted, params);
             },
           },

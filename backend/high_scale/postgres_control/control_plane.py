@@ -2571,8 +2571,7 @@ class PostgresControlPlane:
                 # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
                 # cascades are bounded explicitly instead of deleting unbounded children in one statement.
                 cur = connection.execute(
-                    "DELETE FROM high_scale_archive_manifest_sources "
-                    "WHERE ctid IN ("
+                    "WITH doomed AS MATERIALIZED ("
                     "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
                     "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
@@ -2581,14 +2580,15 @@ class PostgresControlPlane:
                     "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s "
                     "FOR UPDATE OF ms SKIP LOCKED"
-                    ")",
+                    ") "
+                    "DELETE FROM high_scale_archive_manifest_sources target "
+                    "USING doomed WHERE target.ctid = doomed.ctid",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["archive_manifest_sources"] = int(cur.rowcount or 0)
 
                 cur = connection.execute(
-                    "DELETE FROM high_scale_deletion_authorizations "
-                    "WHERE ctid IN ("
+                    "WITH doomed AS MATERIALIZED ("
                     "SELECT da.ctid FROM high_scale_deletion_authorizations da "
                     "JOIN high_scale_archive_manifests am ON am.manifest_id = da.manifest_id "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
@@ -2597,14 +2597,15 @@ class PostgresControlPlane:
                     "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
                     "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s "
                     "FOR UPDATE OF da SKIP LOCKED"
-                    ")",
+                    ") "
+                    "DELETE FROM high_scale_deletion_authorizations target "
+                    "USING doomed WHERE target.ctid = doomed.ctid",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["deletion_authorizations"] = int(cur.rowcount or 0)
 
                 cur = connection.execute(
-                    "DELETE FROM high_scale_archive_manifests "
-                    "WHERE ctid IN ("
+                    "WITH doomed AS MATERIALIZED ("
                     "SELECT am.ctid FROM high_scale_archive_manifests am "
                     "WHERE am.service_id = %s AND am.domain = ANY(%s) "
                     "AND am.archive_expired_at IS NOT NULL "
@@ -2614,7 +2615,9 @@ class PostgresControlPlane:
                     "AND NOT EXISTS (SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.manifest_id = am.manifest_id) "
                     "ORDER BY am.archive_expired_at, am.manifest_id LIMIT %s "
                     "FOR UPDATE OF am SKIP LOCKED"
-                    ")",
+                    ") "
+                    "DELETE FROM high_scale_archive_manifests target "
+                    "USING doomed WHERE target.ctid = doomed.ctid",
                     (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
                 )
                 counts["archive_manifests"] = int(cur.rowcount or 0)
@@ -2629,8 +2632,7 @@ class PostgresControlPlane:
                     if remaining <= 0:
                         break
                     cur = connection.execute(
-                        "DELETE FROM high_scale_source_objects "
-                        "WHERE ctid IN ("
+                        "WITH doomed AS MATERIALIZED ("
                         "SELECT so.ctid FROM high_scale_source_objects so "
                         "WHERE so.service_id = %s AND so.domain = ANY(%s) "
                         "AND so.status IN ('source_deleted', 'source_missing') "
@@ -2645,7 +2647,9 @@ class PostgresControlPlane:
                         ") "
                         "ORDER BY so.updated_at, so.object_id LIMIT %s "
                         "FOR UPDATE OF so SKIP LOCKED"
-                        ")",
+                        ") "
+                        "DELETE FROM high_scale_source_objects target "
+                        "USING doomed WHERE target.ctid = doomed.ctid",
                         (service_id, doms, updated_cutoff_days, discovered_cutoff_days, remaining),
                     )
                     counts["source_objects"] += int(cur.rowcount or 0)
@@ -2659,15 +2663,16 @@ class PostgresControlPlane:
                 if remaining <= 0:
                     break
                 cur = connection.execute(
-                    "DELETE FROM high_scale_publication_manifests "
-                    "WHERE ctid IN ("
+                    "WITH doomed AS MATERIALIZED ("
                     "SELECT pm.ctid FROM high_scale_publication_manifests pm "
                     "WHERE pm.service_id = %s AND pm.domain = ANY(%s) "
                     "AND pm.status IN ('visible', 'superseded', 'abandoned') "
                     "AND pm.updated_at < statement_timestamp() - make_interval(days => %s) "
                     "ORDER BY pm.updated_at, pm.batch_id LIMIT %s "
                     "FOR UPDATE OF pm SKIP LOCKED"
-                    ")",
+                    ") "
+                    "DELETE FROM high_scale_publication_manifests target "
+                    "USING doomed WHERE target.ctid = doomed.ctid",
                     (service_id, doms, cutoff_days, remaining),
                 )
                 counts["publication_manifests"] += int(cur.rowcount or 0)
