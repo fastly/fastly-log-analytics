@@ -190,7 +190,7 @@ describe("Feature F21 — Network cloud-engine", () => {
     try {
       const physical = NETWORK_SCAN_COLUMNS.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
-        ${physical.map((column) => `NULL::${FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
+        ${physical.map((column) => `NULL::${column === "_fla_source_fields_v1" ? "VARCHAR" : FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
         FROM (VALUES (1700000100000::BIGINT), (1700000100001::BIGINT)) rows(ts_ms)`);
       await backend.query(`UPDATE requests SET edge = ts_ms = 1700000100000, rid = 'r' || ts_ms::VARCHAR,
         prid = CASE WHEN ts_ms = 1700000100001 THEN 'r1700000100000' END, pop = 'IAD', ttfb = 0.1, country = 'US',

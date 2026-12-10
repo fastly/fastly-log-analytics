@@ -19,8 +19,6 @@ pytestmark = [
     ),
 ]
 
-pytestmark = pytest.mark.no_postgres
-
 
 @pytest.mark.parametrize(
     ("transport", "counter", "header", "visits", "expected"),

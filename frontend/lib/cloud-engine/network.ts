@@ -14,7 +14,7 @@ import { parseEpochMs, roundTo } from "./engine-utils";
 import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from "./query-params";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
-import { sourceFieldCoverageSql } from "./source-coverage";
+import { sourceFieldCoverageSql, unsampledCoverageSql } from "./source-coverage";
 export { parseEpochMs, roundTo };
 
 export const TCP_FIELDS = [
@@ -473,6 +473,7 @@ export const NETWORK_SCAN_COLUMNS = [
   "lat", "lon", "metro", "asn", "client_asn", "as_name", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
   "ploss", "client_ploss", "client_cwnd", "rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar",
   "transport", "retrans", "client_tcpi_delta_retrans", "delivery_rate", "tcpi_delivery_rate",
+  "_fla_source_fields_v1", "sample_prob",
 ] as const;
 
 export type NetworkScan = "health" | "map" | "shielding" | "quality" | "pop_health" | "transport";
@@ -503,7 +504,7 @@ const NETWORK_SCAN_COLUMNS_BY_SCAN: Record<NetworkScan, readonly string[]> = {
   transport: [
     "resp_bytes", "resp_body_size", "proto", "protocol", "tcp_rtt", "tcpi_rtt", "client_rtt_us", "client_tcpi_rtt",
     "ploss", "client_ploss", "transport", "retrans", "client_tcpi_delta_retrans", "delivery_rate", "tcpi_delivery_rate",
-    "_fla_source_fields_v1",
+    "_fla_source_fields_v1", "sample_prob",
   ],
 };
 
@@ -1384,7 +1385,8 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
   const engine = params.engine ?? getDuckDBEngine().readContext();
   params = { ...params, customColumnTypes: engine.getCustomColumnTypes?.() };
   const where = buildWhereClause(params);
-  const retransCoverage = sourceFieldCoverageSql(await engine.getPresentColumns(), "retrans");
+  const present = await engine.getPresentColumns();
+  const retransCoverage = sourceFieldCoverageSql(present, "retrans");
   const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
       SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
         transport AS connection_type,
@@ -1393,6 +1395,7 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
         COALESCE(client_ploss, ploss) AS ploss_value,
         COALESCE(retrans, client_tcpi_delta_retrans) AS retrans_value,
         ${retransCoverage} AS retrans_covered,
+        ${unsampledCoverageSql(present)} AS retrans_unsampled,
         COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
       FROM requests WHERE ${where}
     ), grouped AS (
@@ -1400,7 +1403,7 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
         COUNT(*) AS total_requests,
         SUM(bytes) AS bandwidth_bytes,
         QUANTILE_CONT(rtt_us, [0.5, 0.9, 0.95, 0.99]) AS rtt_quantiles,
-        CASE WHEN BOOL_AND(COALESCE(connection_type = 'quic' OR
+        CASE WHEN BOOL_AND(retrans_unsampled AND COALESCE(connection_type = 'quic' OR
             (connection_type = 'tcp' AND retrans_covered AND isfinite(retrans_value)
               AND retrans_value >= 0 AND retrans_value = trunc(retrans_value)), FALSE))
           THEN COUNT(*) FILTER (WHERE connection_type = 'tcp' AND retrans_value > 0) * 100.0
@@ -1920,7 +1923,8 @@ export async function handleNetworkRequestChunked(
     }
 
     if (wantTransport) {
-      const retransCoverage = sourceFieldCoverageSql(await engine.getPresentColumns(), "retrans");
+      const present = await engine.getPresentColumns();
+      const retransCoverage = sourceFieldCoverageSql(present, "retrans");
       const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
           SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
             transport AS connection_type,
@@ -1929,6 +1933,7 @@ export async function handleNetworkRequestChunked(
             COALESCE(client_ploss, ploss) AS ploss_value,
             COALESCE(retrans, client_tcpi_delta_retrans) AS retrans_value,
             ${retransCoverage} AS retrans_covered,
+            ${unsampledCoverageSql(present)} AS retrans_unsampled,
             COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
           FROM requests WHERE ${where}
         )
@@ -1939,7 +1944,7 @@ export async function handleNetworkRequestChunked(
           MAX(rtt_us) / 1000.0 AS rtt_max,
           COUNT(*) FILTER (WHERE connection_type = 'tcp') AS tcp_requests,
           COUNT(*) FILTER (WHERE connection_type = 'tcp' AND retrans_value > 0) AS retrans_cnt,
-          BOOL_AND(COALESCE(connection_type = 'quic' OR
+          BOOL_AND(retrans_unsampled AND COALESCE(connection_type = 'quic' OR
             (connection_type = 'tcp' AND retrans_covered AND isfinite(retrans_value)
               AND retrans_value >= 0 AND retrans_value = trunc(retrans_value)), FALSE))
             AS retrans_covered,

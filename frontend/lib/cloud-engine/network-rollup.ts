@@ -1,3 +1,4 @@
+import { UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
 import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
 import { queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
 import {
@@ -647,6 +648,7 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
   const tcp = connections?.get("tcp");
   const knownConnections = (tcp?.requests ?? 0) + (connections?.get("quic")?.requests ?? 0);
   const retransCovered = !result.rollup.truncated.has("transport/connection")
+    && result.rollup.present?.has(UNSAMPLED_SOURCE_COVERAGE)
     && knownConnections === total && tcp != null && tcp.requests > 0 && tcp.count === tcp.requests;
   const transportFields = ["tcp_rtt", "retrans", "ploss", "delivery_rate"] as const;
   const missingFields = Array.isArray(activeLogFieldIds)
@@ -716,7 +718,7 @@ export function networkRollupEligible(path: string, params: NetworkQueryParams):
  * the row groups that hold them.
  */
 export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals"],
+  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals", "ins_source"],
   columns: [
     "label", "requests", "count", "status_5xx", "cache_hits", "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
     "ploss_count", "cwnd_sum", "cwnd_count", "rttvar_sum", "rttvar_count", "retrans_count", "lat_sum", "lon_sum",

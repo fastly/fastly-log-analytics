@@ -134,7 +134,7 @@ const PAGES: Record<string, Page> = {
       cwnd_count: ["transport"],
       label: ["dims", "series5", "quality"],
     },
-    elsewhere: ["column count"],
+    elsewhere: ["group ins_source", "column count"],
     answers: [
       network("/api/network/bundle", { sections: [...HEALTH, "pop_health", "transport"] }),
       network("/api/network-health", { sections: [...HEALTH, "cities", "map_buckets"] }),

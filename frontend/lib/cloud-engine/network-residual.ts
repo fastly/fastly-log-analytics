@@ -1,7 +1,7 @@
 import { parquetMetadata } from "hyparquet";
 import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
-import { sourceFieldsFromMarker } from "./source-coverage";
+import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2, UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
 import {
   type Rollup,
   type RollupAgg,
@@ -40,7 +40,7 @@ const PRESENT = [
 ] as const;
 
 const RETRANS_SOURCE = new Set(["retrans"]);
-const KEYS = new Set<string>([...PRESENT, "sample"]);
+const KEYS = new Set<string>([...PRESENT, "sample", UNSAMPLED_SOURCE_COVERAGE]);
 
 const COLUMNS = [
   "timestamp",
@@ -61,6 +61,7 @@ const COLUMNS = [
   "proto",
   "protocol",
   "transport",
+  "sample_prob",
   "rtt",
   "tcp_rtt",
   "client_rtt_us",
@@ -180,7 +181,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v3",
+  id: "network-residual-v4",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -197,6 +198,8 @@ export const NETWORK_RESIDUAL: RollupResidual = {
     const transportOverall = new Map<string, RollupAgg>();
     const transportProto = new Map<string, RollupAgg>();
     const transportConnection = new Map<string, RollupAgg>();
+    let unsampled = true;
+    const samplingMarkers = new Map<unknown, boolean | null>();
     const shieldRoutes = new Map<string, RollupAgg>();
     let samples: RollupSample[] = [];
 
@@ -228,6 +231,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const popCol = columns.get("pop") ?? empty;
         const protoCol = columns.get("proto") ?? empty;
         const connectionCol = columns.get("transport") ?? empty;
+        const probabilityCol = columns.get("sample_prob") ?? empty;
         const protocolCol = columns.get("protocol") ?? empty;
         const rttCol = columns.get("rtt") ?? empty;
         const tcpRttCol = columns.get("tcp_rtt") ?? empty;
@@ -300,6 +304,17 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
           const retransVal = counter(retransCol[i]) ?? counter(clientRetransCol[i]);
           const retrans = retransVal !== null && retransVal > 0;
+          if (unsampled) {
+            const marker = sourceMarkers[i];
+            let enabled = samplingMarkers.get(marker);
+            if (enabled === undefined) {
+              enabled = sourceMarkerCompleteProbabilityV2(marker);
+              if (samplingMarkers.size < 128) samplingMarkers.set(marker, enabled);
+            }
+            unsampled = enabled != null
+              && (!kinds.has("sample_prob") || kinds.get("sample_prob") === "f")
+              && (enabled ? probabilityCol[i] === 1 : probabilityCol[i] == null);
+          }
           const connection = connectionCol[i] === "tcp" || connectionCol[i] === "quic" ? String(connectionCol[i]) : "Unknown";
           const connectionAgg = getOrCreateAgg(transportConnection, connection);
           connectionAgg.requests += 1;
@@ -472,7 +487,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
             ],
             ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
-          present: new Set(PRESENT),
+          present: new Set([...PRESENT, ...(unsampled ? [UNSAMPLED_SOURCE_COVERAGE] : [])]),
           samples: trimSamples(samples),
         };
       },

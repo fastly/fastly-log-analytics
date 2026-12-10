@@ -7,8 +7,9 @@ import { handleNetworkRequest, handleNetworkRequestChunked } from "./network";
 import { NETWORK_SUMMARY_SPEC, transportFromRollup } from "./network-rollup";
 import { NETWORK_RESIDUAL } from "./network-residual";
 
-const captured = fixtureSourceMarker(["transport", "retrans"]);
-const disabled = fixtureSourceMarker(["transport"]);
+const captured = fixtureSourceMarker(["transport", "retrans"], { completeProbability: true });
+const disabled = fixtureSourceMarker(["transport"], { completeProbability: true });
+const withProbability = fixtureSourceMarker(["transport", "retrans", "sample_prob"], { completeProbability: true });
 
 async function summary(covered: boolean, retrans = 0, samples: number | null = 2, quic = 0): Promise<RollupResult> {
   const rows = [
@@ -20,6 +21,7 @@ async function summary(covered: boolean, retrans = 0, samples: number | null = 2
     ...(covered ? [
       ["dim_totals", "connection", "transport", 2, null],
       ["transport", "connection", "tcp", 2 - quic, retrans],
+      ["dim_totals", "!sampling:unsampled_v2", "ins_source", 0, null],
       ...(quic ? [["transport", "connection", "quic", quic, 0]] : []),
     ] : []),
   ];
@@ -41,6 +43,65 @@ async function summary(covered: boolean, retrans = 0, samples: number | null = 2
 }
 
 describe("Network Transport retransmission source coverage", () => {
+  it("preserves proven unsampled coverage across many valid log formats", async () => {
+    const markers = Array.from({ length: 130 }, (_, i) =>
+      `${captured}${captured.endsWith(":") ? "" : ","}custom_${i}`);
+    const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
+    await accumulator.add(parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: markers.map((_, i) => new Date(i + 1)) },
+        { name: "transport", type: "STRING", data: markers.map(() => "tcp") },
+        { name: "retrans", type: "DOUBLE", data: markers.map(() => 0) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: markers },
+      ],
+    }));
+    expect(transportFromRollup({
+      rollup: accumulator.finish(), dataFromMs: 0, dataThroughMs: 300_000,
+    })).toHaveProperty("retrans_rate_pct", 0);
+  });
+
+  it.each([
+    ["disabled probability with proof", captured, null, 0],
+    ["enabled probability of one", withProbability, 1, 0],
+    ["historical sampling ambiguity", fixtureSourceMarker(["transport", "retrans"]), null, null],
+    ["enabled but missing probability", withProbability, null, null],
+    ["disabled but populated probability", captured, 1, null],
+    ["fractional probability", withProbability, 0.3, null],
+    ["capped probability", withProbability, 0.003, null],
+    ["invalid zero probability", withProbability, 0, null],
+    ["invalid probability above one", withProbability, 2, null],
+    ["unknown source-marker bits", `${captured.slice(0, 62)}c0${captured.slice(64)}`, null, null],
+  ] as const)("%s never invents an unsampled retransmission rate", async (_name, marker, probability, expected) => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
+      await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS sample_prob DOUBLE");
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, transport, retrans, sample_prob, _fla_source_fields_v1)
+        VALUES ('sampling', 1700000100000, 'tcp', 0, ?, ?)`, [probability, marker]);
+      const params = { engine, sections: ["transport"] };
+      expect(await handleNetworkRequest("/api/network/bundle", params)).toHaveProperty("transport.retrans_rate_pct", expected);
+      expect(await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
+        await read(engine.readContext());
+      })).toHaveProperty("transport.retrans_rate_pct", expected);
+      const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
+      await accumulator.add(parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
+          { name: "transport", type: "STRING", data: ["tcp"] },
+          { name: "retrans", type: "DOUBLE", data: [0] },
+          { name: "sample_prob", type: "DOUBLE", data: [probability] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
+        ],
+      }));
+      expect(transportFromRollup({
+        rollup: accumulator.finish(), dataFromMs: 0, dataThroughMs: 300_000,
+      })).toHaveProperty("retrans_rate_pct", expected);
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it.each([
     ["missing column", [], null],
     ["disabled field with padded zeros", [disabled, disabled], null],
@@ -96,15 +157,15 @@ describe("Network Transport retransmission source coverage", () => {
     }
   });
 
-  it("excludes QUIC from the sampled TCP request denominator without treating its null as zero", async () => {
+  it("excludes QUIC from a proven unsampled TCP request denominator without treating its null as zero", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {
       await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS sample_prob DOUBLE");
       await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
       await engine.executeSql(`INSERT INTO requests
         (scoped_key, ts_ms, proto, transport, retrans, sample_prob, _fla_source_fields_v1)
-        VALUES ('mixed', 1700000100000, 'HTTP/2', 'tcp', 2, 0.25, ?),
-               ('mixed', 1700000100001, 'HTTP/3', 'quic', NULL, 0.25, ?)`, [captured, captured]);
+        VALUES ('mixed', 1700000100000, 'HTTP/2', 'tcp', 2, 1, ?),
+               ('mixed', 1700000100001, 'HTTP/3', 'quic', NULL, 1, ?)`, [withProbability, withProbability]);
       const params = { engine, sections: ["transport"] };
       const raw = await handleNetworkRequest("/api/network/bundle", params);
       const chunked = await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
@@ -122,8 +183,8 @@ describe("Network Transport retransmission source coverage", () => {
           { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/3"] },
           { name: "transport", type: "STRING", data: ["tcp", "quic"] },
           { name: "retrans", type: "DOUBLE", data: [2, null] },
-          { name: "sample_prob", type: "DOUBLE", data: [0.25, 0.25] },
-          { name: "_fla_source_fields_v1", type: "STRING", data: [captured, captured] },
+          { name: "sample_prob", type: "DOUBLE", data: [1, 1] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [withProbability, withProbability] },
         ],
       }));
       const known = await summary(true, 2);

@@ -1,0 +1,71 @@
+[
+  {
+    "end": 1800000900,
+    "file": "window=1800000000-1800000900-p1s0-n2.parquet",
+    "key": "processed/request/year=2027/month=01/day=15/hour=08/window=1800000000-1800000900-p1s0-n2.parquet",
+    "kind": "raw",
+    "rows": 2,
+    "size": 21395,
+    "start": 1800000000
+  },
+  {
+    "end": 1800000900,
+    "file": "summary=1800000000-1800000900-p1s0-n2.parquet",
+    "key": "processed/summary/request/year=2027/month=01/day=15/hour=08/summary=1800000000-1800000900-p1s0-n2.parquet",
+    "kind": "window",
+    "rows": 2,
+    "size": 31025,
+    "sources": 1,
+    "start": 1800000000
+  },
+  {
+    "end": 1800001800,
+    "file": "window=1800000900-1800001800-p1s0-n2.parquet",
+    "key": "processed/request/year=2027/month=01/day=15/hour=08/window=1800000900-1800001800-p1s0-n2.parquet",
+    "kind": "raw",
+    "rows": 2,
+    "size": 21405,
+    "start": 1800000900
+  },
+  {
+    "end": 1800001800,
+    "file": "summary=1800000900-1800001800-p1s0-n2.parquet",
+    "key": "processed/summary/request/year=2027/month=01/day=15/hour=08/summary=1800000900-1800001800-p1s0-n2.parquet",
+    "kind": "window",
+    "rows": 2,
+    "size": 31065,
+    "sources": 1,
+    "start": 1800000900
+  },
+  {
+    "end": 1800003600,
+    "file": "hour_bundle=08-c2-n4-h3eeb5eac083ec390.parquet",
+    "key": "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c2-n4-h3eeb5eac083ec390.parquet",
+    "kind": "hour",
+    "rows": 4,
+    "size": 138642,
+    "sources": 2,
+    "start": 1800000000
+  },
+  {
+    "early": true,
+    "end": 1800003600,
+    "file": "hour_bundle=08-c1-n2-h39e377942076dab6.parquet",
+    "key": "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n2-h39e377942076dab6.parquet",
+    "kind": "hour",
+    "rows": 2,
+    "size": 138539,
+    "sources": 1,
+    "start": 1800000000
+  },
+  {
+    "end": 1800057600,
+    "file": "day_bundle=c1-n4-h5d8d729fdd40647d.parquet",
+    "key": "processed/summary_bundle/request/year=2027/month=01/day=15/day_bundle=c1-n4-h5d8d729fdd40647d.parquet",
+    "kind": "day",
+    "rows": 4,
+    "size": 126105,
+    "sources": 2,
+    "start": 1799971200
+  }
+]

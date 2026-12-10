@@ -4,6 +4,29 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Write};
 
 #[test]
+#[ignore = "regenerates the adversarial retransmission sampling fixtures"]
+fn write_retrans_sampling_fixtures() {
+    let format = fastly_log_analytics::logging::generate_log_format(&json!({
+        "preset": "full", "wire_format": "array", "field_overrides": {"sample_prob": true}
+    }))
+    .unwrap();
+    let marker = format
+        .split("\"_fla_source_fields_v1\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let rows = [
+        json!({"timestamp": iso(BASE * 1000), "transport": "tcp", "retrans": 2, "sample_prob": 0.3, "_fla_source_fields_v1": marker}),
+        json!({"timestamp": iso(BASE * 1000 + 1), "transport": "tcp", "retrans": 0, "sample_prob": 0.003, "_fla_source_fields_v1": marker}),
+        json!({"timestamp": iso((BASE + 901) * 1000), "transport": "tcp", "retrans": 2, "sample_prob": 0.5, "_fla_source_fields_v1": marker}),
+        json!({"timestamp": iso((BASE + 902) * 1000), "transport": "quic", "retrans": null, "sample_prob": 1.0, "_fla_source_fields_v1": marker}),
+    ];
+    write_summary_fixtures("__fixtures__/retrans-sampling", &rows, &[]);
+}
+
+#[test]
 #[ignore = "regenerates the web dashboard fixtures"]
 fn write_dashboard_fixtures() {
     let rows: Vec<Value> = (0..1600i64)
