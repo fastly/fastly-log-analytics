@@ -61,6 +61,13 @@ disabled, empty, mixed-version, and truncated inputs as well as successful
 results. Dashboard filters and field searches check coverage before filtering;
 cached results must preserve coverage or be treated as unknown.
 
+High-Scale request facts can omit empty top-level fields from `custom_fields`,
+and archive canonicalization can pad absent keys with null when reconciling
+rows. Neither a missing map key nor an archive null proves a source field was
+absent. Retained `raw_json` is usable only when the archive exists and is
+replayable. Capture source evidence before normalization, and verify it through
+replay, publication and mixed-version processing before using it as coverage.
+
 When changing a field, check its consumers as well as ingestion:
 
 | Consumer | Dependency checks to inspect |
