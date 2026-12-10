@@ -1175,7 +1175,12 @@ fn bundles_drop_new_rows_unless_every_source_has_them() {
             .count()
     };
     let both = read(&bundles::merge(&[&w1, &w2], BASE, Unit::Hour).unwrap());
-    assert_eq!(new_fields(&both).len(), 26);
+    let fields = new_fields(&both);
+    assert_eq!(fields.len(), 27);
+    assert!(fields.contains(&("transport".to_owned(), "connection".to_owned())));
+    assert!(bundle(&both, "transport")
+        .iter()
+        .any(|r| r["field"] == "connection"));
     assert!(stems(&both) > 1);
 
     let mixed_bytes = bundles::merge(&[&old, &w2], BASE, Unit::Hour).unwrap();
@@ -1214,7 +1219,12 @@ fn bundles_drop_new_rows_unless_every_source_has_them() {
     assert!(new_fields(&day).is_empty());
     assert_eq!(stems(&day), 0);
     let day = read(&bundles::merge(&[&full_hour], BASE, Unit::Day).unwrap());
-    assert_eq!(new_fields(&day).len(), 25);
+    let fields = new_fields(&day);
+    assert_eq!(fields.len(), 26);
+    assert!(fields.contains(&("transport".to_owned(), "connection".to_owned())));
+    assert!(bundle(&day, "transport")
+        .iter()
+        .any(|r| r["field"] == "connection"));
     assert_eq!(stems(&day), stems(&both));
 }
 

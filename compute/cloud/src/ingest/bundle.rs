@@ -1048,8 +1048,8 @@ const GROUPS: [Group; 22] = [
         name: "transport",
         cols: TRANSPORT_COLS,
         timed: false,
-        fields: &["overall", "proto"],
-        gated: &["overall", "proto"],
+        fields: &["overall", "proto", "connection"],
+        gated: &["overall", "proto", "connection"],
     },
     Group {
         name: "origin",
