@@ -23,13 +23,11 @@ from backend.high_scale._common import (
     build_clickhouse_filters as _build_clickhouse_filters,
 )
 from backend.high_scale._common import (
-    cache_minute_bound as _cache_minute_bound,
-)
-from backend.high_scale._common import (
     finite_float as _finite_float,
 )
 from backend.high_scale._common import (
     is_real_clickhouse_client,
+    normalize_cache_bound,
     parse_time_window,
     pk_range_or_expr,
     resolve_asn_display_labels,
@@ -102,8 +100,8 @@ def _pop_fact_key(
     return (
         service.service_id,
         client_cache_token(service.client),
-        _cache_minute_bound(start),
-        _cache_minute_bound(end),
+        normalize_cache_bound(start),
+        normalize_cache_bound(end),
         f_items,
     )
 
@@ -524,8 +522,8 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             (
                 service.service_id,
                 client_cache_token(service.client),
-                _to_utc_epoch_s(start) // 300,
-                _to_utc_epoch_s(end) // 300,
+                normalize_cache_bound(start),
+                normalize_cache_bound(end),
             )
             if start is not None and end is not None
             else None
@@ -686,8 +684,8 @@ def network_health(
         {
             "ep": "hs_network_health",
             "cid": client_cache_token(service.client),
-            "s": _cache_minute_bound(start_time),
-            "e": _cache_minute_bound(end_time),
+            "s": normalize_cache_bound(start),
+            "e": normalize_cache_bound(end),
             "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
             "bs": int(bs),
             "tn": int(top_n),
@@ -1416,8 +1414,8 @@ def network_quality(
         (
             service.service_id,
             client_cache_token(service.client),
-            _cache_minute_bound(start),
-            _cache_minute_bound(end),
+            normalize_cache_bound(start),
+            normalize_cache_bound(end),
         )
         if is_real_ch and start_time is not None and end_time is not None and not getattr(req, "filters", None)
         else None
@@ -1443,8 +1441,8 @@ def network_quality(
                 {
                     "ep": "hs_network_quality",
                     "cid": client_cache_token(service.client),
-                    "s": _cache_minute_bound(start_time),
-                    "e": _cache_minute_bound(end_time),
+                    "s": normalize_cache_bound(start_time),
+                    "e": normalize_cache_bound(end_time),
                     "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                     "rc": str(region_country),
                 },
@@ -1768,8 +1766,8 @@ def get_pop_health(
             {
                 "ep": "hs_pop_health",
                 "cid": client_cache_token(service.client),
-                "s": int(start.timestamp()) // 60,
-                "e": int(end.timestamp()) // 60,
+                "s": normalize_cache_bound(start),
+                "e": normalize_cache_bound(end),
                 "f": serialize_filters_for_key(filters or {}),
             },
             {"name": service.service_id, "service_id": service.service_id},
@@ -1805,8 +1803,8 @@ def get_pop_health(
                 pop_rollup_cache_key = (
                     service.service_id,
                     client_cache_token(service.client),
-                    _cache_minute_bound(start),
-                    _cache_minute_bound(end),
+                    normalize_cache_bound(start),
+                    normalize_cache_bound(end),
                 )
                 pop_fact_cache_key = _pop_fact_key(service, start, end, filters)
                 shared_rollup = pop_rollup_fut.result() if pop_rollup_fut is not None else None
@@ -2190,8 +2188,8 @@ def get_transport_metrics(
                 {
                     "ep": "hs_transport_metrics",
                     "cid": client_cache_token(service.client),
-                    "s": _cache_minute_bound(start_time),
-                    "e": _cache_minute_bound(end_time),
+                    "s": normalize_cache_bound(start_time),
+                    "e": normalize_cache_bound(end_time),
                     "f": serialize_filters_for_key(filters or {}),
                 },
                 {"name": service.service_id, "service_id": service.service_id},
@@ -2383,8 +2381,8 @@ def network_bundle(
             {
                 "ep": "hs_network_bundle",
                 "cid": client_cache_token(service.client),
-                "s": _cache_minute_bound(start_time),
-                "e": _cache_minute_bound(end_time),
+                "s": normalize_cache_bound(start_time),
+                "e": normalize_cache_bound(end_time),
                 "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                 "bs": int(getattr(req, "bucket_seconds", 300) or 300),
                 "tn": int(getattr(req, "top_n", 30) or 30),

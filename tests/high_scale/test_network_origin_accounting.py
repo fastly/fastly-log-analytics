@@ -17,7 +17,7 @@ from backend.high_scale.network import (
     network_quality,
 )
 from backend.high_scale.origin import _origin_memo, origin_aggregates
-from backend.models.analytics import NetworkBundleRequest, NetworkQualityRequest
+from backend.models.analytics import NetworkBundleRequest, NetworkHealthRequest, NetworkQualityRequest
 from backend.repositories.utils.response_cache import invalidate_service_cache
 
 
@@ -38,6 +38,199 @@ def _clear_caches() -> None:
     _network_model_cache.clear()
     _network_json_cache.clear()
     _origin_memo.cache.clear()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_transport_cache_keeps_exact_window_and_filter(bundled: bool) -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "proto_map" not in sql:
+            return []
+        start = params["start"]
+        end = params["end"]
+        event = start.replace(second=10, microsecond=0)
+        positive = start <= event < end and params.get("filter_0_0") == "US"
+        return [
+            {
+                "total_reqs": 1,
+                "total_bytes": 0,
+                "rtt_quants": [None] * 4,
+                "avg_retrans": 100.0 if positive else 0.0,
+                "proto_map": {"HTTP/2": 1},
+            }
+        ]
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-tr-exact-cache", client=client, cursor_secret=b"s", request_watermark=None)
+    end = "2026-09-14T12:00:30.000Z"
+    us = {"country": {"mode": "include", "values": ["US"]}}
+    ca = {"country": {"mode": "include", "values": ["CA"]}}
+
+    def read(start: str, filters: dict[str, Any], window_end: str = end) -> float | None:
+        if bundled:
+            result = network_bundle(
+                svc, NetworkBundleRequest(sections=["transport"], filters=filters), start, window_end
+            )
+            assert result.transport is not None
+            return result.transport.retrans_rate_pct
+        return get_transport_metrics(svc, start, window_end, filters).retrans_rate_pct
+
+    assert read("2026-09-14T12:00:00.000Z", us) == 100.0
+    assert read("2026-09-14T12:00:20.000Z", us) == 0.0
+    assert read("2026-09-14T12:00:10.001Z", us) == 0.0
+    assert read("2026-09-14T12:00:00.000Z", us, "2026-09-14T12:00:10.000Z") == 0.0
+    assert read("2026-09-14T12:00:00.000Z", us, "2026-09-14T12:00:10.001Z") == 100.0
+    assert read("2026-09-14T12:00:00.000Z", ca) == 0.0
+    calls = len(client.calls)
+    assert read("2026-09-14T12:00:00.000Z", us) == 100.0
+    assert read("2026-09-14T12:00:00+00:00", us) == 100.0
+    assert len(client.calls) == calls
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_quality_cache_keeps_exact_window_when_called_from_bundle(bundled: bool) -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "country AS label" in sql:
+            return [{"label": "US", "rtt_ms": float(params["start"].second), "reqs": 1}]
+        return []
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(
+        service_id="svc-quality-exact-cache", client=client, cursor_secret=b"s", request_watermark=None
+    )
+    filters = {"country": {"mode": "include", "values": ["US"]}}
+    end = "2026-09-14T12:00:30.000Z"
+
+    def read(start: str) -> float:
+        if bundled:
+            result = network_bundle(
+                svc, NetworkBundleRequest(sections=["quality"], filters=filters), start, end
+            ).quality
+            assert result is not None
+        else:
+            result = network_quality(svc, NetworkQualityRequest(filters=filters), start, end)
+        return result.by_country[0].rtt_ms
+
+    assert read("2026-09-14T12:00:01.000Z") == 1.0
+    assert read("2026-09-14T12:00:02.000Z") == 2.0
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_pop_cache_keeps_exact_window_when_called_from_bundle(bundled: bool) -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS bandwidth_bytes" in sql:
+            return [
+                {
+                    "pop": "SJC",
+                    "requests": params["start"].second,
+                    "errors": 0,
+                    "p50_rtt_us": 10.0,
+                    "p95_ttfb_ms": 20.0,
+                    "cache_hits": 0,
+                    "bandwidth_bytes": 0,
+                }
+            ]
+        return []
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-pop-exact-cache", client=client, cursor_secret=b"s", request_watermark=None)
+    filters = {"country": {"mode": "include", "values": ["US"]}}
+    end = "2026-09-14T12:00:30.000Z"
+
+    def read(start: str) -> int:
+        if bundled:
+            result = network_bundle(svc, NetworkBundleRequest(sections=["pop_health"], filters=filters), start, end)
+            assert result.pop_health is not None
+            return result.pop_health[0].requests
+        return (
+            get_pop_health(svc, datetime.fromisoformat(start), datetime.fromisoformat(end), filters=filters)
+            .data[0]
+            .requests
+        )
+
+    assert read("2026-09-14T12:00:01.000Z") == 1
+    assert read("2026-09-14T12:00:02.000Z") == 2
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("bundled", [False, True])
+def test_shielding_cache_keeps_exact_window_when_called_from_bundle(
+    bundled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale import network
+
+    _clear_caches()
+    network._SHIELD_ACTIVE_CACHE.clear()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(network, "_is_service_edge_only", lambda _: False)
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "SELECT count() AS n" in sql:
+            return [{"n": int(params["start"].second == 2)}]
+        if "INNER JOIN" in sql:
+            return [{"edge_pop": "SJC", "shield_pop": "LAX", "requests": 1, "p50_ms": 1, "p95_ms": 1, "p99_ms": 1}]
+        return []
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(
+        service_id="svc-shield-exact-cache", client=client, cursor_secret=b"s", request_watermark=None
+    )
+    end = "2026-09-14T12:00:30.000Z"
+
+    def read(start: str) -> bool:
+        if bundled:
+            health = network_bundle(svc, NetworkBundleRequest(sections=["shielding_analysis"]), start, end).health
+            assert health is not None
+        else:
+            health = network.network_health(svc, NetworkHealthRequest(sections=["shielding_analysis"]), start, end)
+        assert health.shielding_analysis is not None
+        return health.shielding_analysis.has_data
+
+    assert read("2026-09-14T12:00:01.000Z") is False
+    assert read("2026-09-14T12:00:02.000Z") is True
+
+
+@pytest.mark.no_postgres
+def test_transport_pop_fact_cache_does_not_cross_windows() -> None:
+    _clear_caches()
+
+    def responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "proto_map" in sql:
+            return [
+                {
+                    "total_reqs": 1,
+                    "total_bytes": 100,
+                    "rtt_quants": [None] * 4,
+                    "avg_retrans": 0.0,
+                    "proto_map": {"HTTP/2": 1},
+                    "pop_reqs_map": {"SJC": 1},
+                    "pop_hits_map": {"SJC": 1},
+                    "pop_bytes_map": {"SJC": 100},
+                }
+            ]
+        if "UNION ALL" in sql:
+            assert params["start"].second == 2
+            return [
+                {"kind": "rollup", "pop": "SJC", "req_count": 1, "errors": 0, "p50_rtt_us": 1, "p95_ttfb_ms": 1},
+                {"kind": "fact", "pop": "SJC", "req_count": 1, "cache_hits": 0, "bandwidth_bytes": 200},
+            ]
+        return []
+
+    client = _FakeRealCHClient(responder)
+    svc = HighScaleService(service_id="svc-pop-shared-exact", client=client, cursor_secret=b"s", request_watermark=None)
+    end = "2026-09-14T12:00:30.000Z"
+    get_transport_metrics(svc, "2026-09-14T12:00:01.000Z", end)
+    pop = get_pop_health(svc, datetime.fromisoformat("2026-09-14T12:00:02Z"), datetime.fromisoformat(end))
+    assert pop.data[0].bandwidth_bytes == 200
+    assert pop.data[0].cache_hit_rate == 0.0
 
 
 @pytest.mark.no_postgres
@@ -90,7 +283,7 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
 
 
 @pytest.mark.no_postgres
-def test_network_caches_bucket_to_minute_and_survive_ingest_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_network_caches_survive_ingest_invalidation_for_the_same_window(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear_caches()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
@@ -128,13 +321,13 @@ def test_network_caches_bucket_to_minute_and_survive_ingest_invalidation(monkeyp
 
     invalidate_service_cache("svc-net-cache", scope="ingest")
 
-    q_hit = network_quality(svc, NetworkQualityRequest(), "2026-11-24T10:57:17.890Z", "2026-11-25T10:57:17.890Z")
-    t_hit = get_transport_metrics(svc, "2026-11-24T10:57:17.890Z", "2026-11-25T10:57:17.890Z")
+    q_hit = network_quality(svc, NetworkQualityRequest(), "2026-11-24T10:57:15.150Z", "2026-11-25T10:57:15.150Z")
+    t_hit = get_transport_metrics(svc, "2026-11-24T10:57:15.150Z", "2026-11-25T10:57:15.150Z")
     b_hit = network_bundle(
         svc,
         NetworkBundleRequest(sections=["quality", "transport"]),
-        "2026-11-24T10:57:17.890Z",
-        "2026-11-25T10:57:17.890Z",
+        "2026-11-24T10:57:15.150Z",
+        "2026-11-25T10:57:15.150Z",
     )
     assert len(client.calls) == calls_after_cold
     assert q_hit.is_cached is True
