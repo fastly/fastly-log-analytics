@@ -217,6 +217,33 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
 });
 
 describe("valueSummaryFromRollup", () => {
+  it.each([
+    ["complete zero", ["false", "false"], 0],
+    ["complete mixed", ["true", "false"], 50],
+    ["partial", ["true", null], null],
+    ["missing", [null, null], null],
+  ])("requires complete IPv6 coverage in merged summaries: %s", async (_label, values, expected) => {
+    const parts = await Promise.all(values.map(async (value) => {
+      const field = value !== null;
+      const bytes = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", data: field ? ["overview", "all_fields"] : ["overview"], type: "STRING" },
+          { name: "field", data: field ? ["", "is_ipv6"] : [""], type: "STRING" },
+          { name: "value", data: field ? ["", value] : [""], type: "STRING" },
+          { name: "requests", data: field ? [BigInt(1), null] : [BigInt(1)], type: "INT64" },
+          { name: "count", data: field ? [null, BigInt(1)] : [null], type: "INT64" },
+        ],
+      });
+      return (await decodeRollup(bytes, 300_000))!;
+    }));
+    const got = valueSummaryFromRollup(
+      { rollup: mergeRollups(parts), dataFromMs: T0, dataThroughMs: T1 },
+      body({ sections: ["network"] }),
+    );
+    expect(got!.network!.ipv6_pct).toBe(expected);
+  });
+
   it("falls back on cut value counts or series, alias columns, unknown byte totals, or no overview row", async () => {
     const result = await rollupOf("network", FIXTURES.network.files("window"));
     const { rollup } = result;

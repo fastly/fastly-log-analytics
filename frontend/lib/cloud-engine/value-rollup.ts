@@ -450,7 +450,7 @@ export function valueSummaryFromRollup(
       http3_pct: pct(protocolSamples, countWhere(proto, (value) => isH3(value.toUpperCase()))),
       h2_pct: pct(protocolSamples, countWhere(proto, (value) => isH2(value.toUpperCase()))),
       tls_pct: pct(tlsSamples, countWhere(tls, (value) => value !== "")),
-      ipv6_pct: pct(ipv6Samples, ipv6?.get("true") ?? 0),
+      ipv6_pct: ipv6Samples === total ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
       protocol_time_series: series,
     };
   }

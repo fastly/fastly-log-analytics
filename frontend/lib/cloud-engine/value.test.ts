@@ -5,10 +5,46 @@ import {
   emptyValueSummary,
   handleValueRequest,
   queryValueSummary,
+  queryValueSummaryChunked,
   valueScanColumns,
 } from "./value";
 
 describe("Feature F22 — Fastly Value cloud-engine", () => {
+  it.each([
+    ["complete zero", "FALSE", "FALSE", 0],
+    ["complete mixed", "TRUE", "FALSE", 50],
+    ["partial", "TRUE", "NULL", null],
+    ["missing", "NULL", "NULL", null],
+  ])("reports IPv6 only with complete request coverage: %s", async (_label, a, b, expected) => {
+    const engines = [new DuckDBAnalyticalEngine(), new DuckDBAnalyticalEngine()];
+    try {
+      for (const [index, engine] of engines.entries()) {
+        await engine.executeSql(`
+          INSERT INTO requests (scoped_key, ts_ms, "timestamp", is_ipv6)
+          VALUES ('ipv6', 1700000000000, epoch_ms(1700000000000), ${index ? b : a})
+        `);
+      }
+      const combined = new DuckDBAnalyticalEngine();
+      try {
+        await combined.executeSql(`
+          INSERT INTO requests (scoped_key, ts_ms, "timestamp", is_ipv6)
+          VALUES ('ipv6', 1700000000000, epoch_ms(1700000000000), ${a}),
+            ('ipv6', 1700000000000, epoch_ms(1700000000000), ${b})
+        `);
+        const params = { sections: ["network"] as const };
+        const chunked = await queryValueSummaryChunked({ sections: [...params.sections] }, async (onChunk) => {
+          for (const engine of engines) await onChunk(engine.readContext());
+        });
+        expect(chunked.network?.ipv6_pct).toBe(expected);
+        expect((await queryValueSummary({ engine: combined, sections: [...params.sections] })).network?.ipv6_pct).toBe(expected);
+      } finally {
+        await combined.reset();
+      }
+    } finally {
+      for (const engine of engines) await engine.reset();
+    }
+  });
+
   it("excludes wide columns and filter_mode from summary-section projections", () => {
     const cols = valueScanColumns({
       sections: ["overview", "caching", "network"],
