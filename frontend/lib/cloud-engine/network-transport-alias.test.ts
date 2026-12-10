@@ -1,16 +1,48 @@
 // @vitest-environment node
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { mergeRollups } from "./dashboard/rollup-query";
-import { handleNetworkRequest, handleNetworkRequestChunked } from "./network";
+import { handleNetworkRequest, handleNetworkRequestChunked, queryNetworkQuality } from "./network";
 import { transportFromRollup } from "./network-rollup";
 import { NETWORK_RESIDUAL } from "./network-residual";
 
 const captured = fixtureSourceMarker(["transport", "retrans"], { completeProbability: true });
 
+vi.mock("./active-log-fields", () => ({
+  cloudActiveLogFieldIds: async () => new Set(["tcp_rtt", "retrans", "ploss", "delivery_rate"]),
+}));
+
 describe("retransmission values cannot borrow another field's capture proof", () => {
+  it.each(["SELECT", "quality"])("preserves legacy floating counters for %s without claiming metric coverage", async (consumer) => {
+    const bytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1700000100000)] },
+        { name: "transport", type: "STRING", data: ["tcp"] },
+        { name: "tcp_rtt", type: "INT64", data: [BigInt(10000)] },
+        { name: "retrans", type: "DOUBLE", data: [2] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [captured] },
+      ],
+    });
+    const engine = new DuckDBAnalyticalEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile("legacy", "legacy.parquet", bytes, undefined, undefined, "request");
+      const context = lease.readContext();
+      if (consumer === "SELECT") {
+        expect(await context.executeSql("SELECT retrans FROM requests")).toEqual([{ retrans: 2 }]);
+      } else {
+        expect(await queryNetworkQuality({ engine: context })).toHaveProperty("summary.retrans_rate_pct", 100);
+      }
+      expect(await handleNetworkRequest("/api/network/bundle", { engine: context, sections: ["transport"] }))
+        .toHaveProperty("transport.retrans_rate_pct", null);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
   it.each([
     ["null canonical / fractional alias", null, 0.5, "INT64", null],
     ["missing canonical / positive alias", undefined, 2, "INT64", null],
@@ -23,6 +55,12 @@ describe("retransmission values cannot borrow another field's capture proof", ()
     ["canonical decimal string / zero alias", "0.99999999999999999", 0, "STRING", null],
     ["canonical exact string / positive alias", "0.000", 2, "STRING", 0],
     ["canonical exact string / zero alias", "2.000", 0, "STRING", 100],
+    ["maximum native i64 counter", BigInt("9223372036854775807"), 0, "INT64", 100],
+    ["maximum string i64 counter", "9223372036854775807", 0, "STRING", 100],
+    ["maximum integral-decimal i64 counter", "9223372036854775807.0", 0, "STRING", 100],
+    ["out-of-range string counter", "9223372036854775808", 0, "STRING", null],
+    ["out-of-range integral-decimal counter", "9223372036854775808.0", 0, "STRING", null],
+    ["out-of-range padded counter", "0009223372036854775808.000", 0, "STRING", null],
     ["legacy proof / positive alias", BigInt(0), 2, "INT64", null, fixtureSourceMarker(["transport", "retrans"])],
     ["alias-only proof / populated canonical", BigInt(0), 2, "INT64", null,
       fixtureSourceMarker(["transport", "client_tcpi_delta_retrans"], { completeProbability: true })],

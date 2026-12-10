@@ -40,6 +40,8 @@ const PRESENT = [
 ] as const;
 
 const RETRANS_SOURCE = new Set(["retrans"]);
+const MAX_RETRANS_COUNTER_TEXT = "9223372036854775807";
+const MAX_RETRANS_COUNTER = BigInt(MAX_RETRANS_COUNTER_TEXT);
 const KEYS = new Set<string>([...PRESENT, "sample", UNSAMPLED_SOURCE_COVERAGE]);
 
 const COLUMNS = [
@@ -99,10 +101,18 @@ function nonEmptyStr(v: unknown): string | null {
 }
 
 function counter(value: unknown): number | null {
-  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") return null;
-  if (typeof value === "string" && !/^[0-9]+([.]0+)?$/.test(value.trim())) return null;
-  const parsed = toFiniteNumber(value);
-  return parsed !== null && Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!/^[0-9]+([.]0+)?$/.test(text)) return null;
+    const whole = text.split(".", 1)[0].replace(/^0+/, "") || "0";
+    if (whole.length > MAX_RETRANS_COUNTER_TEXT.length
+        || (whole.length === MAX_RETRANS_COUNTER_TEXT.length && whole > MAX_RETRANS_COUNTER_TEXT)) return null;
+    return Number(whole);
+  }
+  if (typeof value === "bigint") {
+    return value >= 0 && value <= MAX_RETRANS_COUNTER ? Number(value) : null;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function isTsHit(cache: string | null): boolean {
@@ -181,7 +191,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v5",
+  id: "network-residual-v6",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -303,7 +313,7 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const rttvar = toFiniteNumber(rttvarCol[i]) ?? toFiniteNumber(clientRttvarCol[i]);
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
           const canonicalRetrans = counter(retransCol[i]);
-          const retransVal = canonicalRetrans ?? counter(clientRetransCol[i]);
+          const retransVal = toFiniteNumber(retransCol[i]) ?? toFiniteNumber(clientRetransCol[i]);
           const capturedRetrans = kinds.get("retrans") === "f" ? null : canonicalRetrans;
           const retrans = retransVal !== null && retransVal > 0;
           if (unsampled) {

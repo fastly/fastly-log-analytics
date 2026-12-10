@@ -140,6 +140,14 @@ fn transport_retransmission_proof_does_not_cover_a_custom_legacy_alias() {
         (json!(null), json!(2), Some(marker.as_str()), 0, 0),
         (json!(null), json!(0.5), Some(marker.as_str()), 0, 0),
         (json!(2), json!(0), Some(marker.as_str()), 1, 1),
+        (json!(i64::MAX), json!(0), Some(marker.as_str()), 1, 1),
+        (
+            json!(9223372036854775808_u64),
+            json!(2),
+            Some(marker.as_str()),
+            0,
+            0,
+        ),
         (json!(-1), json!(2), Some(marker.as_str()), 0, 0),
         (
             json!("0.99999999999999999"),
@@ -244,6 +252,7 @@ fn transport_cannot_recover_original_tokens_from_legacy_floating_counters() {
 #[test]
 fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
     use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
     use std::sync::Arc;
 
     let marker = transport_source_marker();
@@ -252,6 +261,11 @@ fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
         ("-0.00000000000000001", 0, 0),
         ("2.000", 1, 1),
         ("0.000", 1, 0),
+        ("9223372036854775807", 1, 1),
+        ("9223372036854775807.0", 1, 1),
+        ("9223372036854775808", 0, 0),
+        ("9223372036854775808.0", 0, 0),
+        ("0009223372036854775808.000", 0, 0),
     ] {
         let columns: Vec<(&str, ArrayRef)> = vec![
             (
@@ -266,15 +280,30 @@ fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
             ),
         ];
         let batch = RecordBatch::try_from_iter(columns).unwrap();
-        let bytes = summary::write_summary(&[&batch], BASE).unwrap();
-        let rows = read(&bytes);
-        let tcp = bundle(&rows, "transport")
-            .into_iter()
-            .find(|row| row["field"] == "connection" && row["value"] == "tcp")
-            .unwrap();
-        assert_eq!(tcp["requests"], 1);
-        assert_eq!(tcp["count"], samples);
-        assert_eq!(tcp["retrans_count"], retrans);
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let batch =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(writer.into_inner().unwrap()))
+                .unwrap()
+                .build()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+        let minute = summary::write_summary(&[&batch], BASE).unwrap();
+        let hour = bundles::merge(&[&minute], BASE, Unit::Hour).unwrap();
+        let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+        for bytes in [&minute, &hour, &day] {
+            let rows = read(bytes);
+            let tcp = bundle(&rows, "transport")
+                .into_iter()
+                .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+                .unwrap();
+            assert_eq!(tcp["requests"], 1);
+            assert_eq!(tcp["count"], samples, "counter={counter}");
+            assert_eq!(tcp["retrans_count"], retrans, "counter={counter}");
+        }
     }
 }
 

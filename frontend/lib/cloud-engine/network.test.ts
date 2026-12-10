@@ -25,6 +25,7 @@ import {
   queryNetworkHealth,
 } from "./network";
 import { POP_COORDINATES } from "./origin";
+import { RETRANS_COUNTER_COLUMN } from "./dashboard/duckdb-bindings";
 import { resetAsnNamesForTest, setAsnNamesForTest } from "./asn-names";
 
 describe("Feature F21 — Network cloud-engine", () => {
@@ -190,6 +191,7 @@ describe("Feature F21 — Network cloud-engine", () => {
     try {
       const physical = NETWORK_SCAN_COLUMNS.filter((column) => column !== "timestamp" && column !== "ts_ms");
       await backend.query(`CREATE TABLE requests AS SELECT ts_ms, epoch_ms(ts_ms)::TIMESTAMPTZ AS "timestamp",
+        NULL::BIGINT AS "${RETRANS_COUNTER_COLUMN}",
         ${physical.map((column) => `NULL::${column === "_fla_source_fields_v1" ? "VARCHAR" : FIELD_DUCKDB_TYPES[column]} AS "${column}"`).join(", ")}
         FROM (VALUES (1700000100000::BIGINT), (1700000100001::BIGINT)) rows(ts_ms)`);
       await backend.query(`UPDATE requests SET edge = ts_ms = 1700000100000, rid = 'r' || ts_ms::VARCHAR,

@@ -47,6 +47,8 @@ const quoteDuckIdent = (s: string): string => {
 };
 // Pseudo-column naming the file each row came from in a multi-file scan.
 const SOURCE_FILE_COLUMN = "__flp_source_file";
+// Custom-field identifiers cannot shadow this metric-only derived column.
+export const RETRANS_COUNTER_COLUMN = "!fla_retrans_counter_v1";
 const CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;
 
 function registrationOverBudget(needed: number): CloudBudgetError {
@@ -479,12 +481,20 @@ export class ParquetBindingStore {
         : `CASE ${SOURCE_FILE_COLUMN} ${bindings.map((binding) => `WHEN ${literal(binding.name)} THEN ${literal(binding.meta.scopedKey)}`).join(" ")} END`;
     const rowIdentity = !shape ? "NULL::VARCHAR"
       : `concat(${scopedKey}, ':', CAST(row_number() OVER (${bindings.length > 1 ? `PARTITION BY ${SOURCE_FILE_COLUMN}` : ""}) AS VARCHAR))`;
+    const retransType = shape?.types.get("retrans") ?? "";
+    const retransCounter = /^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(retransType)
+      ? 'TRY_CAST("retrans" AS BIGINT)'
+      : retransType === "VARCHAR"
+        ? `CASE WHEN regexp_full_match(trim("retrans"), '[0-9]+([.]0+)?')
+            THEN TRY_CAST(split_part(trim("retrans"), '.', 1) AS BIGINT) ELSE NULL::BIGINT END`
+        : "NULL::BIGINT";
     const columns = [
       `${scopedKey} AS scoped_key`,
       `${shape ? `(${shape.ts})::BIGINT` : "NULL::BIGINT"} AS ts_ms`,
       `${shape ? `epoch_ms((${shape.ts})::BIGINT)::TIMESTAMPTZ` : "NULL::TIMESTAMPTZ"} AS "timestamp"`,
       ...(table === "requests" ? [
         `${shape?.types.has("_fla_source_fields_v1") ? 'CAST("_fla_source_fields_v1" AS VARCHAR)' : "NULL::VARCHAR"} AS "_fla_source_fields_v1"`,
+        `${retransCounter} AS "${RETRANS_COUNTER_COLUMN}"`,
       ] : []),
       ...Object.entries({ ...schema, ...custom }).map(([name, type]) => {
         const column = quoteDuckIdent(name);
@@ -505,16 +515,6 @@ export class ParquetBindingStore {
         let cast: string;
         if (!source || !shape?.types.has(source)) {
           cast = `NULL::${type}`;
-        } else if (shape.table === "requests" && name === "retrans"
-            && /^(FLOAT|DOUBLE|REAL)$/.test(shape.types.get(source) ?? "")) {
-          // Persisted floats cannot prove a counter wasn't rounded from a fractional token.
-          cast = `NULL::${type}`;
-        } else if (shape.table === "requests" && name === "retrans"
-            && !/^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(shape.types.get(source) ?? "")) {
-          // Validate before integer casts can turn fractions or booleans into valid counters.
-          const value = quoteDuckIdent(source);
-          cast = `CASE WHEN regexp_full_match(trim(CAST(${value} AS VARCHAR)), '[0-9]+([.]0+)?')
-            THEN TRY_CAST(${value} AS ${type}) ELSE NULL::${type} END`;
         } else if (shape.table !== "requests" && name === "asn" && type === "BIGINT") {
           cast = `TRY_CAST(NULLIF(regexp_replace(CAST(${quoteDuckIdent(source)} AS VARCHAR), '^AS', '', 'i'), '') AS BIGINT)`;
         } else if (shape.table !== "requests") {

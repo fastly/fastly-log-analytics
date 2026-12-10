@@ -1157,7 +1157,7 @@ impl<'a> Num<'a> {
                     {
                         return None;
                     }
-                    whole.parse::<f64>().ok()
+                    whole.parse::<i64>().ok().map(|value| value as f64)
                 }
             }? * scale;
             (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value)

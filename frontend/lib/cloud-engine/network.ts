@@ -15,6 +15,7 @@ import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from 
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
 import { sourceFieldCoverageSql, unsampledCoverageSql } from "./source-coverage";
+import { RETRANS_COUNTER_COLUMN } from "./dashboard/duckdb-bindings";
 export { parseEpochMs, roundTo };
 
 export const TCP_FIELDS = [
@@ -1393,7 +1394,7 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
         COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
         COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
         COALESCE(client_ploss, ploss) AS ploss_value,
-        retrans AS retrans_value,
+        "${RETRANS_COUNTER_COLUMN}" AS retrans_value,
         ${retransCoverage} AS retrans_covered,
         ${unsampledCoverageSql(present)} AS retrans_unsampled,
         COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
@@ -1931,7 +1932,7 @@ export async function handleNetworkRequestChunked(
             COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
             COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
             COALESCE(client_ploss, ploss) AS ploss_value,
-            retrans AS retrans_value,
+            "${RETRANS_COUNTER_COLUMN}" AS retrans_value,
             ${retransCoverage} AS retrans_covered,
             ${unsampledCoverageSql(present)} AS retrans_unsampled,
             COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
