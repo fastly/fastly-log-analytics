@@ -506,6 +506,10 @@ export class ParquetBindingStore {
         if (!source || !shape?.types.has(source)) {
           cast = `NULL::${type}`;
         } else if (shape.table === "requests" && name === "retrans"
+            && /^(FLOAT|DOUBLE|REAL)$/.test(shape.types.get(source) ?? "")) {
+          // Persisted floats cannot prove a counter wasn't rounded from a fractional token.
+          cast = `NULL::${type}`;
+        } else if (shape.table === "requests" && name === "retrans"
             && !/^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(shape.types.get(source) ?? "")) {
           // Validate before integer casts can turn fractions or booleans into valid counters.
           const value = quoteDuckIdent(source);

@@ -126,6 +126,122 @@ fn transport_tcp_request_denominator_excludes_quic_through_compaction() {
 }
 
 #[test]
+fn transport_retransmission_proof_does_not_cover_a_custom_legacy_alias() {
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
+
+    let marker = transport_source_marker();
+    let schema = convert::RequestSchema::for_fields(&json!({
+        "custom_fields": [{"name": "client_tcpi_delta_retrans", "duckdb_type": "DOUBLE", "enabled": true}]
+    }));
+    let known = batch(&[json!({"timestamp": iso(BASE * 1000), "transport": "tcp",
+        "retrans": 0, "_fla_source_fields_v1": marker})]);
+    for (canonical, alias, source, samples, retrans) in [
+        (json!(0), json!(2), Some(marker.as_str()), 1, 0),
+        (json!(null), json!(2), Some(marker.as_str()), 0, 0),
+        (json!(null), json!(0.5), Some(marker.as_str()), 0, 0),
+        (json!(2), json!(0), Some(marker.as_str()), 1, 1),
+        (json!(-1), json!(2), Some(marker.as_str()), 0, 0),
+        (
+            json!("0.99999999999999999"),
+            json!(0),
+            Some(marker.as_str()),
+            0,
+            0,
+        ),
+        (json!(0), json!(2), None, 0, 0),
+    ] {
+        let line = json!({"timestamp": iso(BASE * 1000), "transport": "tcp",
+            "retrans": canonical, "client_tcpi_delta_retrans": alias,
+            "_fla_source_fields_v1": source})
+        .to_string();
+        let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(
+            &compressed,
+            WINDOW,
+            BASE,
+            convert::MAX_DECOMPRESSED_BYTES,
+            &schema,
+        )
+        .unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let persisted = convert::write_parquet(&[&batch]).unwrap();
+        let batch = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(persisted))
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(batch.column_by_name("retrans").is_some());
+        assert!(batch.column_by_name("client_tcpi_delta_retrans").is_some());
+        for batches in [vec![&batch], vec![&batch, &known]] {
+            let minute = summary::write_summary(&batches, BASE).unwrap();
+            let hour = bundles::merge(&[&minute], BASE, Unit::Hour).unwrap();
+            let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+            for bytes in [&minute, &hour, &day] {
+                let rows = read(bytes);
+                let tcp = bundle(&rows, "transport")
+                    .into_iter()
+                    .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+                    .unwrap();
+                assert_eq!(tcp["requests"], batches.len());
+                assert_eq!(
+                    tcp["count"],
+                    samples + batches.len() - 1,
+                    "canonical={canonical}, alias={alias}"
+                );
+                assert_eq!(
+                    tcp["retrans_count"], retrans,
+                    "canonical={canonical}, alias={alias}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transport_cannot_recover_original_tokens_from_legacy_floating_counters() {
+    use arrow_array::{ArrayRef, Float64Array, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let marker = transport_source_marker();
+    let rounded = "0.99999999999999999".parse::<f64>().unwrap();
+    assert_eq!(rounded, 1.0);
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        (
+            "timestamp",
+            Arc::new(TimestampMillisecondArray::from(vec![BASE * 1000])),
+        ),
+        ("transport", Arc::new(StringArray::from(vec!["tcp"]))),
+        ("retrans", Arc::new(Float64Array::from(vec![rounded]))),
+        (
+            "_fla_source_fields_v1",
+            Arc::new(StringArray::from(vec![marker.as_str()])),
+        ),
+    ];
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let persisted = writer.into_inner().unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(persisted))
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let bytes = summary::write_summary(&[&batch], BASE).unwrap();
+    let rows = read(&bytes);
+    let tcp = bundle(&rows, "transport")
+        .into_iter()
+        .find(|row| row["field"] == "connection" && row["value"] == "tcp")
+        .unwrap();
+    assert_eq!(tcp["count"], 0);
+    assert_eq!(tcp["retrans_count"], 0);
+}
+
+#[test]
 fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
     use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
     use std::sync::Arc;

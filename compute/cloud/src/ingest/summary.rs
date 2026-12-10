@@ -1139,7 +1139,8 @@ impl<'a> Num<'a> {
         self.0.iter().find_map(|&(col, scale)| {
             let value = match col {
                 AnyNum::I(a) => a.is_valid(i).then(|| a.value(i) as f64),
-                AnyNum::F(a) => a.is_valid(i).then(|| a.value(i)),
+                // Legacy floats may already have rounded a fractional token to an integer.
+                AnyNum::F(_) => None,
                 AnyNum::S(a) => {
                     if a.is_null(i) {
                         return None;
@@ -1200,6 +1201,7 @@ struct NetCols<'a> {
     cwnd: Num<'a>,
     rttvar: Num<'a>,
     retrans: Num<'a>,
+    captured_retrans: Num<'a>,
     lat: Num<'a>,
     lon: Num<'a>,
     metro: Num<'a>,
@@ -1282,6 +1284,7 @@ impl<'a> NetCols<'a> {
                 batch,
                 &[("client_tcpi_delta_retrans", 1.0), ("retrans", 1.0)],
             ),
+            captured_retrans: Num::new(batch, &[("retrans", 1.0)]),
             lat: Num::new(batch, &[("lat", 1.0)]),
             lon: Num::new(batch, &[("lon", 1.0)]),
             metro: Num::new(batch, &[("metro", 1.0)]),
@@ -2740,7 +2743,7 @@ fn write_v3<'a>(
                 _ => "Unknown",
             };
             let retrans = (connection == "tcp" && retrans_captured)
-                .then(|| c.retrans.counter(i))
+                .then(|| c.captured_retrans.counter(i))
                 .flatten();
             by_connection
                 .entry(connection)

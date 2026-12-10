@@ -51,7 +51,7 @@ describe("Network Transport retransmission source coverage", () => {
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: markers.map((_, i) => new Date(i + 1)) },
         { name: "transport", type: "STRING", data: markers.map(() => "tcp") },
-        { name: "retrans", type: "DOUBLE", data: markers.map(() => 0) },
+        { name: "retrans", type: "INT64", data: markers.map(() => BigInt(0)) },
         { name: "_fla_source_fields_v1", type: "STRING", data: markers },
       ],
     }));
@@ -89,7 +89,7 @@ describe("Network Transport retransmission source coverage", () => {
         columnData: [
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
           { name: "transport", type: "STRING", data: ["tcp"] },
-          { name: "retrans", type: "DOUBLE", data: [0] },
+          { name: "retrans", type: "INT64", data: [BigInt(0)] },
           { name: "sample_prob", type: "DOUBLE", data: [probability] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
         ],
@@ -182,7 +182,7 @@ describe("Network Transport retransmission source coverage", () => {
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1), new Date(2)] },
           { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/3"] },
           { name: "transport", type: "STRING", data: ["tcp", "quic"] },
-          { name: "retrans", type: "DOUBLE", data: [2, null] },
+          { name: "retrans", type: "INT64", data: [BigInt(2), null] },
           { name: "sample_prob", type: "DOUBLE", data: [1, 1] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [withProbability, withProbability] },
         ],
@@ -217,7 +217,8 @@ describe("Network Transport retransmission source coverage", () => {
     const engine = new DuckDBAnalyticalEngine();
     try {
       await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS transport VARCHAR");
-      const type = typeof retrans === "string" ? "VARCHAR" : typeof retrans === "boolean" ? "BOOLEAN" : "DOUBLE";
+      const integer = typeof retrans === "number" && Number.isInteger(retrans);
+      const type = typeof retrans === "string" ? "VARCHAR" : typeof retrans === "boolean" ? "BOOLEAN" : integer ? "BIGINT" : "DOUBLE";
       await engine.executeSql(`ALTER TABLE requests ADD COLUMN IF NOT EXISTS retrans ${type}`);
       await engine.executeSql(`INSERT INTO requests
         (scoped_key, ts_ms, proto, transport, retrans, _fla_source_fields_v1)
@@ -228,12 +229,12 @@ describe("Network Transport retransmission source coverage", () => {
         await read(engine.readContext());
       })).toHaveProperty("transport.retrans_rate_pct", expected);
       const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
-      const kind = typeof retrans === "string" ? "STRING" : typeof retrans === "boolean" ? "BOOLEAN" : "DOUBLE";
+      const kind = typeof retrans === "string" ? "STRING" : typeof retrans === "boolean" ? "BOOLEAN" : integer ? "INT64" : "DOUBLE";
       await accumulator.add(parquetWriteBuffer({
         columnData: [
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
           { name: "transport", type: "STRING", data: [connection] },
-          { name: "retrans", type: kind, data: [retrans] },
+          { name: "retrans", type: kind, data: [integer ? BigInt(retrans) : retrans] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [captured] },
         ],
       }));
@@ -294,7 +295,7 @@ describe("Network Transport retransmission source coverage", () => {
       await accumulator.add(parquetWriteBuffer({
         columnData: [
           { name: "timestamp", type: "TIMESTAMP", data: [new Date(1)] },
-          { name: "retrans", type: "DOUBLE", data: [0] },
+          { name: "retrans", type: "INT64", data: [BigInt(0)] },
           { name: "transport", type: "STRING", data: ["tcp"] },
           { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
         ],

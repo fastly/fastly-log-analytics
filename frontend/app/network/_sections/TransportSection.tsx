@@ -15,6 +15,7 @@ import { formatCompactCount } from '@/lib/utils'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
 import { StatCard } from '@/components/ui/confirm-dialog'
 import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 
 const PROTOCOL_COLORS = ['bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-purple-500', 'bg-rose-500'] as const
 
@@ -28,6 +29,7 @@ export function TransportSection({ externalData, externalLoading }: {
   const transport = externalData ?? null
   const isLoading = Boolean(externalLoading)
   const missingFields = transport?.missing_fields ?? []
+  const cloudMode = isCloudMode()
 
   return (
     <div className="space-y-4 my-6">
@@ -62,8 +64,11 @@ export function TransportSection({ externalData, externalLoading }: {
           {
             title: 'TCP Retransmissions', icon: ArrowDownUp, loadingMessage: 'Calculating retransmission rate...',
             value: transport?.retrans_rate_pct != null ? <span className="font-mono">{transport.retrans_rate_pct.toFixed(2)}<span className="text-xs text-muted-foreground font-normal ml-0.5">%</span></span> : '—',
-            sub: 'Average packet retransmit rate', helpTitle: 'TCP Retransmission Rate',
-            helpContent: 'Percentage of TCP segments retransmitted due to network congestion or packet drop.',
+            sub: cloudMode ? 'TCP requests with retransmissions' : 'Requests with recorded retransmissions',
+            helpTitle: cloudMode ? 'TCP Request Retransmission Rate' : 'Recorded Request Retransmission Rate',
+            helpContent: cloudMode
+              ? 'Percentage of TCP requests with a positive retransmission delta; QUIC requests are excluded. Shown only for proven unsampled traffic with complete transport and counter coverage. Multiplexed connections cannot attribute retransmissions precisely to individual requests.'
+              : 'Requests with a positive recorded retransmission delta as a percentage of all requests in the selected sample, including requests with missing counters or unknown transport. This is not a TCP-segment retransmission percentage.',
           },
           {
             title: 'Packet Loss', icon: Wifi, loadingMessage: 'Evaluating packet loss...',

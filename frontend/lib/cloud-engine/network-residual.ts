@@ -181,7 +181,7 @@ function trimSamples(samples: RollupSample[]): RollupSample[] {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v4",
+  id: "network-residual-v5",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -302,7 +302,9 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const cwnd = toFiniteNumber(cwndCol[i]) ?? toFiniteNumber(clientCwndCol[i]);
           const rttvar = toFiniteNumber(rttvarCol[i]) ?? toFiniteNumber(clientRttvarCol[i]);
           const clientRttvar = toFiniteNumber(clientRttvarCol[i]);
-          const retransVal = counter(retransCol[i]) ?? counter(clientRetransCol[i]);
+          const canonicalRetrans = counter(retransCol[i]);
+          const retransVal = canonicalRetrans ?? counter(clientRetransCol[i]);
+          const capturedRetrans = kinds.get("retrans") === "f" ? null : canonicalRetrans;
           const retrans = retransVal !== null && retransVal > 0;
           if (unsampled) {
             const marker = sourceMarkers[i];
@@ -318,10 +320,10 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const connection = connectionCol[i] === "tcp" || connectionCol[i] === "quic" ? String(connectionCol[i]) : "Unknown";
           const connectionAgg = getOrCreateAgg(transportConnection, connection);
           connectionAgg.requests += 1;
-          if (connection === "tcp" && retransVal !== null
+          if (connection === "tcp" && capturedRetrans !== null
               && sourceFieldsFromMarker(sourceMarkers[i], RETRANS_SOURCE).has("retrans")) {
             connectionAgg.count += 1;
-            if (retransVal > 0) connectionAgg.retrans += 1;
+            if (capturedRetrans > 0) connectionAgg.retrans += 1;
           }
           const deliveryRate = toFiniteNumber(deliveryCol[i]) ?? toFiniteNumber(clientDeliveryCol[i]);
           const lat = toFiniteNumber(latCol[i]);
