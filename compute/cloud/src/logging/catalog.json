@@ -678,11 +678,11 @@
       "name": "retrans",
       "group": "G",
       "label": "TCP Retransmissions",
-      "description": "TCP retransmission delta since previous sample. Direct congestion signal.",
+      "description": "Retransmitted TCP packets since request start, measured at log time on the direct edge. Multiplexed request attribution is approximate.",
       "formatter": "number",
       "wire_slot": 40,
-      "vcl": "\"retrans\":%{if(req.http.x-fos-edge-data:retrans ~ \"^[0-9]+$\", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, \"\" + client.socket.tcpi_delta_retrans, \"null\"))}V",
-      "vcl_format": "\"retrans\":%{if(req.http.x-fos-edge-data:retrans ~ \"^[0-9]+$\", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, \"\" + client.socket.tcpi_delta_retrans, \"null\"))}V",
+      "vcl": "\"retrans\":%{if(fastly.ff.visits_this_service == 0, if(transport.type == \"tcp\" && client.socket.tcpi_delta_retrans >= 0, \"\" + client.socket.tcpi_delta_retrans, \"null\"), if(req.http.x-fos-edge-data:retrans ~ \"^[0-9]+$\", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, \"\" + client.socket.tcpi_delta_retrans, \"null\")))}V",
+      "vcl_format": "\"retrans\":%{if(fastly.ff.visits_this_service == 0, if(transport.type == \"tcp\" && client.socket.tcpi_delta_retrans >= 0, \"\" + client.socket.tcpi_delta_retrans, \"null\"), if(req.http.x-fos-edge-data:retrans ~ \"^[0-9]+$\", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, \"\" + client.socket.tcpi_delta_retrans, \"null\")))}V",
       "duckdb_type": "UTINYINT",
       "typical_bytes": 15,
       "required_by": [
@@ -2045,7 +2045,7 @@
       "id": "retrans",
       "group": "G",
       "label": "TCP Retransmissions",
-      "description": "TCP retransmission delta since previous sample. Direct congestion signal.",
+      "description": "Retransmitted TCP packets since request start, measured at log time on the direct edge. Multiplexed request attribution is approximate.",
       "duckdb_type": "UTINYINT",
       "typical_bytes": 15,
       "required_by": [

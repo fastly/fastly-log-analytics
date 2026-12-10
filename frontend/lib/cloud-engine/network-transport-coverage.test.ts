@@ -88,6 +88,41 @@ describe("Network Transport retransmission source coverage", () => {
     }
   });
 
+  it("keeps a sampled TCP/QUIC range unknown instead of treating QUIC null as zero", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql("ALTER TABLE requests ADD COLUMN IF NOT EXISTS sample_prob DOUBLE");
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, proto, retrans, sample_prob, _fla_source_fields_v1)
+        VALUES ('mixed', 1700000100000, 'HTTP/2', 0, 0.25, ?),
+               ('mixed', 1700000100001, 'HTTP/3', NULL, 0.25, ?)`, [captured, captured]);
+      const params = { engine, sections: ["transport"] };
+      const raw = await handleNetworkRequest("/api/network/bundle", params);
+      const chunked = await handleNetworkRequestChunked("/api/network/bundle", params, async (read) => {
+        await read(engine.readContext());
+      });
+      expect(raw).toHaveProperty("transport.total_requests", 2);
+      expect(raw).toHaveProperty("transport.retrans_rate_pct", null);
+      expect(chunked).toHaveProperty("transport.retrans_rate_pct", null);
+      const accumulator = NETWORK_RESIDUAL.accumulate(0, 300_000);
+      await accumulator.add(parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(1), new Date(2)] },
+          { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/3"] },
+          { name: "retrans", type: "DOUBLE", data: [0, null] },
+          { name: "sample_prob", type: "DOUBLE", data: [0.25, 0.25] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [captured, captured] },
+        ],
+      }));
+      const known = await summary(true);
+      expect(transportFromRollup({
+        ...known, rollup: mergeRollups([known.rollup, accumulator.finish()]),
+      })).toHaveProperty("retrans_rate_pct", null);
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("keeps unavailable summaries unknown, including mixed historical summary merges", async () => {
     const known = await summary(true);
     const legacy = await summary(false);

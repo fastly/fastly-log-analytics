@@ -22,9 +22,10 @@ fn transport_preserves_retransmission_sample_counts_including_zero() {
     use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
 
     let rows = [
-        json!({"timestamp": iso(BASE * 1000), "retrans": 0}),
-        json!({"timestamp": iso(BASE * 1000 + 1), "retrans": 2}),
-        json!({"timestamp": iso(BASE * 1000 + 2)}),
+        json!({"timestamp": iso(BASE * 1000), "proto": "HTTP/2", "retrans": 0, "sample_prob": 0.25}),
+        json!({"timestamp": iso(BASE * 1000 + 1), "proto": "HTTP/2", "retrans": 2, "sample_prob": 0.25}),
+        json!({"timestamp": iso(BASE * 1000 + 2), "proto": "HTTP/3", "retrans": null, "sample_prob": 0.25}),
+        json!({"timestamp": iso(BASE * 1000 + 3)}),
     ];
     let b = batch(&rows);
     let bytes = summary::write_summary(&[&b], BASE).unwrap();
@@ -34,17 +35,21 @@ fn transport_preserves_retransmission_sample_counts_including_zero() {
         .iter()
         .find(|row| row["field"] == "overall")
         .unwrap();
-    assert_eq!(overall["requests"], 3);
-    assert_eq!(overall["count"], 2);
-    assert_eq!(overall["retrans_count"], 1);
+    assert_eq!(overall["requests"], 13);
+    assert_eq!(overall["count"], 8);
+    assert_eq!(overall["retrans_count"], 4);
     let hour = bundles::merge(&[&bytes], BASE, Unit::Hour).unwrap();
     let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
     for bytes in [&hour, &day] {
         let out = read(bytes);
-        for row in bundle(&out, "transport") {
-            assert_eq!(row["count"], 2);
-            assert_eq!(row["retrans_count"], 1);
-        }
+        let transport = bundle(&out, "transport");
+        let overall = transport
+            .iter()
+            .find(|row| row["field"] == "overall")
+            .unwrap();
+        assert_eq!(overall["requests"], 13);
+        assert_eq!(overall["count"], 8);
+        assert_eq!(overall["retrans_count"], 4);
     }
 }
 
