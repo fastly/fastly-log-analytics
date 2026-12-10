@@ -9,10 +9,9 @@ import time
 from typing import Any
 
 from filelock import FileLock
-from pydantic_core import from_json
 
+from backend.core import json_compat, storage
 from backend.core import metadata as metadata_db
-from backend.core import storage
 from backend.core.duckdb import (
     _DEFAULT_SOURCE,
     INGEST_CHUNK_SIZE,
@@ -450,7 +449,7 @@ def _ingest_unlocked(  # fmt: skip
                                     continue
                                 repaired = _EMPTY_VALUE_RE.sub(":null", raw_line.strip())
                                 try:
-                                    if from_json(repaired, allow_inf_nan=False).get("timestamp"):
+                                    if json_compat.loads(repaired).get("timestamp"):
                                         repaired_by_fname.setdefault(fname, []).append(repaired)
                                         continue
                                     truly_corrupt.append((fname, raw_line, "missing_timestamp"))

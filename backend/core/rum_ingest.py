@@ -12,9 +12,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pyarrow as pa
-from pydantic_core import from_json
 
 from backend.celery_app import app
+from backend.core import json_compat
 from backend.core import metadata as metadata_db
 from backend.core.duckdb import escape_sql_literal, get_source_for_service
 from backend.core.faro_versions import DEFAULT_FARO_VERSION  # noqa: F401
@@ -328,9 +328,9 @@ def _parse_rum_line(log_data: dict, service_id: str) -> tuple[list[dict], list[d
     extracted_metrics: list[dict] = []
     if raw_body:
         try:
-            payload = from_json(raw_body, allow_inf_nan=False)
+            payload = json_compat.loads(raw_body)
             if isinstance(payload, str):
-                payload = from_json(payload, allow_inf_nan=False)
+                payload = json_compat.loads(payload)
             if isinstance(payload, dict):
                 extracted_metrics = extract_metrics_from_faro_payload(payload, log_data)
         except Exception:
@@ -445,7 +445,7 @@ def _parse_rum_beacon_file(local_path: str, service_id: str) -> tuple[list[dict]
             if not stripped_bytes:
                 continue
             try:
-                log_data = from_json(stripped_bytes, allow_inf_nan=False)
+                log_data = json_compat.loads(stripped_bytes)
             except ValueError:
                 stripped = stripped_bytes.decode("utf-8", errors="replace")
                 corrupt_lines.append((stripped, "invalid_json"))
