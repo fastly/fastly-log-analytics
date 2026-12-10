@@ -988,6 +988,22 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     }
   });
 
+  it.each([
+    [["ip", "ja3"], true],
+    [["ip", "ja4"], true],
+    [["ip"], false],
+  ])("honors alternative enabled inputs in summary-backed availability", async (fields, available) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T1 });
+    try {
+      const src = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(fixtureFiles("window"))]);
+      const rolled = await insightsFromRollup({ ...body, enabled_log_fields: fields }, [], src, signal);
+      expect(rolled).not.toBeNull();
+      expect(rolled!.insights.some((card) => card.id === "botnet_grouping")).toBe(available);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("defers detectors whose legacy summaries lack source provenance", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: T1 });
     try {

@@ -1388,7 +1388,8 @@ export function rawDetectorsRuledOut(
 }
 
 const ROLLUP_INSIGHT_COLUMNS = new Set([
-  ...INSIGHT_DEFINITIONS.filter((d) => CLOUD_INSIGHT_DETECTORS.has(d.id)).flatMap((d) => d.required_fields),
+  ...INSIGHT_DEFINITIONS.filter((d) => CLOUD_INSIGHT_DETECTORS.has(d.id))
+    .flatMap((d) => [...d.required_fields, ...d.required_any_fields ?? []]),
 ]);
 
 const HOUR_MS = 3_600_000;
