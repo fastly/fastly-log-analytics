@@ -117,40 +117,58 @@ An extension should describe, as applicable:
 - **Identity and meaning:** stable identity, owner, version, scope, type, unit,
   event time, null/invalid behavior, sensitivity and relationships to other
   objects. Metric definitions identify the population, filters, aggregation,
-  sampling weights and whether the result is exact or approximate.
+  sampling weights and whether the result is exact or approximate. Version
+  semantic changes so retained history is not silently combined under a new
+  meaning; declare compatible historical versions or require migration,
+  recomputation from available inputs, or an explicit unavailable result.
 - **Inputs and outputs:** required and optional sources, events, fields,
   dimensions and capabilities; produced data or effects; ordering and
   dependencies; schema and compatibility requirements. A widget or detection
   declares what it needs rather than assuming a field exists everywhere.
+- **Aggregation recipes:** declare grain, grouping dimensions, bucket
+  boundaries and timezone, eligible filters and time ranges, and how partial
+  buckets are handled. Store or derive mergeable state suitable for the
+  measure: for example, merge a ratio's numerator and denominator rather than
+  averaging ratios. Declare sketch algorithm, parameters, version and error or
+  truncation semantics; do not merge incompatible states or represent an
+  estimate as exact.
 - **Processing actions:** ingest, validate, transform, enrich, compact,
   aggregate, serve, evaluate and notify are distinct actions. Each declares
   its input/output semantics, execution scope, resource and cardinality
   bounds, failure behavior, observability and permissions. Mutating actions
   need explicit authorization, safe retries or idempotency, and a defined
-  publication boundary; compaction must not silently change event meaning or
-  double-count sources.
+  publication boundary. Define source identity and visibility across retries,
+  replacements and late arrivals; ensure readers do not count both originals
+  and their compacted replacements or mix overlapping published generations.
 - **Coverage and history:** identify the service/source, event-time interval,
-  field and schema versions, sampling, freshness and completeness of the
-  available inputs and derived results. Distinguish complete, partial,
-  unavailable and unknown coverage from a valid zero. Late data, invalid
-  records, retention, retries, schema changes and unfinished backfills can
-  affect coverage. Surface gaps and approximation to consumers; use a
-  semantically valid bounded fallback when available, otherwise report
+  input identities and versions, field, schema, transform and metric versions,
+  sampling, freshness and completeness of the available inputs and derived
+  results. Preserve this provenance through processing and serving. Distinguish
+  complete, partial, unavailable and unknown coverage from a valid zero. Late
+  data, invalid records, retention, retries, schema changes and unfinished
+  backfills can affect coverage. Surface gaps and approximation to consumers;
+  use a semantically valid bounded fallback when available, otherwise report
   unsupported or unavailable rather than a misleading answer.
 - **Lifecycle and safety:** define validation, provenance, migration,
   deprecation, retention and, where feasible, replay/backfill from retained
   inputs. Historical recovery cannot recreate values never captured or already
   expired. Enforce service isolation, least privilege and sensitive-field
   handling at every read and action, including exports, caches and derived
-  results. Bound work and reject unsafe expressions or unbounded operations;
-  never expose credentials in outputs or diagnostics.
+  results; scope or invalidate caches when authorization changes. Aggregates
+  can reveal sensitive information even without raw fields. Define deletion
+  propagation and the limits of removing individual contributions from
+  non-invertible aggregates, sketches, backups and already exported data;
+  do not promise deletion where it cannot be verified. Bound work and reject
+  unsafe expressions or unbounded operations; never expose credentials in
+  outputs or diagnostics.
 - **Both editions:** state which actions and query shapes each edition
   supports, their limits, and any differences in exactness, freshness or
   history. Equivalent supported requests should have equivalent semantics;
   unsupported combinations must be explicit, not silently approximated.
-  Verify with shared behavioral fixtures and edition-specific tests for
-  missing fields, partial windows, sampling, retries, authorization and
-  resource limits.
+  Verify with shared fixtures that compare exact results exactly and
+  approximate results against their declared error or bounds, plus
+  edition-specific tests for missing fields, partial windows, sampling,
+  retries, late arrivals, authorization and resource limits.
 
 Enabling a log field makes future capture possible; it does not prove that the
 producer emitted usable values, establish past coverage, or create every
