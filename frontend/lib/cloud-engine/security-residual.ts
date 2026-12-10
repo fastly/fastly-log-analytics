@@ -144,6 +144,7 @@ function createHourAcc(): HourAcc {
       ipSketches: new Map(),
       hasFieldIpTotals: true,
       ipTotals: new Map(),
+      ipCoverage: new Map(),
       groups: new Set(["header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
       groupsCut: new Set(),
       bandwidth: 0,
@@ -286,6 +287,7 @@ export async function readSecurityResidual(
               addIpSketch(s, spec.field, val, ip);
             }
             s.ipTotals?.set(spec.field, (s.ipTotals.get(spec.field) ?? 0) + addIp);
+            s.ipCoverage.set(spec.field, true);
           }
         }
       }

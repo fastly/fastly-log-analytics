@@ -137,6 +137,7 @@ const headerBin = (b: number) =>
 type SummaryOptions = {
   stepMs?: number;
   topK?: number;
+  ipTopK?: number;
   customFields?: string[];
   binsCut?: boolean;
 };
@@ -147,7 +148,7 @@ type SummaryOptions = {
  * `all_fields` and the `tls_ciphers_sha` IP sketches.
  */
 function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer {
-  const { stepMs = 300_000, topK = Infinity, customFields = [], binsCut = false } = options;
+  const { stepMs = 300_000, topK = Infinity, ipTopK = Infinity, customFields = [], binsCut = false } = options;
   const live = rows.filter((r) => r.ts !== null);
   type Out = [string, number, string | null, string | null, boolean | null, number | null, number | null, Uint8Array | null];
   const out: Out[] = [["overview", T0, null, null, null, null, live.length, null]];
@@ -184,13 +185,13 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
   for (const [field, get] of fields) {
     const counts = new Map<string, number>();
     const sketches = new Map<string, Hll>();
-    let ipTotal = 0;
+    const ipCounts = new Map<string, number>();
     for (const r of live) {
       const value = get(r);
       if (value === null) continue;
       add(counts, value);
       if ((field === "tls_ciphers_sha" || field === "tls_cipher") && r.ip !== null) {
-        ipTotal++;
+        add(ipCounts, value);
         const hll = sketches.get(value) ?? new Hll();
         hll.add(r.ip);
         sketches.set(value, hll);
@@ -199,10 +200,14 @@ function summaryParquet(rows: Row[], options: SummaryOptions = {}): ArrayBuffer 
     const kept = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, topK);
     out.push(["field_totals", T0, field, null, kept.length < counts.size, [...counts.values()].reduce((s, n) => s + n, 0), null, null]);
     if (field === "tls_ciphers_sha" || field === "tls_cipher") {
-      out.push(["field_ip_totals", T0, field, null, false, ipTotal, null, null]);
+      const ipTotal = kept.slice(0, ipTopK).reduce((sum, [value]) => sum + (ipCounts.get(value) ?? 0), 0);
+      out.push(["field_ip_totals", T0, field, null, kept.length > ipTopK, ipTotal, null, null]);
     }
     for (const [value, n] of kept) out.push(["all_fields", T0, field, value, null, n, null, null]);
-    for (const [value, hll] of sketches) out.push(["all_fields_ip", T0, field, value, null, null, null, hll.toBytes()]);
+    for (const [value] of kept.slice(0, ipTopK)) {
+      const hll = sketches.get(value);
+      if (hll) out.push(["all_fields_ip", T0, field, value, null, null, null, hll.toBytes()]);
+    }
   }
   for (const field of customFields) out.push(["field_totals", T0, field, null, false, live.length, null, null]);
   return parquetWriteBuffer({
@@ -288,6 +293,71 @@ describe("security rollup vs raw DuckDB over the same rows", () => {
   beforeAll(async () => {
     want = await rawAnswer(SYNTH, RUST_RAW, [...SECTIONS], 3600);
   }, 60_000);
+
+  it("refuses a globally leading fingerprint whose per-window IP sketches were capped", async () => {
+    const target = "f".repeat(64);
+    const parts = [0, 1].map((part) => {
+      const makeRow = (tls: string, i: number): Row => ({
+        ts: T0 + part * HOUR + i,
+        ip: `192.0.${part}.${i % 250 + 1}`,
+        tls,
+        cipher: null,
+        hdr: null,
+        conn: null,
+        v6: null,
+        ptype: null,
+        waf: null,
+      });
+      return [
+        ...Array.from({ length: 500 }, (_, i) =>
+          Array.from({ length: 3 }, (_, j) =>
+            makeRow((part * 500 + i).toString(16).padStart(64, "0"), i * 3 + j)),
+        ).flat(),
+        makeRow(target, 1500),
+        makeRow(target, 1501),
+      ];
+    });
+    const files = RUST_RAW.slice(0, 2);
+    const raw = Object.fromEntries(files.map((file, i) => [file.key, rawParquet(parts[i])]));
+    const answer = await rawAnswer(raw, files, ["tls_fingerprints"]);
+    expect(answer.tls_fingerprints![0]).toEqual({
+      fingerprint: target, request_count: 4, ip_count: 4,
+    });
+    const summaries = await Promise.all(parts.map(async (rows, i) => ({
+      key: RUST_WINDOWS[i].key,
+      summary: (await decodeSecuritySummary(summaryParquet(rows, { ipTopK: 500 })))!,
+    })));
+    expect(summaries.every(({ summary }) =>
+      summary.fields.get("tls_ciphers_sha")!.has(target) &&
+      !summary.ipSketches.get("tls_ciphers_sha")!.has(target),
+    )).toBe(true);
+    expect(await securityAggregatesFromRollup(
+      { files: summaries, dataFromMs: T0, dataThroughMs: T1 },
+      body({ sections: ["tls_fingerprints"] }),
+    )).toBeNull();
+  });
+
+  it("distinguishes known zero IPs from legacy summaries without sketch coverage", async () => {
+    const rows: Row[] = [{
+      ts: T0, ip: null, tls: "fingerprint-without-ip", cipher: "TLS_AES_128_GCM_SHA256",
+      hdr: null, conn: null, v6: null, ptype: null, waf: null,
+    }];
+    const complete = summaryParquet(rows);
+    const answer = async (data: ArrayBuffer) => securityAggregatesFromRollup({
+      files: [{ key: RUST_WINDOWS[0].key, summary: (await decodeSecuritySummary(data))! }],
+      dataFromMs: T0, dataThroughMs: T1,
+    }, body({ sections: ["tls_fingerprints", "tls_ciphers"] }));
+    expect(await answer(complete)).toMatchObject({
+      tls_fingerprints: [{ fingerprint: "fingerprint-without-ip", request_count: 1, ip_count: 0 }],
+      tls_ciphers: [{ cipher: "TLS_AES_128_GCM_SHA256", request_count: 1, ip_count: 0, share_pct: 100 }],
+    });
+    const legacy = await editSummaryRows(complete, (entries) =>
+      entries.map((row) => row.bundle === "field_ip_totals" ? { ...row, truncated: null } : row),
+    );
+    expect(await answer(legacy)).toBeNull();
+    const empty = summaryParquet(rows.map((row) => ({ ...row, tls: null, cipher: null })));
+    expect(await answer(empty)).toMatchObject({ tls_fingerprints: [], tls_ciphers: [] });
+  });
 
   it("covers every section with data, so a parity check can fail", () => {
     expect(want.tls_fingerprints).toHaveLength(20);

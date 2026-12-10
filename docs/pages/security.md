@@ -76,6 +76,7 @@ Cloud falls back to the raw scan when any of these holds:
 - A summary file is missing or incomplete, or predates the rows a section needs.
 - `client_ip` or `proxy_type` is a custom field (`client_ip` also sends the row sections raw), or `waf_logged_rules`, `waf_blocked_rules` or `is_bot` is (threat intel).
 - The empty value is missing from a truncated `tls_ciphers_sha` list.
+- A requested dimension's IP-sketch list was cut to its top K, or its summaries lack explicit sketch-coverage provenance. Cloud uses the existing bounded raw/chunked scan rather than displaying a missing sketch as zero unique IPs. Complete summaries still report zero when the requests genuinely have no IP.
 - A connection count isn't an integer.
 - IPv6 is requested and a file spans more than one UTC hour (or only day bundles cover the range).
 

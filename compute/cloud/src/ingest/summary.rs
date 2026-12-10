@@ -4594,6 +4594,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Count, V::I(ip_total)),
+                (C::Truncated, V::B(ranked.len() > IP_TOP_K)),
             ]);
         }
         for (value, agg) in ranked.iter_mut().take(IP_TOP_K) {

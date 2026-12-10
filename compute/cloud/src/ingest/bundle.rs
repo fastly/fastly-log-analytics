@@ -356,8 +356,8 @@ fn unreadable(error: &str) -> bool {
     matches!(error, "cdn_body_too_large" | "get_body_too_large")
 }
 
-/// Bump when [`Acc::encode_partial`] changes outside the group layout [`Fold::layout`] spells out.
-const PARTIAL_VERSION: u32 = 4;
+/// Bump when the encoded state or its semantics change outside [`Fold::layout`]'s group layout.
+const PARTIAL_VERSION: u32 = 5;
 
 /// The fingerprint a `partial=` name carries: its windows' and the fold's state layout, so a
 /// partial written by a build with another layout is never a candidate. Its decode reads
@@ -1682,7 +1682,8 @@ struct Acc {
     overview: BTreeMap<i64, (Vec<Cell>, Hll, bool)>,
     minutes: BTreeMap<i64, Vec<Cell>>,
     fields: BTreeMap<String, FieldAcc>,
-    /// Folded source counts for `field_ip_totals`, gating `all_fields_ip` on newly sketched fields.
+    /// Sources with explicit uncut IP coverage. Pruning resets the count so later folds cannot
+    /// certify sketches that have already lost contributions.
     field_ip_sources: BTreeMap<String, u64>,
     sessions: HashMap<SessionKey, Vec<Cell>>,
     /// Per [`GROUPS`] entry, per field.
@@ -1791,7 +1792,7 @@ impl Acc {
             .build()
             .map_err(|_| "summary_unreadable".to_string())?;
         let mut seen = BTreeSet::new();
-        let mut seen_field_ips = BTreeSet::new();
+        let mut seen_field_ips = BTreeMap::new();
         let mut seen_groups = BTreeSet::new();
         let mut seen_pivots = BTreeSet::new();
         let mut saw_overview = false;
@@ -1816,9 +1817,14 @@ impl Acc {
                     }
                     "field_ip_totals" => {
                         let f = cols.s(C::FieldName, i).unwrap_or_default();
-                        if !seen_field_ips.contains(f) {
-                            seen_field_ips.insert(f.to_owned());
-                        }
+                        let complete = matches!(
+                            cols.0[C::Truncated as usize],
+                            TypedCol::Bool(a) if a.is_valid(i) && !a.value(i)
+                        );
+                        seen_field_ips
+                            .entry(f.to_owned())
+                            .and_modify(|held| *held &= complete)
+                            .or_insert(complete);
                     }
                     "pivot_totals" => {
                         if let Some(p) = cols.s(C::Pivot, i) {
@@ -1845,9 +1851,11 @@ impl Acc {
             let acc = self.fields.entry(field).or_default();
             acc.sources = acc.sources.saturating_add(weight);
         }
-        for field in seen_field_ips {
+        for (field, complete) in seen_field_ips {
             let entry = self.field_ip_sources.entry(field).or_insert(0);
-            *entry = entry.saturating_add(weight);
+            if complete {
+                *entry = entry.saturating_add(weight);
+            }
         }
         for (g, field) in seen_groups {
             let acc = self.group_acc(g, &field);
@@ -2090,9 +2098,12 @@ impl Acc {
     /// The cut applied after every fold, so the state depends only on the sources and their
     /// order, never on where an execution stopped.
     fn prune(&mut self) {
-        for acc in self.fields.values_mut() {
+        for (field, acc) in &mut self.fields {
             if retain_top(&mut acc.values, summary::TOP_K, |v| v.count) {
                 acc.truncated = true;
+                if let Some(sources) = self.field_ip_sources.get_mut(field) {
+                    *sources = 0;
+                }
             }
             if acc.values.len() > summary::IP_TOP_K {
                 let mut sketched: Vec<(&String, &mut FieldVal)> = acc
@@ -2101,6 +2112,9 @@ impl Acc {
                     .filter(|(_, v)| v.sketch.is_some())
                     .collect();
                 if sketched.len() > summary::IP_TOP_K {
+                    if let Some(sources) = self.field_ip_sources.get_mut(field) {
+                        *sources = 0;
+                    }
                     sketched.select_nth_unstable_by(summary::IP_TOP_K - 1, |a, b| {
                         b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0))
                     });
@@ -3081,6 +3095,7 @@ impl Acc {
                     (C::Bucket, V::I(bucket)),
                     (C::FieldName, V::S(&field)),
                     (C::Count, V::I(ip_total)),
+                    (C::Truncated, V::B(truncated || ranked.len() > sketched)),
                 ]);
                 flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
             }
@@ -6096,9 +6111,17 @@ mod tests {
         assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1"));
         let partial = acc.encode_partial();
         let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
+        let source_group = group_index("ins_source").unwrap();
+        let mut day = Acc::new(Unit::Day);
+        day.fold(bundle.clone(), 1).unwrap();
+        assert!(day.groups[source_group].contains_key("!c_type_mix:exact_v1"));
+        let day_bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+        let mut compacted = Acc::new(Unit::Day);
+        compacted.fold(day_bundle, 1).unwrap();
+        assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "d5e7d33ad5de21659b32ebd7677db1b2c2c6f42e00777dcfa384b0479288ea98"
+            "7604404ac52c62f1cea12d291ee2c36f46e8bd45ce8141ce667ee09c09d47ba0"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
@@ -7032,6 +7055,73 @@ mod tests {
                 .as_deref(),
             Some("partial_unreadable")
         );
+    }
+
+    #[test]
+    fn legacy_field_ip_source_counts_do_not_match_the_current_partial_fingerprint() {
+        let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+        let legacy_layout =
+            Acc::layout().replacen(&format!("request:v{PARTIAL_VERSION}"), "request:v4", 1);
+        assert_ne!(
+            partial_fp(&legacy_layout, names),
+            partial_fingerprint(names)
+        );
+    }
+
+    #[test]
+    fn field_ip_coverage_survives_sketch_caps_and_partial_resume() {
+        let start = 1_800_000_000;
+        let window = |offset: usize, n: usize| {
+            let plain: String = (offset..offset + n)
+                .map(|i| {
+                    format!(
+                        "{{\"timestamp\":\"2027-01-15T08:00:01Z\",\"ip\":\"192.0.2.1\",\"tls_ciphers_sha\":\"{i:064x}\"}}\n"
+                    )
+                })
+                .collect();
+            let compressed = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+            let rows = convert::convert_object(&compressed, 300, start).unwrap();
+            let batch = rows.windows.into_values().next().unwrap();
+            summary::write_summary(&[&batch], start).unwrap()
+        };
+        let coverage = |bytes: Vec<u8>| {
+            let mut found = None;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let cols = Cols::new(&batch);
+                for i in 0..batch.num_rows() {
+                    if cols.s(C::Bundle, i) == Some("field_ip_totals")
+                        && cols.s(C::FieldName, i) == Some("tls_ciphers_sha")
+                    {
+                        found = match cols.0[C::Truncated as usize] {
+                            TypedCol::Bool(a) if a.is_valid(i) => Some(a.value(i)),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            found
+        };
+        assert_eq!(coverage(window(0, summary::IP_TOP_K + 1)), Some(true));
+        let first = window(0, 300);
+        assert_eq!(coverage(first.clone()), Some(false));
+        let mut hour = Acc::new(Unit::Hour);
+        hour.fold(first, 1).unwrap();
+        hour.prune();
+        hour.fold(window(300, 300), 1).unwrap();
+        hour.prune();
+        let packed = hour.encode_packed_owned(1_000_000).unwrap();
+        let resumed = Acc::decode_packed_partial(&packed, Unit::Hour).unwrap();
+        let hour = resumed.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert_ne!(coverage(hour.clone()), Some(false));
+        let mut day = Acc::new(Unit::Day);
+        day.fold(hour, 1).unwrap();
+        let day = day.write(start, Some(Unit::Day), "day").unwrap();
+        assert_ne!(coverage(day), Some(false));
     }
 
     #[test]

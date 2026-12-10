@@ -183,6 +183,7 @@ export type RollupBreakdownSummary = {
   ipSketches: Map<string, Map<string, Hll>>;
   hasFieldIpTotals?: boolean;
   ipTotals?: Map<string, number>;
+  ipCoverage?: Map<string, boolean>;
 };
 
 export function dimensionBreakdownFromRollup<TSection extends string, TRow>(
@@ -218,13 +219,12 @@ export function dimensionBreakdownFromRollup<TSection extends string, TRow>(
 
   if (
     spec.includeUniqIp &&
-    spec.field !== "tls_ciphers_sha" &&
     top.length > 0 &&
     files.some(
       ({ summary }) =>
         (summary.totals.get(spec.field)?.count ?? 0) > 0 &&
         (summary.fields.get(spec.field)?.size ?? 0) > 0 &&
-        !summary.ipTotals?.has(spec.field),
+        summary.ipCoverage?.get(spec.field) !== true,
     )
   ) {
     return null;

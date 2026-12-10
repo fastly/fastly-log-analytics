@@ -203,6 +203,8 @@ export type SecuritySummary = {
   hasFieldIpTotals: boolean;
   /** `field_ip_totals`: IP-attributed row count per sketched field. */
   ipTotals: Map<string, number>;
+  /** Explicitly complete per-value IP coverage, independent of missing-IP rows. */
+  ipCoverage: Map<string, boolean>;
   /** `${group}/${field}` of every `dim_totals` row, and of those cut to their top K. */
   groups: Set<string>;
   groupsCut: Set<string>;
@@ -251,7 +253,7 @@ export async function decodeSecuritySummary(
     ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
   const out: SecuritySummary = {
     requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
-    ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), groups: new Set(), groupsCut: new Set(),
+    ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), ipCoverage: new Map(), groups: new Set(), groupsCut: new Set(),
     bandwidth: 0, headerIp: new Map(), botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
   };
   const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
@@ -337,6 +339,7 @@ export async function decodeSecuritySummary(
       case "field_ip_totals":
         out.hasFieldIpTotals = true;
         out.ipTotals.set(name, (out.ipTotals.get(name) ?? 0) + num(count[i]));
+        out.ipCoverage.set(name, (out.ipCoverage.get(name) ?? true) && truncated[i] === false);
         break;
       case "all_fields": {
         if (!FIELDS.has(name)) break;
