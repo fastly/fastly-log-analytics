@@ -47,8 +47,9 @@ summaries; they do not implement a custom aggregate.
 For a logged dashboard card supported only by Cloud, set
 `cloud_card_category` and `dashboard_cloud_only=True` on the field. The
 generated UI metadata registers the card for Cloud without exposing it in
-High-Scale. This declaration does not implement collection, query support or
-historical coverage.
+High-Scale. This controls the card, not the underlying field: it does not hide
+that field from the High-Scale catalog or filter picker, or implement
+collection, query support or historical coverage.
 
 Define an Insight's field requirements in `catalog_data/catalogs.json`. For a
 Cloud Insight backed by specialized summary groups, declare its `cloud_rollup`

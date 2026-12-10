@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
-import { render, renderHook, screen } from '@testing-library/react'
+import { act, render, renderHook, screen } from '@testing-library/react'
+import { useSyncExternalStore } from 'react'
+import { hydrateRoot } from 'react-dom/client'
+import { renderToString } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
@@ -28,7 +31,7 @@ vi.mock('@/lib/generated/catalogMeta.generated', async (importOriginal) => {
 vi.mock('@/hooks/useBootstrap', () => ({
   useBootstrap: () => ({ data: state.bootstrap }),
   useLogFieldsCatalog: () => ({ data: { fields: state.fields } }),
-  useMounted: () => true,
+  useMounted: () => useSyncExternalStore(() => () => {}, () => true, () => false),
 }))
 
 vi.mock('@/lib/cloud-engine/mode', () => ({
@@ -84,5 +87,44 @@ describe('edition-specific dashboard cards', () => {
     const section = screen.getByText('Request').closest('section')
     expect(section?.querySelectorAll('[data-empty-placeholder]')).toHaveLength(11)
     expect(section?.textContent).toContain('11')
+  })
+
+  it('renders a Cloud-only card on the server when bootstrap declares Cloud', () => {
+    state.bootstrap = {
+      capabilities: { edition: 'cloud' },
+      active_log_field_ids: ['status', 'extension_cloud_card'],
+    }
+    state.cloudMode = false
+    function Cards() {
+      return <div>{useDashboardCards().map(card => card.id).join(',')}</div>
+    }
+    expect(renderToString(<Cards />)).toContain('status,extension_cloud_card')
+  })
+
+  it('hydrates when the legacy runtime-mode fallback differs on server and client', async () => {
+    state.bootstrap = { active_log_field_ids: ['status', 'extension_cloud_card'] }
+    state.cloudMode = false
+    function Cards() {
+      return <div>{useDashboardCards().map(card => card.id).join(',')}</div>
+    }
+
+    const markup = renderToString(<Cards />)
+    expect(markup).toContain('status')
+    expect(markup).not.toContain('extension_cloud_card')
+    const container = document.createElement('div')
+    container.innerHTML = markup
+    state.cloudMode = true
+    const errors: unknown[] = []
+    let root: ReturnType<typeof hydrateRoot> | undefined
+    try {
+      await act(async () => {
+        root = hydrateRoot(container, <Cards />, { onRecoverableError: error => errors.push(error) })
+      })
+      expect(errors).toEqual([])
+      expect(container.textContent).toBe('status,extension_cloud_card')
+    } finally {
+      await act(async () => root?.unmount())
+      state.cloudMode = false
+    }
   })
 })

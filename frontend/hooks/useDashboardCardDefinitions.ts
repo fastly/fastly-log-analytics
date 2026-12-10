@@ -93,6 +93,7 @@ function isDashboardHiddenCustomField(id: string): boolean {
 export function useDashboardCards(): DashboardCard[] {
   const { data: bootstrap } = useBootstrap()
   const { data: catalog } = useLogFieldsCatalog()
+  const mounted = useMounted()
   const rawActiveIds = (bootstrap as { active_log_field_ids?: unknown } | undefined)?.active_log_field_ids
   const activeFieldsReady = Array.isArray(rawActiveIds)
   const activeFieldSet = useMemo(
@@ -109,7 +110,7 @@ export function useDashboardCards(): DashboardCard[] {
 
     const runtimeMode = (bootstrap as { runtime_mode?: string }).runtime_mode
     const edition = bootstrap.capabilities?.edition ?? runtimeMode
-    const cloud = edition === 'cloud' || (edition !== 'high_scale' && isCloudMode())
+    const cloud = edition === 'cloud' || (edition !== 'high_scale' && mounted && isCloudMode())
     const activity = {
       activeFieldsReady,
       isFieldActive,
@@ -155,7 +156,7 @@ export function useDashboardCards(): DashboardCard[] {
       seen.add(c.id)
       return true
     })
-  }, [catalog, bootstrap, activeFieldsReady, isFieldActive])
+  }, [catalog, bootstrap, activeFieldsReady, isFieldActive, mounted])
 }
 
 export function usePlotlyRangeZoom(

@@ -14,6 +14,7 @@ import { describe, expect, it, test, vi, beforeAll, beforeEach, afterEach } from
 import DashboardPageClient from '@/app/dashboard/_sections/DashboardPageClient'
 import { buildChartLayout } from '@/app/dashboard/_sections/DashboardCore'
 import { CardGrid } from '@/app/dashboard/_sections/DashboardWidgets'
+import { CLOUD_ONLY_CARD_IDS } from '@/hooks/useDashboardCardDefinitions'
 import AssetsClient, { AssetsReportContent } from '@/app/assets-shield/_sections/AssetsClient'
 import NetworkPage from '@/app/network/page'
 import QueryPage from '@/app/query/page'
@@ -407,6 +408,54 @@ describe('Dashboard page & chart helpers', () => {
       expect(mockPost.mock.calls.filter(([url]) => url === '/api/dashboard/bundle')
         .every(([, options]) => options.body.fields !== undefined)).toBe(true)
     } finally {
+      localStorage.removeItem('dashboard_cards')
+    }
+  })
+
+  test.each([
+    { edition: 'high_scale', initial: [], expected: ['status'], hasCountry: false },
+    { edition: 'cloud', initial: ['country'], expected: ['country', 'status'], hasCountry: true },
+  ])('keeps Cloud-only cards out of $edition pickers and dashboard requests', async ({ edition, initial, expected, hasCountry }) => {
+    mockIsDataReady = true
+    useFilterStore.setState({
+      compareMode: true, compareStartTime: '2025-12-31T23:00:00Z', compareEndTime: '2026-01-01T00:00:00Z',
+    })
+    localStorage.setItem('dashboard_cards', JSON.stringify(['country']))
+    const wasCloudOnly = CLOUD_ONLY_CARD_IDS.has('country')
+    CLOUD_ONLY_CARD_IDS.add('country')
+    mockGet.mockImplementation(async (url: string) => getOk(url.includes('/api/log-fields/catalog')
+      ? { fields: [{ id: 'status', label: 'HTTP Status' }, { id: 'country', label: 'Country' }], groups: [], presets: {} }
+      : {
+          active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }],
+          active_log_field_ids: ['status', 'country'], capabilities: { edition },
+          custom_dashboard_cards: [{ id: 'country', label: 'Stale Country' }],
+        }))
+    mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [] }, data: {}, time_series: [] }))
+    const NuqsWrapper = withNuqsTestingAdapter()
+    try {
+      renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
+      const requestedFields = (endpoint: string) => mockPost.mock.calls
+        .filter(([url]) => url === endpoint).map(([, options]) => options.body.fields)
+      await waitFor(() => {
+        expect(requestedFields('/api/dashboard/bundle')).toContainEqual(initial)
+        expect(requestedFields('/api/dashboard/aggregates')).toContainEqual(initial)
+      })
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: /toggle visible dashboard cards/ }))
+      expect(Boolean(screen.queryByRole('checkbox', { name: 'Country' }))).toBe(hasCountry)
+      expect(screen.queryByRole('checkbox', { name: 'Stale Country' })).not.toBeInTheDocument()
+      expect(requestedFields('/api/dashboard/bundle').every(fields => !fields.includes('country'))).toBe(!hasCountry)
+      expect(requestedFields('/api/dashboard/aggregates').every(fields => !fields.includes('country'))).toBe(!hasCountry)
+      mockPost.mockClear()
+      await user.click(screen.getByRole('button', { name: 'Show all' }))
+      await waitFor(() => {
+        expect(requestedFields('/api/dashboard/bundle')).toContainEqual(expected)
+        expect(requestedFields('/api/dashboard/aggregates')).toContainEqual(expected)
+      })
+      expect(requestedFields('/api/dashboard/bundle').every(fields => !fields.includes('country'))).toBe(!hasCountry)
+      expect(requestedFields('/api/dashboard/aggregates').every(fields => !fields.includes('country'))).toBe(!hasCountry)
+    } finally {
+      if (!wasCloudOnly) CLOUD_ONLY_CARD_IDS.delete('country')
       localStorage.removeItem('dashboard_cards')
     }
   })
