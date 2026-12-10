@@ -2598,7 +2598,7 @@ const defaultCtx = {
     const noHits = { url: "/d", ttl_w_cnt: 10, ttl_w_avg_ttl: 61, ttl_w_avg_hits: 2, ttl_w_avg_age: 10 };
     const env = await handleInsights(req, { ...defaultCtx, urlAggregateRows: [trigger, noSample, noFloor, noHits] });
     const items = env.insights.find((c) => c.id === "cache_ttl_mismatch")?.items ?? [];
-    expect(items).toMatchObject([{ label: "/a", current_val: 61 }]);
+    expect(items).toMatchObject([{ label: "/a", current_val: 1, baseline_val: null, unit: "avg hits" }]);
   });
 
   it("origin_retries", async () => {

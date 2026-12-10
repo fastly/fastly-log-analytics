@@ -234,6 +234,53 @@ describe("local Parquet insight scans", () => {
     expect(result.estimates?.lower_bound).toContain("origin_retries");
   });
 
+  it.each([
+    ["explicit zero", "0", 0],
+    ["mixed", "CASE WHEN range < 6 THEN 1 ELSE 2 END", 1.4],
+  ])("reports %s measured hits without inventing a TTL baseline", async (_label, hits, expected) => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "ttl", "hits", "age", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, ttl, hits, age, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/example', 300, ${hits}, 20, 1, '${marker}' FROM range(10)`);
+
+    const result = await queryCloudInsights({ ...body, detectors: ["cache_ttl_mismatch"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "warning",
+      items: [{
+        label: "/example", current_val: expected, baseline_val: null, unit: "avg hits",
+        meta: { avg_ttl_s: 300, avg_hits: expected, avg_age_s: 20, samples: 10 },
+      }],
+    });
+  });
+
+  it("does not evaluate TTL inefficiency when historical hits capture is unknown", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "ttl", "age", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, ttl, hits, age, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/example', 300, 0, 20, 1, '${marker}' FROM range(10)`);
+
+    const result = await queryCloudInsights({ ...body, detectors: ["cache_ttl_mismatch"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      items: [],
+      not_evaluated: { reason: "source_coverage" },
+    });
+  });
+
+  it("keeps the highest TTL findings when their measured hits are lower", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "ttl", "hits", "age", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, ttl, hits, age, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current}), ${current}, '/a' || lpad(CAST(g.range AS VARCHAR), 2, '0'),
+        100 + g.range, CASE WHEN g.range = 15 OR r.range < 5 THEN 1 ELSE 2 END, 20, 1, '${marker}'
+      FROM range(16) g CROSS JOIN range(10) r`);
+
+    const result = await queryCloudInsights({ ...body, detectors: ["cache_ttl_mismatch"] }, options);
+    const items = result.insights[0].items;
+    expect(items.map((item) => item.label))
+      .toEqual(Array.from({ length: 15 }, (_, i) => `/a${String(15 - i).padStart(2, "0")}`));
+    expect(items[0]).toMatchObject({ current_val: 1, baseline_val: null, unit: "avg hits" });
+  });
+
   it("limits and rounds certified raw retry findings consistently", async () => {
     const current = endMs - 1800_000;
     const marker = sourceMarker(["timestamp", "url", "oretries", "sample_prob"]);

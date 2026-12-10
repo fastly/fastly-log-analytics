@@ -1402,7 +1402,7 @@ export async function handleInsights(
             const wCount = n(r, "ttl_w_cnt");
             const avgHits = n(r, "ttl_w_avg_hits"), avgTtl = n(r, "ttl_w_avg_ttl"), avgAge = n(r, "ttl_w_avg_age");
             if (wCount >= 10 && avgHits < 2 && avgTtl > 60) {
-              add(label, Math.round(avgTtl), 0, "avg hits", { avg_ttl_s: avgTtl, avg_hits: avgHits, avg_age_s: avgAge, samples: wCount, filters: { url: r.url } }, "warning");
+              add(label, avgHits, null, "avg hits", { avg_ttl_s: avgTtl, avg_hits: avgHits, avg_age_s: avgAge, samples: wCount, filters: { url: r.url } }, "warning");
             }
           } else if (d.id === "origin_retries") {
             const wCount = n(r, "oret_w_cnt");
@@ -1973,7 +1973,9 @@ export async function handleInsights(
       default:
         throw new Error(`Cloud detector ${d.id} is advertised without an implementation`);
     }
-    if (d.id === "origin_retries") {
+    if (d.id === "cache_ttl_mismatch") {
+      items.sort((a, b) => Math.round(Number(b.meta.avg_ttl_s)) - Math.round(Number(a.meta.avg_ttl_s)));
+    } else if (d.id === "origin_retries") {
       items.sort((a, b) => {
         const diff = b.current_val - a.current_val;
         if (diff) return diff;
