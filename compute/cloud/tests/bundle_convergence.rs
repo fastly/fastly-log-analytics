@@ -58,6 +58,7 @@ struct Fake {
     heap_mib: Cell<Option<u32>>,
     linear_memory_high_water_bytes: Cell<Option<u64>>,
     gets: Cell<u64>,
+    fetched_partials: RefCell<Vec<String>>,
     puts: Cell<u64>,
     lists: Cell<u64>,
     /// Overrides [`FOLD_MS`] when set.
@@ -305,6 +306,9 @@ impl Runtime for Fake {
         self.folds.set(self.folds.get() + u64::from(!partial));
         assert_eq!((service_id, cdn_key), (SID, "ck"));
         self.gets.set(self.gets.get() + 1);
+        if partial {
+            self.fetched_partials.borrow_mut().push(key.into());
+        }
         match self.bucket.borrow().get(key) {
             Some(body) => ok(200, body.clone()),
             None => ok(404, Vec::new()),
@@ -439,6 +443,71 @@ fn prior_execution_cpu_prevents_the_first_fold_without_losing_inputs() {
 }
 
 #[test]
+fn legacy_plan_partial_is_rebuilt_from_retained_sources() {
+    assert_unknown_plan_partial_is_rebuilt(
+        "processed/summary/request/year=2027/month=01/day=15/hour=08/partial=c4-n16-he42713aab907c055.parquet",
+    );
+}
+
+#[test]
+fn previous_catalog_plan_partial_is_rebuilt_from_retained_sources() {
+    assert_unknown_plan_partial_is_rebuilt(
+        "processed/summary/request/year=2027/month=01/day=15/hour=08/partial=c4-n16-ha55a6b728c99d9bf.parquet",
+    );
+}
+
+fn assert_unknown_plan_partial_is_rebuilt(legacy: &str) {
+    let fake = Fake::default();
+    let svc = service();
+    minute(&fake, BASE, &bodies());
+    fake.now.set(BASE + 2 * HOUR);
+    watermark(&fake, fake.now.get());
+    let source_keys: Vec<_> = fake.bucket.borrow().keys().cloned().collect();
+    let sources: Vec<Vec<u8>> = fake.bucket.borrow().values().cloned().collect();
+    let expected = bundle::merge(
+        &sources.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        BASE,
+        bundle::Unit::Hour,
+    )
+    .unwrap();
+    assert_eq!(
+        run_with_cpu(&fake, &svc, bundle::VCPU_STOP_MS - 150).partials,
+        1
+    );
+    let already_folded = fake.folds.get();
+    let partials = fake.keys("partial=");
+    assert_eq!(partials.len(), 1);
+    let bytes = fake.bucket.borrow_mut().remove(&partials[0]).unwrap();
+    fake.bucket.borrow_mut().insert(legacy.into(), bytes);
+    fake.fetched_partials.borrow_mut().clear();
+    run_with_cpu(&fake, &svc, bundle::VCPU_STOP_MS - 50);
+    assert!(
+        source_keys
+            .iter()
+            .all(|key| fake.bucket.borrow().contains_key(key)),
+        "rejecting unknown partial derivation must retain its inputs"
+    );
+    for _ in 0..20 {
+        run(&fake, &svc);
+        if hour_bundle(&fake, BASE).is_some() {
+            break;
+        }
+    }
+    assert!(
+        !fake
+            .fetched_partials
+            .borrow()
+            .iter()
+            .any(|key| key == legacy),
+        "a prior incompatible catalog plan was resumed"
+    );
+    let key = hour_bundle(&fake, BASE).expect("retained sources rebuild within bounded turns");
+    assert_eq!(fake.bucket.borrow()[&key], expected);
+    assert_eq!(fake.folds.get(), already_folded + source_keys.len() as u64);
+    assert!(fake.keys("partial=").is_empty());
+}
+
+#[test]
 fn precharged_resume_keeps_the_partial_and_finishes_exactly_across_slices() {
     let fake = Fake::default();
     let svc = service();
@@ -474,6 +543,7 @@ fn precharged_resume_keeps_the_partial_and_finishes_exactly_across_slices() {
     }
     let key = hour_bundle(&fake, BASE).expect("durable slices finish the hour");
     assert_eq!(fake.bucket.borrow()[&key], expected);
+    assert_eq!(fake.folds.get(), sources.len() as u64);
     assert!(fake.keys("partial=").is_empty());
 }
 
