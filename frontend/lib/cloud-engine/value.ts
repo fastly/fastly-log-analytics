@@ -365,7 +365,7 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
     http3_pct: protocolSamples ? roundTo(sumKey("h3") * 100 / total, 1) : null,
     h2_pct: protocolSamples ? roundTo(sumKey("h2") * 100 / total, 1) : null,
     tls_pct: sumKey("tls_samples") ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
-    ipv6_pct: sumKey("ipv6_samples") ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
+    ipv6_pct: sumKey("ipv6_samples") === total ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
     protocol_time_series: [],
   };
   const ioCount = sumKey("io_count");
@@ -898,7 +898,7 @@ export async function queryValueSummaryChunked(
     http3_pct: protocolSamples ? roundTo(sumKey("h3") * 100 / total, 1) : null,
     h2_pct: protocolSamples ? roundTo(sumKey("h2") * 100 / total, 1) : null,
     tls_pct: sumKey("tls_samples") ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
-    ipv6_pct: sumKey("ipv6_samples") ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
+    ipv6_pct: sumKey("ipv6_samples") === total ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
     protocol_time_series: [],
   };
   const ioCount = sumKey("io_count");
