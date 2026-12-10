@@ -79,6 +79,13 @@ export const CLOUD_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
 
 export const SELECTABLE_FINGERPRINT_INPUT_DETECTORS: ReadonlySet<string> = new Set(["botnet_grouping"]);
 
+export function fingerprintInputForInsight(
+  definition: InsightDefinitionMeta, preferred: "ja3" | "ja4",
+): "ja3" | "ja4" | null {
+  const required = definition.required_fields.find((field): field is "ja3" | "ja4" => field === "ja3" || field === "ja4");
+  return required ?? (SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id) ? preferred : null);
+}
+
 export const CURRENT_WINDOW_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "content_discovery",
   "tail_latency",

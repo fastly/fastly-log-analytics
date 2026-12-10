@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-const settings = vi.hoisted(() => ({ off: new Set<string>() }));
+const settings = vi.hoisted(() => ({ off: new Set<string>(), extra: new Set<string>() }));
 const withSettings = <T extends object>(request: T) => ({
   ...request,
   enabled_log_fields: [...new Set(INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields))]
@@ -10,7 +10,7 @@ const withSettings = <T extends object>(request: T) => ({
 vi.mock("./active-log-fields", async () => {
   const { INSIGHT_DEFINITIONS } = await import("./insights");
   const every = INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields);
-  return { cloudActiveLogFieldIds: async () => new Set(every.filter((field) => !settings.off.has(field))) };
+  return { cloudActiveLogFieldIds: async () => new Set([...every, ...settings.extra].filter((field) => !settings.off.has(field))) };
 });
 import { DuckDBAnalyticalEngine as ParquetEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { BOUNDS, Histogram } from "./dashboard/histogram";
@@ -377,6 +377,50 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     read.executeSql(`WITH s AS (SELECT * FROM requests WHERE ts_ms >= ${fromMs} AND ts_ms < ${T1})
       SELECT * FROM (${builder("s", new Date(WINDOW_START).toISOString())})`, [], signal);
 
+  it("does not compare raw fingerprint findings against an unproven summary baseline", async () => {
+    const baseline = await baselineRollup();
+    baseline.rollup.present = new Set([
+      ...baseline.rollup.present ?? [], "ins_source/ip", "ins_source/ja4", "all_fields_ip/ja4",
+    ]);
+    baseline.rollup.fields.delete("ja4");
+    await read.executeSql(`ALTER VIEW requests RENAME TO requests_prior_fingerprint;
+      CREATE VIEW requests AS SELECT * EXCLUDE (ja4), 'fp' AS ja4 FROM requests_prior_fingerprint`);
+    vi.useFakeTimers({ toFake: ["Date"], now: T1 });
+    try {
+      const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, {
+        signal, maskIps: false, filters: [], engine: read, baseline,
+      });
+      expect(result.insights[0].summary).toBe("Computing baseline…");
+      expect(result.insights[0]).toMatchObject({ severity: "info", items: [], placeholder: true });
+      expect(result.deferred_detectors).toContain("botnet_grouping");
+    } finally {
+      vi.useRealTimers();
+      await read.executeSql(`DROP VIEW requests; ALTER VIEW requests_prior_fingerprint RENAME TO requests`);
+    }
+  });
+
+  it.each(["values", "source"] as const)("keeps a fingerprint follow-up when hybrid window %s is missing", async (missing) => {
+    const baseline = await baselineRollup();
+    const fields = fullCoverageFields.filter((field) => missing !== "source" || field !== "ja4");
+    settings.extra.add("ja3");
+    await read.executeSql(`ALTER VIEW requests RENAME TO requests_prior_fingerprint;
+      CREATE VIEW requests AS SELECT * EXCLUDE (ja3, ja4, _fla_source_fields_v1),
+        'fp' AS ja3, NULL::VARCHAR AS ja4,
+        '${sourceMarker(fields)}' AS _fla_source_fields_v1 FROM requests_prior_fingerprint`);
+    vi.useFakeTimers({ toFake: ["Date"], now: T1 });
+    try {
+      const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, {
+        signal, maskIps: false, filters: [], engine: read, baseline,
+      });
+      expect(result.insights[0]).toMatchObject({ placeholder: true, items: [] });
+      expect(result.deferred_detectors).toContain("botnet_grouping");
+    } finally {
+      settings.extra.delete("ja3");
+      vi.useRealTimers();
+      await read.executeSql(`DROP VIEW requests; ALTER VIEW requests_prior_fingerprint RENAME TO requests`);
+    }
+  });
+
   it("fills each window row's baseline from summaries as the raw scan counts it", async () => {
     const [raw, windowOnly] = await Promise.all([T0, WINDOW_START].map(async (from) => ({
       city: await scan(from, _coalesced_city_aggregates),
@@ -440,8 +484,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     expect(rolled.window_total_requests).toBe(raw.window_total_requests);
     expect(rolled.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
     expect(raw.insights.filter((c) => c.not_evaluated?.reason === "value_coverage").map((c) => c.id)).toEqual([
-      "error_spikes", "credential_enumeration", "content_discovery", "city_error_spikes", "new_probe_urls",
-      "image_optimization_opportunities", "payload_compression_regression",
+      "error_spikes", "botnet_grouping", "credential_enumeration", "content_discovery", "city_error_spikes", "new_probe_urls",
+      "image_optimization_opportunities", "payload_compression_regression", "residential_fingerprint_dispersion",
     ]);
     const ids = raw.insights.map((c) => c.id);
     const deferredSet = insightsDeferredDetectors(baseline.rollup);
@@ -491,12 +535,12 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "residential_fingerprint_dispersion",
     ]);
     expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
-    expect(rolled.deferred_detectors).toEqual(deferred.filter((id) =>
-      raw.insights.find((card) => card.id === id)?.not_evaluated?.reason !== "value_coverage",
+    expect(rolled.deferred_detectors).toEqual(ids.filter((id) =>
+      ["botnet_grouping", "residential_fingerprint_dispersion"].includes(id)
+      || (deferred.includes(id) && raw.insights.find((card) => card.id === id)?.not_evaluated?.reason !== "value_coverage"),
     ));
     expect((rolled as { unevaluated_detectors?: { id: string; reason: string }[] })
       .unevaluated_detectors?.filter((item) => item.reason === "summary_schema")).toEqual([
-      { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
     expect(ids).toEqual(expect.arrayContaining(["city_surges", "new_country_traffic", "asn_concentration", "cache_hit_cliff"]));
@@ -504,6 +548,10 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       items.map(({ baseline_label: _, baseline_val, ...rest }) => (dropBaseline ? rest : { ...rest, baseline_val }));
     for (const card of rolled.insights) {
       const rawCard = raw.insights.find((c) => c.id === card.id)!;
+      if (rolled.deferred_detectors?.includes(card.id)) {
+        expect(card, card.id).toMatchObject({ severity: "info", summary: "Computing baseline…", items: [], placeholder: true });
+        continue;
+      }
       if (rawCard.not_evaluated?.reason === "value_coverage") {
         expect(card, card.id).toMatchObject({ not_evaluated: { reason: "value_coverage" }, items: [] });
         continue;
@@ -1020,6 +1068,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       expect(rolled!.window_total_requests).toBe(raw.window_total_requests);
       expect(rolled!.deferred_detectors).toEqual([
         "error_spikes",
+        "botnet_grouping",
         "low_and_slow",
         "credential_enumeration",
         "content_discovery",
@@ -1070,7 +1119,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         "residential_fingerprint_dispersion",
       ]);
       expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
-        { id: "botnet_grouping", reason: "summary_schema" },
         { id: "shield_path_degradation", reason: "summary_schema" },
       ]);
       expect(rolled!.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
@@ -1310,7 +1358,7 @@ describe("IP detectors from the window's ins_ip", () => {
   };
 
   const expectedIpFixtureDeferred = (crawler: boolean) => [
-    "city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic", "new_country_traffic",
+    "botnet_grouping", "city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic", "new_country_traffic",
     "latency_regression", "asn_concentration", "proxy_surge", "ua_monoculture", "request_size_anomaly",
     "cache_ttl_mismatch", "waf_signal_spikes", "network_asn_health", "region_latency",
     "repeated_patterns", "repeated_patterns_fp", "cipher_spread", "impossible_distance", "connection_abuse",
@@ -2089,7 +2137,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(summaryCalls.length + rawCalls.length).toBe(callsAfterTier1);
   });
 
-  it("evaluates credential_enumeration, content_discovery, and botnet_grouping in Tier 1 (deferred_detectors: []) when ins_ip/ip_win and field_ip_totals are present", async () => {
+  it("evaluates IP summaries and defers botnet sketches without truncation proof", async () => {
     const { Hll } = await import("./dashboard/hll");
     const END = Date.UTC(2030, 0, 2, 2, 0, 0);
     const W0 = END - 2 * HOUR;
@@ -2112,6 +2160,9 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       fingerprint?: "ja3" | "ja4";
       sourceCoverage?: boolean;
       unsampled?: boolean;
+      nullFingerprint?: boolean;
+      fingerprintValue?: string;
+      truncatedIpSketch?: boolean;
     }) => {
       const authHll = new Hll();
       authHll.add("/login");
@@ -2149,10 +2200,10 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         ...(opts.denied || opts.c404 || opts.totalReqs ? [
           { bundle: "ins_ip", bucket: opts.fromMs, field: "ip_win", value: opts.ip, truncated: null, count: opts.c404, requests: opts.denied + opts.c404, errors: opts.denied, auth_attempts: opts.authAttempts, ip_total_reqs: opts.totalReqs, auth_path_sketch: authHll.toBytes(), not_found_path_sketch: nfHll.toBytes(), ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
-        { bundle: "all_fields", bucket: opts.fromMs, field: fingerprint, value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+        { bundle: "all_fields", bucket: opts.fromMs, field: fingerprint, value: opts.nullFingerprint ? null : opts.fingerprintValue ?? "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ...(includeBotnet ? [
-          { bundle: "field_ip_totals", bucket: opts.fromMs, field: fingerprint, value: null, truncated: null, count: opts.ja4Ips, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
-          { bundle: "all_fields_ip", bucket: opts.fromMs, field: fingerprint, value: "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+          { bundle: "field_ip_totals", bucket: opts.fromMs, field: fingerprint, value: null, truncated: opts.truncatedIpSketch ?? false, count: opts.ja4Ips, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
+          { bundle: "all_fields_ip", bucket: opts.fromMs, field: fingerprint, value: opts.nullFingerprint ? null : opts.fingerprintValue ?? "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
       ];
       rows.push(...[
@@ -2220,6 +2271,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         signal,
       ))!;
       expect(res.deferred_detectors).toEqual([
+        "botnet_grouping",
         "low_and_slow",
         "request_size_anomaly",
         "cache_ttl_mismatch",
@@ -2251,51 +2303,58 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       expect(cd.items[0]).toMatchObject({ label: "198.51.100.xxx", current_val: 50 });
       expect(cd.items[0].meta.distinct_404_urls).toBe(20);
       const botnet = res.insights.find((c) => c.id === "botnet_grouping")!;
-      expect(botnet.placeholder).toBeFalsy();
-      expect(botnet.items[0]).toMatchObject({ label: "t13d_spike", current_val: 20, baseline_val: 2 });
+      expect(botnet).toMatchObject({ placeholder: true, items: [] });
 
       for (const fingerprint of ["ja3", "ja4"] as const) {
-        const run = async (variant: { missingSource?: boolean; missingSketch?: boolean; sampled?: boolean; bothEnabled?: boolean } = {}) => {
+        const run = async (variant: { missingSource?: boolean; missingSketch?: boolean; sampled?: boolean; bothEnabled?: boolean; nullFingerprint?: boolean; nullPeriod?: "baseline" | "window"; disjoint?: boolean; truncatedBaseline?: boolean; detector?: "residential_fingerprint_dispersion" } = {}) => {
+          const nullBaseline = variant.nullFingerprint || variant.nullPeriod === "baseline";
+          const nullWindow = variant.nullFingerprint || variant.nullPeriod === "window";
           const pair: Record<string, ArrayBuffer> = {
             [bKey]: await mkFullInsightsSummary({
               fromMs: W0, toMs: W1, ip: "198.51.100.44", denied: 0, authAttempts: 0, c404: 0,
-              totalReqs: 60, nfUrls: 0, ja4Ips: 2, fingerprint,
+              totalReqs: 60, nfUrls: 0, ja4Ips: nullBaseline ? 0 : 2,
+              ja4Reqs: nullBaseline ? 0 : undefined, fingerprint,
               sourceCoverage: !variant.missingSource, includeBotnetSketch: !variant.missingSketch,
+              nullFingerprint: nullBaseline, fingerprintValue: variant.disjoint ? "baseline_fp" : undefined,
+              truncatedIpSketch: variant.truncatedBaseline,
             }),
             [wKey]: await mkFullInsightsSummary({
               fromMs: W1, toMs: END, ip: "198.51.100.44", denied: 0, authAttempts: 0, c404: 0,
-              totalReqs: 65, nfUrls: 0, ja4Ips: 20, fingerprint, unsampled: !variant.sampled,
+              totalReqs: 65, nfUrls: 0, ja4Ips: nullWindow ? 0 : 20,
+              ja4Reqs: nullWindow ? 0 : undefined, fingerprint, unsampled: !variant.sampled,
+              nullFingerprint: nullWindow,
             }),
           };
           const files = sumFiles.map((file) => ({ ...file, size: pair[file.key].byteLength }));
           const source = fixtureSource([], pair, { json: [], files: [] }, [fixturePage(files)]);
           const request = {
             ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
-            enabled_log_fields: variant.bothEnabled ? ["ip", "ja3", "ja4"] : ["ip", fingerprint],
+            enabled_log_fields: variant.detector
+              ? ["timestamp", "ip", "ja4", "asn", "p_type"]
+              : variant.bothEnabled ? ["ip", "ja3", "ja4"] : ["ip", fingerprint],
           };
           const result = await insightsFromRollup(request, [], source, signal);
-          const card = result!.insights.find((item) => item.id === "botnet_grouping")!;
+          const card = result!.insights.find((item) => item.id === (variant.detector ?? "botnet_grouping"))!;
           return card;
         };
-        expect(await run()).toMatchObject({
-          items: [{ label: "t13d_spike", current_val: 20, baseline_val: 2,
-            meta: { filters: { [fingerprint]: "t13d_spike" } } }],
-        });
+        expect(await run()).toMatchObject({ placeholder: true, items: [] });
         for (const variant of [{ missingSource: true }, { missingSketch: true }]) {
-          expect(await run(variant)).toMatchObject({
-            placeholder: false, items: [], not_evaluated: { reason: "summary_schema" },
-          });
+          expect(await run(variant)).toMatchObject({ placeholder: true, items: [] });
         }
         expect(await run({ sampled: true })).toMatchObject({ placeholder: true, items: [] });
-        if (fingerprint === "ja3") {
-          expect(await run({ bothEnabled: true })).toMatchObject({
-            placeholder: false, items: [], not_evaluated: { reason: "summary_schema" },
-          });
-        } else {
-          expect(await run({ bothEnabled: true })).toMatchObject({
-            items: [{ label: "t13d_spike", meta: { filters: { ja4: "t13d_spike" } } }],
-          });
+        expect(await run({ disjoint: true })).toMatchObject({ placeholder: true, items: [] });
+        expect(await run({ disjoint: true, truncatedBaseline: true })).toMatchObject({ placeholder: true, items: [] });
+        expect(await run({ nullFingerprint: true })).toMatchObject({ placeholder: true, items: [] });
+        for (const nullPeriod of ["baseline", "window"] as const) {
+          expect(await run({ nullPeriod })).toMatchObject({ placeholder: true, items: [] });
         }
+        if (fingerprint === "ja4") {
+          for (const nullPeriod of ["baseline", "window"] as const) {
+            expect(await run({ nullPeriod, detector: "residential_fingerprint_dispersion" }))
+              .toMatchObject({ placeholder: true, items: [] });
+          }
+        }
+        expect(await run({ bothEnabled: true })).toMatchObject({ placeholder: true, items: [] });
       }
     } finally {
       vi.useRealTimers();
@@ -2393,7 +2452,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
   };
 
   const legacyMixedDeferred = [
-    "error_spikes", "low_and_slow", "credential_enumeration", "content_discovery",
+    "error_spikes", "botnet_grouping", "low_and_slow", "credential_enumeration", "content_discovery",
     "city_surges", "city_error_spikes", "city_latency_regressions", "new_city_traffic", "new_country_traffic",
     "latency_regression", "asn_concentration", "proxy_surge", "ua_monoculture", "request_size_anomaly",
     "cache_ttl_mismatch", "waf_signal_spikes", "network_asn_health", "region_latency",
@@ -2406,25 +2465,25 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     "crawler_disparity", "orphaned_deep_crawl", "residential_fingerprint_dispersion",
   ];
 
-  it("preserves the legacy schema fallback when source provenance is unavailable", async () => {
+  it("defers botnet and preserves the shield schema fallback when source provenance is unavailable", async () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 2, ja4Reqs: 4, shieldReqs: 0 });
     expect(res.deferred_detectors).toEqual(legacyMixedDeferred);
     expect((res as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
-      { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
-    for (const id of ["botnet_grouping", "shield_path_degradation"])
-      expect(res.insights.find((c) => c.id === id)?.not_evaluated).toEqual({ reason: "summary_schema" });
+    expect(res.insights.find((c) => c.id === "botnet_grouping")).toMatchObject({ placeholder: true });
+    expect(res.insights.find((c) => c.id === "shield_path_degradation")?.not_evaluated)
+      .toEqual({ reason: "summary_schema" });
   });
 
-  it("marks botnet_grouping and shield_path_degradation summary_schema not_evaluated in Tier 1 without deferring when window has candidates and baseline lacks fields", async () => {
+  it("defers botnet but marks shield summary_schema when the baseline lacks fields", async () => {
     const res = await makeLegacyMixedHelper()({ ja4Ips: 20, ja4Reqs: 30, shieldReqs: 10 });
     expect(res.deferred_detectors).toEqual(legacyMixedDeferred);
     expect((res as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
-      { id: "botnet_grouping", reason: "summary_schema" },
       { id: "shield_path_degradation", reason: "summary_schema" },
     ]);
-    for (const id of ["botnet_grouping", "shield_path_degradation"]) {
+    expect(res.insights.find((c) => c.id === "botnet_grouping")).toMatchObject({ placeholder: true, items: [] });
+    for (const id of ["shield_path_degradation"]) {
       const card = res.insights.find((c) => c.id === id)!;
       expect(card.severity, id).toBe("info");
       expect(card.placeholder, id).toBe(false);
@@ -3148,13 +3207,14 @@ describe("P2-5 summary-backed Insights detectors", () => {
         "orphaned_deep_crawl",
         "connection_abuse",
         "session_harvesting",
-        "residential_fingerprint_dispersion",
       ]) {
         expect(res.deferred_detectors, id).not.toContain(id);
         const card = res.insights.find((c) => c.id === id)!;
         expect(card.placeholder, id).toBeFalsy();
         expect(card.items.length, id).toBeGreaterThan(0);
       }
+      expect(res.insights.find((card) => card.id === "residential_fingerprint_dispersion"))
+        .toMatchObject({ placeholder: true, items: [] });
       expect(res.deferred_detectors).toContain("crawler_disparity");
 
       // Truncated baseline ins_ip/ip_sh or ins_url/url falls back to deferred cleanly.

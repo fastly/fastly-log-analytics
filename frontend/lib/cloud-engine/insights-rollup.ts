@@ -28,6 +28,7 @@ import {
   BOTNET_MIN_WINDOW_IPS,
   CLOUD_INSIGHT_DETECTORS,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
+  fingerprintInputForInsight,
   handleInsightAvailability,
   handleInsights,
   INSIGHT_DEFINITIONS,
@@ -2149,6 +2150,12 @@ export async function insightsFromRollup(
         .some((field) => !rollup.present?.has(`ins_source/${field}`))))
     || (!ipRuledOut.has(id) && !rawRuledOut.has(id)),
   ));
+  // Fingerprint summaries do not establish both an untruncated baseline and a matching recipe.
+  for (const definition of INSIGHT_DEFINITIONS) {
+    if (!fingerprintInputForInsight(definition, fpCol)) continue;
+    deferred.add(definition.id);
+    notEvaluated.delete(definition.id);
+  }
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     if (requirement.required_fields.includes("status")
       && (!wRollup.present?.has(POSITIVE_STATUS_COVERAGE)

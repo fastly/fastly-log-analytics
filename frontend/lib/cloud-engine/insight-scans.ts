@@ -23,6 +23,7 @@ import {
   handleInsightAvailability,
   handleCacheCollapseDetail,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
+  fingerprintInputForInsight,
   INSIGHT_DEFINITIONS,
   SELECTABLE_FINGERPRINT_INPUT_DETECTORS,
   build_insights_envelope,
@@ -348,9 +349,13 @@ export async function queryCloudInsights(
       : Number(firstMs);
   const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
   const fpCol: "ja4" | "ja3" = enabledFields.has("ja4") ? "ja4" : "ja3";
-  const alternativeDefs = options.baseline ? [] : INSIGHT_DEFINITIONS.filter((definition) =>
+  const fingerprintDefs = INSIGHT_DEFINITIONS.filter((definition) =>
     (!body.detectors || body.detectors.includes(definition.id))
-    && SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id)
+    && availableIds.has(definition.id)
+    && fingerprintInputForInsight(definition, fpCol) !== null,
+  );
+  const alternativeDefs = options.baseline ? [] : fingerprintDefs.filter((definition) =>
+    SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id)
     && definition.required_any_fields?.includes("ja3")
     && definition.required_any_fields.includes("ja4")
     && enabledFields.has("ja3") && enabledFields.has("ja4"),
@@ -365,15 +370,16 @@ export async function queryCloudInsights(
   const needsStatus = !body.detectors || body.detectors.some(
     (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
   );
-  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number; invalid_ja3: number; valid_ja4: number; filtered_count: number }>(
+  const markers = await engine.executeSql<{ marker: unknown; is_window: boolean; null_probs: number; non_null_probs: number; invalid_probs: number; invalid_statuses: number; invalid_ja3: number; valid_ja3: number; valid_ja4: number; filtered_count: number }>(
     `SELECT _fla_source_fields_v1 AS marker, ts_ms >= ${windowStartMs} AS is_window,
       COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
       ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses,
       ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND (ja3 IS NULL OR trim(ja3) = ''))` : "0"} AS invalid_ja3,
-      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
-      ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}))` : "0"} AS filtered_count
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja3 IS NOT NULL AND trim(ja3) <> '')` : "0"} AS valid_ja3,
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
+      ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}))` : "0"} AS filtered_count
       FROM requests WHERE ts_ms >= ${scanFrom} AND ts_ms < ${end} GROUP BY 1, 2 LIMIT 257`, [], options.signal,
   );
   const windowSources = new Set(sourceRequirements);
@@ -384,7 +390,10 @@ export async function queryCloudInsights(
   let baselineStatusUnknown = options.baseline ? !options.baseline.rollup.present?.has(POSITIVE_STATUS_COVERAGE) : false;
   const invalidJa3 = { window: false, baseline: false };
   const seenFingerprint = { window: false, baseline: false };
-  const validJa4 = { window: false, baseline: false };
+  const validFingerprint = {
+    window: { ja3: false, ja4: false },
+    baseline: { ja3: false, ja4: false },
+  };
   if (markers.length > 256) {
     windowSources.clear();
     baselineSources.clear();
@@ -395,7 +404,7 @@ export async function queryCloudInsights(
     invalidJa3.window = true;
     invalidJa3.baseline = true;
   } else {
-    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs, invalid_statuses, invalid_ja3, valid_ja4, filtered_count } of markers) {
+    for (const { marker, is_window, null_probs, non_null_probs, invalid_probs, invalid_statuses, invalid_ja3, valid_ja3, valid_ja4, filtered_count } of markers) {
       const enabled = sourceMarkerCompleteProbabilityV2(marker);
       const unknown = enabled == null || (enabled
         ? Number(null_probs) > 0 || Number(invalid_probs) > 0
@@ -410,24 +419,39 @@ export async function queryCloudInsights(
       const period = is_window ? "window" : "baseline";
       invalidJa3[period] ||= Number(invalid_ja3) > 0;
       seenFingerprint[period] ||= Number(filtered_count) > 0;
-      validJa4[period] ||= Number(valid_ja4) > 0;
+      validFingerprint[period].ja3 ||= Number(valid_ja3) > 0;
+      validFingerprint[period].ja4 ||= Number(valid_ja4) > 0;
     }
   }
   const selectedInputs: Record<string, "ja3" | "ja4"> = {};
-  const missingAlternativeValues = new Set<string>();
+  const coveredInputs: Record<string, "ja3" | "ja4"> = {};
+  const missingFingerprintValues = new Set<string>();
   for (const definition of alternativeDefs) {
     const needsBaseline = !CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery";
     const covered = (["ja4", "ja3"] as const).filter((field) =>
       windowSources.has(field) && (!needsBaseline || baselineSources.has(field)),
     );
     const selected = covered.includes("ja4")
-      && (!seenFingerprint.window || validJa4.window)
-      && (!needsBaseline || !seenFingerprint.baseline || validJa4.baseline)
+      && (!seenFingerprint.window || validFingerprint.window.ja4)
+      && (!needsBaseline || !seenFingerprint.baseline || validFingerprint.baseline.ja4)
       ? "ja4"
       : covered.includes("ja3") && !invalidJa3.window
         && (!needsBaseline || !invalidJa3.baseline) ? "ja3" : undefined;
     if (selected) selectedInputs[definition.id] = selected;
-    else if (covered.length) missingAlternativeValues.add(definition.id);
+    else if (covered.length) {
+      coveredInputs[definition.id] = covered[0];
+      missingFingerprintValues.add(definition.id);
+    }
+  }
+  for (const definition of fingerprintDefs) {
+    if (alternativeDefs.includes(definition)) continue;
+    const field = fingerprintInputForInsight(definition, fpCol)!;
+    const needsBaseline = !options.baseline
+      && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery");
+    if ((seenFingerprint.window && !validFingerprint.window[field])
+      || (needsBaseline && seenFingerprint.baseline && !validFingerprint.baseline[field])) {
+      missingFingerprintValues.add(definition.id);
+    }
   }
   if (Number(totals[0]?.observed_requests ?? 0) > 0
     && (!Number.isFinite(Number(totals[0]?.requests)) || Number(totals[0]?.requests) > Number.MAX_SAFE_INTEGER)) {
@@ -461,8 +485,8 @@ export async function queryCloudInsights(
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     const fields = [...requirement.required_fields, ...filterFields];
-    if (!missingAlternativeValues.has(id) && (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp")) {
-      fields.push(selectedInputs[id] ?? fpCol);
+    if (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp") {
+      fields.push(selectedInputs[id] ?? coveredInputs[id] ?? fpCol);
     }
     const windowCovered = fields.every((field) => windowSources.has(field));
     const baselineCovered = options.baseline || (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")
@@ -471,9 +495,12 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
+  const fingerprintBaselineDeferred = new Set(options.baseline ? fingerprintDefs.filter((definition) =>
+    !CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery",
+  ).map((definition) => definition.id) : []);
   const wanted = (id: string) => !statusUnknownFor(id) && (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
     && !(sampled && sampledFor(id) && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id)
-    && !missingAlternativeValues.has(id) && (body.detectors ? body.detectors.includes(id)
+    && !missingFingerprintValues.has(id) && !fingerprintBaselineDeferred.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -525,6 +552,11 @@ export async function queryCloudInsights(
     city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,
     asnMetro: asnMetroRows, staleBrowser: staleBrowserRows, crawlerDisparity: crawlerDisparityRows,
   }, fpCol);
+  const baselineSource = summarized ? {
+    ...summarized.source,
+    deferred: new Set([...summarized.source.deferred, ...fingerprintBaselineDeferred]),
+    notEvaluated: new Set([...(summarized.source.notEvaluated ?? [])].filter((id) => !fingerprintBaselineDeferred.has(id))),
+  } : undefined;
   const envelope = await handleInsights(body, {
     now: new Date(end),
     maskIps: options.maskIps,
@@ -556,21 +588,22 @@ export async function queryCloudInsights(
     windowTotalRequests: Number(totals[0]?.[sampled && !windowSamplingUnknown ? "requests" : "observed_requests"] ?? 0),
     baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.[sampled && !baselineSamplingUnknown ? "baseline_requests" : "baseline_observed_requests"] ?? 0),
     ...(sampled ? { sampling: { weighted: true, min_sample_prob: Math.min(windowMin, baselineSamplingUnknown ? 1 : baselineMin) } } : {}),
-    baselineSource: summarized?.source,
+    baselineSource,
   });
   // A follow-up's projection hides the columns other detectors need; only its own count.
   const unavailable = availability.unavailable.filter((d) => !body.detectors || body.detectors.includes(d.id));
-  envelope.insights = envelope.insights.map((card) => missingCoverage.has(card.id) ? {
+  envelope.insights = envelope.insights.map((card) => fingerprintBaselineDeferred.has(card.id) && card.placeholder ? card
+    : missingCoverage.has(card.id) ? {
     ...card,
     severity: "info" as const,
     summary: "Not evaluated: source field coverage is unknown for this range.",
     items: [],
     placeholder: false,
     not_evaluated: { reason: "source_coverage" as const },
-  } : missingAlternativeValues.has(card.id) ? {
+  } : missingFingerprintValues.has(card.id) ? {
     ...card,
     severity: "info" as const,
-    summary: "Not evaluated: alternative input values are missing or invalid for this range.",
+    summary: "Not evaluated: fingerprint input values are missing or invalid for this range.",
     items: [],
     placeholder: false,
     not_evaluated: { reason: "value_coverage" as const },

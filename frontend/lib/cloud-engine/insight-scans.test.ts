@@ -356,6 +356,123 @@ describe("local Parquet insight scans", () => {
     });
   });
 
+  it.each([
+    ["botnet_grouping", "ja3", "baseline"],
+    ["botnet_grouping", "ja3", "window"],
+    ["botnet_grouping", "ja4", "baseline"],
+    ["botnet_grouping", "ja4", "window"],
+    ["residential_fingerprint_dispersion", "ja4", "baseline"],
+    ["residential_fingerprint_dispersion", "ja4", "window"],
+  ] as const)("does not report %s clean with only %s enabled and all-null %s values", async (detector, fingerprint, missing) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", fingerprint, "asn", "p_type", "country"];
+    const marker = sourceMarker(fields);
+    settings.ids = new Set(fields);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, asn, p_type, country, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.' || range, ${missing === "baseline" ? "NULL" : "'fp'"}, 64500 + range, 'residential', 'US', '${marker}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || range, ${missing === "window" ? "NULL" : "'fp'"}, 64500 + range, 'residential', 'US', '${marker}' FROM range(10)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '198.51.100.1', 'outside', 64500, 'residential', 'CA', '${marker}'`);
+    const result = await queryCloudInsights({ ...body, detectors: [detector] }, {
+      ...options, filters: [{ field: "country", mode: "include", value: "US" }],
+    });
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "value_coverage" },
+    });
+  });
+
+  it.each([
+    ["botnet_grouping", "ja3"],
+    ["botnet_grouping", "ja4"],
+    ["residential_fingerprint_dispersion", "ja4"],
+  ] as const)("keeps a proven zero %s result with %s values", async (detector, fingerprint) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", fingerprint, "asn", "p_type"];
+    const marker = sourceMarker(fields);
+    settings.ids = new Set(fields);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, asn, p_type, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '192.0.2.1', 'fp', 64500, 'residential', '${marker}'),
+             (epoch_ms(${current}), ${current}, '192.0.2.1', 'fp', 64500, 'residential', '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: [detector] }, options);
+    expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+    expect(result.insights[0].not_evaluated).toBeUndefined();
+  });
+
+  it.each(["ja3", "ja4"] as const)("preserves a proven zero baseline for a new %s fingerprint", async (fingerprint) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", fingerprint]);
+    settings.ids = new Set(["ip", fingerprint]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.' || range, 'old', '${marker}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || range, 'new', '${marker}' FROM range(10)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "warning", items: [{ label: "new", current_val: 10, baseline_val: 0 }],
+    });
+  });
+
+  it("keeps a valid JA4-only residential fingerprint finding", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", "ja4", "asn", "p_type"];
+    const marker = sourceMarker(fields);
+    settings.ids = new Set(fields);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ja4, asn, p_type, _fla_source_fields_v1)
+      SELECT epoch_ms(${baseline}), ${baseline}, '192.0.2.' || range, 'fp', 64500, 'residential', '${marker}' FROM range(2)
+      UNION ALL SELECT epoch_ms(${current}), ${current}, '192.0.2.' || range, 'fp', 64500 + (range % 6), 'residential', '${marker}' FROM range(40)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["residential_fingerprint_dispersion"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "critical", items: [{ label: "fp", meta: { filters: { ja4: "fp" } } }],
+    });
+  });
+
+  it.each([
+    ["botnet_grouping", "ja3"], ["botnet_grouping", "ja4"],
+    ["residential_fingerprint_dispersion", "ja4"],
+  ] as const)("does not treat sampled %s observations with %s values as a proven zero", async (detector, fingerprint) => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", fingerprint, "asn", "p_type", "sample_prob"];
+    const marker = sourceMarker(fields);
+    settings.ids = new Set(fields);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ${fingerprint}, asn, p_type, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '192.0.2.1', 'fp', 64500, 'residential', 0.1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '192.0.2.1', 'fp', 64500, 'residential', 0.1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: [detector] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "sampling" },
+    });
+  });
+
+  it("reports missing source proof before missing fingerprint values", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip"]);
+    settings.ids = new Set(["ip", "ja3"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ja3, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '192.0.2.1', NULL, '${marker}'),
+             (epoch_ms(${current}), ${current}, '192.0.2.1', NULL, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, options);
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "source_coverage" },
+    });
+  });
+
+  it("does not mistake an empty filtered window for missing fingerprint values", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "ip", "ja3", "country"]);
+    settings.ids = new Set(["ip", "ja3", "country"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, ip, ja3, country, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '192.0.2.1', NULL, 'CA', '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["botnet_grouping"] }, {
+      ...options, filters: [{ field: "country", mode: "include", value: "US" }],
+    });
+    expect(result.insights[0].summary).toBe("No matching requests in the analysis window. Not evaluated.");
+    expect(result.insights[0].not_evaluated).toBeUndefined();
+  });
+
   it("does not apply the JA3 fallback to a JA4-only detector", async () => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;
