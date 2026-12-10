@@ -7,6 +7,39 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn csv_summary_requires_a_string_backing_column() {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let make_batch = |source: ArrayRef| {
+        RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(vec![BASE * 1000])) as ArrayRef,
+            ),
+            ("waf_sig", source),
+        ])
+        .unwrap()
+    };
+    let string = make_batch(Arc::new(StringArray::from(vec!["first, second"])));
+    let numeric = make_batch(Arc::new(Int64Array::from(vec![200])));
+    let string_out = read(&summary::write_summary(&[&string], BASE).unwrap());
+    let numeric_out = read(&summary::write_summary(&[&numeric], BASE).unwrap());
+    let values = |output: &[Map<String, Value>]| {
+        bundle(output, "all_fields")
+            .iter()
+            .filter(|row| row["field"] == "waf_sig_ind")
+            .map(|row| row["value"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        values(&string_out),
+        BTreeSet::from(["first".to_owned(), "second".to_owned()])
+    );
+    assert!(values(&numeric_out).is_empty());
+}
+
+#[test]
 fn waterfall_keeps_download_when_origin_first_byte_is_zero() {
     let rows = vec![json!({
         "timestamp": iso(BASE * 1000),

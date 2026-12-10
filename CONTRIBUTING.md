@@ -71,8 +71,10 @@ absent. Retained `raw_json` is usable only when the archive exists and is
 replayable. Capture source evidence before normalization, and verify it through
 replay, publication and mixed-version processing before using it as coverage.
 
-For a virtual CSV card, `csv_source_field` also makes its backing field a
-current-settings prerequisite. It does not prove historical capture.
+For a virtual CSV card, `csv_source_field` must name a directly logged field
+or a request system custom field with a Cloud string column, not another
+virtual card. It also makes that field a current-settings prerequisite, not
+proof of historical capture or compatibility with every consumer.
 
 When changing a field, check its consumers as well as ingestion:
 

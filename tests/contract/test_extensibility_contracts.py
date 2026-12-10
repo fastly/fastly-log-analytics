@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +134,79 @@ def test_virtual_csv_source_reaches_generated_widget_prerequisites(monkeypatch: 
     }
     assert prereqs["extension_tokens"] == {"required_fields": ["edge_score_reason"]}
     assert prereqs["waf_sig_ind"]["required_fields"] == ["waf_sig"]
+
+
+@pytest.mark.parametrize("source", ["missing_field", "extension_signals", "waf_sig_ind", ""])
+def test_virtual_csv_source_must_be_a_logged_field(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field=source)
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+
+    with pytest.raises(ValueError, match="extension_signals"):
+        catalog._validate_virtual_csv_sources()
+
+
+@pytest.mark.parametrize("source", ["status", "edge_score_l1", "timestamp"])
+def test_virtual_csv_source_must_have_a_cloud_string_column(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field=source)
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="extension_signals"):
+        catalog._validate_virtual_csv_sources()
+
+
+@pytest.mark.parametrize(("sql_type", "override"), [("BIGINT", "VARCHAR"), ("VARCHAR", "BIGINT")])
+def test_virtual_csv_source_rejects_mismatched_compute_and_query_types(
+    monkeypatch: pytest.MonkeyPatch, sql_type: str, override: str
+) -> None:
+    source = catalog._f(
+        "extension_count",
+        "A",
+        "Extension count",
+        "Synthetic input.",
+        '"extension_count":1',
+        sql_type,
+        1,
+        duckdb_type=override,
+    )
+    field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field="extension_count")
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, source, field]))
+    with pytest.raises(ValueError, match="extension_signals"):
+        catalog._validate_virtual_csv_sources()
+
+
+def test_virtual_csv_source_rejects_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = catalog._v("extension_first", "First", "CSV source.", csv_source_field="extension_second")
+    second = catalog._v("extension_second", "Second", "CSV source.", csv_source_field="extension_first")
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, first, second]))
+
+    with pytest.raises(ValueError, match="extension_first"):
+        catalog._validate_virtual_csv_sources()
+
+
+@pytest.mark.parametrize("source", ["edge_score_reason", "waf_sig"])
+def test_virtual_csv_field_cannot_shadow_system_source(monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    field = catalog._v("edge_score_reason", "Extension signals", "CSV source.", csv_source_field=source)
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="edge_score_reason"):
+        catalog._validate_virtual_csv_sources()
+
+
+def test_virtual_csv_field_cannot_shadow_logged_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    field = catalog._v("url", "Extension signals", "CSV source.", csv_source_field="waf_sig")
+    monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
+    with pytest.raises(ValueError, match="url"):
+        catalog._validate_virtual_csv_sources()
+
+
+def test_invalid_virtual_csv_source_rejects_catalog_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core import system_custom_fields
+
+    monkeypatch.setattr(
+        system_custom_fields,
+        "_SCORING_CUSTOM_FIELDS",
+        [field for field in system_custom_fields._SCORING_CUSTOM_FIELDS if field["name"] != "edge_score_reason"],
+    )
+    with pytest.raises(ValueError, match="edge_score_reason_ind"):
+        runpy.run_path(str(ROOT / "backend" / "core" / "catalog.py"))
 
 
 def test_synthetic_catalog_field_reaches_generated_contracts(monkeypatch: pytest.MonkeyPatch) -> None:

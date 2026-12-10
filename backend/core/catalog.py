@@ -1096,6 +1096,32 @@ def get_int_card_field_ids() -> frozenset[str]:
     )
 
 
+def _validate_virtual_csv_sources() -> None:
+    sources = {
+        str(entry["id"]): entry
+        for entry in LOG_FIELD_CATALOG
+        if entry.get("vcl") is not None and entry.get("group") not in ("VIRTUAL", "METRICS", "INTERNAL")
+    }
+    sources.update(
+        (str(entry["name"]), entry) for entry in get_system_feature_custom_fields() if entry.get("vcl_log_expression")
+    )
+    virtual_ids = {str(entry["id"]) for entry in LOG_FIELD_CATALOG if entry.get("group") == "VIRTUAL"}
+    for entry in LOG_FIELD_CATALOG:
+        if "csv_source_field" not in entry:
+            continue
+        source = entry["csv_source_field"]
+        if (
+            entry.get("group") != "VIRTUAL"
+            or str(entry["id"]) in sources
+            or not isinstance(source, str)
+            or source in virtual_ids
+            or source not in sources
+        ):
+            raise ValueError(f"CSV source {source!r} for {entry['id']!r} must be a directly logged field")
+        if sources[source].get("sql_type") != "VARCHAR" or _sql_type_to_duckdb(sources[source]) != "VARCHAR":
+            raise ValueError(f"CSV source {source!r} for {entry['id']!r} must be a Cloud string column")
+
+
 def get_virtual_csv_columns() -> dict[str, str]:
     """Return mapping of comma-split virtual card IDs to their backing request field."""
     return {
@@ -1489,6 +1515,9 @@ def validate_custom_field(field: dict, existing_names: list[str]) -> list[str]:
 def get_system_feature_custom_fields() -> tuple[dict[str, Any], ...]:
     """Return canonical CMCD and session-scoring system custom field definitions."""
     return tuple(dict(cf) for cf in (*_CMCD_CUSTOM_FIELDS, *_SCORING_CUSTOM_FIELDS))
+
+
+_validate_virtual_csv_sources()
 
 
 _CANONICAL_SYSTEM_FIELD_SPECS: Mapping[str, tuple[str, str]] = MappingProxyType(
