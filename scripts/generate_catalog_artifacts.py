@@ -52,6 +52,11 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
         if detector_id in seen_ids:
             raise ValueError(f"{detector_id}: duplicate insight id")
         seen_ids.add(detector_id)
+        required_fields = definition.get("required_fields")
+        if not isinstance(required_fields, list) or not all(
+            isinstance(field, str) and field for field in required_fields
+        ):
+            raise ValueError(f"{detector_id}: required_fields must be a list of non-empty strings")
         if "cloud_rollup" not in definition:
             raise ValueError(f"{definition['id']}: missing cloud_rollup metadata")
         spec = definition["cloud_rollup"]

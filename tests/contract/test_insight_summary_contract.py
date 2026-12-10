@@ -59,6 +59,28 @@ def test_duplicate_insight_ids_are_rejected() -> None:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("required", ["", None, [""], [123]])
+def test_malformed_required_fields_are_rejected(required: object) -> None:
+    definitions = [{"id": "test", "required_fields": required, "cloud_rollup": {}}]
+    with pytest.raises(ValueError, match="test.*required_fields"):
+        _insight_summary_contract(definitions, {"ip"})
+
+
+@pytest.mark.no_postgres
+def test_empty_all_with_alternatives_preserves_any_semantics() -> None:
+    choices = [{"field": "ja3", "group": "g3"}, {"field": "ja4", "group": "g4"}]
+    definitions = [
+        {
+            "id": "test",
+            "required_fields": [],
+            "required_any_fields": ["ja3", "ja4"],
+            "cloud_rollup": {"any": choices},
+        }
+    ]
+    assert _insight_summary_contract(definitions, {"ja3", "ja4"}) == {"test": {"required_fields": [], "any": choices}}
+
+
+@pytest.mark.no_postgres
 def test_excluding_a_field_not_required_by_the_insight_is_rejected() -> None:
     definitions = [{"id": "test", "required_fields": ["ip"], "cloud_rollup": {"exclude_fields": ["status"]}}]
     with pytest.raises(ValueError, match="test"):
