@@ -101,6 +101,40 @@ def test_cloud_catalog_json_exports_wire_slots_summary_and_sketches() -> None:
     assert cloud_cat["scoring_fields"] == [{**cf, "duckdb_type": cf["sql_type"]} for cf in _SCORING_CUSTOM_FIELDS]
 
 
+def test_virtual_csv_source_reaches_generated_widget_prerequisites(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import generate_catalog_artifacts as generator
+
+    field = catalog._v(
+        "extension_signals",
+        "Extension signals",
+        "Individual signals from a CSV field.",
+        csv_source_field="waf_sig",
+        required_fields=("ua",),
+        required_any_fields=("ja3", "ja4"),
+    )
+    csv_only = catalog._v(
+        "extension_tokens",
+        "Extension tokens",
+        "Individual tokens from a CSV field.",
+        csv_source_field="edge_score_reason",
+    )
+    monkeypatch.setattr(
+        catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field, csv_only])
+    )
+    rendered = generator._render_ts()
+    prereqs, _ = json.JSONDecoder().raw_decode(
+        rendered.split(
+            "export const GENERATED_VIRTUAL_FIELD_PREREQS: Record<string, GeneratedVirtualFieldPrereqs> = ", 1
+        )[1]
+    )
+    assert prereqs["extension_signals"] == {
+        "required_fields": ["ua", "waf_sig"],
+        "required_any_fields": ["ja3", "ja4"],
+    }
+    assert prereqs["extension_tokens"] == {"required_fields": ["edge_score_reason"]}
+    assert prereqs["waf_sig_ind"]["required_fields"] == ["waf_sig"]
+
+
 def test_synthetic_catalog_field_reaches_generated_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     from scripts import generate_catalog_artifacts as generator
 

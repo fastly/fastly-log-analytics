@@ -1110,6 +1110,9 @@ def get_virtual_field_prereqs() -> dict[str, dict[str, Any]]:
         if entry.get("group") != "VIRTUAL":
             continue
         req = [str(x) for x in entry.get("required_by", [])]
+        source = entry.get("csv_source_field")
+        if isinstance(source, str) and source and source not in req:
+            req.append(source)
         req_any = [str(x) for x in entry.get("required_any_fields", [])]
         spec: dict[str, Any] = {}
         if req:
