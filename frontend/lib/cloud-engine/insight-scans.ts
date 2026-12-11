@@ -244,8 +244,8 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
  * detector does not force unrelated detectors to load its columns or history.
  */
 export function insightFollowUpChunks(detectors: readonly string[]): { ids: string[]; windowOnly: boolean }[] {
-  const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
-  const baselineIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+  const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery");
+  const baselineIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery");
   const chunks: { ids: string[]; windowOnly: boolean }[] = [];
   for (const [candidates, windowOnly] of [[windowIds, true], [baselineIds, false]] as const) {
     for (const scan of Object.values(INSIGHT_SCANS)) {
@@ -335,7 +335,11 @@ export async function queryCloudInsights(
     && definition.required_any_fields.includes("ja4")
     && enabledFields.has("ja3") && enabledFields.has("ja4"),
   );
-  const needsStatus = !body.detectors || body.detectors.some(
+  const filtersStatus = options.filters.some((filter) => filter.field === "status" && filter.value.length > 0);
+  const statusScope = filtersStatus
+    ? compileFiltersToSql(options.filters.filter((filter) => filter.field !== "status"), false, [], engine.getCustomColumnTypes())
+    : "TRUE";
+  const needsStatus = filtersStatus || !body.detectors || body.detectors.some(
     (id) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"),
   );
   const totalsSelect = `SUM(1.0 / (${sampleProb})) FILTER (WHERE ts_ms >= ${windowStartMs}) AS requests,
@@ -348,7 +352,7 @@ export async function queryCloudInsights(
   const markerSelect = `COUNT(*) FILTER (WHERE sample_prob IS NULL) AS null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL) AS non_null_probs,
       COUNT(*) FILTER (WHERE sample_prob IS NOT NULL AND COALESCE((${validProb}), FALSE) = FALSE) AS invalid_probs,
-      ${needsStatus ? "COUNT(*) FILTER (WHERE status IS NULL OR status <= 0)" : "0"} AS invalid_statuses,
+      ${needsStatus ? `COUNT(*) FILTER (WHERE (${statusScope}) AND (status IS NULL OR status <= 0))` : "0"} AS invalid_statuses,
       ${alternativeDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND (ja3 IS NULL OR trim(ja3) = ''))` : "0"} AS invalid_ja3,
       ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja3 IS NOT NULL AND trim(ja3) <> '')` : "0"} AS valid_ja3,
       ${fingerprintDefs.length ? `COUNT(*) FILTER (WHERE (${filters || "TRUE"}) AND ja4 IS NOT NULL AND trim(ja4) <> '')` : "0"} AS valid_ja4,
@@ -515,7 +519,7 @@ export async function queryCloudInsights(
   );
   const weightedSql = (sql: string, ids?: readonly string[]) =>
     sampled && (!ids || ids.some(sampledFor)) ? weightInsightAggregateSql(sql) : sql;
-  const statusUnknownFor = (id: string) => GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status")
+  const statusUnknownFor = (id: string) => (filtersStatus || GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.required_fields.includes("status"))
     && (windowStatusUnknown || (baselineStatusUnknown
       && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")));
   const missingCoverage = new Set<string>();

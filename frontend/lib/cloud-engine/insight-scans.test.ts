@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getDuckDBEngine } from "./dashboard/test-fixtures";
 import { ALL_TABLE_FIELDS, createNodeBackend, FIELD_DUCKDB_TYPES, type DuckDBReadContext } from "./dashboard/duckdb";
 import {
-  CLOUD_INSIGHT_DETECTORS, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
+  CLOUD_INSIGHT_DETECTORS, insightFollowUpChunks, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
 } from "./insight-scans";
 import { handleInsightAvailability, INSIGHT_DEFINITIONS, SELECTABLE_FINGERPRINT_INPUT_DETECTORS } from "./insights";
 import { escapeSqlLiteral } from "./sql-validator";
@@ -383,6 +383,92 @@ describe("local Parquet insight scans", () => {
       ...options, filters: [{ field: "country", mode: "include", value: "US" }],
     });
     expect(result.insights[0].not_evaluated).toEqual({ reason: "source_coverage" });
+  });
+
+  it.each([
+    ["NULL", "include"],
+    ["0", "include"],
+    ["-1", "exclude"],
+  ] as const)("does not evaluate a status-filtered detector with status %s (%s)", async (status, mode) => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '/a', 200, 1, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', ${status}, 1, 1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, {
+      ...options, filters: [{ field: "status", mode, value: "200" }],
+    });
+    expect(result.insights[0]).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "value_coverage" },
+    });
+  });
+
+  it("evaluates a status-filtered detector when all statuses are valid", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, status, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '/a', 200, 1, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', 503, 1, 1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, {
+      ...options, filters: [{ field: "status", mode: "include", value: "200" }],
+    });
+    expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+    expect(result.insights[0].not_evaluated).toBeUndefined();
+  });
+
+  it("ignores invalid statuses outside other selected filters", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "country", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, country, status, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${current}), ${current}, '/a', 'US', 200, 1, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', 'GB', NULL, 1, 1, '${marker}')`);
+    const result = await queryCloudInsights({ ...body, detectors: ["origin_retries"] }, {
+      ...options, filters: [
+        { field: "status", mode: "include", value: "200" },
+        { field: "country", mode: "include", value: "US" },
+      ],
+    });
+    expect(result.insights[0]).toMatchObject({ severity: "clean", items: [] });
+    expect(result.insights[0].not_evaluated).toBeUndefined();
+  });
+
+  it("limits filtered status coverage to each detector's required periods", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "country", "status", "oretries", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, country, status, oretries, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/a', 'US', NULL, 0, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', 'US', 200, 1, 1, '${marker}')`);
+    const result = await queryCloudInsights({
+      ...body, detectors: ["new_country_traffic", "origin_retries"],
+    }, { ...options, filters: [{ field: "status", mode: "include", value: "200" }] });
+    expect(result.insights.find((card) => card.id === "new_country_traffic")?.not_evaluated)
+      .toEqual({ reason: "value_coverage" });
+    expect(result.insights.find((card) => card.id === "origin_retries")).toMatchObject({
+      severity: "clean", items: [],
+    });
+  });
+
+  it("checks baseline status coverage in a split follow-up", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "ip", "status", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, url, ip, status, sample_prob, _fla_source_fields_v1)
+      VALUES (epoch_ms(${baseline}), ${baseline}, '/a', '192.0.2.1', NULL, 1, '${marker}'),
+             (epoch_ms(${current}), ${current}, '/a', '192.0.2.1', 404, 1, '${marker}')`);
+    const chunk = insightFollowUpChunks(["content_discovery", "origin_retries"])
+      .find(({ ids }) => ids.includes("content_discovery"))!;
+    const result = await queryCloudInsights({ ...body, detectors: chunk.ids }, {
+      ...options, windowOnly: chunk.windowOnly,
+      filters: [{ field: "status", mode: "include", value: "404" }],
+    });
+    expect(result.insights.find((card) => card.id === "content_discovery")?.not_evaluated)
+      .toEqual({ reason: "value_coverage" });
   });
 
   it("executes every advertised Cloud algorithm against measured request data", async () => {
