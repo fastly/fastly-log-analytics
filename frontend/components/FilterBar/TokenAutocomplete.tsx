@@ -6,8 +6,8 @@ import { type UseFormRegisterReturn } from 'react-hook-form'
 import { Loader2, Search } from 'lucide-react'
 import { cn, formatCount, isIpFamilyField } from '@/lib/utils'
 import { useDebounce } from '@/hooks/useDashboardCards'
-import { useActiveLogFields, useBootstrap, useFieldValues, useLogFieldsCatalog, useMaskIps } from '@/hooks/useBootstrap'
-import { isVirtualOrCatalogFieldActive } from '@/hooks/useDashboardCardDefinitions'
+import { useActiveLogFields, useBootstrap, useFieldValues, useLogFieldsCatalog, useMaskIps, useNgwafCapability } from '@/hooks/useBootstrap'
+import { areVirtualFieldRequirementsMet, isVirtualOrCatalogFieldActive } from '@/hooks/useDashboardCardDefinitions'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -39,7 +39,12 @@ export function useCommonFilterFields() {
   const maskIps = useMaskIps()
   const { data: bootstrap } = useBootstrap()
   const { data: catalog } = useLogFieldsCatalog()
-  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const { ready: activeFieldsReady, isFieldActive, serviceId } = useActiveLogFields()
+  const needsNgwaf = (id: string) =>
+    GENERATED_VIRTUAL_FIELD_PREREQS[id]?.requires_capability === 'ngwaf_configured' &&
+    (!activeFieldsReady || areVirtualFieldRequirementsMet(id, isFieldActive))
+  const hasNgwafFilter = COMMON_FIELD_IDS.some(needsNgwaf) || (catalog?.fields ?? []).some(f => needsNgwaf(f.id))
+  const ngwafCapability = useNgwafCapability(bootstrap, serviceId, hasNgwafFilter)
   const commonFields = React.useMemo(() => {
     const items: { value: string; label: string; disabled?: boolean }[] = []
     const seen = new Set<string>()
@@ -50,6 +55,7 @@ export function useCommonFilterFields() {
           activeFieldsReady,
           isFieldActive,
           bootstrap: bootstrap as Record<string, unknown> | undefined,
+          ngwafCapability,
         }) ||
         (maskIps && isIpFamilyField(id))
       ) return
@@ -78,7 +84,7 @@ export function useCommonFilterFields() {
       }
     }
     return items
-  }, [maskIps, catalog, activeFieldsReady, isFieldActive, bootstrap, isRum])
+  }, [maskIps, catalog, activeFieldsReady, isFieldActive, bootstrap, ngwafCapability, isRum])
   return { maskIps, commonFields, isRum }
 }
 

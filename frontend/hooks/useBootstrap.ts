@@ -2,7 +2,7 @@
 
 import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { useSearchParams } from 'next/navigation'
-import { QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryClientContext, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
 import { client, unwrapClient, queryKeys, seedBootstrapDependentCaches } from "@/lib/api";
 import { DEBUG_RESPONSES_COOKIE } from "@/lib/utils";
@@ -20,6 +20,7 @@ import {
 } from '@/lib/cloud-engine/mode'
 import { syncOpsCacheForSession } from '@/lib/cloud-engine/telemetry/sources'
 import { cloudCacheIdentity } from '@/lib/cloud-engine/cache-identity'
+import { SCOPED_BOOTSTRAP_HEADER } from '@/lib/cloud-engine/bootstrap-scope'
 import { subscribeCloudMetadataInvalidation } from '@/lib/cloud-engine/metadata-cache'
 import { DEFAULT_POP_GEO, DEFAULT_POP_LOCATIONS } from '@/lib/popGeo'
 import {
@@ -210,7 +211,7 @@ export function useEffectiveServiceId(): string | null | undefined {
   const stored = useServiceStore(s => s.activeServiceId)
   const isInitialized = useServiceStore(s => s.isInitialized)
   const searchParams = useSearchParams()
-  const queryClient = useQueryClient()
+  const queryClient = useContext(QueryClientContext)
 
   if (isInitialized) return stored
   if (stored) return stored
@@ -218,7 +219,7 @@ export function useEffectiveServiceId(): string | null | undefined {
   const urlServiceId = searchParams?.get('service')
   if (urlServiceId) return urlServiceId
 
-  const bootstrap = queryClient.getQueryData(queryKeys.bootstrap()) as
+  const bootstrap = queryClient?.getQueryData(queryKeys.bootstrap()) as
     | { active_service_id?: string | null }
     | undefined
   return bootstrap?.active_service_id ?? stored
@@ -599,8 +600,120 @@ export function useActiveLogFields(serviceIdOverride?: string | null) {
       return grp ? grp.fields.some((f) => activeIds.has(f)) : false
     }
 
-    return { ready, isFieldActive, isGroupActive }
+    return { ready, isFieldActive, isGroupActive, serviceId: effectiveSid }
   }, [bootstrap, catalog, effectiveSid])
+}
+
+export function resolveNgwafCapability(
+  bootstrap: ReturnType<typeof useBootstrap>['data'],
+  serviceId: string | null | undefined,
+): boolean | null {
+  if (
+    !bootstrap ||
+    !serviceId ||
+    serviceId === bootstrap.active_service_id ||
+    (!bootstrap.active_service_id && !bootstrap.services?.length)
+  ) {
+    const value: unknown = bootstrap && Reflect.get(bootstrap, 'ngwaf_configured')
+    return value === true
+  }
+  const service = bootstrap.services?.find(s => s.service_id === serviceId)
+  if (!service) return null
+  const configured: unknown = Reflect.get(service, 'ngwaf_configured')
+  if (typeof configured === 'boolean') return configured
+  const workspace: unknown = Reflect.get(service, 'ngwaf_workspace_id')
+  if (workspace === null) return false
+  if (typeof workspace !== 'string') return null
+  return Reflect.get(bootstrap, 'runtime_mode') === 'cloud' ? workspace.trim().length > 0 : workspace.length > 0
+}
+
+const capabilityBootstrapScopes = new WeakMap<object, number>()
+let nextCapabilityBootstrapScope = 0
+
+function capabilityBootstrapScope(value: unknown): number {
+  if (!value || typeof value !== 'object') return 0
+  let scope = capabilityBootstrapScopes.get(value)
+  if (scope === undefined) {
+    scope = ++nextCapabilityBootstrapScope
+    capabilityBootstrapScopes.set(value, scope)
+  }
+  return scope
+}
+
+function bootstrapSessionChanged(
+  previous: ReturnType<typeof useBootstrap>['data'],
+  current: ReturnType<typeof useBootstrap>['data'],
+  cloud: boolean,
+): boolean {
+  if (cloud) return cloudCacheIdentity(previous) !== cloudCacheIdentity(current)
+  const before = previous?.settings
+  const after = current?.settings
+  if (after?.needs_login === true && before?.needs_login !== true) return true
+  if (typeof before?.is_remote_analyst !== 'boolean' || typeof after?.is_remote_analyst !== 'boolean') return false
+  return before.is_remote_analyst !== after.is_remote_analyst ||
+    (typeof before.analyst_email === 'string' && typeof after.analyst_email === 'string' &&
+      before.analyst_email !== after.analyst_email) ||
+    productRoleFromBootstrap(previous) !== productRoleFromBootstrap(current)
+}
+
+const fallbackCapabilityQueryClient = new QueryClient()
+
+export function useNgwafCapability(
+  bootstrap: ReturnType<typeof useBootstrap>['data'],
+  serviceId: string | null | undefined,
+  enabled = true,
+): boolean | null {
+  const queryClient = useContext(QueryClientContext)
+  const known = resolveNgwafCapability(bootstrap, serviceId)
+  const cloud = !!bootstrap && Reflect.get(bootstrap, 'runtime_mode') === 'cloud'
+  const service = bootstrap?.services?.find(item => item.service_id === serviceId)
+  const needsScopedBootstrap = !!queryClient && enabled && known === null && !!serviceId && !!service
+  const serviceScope = needsScopedBootstrap ? 1 : 0
+  const settingsScope = needsScopedBootstrap ? capabilityBootstrapScope(bootstrap?.settings) : 0
+  const userScope = needsScopedBootstrap && bootstrap ? capabilityBootstrapScope(Reflect.get(bootstrap, 'user')) : 0
+  const scoped = useQuery({
+    queryKey: ['ngwaf-bootstrap', serviceId, serviceScope, settingsScope, userScope],
+    enabled: needsScopedBootstrap,
+    queryFn: async ({ signal }) => {
+      if (!serviceId || !queryClient) return null
+      let data: ReturnType<typeof useBootstrap>['data']
+      try {
+        data = await unwrapClient(client.GET('/api/bootstrap', {
+          signal,
+          params: { query: { service_id: serviceId } },
+          headers: {
+            'x-service-id': serviceId,
+            ...(cloud ? { [SCOPED_BOOTSTRAP_HEADER]: '1' } : {}),
+          },
+        }))
+      } catch {
+        signal.throwIfAborted()
+        throw new Error('Unable to resolve selected service capability')
+      }
+      signal.throwIfAborted()
+      if (cloud && cloudCacheIdentity(bootstrap) === 'anonymous') return null
+      if (bootstrapSessionChanged(bootstrap, data, cloud)) {
+        const queryKey = queryKeys.bootstrap()
+        const alreadyFetching = queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching'
+        const refresh = () => queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false })
+        void refresh().then(() => {
+          const current = queryClient.getQueryData<ReturnType<typeof useBootstrap>['data']>(queryKey)
+          if (alreadyFetching && current && !bootstrapSessionChanged(bootstrap, current, cloud)) void refresh()
+        })
+        return null
+      }
+      return data?.active_service_id === serviceId && typeof data.ngwaf_configured === 'boolean'
+        ? data.ngwaf_configured
+        : null
+    },
+    staleTime: 5 * 60 * 1000,
+    gcTime: 5 * 60 * 1000,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  }, queryClient ?? fallbackCapabilityQueryClient)
+  return needsScopedBootstrap ? scoped.data ?? null : known
 }
 
 /**

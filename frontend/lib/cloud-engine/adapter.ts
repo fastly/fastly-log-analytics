@@ -9,6 +9,7 @@ import {
   setDashboardCacheIdentity,
 } from "./dashboard/client";
 import { cloudCacheIdentity } from "./cache-identity";
+import { SCOPED_BOOTSTRAP_HEADER } from "./bootstrap-scope";
 import { isCloudConfigMutation } from "./mode";
 import {
   GENERATED_IP_PII_FIELDS,
@@ -863,6 +864,7 @@ async function processNativeCloudBootstrap(
   response: Response,
   assertCurrent: () => void,
   acceptCurrent: () => void,
+  scoped: boolean,
 ): Promise<Response> {
   assertCurrent();
   if (!response.ok) {
@@ -899,6 +901,10 @@ async function processNativeCloudBootstrap(
     typeof debugState !== "object"
   ) {
     throw new Error("Invalid Cloud bootstrap response");
+  }
+  if (scoped) {
+    assertCurrent();
+    return response;
   }
   acceptCurrent();
   const userObj =
@@ -2894,29 +2900,32 @@ async function handleCloudRequestInner(
   if (stage && isNativeCloudRoute(request.method, path)) {
     if (path === "/api/bootstrap") {
       return withLoading(stage, async () => {
-        const generation = ++bootstrapGeneration;
+        const scoped = request.headers.get(SCOPED_BOOTSTRAP_HEADER) === "1";
+        const generation = scoped ? 0 : ++bootstrapGeneration;
         const identityGeneration = dashboardIdentityInvalidationGeneration();
         const assertCurrent = () => {
           request.signal.throwIfAborted();
-          if (generation < acceptedBootstrapGeneration ||
+          if ((!scoped && generation < acceptedBootstrapGeneration) ||
               identityGeneration !== dashboardIdentityInvalidationGeneration()) {
             throw new DOMException("The operation was aborted.", "AbortError");
           }
         };
         const acceptCurrent = () => {
           assertCurrent();
-          acceptedBootstrapGeneration = generation;
+          if (!scoped) acceptedBootstrapGeneration = generation;
         };
         request.signal.throwIfAborted();
+        const headers = new Headers(request.headers);
+        headers.delete(SCOPED_BOOTSTRAP_HEADER);
         const response = await fetch(`${url.pathname}${url.search}`, {
-          headers: request.headers,
+          headers,
           credentials: "include",
           signal: request.signal,
         });
         try {
-          return await processNativeCloudBootstrap(response, assertCurrent, acceptCurrent);
+          return await processNativeCloudBootstrap(response, assertCurrent, acceptCurrent, scoped);
         } catch (error) {
-          if (!request.signal.aborted && generation >= acceptedBootstrapGeneration &&
+          if (!scoped && !request.signal.aborted && generation >= acceptedBootstrapGeneration &&
               identityGeneration === dashboardIdentityInvalidationGeneration()) {
             acceptedBootstrapGeneration = generation;
             resetCloudMetadataCache();

@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useCallback, useMemo } from 'react'
-import { useBootstrap, useLogFieldsCatalog, useMounted } from '@/hooks/useBootstrap'
+import { useBootstrap, useEffectiveServiceId, useLogFieldsCatalog, useMounted, useNgwafCapability } from '@/hooks/useBootstrap'
 import {
   GENERATED_TOP_N_CARD_IDS,
   GENERATED_CLOUD_ONLY_CARD_IDS,
@@ -73,15 +73,19 @@ export function isVirtualOrCatalogFieldActive(
     activeFieldsReady,
     isFieldActive,
     bootstrap,
+    ngwafCapability,
   }: {
     activeFieldsReady: boolean
     isFieldActive: (id: string) => boolean
     bootstrap: object | undefined | null
+    ngwafCapability?: boolean | null
   },
 ): boolean {
   const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[fieldId]
   if (!prereq) return isFieldActive(fieldId)
-  if (!isCapabilityAvailable(prereq.requires_capability, bootstrap)) return false
+  if (prereq.requires_capability === 'ngwaf_configured' && ngwafCapability !== undefined) {
+    if (ngwafCapability !== true) return false
+  } else if (!isCapabilityAvailable(prereq.requires_capability, bootstrap)) return false
   if (!activeFieldsReady) return true
   return areVirtualFieldRequirementsMet(fieldId, isFieldActive)
 }
@@ -94,6 +98,13 @@ export function useDashboardCards(): DashboardCard[] {
   const { data: bootstrap } = useBootstrap()
   const { data: catalog } = useLogFieldsCatalog()
   const mounted = useMounted()
+  const serviceId = useEffectiveServiceId()
+  const hasNgwafCards = (catalog?.fields ?? []).some(f =>
+    GENERATED_VIRTUAL_FIELD_PREREQS[f.id]?.requires_capability === 'ngwaf_configured',
+  ) || (bootstrap?.custom_dashboard_cards ?? []).some(c =>
+    GENERATED_VIRTUAL_FIELD_PREREQS[c.id]?.requires_capability === 'ngwaf_configured',
+  )
+  const ngwafCapability = useNgwafCapability(bootstrap, serviceId, hasNgwafCards)
   const rawActiveIds = (bootstrap as { active_log_field_ids?: unknown } | undefined)?.active_log_field_ids
   const activeFieldsReady = Array.isArray(rawActiveIds)
   const activeFieldSet = useMemo(
@@ -115,6 +126,7 @@ export function useDashboardCards(): DashboardCard[] {
       activeFieldsReady,
       isFieldActive,
       bootstrap,
+      ngwafCapability,
     }
     const isCardActive = (id: string) => isVirtualOrCatalogFieldActive(id, activity)
 
@@ -150,13 +162,15 @@ export function useDashboardCards(): DashboardCard[] {
     return [...standardCards, ...customCards].filter(c => {
       if (CLOUD_ONLY_CARD_IDS.has(c.id) && !cloud) return false
       const cap = GENERATED_VIRTUAL_FIELD_PREREQS[c.id]?.requires_capability
-      if (!isCapabilityAvailable(cap, bootstrap)) return false
+      if (cap === 'ngwaf_configured') {
+        if (ngwafCapability !== true) return false
+      } else if (!isCapabilityAvailable(cap, bootstrap)) return false
       if (NON_LOGGABLE_GROUPS.has(c.id)) return false
       if (seen.has(c.id)) return false
       seen.add(c.id)
       return true
     })
-  }, [catalog, bootstrap, activeFieldsReady, isFieldActive, mounted])
+  }, [catalog, bootstrap, activeFieldsReady, isFieldActive, mounted, ngwafCapability])
 }
 
 export function usePlotlyRangeZoom(

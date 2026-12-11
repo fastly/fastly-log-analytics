@@ -124,6 +124,8 @@ vi.mock('@/hooks/useBootstrap', async (importOriginal) => {
           : actual.useActiveLogFields(...args),
     useIsDataReady: (...args: Parameters<typeof actual.useIsDataReady>) =>
       mockIsDataReady !== null ? mockIsDataReady : actual.useIsDataReady(...args),
+    useNgwafCapability: (...args: Parameters<typeof actual.useNgwafCapability>) =>
+      useSecurityActiveFields ? actual.resolveNgwafCapability(args[0], args[1]) : actual.useNgwafCapability(...args),
     useEffectiveServiceId: (...args: Parameters<typeof actual.useEffectiveServiceId>) =>
       useMockHighScaleBootstrap ? 'service-1' : actual.useEffectiveServiceId(...args),
     useBootstrapResolved: (...args: Parameters<typeof actual.useBootstrapResolved>) =>

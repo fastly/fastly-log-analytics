@@ -4,7 +4,7 @@ import React from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import type { ColumnVisibilityState } from '@tanstack/react-table'
-import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useBootstrap, useNgwafCapability } from '@/hooks/useBootstrap'
 import { areVirtualFieldRequirementsMet } from '@/hooks/useDashboardCardDefinitions'
 import { queryKeys } from '@/lib/api'
 import { GENERATED_VIRTUAL_FIELD_PREREQS } from '@/lib/generated/catalogMeta.generated'
@@ -98,17 +98,17 @@ export function BotsSection({
   summary,
   hasActiveFilters = false,
 }: BotsSectionProps) {
-  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const { ready: activeFieldsReady, isFieldActive, serviceId } = useActiveLogFields()
   const activeOptInSet = React.useMemo(
     () => (activeOptInSections ? new Set(activeOptInSections) : null),
     [activeOptInSections],
   )
   const queryClient = React.useContext(QueryClientContext)
-  const bootstrapNgwafConfigured = (
-    queryClient?.getQueryData<Record<string, unknown>>(queryKeys.bootstrap()) as
-      | { ngwaf_configured?: boolean }
-      | undefined
-  )?.ngwaf_configured
+  const bootstrap = queryClient?.getQueryData<ReturnType<typeof useBootstrap>['data']>(queryKeys.bootstrap())
+  const scopedNgwafConfigured = useNgwafCapability(bootstrap, serviceId, data?.ngwaf_configured == null)
+  const bootstrapNgwafConfigured = bootstrap && (
+    typeof bootstrap.ngwaf_configured === 'boolean' || (serviceId && serviceId !== bootstrap.active_service_id)
+  ) ? scopedNgwafConfigured : undefined
   const rdnsAvailable =
     (data as (SecurityData & { rdns_verification_available?: boolean }) | undefined)?.rdns_verification_available ?? true
   const resolvedBotColumns = React.useMemo(() => makeBotColumns(rdnsAvailable), [rdnsAvailable])
