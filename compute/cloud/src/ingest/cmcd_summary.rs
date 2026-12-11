@@ -136,6 +136,13 @@ fn get_non_empty_str(col: Option<&StringArray>, i: usize) -> Option<&str> {
     get_str(col, i).filter(|s| !s.is_empty())
 }
 
+fn source_marker_has_cmcd_sid(marker: &str) -> bool {
+    crate::catalog::source_marker_bytes(marker).is_some()
+        && marker
+            .split_once(':')
+            .is_some_and(|(_, custom)| custom.split(',').any(|entry| entry == "cmcd_sid"))
+}
+
 enum NumCol<'a> {
     Int(&'a Int64Array),
     Float(&'a Float64Array),
@@ -386,6 +393,11 @@ pub fn write_cmcd_summary(
     let mut asns: FastMap<i64, AsnAgg> = FastMap::default();
     let mut ots: BTreeMap<String, i64> = BTreeMap::new();
     let mut sfs: BTreeMap<String, (i64, Hll)> = BTreeMap::new();
+    let mut saw_cmcd_row = false;
+    let mut all_sid_captured = true;
+    let mut sid_reqs: i64 = 0;
+    let mut br_reqs: i64 = 0;
+    let mut st_reqs: i64 = 0;
 
     for batch in batches {
         let ts_ms_col = NumCol::new(batch, "ts_ms");
@@ -393,6 +405,7 @@ pub fn write_cmcd_summary(
             .column_by_name("timestamp")
             .and_then(|c| c.as_any().downcast_ref());
 
+        let source_col = str_col(batch, "_fla_source_fields_v1");
         let sid_col = str_col(batch, "cmcd_sid");
         let cid_col = str_col(batch, "cmcd_cid");
         let br_col = NumCol::new(batch, "cmcd_br");
@@ -402,6 +415,7 @@ pub fn write_cmcd_summary(
         let mtp_col = NumCol::new(batch, "cmcd_mtp");
         let ot_col = str_col(batch, "cmcd_ot");
         let sf_col = str_col(batch, "cmcd_sf");
+        let st_col = str_col(batch, "cmcd_st");
         let su_col = BoolCol::new(batch, "cmcd_su");
 
         let geo_country_col = str_col(batch, "geo_country");
@@ -422,6 +436,18 @@ pub fn write_cmcd_summary(
             let ot = get_non_empty_str(ot_col, i);
             if sid.is_none() && br.is_none() && bl.is_none() && ot.is_none() {
                 continue;
+            }
+            saw_cmcd_row = true;
+            let marker = get_str(source_col, i);
+            all_sid_captured &= sid.is_some() || marker.is_some_and(source_marker_has_cmcd_sid);
+            if sid.is_some() {
+                sid_reqs += 1;
+            }
+            if br.is_some() {
+                br_reqs += 1;
+            }
+            if get_non_empty_str(st_col, i).is_some() {
+                st_reqs += 1;
             }
 
             let ts_ms = ts_ms_col
@@ -864,6 +890,32 @@ pub fn write_cmcd_summary(
         });
     }
 
+    if saw_cmcd_row {
+        if all_sid_captured {
+            rows.push(RowOut {
+                kind: "dim_totals".into(),
+                key: Some("cmcd_sid".into()),
+                truncated: Some(false),
+                reqs: Some(sid_reqs),
+                ..Default::default()
+            });
+        }
+        rows.push(RowOut {
+            kind: "dim_totals".into(),
+            key: Some("bitrate_ladder".into()),
+            truncated: Some(false),
+            reqs: Some(br_reqs),
+            ..Default::default()
+        });
+        rows.push(RowOut {
+            kind: "dim_totals".into(),
+            key: Some("stream_type_dist".into()),
+            truncated: Some(false),
+            reqs: Some(st_reqs),
+            ..Default::default()
+        });
+    }
+
     let batch = build_batch(&rows)?;
     convert::encode_record_batch(
         schema(),
@@ -1102,6 +1154,10 @@ pub struct BundleAcc {
     sessions: BTreeMap<String, (i64, Option<i64>, Option<i64>)>,
     /// `(truncated, reqs)` per `totals` key.
     totals: BTreeMap<String, (bool, i64)>,
+    /// Number of folded source files.
+    sources: u64,
+    /// `dim_totals` key -> `(sources_with_key, sum_of_reqs)`.
+    dim_totals: BTreeMap<String, (u64, i64)>,
 }
 
 fn add<T: std::ops::Add<Output = T> + Copy>(into: &mut Option<T>, v: Option<T>) {
@@ -1146,14 +1202,25 @@ impl BundleAcc {
             .map_err(|_| "cmcd_summary_unreadable")?
             .build()
             .map_err(|_| "cmcd_summary_unreadable")?;
+        let mut seen_dims: BTreeMap<String, i64> = BTreeMap::new();
         for batch in reader {
             let batch = batch.map_err(|_| "cmcd_summary_unreadable")?;
-            self.fold_batch(&batch)?;
+            self.fold_batch(&batch, &mut seen_dims)?;
+        }
+        self.sources += 1;
+        for (name, n) in seen_dims {
+            let entry = self.dim_totals.entry(name).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += n;
         }
         Ok(())
     }
 
-    fn fold_batch(&mut self, batch: &RecordBatch) -> Result<(), String> {
+    fn fold_batch(
+        &mut self,
+        batch: &RecordBatch,
+        seen_dims: &mut BTreeMap<String, i64>,
+    ) -> Result<(), String> {
         let r = Read { batch };
         let kind = r
             .col::<StringArray>("kind")
@@ -1190,6 +1257,14 @@ impl BundleAcc {
                     let t = self.totals.entry(name.to_owned()).or_default();
                     t.0 |= truncated.is_some_and(|a| a.is_valid(i) && a.value(i));
                     t.1 = t.1.max(opt_i(reqs, i).unwrap_or(0));
+                }
+                "dim_totals" => {
+                    let Some(name) = key_at else { continue };
+                    let n = opt_i(reqs, i).unwrap_or(0);
+                    seen_dims
+                        .entry(name.to_owned())
+                        .and_modify(|cur| *cur += n)
+                        .or_insert(n);
                 }
                 "session" => {
                     let Some(sid) = key_at else { continue };
@@ -1313,6 +1388,17 @@ impl BundleAcc {
                 reqs: Some((*reqs).max(kept.get(name.as_str()).copied().unwrap_or(0))),
                 ..Default::default()
             });
+        }
+        for (name, (count, reqs)) in &self.dim_totals {
+            if *count == self.sources && self.sources > 0 {
+                out.push(RowOut {
+                    kind: "dim_totals".into(),
+                    key: Some(name.clone()),
+                    truncated: Some(false),
+                    reqs: Some(*reqs),
+                    ..Default::default()
+                });
+            }
         }
         for (sid, (reqs, first, last)) in &self.sessions {
             out.push(RowOut {

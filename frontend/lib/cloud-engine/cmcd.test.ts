@@ -1619,4 +1619,108 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       await engine.reset();
     }
   });
+
+  it("distinguishes 0 captured sessions from uncaptured cmcd_sid and gates residual sections on dim_totals", async () => {
+    const t0 = 1_800_000_000_000;
+    const t1 = t0 + 300_000;
+    const makeSummary = (dimRows: Array<{ key: string; reqs: number }>) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "kind", type: "STRING", data: ["bucket", "sf", ...dimRows.map(() => "dim_totals")] },
+          { name: "bucket", type: "INT64", data: [BigInt(t0), null, ...dimRows.map(() => null)] },
+          { name: "key", type: "STRING", data: [null, "h", ...dimRows.map((d) => d.key)] },
+          { name: "label", type: "STRING", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false, ...dimRows.map(() => false)] },
+          { name: "reqs", type: "INT64", data: [BigInt(2), BigInt(2), ...dimRows.map((d) => BigInt(d.reqs))] },
+          { name: "sid_hll", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "rebuffer_events", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "rebuffer_sid_hll", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "has_bs", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_su", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_ot", type: "INT64", data: [BigInt(2), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_bl", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_br", type: "INT64", data: [BigInt(2), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_mtp", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "has_cid", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "br_sum", type: "DOUBLE", data: [4000, 0, ...dimRows.map(() => null)] },
+          { name: "br_n", type: "INT64", data: [BigInt(2), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "tb_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "tb_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "bl_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "bl_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "mtp_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "mtp_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "v_br_sum", type: "DOUBLE", data: [4000, 0, ...dimRows.map(() => null)] },
+          { name: "v_br_n", type: "INT64", data: [BigInt(2), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "v_tb_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "v_tb_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "v_bl_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "v_bl_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "util_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "util_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "util_all_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "util_all_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "startup_requests", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "su_bl_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "su_bl_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "su_ttfb_sum", type: "DOUBLE", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "su_ttfb_n", type: "INT64", data: [BigInt(0), BigInt(0), ...dimRows.map(() => null)] },
+          { name: "v_bl_hist", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "bl_hist", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "v_mtp_hist", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "mtp_hist", type: "BYTE_ARRAY", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "min_ts", type: "INT64", data: [BigInt(t0 + 1000), null, ...dimRows.map(() => null)] },
+          { name: "max_ts", type: "INT64", data: [BigInt(t0 + 2000), null, ...dimRows.map(() => null)] },
+          { name: "first_ts", type: "INT64", data: [null, null, ...dimRows.map(() => null)] },
+          { name: "last_ts", type: "INT64", data: [null, null, ...dimRows.map(() => null)] },
+        ],
+      });
+
+    const queryWith = async (key: string, bytes: ArrayBuffer) =>
+      cmcdFromRollup(
+        { start_time: new Date(t0).toISOString(), end_time: new Date(t1).toISOString(), bucket_seconds: 300 },
+        {
+          async fetchJson() {
+            return {
+              files: [{ key, start: new Date(t0).toISOString(), end: new Date(t1).toISOString(), size: bytes.byteLength, rows: 2 }],
+              next_cursor: null,
+              complete: true,
+            };
+          },
+          async fetchFile() {
+            return { bytes, cached: false };
+          },
+        },
+      );
+
+    // 1. cmcd_sid captured with 0 sessions; bitrate_ladder present (2), stream_type_dist absent (0).
+    const capturedZero = await queryWith(
+      "processed/request/cmcd_summary/window=cap0.parquet",
+      makeSummary([
+        { key: "cmcd_sid", reqs: 0 },
+        { key: "bitrate_ladder", reqs: 2 },
+        { key: "stream_type_dist", reqs: 0 },
+      ]),
+    );
+    expect(capturedZero?.overview.active_sessions).toBe(0);
+    expect(capturedZero?.overview.peak_viewers).toBe(0);
+    expect(capturedZero?.summary.active_sessions).toBe(0);
+    expect(capturedZero?.sessions_ts.length).toBeGreaterThan(0);
+    expect(getCmcdResidualSections(capturedZero)).toEqual(["bitrate_ladder"]);
+
+    // 2. cmcd_sid uncaptured (no dim_totals cmcd_sid, 0 sessions); both residual sections empty (0).
+    const uncaptured = await queryWith(
+      "processed/request/cmcd_summary/window=uncap.parquet",
+      makeSummary([
+        { key: "bitrate_ladder", reqs: 0 },
+        { key: "stream_type_dist", reqs: 0 },
+      ]),
+    );
+    expect(uncaptured?.overview.active_sessions).toBeNull();
+    expect(uncaptured?.overview.peak_viewers).toBeNull();
+    expect(uncaptured?.summary.active_sessions).toBeNull();
+    expect(uncaptured?.summary.peak_viewers).toBeNull();
+    expect(uncaptured?.sessions_ts).toEqual([]);
+    expect(getCmcdResidualSections(uncaptured)).toEqual([]);
+  });
 });

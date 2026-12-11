@@ -11,7 +11,7 @@ import { readColumns } from "./dashboard/parquet";
 import { mapLimit } from "./dashboard/sources";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import { fetchLanes } from "./fetch-lanes";
-import { hasFilterValues } from "./rollup-sections";
+import { hasFilterValues, type CmcdAggregateSection } from "./rollup-sections";
 export { getCmcdResidualSections, isCmcdPartial, type CmcdAggregateSection } from "./rollup-sections";
 import { formatAsnDisplayLabel, loadAsnNames } from "./asn-names";
 
@@ -249,8 +249,6 @@ function round2(value: number | null): number | null {
   return value == null || !Number.isFinite(value) ? null : roundTo(value, 2);
 }
 
-const CMCD_RESIDUAL_SECTIONS = ["bitrate_ladder", "stream_type_dist"] as const;
-
 /** Whether `cmcd_summary` may answer this /api/cmcd/aggregates read. */
 export function cmcdRollupEligible(params: CmcdQueryParams): boolean {
   if (
@@ -419,8 +417,11 @@ async function cmcdFromFiles(
   const ots = new Map<string, number>();
   const sfs = new Map<string, { reqs: number; sidHll: Hll }>();
   const truncated = new Set<string>();
+  const fileDimTotals: Array<Map<string, number>> = [];
 
   await mapLimit(files, CMCD_FETCH_CONCURRENCY, async (file) => {
+    const dims = new Map<string, number>();
+    fileDimTotals.push(dims);
     signal?.throwIfAborted();
     const cacheKey = cmcdFileCacheKey(source, file);
     let decoded = getCachedCmcdFile(cacheKey);
@@ -492,6 +493,10 @@ async function cmcdFromFiles(
       const key = str(keyCol, i);
       if (kind === "totals") {
         if (key && truncCol?.[i] === true) truncated.add(key);
+        continue;
+      }
+      if (kind === "dim_totals") {
+        if (key) dims.set(key, (dims.get(key) ?? 0) + num(reqsCol, i));
         continue;
       }
       if (kind === "bucket") {
@@ -684,6 +689,18 @@ async function cmcdFromFiles(
 
   const activeSessions = Math.round(overall.sidHll.count());
   const rebufferSessions = Math.round(overall.rebufferSidHll.count());
+  const allFilesHaveDim = (name: string): { present: boolean; reqs: number } => {
+    if (fileDimTotals.length === 0) return { present: false, reqs: 0 };
+    let total = 0;
+    for (const dims of fileDimTotals) {
+      const v = dims.get(name);
+      if (v === undefined) return { present: false, reqs: 0 };
+      total += v;
+    }
+    return { present: true, reqs: total };
+  };
+  const sidCaptured = allFilesHaveDim("cmcd_sid").present;
+  const sessionsKnown = sidCaptured || activeSessions > 0;
   const hasOt = overall.hasOt > 0;
   const has = (key: keyof Pick<BucketAgg, "hasBs" | "hasSu" | "hasBl" | "hasBr" | "hasMtp" | "hasCid">) =>
     overall[key] > 0;
@@ -938,14 +955,24 @@ async function cmcdFromFiles(
     }))
     .sort((a, b) => b.session_count - a.session_count || a.format.localeCompare(b.format));
 
+  const ladderMarker = allFilesHaveDim("bitrate_ladder");
+  const streamTypeMarker = allFilesHaveDim("stream_type_dist");
+  const needLadder = ladderMarker.present ? ladderMarker.reqs > 0 : overall.hasBr > 0;
+  const needStreamType = streamTypeMarker.present ? streamTypeMarker.reqs > 0 : sfs.size > 0;
+  const partialSections: CmcdAggregateSection[] = [];
+  if (!params.sections?.length) {
+    if (needLadder) partialSections.push("bitrate_ladder");
+    if (needStreamType) partialSections.push("stream_type_dist");
+  }
+
   return {
     available,
     has_data: true,
     _approx: true,
     _approx_note: "Throughput percentiles are reconstructed from rollup histograms.",
     overview: {
-      active_sessions: activeSessions,
-      peak_viewers: peakViewers,
+      active_sessions: sessionsKnown ? activeSessions : null,
+      peak_viewers: sessionsKnown ? peakViewers : null,
       avg_session_duration: sessions.size > 0 ? Math.round(totalDurationSec / sessions.size) : null,
       rebuffer_rate: hasBsEffective && activeSessions ? roundTo((rebufferSessions * 100) / activeSessions, 2) : null,
       avg_bitrate: round2(hasOt ? (overall.vBrN > 0 ? overall.vBrSum / overall.vBrN : null) : (overall.brN > 0 ? overall.brSum / overall.brN : null)),
@@ -953,20 +980,20 @@ async function cmcdFromFiles(
       median_throughput: histQuantile(hasOt ? overall.vMtpHist : overall.mtpHist, 0.5),
     },
     summary: {
-      active_sessions: activeSessions,
+      active_sessions: sessionsKnown ? activeSessions : null,
       total_requests: totalRequests,
       rebuffer_events: rebufferEvents,
       rebuffer_rate: rebufferRate,
       avg_bitrate_kbps: roundTo(avgBitrate, 1),
       avg_buffer_ms: roundTo(overall.blN > 0 ? overall.blSum / overall.blN : 0, 1),
       avg_throughput_kbps: roundTo(overall.mtpN > 0 ? overall.mtpSum / overall.mtpN : 0, 1),
-      peak_viewers: peakViewers,
+      peak_viewers: sessionsKnown ? peakViewers : null,
       avg_session_duration: avgSessionDuration,
       utilization_ratio: utilizationRatio,
     },
     ...padCmcdTimeseries(
       {
-        sessions_ts,
+        sessions_ts: sessionsKnown ? sessions_ts : [],
         buffer_health_ts: has("hasBl") ? buffer_health_ts : [],
         bitrate_ts: has("hasBr") ? bitrate_ts : [],
         throughput_ts: has("hasMtp") ? throughput_ts : [],
@@ -984,9 +1011,6 @@ async function cmcdFromFiles(
     session_duration_dist,
     bitrate_ladder: [],
     stream_type_dist: [],
-    partial_sections:
-      !params.sections?.length && (overall.hasBr > 0 || sfs.size > 0)
-        ? [...CMCD_RESIDUAL_SECTIONS]
-        : [],
+    partial_sections: partialSections,
   };
 }

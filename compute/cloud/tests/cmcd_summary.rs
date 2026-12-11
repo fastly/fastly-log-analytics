@@ -450,3 +450,93 @@ fn bundle_merge_is_the_lossless_union_of_its_windows() {
         "a bundle folds back to itself"
     );
 }
+
+fn source_marker_with(fields: &[&str]) -> String {
+    format!("{}:{}", hex::encode([0u8; 32]), fields.join(","))
+}
+
+#[test]
+fn dim_totals_distinguishes_captured_zero_sessions_from_uncaptured_cmcd_sid() {
+    let schema = convert::RequestSchema::for_fields(&json!({
+        "custom_fields": [
+            {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": true},
+            {"name": "cmcd_br", "duckdb_type": "BIGINT", "enabled": true},
+            {"name": "cmcd_ot", "duckdb_type": "VARCHAR", "enabled": true},
+            {"name": "cmcd_st", "duckdb_type": "VARCHAR", "enabled": true},
+        ]
+    }));
+    let convert_rows = |rows: &[Value]| -> RecordBatch {
+        let gz = common::zstd_ndjson(rows);
+        convert::convert_object_capped(&gz, WINDOW, BASE, u64::MAX, &schema)
+            .unwrap()
+            .windows
+            .into_values()
+            .next()
+            .unwrap()
+    };
+
+    let captured_marker = source_marker_with(&["cmcd_sid", "cmcd_br"]);
+    let uncaptured_marker = source_marker_with(&["cmcd_br"]);
+
+    let captured_batch = convert_rows(&[json!({
+        "timestamp": iso(BASE * 1000 + 1_000),
+        "cmcd_sid": null,
+        "cmcd_br": 2500,
+        "cmcd_ot": "v",
+        "_fla_source_fields_v1": captured_marker,
+    })]);
+    let captured_bytes = cmcd_summary::write_cmcd_summary(&[&captured_batch], BASE).unwrap();
+    let captured_rows = read_rows(&captured_bytes);
+    assert_eq!(find(&captured_rows, "dim_totals", "cmcd_sid")["reqs"], 0);
+    assert_eq!(find(&captured_rows, "dim_totals", "bitrate_ladder")["reqs"], 1);
+    assert_eq!(find(&captured_rows, "dim_totals", "stream_type_dist")["reqs"], 0);
+
+    let uncaptured_batch = convert_rows(&[json!({
+        "timestamp": iso(BASE * 1000 + 2_000),
+        "cmcd_sid": null,
+        "cmcd_br": 2500,
+        "cmcd_ot": "v",
+        "cmcd_st": "l",
+        "_fla_source_fields_v1": uncaptured_marker,
+    })]);
+    let uncaptured_bytes = cmcd_summary::write_cmcd_summary(&[&uncaptured_batch], BASE).unwrap();
+    let uncaptured_rows = read_rows(&uncaptured_bytes);
+    assert!(
+        !uncaptured_rows
+            .iter()
+            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
+        "uncaptured cmcd_sid must not emit dim_totals cmcd_sid"
+    );
+    assert_eq!(find(&uncaptured_rows, "dim_totals", "bitrate_ladder")["reqs"], 1);
+    assert_eq!(find(&uncaptured_rows, "dim_totals", "stream_type_dist")["reqs"], 1);
+
+    let legacy_batch = convert_rows(&[json!({
+        "timestamp": iso(BASE * 1000 + 3_000),
+        "cmcd_sid": null,
+        "cmcd_br": 1500,
+        "cmcd_ot": "v",
+    })]);
+    let legacy_bytes = cmcd_summary::write_cmcd_summary(&[&legacy_batch], BASE).unwrap();
+    let legacy_rows = read_rows(&legacy_bytes);
+    assert!(
+        !legacy_rows
+            .iter()
+            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
+        "missing _fla_source_fields_v1 with null cmcd_sid must not emit dim_totals cmcd_sid"
+    );
+
+    // Merging captured + uncaptured drops cmcd_sid capture proof; merging two captured windows keeps it.
+    let mixed_merged = cmcd_summary::merge_windows(&[&captured_bytes, &uncaptured_bytes]).unwrap();
+    let mixed_rows = read_rows(&mixed_merged);
+    assert!(
+        !mixed_rows
+            .iter()
+            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid"))
+    );
+    assert_eq!(find(&mixed_rows, "dim_totals", "bitrate_ladder")["reqs"], 2);
+    assert_eq!(find(&mixed_rows, "dim_totals", "stream_type_dist")["reqs"], 1);
+
+    let both_captured = cmcd_summary::merge_windows(&[&captured_bytes, &captured_bytes]).unwrap();
+    let both_rows = read_rows(&both_captured);
+    assert_eq!(find(&both_rows, "dim_totals", "cmcd_sid")["reqs"], 0);
+}
