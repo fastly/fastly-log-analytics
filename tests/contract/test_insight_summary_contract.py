@@ -178,6 +178,14 @@ def test_malformed_rollup_metadata_is_rejected(metadata: dict) -> None:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("insight_id", ["botnet_grouping", "residential_fingerprint_dispersion"])
+def test_insight_result_limit_is_declared_as_ten(insight_id: str) -> None:
+    from backend.core.insight_definitions import insight_result_limit
+
+    assert insight_result_limit(insight_id) == 10
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize(
     ("alternatives", "choices"),
     [

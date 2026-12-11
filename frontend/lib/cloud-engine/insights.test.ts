@@ -735,4 +735,73 @@ describe("cloud-engine insights module", () => {
     expect(env.insights.find((c) => c.id === "repeated_patterns")?.items[0]).toMatchObject({ label: "198.51.100.xxx", baseline_label: "jitter (σ)", unit: "s interval", meta: { score: expect.any(Number), cv: 0.01, modal_frac: 0.95, mean_interval_s: 30, stddev_s: 0.2, mode_gap_s: 30, n_gaps: 20, n_events: 21, span_s: 600, distinct_ua: 1 } });
     expect(env.insights.find((c) => c.id === "repeated_patterns_fp")?.items[0]).toMatchObject({ label: "t13d_cron", baseline_label: "jitter (σ)", unit: "s interval", severity: "critical", meta: { distinct_ip: 4, filters: { ja4: "t13d_cron" } } });
   });
+
+  it("sorts botnet_grouping by ip_ratio DESC and residential_fingerprint_dispersion by asn_expansion_ratio DESC, both limited to 10", async () => {
+    const botnetRows = [
+      { fp: "fp_low_ratio_big_diff", cipher: null, w_ips: 50, w_reqs: 500, b_ips: 240 }, // ip_ratio = 5, |diff| = 190
+      { fp: "fp_mid_ratio", cipher: null, w_ips: 15, w_reqs: 150, b_ips: 0 }, // ip_ratio = 15, |diff| = 15
+      { fp: "fp_top_ratio", cipher: null, w_ips: 100, w_reqs: 1000, b_ips: 24 }, // ip_ratio = 100, |diff| = 76
+      ...Array.from({ length: 9 }, (_, i) => ({
+        fp: `fp_extra_${i}`,
+        cipher: null,
+        w_ips: 20 + i,
+        w_reqs: 200,
+        b_ips: 24,
+      })),
+    ];
+    const rfdRows = [
+      { fp: "rfd_low", cipher: null, rfd_w_ips: 40, rfd_w_asns: 5, rfd_w_reqs: 100, rfd_b_ips: 2, rfd_b_asns: 5 }, // ratio = 1.0
+      { fp: "rfd_top", cipher: null, rfd_w_ips: 40, rfd_w_asns: 20, rfd_w_reqs: 100, rfd_b_ips: 2, rfd_b_asns: 2 }, // ratio = 10.0
+      { fp: "rfd_second", cipher: null, rfd_w_ips: 40, rfd_w_asns: 15, rfd_w_reqs: 100, rfd_b_ips: 2, rfd_b_asns: 3 }, // ratio = 5.0
+      ...Array.from({ length: 9 }, (_, i) => ({
+        fp: `rfd_extra_${i}`,
+        cipher: null,
+        rfd_w_ips: 40,
+        rfd_w_asns: 7 + i,
+        rfd_w_reqs: 100,
+        rfd_b_ips: 2,
+        rfd_b_asns: 4, // ratio = 1.75 .. 3.75
+      })),
+    ];
+
+    const env = await handleInsights(
+      {
+        service_id: "svc-sort-limit",
+        window_size_hrs: 1,
+        baseline_hours: 24,
+        detectors: ["botnet_grouping", "residential_fingerprint_dispersion"],
+      },
+      {
+        availableColumns: new Set(["ip", "ja4", "asn", "p_type", "timestamp"]),
+        availableHistoryHours: 48,
+        windowTotalRequests: 5000,
+        baselineTotalRequests: 120000,
+        fpAggregateRowsByDetector: {
+          botnet_grouping: botnetRows,
+          residential_fingerprint_dispersion: rfdRows,
+        },
+        fpAggregateRows: rfdRows,
+      } as never,
+    );
+
+    const botnet = env.insights.find((c) => c.id === "botnet_grouping")!;
+    expect(botnet.items).toHaveLength(10);
+    expect(botnet.summary).toContain("12 anomalies detected; showing 10");
+    expect(botnet.items.slice(0, 3).map((item) => item.label)).toEqual([
+      "fp_top_ratio",
+      "fp_extra_8",
+      "fp_extra_7",
+    ]);
+    expect(botnet.items.map((item) => item.label)).not.toContain("fp_low_ratio_big_diff");
+
+    const rfd = env.insights.find((c) => c.id === "residential_fingerprint_dispersion")!;
+    expect(rfd.items).toHaveLength(10);
+    expect(rfd.summary).toContain("12 anomalies detected; showing 10");
+    expect(rfd.items.slice(0, 3).map((item) => item.label)).toEqual([
+      "rfd_top",
+      "rfd_second",
+      "rfd_extra_8",
+    ]);
+    expect(rfd.items.map((item) => item.label)).not.toContain("rfd_low");
+  });
 });

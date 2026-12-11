@@ -1981,6 +1981,10 @@ export async function handleInsights(
     }
     if (d.id === "cache_ttl_mismatch") {
       items.sort((a, b) => Math.round(Number(b.meta.avg_ttl_s)) - Math.round(Number(a.meta.avg_ttl_s)));
+    } else if (d.id === "botnet_grouping") {
+      items.sort((a, b) => Number(b.meta.ip_ratio) - Number(a.meta.ip_ratio));
+    } else if (d.id === "residential_fingerprint_dispersion") {
+      items.sort((a, b) => Number(b.meta.asn_expansion_ratio) - Number(a.meta.asn_expansion_ratio));
     } else if (d.id === "origin_retries") {
       items.sort((a, b) => {
         const diff = b.current_val - a.current_val;
@@ -1996,7 +2000,7 @@ export async function handleInsights(
         const isNull = (item: InsightItem) => (item.meta.filters as { url?: unknown })?.url == null;
         return Number(isNull(a)) - Number(isNull(b));
       });
-    } else if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "residential_fingerprint_dispersion", "session_harvesting"].includes(d.id)) {
+    } else if (!["repeated_patterns", "repeated_patterns_fp", "low_and_slow", "impossible_distance", "crawler_disparity", "image_optimization_opportunities", "asn_metro_performance", "stale_browser_version", "orphaned_deep_crawl", "session_harvesting"].includes(d.id)) {
       items.sort((a, b) => Math.abs(b.current_val - (b.baseline_val ?? 0)) - Math.abs(a.current_val - (a.baseline_val ?? 0)));
     }
     const findings = items.slice(0, d.result_limit ?? 15);

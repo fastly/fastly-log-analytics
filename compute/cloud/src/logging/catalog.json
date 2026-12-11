@@ -3084,6 +3084,7 @@
       "required_groups": [
         "H"
       ],
+      "result_limit": 10,
       "cloud_rollup": {
         "any": [
           {
@@ -4001,6 +4002,7 @@
         "H",
         "I"
       ],
+      "result_limit": 10,
       "cloud_rollup": {
         "any": [
           {
