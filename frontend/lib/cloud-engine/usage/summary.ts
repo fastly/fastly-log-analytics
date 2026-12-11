@@ -388,6 +388,7 @@ export async function fetchIngestDeletedIntervals(
   options: {
     minimumBilledDays?: number;
     outputsFromMs?: number | null;
+    deletedParquetSinceMs?: number | null;
     signal?: AbortSignal;
   } = {},
 ): Promise<IngestDeletedIntervalsResult> {
@@ -402,6 +403,7 @@ export async function fetchIngestDeletedIntervals(
       ...identity,
       minimumBilledDays,
       outputsFromMs: options.outputsFromMs,
+      deletedParquetSinceMs: options.deletedParquetSinceMs,
       signal: options.signal,
     });
     return {
@@ -1855,7 +1857,7 @@ export async function fetchUsageInput(
               ...resolvedIdentity,
               signal,
               columns: FOS_USAGE_COLUMNS,
-              rangeProject: false,
+              rangeProject: true,
               sort: false,
             }),
           )
@@ -1864,7 +1866,7 @@ export async function fetchUsageInput(
               ...resolvedIdentity,
               signal,
               columns: API_TELEMETRY_COLUMNS,
-              rangeProject: false,
+              rangeProject: true,
               sort: false,
             })
           : read(kind, cronRunsRange, {
@@ -1976,7 +1978,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
     {
       ...resolvedIdentity,
       signal,
-      rangeProject: false,
+      rangeProject: kind === "fos_usage" || kind === "api_telemetry",
       ...(kind === "fos_usage"
         ? { columns: FOS_USAGE_COLUMNS, sort: false }
         : kind === "api_telemetry"

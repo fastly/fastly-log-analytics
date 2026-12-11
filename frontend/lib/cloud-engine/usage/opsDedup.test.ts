@@ -350,9 +350,9 @@ describe("Cloud /usage ops deduplication and memoization", () => {
           return [opts.kind, opts];
         }),
     );
-    expect(postedByKind.fos_usage.rangeProject).toBe(false);
+    expect(postedByKind.fos_usage.rangeProject).not.toBe(false);
     expect(postedByKind.fos_usage.sort).toBe(false);
-    expect(postedByKind.api_telemetry.rangeProject).toBe(false);
+    expect(postedByKind.api_telemetry.rangeProject).not.toBe(false);
     expect(postedByKind.api_telemetry.sort).toBe(false);
     expect(postedByKind.api_telemetry.columns).toContain("vcpu_ms");
     expect(postedByKind.api_telemetry.columns).not.toContain("details_json");

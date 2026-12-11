@@ -1338,4 +1338,41 @@ describe("local Parquet insight scans", () => {
     await expect(queryCloudInsights(body, { ...options, engine: read })).rejects.toThrow("Local query failed");
     execute.mockRestore();
   });
+
+  it("separates summary-eligible detectors from raw-only siblings in follow-up chunks", () => {
+    const chunks = insightFollowUpChunks([
+      "credential_enumeration",
+      "low_and_slow",
+      "request_size_anomaly",
+      "new_probe_urls",
+      "payload_compression_regression",
+      "metro_delivery_degradation",
+      "region_latency",
+      "origin_retries",
+    ]);
+    const rawIp = chunks.find((c) => !c.windowOnly && c.ids.includes("request_size_anomaly"));
+    const summaryIp = chunks.find((c) => !c.windowOnly && c.ids.includes("credential_enumeration"));
+    expect(rawIp?.ids).toEqual(["request_size_anomaly"]);
+    expect(summaryIp?.ids).toEqual(["credential_enumeration", "low_and_slow"]);
+
+    const rawUrl = chunks.find((c) => !c.windowOnly && c.ids.includes("payload_compression_regression"));
+    const summaryUrl = chunks.find((c) => !c.windowOnly && c.ids.includes("new_probe_urls"));
+    expect(rawUrl?.ids).toEqual(["payload_compression_regression"]);
+    expect(summaryUrl?.ids).toEqual(["new_probe_urls"]);
+
+    const rawGeo = chunks.find((c) => !c.windowOnly && c.ids.includes("region_latency"));
+    const summaryGeo = chunks.find((c) => !c.windowOnly && c.ids.includes("metro_delivery_degradation"));
+    expect(rawGeo?.ids).toEqual(["region_latency"]);
+    expect(summaryGeo?.ids).toEqual(["metro_delivery_degradation"]);
+
+    const rollupFiltered = insightFollowUpChunks(
+      ["credential_enumeration", "low_and_slow", "session_harvesting"],
+      { deferred: new Set(["low_and_slow"]) },
+    );
+    expect(rollupFiltered.find((c) => c.ids.includes("credential_enumeration"))?.ids).toEqual([
+      "credential_enumeration",
+      "session_harvesting",
+    ]);
+    expect(rollupFiltered.find((c) => c.ids.includes("low_and_slow"))?.ids).toEqual(["low_and_slow"]);
+  });
 });

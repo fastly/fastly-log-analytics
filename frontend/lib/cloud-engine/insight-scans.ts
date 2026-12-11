@@ -239,20 +239,55 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
   repeated_patterns_fp: ["ja4", "ja3", "ip", "ua"],
 };
 
+function isRawFingerprintBaselineDetector(id: string): boolean {
+  if (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id)) return false;
+  const def = INSIGHT_DEFINITIONS.find((d) => d.id === id);
+  return def ? fingerprintInputForInsight(def, "ja4") !== null : false;
+}
+
 /**
  * Splits a follow-up by coalesced scan and baseline need so an expensive
- * detector does not force unrelated detectors to load its columns or history.
+ * or raw-only detector does not poison summary-backed siblings into scanning
+ * raw history. Emits window-only scans first, summary-backed scans second,
+ * and raw-only/uncovered scans last.
  */
-export function insightFollowUpChunks(detectors: readonly string[]): { ids: string[]; windowOnly: boolean }[] {
+export function insightFollowUpChunks(
+  detectors: readonly string[],
+  options?: {
+    deferred?: ReadonlySet<string>;
+    schemaUnevaluated?: ReadonlySet<string>;
+    hasBaseline?: boolean;
+  },
+): { ids: string[]; windowOnly: boolean; summaryCovered: boolean }[] {
   const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery");
   const baselineIds = detectors.filter((id) => !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery");
-  const chunks: { ids: string[]; windowOnly: boolean }[] = [];
-  for (const [candidates, windowOnly] of [[windowIds, true], [baselineIds, false]] as const) {
-    for (const scan of Object.values(INSIGHT_SCANS)) {
-      const ids = candidates.filter((id) => (scan.ids as readonly string[]).includes(id));
-      if (ids.length) chunks.push({ ids, windowOnly });
-    }
+  const chunks: { ids: string[]; windowOnly: boolean; summaryCovered: boolean }[] = [];
+  for (const scan of Object.values(INSIGHT_SCANS)) {
+    const ids = windowIds.filter((id) => (scan.ids as readonly string[]).includes(id));
+    if (ids.length) chunks.push({ ids, windowOnly: true, summaryCovered: false });
   }
+  const hasCoverageFilter = options?.deferred !== undefined || options?.schemaUnevaluated !== undefined;
+  const hasBaseline = options?.hasBaseline ?? true;
+  const isSummaryDetector = (id: string): boolean => {
+    if (!hasBaseline || isRawFingerprintBaselineDetector(id)) return false;
+    if (GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.raw_only) return false;
+    if (options?.deferred?.has(id) || options?.schemaUnevaluated?.has(id)) return false;
+    return true;
+  };
+  const summaryGroups: string[][] = [];
+  const rawGroups: string[][] = [];
+  for (const scan of Object.values(INSIGHT_SCANS)) {
+    const ids = baselineIds.filter((id) => (scan.ids as readonly string[]).includes(id));
+    if (!ids.length) continue;
+    const summaryIds = hasCoverageFilter || ids.some((id) => !isSummaryDetector(id))
+      ? ids.filter(isSummaryDetector)
+      : ids;
+    const rawIds = ids.filter((id) => !summaryIds.includes(id));
+    if (summaryIds.length) summaryGroups.push(summaryIds);
+    if (rawIds.length) rawGroups.push(rawIds);
+  }
+  for (const ids of summaryGroups) chunks.push({ ids, windowOnly: false, summaryCovered: true });
+  for (const ids of rawGroups) chunks.push({ ids, windowOnly: false, summaryCovered: false });
   return chunks;
 }
 

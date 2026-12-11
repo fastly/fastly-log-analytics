@@ -1641,4 +1641,125 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect(rangeOps).toBe(firstOps);
   });
+
+  it("readIngestLifecycle skips output_keys_json whole-file fallback for files ending before deletedParquetSinceMs", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 6_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const deletedBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        { name: "raw_key", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `raw/k-${i % 10}.gz`) },
+        { name: "raw_size", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(2048)) },
+        {
+          name: "status",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) =>
+            i === rowCount - 1 ? "parquet_deleted" : i % 2 === 0 ? "converted" : "raw_deleted"),
+        },
+        { name: "state_version", type: "INT64", data: Array.from({ length: rowCount }, (_, i) => BigInt((i % 2) + 1)) },
+        {
+          name: "output_keys_json",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) =>
+            i === rowCount - 1
+              ? JSON.stringify([{ key: "processed/request/ancient-deleted.parquet" }])
+              : JSON.stringify(Array.from({ length: 4 }, (_, p) => ({
+                  key: `processed/request/year=2026/month=10/day=29/hour=10/part-${i}-${p}-${(i * 2654435761).toString(16)}.parquet`,
+                  bytes: 4096,
+                })))),
+        },
+        { name: "raw_deleted", type: "BOOLEAN", data: Array.from({ length: rowCount }, (_, i) => i % 2 === 1) },
+        { name: "raw_deleted_at", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000 + 60_000)) },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(deletedBuf.byteLength).toBeGreaterThan(128 * 1024);
+    const oldDeletedKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=100-150-c2-n${rowCount}.parquet`;
+    const recentDeletedKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=150-200-c2-n${rowCount}.parquet`;
+    const files: Record<string, ArrayBuffer> = {
+      [oldDeletedKey]: deletedBuf,
+      [recentDeletedKey]: deletedBuf,
+    };
+    const { src, log } = source({
+      live: noLive,
+      manifest: [{
+        files: [
+          { key: oldDeletedKey, start: "2026-10-29T10:00:00Z", end: "2026-10-29T10:30:00Z", size: deletedBuf.byteLength, rows: rowCount },
+          { key: recentDeletedKey, start: "2026-10-29T11:30:00Z", end: "2026-10-29T12:15:00Z", size: deletedBuf.byteLength, rows: rowCount },
+        ],
+        next_cursor: null,
+      }],
+      files,
+    });
+    src.fetchRange = async (file, start, end) => ({ bytes: files[file.key].slice(start, end), cached: false, cdn: "HIT" });
+
+    const outputsFromMs = Date.parse("2026-10-29T12:30:00Z");
+    const result = await readIngestLifecycle(src, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+      deletedParquetSinceMs: outputsFromMs - 3_600_000,
+    });
+
+    expect(log.files).not.toContain(oldDeletedKey);
+    expect(log.files).toContain(recentDeletedKey);
+    expect(result.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
+    expect(result.intervals.length).toBeGreaterThan(0);
+  });
+
+  it("readFosDeletions projects multi-row-group files > 128 KiB via Range reads without falling back to whole-file fetch", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 5_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const multiRgFos = parquetWriteBuffer({
+      rowGroupSize: 1_000,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        {
+          name: "event_id",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}`),
+        },
+        {
+          name: "caller",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}-${(i * 3571).toString(16)}`),
+        },
+        { name: "op", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => (i === 10 ? "DELETE_OBJECTS" : "GET")) },
+        { name: "dataset", type: "STRING", data: Array.from({ length: rowCount }, () => "pq_request") },
+        { name: "bytes_deleted", type: "INT64", data: Array.from({ length: rowCount }, (_, i) => BigInt(i === 10 ? 8192 : 0)) },
+        { name: "bytes_deleted_complete", type: "BOOLEAN", data: Array.from({ length: rowCount }, () => true) },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(multiRgFos.byteLength).toBeGreaterThan(128 * 1024);
+    const key = `${DIR}compact=100-200-c2-multirg-n${rowCount}.parquet`;
+    const rangeCalls: Array<{ start: number; end: number }> = [];
+    const { src, log } = source({
+      live: noLive,
+      manifest: [{
+        files: [{
+          key,
+          start: "2026-10-29T10:00:00Z",
+          end: "2026-10-29T11:00:00Z",
+          size: multiRgFos.byteLength,
+          rows: rowCount,
+        }],
+        next_cursor: null,
+      }],
+      files: { [key]: multiRgFos },
+    });
+    src.fetchRange = async (_file, start, end) => {
+      rangeCalls.push({ start, end });
+      return { bytes: multiRgFos.slice(start, end), cached: false, cdn: "HIT" };
+    };
+
+    const res = await readFosDeletions(src, range);
+    expect(log.files).toEqual([]);
+    expect(rangeCalls.length).toBeGreaterThan(0);
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].bytes_deleted).toBe(8192);
+  });
 });

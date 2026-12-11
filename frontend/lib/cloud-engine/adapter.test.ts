@@ -1054,6 +1054,50 @@ describe("adapter.ts domain route dispatching", () => {
       expect(body.deleted_billed_gb_hours).toBe(2);
       expect(body.total_billed_gb_hours).toBe(4);
     });
+
+    it("passes bounded deletedParquetSinceMs when inventory observedAt is available", async () => {
+      vi.spyOn(Date, "now").mockReturnValue(to);
+      vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+      const input = {
+        ...fixtureUsageInput,
+        telemetryCoverage: { fos_usage: true },
+        rows: { ...fixtureUsageInput.rows, fos_usage: [] },
+      };
+      const summary = usage.summarizeUsage(input);
+      vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
+        ...summary, input, summary, lines: [], totalUsd: 0,
+      });
+      vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({ rows: [], complete: true });
+      vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
+        intervals: [],
+        complete: true,
+        snapshotId: "snap-42",
+        observedAt: from,
+        provenance: "cloud:inventory",
+      });
+      const ingestSpy = vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
+        outputs: [],
+        intervals: [],
+        bytes: 0,
+        complete: true,
+        provenance: "cloud:ingest_files",
+      });
+      const params = new URLSearchParams({
+        start: new Date(from).toISOString(),
+        end: new Date(to).toISOString(),
+      });
+
+      await handleCloudAnalyticalRequest(new Request(`http://localhost/api/usage/current-storage?${params}`));
+      expect(ingestSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        undefined,
+        expect.objectContaining({
+          outputsFromMs: from,
+          deletedParquetSinceMs: from - 3_600_000,
+        }),
+      );
+    });
   });
 
   describe("usage operations normalized contract", () => {
@@ -2878,6 +2922,86 @@ describe("adapter.ts domain route dispatching", () => {
     expect(calls[1][4]?.projection).toEqual({
       columns: insightScanColumns([], detectors),
     });
+  });
+
+  it("coalesces window-only scans and isolates raw-only detectors so summary-backed siblings do not hit 192h raw scans", async () => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const mib = 1024 * 1024;
+    const rollup = mergeRollups([]);
+    rollup.present = new Set([
+      "ins_ip/ip", "ins_ip/ip_win", "ins_url/url", "urls/url", "ins_lat/metro_dr",
+      "ins_source/url", "ins_source/ip", "ins_source/status", "ins_source/metro",
+      "ins_source/delivery_rate", "ins_source/timestamp",
+      POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE,
+    ]);
+    rollup.groups = new Map([
+      ["ins_ip", new Map([["ip", new Map()], ["ip_win", new Map()]])],
+      ["ins_url", new Map([["url", new Map()]])],
+      ["urls", new Map([["url", new Map()]])],
+      ["ins_lat", new Map([["metro_dr", new Map()]])],
+    ]);
+    vi.mocked(insightsBaselineFromRollup).mockResolvedValue({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set([
+      "timestamp", "ip", "url", "status", "oretries", "ua", "ja4", "req_header_bytes",
+      "resp_bytes", "resp_header_content_encoding", "server_region", "elapsed", "metro", "delivery_rate",
+    ]));
+    const recordedCalls: Array<{ isRawHistory: boolean; columns: readonly string[]; maxFiles?: number }> = [];
+    vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (from, _to, _signal, _datasets, options) => {
+      const isRawHistory = Date.parse(from) < end - 24 * hour;
+      const columns = options?.projection?.columns ?? [];
+      recordedCalls.push({ isRawHistory, columns, maxFiles: options?.projection?.maxFiles });
+      // Initial combined batch hits budget (like real Cloud > 16 MiB)
+      if (isRawHistory && columns.includes("oretries") && columns.includes("req_header_bytes")) {
+        throw new CloudBudgetError("combined exceeds budget", { unit: "bytes", needed: 48 * mib, limit: 16 * mib });
+      }
+      options?.projection?.onMeasured?.(2 * mib);
+      return getDuckDBEngine().readContext();
+    });
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        body: JSON.stringify({
+          window_size_hrs: 24,
+          baseline_hours: 168,
+          filters: {},
+          end_time: new Date(end).toISOString(),
+          detectors: [
+            "origin_retries", "repeated_patterns", "repeated_patterns_fp",
+            "credential_enumeration", "content_discovery", "new_probe_urls", "metro_delivery_degradation",
+            "request_size_anomaly", "payload_compression_regression", "region_latency",
+          ],
+        }),
+      }));
+      expect(response?.status).toBe(200);
+      const result = await response!.json() as { unevaluated_detectors?: unknown[]; insights: Array<{ id: string }> };
+      expect(result.unevaluated_detectors ?? []).toEqual([]);
+
+      // Combined window-only scan runs 1 ensureCloudRange for all 3 windowOnly detectors instead of 3 separate scans.
+      const windowOnlyCombined = recordedCalls.filter(
+        (c) => !c.isRawHistory && c.columns.includes("oretries") && c.columns.includes("ja4"),
+      );
+      expect(windowOnlyCombined).toHaveLength(1);
+
+      // Summary-backed detectors (credential_enumeration, content_discovery, new_probe_urls, metro_delivery_degradation)
+      // must NOT trigger 192h raw history scans (only the 3 raw_only detectors scan 192h).
+      const rawHistoryCalls = recordedCalls.filter(
+        (c) => c.isRawHistory && !(c.columns.includes("oretries") && c.columns.includes("req_header_bytes")),
+      );
+      expect(rawHistoryCalls.length).toBeGreaterThan(0);
+      for (const call of rawHistoryCalls) {
+        expect(call.columns).not.toContain("metro");
+        expect(call.columns).not.toContain("delivery_rate");
+        expect(call.maxFiles).toBe(256);
+      }
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+    }
   });
 
   it("marks follow-up detectors not evaluated, rather than failing the page, when even their window exceeds the budget", async () => {

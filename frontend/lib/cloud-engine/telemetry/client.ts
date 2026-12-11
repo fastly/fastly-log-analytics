@@ -859,6 +859,7 @@ export function readIngestLifecycle(
     role?: string;
     minimumBilledDays?: number;
     outputsFromMs?: number | null;
+    deletedParquetSinceMs?: number | null;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   },
@@ -868,10 +869,14 @@ export function readIngestLifecycle(
     typeof options?.outputsFromMs === "number" && Number.isFinite(options.outputsFromMs)
       ? options.outputsFromMs
       : undefined;
+  const deletedParquetSinceMs =
+    typeof options?.deletedParquetSinceMs === "number" && Number.isFinite(options.deletedParquetSinceMs)
+      ? options.deletedParquetSinceMs
+      : undefined;
   return sharedFoldRead({
     op: "ingestLifecycle",
     range,
-    extraKey: [minimumBilledDays, outputsFromMs ?? null],
+    extraKey: [minimumBilledDays, outputsFromMs ?? null, deletedParquetSinceMs ?? null],
     options,
     inFlight: inFlightIngestLifecycle,
     settled: settledIngestLifecycle,
@@ -882,6 +887,7 @@ export function readIngestLifecycle(
           to: range.to,
           minimumBilledDays,
           ...(outputsFromMs !== undefined ? { outputsFromMs } : {}),
+          ...(deletedParquetSinceMs !== undefined ? { deletedParquetSinceMs } : {}),
           signal,
           onProgress,
         },

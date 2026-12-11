@@ -78,7 +78,7 @@ export const OPS_FOOTER_PROBE_BYTES = 64 * 1024;
 /** Maximum fraction of a file's bytes a projected Range read may transfer before falling back to whole-file GET. */
 export const OPS_PROJECTED_MAX_RATIO = 0.5;
 /** Maximum extra data Range requests allowed per projected ops Parquet file. */
-export const OPS_PROJECTED_MAX_RANGES = 4;
+export const OPS_PROJECTED_MAX_RANGES = 16;
 
 export type OpsSource = {
   /** Optional cache partition key enabling in-memory reuse of decoded immutable ops Parquet files. */
@@ -416,10 +416,14 @@ async function fetchParquetWithOptionalRange(params: {
         if (isCdnHit(part.cdn)) anyCdnHit = true;
         return part.bytes;
       };
+      const probeBytes = Math.min(
+        OPS_FOOTER_PROBE_BYTES,
+        Math.max(16 * 1024, Math.floor(file.size / 4)),
+      );
       const footer = await readParquetFooter(
         file.size,
         fetchRangeBytes,
-        OPS_FOOTER_PROBE_BYTES,
+        probeBytes,
       );
       const projection = planParquetProjection(footer, new Set(requestedColumns));
       const tailStart = footer.tail?.start ?? file.size;
@@ -847,6 +851,7 @@ export interface ReadIngestLifecycleOptions {
   to: string;
   minimumBilledDays?: number;
   outputsFromMs?: number | null;
+  deletedParquetSinceMs?: number | null;
   signal?: AbortSignal;
   onProgress?: (p: RunProgress) => void;
 }
@@ -1135,10 +1140,15 @@ export async function readIngestLifecycle(
   const rawColumns = [...INGEST_RAW_LIFECYCLE_COLUMNS];
   const outputsFromMs = options.outputsFromMs;
   const hasOutputsCutoff = typeof outputsFromMs === "number" && Number.isFinite(outputsFromMs);
+  const deletedParquetSinceMs = options.deletedParquetSinceMs;
+  const hasDeletedSinceCutoff =
+    typeof deletedParquetSinceMs === "number" && Number.isFinite(deletedParquetSinceMs);
   const isHistoricalFile = (file: ManifestFile): boolean =>
     hasOutputsCutoff
     && manifestFileEndMs(file, parseKey(file.key)) < outputsFromMs
     && file.size > 128 * 1024;
+  const mayNeedDeletedOutputs = (file: ManifestFile): boolean =>
+    !hasDeletedSinceCutoff || manifestFileEndMs(file, parseKey(file.key)) >= deletedParquetSinceMs;
   const outputStrippedFolds = new WeakSet<IngestLifecycleFold>();
   const { fold, live, stats } = await readCompactedOpsFold(source, options, {
     kind: "ingest_files",
@@ -1187,13 +1197,15 @@ export async function readIngestLifecycle(
           return part;
         }
         const decoded = await readColumns(fetched.bytes, rawColumns);
-        const statusCol = decoded.columns.get("status");
         let hasParquetDeleted = false;
-        if (statusCol) {
-          for (let i = 0; i < decoded.rows; i++) {
-            if (statusCol[i] === "parquet_deleted") {
-              hasParquetDeleted = true;
-              break;
+        if (mayNeedDeletedOutputs(file)) {
+          const statusCol = decoded.columns.get("status");
+          if (statusCol) {
+            for (let i = 0; i < decoded.rows; i++) {
+              if (statusCol[i] === "parquet_deleted") {
+                hasParquetDeleted = true;
+                break;
+              }
             }
           }
         }
