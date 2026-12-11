@@ -397,16 +397,15 @@ const DERIVED_ASSET_CTE = `
   )
 `;
 
-export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
-  const engine = params.engine ?? getDuckDBEngine().readContext();
-  params = { ...params, customColumnTypes: engine.getCustomColumnTypes?.() };
-  const where = buildAssetsWhere(params);
-
-  const sections = Array.isArray(params.sections) && params.sections.length ? params.sections : null;
-  const want = (section: AssetsSection) => !sections || sections.includes(section);
-  const dimRows = !want("summary") ? [] : await engine.executeSql<DimRowInput>(
-    `${DERIVED_ASSET_CTE}
-    SELECT
+function buildAssetsCombinedSql(
+  where: string,
+  want: (section: AssetsSection) => boolean,
+  applyLimits: boolean,
+): string {
+  const arms: string[] = [];
+  if (want("summary")) {
+    arms.push(`SELECT
+      'dim'::VARCHAR AS kind,
       derived_asset_type AS asset_type,
       norm_cache_status AS cache_status,
       norm_encoding AS content_encoding,
@@ -416,17 +415,110 @@ export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
       COALESCE(SUM(body_bytes), 0)::BIGINT AS total_bytes,
       COALESCE(SUM(norm_ttfb_ms), 0)::DOUBLE AS sum_ttfb,
       COALESCE(SUM(norm_origin_ms), 0)::DOUBLE AS sum_origin_ms,
-      (COUNT(*) FILTER (WHERE norm_origin_ms > 0))::BIGINT AS origin_Count
+      (COUNT(*) FILTER (WHERE norm_origin_ms > 0))::BIGINT AS origin_Count,
+      NULL::VARCHAR AS url,
+      NULL::INTEGER AS status,
+      NULL::DOUBLE AS avg_size_bytes,
+      NULL::DOUBLE AS ttl_sum,
+      NULL::DOUBLE AS avg_ttl_seconds
+    FROM scoped
+    GROUP BY derived_asset_type, norm_cache_status, norm_encoding, is_compressed, is_compressible`);
+  }
+  if (want("large_uncompressed_assets")) {
+    const havingLimit = applyLimits ? " HAVING AVG(body_bytes) >= 10240 ORDER BY total_bytes DESC LIMIT 20" : "";
+    const avgExpr = applyLimits ? "AVG(body_bytes)::DOUBLE" : "NULL::DOUBLE";
+    arms.push(`SELECT * FROM (
+      SELECT
+        'large'::VARCHAR AS kind,
+        ANY_VALUE(derived_asset_type) AS asset_type,
+        NULL::VARCHAR AS cache_status,
+        ANY_VALUE(norm_encoding) AS content_encoding,
+        NULL::INTEGER AS is_compressed,
+        NULL::INTEGER AS is_compressible,
+        COUNT(*)::BIGINT AS requests,
+        SUM(body_bytes)::BIGINT AS total_bytes,
+        NULL::DOUBLE AS sum_ttfb,
+        NULL::DOUBLE AS sum_origin_ms,
+        NULL::BIGINT AS origin_Count,
+        norm_url AS url,
+        COALESCE(status, 200)::INTEGER AS status,
+        ${avgExpr} AS avg_size_bytes,
+        NULL::DOUBLE AS ttl_sum,
+        NULL::DOUBLE AS avg_ttl_seconds
+      FROM scoped
+      WHERE is_compressed = 0
+        AND is_compressible = 1
+        AND (${LIKE_ANY("split_part(split_part(url_lower, '?', 1), '#', 1)", [".js", ".mjs", ".css", ".svg", ".html", ".json"])})
+        AND COALESCE(status, 200) NOT IN (304, 204)
+      GROUP BY norm_url, COALESCE(status, 200)${havingLimit}
+    )`);
+  }
+  if (want("low_ttl_assets")) {
+    const havingLimit = applyLimits ? " HAVING AVG(ttl) < 3600 ORDER BY requests DESC LIMIT 20" : "";
+    const ttlSumExpr = applyLimits ? "NULL::DOUBLE" : "SUM(ttl)::DOUBLE";
+    const avgTtlExpr = applyLimits ? "AVG(ttl)::DOUBLE" : "NULL::DOUBLE";
+    arms.push(`SELECT * FROM (
+      SELECT
+        'low_ttl'::VARCHAR AS kind,
+        derived_asset_type AS asset_type,
+        NULL::VARCHAR AS cache_status,
+        NULL::VARCHAR AS content_encoding,
+        NULL::INTEGER AS is_compressed,
+        NULL::INTEGER AS is_compressible,
+        COUNT(*)::BIGINT AS requests,
+        NULL::BIGINT AS total_bytes,
+        NULL::DOUBLE AS sum_ttfb,
+        NULL::DOUBLE AS sum_origin_ms,
+        NULL::BIGINT AS origin_Count,
+        norm_url AS url,
+        NULL::INTEGER AS status,
+        NULL::DOUBLE AS avg_size_bytes,
+        ${ttlSumExpr} AS ttl_sum,
+        ${avgTtlExpr} AS avg_ttl_seconds
+      FROM scoped
+      WHERE norm_cache_status = 'MISS'
+        AND derived_asset_type != 'API/Dynamic'
+      GROUP BY norm_url, derived_asset_type${havingLimit}
+    )`);
+  }
+  const materialize = arms.length > 1 ? " MATERIALIZED" : "";
+  return `${DERIVED_ASSET_CTE},
+  scoped AS${materialize} (
+    SELECT
+      derived_asset_type,
+      norm_cache_status,
+      norm_encoding,
+      is_compressed,
+      is_compressible,
+      body_bytes,
+      norm_ttfb_ms,
+      norm_origin_ms,
+      url_lower,
+      norm_url,
+      status,
+      ttl
     FROM enriched
     WHERE ${where}
-    GROUP BY 1, 2, 3, 4, 5`,
+  )
+  ${arms.join("\n  UNION ALL\n  ")}`;
+}
+
+export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
+  const engine = params.engine ?? getDuckDBEngine().readContext();
+  params = { ...params, customColumnTypes: engine.getCustomColumnTypes?.() };
+  const where = buildAssetsWhere(params);
+
+  const sections = Array.isArray(params.sections) && params.sections.length ? params.sections : null;
+  const want = (section: AssetsSection) => !sections || sections.includes(section);
+  const activeFieldsPromise = want("summary")
+    ? cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal)
+    : Promise.resolve(null);
+  const combinedRows = await engine.executeSql<Record<string, unknown>>(
+    buildAssetsCombinedSql(where, want, true),
     [],
     params.signal,
   );
-
-  const activeFields = want("summary")
-    ? await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal)
-    : null;
+  const activeFields = await activeFieldsPromise;
   const missingFields = activeFields
     ? [
         ...(!activeFields.has("ttl") ? ["ttl"] : []),
@@ -436,57 +528,20 @@ export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
       ]
     : [];
 
+  const dimRows: DimRowInput[] = [];
+  const largeUncompressedRows: Record<string, unknown>[] = [];
+  const lowTtlRows: Record<string, unknown>[] = [];
+  for (const r of combinedRows) {
+    if (r.kind === "dim") dimRows.push(r as unknown as DimRowInput);
+    else if (r.kind === "large") largeUncompressedRows.push(r);
+    else if (r.kind === "low_ttl") lowTtlRows.push(r);
+  }
+
   if (want("summary") && dimRows.length === 0) {
     return selectAssetsSections(emptyAssetsAggregates(missingFields), sections);
   }
 
   const computed = computeSummaryFromDims(dimRows);
-
-  const largeUncompressedRows = !want("large_uncompressed_assets") ? [] : await engine.executeSql<Record<string, unknown>>(
-    `${DERIVED_ASSET_CTE}
-    SELECT
-      norm_url AS url,
-      ANY_VALUE(derived_asset_type) AS asset_type,
-      ANY_VALUE(norm_encoding) AS content_encoding,
-      COUNT(*)::BIGINT AS requests,
-      AVG(body_bytes)::DOUBLE AS avg_size_bytes,
-      COALESCE(status, 200)::INTEGER AS status,
-      SUM(body_bytes)::BIGINT AS total_bytes
-    FROM enriched
-    WHERE ${where}
-      AND is_compressed = 0
-      AND is_compressible = 1
-      AND (${LIKE_ANY("split_part(split_part(url_lower, '?', 1), '#', 1)", [".js", ".mjs", ".css", ".svg", ".html", ".json"])})
-      AND COALESCE(status, 200) NOT IN (304, 204)
-    GROUP BY norm_url, COALESCE(status, 200)
-    HAVING AVG(body_bytes) >= 10240
-    ORDER BY total_bytes DESC
-    LIMIT 20`,
-    [],
-    params.signal,
-  );
-
-  // High-Scale's low-TTL hotspots: static (non-API) URLs answered with a cache MISS, by requests.
-  const lowTtlRows = !want("low_ttl_assets") ? [] : await engine.executeSql<Record<string, unknown>>(
-    `${DERIVED_ASSET_CTE}
-    SELECT
-      norm_url AS url,
-      derived_asset_type AS asset_type,
-      'MISS' AS cache_status,
-      COUNT(*)::BIGINT AS requests,
-      AVG(ttl)::DOUBLE AS avg_ttl_seconds,
-      0.0::DOUBLE AS hit_ratio_pct
-    FROM enriched
-    WHERE ${where}
-      AND norm_cache_status = 'MISS'
-      AND derived_asset_type != 'API/Dynamic'
-    GROUP BY 1, 2
-    HAVING AVG(ttl) < 3600
-    ORDER BY requests DESC
-    LIMIT 20`,
-    [],
-    params.signal,
-  );
 
   return selectAssetsSections({
     missing_fields: missingFields,
@@ -514,11 +569,11 @@ export async function queryAssetsAggregates(params: AssetsQueryParams = {}) {
     low_ttl_assets: lowTtlRows.map((r) => ({
       url: String(r.url ?? "/"),
       asset_type: String(r.asset_type ?? "API/Dynamic"),
-      cache_status: String(r.cache_status ?? "MISS"),
+      cache_status: "MISS",
       requests: Number(r.requests ?? 0),
       avg_ttl_seconds: roundTo(Number(r.avg_ttl_seconds ?? 0), 1),
       avg_ttl: roundTo(Number(r.avg_ttl_seconds ?? 0), 1),
-      hit_ratio_pct: roundTo(Number(r.hit_ratio_pct ?? 0), 2),
+      hit_ratio_pct: 0,
     })),
   }, sections);
 }
@@ -586,6 +641,10 @@ export async function queryAssetsAggregatesChunked(
     url: string; asset_type: string; requests: number; ttl_sum: number;
   }>();
 
+  const activeFieldsPromise = want("summary")
+    ? cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal)
+    : Promise.resolve(null);
+
   await streamChunks(async (read) => {
     const chunkParams: AssetsQueryParams = {
       ...params,
@@ -593,34 +652,20 @@ export async function queryAssetsAggregatesChunked(
       customColumnTypes: read.getCustomColumnTypes?.(),
     };
     const where = buildAssetsWhere(chunkParams);
-    if (want("summary")) {
-      const rows = await read.executeSql<DimRowInput>(
-        `${DERIVED_ASSET_CTE}
-        SELECT
-          derived_asset_type AS asset_type,
-          norm_cache_status AS cache_status,
-          norm_encoding AS content_encoding,
-          is_compressed,
-          is_compressible,
-          COUNT(*)::BIGINT AS requests,
-          COALESCE(SUM(body_bytes), 0)::BIGINT AS total_bytes,
-          COALESCE(SUM(norm_ttfb_ms), 0)::DOUBLE AS sum_ttfb,
-          COALESCE(SUM(norm_origin_ms), 0)::DOUBLE AS sum_origin_ms,
-          (COUNT(*) FILTER (WHERE norm_origin_ms > 0))::BIGINT AS origin_Count
-        FROM enriched
-        WHERE ${where}
-        GROUP BY 1, 2, 3, 4, 5`,
-        [],
-        params.signal,
-      );
-      for (const r of rows) {
+    const rows = await read.executeSql<Record<string, unknown>>(
+      buildAssetsCombinedSql(where, want, false),
+      [],
+      params.signal,
+    );
+    for (const r of rows) {
+      if (r.kind === "dim") {
         const key = JSON.stringify([
           r.asset_type ?? null, r.cache_status ?? null, r.content_encoding ?? null,
           r.is_compressed ?? 0, r.is_compressible ?? 0,
         ]);
         const cur = dimMap.get(key);
         if (!cur) {
-          dimMap.set(key, { ...r });
+          dimMap.set(key, r as unknown as DimRowInput);
         } else {
           cur.requests = Number(cur.requests ?? 0) + Number(r.requests ?? 0);
           cur.total_bytes = Number(cur.total_bytes ?? 0) + Number(r.total_bytes ?? 0);
@@ -628,29 +673,7 @@ export async function queryAssetsAggregatesChunked(
           cur.sum_origin_ms = Number(cur.sum_origin_ms ?? 0) + Number(r.sum_origin_ms ?? 0);
           cur.origin_Count = Number(cur.origin_Count ?? 0) + Number(r.origin_Count ?? 0);
         }
-      }
-    }
-    if (want("large_uncompressed_assets")) {
-      const rows = await read.executeSql<Record<string, unknown>>(
-        `${DERIVED_ASSET_CTE}
-        SELECT
-          norm_url AS url,
-          ANY_VALUE(derived_asset_type) AS asset_type,
-          ANY_VALUE(norm_encoding) AS content_encoding,
-          COUNT(*)::BIGINT AS requests,
-          COALESCE(status, 200)::INTEGER AS status,
-          SUM(body_bytes)::BIGINT AS total_bytes
-        FROM enriched
-        WHERE ${where}
-          AND is_compressed = 0
-          AND is_compressible = 1
-          AND (${LIKE_ANY("split_part(split_part(url_lower, '?', 1), '#', 1)", [".js", ".mjs", ".css", ".svg", ".html", ".json"])})
-          AND COALESCE(status, 200) NOT IN (304, 204)
-        GROUP BY norm_url, COALESCE(status, 200)`,
-        [],
-        params.signal,
-      );
-      for (const r of rows) {
+      } else if (r.kind === "large") {
         const url = String(r.url ?? "/");
         const status = Number(r.status ?? 0);
         const key = `${url}\0${status}`;
@@ -670,25 +693,7 @@ export async function queryAssetsAggregatesChunked(
           cur.requests += reqs;
           cur.total_bytes += bytes;
         }
-      }
-    }
-    if (want("low_ttl_assets")) {
-      const rows = await read.executeSql<Record<string, unknown>>(
-        `${DERIVED_ASSET_CTE}
-        SELECT
-          norm_url AS url,
-          derived_asset_type AS asset_type,
-          COUNT(*)::BIGINT AS requests,
-          SUM(ttl)::DOUBLE AS ttl_sum
-        FROM enriched
-        WHERE ${where}
-          AND norm_cache_status = 'MISS'
-          AND derived_asset_type != 'API/Dynamic'
-        GROUP BY 1, 2`,
-        [],
-        params.signal,
-      );
-      for (const r of rows) {
+      } else if (r.kind === "low_ttl") {
         const url = String(r.url ?? "/");
         const asset_type = String(r.asset_type ?? "API/Dynamic");
         const key = `${url}\0${asset_type}`;
@@ -705,9 +710,7 @@ export async function queryAssetsAggregatesChunked(
     }
   });
 
-  const activeFields = want("summary")
-    ? await cloudActiveLogFieldIds(params.service_id, params.signal ?? new AbortController().signal)
-    : null;
+  const activeFields = await activeFieldsPromise;
   const missingFields = activeFields
     ? [
         ...(!activeFields.has("ttl") ? ["ttl"] : []),

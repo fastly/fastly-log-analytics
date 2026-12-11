@@ -33,6 +33,7 @@ import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollu
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
 import { valueScanColumns } from "./value";
+import { assetsScanColumns } from "./assets";
 import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
 import { insightScanColumns } from "./insight-scans";
 import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
@@ -2798,5 +2799,70 @@ describe("Cloud first-page analytical range loading", () => {
     expect((err as CloudBudgetError).detail).toMatchObject({ unit: "bytes", limit: 128 * 1024 });
     expect((err as CloudBudgetError).detail!.needed).toBeGreaterThan(128 * 1024);
     expect(footerProbes).toBeLessThanOrEqual(24);
+  });
+
+  it("caps narrow ASSETS_SCAN_COLUMNS whole-first packing across multi-hour compact= files and projects older compacts via ranges", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const totalRows = 1200;
+    const baseStartMs = Date.parse(from);
+    const wideText = (tag: string, i: number) => `${tag}-${i}-${"x".repeat(400)}`;
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 400,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseStartMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `/app-${i}.js`) },
+        { name: "cache_status", type: "STRING", data: Array.from({ length: totalRows }, () => "HIT") },
+        { name: "resp_body_size", type: "INT32", data: Array.from({ length: totalRows }, () => 1024) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => wideText("ua", i)) },
+        { name: "referer", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => wideText("ref", i)) },
+        { name: "waf_sig", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => wideText("waf", i)) },
+        { name: "ja3", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => wideText("ja3", i)) },
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(1.5 * 1024 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+
+    const compactFiles: ManifestFile[] = Array.from({ length: 8 }, (_, i) => {
+      const startMs = baseStartMs + i * 3_600_000;
+      return {
+        key: `processed/request/year=2026/month=11/day=25/hour=${String(i).padStart(2, "0")}/compact=narrow-${i}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_000_000).toISOString(),
+        size: compactBuf.byteLength,
+        rows: totalRows,
+        etag: `compact-narrow-${i}`,
+      };
+    });
+    vi.mocked(fetchManifest).mockResolvedValueOnce({ complete: true, files: compactFiles });
+    let downloadedBytes = 0;
+    let wholeFileCount = 0;
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      downloadedBytes += end - start;
+      return compactBuf.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => {
+      wholeFileCount += 1;
+      downloadedBytes += compactBuf.byteLength;
+      return { bytes: compactBuf.slice(0), cached: false };
+    });
+
+    const read = await ensureCloudRange(
+      new Date(baseStartMs).toISOString(),
+      new Date(baseStartMs + 8 * 3_600_000).toISOString(),
+      signal,
+      ["request"],
+      {
+        serviceId: "fixture-service",
+        projection: { columns: assetsScanColumns({ status: { mode: "include", values: ["200"] } })! },
+      },
+    );
+    const [{ n }] = await read.executeSql("SELECT count(*)::INT AS n FROM requests") as [{ n: number }];
+    expect(n).toBe(totalRows * 8);
+    read.release?.();
+    expect(wholeFileCount * compactBuf.byteLength).toBeLessThanOrEqual(10 * 1024 * 1024);
+    expect(source.fetchRange).toHaveBeenCalled();
+    expect(downloadedBytes).toBeLessThan(compactBuf.byteLength * 8 * 0.7);
   });
 });

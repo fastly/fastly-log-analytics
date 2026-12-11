@@ -13,13 +13,18 @@ import { ShieldingSection } from '@/app/network/_sections/TransportAndShielding'
 import { PopHealthHeatmap } from '@/components/network/PopHealthHeatmap'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 
-const layout = vi.hoisted(() => ({ filterPayload: {} as Record<string, unknown> }))
+import { expect as _exp } from 'vitest'
+const layout = vi.hoisted(() => ({
+  filterPayload: {} as Record<string, unknown>,
+  startTime: '2027-01-15T08:00:00Z',
+  endTime: '2027-01-15T10:00:00Z',
+}))
 
 vi.mock('@/components/ReportLayout', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ReportLayout')>()
   const ReportLayout = (props: { children: (ctx: Record<string, unknown>) => React.ReactNode }) => (
     <div>{props.children({
-      activeServiceId: 'svc-1', startTime: '2027-01-15T08:00:00Z', endTime: '2027-01-15T10:00:00Z',
+      activeServiceId: 'svc-1', startTime: layout.startTime, endTime: layout.endTime,
       filterPayload: layout.filterPayload,
     })}</div>
   )
@@ -95,6 +100,8 @@ beforeEach(() => {
   useServiceStore.setState({ activeServiceId: 'svc-1' })
   useTimezoneStore.setState({ timezone: 'UTC' })
   layout.filterPayload = {}
+  layout.startTime = '2027-01-15T08:00:00Z'
+  layout.endTime = '2027-01-15T10:00:00Z'
 })
 
 afterEach(() => {
@@ -399,6 +406,65 @@ describe('NetworkClient on Cloud', () => {
       />,
     )
     expect(screen.getByText('Edge-only logging detected')).toBeInTheDocument()
+  })
+
+  it('waits for bundleQuery success before triggering shielding_analysis and avoids duplicate Cloud bundle fetches when edge_only settles', async () => {
+    setCloudModeRuntime(true)
+    layout.startTime = '2027-01-15T04:00:00Z'
+    layout.endTime = '2027-01-15T10:00:00Z'
+    const observer = stubIntersectionObserver()
+    let releaseBundle!: () => void
+    const bundleGate = new Promise<void>((resolve) => { releaseBundle = resolve })
+    const bundleBodies: Array<{ bucket_seconds?: number; sections?: string[] }> = []
+    const healthSections: string[][] = []
+    server.use(
+      http.post(`${getApiBase()}/api/network/bundle`, async ({ request }) => {
+        const body = await request.json() as { bucket_seconds?: number; sections?: string[] }
+        bundleBodies.push(body)
+        await bundleGate
+        return HttpResponse.json({
+          available: true,
+          health: coreResponse(rollup([])),
+          pop_health: [],
+          transport: { has_transport_data: false, protocol_distribution: [] },
+        })
+      }),
+      http.post(`${getApiBase()}/api/network-health`, async ({ request }) => {
+        const body = await request.json() as { sections: string[] }
+        healthSections.push(body.sections)
+        return HttpResponse.json(body.sections.includes('cities')
+          ? { ...coreResponse(), cities: [{ name: 'Lisbon', lat: 38.7, lon: -9.1 }] }
+          : coreResponse(rollup([])))
+      }),
+      http.post(`${getApiBase()}/api/network-quality`, async () => HttpResponse.json({ available: true })),
+    )
+
+    const queryClient = createTestQueryClient({ queries: { retry: false } })
+    queryClient.setQueryData(queryKeys.bootstrap(), {
+      runtime_mode: 'cloud',
+      active_service_id: 'svc-1',
+      services: [{ service_id: 'svc-1', name: 'Demo', edge_only: false }],
+      settings: {},
+    })
+    renderWithQuery(<NetworkClient />, { queryClient, withNuqs: true })
+
+    expect(await screen.findByText('1 cities')).toBeInTheDocument()
+    act(() => observer.fire(true))
+    await Promise.resolve()
+    expect(healthSections).not.toContainEqual(['shielding_analysis'])
+
+    act(() => {
+      queryClient.setQueryData(queryKeys.bootstrap(), {
+        runtime_mode: 'cloud',
+        active_service_id: 'svc-1',
+        services: [{ service_id: 'svc-1', name: 'Demo', edge_only: true }],
+        settings: {},
+      })
+    })
+    releaseBundle()
+    expect(await screen.findByText('≈87/100')).toBeInTheDocument()
+    expect(bundleBodies).toHaveLength(1)
+    expect(bundleBodies[0]?.bucket_seconds).toBe(3600)
   })
 })
 

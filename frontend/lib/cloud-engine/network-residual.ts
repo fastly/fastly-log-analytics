@@ -12,7 +12,6 @@ import {
   getOrCreateAgg,
   getOrCreateSeriesBucket,
   parquetKind,
-  toBoolean,
   toFiniteNumber,
   toStringValue,
   type ParquetKind,
@@ -36,7 +35,6 @@ const PRESENT = [
   "transport/overall",
   "transport/proto",
   "transport/connection",
-  "shield_routes/route",
 ] as const;
 
 const RETRANS_SOURCE = new Set(["retrans"]);
@@ -83,12 +81,8 @@ const COLUMNS = [
   "lon",
   "metro",
   "ttfb",
-  "ottfb",
   "elapsed",
   "time_elapsed_usec",
-  "edge",
-  "rid",
-  "prid",
   "url",
 ] as const;
 
@@ -209,7 +203,6 @@ export const NETWORK_RESIDUAL: RollupResidual = {
     const transportConnection = new Map<string, RollupAgg>();
     let unsampled = true;
     const samplingMarkers = new Map<unknown, boolean | null>();
-    const shieldRoutes = new Map<string, RollupAgg>();
     let samples: RollupSample[] = [];
 
     return {
@@ -261,16 +254,9 @@ export const NETWORK_RESIDUAL: RollupResidual = {
         const lonCol = columns.get("lon") ?? empty;
         const metroCol = columns.get("metro") ?? empty;
         const ttfbCol = columns.get("ttfb") ?? empty;
-        const ottfbCol = columns.get("ottfb") ?? empty;
         const elapsedCol = columns.get("elapsed") ?? empty;
         const elapsedUsecCol = columns.get("time_elapsed_usec") ?? empty;
-        const edgeCol = columns.get("edge") ?? empty;
-        const ridCol = columns.get("rid") ?? empty;
-        const pridCol = columns.get("prid") ?? empty;
         const urlCol = columns.get("url") ?? empty;
-
-        const shields = new Map<string, Array<{ pop: string; us: number | null }>>();
-        const edgeRows: Array<{ rid: string; pop: string; us: number | null }> = [];
 
         for (let i = 0; i < rows; i++) {
           const tsMs = toFiniteNumber(ts[i]);
@@ -343,7 +329,6 @@ export const NETWORK_RESIDUAL: RollupResidual = {
 
           const ttfb = toFiniteNumber(ttfbCol[i]);
           const ttfbUs = ttfb !== null ? Math.round(ttfb * 1e6) : null;
-          const ottfb = toFiniteNumber(ottfbCol[i]);
           const tpElapsed = toFiniteNumber(elapsedUsecCol[i]) ?? toFiniteNumber(elapsedCol[i]);
 
           addNetDim(getOrCreateAgg(dimCountry, country), s5, hit, respBytes, rtt, ploss, cwnd, rttvar, retrans, ttfbUs, false, null);
@@ -430,40 +415,6 @@ export const NETWORK_RESIDUAL: RollupResidual = {
             });
             if (samples.length > SAMPLE_K * 4) samples = trimSamples(samples);
           }
-
-          const edge = toBoolean(edgeCol[i]);
-          const latUs = ottfb !== null ? Math.round(ottfb) : ttfbUs;
-          if (edge === false) {
-            const prid = nonEmptyStr(pridCol[i]);
-            if (prid !== null) {
-              let list = shields.get(prid);
-              if (!list) {
-                list = [];
-                shields.set(prid, list);
-              }
-              list.push({ pop: pop ?? "", us: latUs });
-            }
-          } else if (edge === true) {
-            const rid = nonEmptyStr(ridCol[i]);
-            if (rid !== null) {
-              edgeRows.push({ rid, pop: pop ?? "", us: latUs });
-            }
-          }
-        }
-
-        for (const e of edgeRows) {
-          const matched = shields.get(e.rid);
-          if (!matched) continue;
-          for (const s of matched) {
-            const key = JSON.stringify([e.pop, s.pop]);
-            const agg = getOrCreateAgg(shieldRoutes, key);
-            agg.requests += 1;
-            if (e.us !== null && s.us !== null) {
-              const delta = e.us - s.us;
-              (agg.hists.overhead ??= new Histogram()).add(delta);
-              if (delta < 0) agg.errors += 1;
-            }
-          }
         }
       },
       finish(): Rollup {
@@ -496,7 +447,6 @@ export const NETWORK_RESIDUAL: RollupResidual = {
                 ["connection", transportConnection],
               ]),
             ],
-            ["shield_routes", new Map([["route", shieldRoutes]])],
           ]),
           present: new Set([...PRESENT, ...(unsampled ? [UNSAMPLED_SOURCE_COVERAGE] : [])]),
           samples: trimSamples(samples),

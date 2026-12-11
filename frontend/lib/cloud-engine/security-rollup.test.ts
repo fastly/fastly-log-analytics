@@ -33,7 +33,7 @@ import {
   securityRollupEligible,
   threatIntelFromRollup,
 } from "./security-rollup";
-import { readSecurityResidual } from "./security-residual";
+import { readSecurityResidual, securityResidualColumns } from "./security-residual";
 import { rangedReadsOnly } from "./dashboard/test-fixtures";
 
 const HOUR = 3_600_000;
@@ -1162,5 +1162,54 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     } finally {
       fetchManifestSpy.mockRestore();
     }
+  });
+
+  it("deduplicates residual and summary reads across concurrent securityFromRollup waves with distinct section specs and narrows residual columns", async () => {
+    expect(securityResidualColumns(securitySummarySpec(["tls_fingerprints"]))).not.toContain("referer");
+    expect(securityResidualColumns(securitySummarySpec(["top_ips_header"]))).not.toContain("tls_ciphers_sha");
+    expect(securityResidualColumns(securitySummarySpec(["top_ips_header"]))).not.toContain("referer");
+
+    const rawOnlyFile = SV_RAW[0];
+    const summaryFile = SV_LISTS[0][1][1];
+    const residualKey = rawOnlyFile.key;
+    const base = fixtureSource(
+      [fixturePage(SV_RAW)],
+      SV.buffers,
+      { json: [], files: [] },
+      [fixturePage(SV_LISTS[0][1].slice(1))],
+    );
+    let residualReads = 0;
+    let summaryReads = 0;
+    const origFetchFile = base.fetchFile.bind(base);
+    const origFetchRange = base.fetchRange?.bind(base);
+    base.fetchFile = async (key, signal, opts) => {
+      if (key === residualKey) residualReads += 1;
+      if (key === summaryFile.key) summaryReads += 1;
+      return origFetchFile(key, signal, opts);
+    };
+    if (origFetchRange) {
+      base.fetchRange = async (file, start, end, signal, priority) => {
+        if (file.key === residualKey) residualReads += 1;
+        if (file.key === summaryFile.key) summaryReads += 1;
+        return origFetchRange(file, start, end, signal, priority);
+      };
+    }
+
+    const [botsRes, summaryRes] = await Promise.all([
+      securityFromRollup(
+        PATH,
+        body({ sections: ["wellknown_bots", "bot_efficiency", "top_ips_header"] }),
+        base,
+      ),
+      securityFromRollup(
+        PATH,
+        body({ sections: ["tls_fingerprints", "ipv6_adoption"] }),
+        base,
+      ),
+    ]);
+    expect(botsRes).not.toBeNull();
+    expect(summaryRes).not.toBeNull();
+    expect(residualReads).toBe(1);
+    expect(summaryReads).toBeLessThanOrEqual(2);
   });
 });

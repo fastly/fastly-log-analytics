@@ -4,7 +4,7 @@ import React from 'react'
 import dynamic from 'next/dynamic'
 import { parseAsStringLiteral, useQueryState } from 'nuqs'
 import { useTimezone, useColumnVisibility } from '@/hooks/useSSE'
-import { useActiveLogFields, useFieldLabel } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useBootstrapSettled, useFieldLabel } from '@/hooks/useBootstrap'
 import { useTimeLayout, type RangeWire } from '@/lib/utils'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useDashboardCards'
 import { ReportLayout } from '@/components/ReportLayout'
@@ -83,7 +83,9 @@ function SecurityBody({
   const [botEfficiencyVisibility, setBotEfficiencyVisibility, onBotEfficiencyVisChange] = useColumnVisibility()
   const [ngwafBotVisibility, setNgwafBotVisibility] = useColumnVisibility()
 
+  const bootstrapSettled = useBootstrapSettled()
   const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields(activeServiceId)
+  const activeFieldsSettled = activeFieldsReady || bootstrapSettled
   const activeOptInSections = React.useMemo(
     () =>
       activeFieldsReady
@@ -91,16 +93,16 @@ function SecurityBody({
         : [],
     [activeFieldsReady, isFieldActive],
   )
+  const activeOptInKey = activeOptInSections.join(',')
   const summarySections = React.useMemo<SecuritySections>(
-    () => (activeOptInSections.length > 0 ? [...SUMMARY_SECTIONS, ...activeOptInSections] : SUMMARY_SECTIONS),
-    [activeOptInSections],
+    () => (activeOptInKey ? [...SUMMARY_SECTIONS, ...activeOptInSections] : SUMMARY_SECTIONS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeOptInKey],
   )
   const wafActivitySections = React.useMemo<SecuritySections>(
-    () =>
-      activeOptInSections.length > 0
-        ? [...WAF_ACTIVITY_SECTIONS, ...activeOptInSections]
-        : WAF_ACTIVITY_SECTIONS,
-    [activeOptInSections],
+    () => (activeOptInKey ? [...WAF_ACTIVITY_SECTIONS, ...activeOptInSections] : WAF_ACTIVITY_SECTIONS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeOptInKey],
   )
 
   const cloudMode = isCloudMode()
@@ -142,7 +144,8 @@ function SecurityBody({
     range,
     keyParts: cloudMode
       ? [bucketSeconds, mainSections]
-      : [bucketSeconds, activeOptInSections.length > 0 ? activeOptInSections.join(',') : false],
+      : [bucketSeconds, activeOptInKey || false],
+    queryOptions: { enabled: activeFieldsSettled },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
@@ -162,7 +165,7 @@ function SecurityBody({
     filterPayload,
     range,
     keyParts: [bucketSeconds, summarySections],
-    queryOptions: { enabled: rollupFirst },
+    queryOptions: { enabled: rollupFirst && activeFieldsSettled },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(summarySections, rangeBody, signal),
   })
 

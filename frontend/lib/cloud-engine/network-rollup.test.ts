@@ -21,6 +21,7 @@ import {
 } from "./dashboard/summary-fixtures";
 import { fixtureSource } from "./dashboard/test-fixtures";
 import { handleNetworkRequest, queryNetworkHealth, queryNetworkQuality, queryPopHealth } from "./network";
+import { NETWORK_RESIDUAL } from "./network-residual";
 import {
   canServeHealthFromRollup,
   isNetworkPartial,
@@ -712,5 +713,12 @@ describe("networkFromRollup", () => {
     const nh = networkHealthFromRollup(rollupRes, { bucket_seconds: 300 })! as { leaderboard: { health_score_1h_ago: unknown; trend?: string }[] };
     expect(nh.leaderboard[0].health_score_1h_ago).toEqual(expect.any(Number));
     expect(nh.leaderboard[0].trend).toBe("stable");
+  });
+
+  it("excludes dead shielding columns and shield_routes from NETWORK_RESIDUAL", () => {
+    for (const col of ["ottfb", "edge", "rid", "prid"]) {
+      expect(NETWORK_RESIDUAL.columns).not.toContain(col);
+    }
+    expect(NETWORK_RESIDUAL.keys.has("shield_routes/route")).toBe(false);
   });
 });

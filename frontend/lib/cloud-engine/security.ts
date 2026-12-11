@@ -534,13 +534,21 @@ export function buildSecurityBotEfficiencySql(
   const bytes = availableColumns.has("resp_bytes") ? "TRY_CAST(resp_bytes AS BIGINT)" : "0";
   const referer = availableColumns.has("referer") ? "COALESCE(CAST(referer AS VARCHAR), '')" : "''";
   const sql = `
-    WITH ua_all AS (
-      SELECT COALESCE(CAST(ua AS VARCHAR), '') AS key, COUNT(*) AS cnt,
-             COALESCE(SUM(${bytes}), 0)::BIGINT AS resp_bytes,
-             (SUM(COUNT(*)) OVER ())::BIGINT AS site_cnt,
-             COALESCE(SUM(SUM(${bytes})) OVER (), 0)::BIGINT AS site_resp_bytes
+    WITH scoped AS MATERIALIZED (
+      SELECT
+        COALESCE(CAST(ua AS VARCHAR), '') AS key,
+        ${bytes} AS resp_bytes,
+        CAST(${ipCol} AS VARCHAR) AS ip,
+        ${referer} AS ref
       FROM logs
       WHERE (${whereSql})
+    ),
+    ua_all AS (
+      SELECT key, COUNT(*) AS cnt,
+             COALESCE(SUM(resp_bytes), 0)::BIGINT AS resp_bytes,
+             (SUM(COUNT(*)) OVER ())::BIGINT AS site_cnt,
+             COALESCE(SUM(SUM(resp_bytes)) OVER (), 0)::BIGINT AS site_resp_bytes
+      FROM scoped
       GROUP BY 1
     ),
     ua_agg AS (
@@ -549,23 +557,18 @@ export function buildSecurityBotEfficiencySql(
       ORDER BY resp_bytes DESC, cnt DESC, key ASC
       LIMIT ${BOT_EFFICIENCY_UA_LIMIT}
     ),
-    ref_rows AS (
-      SELECT CAST(${ipCol} AS VARCHAR) AS ip, lower(COALESCE(CAST(ua AS VARCHAR), '')) AS ua_l, ${referer} AS ref
-      FROM logs
-      WHERE (${whereSql})
-    ),
     ref_extracted AS (
       SELECT ip,
              COALESCE(
                NULLIF(
-                 CASE WHEN contains(ua_l, '-user') OR contains(ua_l, '-externalfetcher')
-                   THEN regexp_extract(ua_l, '([a-z0-9]+)-(?:user|externalfetcher)', 1) ELSE '' END,
+                 CASE WHEN contains(lower(key), '-user') OR contains(lower(key), '-externalfetcher')
+                   THEN regexp_extract(lower(key), '([a-z0-9]+)-(?:user|externalfetcher)', 1) ELSE '' END,
                  ''),
                regexp_extract(lower(ref), 'https?://(?:www\\.)?([^/.:;\\s]+)', 1)) AS ref_stem
-      FROM ref_rows
+      FROM scoped
       WHERE COALESCE(ip, '') != ''
-        AND ((ref != '' AND ref != '-') OR contains(ua_l, '-user') OR contains(ua_l, '-externalfetcher'))
-        AND NOT regexp_matches(ua_l, '(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')
+        AND ((ref != '' AND ref != '-') OR contains(lower(key), '-user') OR contains(lower(key), '-externalfetcher'))
+        AND NOT regexp_matches(lower(key), '(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')
     ),
     ref_agg AS (
       SELECT 'ref' AS kind, ref_stem AS key, COUNT(DISTINCT ip) AS cnt,

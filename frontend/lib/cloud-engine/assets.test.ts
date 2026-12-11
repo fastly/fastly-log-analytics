@@ -8,6 +8,7 @@ import {
   emptyAssetsAggregates,
   handleAssetsRequest,
   queryAssetsAggregates,
+  queryAssetsAggregatesChunked,
 } from "./assets";
 import { DuckDBAnalyticalEngine } from "./dashboard/test-fixtures";
 import { formatPercent } from "@/lib/format";
@@ -174,5 +175,36 @@ describe("Feature F22 — Assets & Shielding cloud-engine", () => {
     expect(res.low_ttl_assets.map((r) => r.url)).toEqual(["/short.png"]);
     expect(res.summary.overall_hit_ratio).toBeCloseTo(25);
     await engine.reset();
+  });
+
+  it("coalesces summary, large_uncompressed_assets, and low_ttl_assets into a single executeSql scan", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (
+        scoped_key, ts_ms, "timestamp", url, cache_status, content_encoding, resp_body_size, ttfb_ms, origin_time_ms, ttl
+      ) VALUES
+        ('c1', 1700000000000, epoch_ms(1700000000000)::TIMESTAMPTZ, '/app.js', 'HIT', 'br', 15000, 8.0, 0.0, 86400),
+        ('c1', 1700000001000, epoch_ms(1700000001000)::TIMESTAMPTZ, '/big.css?v=1', 'MISS', 'none', 15000, 40.0, 20.0, 3600),
+        ('c1', 1700000002000, epoch_ms(1700000002000)::TIMESTAMPTZ, '/short.png', 'MISS', 'none', 2000, 12.0, 5.0, 300)`);
+      const spy = vi.spyOn(engine, "executeSql");
+      const res = await queryAssetsAggregates({ engine, filters: {} });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(res.summary.total_requests).toBe(3);
+      expect(res.large_uncompressed_assets.map((r) => r.url)).toEqual(["/big.css?v=1"]);
+      expect(res.low_ttl_assets.map((r) => r.url)).toEqual(["/short.png"]);
+
+      const read = engine.readContext();
+      const readSpy = vi.spyOn(read, "executeSql");
+      const chunked = await queryAssetsAggregatesChunked(
+        { filters: {} },
+        async (onChunk) => { await onChunk(read); },
+      );
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(chunked.summary.total_requests).toBe(3);
+      expect(chunked.large_uncompressed_assets.map((r) => r.url)).toEqual(["/big.css?v=1"]);
+      expect(chunked.low_ttl_assets.map((r) => r.url)).toEqual(["/short.png"]);
+    } finally {
+      await engine.reset();
+    }
   });
 });

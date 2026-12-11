@@ -10,6 +10,7 @@ import {
   defineSummarySpec,
   readSummaryColumns,
   readSummaryProjection,
+  summaryProjectionLimits,
   type SummaryProjectionSource,
   type SummarySpec,
 } from "./dashboard/summary-projection";
@@ -25,7 +26,7 @@ import {
 import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/summarize";
 import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import { loadAsnNames } from "./asn-names";
-import { readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
+import { clearSecurityResidualCache, readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
 import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import { dimensionBreakdownFromRollup, type CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
@@ -131,22 +132,34 @@ export const SECURITY_TLS_SUMMARY_SPEC = defineSummarySpec({
   },
 });
 
+type SectionReadDef = {
+  groups: readonly string[];
+  columns: readonly string[];
+  allFields?: readonly string[];
+  allFieldsIp?: readonly string[];
+};
+
 const BREAKDOWN_SECTION_READS = Object.fromEntries(
-  BREAKDOWN_SPECS.map((spec) => [
+  BREAKDOWN_SPECS.map((spec): [(typeof BREAKDOWN_SPECS)[number]["section"], SectionReadDef] => [
     spec.section,
     spec.includeUniqIp
-      ? { groups: ["all_fields", "all_fields_ip", "field_totals", "field_ip_totals"], columns: ["count", "ip_sketch"] }
-      : { groups: ["all_fields", "field_totals"], columns: ["count"] },
+      ? {
+          groups: ["all_fields", "all_fields_ip", "field_totals", "field_ip_totals"],
+          columns: ["count", "ip_sketch"],
+          allFields: [spec.field],
+          allFieldsIp: [spec.field],
+        }
+      : { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: [spec.field] },
   ]),
-) as Record<(typeof BREAKDOWN_SPECS)[number]["section"], { groups: string[]; columns: string[] }>;
+) as Record<(typeof BREAKDOWN_SPECS)[number]["section"], SectionReadDef>;
 
-const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: string[] }> = {
+const SECTION_READS: Record<SecuritySectionName, SectionReadDef> = {
   ...BREAKDOWN_SECTION_READS,
-  fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"] },
+  fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: [TLS] },
   req_size_dist: { groups: ["bins", "dim_totals"], columns: ["requests"] },
-  conn_reuse_dist: { groups: ["all_fields", "field_totals"], columns: ["count"] },
-  ipv6_adoption: { groups: ["overview", "time_series", "all_fields", "field_totals"], columns: ["requests", "count"] },
-  proxy_dist: { groups: ["all_fields", "field_totals"], columns: ["count"] },
+  conn_reuse_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["conn_requests"] },
+  ipv6_adoption: { groups: ["overview", "time_series", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: ["is_ipv6"] },
+  proxy_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["p_type"] },
   verified_bots_ts: { groups: ["bins", "dim_totals"], columns: ["requests"] },
   ngwaf_verified_bots: { groups: ["dim_totals"], columns: [] },
   ngwaf_verified_bots_ts: { groups: ["dim_totals"], columns: [] },
@@ -155,8 +168,9 @@ const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: st
   bot_efficiency: {
     groups: ["overview", "bot_ua", "all_fields_ip", "dim_totals", "field_totals"],
     columns: ["requests", "count", "resp_bytes_sum", "total_bandwidth_bytes", "ip_sketch"],
+    allFieldsIp: [REF_STEM],
   },
-  top_bots: { groups: ["all_fields", "field_totals"], columns: ["count"] },
+  top_bots: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["ua"] },
   proxies: { groups: ["proxy", "dim_totals", "field_totals"], columns: [...PROXY_COLUMNS, "requests"] },
 };
 
@@ -164,15 +178,32 @@ const SECTION_READS: Record<SecuritySectionName, { groups: string[]; columns: st
 export function securitySummarySpec(sections: readonly string[] | null | undefined): SummarySpec {
   const groups = new Set<string>();
   const columns = new Set<string>();
-  for (const section of expandSecuritySections(sections)) {
+  const allFields = new Set<string>();
+  const allFieldsIp = new Set<string>();
+  let fieldsComplete = true;
+  const expanded = expandSecuritySections(sections);
+  if (expanded.size === 0) fieldsComplete = false;
+  for (const section of expanded) {
     const reads = SECTION_READS[section];
-    reads?.groups.forEach((group) => groups.add(group));
-    reads?.columns.forEach((column) => columns.add(column));
+    if (!reads) {
+      fieldsComplete = false;
+      continue;
+    }
+    reads.groups.forEach((group) => groups.add(group));
+    reads.columns.forEach((column) => columns.add(column));
+    reads.allFields?.forEach((field) => allFields.add(field));
+    reads.allFieldsIp?.forEach((field) => allFieldsIp.add(field));
+  }
+  const fields: Record<string, string[]> = {};
+  if (fieldsComplete) {
+    if (groups.has("all_fields")) fields.all_fields = [...allFields];
+    if (groups.has("all_fields_ip")) fields.all_fields_ip = [...allFieldsIp];
   }
   return defineSummarySpec({
     groups: [...groups],
     columns: [...columns],
     only: onlyFor(groups, columns),
+    ...(fieldsComplete ? { fields } : {}),
   });
 }
 
@@ -374,18 +405,160 @@ const DECODED_LIMIT = 256;
 let securityRollupEpoch = 0;
 const activeSecurityRollupControllers = new Set<AbortController>();
 const decoded = new Map<string, Promise<SecuritySummary | null>>();
+const rawSummaryFiles = new Map<string, Promise<ArrayBuffer>>();
 
 type SecurityManifestResult = Awaited<ReturnType<typeof fetchManifestWithSummaries>>;
-type SharedSecurityManifest = {
+type SharedWork<T> = {
   controller: AbortController;
   waiters: number;
   settled: boolean;
-  promise: Promise<SecurityManifestResult>;
+  promise: Promise<T>;
 };
-const inflightSecurityManifests = new Map<string, SharedSecurityManifest>();
+type InflightSecurityQuery = SharedWork<SecurityRollup | null> & {
+  callEpoch: number;
+  spec: SummarySpec | null;
+};
+type PendingSecurityBatch = {
+  callEpoch: number;
+  source: Source;
+  fromMs: number;
+  toMs: number;
+  hourly: boolean;
+  waiters: Array<{
+    spec: SummarySpec | null;
+    cancelled: boolean;
+    signal?: AbortSignal;
+    resolve: (value: SecurityRollup | null) => void;
+    reject: (error: unknown) => void;
+    cleanupAbort?: () => void;
+  }>;
+};
+const inflightSecurityManifests = new Map<string, SharedWork<SecurityManifestResult>>();
+const pendingSecurityBatches = new Map<string, PendingSecurityBatch>();
+const inflightSecurityQueries = new Map<string, InflightSecurityQuery[]>();
 
 function securityRollupAbortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
+}
+
+function awaitSharedWork<T>(active: SharedWork<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? securityRollupAbortError());
+  }
+  active.waiters += 1;
+  let left = false;
+  const leave = (abortReason?: unknown) => {
+    if (left) return;
+    left = true;
+    active.waiters -= 1;
+    if (active.waiters === 0 && !active.settled) {
+      active.controller.abort(abortReason ?? securityRollupAbortError());
+    }
+  };
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      leave(signal?.reason);
+      reject(signal?.reason ?? securityRollupAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    active.promise.then(
+      (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
+}
+
+function mergeSummarySpecs(specs: readonly (SummarySpec | null | undefined)[]): SummarySpec | null {
+  if (specs.some((spec) => !spec)) return null;
+  const present = specs as SummarySpec[];
+  if (present.length === 1 || present.every((spec) => spec.id === present[0].id)) return present[0];
+  const groups = new Set<string>();
+  const columns = new Set<string>();
+  const allFieldsMap = new Map<string, Set<string>>();
+  let hasAllFields = present.every((spec) => spec.fields !== undefined);
+  let wholeBelowBytes: number | undefined;
+  for (const spec of present) {
+    spec.groups.forEach((group) => groups.add(group));
+    spec.columns.forEach((column) => columns.add(column));
+    if (spec.wholeBelowBytes !== undefined) {
+      wholeBelowBytes = wholeBelowBytes === undefined ? spec.wholeBelowBytes : Math.min(wholeBelowBytes, spec.wholeBelowBytes);
+    }
+    if (hasAllFields && spec.fields) {
+      for (const [group, names] of spec.fields) {
+        const into = allFieldsMap.get(group) ?? new Set<string>();
+        names.forEach((name) => into.add(name));
+        allFieldsMap.set(group, into);
+      }
+    } else if (hasAllFields && (spec.groups.has("all_fields") || spec.groups.has("all_fields_ip"))) {
+      hasAllFields = false;
+    }
+  }
+  const only: Record<string, string[]> = {};
+  for (const column of columns) {
+    let unrestricted = false;
+    const allowed = new Set<string>();
+    for (const spec of present) {
+      if (!spec.columns.has(column)) continue;
+      const specOnly = spec.only.get(column);
+      if (!specOnly) {
+        unrestricted = true;
+        break;
+      }
+      specOnly.forEach((group) => allowed.add(group));
+    }
+    if (!unrestricted && allowed.size > 0) {
+      only[column] = [...allowed];
+    }
+  }
+  const fields = hasAllFields
+    ? Object.fromEntries([...allFieldsMap].map(([group, names]) => [group, [...names]]))
+    : undefined;
+  return defineSummarySpec({
+    groups: [...groups],
+    columns: [...columns],
+    only,
+    ...(fields ? { fields } : {}),
+    ...(wholeBelowBytes !== undefined ? { wholeBelowBytes } : {}),
+  });
+}
+
+function specCovers(superset: SummarySpec | null, subset: SummarySpec | null): boolean {
+  if (superset === null) return true;
+  if (subset === null) return false;
+  if (superset.id === subset.id) return true;
+  for (const group of subset.groups) {
+    if (!superset.groups.has(group)) return false;
+  }
+  for (const column of subset.columns) {
+    if (!superset.columns.has(column)) return false;
+    const superOnly = superset.only.get(column);
+    if (superOnly) {
+      const subOnly = subset.only.get(column) ?? subset.groups;
+      for (const group of subOnly) {
+        if (!superOnly.has(group)) return false;
+      }
+    }
+  }
+  if (superset.fields) {
+    for (const group of ["all_fields", "all_fields_ip"] as const) {
+      if (!subset.groups.has(group)) continue;
+      const subFields = subset.fields?.get(group);
+      if (!subFields) return false;
+      const superFields = superset.fields.get(group);
+      for (const name of subFields) {
+        if (!superFields?.has(name)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function clearSecurityRollupCache(): void {
@@ -398,7 +571,25 @@ export function clearSecurityRollupCache(): void {
     shared.controller.abort(securityRollupAbortError());
   }
   inflightSecurityManifests.clear();
+  for (const batch of pendingSecurityBatches.values()) {
+    for (const waiter of batch.waiters) {
+      if (!waiter.cancelled) {
+        waiter.cancelled = true;
+        waiter.cleanupAbort?.();
+        waiter.reject(securityRollupAbortError());
+      }
+    }
+  }
+  pendingSecurityBatches.clear();
+  for (const list of inflightSecurityQueries.values()) {
+    for (const entry of list) {
+      entry.controller.abort(securityRollupAbortError());
+    }
+  }
+  inflightSecurityQueries.clear();
   decoded.clear();
+  rawSummaryFiles.clear();
+  clearSecurityResidualCache();
 }
 
 function fetchSecurityManifestShared(
@@ -416,7 +607,7 @@ function fetchSecurityManifestShared(
   let shared = inflightSecurityManifests.get(key);
   if (!shared || shared.settled || shared.controller.signal.aborted) {
     const controller = new AbortController();
-    const created: SharedSecurityManifest = {
+    const created: SharedWork<SecurityManifestResult> = {
       controller,
       waiters: 0,
       settled: false,
@@ -436,40 +627,36 @@ function fetchSecurityManifestShared(
     inflightSecurityManifests.set(key, created);
     shared = created;
   }
-  const active = shared;
-  active.waiters += 1;
-  let left = false;
-  const leave = (abortReason?: unknown) => {
-    if (left) return;
-    left = true;
-    active.waiters -= 1;
-    if (active.waiters === 0 && !active.settled) {
-      active.controller.abort(abortReason ?? securityRollupAbortError());
-    }
-  };
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      leave(signal.reason);
-      reject(signal.reason ?? securityRollupAbortError());
-    };
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    active.promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        leave();
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        leave();
-        reject(error);
-      },
-    );
+  return awaitSharedWork(shared, signal);
+}
+
+function fetchWholeSummaryBytes(
+  source: Source,
+  file: ManifestFile,
+  signal: AbortSignal,
+  callEpoch: number,
+): Promise<ArrayBuffer> {
+  const rawKey = `${source.cacheScope ?? "default"}|${file.key}`;
+  const hit = rawSummaryFiles.get(rawKey);
+  if (hit) {
+    rawSummaryFiles.delete(rawKey);
+    rawSummaryFiles.set(rawKey, hit);
+    return hit;
+  }
+  const pending = fetchLanes
+    .run("summary", () => source.fetchFile(file.key, signal, { priority: "high" }), signal)
+    .then(({ bytes }) => {
+      if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
+      return bytes;
+    });
+  pending.catch(() => {
+    if (rawSummaryFiles.get(rawKey) === pending) rawSummaryFiles.delete(rawKey);
   });
+  if (callEpoch === securityRollupEpoch && !signal.aborted) {
+    rawSummaryFiles.set(rawKey, pending);
+    while (rawSummaryFiles.size > DECODED_LIMIT) rawSummaryFiles.delete(rawSummaryFiles.keys().next().value!);
+  }
+  return pending;
 }
 
 function decodeCached(
@@ -483,6 +670,16 @@ function decodeCached(
   if (callEpoch !== securityRollupEpoch) {
     return Promise.reject(securityRollupAbortError());
   }
+  const wholeThreshold =
+    spec?.wholeBelowBytes !== undefined
+      ? Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
+      : summaryProjectionLimits.wholeBelowBytes;
+  const canProject =
+    Boolean(spec) &&
+    Boolean(source.fetchRange) &&
+    Boolean(source.readDerivedFile) &&
+    Boolean(source.writeDerivedFile) &&
+    file.size > wholeThreshold;
   const key = `${source.cacheScope ?? "default"}|${file.key}|${spec?.id ?? "whole"}`;
   const hit = decoded.get(key);
   if (hit) {
@@ -491,19 +688,17 @@ function decodeCached(
     return hit;
   }
   const pending = (
-    spec
+    canProject && spec
       ? readSummaryProjection(source, file, spec, signal).then(({ parts }) => {
           signal.throwIfAborted();
           if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
           return decodeSecuritySummary(parts, spec);
         })
-      : fetchLanes
-          .run("summary", () => source.fetchFile(file.key, signal, { priority: "high" }), signal)
-          .then(({ bytes }) => {
-            signal.throwIfAborted();
-            if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
-            return decodeSecuritySummary(bytes);
-          })
+      : fetchWholeSummaryBytes(source, file, signal, callEpoch).then((bytes) => {
+          signal.throwIfAborted();
+          if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
+          return decodeSecuritySummary(bytes, spec ?? undefined);
+        })
   ).then((summary) => {
     if (callEpoch !== securityRollupEpoch || signal.aborted) {
       if (decoded.get(key) === pending) decoded.delete(key);
@@ -534,19 +729,15 @@ const isDayBundle = (key: string) => key.includes("/day_bundle=");
  * /security, or null when raw Parquet must answer. `hourly` plans without day
  * bundles, whose `all_fields` can't split a day by hour.
  */
-export async function querySecurityRollup(
+async function executeSecurityRollupQuery(
   source: Source,
-  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null },
+  fromMs: number,
+  toMs: number,
+  hourly: boolean,
+  spec: SummarySpec | null,
+  controller: AbortController,
+  callEpoch: number,
 ): Promise<SecurityRollup | null> {
-  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS) } = range;
-  signal?.throwIfAborted();
-  const callEpoch = securityRollupEpoch;
-  const controller = new AbortController();
-  const onCallerAbort = () =>
-    controller.abort(signal?.reason ?? securityRollupAbortError());
-  if (signal) {
-    signal.addEventListener("abort", onCallerAbort, { once: true });
-  }
   activeSecurityRollupControllers.add(controller);
   try {
     const from = new Date(fromMs).toISOString();
@@ -562,7 +753,6 @@ export async function querySecurityRollup(
     if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
     if (!raw.complete || !summaries.complete) return null;
     const assertActive = () => {
-      signal?.throwIfAborted();
       controller.signal.throwIfAborted();
       if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
     };
@@ -616,9 +806,109 @@ export async function querySecurityRollup(
       };
     }
   } finally {
-    signal?.removeEventListener("abort", onCallerAbort);
     activeSecurityRollupControllers.delete(controller);
   }
+}
+
+function findInflightQuery(key: string, callEpoch: number, spec: SummarySpec | null): InflightSecurityQuery | undefined {
+  const list = inflightSecurityQueries.get(key);
+  if (!list) return undefined;
+  return list.find(
+    (entry) => entry.callEpoch === callEpoch && !entry.settled && !entry.controller.signal.aborted && specCovers(entry.spec, spec),
+  );
+}
+
+function launchSharedQuery(
+  key: string,
+  source: Source,
+  fromMs: number,
+  toMs: number,
+  hourly: boolean,
+  spec: SummarySpec | null,
+  callEpoch: number,
+): InflightSecurityQuery {
+  const controller = new AbortController();
+  const created: InflightSecurityQuery = {
+    callEpoch,
+    spec,
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<SecurityRollup | null>,
+  };
+  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, hourly, spec, controller, callEpoch).finally(() => {
+    created.settled = true;
+    const list = inflightSecurityQueries.get(key);
+    if (!list) return;
+    const next = list.filter((entry) => entry !== created);
+    if (next.length === 0) inflightSecurityQueries.delete(key);
+    else inflightSecurityQueries.set(key, next);
+  });
+  const list = inflightSecurityQueries.get(key) ?? [];
+  list.push(created);
+  inflightSecurityQueries.set(key, list);
+  return created;
+}
+
+function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): void {
+  if (pendingSecurityBatches.get(key) !== batch) return;
+  pendingSecurityBatches.delete(key);
+  const active = batch.waiters.filter((waiter) => {
+    waiter.cleanupAbort?.();
+    return !waiter.cancelled && !waiter.signal?.aborted;
+  });
+  if (active.length === 0) return;
+  if (batch.callEpoch !== securityRollupEpoch) {
+    const err = securityRollupAbortError();
+    active.forEach((waiter) => waiter.reject(err));
+    return;
+  }
+  const mergedSpec = mergeSummarySpecs(active.map((waiter) => waiter.spec));
+  const shared =
+    findInflightQuery(key, batch.callEpoch, mergedSpec) ??
+    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, batch.hourly, mergedSpec, batch.callEpoch);
+  for (const waiter of active) {
+    awaitSharedWork(shared, waiter.signal).then(waiter.resolve, waiter.reject);
+  }
+}
+
+export async function querySecurityRollup(
+  source: Source,
+  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null },
+): Promise<SecurityRollup | null> {
+  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS) } = range;
+  signal?.throwIfAborted();
+  const callEpoch = securityRollupEpoch;
+  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}\0${hourly ? 1 : 0}`;
+  const existing = findInflightQuery(key, callEpoch, spec);
+  if (existing) {
+    return awaitSharedWork(existing, signal);
+  }
+  let batch = pendingSecurityBatches.get(key);
+  if (!batch) {
+    batch = { callEpoch, source, fromMs, toMs, hourly, waiters: [] };
+    pendingSecurityBatches.set(key, batch);
+    queueMicrotask(() => flushPendingSecurityBatch(key, batch!));
+  }
+  return new Promise((resolve, reject) => {
+    const waiter: PendingSecurityBatch["waiters"][number] = {
+      spec,
+      cancelled: false,
+      signal,
+      resolve,
+      reject,
+    };
+    if (signal) {
+      const onAbort = () => {
+        if (waiter.cancelled) return;
+        waiter.cancelled = true;
+        reject(signal.reason ?? securityRollupAbortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+    }
+    batch!.waiters.push(waiter);
+  });
 }
 
 const byCountThenValue = ([a, x]: [string, number], [b, y]: [string, number]) =>

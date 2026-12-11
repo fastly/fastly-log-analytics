@@ -127,6 +127,14 @@ function defaultStepSecondsForWindow(startIso?: string | null, endIso?: string |
   return 14400
 }
 
+function resolveBucketForWindow(currentBucket: number, startIso?: string | null, endIso?: string | null): number {
+  const recommended = defaultStepSecondsForWindow(startIso, endIso)
+  if (recommended == null || !startIso || !endIso) return currentBucket
+  const windowSecs = Math.max(1, (Date.parse(endIso) - Date.parse(startIso)) / 1000)
+  const estBuckets = windowSecs / currentBucket
+  return estBuckets < 4 || estBuckets > 180 ? recommended : currentBucket
+}
+
 export function NetworkClient() {
   return (
     <ReportLayout
@@ -145,7 +153,6 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const [metric, setMetric] = useState('health_score')
   const [mapAsn, setMapAsn] = useState('all')
   const [animBucketSeconds, setAnimBucketSeconds] = useState(3600)
-  const [seenWindowKey, setSeenWindowKey] = useState<string>('')
   const [regionCountry, setRegionCountry] = useState('US')
   const [shieldingVisibility, setShieldingVisibility, onShieldingVisChange] = useColumnVisibility()
   const [minRequests, setMinRequests] = useState(SHIELDING_MIN_REQUESTS_DEFAULT)
@@ -159,8 +166,11 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const highScaleBundle = !cloudMode
   const qualityFromBundle = cloudFiltered || highScaleBundle
 
+  // Key relative windows by preset rather than ms-drifting start/end timestamps so URL hydration doesn't churn queries.
+  const windowKey = relativeRange ? `rel:${relativeRange}` : `abs:${startTime ?? ''}|${endTime ?? ''}`
+  const [seenWindowKey, setSeenWindowKey] = useState<string>('')
   const bundleScopeKey = React.useMemo(
-    () => JSON.stringify([activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload]),
+    () => JSON.stringify([activeServiceId, relativeRange, isAutoRange, relativeRange ? '' : startTime, relativeRange ? '' : endTime, filterPayload]),
     [activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload],
   )
   const [bundleDefaults, setBundleDefaults] = useState(() => ({
@@ -168,20 +178,19 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     bucketSeconds: animBucketSeconds,
     regionCountry,
   }))
-  const windowKey = `${relativeRange ?? ''}|${startTime ?? ''}|${endTime ?? ''}`
   if (windowKey !== seenWindowKey) {
     setSeenWindowKey(windowKey)
-    let nextBucket = animBucketSeconds
-    const recommended = defaultStepSecondsForWindow(startTime, endTime)
-    if (recommended != null && startTime && endTime) {
-      const windowSecs = Math.max(1, (Date.parse(endTime) - Date.parse(startTime)) / 1000)
-      const estBuckets = windowSecs / animBucketSeconds
-      if (estBuckets < 4 || estBuckets > 180) {
-        nextBucket = recommended
-        setAnimBucketSeconds(recommended)
-      }
+    const nextBucket = resolveBucketForWindow(animBucketSeconds, startTime, endTime)
+    if (nextBucket !== animBucketSeconds) {
+      setAnimBucketSeconds(nextBucket)
     }
-    setBundleDefaults({ scopeKey: bundleScopeKey, bucketSeconds: nextBucket, regionCountry })
+    if (
+      bundleDefaults.scopeKey !== bundleScopeKey ||
+      bundleDefaults.bucketSeconds !== nextBucket ||
+      bundleDefaults.regionCountry !== regionCountry
+    ) {
+      setBundleDefaults({ scopeKey: bundleScopeKey, bucketSeconds: nextBucket, regionCountry })
+    }
   } else if (bundleDefaults.scopeKey !== bundleScopeKey) {
     setBundleDefaults({ scopeKey: bundleScopeKey, bucketSeconds: animBucketSeconds, regionCountry })
   }
@@ -205,7 +214,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: isEdgeOnly
+    keyParts: highScaleBundle && isEdgeOnly
       ? [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry, 'edge-only']
       : [bundleDefaults.bucketSeconds, bundleDefaults.regionCountry],
     queryOptions: { enabled: true },
@@ -230,9 +239,9 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
     queryFn: ({ rangeToken, signal }) => postNetworkHealth(NETWORK_MAP_SECTIONS, rangeToken, signal, mapAsn),
   })
 
-  // Shielding always reads raw rows in Cloud, so it waits until its panel nears the viewport.
+  // Shielding always reads raw rows in Cloud, so wait until core sections paint and its panel enters view.
   const shieldingRef = React.useRef<HTMLDivElement>(null)
-  const shieldingNear = useInViewOnce(shieldingRef, { rootMargin: '600px', enabled: cloudMode && !isEdgeOnly })
+  const shieldingNear = useInViewOnce(shieldingRef, { rootMargin: '0px', enabled: cloudMode && !isEdgeOnly && bundleQuery.isSuccess })
   const shieldingEnabled = cloudMode && !isEdgeOnly && shieldingNear
   const shieldingQuery = useAnalyticsReportQuery<NetworkHealthResponse>({
     namespace: ['network', 'health', 'shielding'], serviceId: activeServiceId, filterPayload, range,

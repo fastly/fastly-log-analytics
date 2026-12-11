@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { renderWithQuery } from '@/__tests__/helpers/page-smoke'
+import { createTestQueryClient, renderWithQuery } from '@/__tests__/helpers/page-smoke'
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw/http'
@@ -9,7 +9,7 @@ import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import SecurityClient from '@/app/security/_sections/SecurityClient'
-import { useTimezoneStore } from '@/stores/filterStore'
+import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 
 const layout = vi.hoisted(() => ({ filterPayload: {} as Record<string, unknown> }))
 
@@ -150,5 +150,48 @@ describe('SecurityClient on Cloud', () => {
     await waitFor(() => {
       expect(sections).toContainEqual(['proxies'])
     })
+  })
+
+  it('waits for pending bootstrap active log fields before fetching /api/security/aggregates so opt-in tls_ciphers does not cause duplicate fetches', async () => {
+    setCloudModeRuntime(true)
+    useServiceStore.setState({ activeServiceId: 'svc-1', isInitialized: true })
+    const queryClient = createTestQueryClient({ queries: { retry: false } })
+    let releaseBootstrap!: () => void
+    const bootstrapGate = new Promise<void>((resolve) => { releaseBootstrap = resolve })
+    const sections: (string[] | undefined)[] = []
+    server.use(
+      http.get(`${getApiBase()}/api/bootstrap`, async () => {
+        await bootstrapGate
+        return HttpResponse.json({
+          runtime_mode: 'cloud',
+          active_service_id: 'svc-1',
+          services: [{ service_id: 'svc-1', name: 'Demo', active_log_field_ids: ['tls_cipher', 'tls_ciphers_sha'] }],
+          settings: {},
+        })
+      }),
+      http.post(`${getApiBase()}/api/security/aggregates`, async ({ request }) => {
+        const body = await request.json() as { sections?: string[] }
+        sections.push(body.sections)
+        return HttpResponse.json(body.sections?.includes('wellknown_bots')
+          ? { wellknown_bots: [], bot_efficiency: [], top_ips_header: [] }
+          : { ...summaryAnswer, tls_ciphers: [], rollup: meta })
+      }),
+    )
+
+    try {
+      renderWithQuery(<SecurityClient />, { queryClient, withNuqs: true })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(sections).toEqual([])
+
+      releaseBootstrap()
+      await screen.findByText('abc123')
+      expect(sections).toHaveLength(2)
+      expect(sections).toEqual(expect.arrayContaining([
+        [...WAF_ACTIVITY_SECTIONS.filter((s) => !WAF_ACTIVITY_RAW_SECTIONS.includes(s)), 'tls_ciphers'],
+        WAF_ACTIVITY_RAW_SECTIONS,
+      ]))
+    } finally {
+      useServiceStore.setState({ activeServiceId: null, isInitialized: false })
+    }
   })
 })

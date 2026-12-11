@@ -21,6 +21,60 @@ const MINUTE_MS = 60_000;
 const PROXY_ROW_LIMIT = 5000;
 const RESIDUAL_READ_CONCURRENCY = 4;
 
+let securityResidualEpoch = 0;
+type ResidualResult = { key: string; summary: SecuritySummary }[];
+type InflightResidual = {
+  epoch: number;
+  wanted: ReadonlySet<string>;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<ResidualResult>;
+};
+type PendingResidualBatch = {
+  epoch: number;
+  source: SummaryProjectionSource;
+  files: readonly ManifestFile[];
+  fromMs: number;
+  toMs: number;
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>;
+  waiters: Array<{
+    wanted: string[];
+    cancelled: boolean;
+    signal: AbortSignal;
+    assertActive: () => void;
+    resolve: (value: ResidualResult) => void;
+    reject: (error: unknown) => void;
+    cleanupAbort?: () => void;
+  }>;
+};
+const pendingResidualBatches = new Map<string, PendingResidualBatch>();
+const inflightResiduals = new Map<string, InflightResidual[]>();
+
+function residualAbortError(): DOMException {
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+export function clearSecurityResidualCache(): void {
+  securityResidualEpoch += 1;
+  for (const batch of pendingResidualBatches.values()) {
+    for (const waiter of batch.waiters) {
+      if (!waiter.cancelled) {
+        waiter.cancelled = true;
+        waiter.cleanupAbort?.();
+        waiter.reject(residualAbortError());
+      }
+    }
+  }
+  pendingResidualBatches.clear();
+  for (const list of inflightResiduals.values()) {
+    for (const entry of list) {
+      entry.controller.abort(residualAbortError());
+    }
+  }
+  inflightResiduals.clear();
+}
+
 /** Maximum total listed bytes of unsummarized raw files rolled up on the client for /security. */
 export const SECURITY_RESIDUAL_MAX_BYTES = 32 * 1024 * 1024;
 
@@ -88,16 +142,40 @@ export function securityResidualColumns(spec?: SummarySpec | null): string[] {
   const cols = new Set<string>(["timestamp", "ts_ms", ...CUSTOM_FALLBACK_COLUMNS]);
   const has = (group: string) => !spec || spec.groups.has(group);
   if (has("overview")) cols.add("resp_bytes");
-  if (has("all_fields") || has("field_totals")) {
-    for (const f of TRACKED_FIELDS) cols.add(f);
+  if (has("all_fields")) {
+    const allowed = spec?.fields?.get("all_fields");
+    if (allowed) {
+      for (const f of TRACKED_FIELDS) {
+        if (allowed.has(f)) cols.add(f);
+      }
+    } else {
+      for (const f of TRACKED_FIELDS) cols.add(f);
+    }
   }
   if (has("all_fields_ip")) {
-    for (const s of BREAKDOWN_SPECS) {
-      if (s.includeUniqIp) cols.add(s.field);
+    const allowedIp = spec?.fields?.get("all_fields_ip");
+    if (allowedIp) {
+      for (const s of BREAKDOWN_SPECS) {
+        if (s.includeUniqIp && allowedIp.has(s.field)) {
+          cols.add(s.field);
+          cols.add("ip");
+        }
+      }
+      if (allowedIp.has("_ref_stem")) {
+        cols.add("ip");
+        cols.add("ua");
+        cols.add("referer");
+      }
+    } else {
+      for (const s of BREAKDOWN_SPECS) {
+        if (s.includeUniqIp) cols.add(s.field);
+      }
+      cols.add("ip");
+      if (!spec) {
+        cols.add("ua");
+        cols.add("referer");
+      }
     }
-    cols.add("ip");
-    cols.add("ua");
-    cols.add("referer");
   }
   if (has("bins")) {
     cols.add("req_header_bytes");
@@ -199,6 +277,156 @@ function incBin(summary: SecuritySummary, field: string, value: string, bucket: 
   byBucket.set(bucket, (byBucket.get(bucket) ?? 0) + 1);
 }
 
+function residualBatchKey(
+  source: SummaryProjectionSource,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
+): string {
+  const filesKey = files.map((f) => `${f.key}@${f.etag ?? f.size}`).join("\n");
+  const windowsKey = residualWindows
+    ? [...residualWindows.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, ivs]) => `${k}:${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join(",")}`)
+        .join("|")
+    : "";
+  return `${securityResidualEpoch}\0${source.cacheScope ?? "default"}\0${fromMs}\0${toMs}\0${filesKey}\0${windowsKey}`;
+}
+
+function awaitSharedResidual(
+  active: InflightResidual,
+  signal: AbortSignal,
+  assertActive: () => void,
+): Promise<ResidualResult> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? residualAbortError());
+  }
+  active.waiters += 1;
+  let left = false;
+  const leave = (abortReason?: unknown) => {
+    if (left) return;
+    left = true;
+    active.waiters -= 1;
+    if (active.waiters === 0 && !active.settled) {
+      active.controller.abort(abortReason ?? residualAbortError());
+    }
+  };
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      leave(signal.reason);
+      reject(signal.reason ?? residualAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    active.promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        try {
+          assertActive();
+          resolve(value);
+        } catch (err) {
+          reject(err);
+        }
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
+}
+
+function findInflightResidual(key: string, epoch: number, wanted: readonly string[]): InflightResidual | undefined {
+  const list = inflightResiduals.get(key);
+  if (!list) return undefined;
+  return list.find(
+    (entry) =>
+      entry.epoch === epoch &&
+      !entry.settled &&
+      !entry.controller.signal.aborted &&
+      wanted.every((col) => entry.wanted.has(col)),
+  );
+}
+
+function launchSharedResidual(
+  key: string,
+  epoch: number,
+  source: SummaryProjectionSource,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  wanted: string[],
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
+): InflightResidual {
+  const controller = new AbortController();
+  const assertSharedActive = () => {
+    controller.signal.throwIfAborted();
+    if (epoch !== securityResidualEpoch) throw residualAbortError();
+  };
+  const created: InflightResidual = {
+    epoch,
+    wanted: new Set(wanted),
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<ResidualResult>,
+  };
+  created.promise = executeReadSecurityResidual(
+    source,
+    files,
+    fromMs,
+    toMs,
+    wanted,
+    controller.signal,
+    assertSharedActive,
+    residualWindows,
+  ).finally(() => {
+    created.settled = true;
+    const list = inflightResiduals.get(key);
+    if (!list) return;
+    const next = list.filter((entry) => entry !== created);
+    if (next.length === 0) inflightResiduals.delete(key);
+    else inflightResiduals.set(key, next);
+  });
+  const list = inflightResiduals.get(key) ?? [];
+  list.push(created);
+  inflightResiduals.set(key, list);
+  return created;
+}
+
+function flushResidualBatch(key: string, batch: PendingResidualBatch): void {
+  if (pendingResidualBatches.get(key) !== batch) return;
+  pendingResidualBatches.delete(key);
+  const active = batch.waiters.filter((waiter) => {
+    waiter.cleanupAbort?.();
+    return !waiter.cancelled && !waiter.signal.aborted;
+  });
+  if (active.length === 0) return;
+  if (batch.epoch !== securityResidualEpoch) {
+    const err = residualAbortError();
+    active.forEach((waiter) => waiter.reject(err));
+    return;
+  }
+  const mergedWanted = [...new Set(active.flatMap((waiter) => waiter.wanted))];
+  const shared =
+    findInflightResidual(key, batch.epoch, mergedWanted) ??
+    launchSharedResidual(
+      key,
+      batch.epoch,
+      batch.source,
+      batch.files,
+      batch.fromMs,
+      batch.toMs,
+      mergedWanted,
+      batch.residualWindows,
+    );
+  for (const waiter of active) {
+    awaitSharedResidual(shared, waiter.signal, waiter.assertActive).then(waiter.resolve, waiter.reject);
+  }
+}
+
 /**
  * Reads unsummarized residual raw Parquet files using column/row-group projection
  * and accumulates them into per-UTC-hour `SecuritySummary` entries so hourly
@@ -213,9 +441,52 @@ export async function readSecurityResidual(
   signal: AbortSignal,
   assertActive: () => void,
   residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
-): Promise<{ key: string; summary: SecuritySummary }[]> {
+): Promise<ResidualResult> {
   if (files.length === 0) return [];
+  assertActive();
   const wanted = securityResidualColumns(spec);
+  const epoch = securityResidualEpoch;
+  const key = residualBatchKey(source, files, fromMs, toMs, residualWindows);
+  const existing = findInflightResidual(key, epoch, wanted);
+  if (existing) {
+    return awaitSharedResidual(existing, signal, assertActive);
+  }
+  let batch = pendingResidualBatches.get(key);
+  if (!batch) {
+    batch = { epoch, source, files, fromMs, toMs, residualWindows, waiters: [] };
+    pendingResidualBatches.set(key, batch);
+    queueMicrotask(() => flushResidualBatch(key, batch!));
+  }
+  return new Promise((resolve, reject) => {
+    const waiter: PendingResidualBatch["waiters"][number] = {
+      wanted,
+      cancelled: false,
+      signal,
+      assertActive,
+      resolve,
+      reject,
+    };
+    const onAbort = () => {
+      if (waiter.cancelled) return;
+      waiter.cancelled = true;
+      reject(signal.reason ?? residualAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+    batch!.waiters.push(waiter);
+  });
+}
+
+async function executeReadSecurityResidual(
+  source: SummaryProjectionSource,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  wanted: readonly string[],
+  signal: AbortSignal,
+  assertActive: () => void,
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
+): Promise<ResidualResult> {
   const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, wanted, signal, { fromMs, toMs })
     : null;

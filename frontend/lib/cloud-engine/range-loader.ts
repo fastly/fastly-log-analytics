@@ -13,7 +13,12 @@ import {
   readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, timestampRowGroupFilter,
   type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
-import { effectiveProjectedColumnCount, prefersWholeForWideProjection, wholeFileIdentity } from "./dashboard/projected-read";
+import {
+  effectiveProjectedColumnCount,
+  prefersWholeForWideProjection,
+  WIDE_PROJECTION_MIN_COLUMNS,
+  wholeFileIdentity,
+} from "./dashboard/projected-read";
 import { beginCloudLoading } from "./loading-progress";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 import { O2BFDecoder } from "./bloom-sidecar";
@@ -588,21 +593,27 @@ export async function ensureCloudRange(
         const hasWideProjectionFile =
           !requiredAnyColumns &&
           files.some((file) => file.columns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
+        const MAX_NARROW_WHOLE_FIRST_BYTES = 10 * 1024 * 1024;
         const candidateBytes = candidates.reduce((total, file) => total + file.size, 0);
-        if (residentPriorBytes + candidateBytes <= byteLimit) {
+        const narrowWholeCapExceeded =
+          effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS && candidateBytes > MAX_NARROW_WHOLE_FIRST_BYTES;
+        if (residentPriorBytes + candidateBytes <= byteLimit && !narrowWholeCapExceeded) {
           for (const file of candidates) wholeFirst.add(file.scopedKey);
-        } else if (hasWideProjectionFile) {
+        } else if (hasWideProjectionFile && residentPriorBytes + candidateBytes > byteLimit) {
           throw overBudget(
             { unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit },
             packFileChunks(files, (file) => file.size, fileLimit, byteLimit, listFrom, listTo),
           );
         } else {
           // Greedily pack newest-first whole-file candidates up to a bounded share of availableBudget
-          // while reserving column-aware projected headroom for remaining files, avoiding both
-          // excessive whole-file transfer (>20 MiB) and all-or-nothing range fan-out.
+          // (and a narrow-projection whole cap so multi-hour filtered scans like /assets-shield project
+          // older compacts instead of downloading 70+ MiB whole).
           const MAX_OVER_BUDGET_WHOLE_PACK_BYTES = 20 * 1024 * 1024;
           const availableBudget = Math.max(0, byteLimit - residentPriorBytes);
-          const wholeCap = Math.min(Math.floor(availableBudget * 0.85), MAX_OVER_BUDGET_WHOLE_PACK_BYTES);
+          const capCeiling = effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS
+            ? MAX_NARROW_WHOLE_FIRST_BYTES
+            : MAX_OVER_BUDGET_WHOLE_PACK_BYTES;
+          const wholeCap = Math.min(Math.floor(availableBudget * 0.85), capCeiling);
           const reserveOf = (file: typeof unknown[number]) =>
             effectiveColumnCount <= 4
               ? Math.min(Math.ceil(file.size * 0.25), 256 * 1024)
