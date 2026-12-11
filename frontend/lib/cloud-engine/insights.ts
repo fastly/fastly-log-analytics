@@ -1428,14 +1428,14 @@ export async function handleInsights(
               const reqCount = n(r, "img_w_cnt"), totalBytes = n(r, "img_w_bytes");
               if (reqCount > 0 && totalBytes > 512 * 1024) {
                 const avgKb = Math.round((n(r, "img_w_avg_bytes") / 1024) * 10) / 10;
-                const mobRatio = Math.round((n(r, "img_w_mobile") / reqCount) * 100) / 100;
+                const mobRatio = n(r, "img_w_mobile") / reqCount;
                 const sev = totalBytes > 10 * 1024 * 1024 || avgKb > 1024
                   ? "critical"
                   : (totalBytes > 2 * 1024 * 1024 || mobRatio > 0.5 ? "warning" : "info");
-                add(label, avgKb, 0, "KB avg", {
+                add(label, avgKb, null, "KB avg", {
                   requests: reqCount,
                   total_mb: Math.round((totalBytes / (1024 * 1024)) * 100) / 100,
-                  mobile_ratio: mobRatio,
+                  mobile_ratio: Math.round(mobRatio * 100) / 100,
                   filters: { url: r.url },
                 }, sev);
               }

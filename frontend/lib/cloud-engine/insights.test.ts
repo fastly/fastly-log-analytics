@@ -103,6 +103,50 @@ describe("cloud-engine insights module", () => {
     });
   });
 
+  it("reports image optimization findings without inventing a baseline", async () => {
+    const result = await handleInsights(
+      { service_id: "svc-1", detectors: ["image_optimization_opportunities"] },
+      {
+        availableColumns: new Set(["url", "ua", "resp_bytes", "status"]),
+        windowTotalRequests: 6,
+        urlAggregateRows: [
+          { url: "/hero.png", is_img: true, img_w_cnt: 4, img_w_bytes: 6 * 1024 * 1024,
+            img_w_avg_bytes: 1.5 * 1024 * 1024, img_w_mobile: 3 },
+          { url: "/small.png", is_img: true, img_w_cnt: 2, img_w_bytes: 200 * 1024,
+            img_w_avg_bytes: 100 * 1024, img_w_mobile: 0 },
+        ],
+      },
+    );
+    expect(result.insights[0].items).toMatchObject([{
+      label: "/hero.png",
+      current_val: 1536,
+      baseline_val: null,
+      unit: "KB avg",
+      severity: "critical",
+      meta: { requests: 4, total_mb: 6, mobile_ratio: 0.75 },
+    }]);
+  });
+
+  it.each([[200, "info"], [201, "warning"]] as const)(
+    "uses the unrounded mobile fraction when grading %i mobile requests",
+    async (mobileRequests, severity) => {
+      const result = await handleInsights(
+        { service_id: "svc-1", detectors: ["image_optimization_opportunities"] },
+        {
+          availableColumns: new Set(["url", "ua", "resp_bytes", "status"]),
+          windowTotalRequests: 400,
+          urlAggregateRows: [{
+            url: "/hero.png", is_img: true, img_w_cnt: 400, img_w_bytes: 600 * 1024,
+            img_w_avg_bytes: 1536, img_w_mobile: mobileRequests,
+          }],
+        },
+      );
+      expect(result.insights[0].items).toMatchObject([{
+        label: "/hero.png", severity, meta: { mobile_ratio: 0.5 },
+      }]);
+    },
+  );
+
   it("detects cache_collapse and masks IPs in credential_enumeration when maskIps is true", async () => {
     const env = await handleInsights(
       { service_id: "svc-1", window_size_hrs: 24, baseline_hours: 168 },
