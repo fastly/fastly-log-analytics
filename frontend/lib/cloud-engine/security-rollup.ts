@@ -404,8 +404,8 @@ export async function decodeSecuritySummary(
 const DECODED_LIMIT = 256;
 let securityRollupEpoch = 0;
 const activeSecurityRollupControllers = new Set<AbortController>();
-const decoded = new Map<string, Promise<SecuritySummary | null>>();
-const rawSummaryFiles = new Map<string, Promise<ArrayBuffer>>();
+const decoded = new Map<string, SecuritySummary | null>();
+const rawSummaryFiles = new Map<string, ArrayBuffer>();
 
 type SecurityManifestResult = Awaited<ReturnType<typeof fetchManifestWithSummaries>>;
 type SharedWork<T> = {
@@ -434,6 +434,8 @@ type PendingSecurityBatch = {
   }>;
 };
 const inflightSecurityManifests = new Map<string, SharedWork<SecurityManifestResult>>();
+const inflightRawSummaryFiles = new Map<string, SharedWork<ArrayBuffer>>();
+const inflightDecoded = new Map<string, SharedWork<SecuritySummary | null>>();
 const pendingSecurityBatches = new Map<string, PendingSecurityBatch>();
 const inflightSecurityQueries = new Map<string, InflightSecurityQuery[]>();
 
@@ -571,6 +573,14 @@ export function clearSecurityRollupCache(): void {
     shared.controller.abort(securityRollupAbortError());
   }
   inflightSecurityManifests.clear();
+  for (const shared of inflightRawSummaryFiles.values()) {
+    shared.controller.abort(securityRollupAbortError());
+  }
+  inflightRawSummaryFiles.clear();
+  for (const shared of inflightDecoded.values()) {
+    shared.controller.abort(securityRollupAbortError());
+  }
+  inflightDecoded.clear();
   for (const batch of pendingSecurityBatches.values()) {
     for (const waiter of batch.waiters) {
       if (!waiter.cancelled) {
@@ -592,6 +602,38 @@ export function clearSecurityRollupCache(): void {
   clearSecurityResidualCache();
 }
 
+function getOrLaunchSharedWork<T>(
+  inflightMap: Map<string, SharedWork<T>>,
+  key: string,
+  signal: AbortSignal,
+  start: (sharedSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  let shared = inflightMap.get(key);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const created: SharedWork<T> = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<T>,
+    };
+    created.promise = start(controller.signal).finally(() => {
+      created.settled = true;
+      if (inflightMap.get(key) === created) {
+        inflightMap.delete(key);
+      }
+    });
+    inflightMap.set(key, created);
+    shared = created;
+  }
+  return awaitSharedWork(shared, signal);
+}
+
+function setLruEntry<T>(cache: Map<string, T>, key: string, value: T): void {
+  cache.set(key, value);
+  while (cache.size > DECODED_LIMIT) cache.delete(cache.keys().next().value!);
+}
+
 function fetchSecurityManifestShared(
   source: Source,
   from: string,
@@ -604,30 +646,9 @@ function fetchSecurityManifestShared(
     return Promise.reject(securityRollupAbortError());
   }
   const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${from}\0${to}`;
-  let shared = inflightSecurityManifests.get(key);
-  if (!shared || shared.settled || shared.controller.signal.aborted) {
-    const controller = new AbortController();
-    const created: SharedWork<SecurityManifestResult> = {
-      controller,
-      waiters: 0,
-      settled: false,
-      promise: undefined as unknown as Promise<SecurityManifestResult>,
-    };
-    created.promise = fetchManifestWithSummaries(
-      source.fetchJson,
-      from,
-      to,
-      controller.signal,
-    ).finally(() => {
-      created.settled = true;
-      if (inflightSecurityManifests.get(key) === created) {
-        inflightSecurityManifests.delete(key);
-      }
-    });
-    inflightSecurityManifests.set(key, created);
-    shared = created;
-  }
-  return awaitSharedWork(shared, signal);
+  return getOrLaunchSharedWork(inflightSecurityManifests, key, signal, (sharedSignal) =>
+    fetchManifestWithSummaries(source.fetchJson, from, to, sharedSignal),
+  );
 }
 
 function fetchWholeSummaryBytes(
@@ -636,27 +657,27 @@ function fetchWholeSummaryBytes(
   signal: AbortSignal,
   callEpoch: number,
 ): Promise<ArrayBuffer> {
-  const rawKey = `${source.cacheScope ?? "default"}|${file.key}`;
+  signal.throwIfAborted();
+  if (callEpoch !== securityRollupEpoch) {
+    return Promise.reject(securityRollupAbortError());
+  }
+  const rawKey = `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}`;
   const hit = rawSummaryFiles.get(rawKey);
   if (hit) {
     rawSummaryFiles.delete(rawKey);
     rawSummaryFiles.set(rawKey, hit);
-    return hit;
+    return Promise.resolve(hit);
   }
-  const pending = fetchLanes
-    .run("summary", () => source.fetchFile(file.key, signal, { priority: "high" }), signal)
-    .then(({ bytes }) => {
-      if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
-      return bytes;
-    });
-  pending.catch(() => {
-    if (rawSummaryFiles.get(rawKey) === pending) rawSummaryFiles.delete(rawKey);
-  });
-  if (callEpoch === securityRollupEpoch && !signal.aborted) {
-    rawSummaryFiles.set(rawKey, pending);
-    while (rawSummaryFiles.size > DECODED_LIMIT) rawSummaryFiles.delete(rawSummaryFiles.keys().next().value!);
-  }
-  return pending;
+  return getOrLaunchSharedWork(inflightRawSummaryFiles, rawKey, signal, (sharedSignal) =>
+    fetchLanes
+      .run("summary", () => source.fetchFile(file.key, sharedSignal, { priority: "high" }), sharedSignal)
+      .then(({ bytes }) => {
+        sharedSignal.throwIfAborted();
+        if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
+        setLruEntry(rawSummaryFiles, rawKey, bytes);
+        return bytes;
+      }),
+  );
 }
 
 function decodeCached(
@@ -680,40 +701,32 @@ function decodeCached(
     Boolean(source.readDerivedFile) &&
     Boolean(source.writeDerivedFile) &&
     file.size > wholeThreshold;
-  const key = `${source.cacheScope ?? "default"}|${file.key}|${spec?.id ?? "whole"}`;
-  const hit = decoded.get(key);
-  if (hit) {
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}|${spec?.id ?? "whole"}`;
+  if (decoded.has(key)) {
+    const hit = decoded.get(key)!;
     decoded.delete(key);
     decoded.set(key, hit);
-    return hit;
+    return Promise.resolve(hit);
   }
-  const pending = (
-    canProject && spec
-      ? readSummaryProjection(source, file, spec, signal).then(({ parts }) => {
-          signal.throwIfAborted();
+  return getOrLaunchSharedWork(inflightDecoded, key, signal, (sharedSignal) =>
+    (canProject && spec
+      ? readSummaryProjection(source, file, spec, sharedSignal).then(({ parts }) => {
+          sharedSignal.throwIfAborted();
           if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
           return decodeSecuritySummary(parts, spec);
         })
-      : fetchWholeSummaryBytes(source, file, signal, callEpoch).then((bytes) => {
-          signal.throwIfAborted();
+      : fetchWholeSummaryBytes(source, file, sharedSignal, callEpoch).then((bytes) => {
+          sharedSignal.throwIfAborted();
           if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
           return decodeSecuritySummary(bytes, spec ?? undefined);
         })
-  ).then((summary) => {
-    if (callEpoch !== securityRollupEpoch || signal.aborted) {
-      if (decoded.get(key) === pending) decoded.delete(key);
-      throw signal.reason ?? securityRollupAbortError();
-    }
-    return summary;
-  });
-  pending.catch(() => {
-    if (decoded.get(key) === pending) decoded.delete(key);
-  });
-  if (callEpoch === securityRollupEpoch && !signal.aborted) {
-    decoded.set(key, pending);
-    while (decoded.size > DECODED_LIMIT) decoded.delete(decoded.keys().next().value!);
-  }
-  return pending;
+    ).then((summary) => {
+      sharedSignal.throwIfAborted();
+      if (callEpoch !== securityRollupEpoch) throw securityRollupAbortError();
+      setLruEntry(decoded, key, summary);
+      return summary;
+    }),
+  );
 }
 
 export type SecurityRollup = {

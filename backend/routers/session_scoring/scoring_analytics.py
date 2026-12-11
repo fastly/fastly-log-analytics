@@ -710,11 +710,12 @@ def _health_snapshot_row(service_id: str, src: str, ts_pred: str, has_rtt: bool,
         main_fut = pool.submit(contextvars.copy_context().run, query_logs, service_id, sql)
         reason_fut = pool.submit(contextvars.copy_context().run, query_logs, service_id, reason_sql)
         rows = main_fut.result()
+        reason_rows = reason_fut.result()
         if not rows:
             return {}
         row = dict(rows[0])
         if "top_reasons" not in row and int(row.get("scored_rows") or 0) > 0:
-            _apply_reason_rows(row, reason_fut.result())
+            _apply_reason_rows(row, reason_rows)
     return row
 
 
@@ -782,7 +783,7 @@ def _composite_aggregates_rows(
         "countIf(edge_score IS NOT NULL) AS dist_count",
         "countIf(edge_cookie_compliance IS NOT NULL AND edge_cookie_compliance != '') AS comp_count",
         "countIf(edge_score IS NOT NULL) AS scored_count",
-        "countIf(positionCaseInsensitive(ifNull(edge_score_reason, ''), 'compute-unavailable') > 0) AS fail_open_count",
+        f"countIf({edge_cond} AND positionCaseInsensitive(ifNull(edge_score_reason, ''), 'compute-unavailable') > 0) AS fail_open_count",
         f"countIf({edge_cond}) AS total_count",
         *_health_snapshot_select_parts(has_rtt, has_exec, guard_edge=True),
     ]
@@ -958,8 +959,9 @@ def scoring_analytics_composite(
                     request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
                 ),
                 "agg": lambda: _composite_aggregates_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
-                "reasons": lambda: query_logs(service_id, _build_reason_sql(src, ts_pred)),
             }
+            if cached_health is None:
+                agg_tasks["reasons"] = lambda: query_logs(service_id, _build_reason_sql(src, ts_pred))
             if not is_analyst:
                 agg_tasks["l2_enforce"] = lambda: l2_enforce_readiness_block(service_id)
                 agg_tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
@@ -1021,8 +1023,13 @@ def scoring_analytics_composite(
                     else:
                         health_row = dict(r)
 
-                if "top_reasons" not in health_row and int(health_row.get("scored_rows") or 0) > 0:
-                    _apply_reason_rows(health_row, futs["reasons"].result())
+                reason_rows = futs["reasons"].result() if "reasons" in futs else None
+                if (
+                    reason_rows is not None
+                    and "top_reasons" not in health_row
+                    and int(health_row.get("scored_rows") or 0) > 0
+                ):
+                    _apply_reason_rows(health_row, reason_rows)
 
             elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
             dist_rows.sort(key=lambda x: (str(x.get("hour") or ""), str(x.get("bucket") or "")))

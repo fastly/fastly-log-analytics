@@ -2754,3 +2754,48 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         with pytest.raises(RuntimeError, match="composite ch failed"):
             _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+
+    # Guard fail_open_count with edge_cond in composite SQL.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+    sql_calls.clear()
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    grouping_sqls = [s for s in sql_calls if "GROUPING SETS" in s]
+    assert grouping_sqls
+    assert "((edge = 1 OR edge_score IS NOT NULL) AND positionCaseInsensitive" in grouping_sqls[0]
+
+    # Drop dist/comp/lat cache entries while keeping scoring-health cached: reasons query must be skipped.
+    for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
+        for k in [k for k in list(_ss._analytics_cache.keys()) if k and k[0] == prefix]:
+            del _ss._analytics_cache[k]
+    warm_sql_calls: list[str] = []
+
+    def _warm_health_query_logs(_sid: str, sql: str, _params=()):
+        warm_sql_calls.append(sql)
+        if "GROUPING SETS" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 12, "scored_rows": 12}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _warm_health_query_logs)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    assert any("GROUPING SETS" in s for s in warm_sql_calls)
+    assert not any("ARRAY JOIN" in s for s in warm_sql_calls)
+
+    # Even with scored_rows == 0, an error in reasons query must propagate.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+
+    def _reasons_boom(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            raise RuntimeError("reasons ch failed")
+        if "GROUPING SETS" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 0, "scored_rows": 0}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _reasons_boom)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        with pytest.raises(RuntimeError, match="reasons ch failed"):
+            _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)

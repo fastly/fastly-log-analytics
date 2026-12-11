@@ -70,8 +70,12 @@ export function deleteDecodedParquet(scope: string, key: string): void {
     if (cacheKey.startsWith(prefix)) decodedParquetCache.delete(cacheKey);
   }
   const foldKey = `${scope}\0${key}`;
-  ingestFoldCache.delete(foldKey);
-  fosDeletionsFoldCache.delete(foldKey);
+  for (const foldCache of [ingestFoldCache, fosDeletionsFoldCache]) {
+    foldCache.delete(foldKey);
+    for (const cacheKey of [...foldCache.keys()]) {
+      if (cacheKey.startsWith(prefix)) foldCache.delete(cacheKey);
+    }
+  }
 }
 
 async function loadCachedFold<T>(

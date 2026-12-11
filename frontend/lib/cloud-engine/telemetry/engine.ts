@@ -1150,24 +1150,36 @@ export async function readIngestLifecycle(
   const mayNeedDeletedOutputs = (file: ManifestFile): boolean =>
     !hasDeletedSinceCutoff || manifestFileEndMs(file, parseKey(file.key)) >= deletedParquetSinceMs;
   const outputStrippedFolds = new WeakSet<IngestLifecycleFold>();
+  const skippedDeletedFolds = new WeakSet<IngestLifecycleFold>();
   const { fold, live, stats } = await readCompactedOpsFold(source, options, {
     kind: "ingest_files",
     evictPrefix: "processed/ops/ingest_files/",
     createFold: createIngestLifecycleFold,
     mergeFold: mergeIngestLifecycleFold,
     foldLive: foldIngestRows,
-    foldCacheKey: (file) => (isHistoricalFile(file) ? `${file.key}\0raw` : file.key),
+    foldCacheKey: (file) =>
+      isHistoricalFile(file)
+        ? (mayNeedDeletedOutputs(file) ? `${file.key}\0raw` : `${file.key}\0raw-no-del`)
+        : file.key,
     loadFileFold: loadIngestFileFold,
     readPersistedForFile: source.readIngestFold
       ? async (file, sig) => {
           const full = await source.readIngestFold!(file.key, sig);
           if (full || !isHistoricalFile(file)) return full;
-          return source.readIngestFold!(`${file.key}\0raw-only`, sig);
+          const rawOnly = await source.readIngestFold!(`${file.key}\0raw-only`, sig);
+          if (rawOnly || mayNeedDeletedOutputs(file)) return rawOnly;
+          return source.readIngestFold!(`${file.key}\0raw-no-del`, sig);
         }
       : undefined,
     writePersistedFold: source.writeIngestFold
-      ? async (key, fold, sig) =>
-          source.writeIngestFold!(outputStrippedFolds.has(fold) ? `${key}\0raw-only` : key, fold, sig)
+      ? async (key, fold, sig) => {
+          const persistKey = !outputStrippedFolds.has(fold)
+            ? key
+            : skippedDeletedFolds.has(fold)
+              ? `${key}\0raw-no-del`
+              : `${key}\0raw-only`;
+          return source.writeIngestFold!(persistKey, fold, sig);
+        }
       : undefined,
     // INGEST_LIFECYCLE_COLUMNS includes raw_key and output_keys_json, which dominate
     // ingest_files Parquet files (>50% of bytes), so default to fetching whole files in one
@@ -1236,6 +1248,9 @@ export async function readIngestLifecycle(
         }
         foldIngestColumns(part, decoded, filterFrom, filterTo);
         outputStrippedFolds.add(part);
+        if (!mayNeedDeletedOutputs(file)) {
+          skippedDeletedFolds.add(part);
+        }
         return part;
       }
       const { bytes, cached, cdn } = await source.fetchFile(file.key, loadSignal);

@@ -1212,4 +1212,76 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     expect(residualReads).toBe(1);
     expect(summaryReads).toBeLessThanOrEqual(2);
   });
+
+  it("keeps shared fetchWholeSummaryBytes alive when one concurrent caller aborts and keys cache by etag", async () => {
+    const summaryFile = SV_LISTS[0][1][1];
+    const base = fixtureSource(
+      [fixturePage(SV_RAW)],
+      SV.buffers,
+      { json: [], files: [] },
+      [fixturePage([summaryFile])],
+    );
+    let releaseSummary!: () => void;
+    const summaryGate = new Promise<void>((resolve) => {
+      releaseSummary = resolve;
+    });
+    const origFetchFile = base.fetchFile.bind(base);
+    let summaryFetches = 0;
+    base.fetchFile = async (key, signal, opts) => {
+      if (key === summaryFile.key) {
+        summaryFetches += 1;
+        await summaryGate;
+        signal?.throwIfAborted();
+      }
+      return origFetchFile(key, signal, opts);
+    };
+
+    const fromMs = Date.parse(summaryFile.start);
+    const toMs = Date.parse(summaryFile.end);
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const r1 = querySecurityRollup(base, {
+      fromMs,
+      toMs,
+      hourly: false,
+      signal: ac1.signal,
+    });
+    const r2 = querySecurityRollup(base, {
+      fromMs,
+      toMs,
+      hourly: true,
+      signal: ac2.signal,
+    });
+
+    await vi.waitFor(() => expect(summaryFetches).toBe(1));
+    ac1.abort();
+    await expect(r1).rejects.toThrow();
+    releaseSummary();
+    const res2 = await r2;
+    expect(res2).not.toBeNull();
+    expect(summaryFetches).toBe(1);
+
+    // Updating etag must not collide with cached rawSummaryFiles bytes.
+    const nextFile: ManifestFile = { ...summaryFile, etag: "v2-etag" };
+    const nextSrc = fixtureSource(
+      [fixturePage(SV_RAW)],
+      { ...SV.buffers, [summaryFile.key]: SV.buffers[SV_LISTS[0][1][0].key] },
+      { json: [], files: [] },
+      [fixturePage([nextFile])],
+    );
+    nextSrc.cacheScope = base.cacheScope;
+    const origNextFetch = nextSrc.fetchFile.bind(nextSrc);
+    let etagFetches = 0;
+    nextSrc.fetchFile = async (key, signal, opts) => {
+      if (key === summaryFile.key) etagFetches += 1;
+      return origNextFetch(key, signal, opts);
+    };
+    const r3 = await querySecurityRollup(nextSrc, {
+      fromMs,
+      toMs,
+      hourly: false,
+    });
+    expect(r3).not.toBeNull();
+    expect(etagFetches).toBe(1);
+  });
 });

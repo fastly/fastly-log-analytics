@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import {
   clearOpsDecodedCache,
@@ -11,6 +11,7 @@ import {
   readLogs,
   type OpsSource,
 } from "./engine";
+import { deleteDecodedParquet } from "./decoded-cache";
 import type { ManifestFile } from "../dashboard/manifest";
 import type { RunProgress } from "../dashboard/engine";
 
@@ -1707,6 +1708,99 @@ describe("tagged compact files (Rust parity)", () => {
     expect(log.files).toContain(recentDeletedKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
     expect(result.intervals.length).toBeGreaterThan(0);
+
+    // Isolate `deletedParquetSinceMs`-filtered folds (`\0raw-no-del`) from callers needing `deletedParquetKeys`,
+    // both in memory and across persisted storage, and ensure `deleteDecodedParquet` evicts `\0raw*` entries.
+    clearOpsDecodedCache();
+    const persisted = new Map<string, unknown>();
+    let singleReads = 0;
+    const isolatedKey =
+      `processed/ops/ingest_files/year=2026/month=10/day=29/hour=10/compact=600-700-c2-n${rowCount}.parquet`;
+    const singleFile = {
+      key: isolatedKey,
+      start: "2026-10-29T10:00:00Z",
+      end: "2026-10-29T11:40:00Z",
+      size: deletedBuf.byteLength,
+      rows: rowCount,
+    };
+    const { src: singleSrc, log: singleLog } = source({
+      live: noLive,
+      manifest: [{ files: [singleFile], next_cursor: null }],
+      files: { [isolatedKey]: deletedBuf },
+    });
+    singleSrc.cacheScope = "svc-deleted-isolation";
+    singleSrc.fetchRange = async (file, start, end) => {
+      singleReads++;
+      return { bytes: deletedBuf.slice(start, end), cached: false, cdn: "HIT" };
+    };
+    singleSrc.readIngestFold = async (k) => (persisted.get(k) as never) ?? null;
+    singleSrc.writeIngestFold = async (k, f) => {
+      persisted.set(k, f);
+    };
+
+    const filteredRes = await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+      deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
+    });
+    expect(filteredRes.deletedParquetKeys).toEqual([]);
+    await vi.waitFor(() => expect([...persisted.keys()]).toEqual([`${isolatedKey}\0raw-no-del`]));
+    const afterFilteredReads = singleReads;
+
+    // Without `deletedParquetSinceMs` on the same cacheScope, must NOT reuse `\0raw-no-del` in memory.
+    const fullInMem = await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+    });
+    expect(fullInMem.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
+    expect(singleLog.files).toContain(isolatedKey);
+
+    // Without `deletedParquetSinceMs` after clearing memory cache, must NOT load persisted `\0raw-no-del`.
+    clearOpsDecodedCache();
+    singleLog.files.length = 0;
+    persisted.delete(isolatedKey);
+    persisted.delete(`${isolatedKey}\0raw-only`);
+    const fullPersisted = await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+    });
+    expect(fullPersisted.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
+    expect(singleLog.files).toContain(isolatedKey);
+    expect(singleReads).toBeGreaterThan(afterFilteredReads);
+
+    // `deleteDecodedParquet` must evict `\0raw-no-del` from in-memory fold cache.
+    singleSrc.readIngestFold = async () => null;
+    await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+      deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
+    });
+    const afterWarmFiltered = singleReads;
+    await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+      deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
+    });
+    expect(singleReads).toBe(afterWarmFiltered);
+    deleteDecodedParquet("svc-deleted-isolation", isolatedKey);
+    await readIngestLifecycle(singleSrc, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T13:00:00Z",
+      minimumBilledDays: 30,
+      outputsFromMs,
+      deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
+    });
+    expect(singleReads).toBeGreaterThan(afterWarmFiltered);
   });
 
   it("readFosDeletions projects multi-row-group files > 128 KiB via Range reads without falling back to whole-file fetch", async () => {

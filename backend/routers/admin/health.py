@@ -491,11 +491,22 @@ def _probe_fos_reachability_by_service() -> dict[str, Any] | None:
             except Exception as e:
                 return sid, {"reachable": False, "error": redact_error_text(e)[:200]}
 
+        def _probe_worker(cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            try:
+                return _probe_one(cfg)
+            finally:
+                try:
+                    from backend.core.metadata import pg_pool
+
+                    pg_pool.release_thread_connection()
+                except Exception:
+                    pass
+
         if len(configs) > 1:
             with ThreadPoolExecutor(max_workers=min(4, len(configs)), thread_name_prefix="admin-fos-probe") as pool:
                 return dict(
                     fut.result()
-                    for fut in [pool.submit(contextvars.copy_context().run, _probe_one, cfg) for cfg in configs]
+                    for fut in [pool.submit(contextvars.copy_context().run, _probe_worker, cfg) for cfg in configs]
                 )
         return dict(_probe_one(cfg) for cfg in configs)
     except Exception:
