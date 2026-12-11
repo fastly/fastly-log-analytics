@@ -2803,7 +2803,7 @@ describe("persistent Parquet store", () => {
             },
           };
         }
-        if (name === "flp-manifest-v1") {
+        if (name === "flp-manifest-v1" || name.startsWith("flp-manifest-v1:")) {
           return {
             ...rawCache,
             keys: () => rawCache.keys(),

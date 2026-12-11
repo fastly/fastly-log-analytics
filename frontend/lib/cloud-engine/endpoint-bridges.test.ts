@@ -147,7 +147,10 @@ describe("Cloud endpoint bridges", () => {
     expect(response?.ok).toBe(true);
 
     await waitFor(() => {
-      expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.bootstrap() });
+      expect(invalidateQueries).toHaveBeenCalledWith(
+        { queryKey: queryKeys.bootstrap() },
+        { cancelRefetch: false },
+      );
       expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.services() });
     });
   });

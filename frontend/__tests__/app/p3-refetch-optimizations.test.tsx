@@ -328,7 +328,7 @@ describe('Phase 3 refetch optimizations', () => {
     await waitFor(() => expect(healthCalls).toHaveLength(2))
     expect(bundleCalls).toHaveLength(1)
 
-    fireEvent.change(screen.getByLabelText('Region breakdown country'), { target: { value: 'GB' } })
+    fireEvent.change(await screen.findByLabelText('Region breakdown country'), { target: { value: 'GB' } })
     await waitFor(() => expect(qualityCalls).toHaveLength(2))
     expect(qualityCalls[1]?.region_country).toBe('GB')
     expect(bundleCalls).toHaveLength(1)

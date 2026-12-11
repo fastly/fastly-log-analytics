@@ -35,8 +35,10 @@ describe("Phase 4 cross-edition parity contracts", () => {
     const fakeEngine = {
       getPresentColumns: async () => new Set(["url", "cache", "ttl", "resp_bytes", "status", "content_encoding"]),
       executeSql: async <T = Record<string, unknown>>(sql: string): Promise<T[]> => {
-        if (sql.includes("GROUP BY 1, 2, 3, 4, 5")) {
-          return [{
+        const rows: Record<string, unknown>[] = [];
+        if (sql.includes("'dim'::VARCHAR AS kind")) {
+          rows.push({
+            kind: "dim",
             asset_type: "Images",
             cache_status: "MISS",
             content_encoding: "uncompressed",
@@ -47,10 +49,11 @@ describe("Phase 4 cross-edition parity contracts", () => {
             sum_ttfb: 400,
             sum_origin_ms: 200,
             origin_Count: 40,
-          }] as T[];
+          });
         }
-        if (sql.includes("HAVING AVG(body_bytes) >= 10240")) {
-          return [{
+        if (sql.includes("'large'::VARCHAR AS kind")) {
+          rows.push({
+            kind: "large",
             url: "/app.js",
             asset_type: "JavaScript/CSS",
             content_encoding: "uncompressed",
@@ -58,19 +61,20 @@ describe("Phase 4 cross-edition parity contracts", () => {
             avg_size_bytes: 20480.4,
             status: 200,
             total_bytes: 245765,
-          }] as T[];
+          });
         }
-        if (sql.includes("HAVING AVG(ttl) < 3600")) {
-          return [{
+        if (sql.includes("'low_ttl'::VARCHAR AS kind")) {
+          rows.push({
+            kind: "low_ttl",
             url: "/hero.png",
             asset_type: "Images",
             cache_status: "MISS",
             requests: 40,
             avg_ttl_seconds: 60.5,
             hit_ratio_pct: 0.0,
-          }] as T[];
+          });
         }
-        return [] as T[];
+        return rows as T[];
       },
     };
 
