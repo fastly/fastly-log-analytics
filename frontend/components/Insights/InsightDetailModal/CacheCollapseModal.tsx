@@ -74,7 +74,9 @@ export function CacheCollapseModal({
       totalRequests,
       realHits,
       baselineHitRate: data.baseline_hit_rate,
-      windowHitRate: data.window_hit_rate,
+      windowHitRate: data.breakdown && data.breakdown.hits + data.breakdown.misses > 0
+        ? data.window_hit_rate
+        : null,
     }
   }, [data])
 
@@ -214,7 +216,7 @@ export function CacheCollapseModal({
             <InsightStatCard
               icon={<ShieldAlert className="h-3 w-3 text-red-400" />}
               label="Recent Hit Ratio"
-              value={`${stats.windowHitRate.toFixed(2)}%`}
+              value={stats.windowHitRate == null ? '—' : `${stats.windowHitRate.toFixed(2)}%`}
               valueClass="text-red-500"
               hint="cacheable (HIT/(HIT+MISS))"
             />

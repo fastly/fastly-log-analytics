@@ -13,17 +13,34 @@ const end = "2026-01-03T00:00:00.000Z";
 const signal = new AbortController().signal;
 beforeEach(async () => { await engine.reset(); });
 
-async function seedCacheCollapse(marker: string) {
+async function seedCacheCollapse(marker: string, currentCache: "MISS" | "PASS" = "MISS") {
   const endMs = Date.parse(end);
   await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
     SELECT 'baseline', epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000},
       '/login', '192.0.2.1', 200, 'HIT', '${marker}' FROM range(100)`);
   await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, cache, _fla_source_fields_v1)
     SELECT 'current', epoch_ms(${endMs - 1800000}), ${endMs - 1800000},
-      '/login', '192.0.2.1', 401, 'MISS', '${marker}' FROM range(30)`);
+      '/login', '192.0.2.1', 401, '${currentCache}', '${marker}' FROM range(30)`);
 }
 
 describe("Cloud analytical wire bridges", () => {
+  it("exposes a cacheability regression with no cacheable recent requests", async () => {
+    const marker = fixtureSourceMarker(
+      ["timestamp", "url", "ip", "status", "cache"],
+      { completeProbability: true },
+    );
+    await seedCacheCollapse(marker, "PASS");
+    const body = { window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
+    const options = { signal, maskIps: false, filters: [] };
+    const result = await queryCloudInsights(body, options);
+    expect(result.insights.find((card) => card.id === "cacheability_regression")).toMatchObject({
+      severity: "critical",
+      items: [{ label: "/login", current_val: 100, baseline_val: 0 }],
+    });
+    const detail = await queryCloudCacheCollapse({ ...body, url: "/login" }, options);
+    expect(detail.breakdown).toEqual({ hits: 0, misses: 0, passes: 30, other: 0 });
+  });
+
   it("uses actual request aggregates and reports unimplemented detectors instead of clean cards", async () => {
     const marker = fixtureSourceMarker(
       ["timestamp", "url", "ip", "status", "cache"],

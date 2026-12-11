@@ -995,6 +995,25 @@ describe('CacheCollapseModal recent misses', () => {
     useServiceStore.setState({ activeServiceId: 'svc-cache', isInitialized: true })
   })
 
+  it.each([
+    [{ hits: 0, misses: 0, passes: 10, other: 0 }, '—'],
+    [{ hits: 0, misses: 10, passes: 0, other: 0 }, '0.00%'],
+    [undefined, '—'],
+  ])('shows the recent hit ratio only when cacheable requests exist', async (breakdown, expected) => {
+    server.use(
+      http.post(`${getApiBase()}/api/insights/cache-collapse-detail`, () =>
+        HttpResponse.json({
+          timeline: [], recent_misses: [], breakdown,
+          baseline_hit_rate: 100, window_hit_rate: 0, baseline_pass_rate: 0,
+          window_pass_rate: breakdown?.passes === 10 ? 100 : 0,
+        }),
+      ),
+    )
+    renderWithQuery(<CacheCollapseModal isOpen onOpenChange={() => {}} url="/hot" windowHours="1" baselineHours="24" />)
+    const label = await screen.findByText('Recent Hit Ratio')
+    expect(label.parentElement?.textContent).toContain(expected)
+  })
+
   it('lists recent misses with cache and status badges', async () => {
     server.use(
       http.post(`${getApiBase()}/api/insights/cache-collapse-detail`, () =>
