@@ -36,6 +36,7 @@ import {
 } from '../helpers/page-smoke'
 import * as apiLib from '@/lib/api'
 import { SourceCoverageError } from '@/lib/cloud-engine/source-coverage'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import type { PlotlyChart } from '@/components/PlotlyChart'
 import React, { type ComponentProps } from 'react'
 
@@ -166,6 +167,7 @@ vi.mock('@/components/CostCalculator/CostCalculator', async (importOriginal) => 
 }))
 
 function resetDefaultStores() {
+  setCloudModeRuntime(false)
   useRealApiClient = false
   useMockAdminFetch = false
   useInteractiveDataTableMock = false
@@ -455,6 +457,7 @@ describe('Dashboard page & chart helpers', () => {
       expect(requestedFields('/api/dashboard/bundle').every(fields => !fields.includes('country'))).toBe(!hasCountry)
       expect(requestedFields('/api/dashboard/aggregates').every(fields => !fields.includes('country'))).toBe(!hasCountry)
     } finally {
+      setCloudModeRuntime(false)
       if (!wasCloudOnly) CLOUD_ONLY_CARD_IDS.delete('country')
       localStorage.removeItem('dashboard_cards')
     }
