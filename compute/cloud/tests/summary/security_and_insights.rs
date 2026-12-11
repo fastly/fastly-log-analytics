@@ -1414,3 +1414,46 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
         .unwrap();
     assert_eq!(ct["requests"], 1);
 }
+
+#[test]
+fn stale_browser_preserves_leading_zero_major_and_emits_exact_marker() {
+    let rows_data = vec![
+        json!({
+            "timestamp": iso(BASE * 1000),
+            "ip": "1.1.1.1",
+            "ua": "Mozilla/5.0 Chrome/01.0.0.0 Safari/537.36",
+        }),
+        json!({
+            "timestamp": iso((BASE + 10) * 1000),
+            "ip": "2.2.2.2",
+            "ua": "Mozilla/5.0 Chrome/1.0.0.0 Safari/537.36",
+        }),
+    ];
+    let w = summary::write_summary(&[&batch(&rows_data)], BASE).unwrap();
+    let rows = read(&w);
+
+    assert!(
+        rows.iter().any(|r| {
+            r["bundle"] == "dim_totals"
+                && r["field"] == "!stale_browser:exact_v1"
+                && r["value"] == "ins_source"
+        }),
+        "missing ins_source/!stale_browser:exact_v1 marker"
+    );
+
+    let c01 = rows
+        .iter()
+        .find(|r| {
+            r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 01"
+        })
+        .expect("Chrome 01 must remain separate from Chrome 1");
+    assert_eq!(c01["requests"], 1);
+
+    let c1 = rows
+        .iter()
+        .find(|r| {
+            r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 1"
+        })
+        .expect("Chrome 1 must remain separate from Chrome 01");
+    assert_eq!(c1["requests"], 1);
+}

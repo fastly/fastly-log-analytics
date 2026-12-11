@@ -3673,7 +3673,7 @@ fn is_deep_url(url: &str) -> bool {
     url.starts_with('/') && url.bytes().filter(|&b| b == b'/').count() >= 3 && !url.contains('.')
 }
 
-fn stale_chrome_major(ua: &str) -> Option<u32> {
+fn stale_chrome_major(ua: &str) -> Option<&str> {
     if !contains_ci(ua, "chrome")
         || contains_ci(ua, "bot")
         || contains_ci(ua, "crawler")
@@ -3689,7 +3689,7 @@ fn stale_chrome_major(ua: &str) -> Option<u32> {
         return None;
     }
     let major: u32 = digits.parse().ok()?;
-    (major < 131).then_some(major)
+    (major < 131).then_some(digits)
 }
 
 #[derive(Default)]
@@ -3862,7 +3862,7 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
     let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
     let mut ins_ip_win: FastMap<Cow<str>, InsIpWinAgg> = FastMap::default();
-    let mut stale_browsers: FastMap<u32, InsSketchAgg> = FastMap::default();
+    let mut stale_browsers: FastMap<&str, InsSketchAgg> = FastMap::default();
     let mut ip_ls: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
     let mut ip_odc: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut ip_ca: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
@@ -4068,6 +4068,7 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
         .into_iter()
         .map(|(major, agg)| (Cow::Owned(format!("Chrome {major}")), agg))
         .collect();
+    push_total(out, bucket, "ins_source", "!stale_browser:exact_v1", 0, false);
     for (field, map) in [
         ("stale_browser", stale_map),
         ("ip_odc", ip_odc),

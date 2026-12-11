@@ -815,7 +815,8 @@
       ],
       "cloud_rollup": {
         "all": [
-          "ins_ip/stale_browser"
+          "ins_ip/stale_browser",
+          "ins_source/!stale_browser:exact_v1"
         ],
         "initially_deferred": true
       }

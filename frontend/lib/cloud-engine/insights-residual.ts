@@ -18,6 +18,7 @@ const REF_STEM = "_ref_stem";
 export const UNSAMPLED_INSIGHT_COVERAGE = "ins_source/!sampling:unsampled_v2";
 export const POSITIVE_STATUS_COVERAGE = "ins_source/!status:positive_v1";
 const CONNECTION_MIX_EXACT_COVERAGE = "ins_source/!c_type_mix:exact_v1";
+const STALE_BROWSER_EXACT_COVERAGE = "ins_source/!stale_browser:exact_v1";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
 export const INSIGHTS_RESIDUAL_FIELDS = [
@@ -36,6 +37,7 @@ const KEYS = new Set([
   UNSAMPLED_INSIGHT_COVERAGE,
   POSITIVE_STATUS_COVERAGE,
   CONNECTION_MIX_EXACT_COVERAGE,
+  STALE_BROWSER_EXACT_COVERAGE,
   ...[...SOURCE_FIELDS].map((field) => `ins_source/${field}`),
   "dims/city",
   "dims/proto",
@@ -138,7 +140,7 @@ function isDeepUrl(url: string): boolean {
   return false;
 }
 
-function staleChromeMajor(ua: string): number | null {
+function staleChromeMajor(ua: string): string | null {
   const lower = asciiLower(ua);
   if (!lower.includes("chrome") || lower.includes("bot") || lower.includes("crawler") || lower.includes("spider")) {
     return null;
@@ -151,7 +153,7 @@ function staleChromeMajor(ua: string): number | null {
   const digits = rest.slice(0, dot);
   if (!/^\d+$/.test(digits)) return null;
   const major = Number(digits);
-  return Number.isSafeInteger(major) && major < 131 ? major : null;
+  return Number.isSafeInteger(major) && major < 131 ? digits : null;
 }
 
 const PARQUET_KIND_POLICY = { boolean: true, int32: false, float32: false } as const;
@@ -610,6 +612,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           ]),
           present: new Set([
             ...PRESENT,
+            STALE_BROWSER_EXACT_COVERAGE,
             ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
             ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
             ...(positiveStatus ? [POSITIVE_STATUS_COVERAGE] : []),

@@ -454,7 +454,8 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
   },
   "stale_browser_version": {
     "all": [
-      "ins_ip/stale_browser"
+      "ins_ip/stale_browser",
+      "ins_source/!stale_browser:exact_v1"
     ],
     "initially_deferred": true,
     "required_fields": [

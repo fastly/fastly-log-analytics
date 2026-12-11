@@ -6188,7 +6188,7 @@ mod tests {
         assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "b51f91112cb6897c1907747f9ca95089fde04711b32f61bc8e40cfdf4600495f"
+            "a4a8085774acb539b1f0f0dd4b6dc2fb32e8401d88bfd696b93e23480dc94a98"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
@@ -7588,5 +7588,122 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_crawler_ua(&mixed_bundle), (None, None));
+    }
+
+    #[test]
+    fn stale_browser_exact_marker_roundtrips_and_gates_legacy_sources() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "ip": "1.1.1.1",
+                "ua": "Mozilla/5.0 Chrome/01.0"
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "ip": "2.2.2.2",
+                "ua": "Mozilla/5.0 Chrome/1.0"
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+        let legacy_win = {
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_win.clone()))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let mut filtered_batches = Vec::new();
+            for rb in reader {
+                let rb = rb.unwrap();
+                let b_col = rb
+                    .column_by_name("bundle")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let f_col = rb
+                    .column_by_name("field")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let mut cols_vec = rb.columns().to_vec();
+                let new_bundles: StringArray = (0..rb.num_rows())
+                    .map(|i| {
+                        let bundle = b_col.value(i);
+                        let field = f_col.value(i);
+                        let drop_row =
+                            bundle == "dim_totals" && field == "!stale_browser:exact_v1";
+                        Some(if drop_row { "legacy_ignored" } else { bundle })
+                    })
+                    .collect();
+                let b_idx = rb.schema().index_of("bundle").unwrap();
+                cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+                filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+            }
+            let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+            convert::write_with_metadata(
+                summary::schema(),
+                &refs,
+                vec![KeyValue::new(
+                    "flp_summary".into(),
+                    summary::SUMMARY_VERSION.to_string(),
+                )],
+            )
+            .unwrap()
+        };
+
+        let has_exact = |bytes: &[u8]| {
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            reader.into_iter().any(|rb| {
+                let rb = rb.unwrap();
+                let b = rb
+                    .column_by_name("bundle")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let f = rb
+                    .column_by_name("field")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let v = rb
+                    .column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..rb.num_rows()).any(|i| {
+                    b.value(i) == "dim_totals"
+                        && f.value(i) == "!stale_browser:exact_v1"
+                        && v.value(i) == "ins_source"
+                })
+            })
+        };
+
+        let clean = merge(&[new_win.as_slice()], start, Unit::Hour).unwrap();
+        assert!(has_exact(&clean));
+
+        let mixed = merge(
+            &[new_win.as_slice(), legacy_win.as_slice()],
+            start,
+            Unit::Hour,
+        )
+        .unwrap();
+        assert!(!has_exact(&mixed));
     }
 }

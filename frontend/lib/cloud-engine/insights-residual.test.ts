@@ -475,4 +475,20 @@ describe("INSIGHTS_RESIDUAL", () => {
       expect(readColumns.has(field), `${key} must have ${field} in INSIGHTS_RESIDUAL.columns`).toBe(true);
     }
   });
+
+  it("keeps leading-zero Chrome major versions separate and advertises exact stale_browser marker", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.2"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0 Chrome/01.0", "Mozilla/5.0 Chrome/1.0"] },
+      ],
+    });
+    const r = await residualOf([file]);
+    expect(r.present?.has("ins_source/!stale_browser:exact_v1")).toBe(true);
+    const sb = r.groups!.get("ins_ip")!.get("stale_browser")!;
+    expect(sb.get("Chrome 01")?.requests).toBe(1);
+    expect(sb.get("Chrome 1")?.requests).toBe(1);
+  });
 });

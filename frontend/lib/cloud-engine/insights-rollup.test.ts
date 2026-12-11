@@ -2951,6 +2951,9 @@ describe("P2-5 summary-backed Insights detectors", () => {
   const exactConnectionMix: SummaryRow = {
     bundle: "dim_totals", bucket: null, field: "!c_type_mix:exact_v1", value: "ins_source",
   };
+  const exactStaleBrowser: SummaryRow = {
+    bundle: "dim_totals", bucket: null, field: "!stale_browser:exact_v1", value: "ins_source",
+  };
 
   it.each(["complete", "cut baseline", "cut window", "legacy baseline", "unknown baseline sampling"])(
     "handles %s low-and-slow summary coverage honestly",
@@ -3152,6 +3155,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const bBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
       exactConnectionMix,
+      exactStaleBrowser,
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
       { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
@@ -3166,6 +3170,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const wBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
       exactConnectionMix,
+      exactStaleBrowser,
       { bundle: "ins_url", bucket: W1, field: "url", value: "/.env", requests: 8, errors: 8 },
       { bundle: "all_fields", bucket: W1, field: "ua", value: "BadScraper/1.0", count: 150 },
       { bundle: "all_fields_ip", bucket: W1, field: "_ref_stem", value: "badscraper", count: 1, ip_sketch: makeHll(["10.2.0.2"]) },
@@ -3251,6 +3256,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const bBuf = writeSummaryParquet([
       ...basePresenceRows(1000),
       exactConnectionMix,
+      exactStaleBrowser,
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 90 },
       { bundle: "ins_asn", bucket: W0, field: "c_type_mix", value: JSON.stringify(["cellular", "mobile"]), requests: 10 },
       { bundle: "ins_lat", bucket: W0, field: "metro_dr", value: "501", requests: 60, elapsed_count: 60, elapsed_hist: makeHist(Array(60).fill(10_000_000)) },
@@ -3265,6 +3271,7 @@ describe("P2-5 summary-backed Insights detectors", () => {
     const wSumBuf = writeSummaryParquet([
       ...basePresenceRows(100),
       exactConnectionMix,
+      exactStaleBrowser,
       { bundle: "ins_asn", bucket: W1, field: "c_type_mix", value: JSON.stringify(["residential", "broadband"]), requests: 10 },
     ]);
     const rawRows: Array<{
@@ -3641,5 +3648,19 @@ describe("P2-5 summary-backed Insights detectors", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("defers stale_browser_version on legacy v3 summaries lacking exact_v1 marker", async () => {
+    const { rollup } = await baselineRollup();
+    const present = new Set([
+      "ins_ip/stale_browser",
+      "ins_source/ua",
+      "ins_source/ip",
+      "ins_source/timestamp",
+      "ins_source/!stale_browser:exact_v1",
+    ]);
+    expect(insightsDeferredDetectors({ ...rollup, present, truncated: new Set<string>() }).has("stale_browser_version")).toBe(false);
+    present.delete("ins_source/!stale_browser:exact_v1");
+    expect(insightsDeferredDetectors({ ...rollup, present, truncated: new Set<string>() }).has("stale_browser_version")).toBe(true);
   });
 });
