@@ -203,7 +203,7 @@ def reconcile_vcl_state(
             )
             diff.snippets_to_remove = [n for n in diff.snippets_to_remove if _is_managed_snippet(n)]
             if diff.is_empty():
-                if desired_state.rum_enabled:
+                if desired_state.rum_enabled and not dry_run:
                     _upload_rum_tracker_best_effort(service_id, token, status_cb)
                 return _finalize_reconcile_early_exit(result, service_id, token, start_time)
             if dry_run:

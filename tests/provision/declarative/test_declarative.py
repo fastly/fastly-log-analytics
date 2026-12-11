@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -864,6 +865,57 @@ class TestDryRunSummaryCountsOnlyManagedRemovals:
 
 
 class TestReconciliationFeatures:
+    @pytest.mark.no_postgres
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_reconcile_empty_diff_only_uploads_tracker_without_dry_run(self, dry_run):
+        from backend.provision import rum_assets
+        from backend.provision.declarative.vcl_builder import desired_dictionaries
+
+        state = _state(rum_enabled=True, fos_prefix="raw")
+        requests = []
+
+        def fake_fos(request):
+            requests.append((request.method, request.url.path, request.content))
+            return httpx.Response(404 if request.method == "HEAD" else 200)
+
+        with (
+            _reconcile_env(
+                snippets=desired_snippets(state),
+                endpoints=desired_logging_endpoints(state),
+                backends=desired_backends(state),
+                dicts=desired_dictionaries(state),
+            ) as api,
+            patch("backend.provision.declarative.reconciler._load_or_bootstrap_feature_state", return_value=state),
+            patch.object(
+                rum_assets.svcconfig,
+                "load_config",
+                return_value={
+                    "fos_access_key_id": "test-access",
+                    "fos_secret_access_key": "test-secret",
+                    "fos_bucket": "test-bucket",
+                    "rum": {},
+                },
+            ),
+            patch.object(rum_assets, "faro_tracker_ready", return_value=(True, "")),
+            patch.object(rum_assets, "is_mock_mode", return_value=False),
+            patch.object(
+                rum_assets, "make_client", side_effect=lambda: httpx.Client(transport=httpx.MockTransport(fake_fos))
+            ),
+        ):
+            api["upload"].side_effect = rum_assets.upload_rum_tracker_js
+            result = reconcile_vcl_state("srv_test", "token", dry_run=dry_run)
+
+        assert result.activated_version == 1
+        if dry_run:
+            assert requests == []
+        else:
+            assert [(method, path) for method, path, _ in requests] == [
+                ("HEAD", "/test-bucket/rum/rum-tracker.js"),
+                ("PUT", "/test-bucket/rum/rum-tracker.js"),
+            ]
+            assert b"Faro Web SDK wrapper" in requests[-1][2]
+        api["clone"].assert_not_called()
+
     def test_reconcile_scopes_timing_access_to_the_services_own_hostnames(self):
         from backend.provision.declarative.models import service_timing_origins
 
