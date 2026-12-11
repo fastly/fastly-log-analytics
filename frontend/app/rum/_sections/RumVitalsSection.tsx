@@ -6,7 +6,7 @@ import { AnalyticsCard, TimeSeriesChart } from '@/components/AnalyticsCard'
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { Button } from '@/components/ui/button'
 import { HelpDialog } from '@/components/ui/confirm-dialog'
-import { CHART_COLORS, formatCount, formatDate } from '@/lib/utils'
+import { CHART_COLORS, formatCountMaybe, formatDate } from '@/lib/utils'
 import type { components } from '@/types/api'
 import type { RumAnalytics } from './RumStatusSection'
 import {
@@ -36,7 +36,7 @@ function RumKpiTile({
   helpContent,
 }: {
   label: string
-  value: number
+  value: number | null | undefined
   textClass: string
   bgClass: string
   Icon: React.ComponentType<{ className?: string }>
@@ -58,7 +58,7 @@ function RumKpiTile({
             <HelpCircle className="h-3.5 w-3.5" />
           </Button>
         </div>
-        <p className={`text-2xl font-extrabold ${textClass}`}>{formatCount(value)}</p>
+        <p className={`text-2xl font-extrabold ${textClass}`}>{formatCountMaybe(value) ?? '—'}</p>
       </div>
       <div className={`p-2.5 ${bgClass} rounded-lg`}><Icon className={`h-5 w-5 ${textClass}`} /></div>
       <HelpDialog
@@ -163,10 +163,10 @@ export function RumVitalsTopSection({
     <>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
-          { label: 'Total Beacons', value: analytics.beacon_count ?? 0, textClass: 'text-blue-500', bgClass: 'bg-blue-500/10', Icon: Activity, helpContent: <TotalBeaconsHelp /> },
-          { label: 'Pageviews', value: analytics.pageview_count ?? 0, textClass: 'text-emerald-500', bgClass: 'bg-emerald-500/10', Icon: Eye, helpContent: <PageviewsHelp /> },
-          { label: 'Interactions', value: analytics.interaction_count ?? 0, textClass: 'text-amber-500', bgClass: 'bg-amber-500/10', Icon: Cpu, helpContent: <InteractionsHelp /> },
-          { label: 'JavaScript Errors', value: analytics.error_count ?? 0, textClass: 'text-rose-500', bgClass: 'bg-rose-500/10', Icon: ShieldAlert, helpContent: <JsErrorsKpiHelp /> },
+          { label: 'Total Beacons', value: analytics.beacon_count, textClass: 'text-blue-500', bgClass: 'bg-blue-500/10', Icon: Activity, helpContent: <TotalBeaconsHelp /> },
+          { label: 'Pageviews', value: analytics.pageview_count, textClass: 'text-emerald-500', bgClass: 'bg-emerald-500/10', Icon: Eye, helpContent: <PageviewsHelp /> },
+          { label: 'Interactions', value: analytics.interaction_count, textClass: 'text-amber-500', bgClass: 'bg-amber-500/10', Icon: Cpu, helpContent: <InteractionsHelp /> },
+          { label: 'JavaScript Errors', value: analytics.error_count, textClass: 'text-rose-500', bgClass: 'bg-rose-500/10', Icon: ShieldAlert, helpContent: <JsErrorsKpiHelp /> },
         ].map(({ label, value, textClass, bgClass, Icon, helpContent }) => (
           <RumKpiTile
             key={label}

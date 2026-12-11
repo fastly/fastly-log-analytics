@@ -4,7 +4,7 @@ import React from 'react'
 import dynamic from 'next/dynamic'
 import { FilterValueCell, PopLabel } from '@/components/DataTable'
 import type { components, PlotlyLayout, PlotlyTrace } from '@/types/api'
-import { formatCount, resolveCountryName } from '@/lib/utils'
+import { formatCountMaybe, resolveCountryName } from '@/lib/utils'
 import { Skeleton, SkeletonGrid } from '@/components/ui/skeleton'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { NetworkQualityHelp } from './NetworkHelp'
@@ -61,7 +61,7 @@ export function RttBarList({ rows, filterColumn }: { rows: readonly QualityBarRo
               <div className="h-full bg-primary/70" style={{ width: `${(r.rtt_ms / max) * 100}%` }} />
             </div>
             <div className="w-16 text-right font-mono shrink-0">{r.rtt_ms.toFixed(1)}ms</div>
-            <div className="w-16 text-right font-mono text-muted-foreground shrink-0">{formatCount(r.reqs ?? 0)}</div>
+            <div className="w-16 text-right font-mono text-muted-foreground shrink-0">{formatCountMaybe(r.reqs) ?? '—'}</div>
           </div>
         )
       })}

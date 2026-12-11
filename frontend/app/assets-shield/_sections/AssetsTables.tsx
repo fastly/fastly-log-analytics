@@ -83,22 +83,22 @@ export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, ur
       {
         id: 'avg_bytes',
         header: 'Avg Size',
-        accessorFn: (r) => r.avg_bytes ?? 0,
+        accessorFn: (r) => r.avg_bytes ?? -1,
         size: 110,
         cell: ({ row }) => (
           <span className="block text-right text-sm text-muted-foreground">
-            {formatBytes(row.original.avg_bytes ?? 0)}
+            {row.original.avg_bytes != null ? formatBytes(row.original.avg_bytes) : '—'}
           </span>
         ),
       },
       {
         id: 'total_bytes',
         header: 'Bandwidth',
-        accessorFn: (r) => r.total_bytes ?? 0,
+        accessorFn: (r) => r.total_bytes ?? -1,
         size: 120,
         cell: ({ row }) => (
           <span className="block text-right text-sm font-bold text-rose-500">
-            {formatBytes(row.original.total_bytes ?? 0)}
+            {row.original.total_bytes != null ? formatBytes(row.original.total_bytes) : '—'}
           </span>
         ),
       },

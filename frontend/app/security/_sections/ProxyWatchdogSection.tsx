@@ -260,9 +260,9 @@ export function ProxyWatchdogSection({
     )
   }
 
-  const activeProxiesCount = data?.active_proxies_count ?? 0
-  const tunnelRequestsCount = data?.tunnel_requests_count ?? 0
-  const distanceMismatchesCount = data?.distance_mismatches_count ?? 0
+  const activeProxiesCount = data?.active_proxies_count ?? null
+  const tunnelRequestsCount = data?.tunnel_requests_count ?? null
+  const distanceMismatchesCount = data?.distance_mismatches_count ?? null
   const trafficQuality = data?.traffic_quality ?? []
   const suspiciousIsps = data?.suspicious_isps ?? []
   const activeClients = data?.active_clients ?? []

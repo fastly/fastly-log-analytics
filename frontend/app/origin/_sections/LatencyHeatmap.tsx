@@ -79,11 +79,15 @@ const ipColumns = (rollup?: NetworkRollupMeta): ColumnDef<OriginIpHealthRow>[] =
   p95Col(approxMark(rollup, 'ip_health.p95_ms')),
   {
     accessorKey: 'error_pct', id: 'error_pct', meta: { label: '5xx Errors %' }, header: columnHeader('5xx %'),
-    cell: ({ row }) => (
-      <span className={cn((row.original.error_pct ?? 0) > 1 ? 'text-destructive font-bold' : '')}>
-        {`${approxMark(rollup, 'ip_health.error_pct')}${row.original.error_pct}%`}
-      </span>
-    ),
+    cell: ({ row }) => {
+      const val = row.original.error_pct
+      if (val == null) return '—'
+      return (
+        <span className={cn(val > 1 ? 'text-destructive font-bold' : '')}>
+          {`${approxMark(rollup, 'ip_health.error_pct')}${val}%`}
+        </span>
+      )
+    },
   },
 ]
 

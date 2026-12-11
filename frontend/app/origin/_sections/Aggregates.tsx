@@ -3,7 +3,7 @@
 import React from 'react'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { cn, formatBytes, formatCount } from '@/lib/utils'
+import { cn, formatBytes, formatCount, formatCountMaybe } from '@/lib/utils'
 import type { components } from '@/types/api'
 
 export type OriginAggregates = components['schemas']['OriginAggregatesResponse']
@@ -88,15 +88,18 @@ export function Aggregates({ summary }: { summary: SectionQuery<OriginSummary> }
     {
       title: 'Origin Error Rate',
       help: 'Percentage of cache miss/pass requests where the backend returned a 5xx HTTP status code.',
-      value: d ? `${((d.origin_error_rate || 0) * 100).toFixed(2)}%` : '—',
+      value: d?.origin_error_rate != null ? `${(d.origin_error_rate * 100).toFixed(2)}%` : '—',
       sub: 'Percentage of 5xx responses',
-      danger: (d?.origin_error_rate || 0) > 0.01,
+      danger: (d?.origin_error_rate ?? 0) > 0.01,
     },
     {
       title: 'Fetch Volume',
       help: 'The total number of requests sent to the backend (cache misses and passes) during this time window.',
-      value: d ? formatCount((d.total_misses || 0) + (d.total_passes || 0)) : '—',
-      sub: d ? `${formatCount(d.total_misses || 0)} misses · ${formatCount(d.total_passes || 0)} passes` : 'Total cache misses & passes',
+      value: d?.total_misses != null && d?.total_passes != null ? formatCount(d.total_misses + d.total_passes) : '—',
+      sub:
+        d && (d.total_misses != null || d.total_passes != null)
+          ? `${formatCountMaybe(d.total_misses) ?? '—'} misses · ${formatCountMaybe(d.total_passes) ?? '—'} passes`
+          : 'Total cache misses & passes',
       danger: false,
     },
     {

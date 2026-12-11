@@ -201,15 +201,15 @@ export function AssetsOverviewGrid({
               <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border">
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Egress</div>
-                  <div className="text-sm font-bold truncate">{formatBytes(row.egress_bytes ?? 0)}</div>
+                  <div className="text-sm font-bold truncate">{row.egress_bytes != null ? formatBytes(row.egress_bytes) : '—'}</div>
                 </div>
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Cache Hit</div>
-                  <div className="text-sm font-bold text-emerald-500">{formatPercent(row.cache_hit_ratio ?? 0)}</div>
+                  <div className="text-sm font-bold text-emerald-500">{row.cache_hit_ratio != null ? formatPercent(row.cache_hit_ratio) : '—'}</div>
                 </div>
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Compression</div>
-                  <div className="text-sm font-bold text-indigo-500">{formatPercent(row.compression_rate ?? 0)}</div>
+                  <div className="text-sm font-bold text-indigo-500">{row.compression_rate != null ? formatPercent(row.compression_rate) : '—'}</div>
                 </div>
               </div>
             </div>

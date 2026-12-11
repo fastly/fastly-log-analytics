@@ -112,7 +112,12 @@ export function SessionsTable({
     if (data?.has_edge) {
       cols.push({
         id: 'edge', header: 'Edge / Shield',
-        cell: ({ row }) => `${row.original.edge_count ?? 0} / ${row.original.shield_count ?? 0}`,
+        cell: ({ row }) => {
+          const edge = row.original.edge_count
+          const shield = row.original.shield_count
+          if (edge == null && shield == null) return '—'
+          return `${edge ?? '—'} / ${shield ?? '—'}`
+        },
       })
     }
 

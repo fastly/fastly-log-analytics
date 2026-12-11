@@ -10,7 +10,7 @@ import {
   numberValue,
   textValue,
 } from '@/components/DataTable/DataTableCells'
-import { cn, formatCount } from '@/lib/utils'
+import { cn, formatCountMaybe } from '@/lib/utils'
 import type { ShieldingRowInput } from './shieldingConfig'
 
 export const SHIELDING_COLUMNS: ColumnDef<ShieldingRowInput>[] = [
@@ -38,12 +38,13 @@ export const SHIELDING_COLUMNS: ColumnDef<ShieldingRowInput>[] = [
     accessorKey: 'requests', id: 'requests', meta: { label: 'Requests' }, header: columnHeader('Reqs'),
     cell: (info) => {
       const lowSample = info.row.original.low_sample
+      const reqs = numberValue(info.getValue())
       return (
         <span
           className={cn('tabular-nums', lowSample ? 'text-muted-foreground' : '')}
           title={lowSample ? 'Fewer than 30 requests — percentiles unreliable, route not flagged' : undefined}
         >
-          {formatCount(numberValue(info.getValue()) ?? 0)}
+          {formatCountMaybe(reqs) ?? '—'}
         </span>
       )
     },

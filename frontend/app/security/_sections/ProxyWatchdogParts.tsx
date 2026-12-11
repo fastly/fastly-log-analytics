@@ -2,7 +2,7 @@
 
 import React from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { formatCount } from '@/lib/utils'
+import { formatCount, formatCountMaybe } from '@/lib/utils'
 import { FilterValueCell } from '@/components/DataTable'
 import {
   Activity,
@@ -184,16 +184,16 @@ export function ProxyWatchdogStatCards({
   tunnelDashboardUrl,
 }: {
   isLoading: boolean
-  activeProxiesCount: number
-  tunnelRequestsCount: number
-  distanceMismatchesCount: number
+  activeProxiesCount: number | null | undefined
+  tunnelRequestsCount: number | null | undefined
+  distanceMismatchesCount: number | null | undefined
   tunnelDashboardUrl: string
 }) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 [contain-intrinsic-size:120px] [content-visibility:auto]">
       <StatCard
         title="Active VPN & Proxy Users"
-        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCount(activeProxiesCount)}
+        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCountMaybe(activeProxiesCount) ?? '—'}
         sub="Unique suspicious IP addresses detected"
         icon={Globe}
         iconClassName="text-blue-500"
@@ -235,7 +235,7 @@ export function ProxyWatchdogStatCards({
         value={
           isLoading ? (
             <Skeleton className="h-8 w-16" />
-          ) : (
+          ) : tunnelRequestsCount != null ? (
             <a
               href={tunnelDashboardUrl}
               target="_blank"
@@ -246,6 +246,8 @@ export function ProxyWatchdogStatCards({
               {formatCount(tunnelRequestsCount)}
               <ExternalLink className="h-3 w-3 opacity-0 group-hover/link:opacity-100 transition-opacity text-muted-foreground" />
             </a>
+          ) : (
+            '—'
           )
         }
         sub="HTTP requests routed via anonymizers"
@@ -281,7 +283,7 @@ export function ProxyWatchdogStatCards({
       />
       <StatCard
         title="Impossible Distance Mismatches"
-        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCount(distanceMismatchesCount)}
+        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCountMaybe(distanceMismatchesCount) ?? '—'}
         sub="IP-to-latency geographical anomalies"
         icon={AlertTriangle}
         iconClassName="text-amber-500"

@@ -38,8 +38,12 @@ export const asnColumns = (meta?: NetworkRollupMeta): ColumnDef<AsnRow>[] => [
     ),
   },
   {
-    id: 'requests', header: 'Requests', accessorFn: (a) => a.total_reqs ?? 0, size: 110,
-    cell: ({ row }) => <span className="block text-right font-mono text-xs">{boundMark(meta, 'leaderboard')}{formatCount(row.original.total_reqs ?? 0)}</span>,
+    id: 'requests', header: 'Requests', accessorFn: (a) => a.total_reqs ?? -1, size: 110,
+    cell: ({ row }) => (
+      <span className="block text-right font-mono text-xs">
+        {row.original.total_reqs != null ? `${boundMark(meta, 'leaderboard')}${formatCount(row.original.total_reqs)}` : '—'}
+      </span>
+    ),
   },
   {
     id: 'health', header: 'Health Score', accessorFn: (a) => a.health_score_now ?? -1, size: 120,
@@ -106,8 +110,12 @@ export const metroColumns = (meta?: NetworkRollupMeta): ColumnDef<MetroRow>[] =>
     },
   },
   {
-    id: 'requests', header: 'Requests', accessorFn: (m) => m.total_reqs ?? 0, size: 110,
-    cell: ({ row }) => <span className="block text-right font-mono text-xs">{boundMark(meta, 'metro_leaderboard')}{formatCount(row.original.total_reqs ?? 0)}</span>,
+    id: 'requests', header: 'Requests', accessorFn: (m) => m.total_reqs ?? -1, size: 110,
+    cell: ({ row }) => (
+      <span className="block text-right font-mono text-xs">
+        {row.original.total_reqs != null ? `${boundMark(meta, 'metro_leaderboard')}${formatCount(row.original.total_reqs)}` : '—'}
+      </span>
+    ),
   },
   {
     id: 'health', header: 'Health Score', accessorFn: (m) => m.health_score ?? -1, size: 120,
