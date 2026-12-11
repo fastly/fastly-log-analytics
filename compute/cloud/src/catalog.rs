@@ -78,7 +78,7 @@ pub fn source_marker_wire_slots_available(fields: &[Value]) -> bool {
     })
 }
 
-fn source_marker_bytes(marker: &str) -> Option<Vec<u8>> {
+pub(crate) fn source_marker_bytes(marker: &str) -> Option<Vec<u8>> {
     let (encoded, custom) = marker.split_once(':')?;
     if encoded.len() > 64 || custom.len() > 64 * 50 {
         return None;

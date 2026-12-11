@@ -4,6 +4,8 @@ import {
 } from "../generated/catalogMeta.generated";
 
 const SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT = GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT;
+const SOURCE_MARKER_MAX_BITMAP_HEX_LENGTH = 64;
+const SOURCE_MARKER_MAX_CUSTOM_LENGTH = 64 * 50;
 const allowedBits = new Uint8Array(32);
 allowedBits[31] = 128;
 const hasReservedSlotCollision = Object.values(GENERATED_CLOUD_WIRE_SLOTS)
@@ -14,7 +16,7 @@ for (const slot of Object.values(GENERATED_CLOUD_WIRE_SLOTS)) {
 
 export function sourceMarkerCompleteProbabilityV2(marker: unknown): boolean | null {
   const match = typeof marker === "string" ? /^([0-9a-fA-F]{64}):((?:!?[a-z0-9_]+(?:,!?[a-z0-9_]+)*)?)$/.exec(marker) : null;
-  if (!match || match[2].length > 64 * 50) return null;
+  if (!match || match[2].length > SOURCE_MARKER_MAX_CUSTOM_LENGTH) return null;
   if (hasReservedSlotCollision) return null;
   const bits = Uint8Array.from({ length: 32 }, (_, i) => parseInt(match[1].slice(i * 2, i * 2 + 2), 16));
   if (!(bits[31] & 128) || bits.some((byte, i) => (byte & ~allowedBits[i]) !== 0)) return null;
@@ -44,7 +46,7 @@ export function unsampledCoverageSql(columns: ReadonlySet<string>): string {
   const probability = columns.has("sample_prob") ? '"sample_prob"' : "NULL::DOUBLE";
   return `COALESCE((
     regexp_full_match("_fla_source_fields_v1", '([0-9a-fA-F]{2})*:((!?[a-z0-9_]+)(,!?[a-z0-9_]+)*)?')
-    AND length(split_part("_fla_source_fields_v1", ':', 2)) <= 3200
+    AND length(split_part("_fla_source_fields_v1", ':', 2)) <= ${SOURCE_MARKER_MAX_CUSTOM_LENGTH}
     AND regexp_full_match(lower(split_part("_fla_source_fields_v1", ':', 1)), '${unsampledBitmapPattern}')
     AND CASE WHEN ${sourceFieldCoverageSql(columns, "sample_prob")}
       THEN ${probability} = 1 ELSE ${probability} IS NULL END
@@ -52,10 +54,13 @@ export function unsampledCoverageSql(columns: ReadonlySet<string>): string {
 }
 
 export function sourceFieldsFromMarker(marker: unknown, fields: ReadonlySet<string>): Set<string> {
-  const match = typeof marker === "string" ? /^((?:[0-9a-fA-F]{2})*):((?:!?[a-z0-9_]+(?:,!?[a-z0-9_]+)*)?)$/.exec(marker) : null;
-  const custom = new Set(match?.[2].split(",").filter((field) => field && !field.startsWith("!")) ?? []);
+  if (typeof marker !== "string"
+      || marker.length > SOURCE_MARKER_MAX_BITMAP_HEX_LENGTH + 1 + SOURCE_MARKER_MAX_CUSTOM_LENGTH) return new Set();
+  const match = /^((?:[0-9a-fA-F]{2})*):((?:!?[a-z0-9_]+(?:,!?[a-z0-9_]+)*)?)$/.exec(marker);
+  if (!match || match[1].length > SOURCE_MARKER_MAX_BITMAP_HEX_LENGTH
+      || match[2].length > SOURCE_MARKER_MAX_CUSTOM_LENGTH) return new Set();
+  const custom = new Set(match[2].split(",").filter((field) => field && !field.startsWith("!")));
   return new Set([...fields].filter((field) => {
-    if (!match) return false;
     if (!Object.hasOwn(GENERATED_CLOUD_WIRE_SLOTS, field)) return custom.has(field);
     const slot = GENERATED_CLOUD_WIRE_SLOTS[field];
     const byte = match[1].slice(Math.floor(slot / 8) * 2, Math.floor(slot / 8) * 2 + 2);
@@ -96,7 +101,9 @@ export function sourceFieldCoverageSql(columns: ReadonlySet<string>, field: stri
   const digits = [..."0123456789abcdef"].filter((_, n) => (n & mask) !== 0).join("");
   return `(CASE WHEN "_fla_source_fields_v1" IS NULL THEN ${legacy}
     WHEN regexp_full_match("_fla_source_fields_v1", '([0-9a-fA-F]{2})*:((!?[a-z0-9_]+)(,!?[a-z0-9_]+)*)?')
-    THEN strpos('${digits}', lower(substr("_fla_source_fields_v1", ${position}, 1))) > 0
+    THEN length(split_part("_fla_source_fields_v1", ':', 1)) <= ${SOURCE_MARKER_MAX_BITMAP_HEX_LENGTH}
+      AND length(split_part("_fla_source_fields_v1", ':', 2)) <= ${SOURCE_MARKER_MAX_CUSTOM_LENGTH}
+      AND strpos('${digits}', lower(substr("_fla_source_fields_v1", ${position}, 1))) > 0
       AND length(split_part("_fla_source_fields_v1", ':', 1)) >= ${position}
     ELSE FALSE END)`;
 }

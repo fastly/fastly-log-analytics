@@ -21,8 +21,60 @@ import {
   interpolateSqlParams,
 } from "./duckdb";
 import { Aggregator } from "./engine";
-import { fixtureEngine } from "./test-fixtures";
+import { fixtureEngine, fixtureSourceMarker } from "./test-fixtures";
+import { SourceCoverageError, sourceFieldCoverageSql } from "../source-coverage";
 import { useSessionRoleStore } from "@/stores/filterStore";
+
+describe("source marker proof bounds", () => {
+  const [shortBitmap] = fixtureSourceMarker(["method"]).split(":");
+  const bitmap = shortBitmap.padEnd(64, "0");
+  const valid = `${bitmap}:`;
+
+  it.each([
+    ["oversized bitmap", `${bitmap}00:`],
+    ["oversized custom suffix", `${bitmap}:${"a".repeat(3201)}`],
+  ])("rejects %s in actual aggregate and SQL coverage consumers", async (_name, marker) => {
+    const engine = fixtureEngine(new DuckDBAnalyticalEngine());
+    try {
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, method, _fla_source_fields_v1)
+        VALUES ('marker-bounds', 1, NULL, ?)`, [marker]);
+      const coverage = sourceFieldCoverageSql(new Set(["method", "_fla_source_fields_v1"]), "method");
+      const rows = await engine.executeSql<{ scoped_key: string; covered: boolean }>(
+        `SELECT scoped_key, ${coverage} AS covered FROM requests`,
+      );
+      expect.soft(rows[0].covered).toBe(false);
+      const aggregator = new Aggregator(0, 300_000, ["method"]);
+      await expect(engine.queryIntoAggregator(
+        [rows[0].scoped_key], 0, 300_000, [], aggregator, { sourceCoverageFields: ["method"] },
+      )).rejects.toBeInstanceOf(SourceCoverageError);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it.each([
+    ["full bitmap", valid],
+    ["legacy short bitmap", `${bitmap.replace(/(?:00)+$/, "")}:`],
+    ["maximum custom suffix", `${bitmap}:${"a".repeat(3200)}`],
+  ])("preserves captured zero observations with a %s", async (_name, marker) => {
+    const engine = fixtureEngine(new DuckDBAnalyticalEngine());
+    try {
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, method, _fla_source_fields_v1)
+        VALUES ('marker-bounds', 1, NULL, ?)`, [marker]);
+      const rows = await engine.executeSql<{ scoped_key: string }>("SELECT scoped_key FROM requests");
+      const aggregator = new Aggregator(0, 300_000, ["method"]);
+      await engine.queryIntoAggregator(
+        [rows[0].scoped_key], 0, 300_000, [], aggregator, { sourceCoverageFields: ["method"] },
+      );
+      expect(aggregator.totalRequests).toBe(1);
+      expect(aggregator.counts.get("method")?.size ?? 0).toBe(0);
+    } finally {
+      await engine.reset();
+    }
+  });
+});
 
 describe("DuckDB browser assets", () => {
   it("load from an immutable versioned path", () => {

@@ -3690,13 +3690,10 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
                 continue;
             }
             previous = Some(marker);
-            let Some((encoded, custom)) = marker.split_once(':') else {
+            let Some((_, custom)) = marker.split_once(':') else {
                 return;
             };
-            if encoded.len() > fields.len() * 2 + 64 || custom.len() > 64 * 50 {
-                return;
-            }
-            let Ok(bits) = hex::decode(encoded) else {
+            let Some(bits) = crate::catalog::source_marker_bytes(marker) else {
                 return;
             };
             let mut available = BTreeSet::new();
@@ -3713,20 +3710,12 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
                 }
             }
             for entry in custom.split(',').filter(|_| !custom.is_empty()) {
-                let name = entry.strip_prefix('!').unwrap_or(entry);
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                {
-                    return;
-                }
                 if !entry.starts_with('!')
                     && !fields.iter().any(|field| {
-                        field["id"].as_str() == Some(name) && field["wire_slot"].as_u64().is_some()
+                        field["id"].as_str() == Some(entry) && field["wire_slot"].as_u64().is_some()
                     })
                 {
-                    available.insert(name.to_owned());
+                    available.insert(entry.to_owned());
                 }
             }
             match &mut common {
@@ -4723,6 +4712,67 @@ mod map_metro_tests {
     use crate::ingest::bundle::{self, Unit};
     use bytes::Bytes;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    #[test]
+    fn source_coverage_rejects_oversized_markers_but_preserves_captured_null() {
+        let slot = crate::catalog::data()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["id"] == "method")
+            .unwrap()["wire_slot"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut bits = [0u8; 32];
+        bits[slot / 8] |= 1 << (slot % 8);
+        let encoded = hex::encode(bits);
+        let markers = [
+            Some(format!("{encoded}:")),
+            Some(format!("{}:", hex::encode(&bits[..=slot / 8]))),
+            Some(format!("{encoded}:{}", "a".repeat(3200))),
+            Some(format!("{encoded}00:")),
+            Some(format!("{encoded}:{}", "a".repeat(3201))),
+            None,
+        ];
+        let base = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let timestamp = time::OffsetDateTime::from_unix_timestamp(base + 1)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let observed: Vec<bool> = markers
+            .into_iter()
+            .map(|marker| {
+                let mut row = serde_json::json!({"timestamp": timestamp, "method": null});
+                if let Some(marker) = marker {
+                    row["_fla_source_fields_v1"] = marker.into();
+                }
+                let plain = format!("{row}\n");
+                let compressed = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+                let converted =
+                    convert::convert_object_capped(&compressed, 300, base, u64::MAX, &schema)
+                        .unwrap();
+                let batch = converted.windows.into_values().next().unwrap();
+                let parquet = write_summary(&[&batch], base).unwrap();
+                let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                reader.into_iter().any(|batch| {
+                    let batch = batch.unwrap();
+                    let bundle = col::<StringArray>(&batch, "bundle").unwrap();
+                    let field = col::<StringArray>(&batch, "field").unwrap();
+                    let value = col::<StringArray>(&batch, "value").unwrap();
+                    (0..batch.num_rows()).any(|i| {
+                        bundle.value(i) == "dim_totals"
+                            && field.value(i) == "method"
+                            && value.value(i) == "ins_source"
+                    })
+                })
+            })
+            .collect();
+        assert_eq!(observed, [true, true, true, false, false, false]);
+    }
 
     #[test]
     fn verified_bot_tags_are_split_trimmed_and_case_insensitive() {

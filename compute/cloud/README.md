@@ -50,3 +50,11 @@ reconstruct missing counts, bind replaced source contents beyond existing source
 identities, or enable a new Insight. Persisted derivation/population certificates,
 serving gates, publication-plan compatibility and safe legacy-history migration
 remain separate work. High-Scale behavior is unchanged.
+
+## Request capture markers
+
+The `_fla_source_fields_v1` capture marker accepts at most 32 bitmap bytes
+(64 hexadecimal characters) and a 3,200-character custom-field suffix. Shorter
+legacy bitmaps remain valid. Oversized or malformed markers mean unknown
+capture, not zero observations, in request queries and newly produced summaries.
+These checks do not retroactively revalidate existing summaries or partials.
