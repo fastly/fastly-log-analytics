@@ -2,7 +2,6 @@ import { isCdnHit } from "../dashboard/cdn-cache";
 import { fetchRetrying } from "../fetch-retry";
 import {
   dashboardCacheIdentity,
-  deleteCaches,
   emitDebugSubCalls,
   fileDisplayPath,
   fileRequestPath,
@@ -201,12 +200,14 @@ export function currentOpsIdentity(
 /** Deletes ops caches: all of them, or one user's (optionally keeping one partition). */
 export async function clearOpsCaches(
   options: { user?: string; keep?: string } = {},
+  assertCurrent?: () => void,
 ): Promise<void> {
+  assertCurrent?.();
   if (!options.user) {
     activeUserId = null;
     activeUserRole = null;
   }
-  opsCacheEpoch += 1;
+  const callEpoch = ++opsCacheEpoch;
   clearOpsDecodedCache();
   clearOpsRangeCache();
   volatileOpsScope = `volatile-ops-${++volatileOpsScopeCounter}`;
@@ -218,6 +219,8 @@ export async function clearOpsCaches(
   if (pendingWrites.length > 0) {
     await Promise.allSettled(pendingWrites);
   }
+  if (callEpoch !== opsCacheEpoch) return;
+  assertCurrent?.();
   if (typeof caches === "undefined") return;
   const prefix = options.user
     ? `${OPS_CACHE_PREFIX}${options.user}:`
@@ -230,13 +233,23 @@ export async function clearOpsCaches(
       ? `${OPS_FOLD_CACHE_PREFIX}${options.keep.slice(OPS_CACHE_PREFIX.length)}`
       : undefined;
   if (!options.keep) {
-    await deleteCaches(
-      (name) => name.startsWith(prefix) || name.startsWith(foldPrefix),
-    );
+    try {
+      for (const name of await caches.keys()) {
+        if (callEpoch !== opsCacheEpoch) return;
+        assertCurrent?.();
+        if (name.startsWith(prefix) || name.startsWith(foldPrefix)) {
+          await caches.delete(name);
+        }
+      }
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") throw error;
+    }
     return;
   }
   try {
     for (const name of await caches.keys()) {
+      if (callEpoch !== opsCacheEpoch) return;
+      assertCurrent?.();
       if (
         (name.startsWith(prefix) && name !== options.keep) ||
         (name.startsWith(foldPrefix) && name !== keepFold)
@@ -244,7 +257,8 @@ export async function clearOpsCaches(
         await caches.delete(name);
       }
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
   }
 }
 
@@ -263,7 +277,8 @@ export async function syncOpsCacheForSession(session: {
   role?: string | null;
   maskIps?: boolean;
   needsLogin?: boolean;
-}): Promise<void> {
+}, assertCurrent?: () => void): Promise<void> {
+  assertCurrent?.();
   const nextUser = session.needsLogin ? null : (session.userId ?? null);
   const rawRole = session.needsLogin
     ? null
@@ -297,8 +312,9 @@ export async function syncOpsCacheForSession(session: {
     nextUser !== null &&
     dashboardRoleForUser(nextUser) !== effectiveNextRole;
   if (userChanged || roleChanged || initialMismatch || session.needsLogin) {
-    await clearOpsCaches();
+    await clearOpsCaches({}, assertCurrent);
   }
+  assertCurrent?.();
   activeUserId = nextUser;
   activeUserRole = effectiveNextRole;
 }

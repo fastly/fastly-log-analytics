@@ -334,6 +334,7 @@ export async function clearRequestLogCaches(): Promise<void> {
       name === STORE_META_CACHE ||
       name === FILTERED_CACHE_NAME ||
       name === MANIFEST_SNAPSHOT_CACHE ||
+      name.startsWith(`${MANIFEST_SNAPSHOT_CACHE}:`) ||
       name.startsWith(ROLLUP_CACHE_PREFIX),
   );
 }

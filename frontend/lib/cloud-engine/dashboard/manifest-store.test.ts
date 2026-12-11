@@ -527,4 +527,42 @@ describe("manifest snapshots", () => {
     expect(entries.size).toBe(0);
     expect(await readStoreError()).toBeNull();
   });
+
+  it("scopes cache bucket names by epoch and bails out of deleteManifestSnapshots on stale epoch", async () => {
+    const { bumpStoreMetaEpoch, currentStoreMetaEpoch } = await import("./file-store");
+    const { manifestSnapshotCacheName } = await import("./manifest-store");
+    const { entries, deleted } = fakeCaches();
+
+    const epochBefore = currentStoreMetaEpoch();
+    bumpStoreMetaEpoch();
+    const nextEpoch = currentStoreMetaEpoch();
+    expect(manifestSnapshotCacheName(nextEpoch)).not.toBe(
+      manifestSnapshotCacheName(epochBefore),
+    );
+
+    await persistManifestSnapshot(cacheKey, snapshot());
+    expect(entries.has(manifestSnapshotCacheName(nextEpoch))).toBe(true);
+
+    let bumped = false;
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "caches");
+    Object.defineProperty(globalThis, "caches", {
+      configurable: true,
+      get: () => {
+        if (!bumped) {
+          bumped = true;
+          bumpStoreMetaEpoch();
+        }
+        return { open: vi.fn(), delete: deleted, keys: vi.fn(async () => []) };
+      },
+    });
+    try {
+      await expect(deleteManifestSnapshots()).resolves.toBe(true);
+      expect(deleted).not.toHaveBeenCalled();
+      expect(entries.has(manifestSnapshotCacheName(nextEpoch))).toBe(true);
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "caches", origDesc);
+      }
+    }
+  });
 });

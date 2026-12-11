@@ -506,6 +506,7 @@ type IdentityTransitionTarget = {
   kind: "clear" | "set";
   identity: string | null;
   syncStorage: boolean;
+  assertCurrent?: () => void;
 };
 
 type QueuedIdentityTransition = {
@@ -528,10 +529,17 @@ let activeIdentityTransition: Promise<void> | null = null;
 let queuedIdentityTransition: QueuedIdentityTransition | null = null;
 let inFlightIdentityTransition: Promise<void> | null = null;
 let registeredStorageWindow: EventTarget | null = null;
+let guardedTransitionId = 0;
+let identityInvalidationGeneration = 0;
+
+export function dashboardIdentityInvalidationGeneration(): number {
+  return identityInvalidationGeneration;
+}
 
 async function executeIdentityTransition(
   target: IdentityTransitionTarget,
 ): Promise<void> {
+  target.assertCurrent?.();
   appliedTabIdentity = null;
   tabTransitioned = true;
   rpcClient?.terminate();
@@ -598,7 +606,8 @@ function runIdentityTransition(
 ): Promise<void> {
   ensureStorageListenerRegistered();
   const key =
-    target.kind === "clear" ? "clear" : `set:${target.identity ?? ""}`;
+    target.assertCurrent ? `guarded:${++guardedTransitionId}`
+      : target.kind === "clear" ? "clear" : `set:${target.identity ?? ""}`;
   if (activeIdentityTransition === null && queuedIdentityTransition === null) {
     if (
       target.kind === "set" &&
@@ -660,6 +669,20 @@ function runIdentityTransition(
       if (queuedIdentityTransition?.target === mutableTarget) {
         queuedIdentityTransition = null;
       }
+      try {
+        mutableTarget.assertCurrent?.();
+      } catch (error) {
+        if (inFlightIdentityTransition === chained) inFlightIdentityTransition = null;
+        throw error;
+      }
+      if (
+        mutableTarget.kind === "set" &&
+        appliedTabIdentity === mutableTarget.identity &&
+        (!mutableTarget.syncStorage || dashboardCacheIdentity() === mutableTarget.identity)
+      ) {
+        if (inFlightIdentityTransition === chained) inFlightIdentityTransition = null;
+        return;
+      }
       const exec = executeIdentityTransition(mutableTarget);
       activeIdentityTransition = exec;
       return exec.then(
@@ -698,6 +721,7 @@ function handleCrossTabStorageEvent(event: Event): void {
     return;
   }
   if (storageEvent.key === null) {
+    identityInvalidationGeneration += 1;
     void runIdentityTransition({
       kind: "clear",
       identity: null,
@@ -708,12 +732,14 @@ function handleCrossTabStorageEvent(event: Event): void {
   if (storageEvent.key === IDENTITY_CACHE_KEY) {
     const next = storageEvent.newValue;
     if (next === null || next === "") {
+      identityInvalidationGeneration += 1;
       void runIdentityTransition({
         kind: "clear",
         identity: null,
         syncStorage: false,
       });
     } else if (next !== appliedTabIdentity) {
+      identityInvalidationGeneration += 1;
       void runIdentityTransition({
         kind: "set",
         identity: next,
@@ -725,12 +751,14 @@ function handleCrossTabStorageEvent(event: Event): void {
   if (storageEvent.key === SESSION_CACHE_KEY && storageEvent.newValue === null) {
     const currentStored = dashboardCacheIdentity();
     if (currentStored === null || currentStored === "") {
+      identityInvalidationGeneration += 1;
       void runIdentityTransition({
         kind: "clear",
         identity: null,
         syncStorage: false,
       });
     } else if (currentStored !== appliedTabIdentity) {
+      identityInvalidationGeneration += 1;
       void runIdentityTransition({
         kind: "set",
         identity: currentStored,
@@ -755,6 +783,7 @@ function ensureStorageListenerRegistered(): void {
 ensureStorageListenerRegistered();
 
 export async function clearDashboardData(): Promise<void> {
+  identityInvalidationGeneration += 1;
   await runIdentityTransition({
     kind: "clear",
     identity: null,
@@ -764,11 +793,15 @@ export async function clearDashboardData(): Promise<void> {
 
 export async function setDashboardCacheIdentity(
   identity: string,
+  assertCurrent?: () => void,
 ): Promise<void> {
+  assertCurrent?.();
+  if (!assertCurrent && dashboardCacheIdentity() !== identity) identityInvalidationGeneration += 1;
   await runIdentityTransition({
     kind: "set",
     identity,
     syncStorage: true,
+    assertCurrent,
   });
 }
 

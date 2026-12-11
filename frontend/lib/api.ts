@@ -66,11 +66,14 @@ export function extractApiError(error: unknown): string {
   }
 }
 
+const bootstrapResponseChecks = new WeakMap<Response, () => void>();
+
 export async function unwrapClient<T>(
   promise: Promise<{ data?: T; error?: unknown; response?: Response }>,
   fallbackMessage?: string,
 ): Promise<T> {
   const { data, error, response } = await promise;
+  if (response) bootstrapResponseChecks.get(response)?.();
   if (error || (response && !response.ok)) {
     const status = response?.status ?? 500;
     const statusText = fallbackMessage || response?.statusText || `HTTP ${status}`;
@@ -181,7 +184,7 @@ function isCloudSessionDead(): Promise<boolean> {
   return cloudSessionVerification;
 }
 
-async function redirectToShareLoginIfSessionDead(verifyCloudSession: boolean): Promise<void> {
+async function redirectToShareLoginIfSessionDead(verifyCloudSession: boolean, assertCurrent?: () => void): Promise<void> {
   if (typeof window === "undefined") return;
   const pathname = window.location.pathname;
   if (
@@ -197,6 +200,7 @@ async function redirectToShareLoginIfSessionDead(verifyCloudSession: boolean): P
   } catch {
   }
   if (verifyCloudSession && (IS_CLOUD_MODE || isCloudMode()) && !await isCloudSessionDead()) return;
+  assertCurrent?.();
   const returnTo = `${window.location.pathname}${window.location.search}`;
   window.location.replace(`/share-login?return=${encodeURIComponent(returnTo)}`);
 }
@@ -205,6 +209,7 @@ async function handleApiStatusSideEffects(
   status: number,
   bodyOrError: unknown,
   method?: string,
+  assertCurrent?: () => void,
 ): Promise<{ msg: string; isBusy503: boolean; isDead403: boolean; alreadyHandled: boolean }> {
   let error: unknown = bodyOrError;
   if (typeof bodyOrError === "string") {
@@ -234,8 +239,9 @@ async function handleApiStatusSideEffects(
     status === 403 &&
     ((typeof errorCode === "string" && SESSION_DEAD_403_ERRORS.has(errorCode)) || isCloudPlain403);
   if (status === 401 || isDead403) {
-    await redirectToShareLoginIfSessionDead(status === 401 || isCloudPlain403);
+    await redirectToShareLoginIfSessionDead(status === 401 || isCloudPlain403, assertCurrent);
   }
+  assertCurrent?.();
   if (status === 403 && msg === "read_only") showReadOnlyToast();
   const isBusy503 = status === 503 && (error as { detail?: { busy?: boolean } })?.detail?.busy === true;
   if (isBusy503) showBusyToast();
@@ -361,10 +367,17 @@ const SERVICELESS_PATH_PREFIXES = [
 ];
 
 const requestStarts = new WeakMap<Request, number>();
+const bootstrapRequests = new WeakMap<Request, number>();
+let bootstrapRequestId = 0;
+let acceptedBootstrapRequestId = 0;
 
 client.use({
   async onRequest({ request }) {
     requestStarts.set(request, performance.timeOrigin + performance.now());
+    const bootstrapUrl = new URL(String(request.url), "http://localhost");
+    if (bootstrapUrl.pathname === "/api/bootstrap" && !bootstrapUrl.searchParams.has("service_id")) {
+      bootstrapRequests.set(request, ++bootstrapRequestId);
+    }
     const activeServiceId = stampClientContextHeaders(request.headers);
     request.headers.set("X-User-Active", isUserActive() ? "1" : "0");
     if (activeServiceId || IS_CLOUD_MODE || isCloudMode()) return request;
@@ -377,6 +390,18 @@ client.use({
     throw err;
   },
   async onResponse({ request, response }) {
+    const bootstrapRequestId = bootstrapRequests.get(request);
+    const assertBootstrapCurrent = bootstrapRequestId === undefined ? undefined : () => {
+      request.signal.throwIfAborted();
+      if (bootstrapRequestId < acceptedBootstrapRequestId) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+    };
+    assertBootstrapCurrent?.();
+    if (bootstrapRequestId !== undefined && response.ok) {
+      acceptedBootstrapRequestId = bootstrapRequestId;
+    }
+    if (assertBootstrapCurrent) bootstrapResponseChecks.set(response, assertBootstrapCurrent);
     try {
       const debugState = useDebugStore.getState();
       if (debugState.apiCallsEnabled) {
@@ -411,7 +436,10 @@ client.use({
         typeof response.text === "function"
           ? await response.text().catch(() => "")
           : await response.json().catch(() => ({ message: "An unknown error occurred" }));
-      const { msg, isBusy503 } = await handleApiStatusSideEffects(response.status, errorBody, request.method);
+      assertBootstrapCurrent?.();
+      const { msg, isBusy503 } = await handleApiStatusSideEffects(
+        response.status, errorBody, request.method, assertBootstrapCurrent,
+      );
       const err = new Error(msg) as Error & { status?: number; response?: { status: number }; busy?: boolean };
       err.status = response.status;
       err.response = { status: response.status };

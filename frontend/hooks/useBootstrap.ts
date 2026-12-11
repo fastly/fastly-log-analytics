@@ -425,6 +425,8 @@ function syncBootstrapServiceStore(data: {
 }
 
 const _cloudInvalidationSubscribers = new WeakSet<ReturnType<typeof useQueryClient>>()
+let _bootstrapGeneration = 0
+let _acceptedBootstrapGeneration = 0
 
 function useBootstrapQuery() {
   const queryClient = useQueryClient()
@@ -432,7 +434,7 @@ function useBootstrapQuery() {
     if (_cloudInvalidationSubscribers.has(queryClient)) return
     _cloudInvalidationSubscribers.add(queryClient)
     const unsubscribe = subscribeCloudMetadataInvalidation(() => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() }, { cancelRefetch: false })
       void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
       void queryClient.invalidateQueries({ queryKey: queryKeys.logFieldsCatalog() })
       void queryClient.invalidateQueries({ queryKey: queryKeys.rumStatusAll() })
@@ -447,7 +449,13 @@ function useBootstrapQuery() {
   return useQuery({
     queryKey: queryKeys.bootstrap(),
     queryFn: async ({ signal }) => {
+      const generation = ++_bootstrapGeneration
       const data = await unwrapClient(client.GET('/api/bootstrap', { signal }))
+      signal.throwIfAborted()
+      if (generation < _acceptedBootstrapGeneration) {
+        throw new DOMException('The operation was aborted.', 'AbortError')
+      }
+      _acceptedBootstrapGeneration = generation
       applyBootstrapRuntimeMode(data)
       useSessionRoleStore.getState().setRole(productRoleFromBootstrap(data))
       syncBootstrapServiceStore(data)
@@ -457,6 +465,7 @@ function useBootstrapQuery() {
     staleTime: 5 * 60 * 1000,
     gcTime: 30 * 60 * 1000,
     retry: (failureCount: number, error: unknown) => {
+      if (error instanceof DOMException && error.name === 'AbortError') return false
       const err = error as { status?: number; response?: { status?: number } } | null
       const status = err?.status ?? err?.response?.status
       if (status !== undefined && status >= 400 && status < 500) return false

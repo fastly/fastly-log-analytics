@@ -14,6 +14,14 @@ import {
 import type { Manifest, ManifestFile } from "./manifest";
 
 export const MANIFEST_SNAPSHOT_CACHE = "flp-manifest-v1";
+
+export function manifestSnapshotCacheName(
+  metaEpoch = currentStoreMetaEpoch(),
+): string {
+  return metaEpoch === 0
+    ? MANIFEST_SNAPSHOT_CACHE
+    : `${MANIFEST_SNAPSHOT_CACHE}:e${metaEpoch}`;
+}
 export const MANIFEST_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FORMAT_VERSION = 1;
 
@@ -249,7 +257,7 @@ async function report(
   if (callMetaEpoch !== currentStoreMetaEpoch()) return;
   const detail = {
     at: Date.now(),
-    cache: MANIFEST_SNAPSHOT_CACHE,
+    cache: manifestSnapshotCacheName(callMetaEpoch),
     key: `manifest:${action}:${cacheKey}`,
     bytes,
     message: describeError(error),
@@ -276,7 +284,7 @@ export async function readManifestSnapshotWithAge(
     if (typeof caches === "undefined" || callMetaEpoch !== currentStoreMetaEpoch()) {
       return null;
     }
-    const cache = await caches.open(MANIFEST_SNAPSHOT_CACHE);
+    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
     if (callMetaEpoch !== currentStoreMetaEpoch()) return null;
     const url = manifestSnapshotUrl(cacheKey);
     const response = await cache.match(url);
@@ -344,7 +352,7 @@ export async function persistManifestSnapshot(
     if (bytes > MAX_MANIFEST_BYTES)
       throw new Error("File manifest exceeded the metadata byte limit");
     if (callMetaEpoch !== currentStoreMetaEpoch()) return;
-    const cache = await caches.open(MANIFEST_SNAPSHOT_CACHE);
+    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
     if (callMetaEpoch !== currentStoreMetaEpoch()) return;
     await cache.put(manifestSnapshotUrl(cacheKey), response);
   } catch (error) {
@@ -357,8 +365,14 @@ export async function deleteManifestSnapshot(
 ): Promise<boolean> {
   const callMetaEpoch = currentStoreMetaEpoch();
   try {
-    if (typeof caches === "undefined") return true;
-    const cache = await caches.open(MANIFEST_SNAPSHOT_CACHE);
+    if (
+      typeof caches === "undefined" ||
+      callMetaEpoch !== currentStoreMetaEpoch()
+    ) {
+      return true;
+    }
+    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
+    if (callMetaEpoch !== currentStoreMetaEpoch()) return true;
     await cache.delete(manifestSnapshotUrl(cacheKey));
     return true;
   } catch (error) {
@@ -370,8 +384,13 @@ export async function deleteManifestSnapshot(
 export async function deleteManifestSnapshots(): Promise<boolean> {
   const callMetaEpoch = currentStoreMetaEpoch();
   try {
-    if (typeof caches === "undefined") return true;
-    await caches.delete(MANIFEST_SNAPSHOT_CACHE);
+    if (
+      typeof caches === "undefined" ||
+      callMetaEpoch !== currentStoreMetaEpoch()
+    ) {
+      return true;
+    }
+    await caches.delete(manifestSnapshotCacheName(callMetaEpoch));
     return true;
   } catch (error) {
     await report("clear", "*", 0, error, callMetaEpoch);

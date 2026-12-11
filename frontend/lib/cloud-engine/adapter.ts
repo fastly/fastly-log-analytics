@@ -2,6 +2,7 @@ import { z } from "zod";
 import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
 import {
   answerRollupInWorker,
+  dashboardIdentityInvalidationGeneration,
   prewarmRollupWorker,
   runInWorker,
   searchFieldValuesInWorker,
@@ -855,9 +856,20 @@ async function withLoading<T>(stage: LoadingStage, work: () => Promise<T>): Prom
   }
 }
 
-async function processNativeCloudBootstrap(response: Response): Promise<Response> {
-  if (!response.ok) return response;
+let bootstrapGeneration = 0;
+let acceptedBootstrapGeneration = 0;
+
+async function processNativeCloudBootstrap(
+  response: Response,
+  assertCurrent: () => void,
+  acceptCurrent: () => void,
+): Promise<Response> {
+  assertCurrent();
+  if (!response.ok) {
+    return response;
+  }
   const payload = await response.clone().json() as Record<string, unknown>;
+  assertCurrent();
   const user = payload.user;
   const settings = payload.settings;
   const debugState = payload.debug_state;
@@ -888,6 +900,7 @@ async function processNativeCloudBootstrap(response: Response): Promise<Response
   ) {
     throw new Error("Invalid Cloud bootstrap response");
   }
+  acceptCurrent();
   const userObj =
     user && typeof user === "object"
       ? (user as { id?: string | null; role?: string | null })
@@ -906,7 +919,8 @@ async function processNativeCloudBootstrap(response: Response): Promise<Response
   _lastBootstrapSessionKey = nextSessionKey;
   _lastBootstrapRole = needsLogin ? null : (userObj?.role ?? null);
   _lastBootstrapMaskIps = needsLogin ? false : maskIps;
-  await setDashboardCacheIdentity(cloudCacheIdentity(payload));
+  await setDashboardCacheIdentity(cloudCacheIdentity(payload), assertCurrent);
+  assertCurrent();
   if (!needsLogin) {
     seedCloudMetadata("/api/services", JSON.stringify({ services: payload.services }));
     if (
@@ -931,7 +945,8 @@ async function processNativeCloudBootstrap(response: Response): Promise<Response
     role: needsLogin ? null : (userObj?.role ?? null),
     maskIps,
     needsLogin,
-  });
+  }, assertCurrent);
+  assertCurrent();
   return response;
 }
 
@@ -2879,6 +2894,19 @@ async function handleCloudRequestInner(
   if (stage && isNativeCloudRoute(request.method, path)) {
     if (path === "/api/bootstrap") {
       return withLoading(stage, async () => {
+        const generation = ++bootstrapGeneration;
+        const identityGeneration = dashboardIdentityInvalidationGeneration();
+        const assertCurrent = () => {
+          request.signal.throwIfAborted();
+          if (generation < acceptedBootstrapGeneration ||
+              identityGeneration !== dashboardIdentityInvalidationGeneration()) {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          }
+        };
+        const acceptCurrent = () => {
+          assertCurrent();
+          acceptedBootstrapGeneration = generation;
+        };
         request.signal.throwIfAborted();
         const response = await fetch(`${url.pathname}${url.search}`, {
           headers: request.headers,
@@ -2886,9 +2914,13 @@ async function handleCloudRequestInner(
           signal: request.signal,
         });
         try {
-          return await processNativeCloudBootstrap(response);
+          return await processNativeCloudBootstrap(response, assertCurrent, acceptCurrent);
         } catch (error) {
-          resetCloudMetadataCache();
+          if (!request.signal.aborted && generation >= acceptedBootstrapGeneration &&
+              identityGeneration === dashboardIdentityInvalidationGeneration()) {
+            acceptedBootstrapGeneration = generation;
+            resetCloudMetadataCache();
+          }
           throw error;
         }
       });
