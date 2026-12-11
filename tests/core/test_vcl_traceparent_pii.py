@@ -27,7 +27,7 @@ def test_pii_scrub_url():
     }
     log_format = generate_log_format(config)
     assert len(log_format.encode("utf-8")) <= FASTLY_LOG_LINE_DELIVER_MAX
-    assert 'querystring.filter(req.url, "token" + "&" + "auth")' in log_format
+    assert 'querystring.filter(req.url, "token" + querystring.filtersep() + "auth")' in log_format
     assert "regsuball(" in log_format
     assert 'password=)[^&]+", "\\1REDACTED"' in log_format
     assert '"trace_id"' in log_format
