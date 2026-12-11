@@ -96,16 +96,20 @@ def reset_metrics_cache() -> None:
     _locks_by_loop.clear()
 
 
+def _release_pg_thread_connection() -> None:
+    try:
+        from backend.core.metadata import pg_pool
+
+        pg_pool.release_thread_connection()
+    except Exception:
+        logger.debug("health: thread connection release failed", exc_info=True)
+
+
 def _run_sampler_with_pg_cleanup(fn: Callable[[], Any]) -> Any:
     try:
         return _safe(fn)
     finally:
-        try:
-            from backend.core.metadata import pg_pool
-
-            pg_pool.release_thread_connection()
-        except Exception:
-            pass
+        _release_pg_thread_connection()
 
 
 def sample_system_metrics(service_id: str | None) -> dict[str, Any]:
@@ -235,12 +239,7 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
         try:
             return fn()
         finally:
-            try:
-                from backend.core.metadata import pg_pool
-
-                pg_pool.release_thread_connection()
-            except Exception:
-                pass
+            _release_pg_thread_connection()
 
     n_workers = 3 if probe_fos else 2
     with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="admin-health-snap") as pool:
@@ -368,12 +367,7 @@ def _collect_cron_failures_and_scheduler_liveness(out: dict[str, Any]) -> None:
             except Exception:
                 return sid, None
             finally:
-                try:
-                    from backend.core.metadata import pg_pool
-
-                    pg_pool.release_thread_connection()
-                except Exception:
-                    pass
+                _release_pg_thread_connection()
 
         if len(service_ids) > 1:
             with ThreadPoolExecutor(
@@ -495,12 +489,7 @@ def _probe_fos_reachability_by_service() -> dict[str, Any] | None:
             try:
                 return _probe_one(cfg)
             finally:
-                try:
-                    from backend.core.metadata import pg_pool
-
-                    pg_pool.release_thread_connection()
-                except Exception:
-                    pass
+                _release_pg_thread_connection()
 
         if len(configs) > 1:
             with ThreadPoolExecutor(max_workers=min(4, len(configs)), thread_name_prefix="admin-fos-probe") as pool:
