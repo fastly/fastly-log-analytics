@@ -11,8 +11,8 @@ from collections.abc import Generator
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import orjson
 import pyarrow as pa
+from pydantic_core import from_json
 
 from backend.celery_app import app
 from backend.core import metadata as metadata_db
@@ -328,9 +328,9 @@ def _parse_rum_line(log_data: dict, service_id: str) -> tuple[list[dict], list[d
     extracted_metrics: list[dict] = []
     if raw_body:
         try:
-            payload = orjson.loads(raw_body)
+            payload = from_json(raw_body, allow_inf_nan=False)
             if isinstance(payload, str):
-                payload = orjson.loads(payload)
+                payload = from_json(payload, allow_inf_nan=False)
             if isinstance(payload, dict):
                 extracted_metrics = extract_metrics_from_faro_payload(payload, log_data)
         except Exception:
@@ -445,8 +445,8 @@ def _parse_rum_beacon_file(local_path: str, service_id: str) -> tuple[list[dict]
             if not stripped_bytes:
                 continue
             try:
-                log_data = orjson.loads(stripped_bytes)
-            except (orjson.JSONDecodeError, ValueError):
+                log_data = from_json(stripped_bytes, allow_inf_nan=False)
+            except ValueError:
                 stripped = stripped_bytes.decode("utf-8", errors="replace")
                 corrupt_lines.append((stripped, "invalid_json"))
                 corrupt_records.append((ordinal, current_offset, raw_line, "invalid_json"))

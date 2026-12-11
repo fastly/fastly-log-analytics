@@ -5,8 +5,8 @@ import logging
 import re
 from typing import Any
 
-import orjson
 import zstandard as zstd
+from pydantic_core import from_json
 
 from backend.core import log_fields as fc
 from backend.core.duckdb import escape_sql_literal
@@ -196,9 +196,9 @@ def _scan_invalid_gzip_lines(paths: list[str]) -> list[tuple[str, str]]:
                 if not raw_line.strip():
                     continue
                 try:
-                    row = orjson.loads(raw_line)
+                    row = from_json(raw_line, allow_inf_nan=False)
                     is_valid = isinstance(row, dict) and bool(row.get("timestamp"))
-                except (orjson.JSONDecodeError, UnicodeDecodeError, ValueError):
+                except ValueError:
                     is_valid = False
                 if not is_valid:
                     invalid_rows.append((path, raw_line.decode("utf-8", errors="replace").rstrip("\r\n")))
@@ -251,10 +251,10 @@ def _quarantine_convert_corrupt_lines(
                 category = None
                 error_text = ""
                 try:
-                    parsed = orjson.loads(stripped)
+                    parsed = from_json(stripped, allow_inf_nan=False)
                     if not isinstance(parsed, dict) or not parsed.get("timestamp"):
                         category, error_text = "missing_timestamp", "record has no timestamp"
-                except (orjson.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+                except ValueError as exc:
                     category, error_text = "invalid_json", str(exc)[:2000]
                 if category is not None:
                     evidence_results.append(
