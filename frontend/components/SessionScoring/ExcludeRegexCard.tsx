@@ -124,11 +124,25 @@ export function ScoringHealthCard({
     )
   }
 
-  const fireRateTone: 'default' | 'warn' = (data.fire_rate_pct ?? 0) < 20 ? 'warn' : 'default'
+  if (data.available === false) {
+    return (
+      <AnalyticsCard title="Scoring Health" description={`Operational metrics for the last ${sinceHours}h.`}>
+        <CardErrorState
+          icon={<AlertTriangle className="h-4 w-4" />}
+          title="Scoring health unavailable"
+          message="Scoring data is not available for this service and period."
+        />
+      </AnalyticsCard>
+    )
+  }
+
+  const fireRateTone: 'default' | 'warn' = data.fire_rate_pct != null && data.fire_rate_pct < 20 ? 'warn' : 'default'
   const failRate = data.fail_open_rate_pct ?? null
-  const scorerErrors = data.scorer_errors ?? 0
+  const scorerErrors = data.scorer_errors
   const errorsTone: 'default' | 'warn' | 'good' =
-    scorerErrors === 0
+    scorerErrors == null
+      ? 'default'
+      : scorerErrors === 0
       ? 'good'
       : failRate != null
         ? failRate > 2.5
@@ -143,6 +157,8 @@ export function ScoringHealthCard({
     us == null ? '—' : `${(us / 1000).toFixed(us < 10_000 ? 1 : 0)}ms`
   const fmtUs = (us: number | null | undefined) =>
     us == null ? '—' : us >= 1_000 ? `${(us / 1000).toFixed(1)}ms` : `${us}µs`
+  const fmtScore = (score: number | null | undefined, digits: number) =>
+    score == null ? '—' : score.toFixed(digits)
   const latencyTone: 'default' | 'warn' = rttP95Us != null && rttP95Us / 1000 > 80 ? 'warn' : 'default'
   const topReasons = data.top_reasons ?? []
 
@@ -156,26 +172,26 @@ export function ScoringHealthCard({
         <HealthMetric
           icon={Activity}
           label="Fire Rate"
-          value={`${(data.fire_rate_pct ?? 0).toFixed(1)}%`}
-          sub={`${formatCount(data.scored_rows ?? 0)} of ${formatCount(data.total_edge_rows ?? 0)} edge rows`}
+          value={data.fire_rate_pct == null ? '—' : `${data.fire_rate_pct.toFixed(1)}%`}
+          sub={`${data.scored_rows == null ? '—' : formatCount(data.scored_rows)} of ${data.total_edge_rows == null ? '—' : formatCount(data.total_edge_rows)} edge rows`}
           tone={fireRateTone}
         />
         <HealthMetric
           icon={Gauge}
           label="Avg Score"
-          value={(data.avg_score ?? 0).toFixed(1)}
-          sub={`p50 ${(data.p50_score ?? 0).toFixed(0)} · p95 ${(data.p95_score ?? 0).toFixed(0)} · max ${data.max_score ?? 0}`}
+          value={fmtScore(data.avg_score, 1)}
+          sub={`p50 ${fmtScore(data.p50_score, 0)} · p95 ${fmtScore(data.p95_score, 0)} · max ${data.max_score ?? '—'}`}
         />
         <HealthMetric
           icon={Users}
           label="Sessions"
-          value={formatCount(data.distinct_sids ?? 0)}
+          value={data.distinct_sids == null ? '—' : formatCount(data.distinct_sids)}
           sub="distinct sids seen"
         />
         <HealthMetric
           icon={XCircle}
           label="Scorer Errors"
-          value={formatCount(scorerErrors)}
+          value={scorerErrors == null ? '—' : formatCount(scorerErrors)}
           sub={failRate != null ? `${failRate.toFixed(2)}% of edge rows` : 'fail-open + auth fail rows'}
           tone={errorsTone}
         />
@@ -194,7 +210,7 @@ export function ScoringHealthCard({
           icon={AlertTriangle}
           label="Top Reason"
           value={topReasons[0]?.reason ?? '—'}
-          sub={topReasons[0] ? `${formatCount(topReasons[0].count ?? 0)} hits` : 'no scored rows yet'}
+          sub={topReasons[0] ? `${formatCount(topReasons[0].count ?? 0)} hits` : data.top_reasons == null ? 'reason data unavailable' : 'no reasons recorded'}
         />
       </div>
       {topReasons.length > 0 && (
@@ -267,10 +283,16 @@ export function ScorerFailOpenBreakdownCard({
             <Skeleton key={k} className="h-10 w-full" />
           ))}
         </div>
+      ) : data.available === false || data.fail_open_breakdown == null ? (
+        <CardErrorState
+          icon={<AlertTriangle className="h-4 w-4" />}
+          title="Fail-open breakdown unavailable"
+          message="Fail-open reason data is not available for this service and period."
+        />
       ) : buckets.length === 0 ? (
         <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-3 text-sm text-emerald-800">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
-          <span>No fail-opens in the last {sinceHours}h — every routed request was scored.</span>
+          <span>No fail-opens recorded in the last {sinceHours}h.</span>
         </div>
       ) : (
         <div className="space-y-3">

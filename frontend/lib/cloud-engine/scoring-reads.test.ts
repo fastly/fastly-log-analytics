@@ -117,6 +117,22 @@ describe("Cloud scoring reads", () => {
     });
   });
 
+  it("reports missing reason fields and an empty window without inventing score measurements", async () => {
+    await engine.syncWindow([{ key: "scored", bytes: parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(at)] },
+      { name: "edge", type: "BOOLEAN", data: [true] },
+      { name: "edge_score", type: "INT32", data: [0] },
+    ] }) }]);
+    expect(await queryCloudScoring(request("health"), "health")).toMatchObject({
+      scored_rows: 1, avg_score: 0, scorer_errors: null, fail_open_breakdown: null,
+    });
+    const later = new Request("http://localhost/api/services/fixture-service/scoring/health?end_time=2026-11-05T00:00:00Z");
+    expect(await queryCloudScoring(later, "health")).toMatchObject({
+      scored_rows: 0, avg_score: null, p50_score: null, p95_score: null, max_score: null,
+      fire_rate_pct: null, scorer_errors: null, fail_open_breakdown: null,
+    });
+  });
+
   it("computes score buckets, health, ranked requests and bounded session events from actual Parquet", async () => {
     await engine.syncWindow([{ key: "scored", bytes: scoringFixture() }]);
     const result = await queryCloudScoring(request("analytics"), "analytics");
