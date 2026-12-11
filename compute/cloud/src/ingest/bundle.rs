@@ -1136,6 +1136,13 @@ const GROUPS: [Group; 23] = [
         gated: &["ip"],
     },
     Group {
+        name: "crawler_ua",
+        cols: CRAWLER_UA_COLS,
+        timed: false,
+        fields: &["ua"],
+        gated: &["ua"],
+    },
+    Group {
         name: "bot_ua",
         cols: BOT_UA_COLS,
         timed: false,
@@ -1239,13 +1246,6 @@ const GROUPS: [Group; 23] = [
         fields: &[],
         gated: &[],
     },
-    Group {
-        name: "crawler_ua",
-        cols: CRAWLER_UA_COLS,
-        timed: false,
-        fields: &["ua"],
-        gated: &["ua"],
-    },
 ];
 
 #[inline]
@@ -1261,19 +1261,19 @@ fn group_index(name: &str) -> Option<usize> {
         "urls" => Some(7),
         "quality" => Some(8),
         "header_ip" => Some(9),
-        "bot_ua" => Some(10),
-        "tls_fp" => Some(11),
-        "value" => Some(12),
-        "proxy" => Some(13),
-        "ins_url" => Some(14),
-        "ins_ip" => Some(15),
-        "asset_urls" => Some(16),
-        "ins_lat" => Some(17),
-        "ins_asn" => Some(18),
-        "shield_routes" => Some(19),
-        "filtered_rollups" => Some(20),
-        "ins_source" => Some(21),
-        "crawler_ua" => Some(22),
+        "crawler_ua" => Some(10),
+        "bot_ua" => Some(11),
+        "tls_fp" => Some(12),
+        "value" => Some(13),
+        "proxy" => Some(14),
+        "ins_url" => Some(15),
+        "ins_ip" => Some(16),
+        "asset_urls" => Some(17),
+        "ins_lat" => Some(18),
+        "ins_asn" => Some(19),
+        "shield_routes" => Some(20),
+        "filtered_rollups" => Some(21),
+        "ins_source" => Some(22),
         _ => None,
     }
 }
@@ -2914,8 +2914,15 @@ impl Acc {
             "all_fields",
             "all_fields_ip",
         ];
-        const PROXY_GROUPS: &[&str] =
-            &["quality", "header_ip", "bot_ua", "tls_fp", "value", "proxy"];
+        const PROXY_GROUPS: &[&str] = &[
+            "quality",
+            "header_ip",
+            "crawler_ua",
+            "bot_ua",
+            "tls_fp",
+            "value",
+            "proxy",
+        ];
         const TAIL_GROUPS: &[&str] = &[
             "ins_url",
             "ins_ip",
@@ -2925,7 +2932,6 @@ impl Acc {
             "shield_routes",
             "filtered_rollups",
             "ins_source",
-            "crawler_ua",
             "sample",
         ];
         let bucket = start * 1000;
@@ -3297,7 +3303,8 @@ impl Acc {
                     &["bins", "assets", "transport", "origin"]
                 }
                 "urls" => &["urls"],
-                "quality" | "header_ip" | "bot_ua" | "tls_fp" | "value" | "proxy" => PROXY_GROUPS,
+                "quality" | "header_ip" | "crawler_ua" | "bot_ua" | "tls_fp" | "value"
+                | "proxy" => PROXY_GROUPS,
                 _ => TAIL_GROUPS,
             };
             let mut fields = std::mem::take(fields_slot);
@@ -6188,7 +6195,7 @@ mod tests {
         assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "a4a8085774acb539b1f0f0dd4b6dc2fb32e8401d88bfd696b93e23480dc94a98"
+            "2cf3567f65110d1db0af99343cdf6b33ff33b79e94574d59b084ed345329bd51"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
