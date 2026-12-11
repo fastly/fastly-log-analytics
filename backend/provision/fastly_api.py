@@ -988,10 +988,15 @@ def update_logging_endpoint(cfg: dict, token: str):
             prov["custom_condition"] = str(custom_condition_req).strip()
         if cfg.get("log_fields") is not None:
             incoming_lf = dict(cfg["log_fields"])
+            existing_lf = target.get("log_fields") or {}
+            if "pii_query_params" in existing_lf:
+                incoming_lf.setdefault("pii_query_params", existing_lf["pii_query_params"])
             if not incoming_lf.get("custom_fields"):
-                existing_custom = (target.get("log_fields") or {}).get("custom_fields")
+                existing_custom = existing_lf.get("custom_fields")
                 if existing_custom:
                     incoming_lf["custom_fields"] = list(existing_custom)
+            if "format_hash" in incoming_lf:
+                incoming_lf["format_hash"] = lf.format_hash(incoming_lf)
             target["log_fields"] = incoming_lf
         if detected_rl is not None:
             prov["rate_limiting"] = detected_rl

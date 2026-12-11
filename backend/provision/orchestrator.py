@@ -215,6 +215,27 @@ def _reject_unsafe_fos_component(field: str, value: str, *, allow_slash: bool) -
             raise ValueError(f"{field} contains an illegal path token {tok!r}")
 
 
+def _effective_log_fields(state: dict, existing_cfg: dict) -> dict:
+    if state.get("log_fields"):
+        incoming_lf = dict(state["log_fields"])
+        incoming_custom = incoming_lf.get("custom_fields")
+        existing_lf = existing_cfg.get("log_fields") or {}
+        existing_custom = list(existing_lf.get("custom_fields") or [])
+        if "pii_query_params" in existing_lf:
+            incoming_lf.setdefault("pii_query_params", existing_lf["pii_query_params"])
+        if not incoming_custom and existing_custom:
+            incoming_lf["custom_fields"] = lf._filter_user_custom_fields(existing_custom)
+        else:
+            incoming_lf["custom_fields"] = lf._filter_user_custom_fields(incoming_lf.get("custom_fields", []))
+    else:
+        incoming_lf = dict(existing_cfg.get("log_fields") or {})
+        if "custom_fields" in incoming_lf:
+            incoming_lf["custom_fields"] = lf._filter_user_custom_fields(list(incoming_lf["custom_fields"] or []))
+        else:
+            incoming_lf["custom_fields"] = []
+    return incoming_lf
+
+
 def write_service_config(state: dict):
     """Write or merge a service config in PostgreSQL (``service_configs`` table)."""
     from backend import config as svcconfig
@@ -240,20 +261,7 @@ def write_service_config(state: dict):
         _reject_unsafe_fos_component("fos_bucket", bucket, allow_slash=False)
         region = state.get("fos_region") or existing_cfg.get("fos_region", "us-east-1")
         cdn_url = state.get("cdn_url") or existing_cfg.get("cdn_url", "")
-        if state.get("log_fields"):
-            incoming_lf = dict(state["log_fields"])
-            incoming_custom = incoming_lf.get("custom_fields")
-            existing_custom = list((existing_cfg.get("log_fields") or {}).get("custom_fields") or [])
-            if not incoming_custom and existing_custom:
-                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(existing_custom)
-            else:
-                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(incoming_lf.get("custom_fields", []))
-        else:
-            incoming_lf = dict(existing_cfg.get("log_fields") or {})
-            if "custom_fields" in incoming_lf:
-                incoming_lf["custom_fields"] = lf._filter_user_custom_fields(list(incoming_lf["custom_fields"] or []))
-            else:
-                incoming_lf["custom_fields"] = []
+        incoming_lf = _effective_log_fields(state, existing_cfg)
 
         created_at = existing_cfg.get("created_at") or _dt.datetime.now(_dt.UTC).isoformat()
         cfg.update(
@@ -549,7 +557,8 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         validator = "falco" if using_falco else "built-in checks"
         yield {"type": "status", "message": f"✈️ Step 1/8: Pre-flight validation ({validator})..."}
         step(1, total, f"Pre-flight validation ({validator})")
-        fmt_errors = validate_log_format(cfg.get("log_fields"))
+        existing_cfg = json.loads(original_config) if original_config is not None else {}
+        fmt_errors = validate_log_format(_effective_log_fields(state, existing_cfg))
         if fmt_errors:
             for err in fmt_errors:
                 yield {"type": "status", "message": f"  ERROR: {err}"}

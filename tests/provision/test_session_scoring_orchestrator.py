@@ -1744,12 +1744,8 @@ def test_handle_update_logs_dry_run_prints_format_and_returns(capsys):
     mock_update.assert_not_called()
 
 
-def test_handle_update_logs_pushes_to_fastly_and_persists_config():
-    """Non-dry-run: write the merged config + call
-    ``update_logging_endpoint`` with the right shape. Pinned because
-    the ``update_format=True`` flag is what tells the API to actually
-    push the format (vs just bumping the version)."""
-    write_calls = []
+@pytest.mark.no_postgres
+def test_handle_update_logs_defers_persistence_to_transactional_update():
     update_calls = []
 
     def _record_update(cfg, token):
@@ -1766,25 +1762,26 @@ def test_handle_update_logs_pushes_to_fastly_and_persists_config():
                 "provisioning": {"endpoint_name": "ep", "sample_rate": 50, "edge_only": True, "log_period": 60},
             },
         ),
-        patch("backend.provision.cli.write_service_config", side_effect=lambda c: write_calls.append(c)),
+        patch("backend.config.mutate_config") as mock_mutate,
+        patch("backend.config.save_config") as mock_save,
         patch("backend.provision.cli.update_logging_endpoint", side_effect=_record_update),
         patch("backend.core.log_fields.format_hash", return_value="hash123"),
     ):
         cli.handle_update_logs(_args(service_id="svc"))
 
-    assert len(write_calls) == 1
-    persisted = write_calls[0]
-    assert persisted["log_fields"]["format_hash"] == "hash123"
-    assert "format_updated_at" in persisted["log_fields"]
-
     assert len(update_calls) == 1
     cfg, token = update_calls[0]
+    assert cfg["log_fields"]["format_hash"] == "hash123"
+    assert "format_updated_at" in cfg["log_fields"]
     assert cfg["update_format"] is True
     assert cfg["logging_service_id"] == "svc"
     assert cfg["sample_rate"] == 50
     assert token == "tok"
+    mock_mutate.assert_not_called()
+    mock_save.assert_not_called()
 
 
+@pytest.mark.no_postgres
 def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
     """REGRESSION (sibling of 2026-06-02 state_sync incident): running
     ``handle_update_logs`` with a --preset (or --enable-group/--disable-group)
@@ -1792,9 +1789,10 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
     the scoring custom_fields that ``enable_scoring`` had injected.
     The new merge guard preserves existing custom_fields and re-injects
     ``_SCORING_CUSTOM_FIELDS`` when scoring is enabled."""
-    write_calls = []
+    update_calls = []
 
     def _record_update(cfg, token):
+        update_calls.append(cfg)
         return iter([{"type": "done", "version": 1}])
 
     pre_scoring_field = {"name": "edge_score", "sql_type": "INTEGER", "enabled": True}
@@ -1813,7 +1811,8 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
                 "provisioning": {"endpoint_name": "ep"},
             },
         ),
-        patch("backend.provision.cli.write_service_config", side_effect=lambda c: write_calls.append(c)),
+        patch("backend.config.mutate_config") as mock_mutate,
+        patch("backend.config.save_config") as mock_save,
         patch("backend.provision.cli.update_logging_endpoint", side_effect=_record_update),
         patch("backend.core.log_fields.format_hash", return_value="h"),
     ):
@@ -1821,12 +1820,15 @@ def test_handle_update_logs_preserves_scoring_custom_fields_on_preset_swap():
 
     from backend.provision.session_scoring_orchestrator import _SCORING_FIELD_NAMES
 
-    assert len(write_calls) == 1
-    persisted_names = {cf["name"] for cf in write_calls[0]["log_fields"]["custom_fields"]}
+    assert len(update_calls) == 1
+    persisted_names = {cf["name"] for cf in update_calls[0]["log_fields"]["custom_fields"]}
     for name in _SCORING_FIELD_NAMES:
         assert name in persisted_names, f"scoring field {name!r} dropped on preset swap"
+    mock_mutate.assert_not_called()
+    mock_save.assert_not_called()
 
 
+@pytest.mark.no_postgres
 def test_handle_update_logs_exits_1_on_orchestrator_exception():
     with (
         patch("backend.config.list_service_ids", return_value=["svc"]),
@@ -1834,7 +1836,6 @@ def test_handle_update_logs_exits_1_on_orchestrator_exception():
             "backend.config.load_config",
             return_value={"fastly_api_key": "tok", "log_fields": {"groups": ["A"]}, "provisioning": {}},
         ),
-        patch("backend.provision.cli.write_service_config"),
         patch("backend.provision.cli.update_logging_endpoint", side_effect=RuntimeError("api down")),
     ):
         with pytest.raises(SystemExit) as exc:

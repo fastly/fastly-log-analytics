@@ -63,6 +63,7 @@ class LogFieldsConfig:
     field_overrides: dict[str, Any] = field(default_factory=dict)
     field_limits: dict[str, int] = field(default_factory=dict)
     preset: str | None = None
+    pii_query_params: dict[str, Any] = field(default_factory=dict)
 
 
 def _subdict(cfg: dict[str, Any], key: str) -> dict[str, Any]:
@@ -136,8 +137,13 @@ class FeatureState:
 
     def __post_init__(self) -> None:
         from backend.core.fastly.client import _assert_faro_version_safe, validate_rum_custom_condition
-        from backend.core.vcl_generator import validate_quoted_literal, validate_url_exclusion_regex
+        from backend.core.vcl_generator import (
+            validate_pii_query_params,
+            validate_quoted_literal,
+            validate_url_exclusion_regex,
+        )
 
+        validate_pii_query_params(self.log_fields.pii_query_params)
         if not isinstance(self.service_id, str) or not self.service_id:
             raise ValueError(f"service_id must be a non-empty string, got {self.service_id!r}")
         if (
@@ -424,6 +430,7 @@ class FeatureState:
         )
         raw_preset = lf_cfg.get("preset") if lf_cfg.get("preset") is not None else cfg.get("preset")
         preset = _cfg_str(raw_preset, "log_fields.preset") or None if raw_preset is not None else None
+        pii_query_params = lf_cfg.get("pii_query_params", cfg.get("pii_query_params", {}))
         if not isinstance(custom_fields, list):
             raise ValueError("custom_fields must be a list")
         canonical_fields = _canonical_system_fields()
@@ -481,6 +488,7 @@ class FeatureState:
                 "field_overrides": field_overrides,
                 "field_limits": field_limits,
                 "preset": preset,
+                "pii_query_params": pii_query_params,
             }
         )
         return cls(
@@ -533,6 +541,7 @@ class FeatureState:
             "field_overrides": self.log_fields.field_overrides,
             "field_limits": self.log_fields.field_limits,
             **({"preset": self.log_fields.preset} if self.log_fields.preset is not None else {}),
+            **({"pii_query_params": self.log_fields.pii_query_params} if self.log_fields.pii_query_params else {}),
         }
 
 

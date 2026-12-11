@@ -264,14 +264,13 @@ from backend.provision.orchestrator import (  # noqa: E402
     _build_log_fields_config,
     cleanup_local_data,
     perform_teardown,
-    write_service_config,
 )
 
 # Handler functions — driven directly by the unit tests; the typer
 # commands at the bottom call into these via a SimpleNamespace.
 # Patching contracts (the test file pokes ``backend.provision.cli.<name>``):
 #   perform_teardown, cleanup_local_data,
-#   update_logging_endpoint, write_service_config, validate_log_format,
+#   update_logging_endpoint, validate_log_format,
 #   redeploy_cdn_vcl, find_service_by_name, fastly, ask, ask_yes, ask_int
 
 
@@ -527,7 +526,7 @@ def handle_update_logs(args):
 
     from backend.core import log_fields as lf
 
-    new_lf_config = (
+    new_lf_config = dict(
         _build_log_fields_config(args)
         if any([getattr(args, k) for k in ["preset", "enable_group", "disable_group", "enable_field", "disable_field"]])
         else (cfg.get("log_fields") or _build_log_fields_config(args))
@@ -543,18 +542,19 @@ def handle_update_logs(args):
     )
 
     if getattr(args, "dry_run", False):
+        if "pii_query_params" in existing_lf:
+            new_lf_config.setdefault("pii_query_params", existing_lf["pii_query_params"])
         print(lf.generate_log_format(new_lf_config))
         return
 
+    new_lf_config.pop("pii_query_params", None)
     token = args.token or cfg.get("fastly_api_key") or ask("Fastly API token")
     if not token:
         sys.exit(1)
 
     prov_cfg = cfg.get("provisioning", {})
-    cfg["log_fields"] = new_lf_config
-    cfg["log_fields"]["format_hash"] = lf.format_hash(new_lf_config)
-    cfg["log_fields"]["format_updated_at"] = datetime.datetime.now(datetime.UTC).isoformat()
-    write_service_config(cfg)
+    new_lf_config["format_hash"] = lf.format_hash(new_lf_config)
+    new_lf_config["format_updated_at"] = datetime.datetime.now(datetime.UTC).isoformat()
 
     update_cfg = {
         "logging_service_id": service_id,

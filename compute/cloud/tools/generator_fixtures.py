@@ -111,7 +111,7 @@ def main(reference: Path, lint: bool = False) -> None:
     namespace.update(re=re, hashlib=hashlib)
     definitions(
         reference / "backend/core/vcl_generator.py",
-        {"generate_log_format", "format_hash"},
+        {"generate_log_format", "format_hash", "validate_pii_query_params", "VclSafetyError"},
         namespace,
     )
     raw_format = namespace["generate_log_format"]
@@ -830,7 +830,7 @@ def sync_catalog_and_templates(
     )
     definitions(
         repo_root / "backend/core/vcl_generator.py",
-        {"generate_log_format", "format_hash"},
+        {"generate_log_format", "format_hash", "validate_pii_query_params", "VclSafetyError"},
         namespace,
     )
     catalog.generate_log_format = namespace["generate_log_format"]

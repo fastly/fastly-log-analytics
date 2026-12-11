@@ -61,6 +61,8 @@ def _state_log_fields_dict(state: FeatureState) -> dict[str, Any]:
     }
     if state.log_fields.preset is not None:
         d["preset"] = state.log_fields.preset
+    if state.log_fields.pii_query_params:
+        d["pii_query_params"] = state.log_fields.pii_query_params
     return d
 
 
@@ -385,6 +387,8 @@ def generate_log_format(state: FeatureState) -> str:
     }
     if state.log_fields.preset is not None:
         d["preset"] = state.log_fields.preset
+    if state.log_fields.pii_query_params:
+        d["pii_query_params"] = state.log_fields.pii_query_params
     return load_log_format(d)
 
 

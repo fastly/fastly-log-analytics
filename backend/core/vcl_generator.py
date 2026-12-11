@@ -41,8 +41,20 @@ from backend.core.fastly.client import fastly
 logger = structlog.get_logger(__name__)
 
 
+def validate_pii_query_params(rules: object) -> dict[str, str]:
+    if not isinstance(rules, dict):
+        raise VclSafetyError("pii_query_params must be a dict")
+    for name, action in rules.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise VclSafetyError(f"Unsafe query param name in pii_query_params: {name!r}")
+        if not isinstance(action, str) or action not in ("scrub", "hmac"):
+            raise VclSafetyError("pii_query_params actions must be 'scrub' or 'hmac'")
+    return dict(rules)
+
+
 def generate_log_format(log_fields_config: dict) -> str:
     """Build a compact single-line JSON VCL log format string with aggregate-budget clamping (F013)."""
+    pii_rules = validate_pii_query_params(log_fields_config.get("pii_query_params", {}))
     enabled = resolve_enabled_fields(log_fields_config)
     limits = log_fields_config.get("field_limits") or {}
     custom_fields = [cf for cf in log_fields_config.get("custom_fields", []) if cf.get("enabled", True)]
@@ -66,14 +78,10 @@ def generate_log_format(log_fields_config: dict) -> str:
             budget -= limit
             url_expr = "req.url"
 
-            pii_rules = log_fields_config.get("pii_query_params", {})
             if pii_rules:
-                for param_name in pii_rules:
-                    if not isinstance(param_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", param_name):
-                        raise VclSafetyError(f"Unsafe query param name in pii_query_params: {param_name!r}")
                 scrub_params = [p for p, a in pii_rules.items() if a == "scrub"]
                 if scrub_params:
-                    params_str = ' + "&" + '.join(f'"{p}"' for p in scrub_params)
+                    params_str = " + querystring.filtersep() + ".join(f'"{p}"' for p in scrub_params)
                     url_expr = f"querystring.filter({url_expr}, {params_str})"
 
                 hmac_params = [p for p, a in pii_rules.items() if a == "hmac"]

@@ -271,7 +271,12 @@ def api_service_update_logging_settings(
                     p["edge_only"] = edge_only
                     p["custom_condition"] = custom_condition
                     if body_log_fields is not None:
-                        c["log_fields"] = body_log_fields
+                        new_lf = dict(body_log_fields)
+                        old_lf = c.get("log_fields") or {}
+                        if "pii_query_params" in old_lf:
+                            new_lf.setdefault("pii_query_params", old_lf["pii_query_params"])
+                        new_lf["format_hash"] = lf_module.format_hash(new_lf)
+                        c["log_fields"] = new_lf
                     if cmcd_enabled is not None or cmcd_mode is not None or cmcd_version is not None:
                         cmcd_cfg = c.setdefault("cmcd", {})
                         if cmcd_enabled is not None:
