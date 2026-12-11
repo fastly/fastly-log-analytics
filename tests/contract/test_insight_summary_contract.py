@@ -125,6 +125,20 @@ def test_malformed_required_fields_are_rejected(required: object) -> None:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5, "5", None])
+def test_invalid_result_limit_is_rejected(limit: object) -> None:
+    definitions = [{"id": "test", "required_fields": ["ip"], "cloud_rollup": {}, "result_limit": limit}]
+    with pytest.raises(ValueError, match="test.*result_limit"):
+        _insight_summary_contract(definitions, {"ip"})
+
+
+@pytest.mark.no_postgres
+def test_positive_result_limit_is_accepted() -> None:
+    definitions = [{"id": "test", "required_fields": ["ip"], "cloud_rollup": {}, "result_limit": 1}]
+    assert _insight_summary_contract(definitions, {"ip"})["test"]["required_fields"] == ["ip"]
+
+
+@pytest.mark.no_postgres
 def test_empty_all_with_alternatives_preserves_any_semantics() -> None:
     choices = [{"field": "ja3", "group": "g3"}, {"field": "ja4", "group": "g4"}]
     definitions = [

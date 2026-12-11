@@ -52,6 +52,10 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
         if detector_id in seen_ids:
             raise ValueError(f"{detector_id}: duplicate insight id")
         seen_ids.add(detector_id)
+        if "result_limit" in definition:
+            limit = definition["result_limit"]
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ValueError(f"{detector_id}: result_limit must be a positive integer")
         required_fields = definition.get("required_fields")
         if not isinstance(required_fields, list) or not all(
             isinstance(field, str) and field for field in required_fields
