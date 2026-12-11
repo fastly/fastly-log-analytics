@@ -147,6 +147,23 @@ describe("cloud-engine insights module", () => {
     },
   );
 
+  it("returns image opportunities with the largest byte totals first", async () => {
+    const result = await handleInsights(
+      { service_id: "svc-1", detectors: ["image_optimization_opportunities"] },
+      {
+        availableColumns: new Set(["url", "ua", "resp_bytes", "status"]),
+        windowTotalRequests: 17,
+        urlAggregateRows: Array.from({ length: 17 }, (_, i) => ({
+          url: `/image-${i}.png`, is_img: true, img_w_cnt: 1, img_w_bytes: 600 * 1024 + i,
+          img_w_avg_bytes: 600 * 1024 + i, img_w_mobile: 0,
+        })),
+      },
+    );
+    expect(result.insights[0].items.map((item) => item.label)).toEqual(
+      Array.from({ length: 15 }, (_, i) => `/image-${16 - i}.png`),
+    );
+  });
+
   it("detects cache_collapse and masks IPs in credential_enumeration when maskIps is true", async () => {
     const env = await handleInsights(
       { service_id: "svc-1", window_size_hrs: 24, baseline_hours: 168 },

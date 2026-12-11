@@ -1376,8 +1376,13 @@ export async function handleInsights(
       case "payload_compression_regression":
       case "tail_latency":
       case "new_probe_urls":
-      case "image_optimization_opportunities":
-        for (const r of scan(ctx.urlAggregateRows)) {
+      case "image_optimization_opportunities": {
+        const urlRows = scan(ctx.urlAggregateRows);
+        const candidateRows = d.id === "image_optimization_opportunities"
+          ? urlRows.filter((r) => Boolean(r.is_img) && n(r, "img_w_cnt") > 0 && n(r, "img_w_bytes") > 512 * 1024)
+            .sort((a, b) => n(b, "img_w_bytes") - n(a, "img_w_bytes"))
+          : urlRows;
+        for (const r of candidateRows) {
           const label = String(r.url ?? "(empty)");
           const wTotal = n(r, "w_total"), bTotal = n(r, "b_total");
           const meta = { window_requests: wTotal, baseline_requests: bTotal, filters: { url: r.url } };
@@ -1455,6 +1460,7 @@ export async function handleInsights(
           }
         }
         break;
+      }
       case "request_size_anomaly":
       case "credential_enumeration":
       case "content_discovery":
