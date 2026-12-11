@@ -1,3 +1,6 @@
+import sys
+from unittest.mock import MagicMock
+
 import pytest
 
 from backend.core.insight_definitions import INSIGHT_DEFINITIONS
@@ -14,7 +17,10 @@ def test_backend_detector_requirements_are_declared_in_availability_catalog() ->
     )
     for detector in detectors:
         declared = definitions[detector.id]
-        fields = set(declared["required_fields"]) | set(declared.get("required_any_fields", []))
+        fields = set(declared["required_fields"])
+        alternatives = set(declared.get("required_any_fields", []))
+        if len(alternatives) == 1:
+            fields.update(alternatives)
         missing = set(detector.required_fields) - fields - {"timestamp"}
         assert not missing, f"{detector.id} availability omits required fields: {sorted(missing)}"
 
@@ -25,6 +31,58 @@ def test_missing_backend_detector_is_detected(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(registry, "get_all", lambda: detectors[:-1])
     with pytest.raises(AssertionError, match="detector registry"):
         test_backend_detector_requirements_are_declared_in_availability_catalog()
+
+
+@pytest.mark.no_postgres
+def test_backend_required_field_cannot_be_weakened_to_an_alternative(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.routers.bootstrap import insight_availability
+
+    definitions = [
+        {
+            **item,
+            "required_fields": [field for field in item["required_fields"] if field != "ja4"],
+            "required_any_fields": ["ja3", "ja4"],
+            "cloud_rollup": {key: value for key, value in item["cloud_rollup"].items() if key != "exclude_fields"},
+        }
+        if item["id"] == "residential_fingerprint_dispersion"
+        else item
+        for item in INSIGHT_DEFINITIONS
+    ]
+    residential_definition = next(item for item in definitions if item["id"] == "residential_fingerprint_dispersion")
+    _insight_summary_contract([residential_definition], {"ja3", "ja4", "ip", "asn", "p_type", "timestamp"})
+    monkeypatch.setattr(sys.modules[__name__], "INSIGHT_DEFINITIONS", definitions)
+    monkeypatch.setattr("backend.core.log_fields.INSIGHT_DEFINITIONS", definitions)
+    monkeypatch.setattr("backend.routers.bootstrap.require_service_in_scope", lambda *_: None)
+    monkeypatch.setattr("backend.config.load_config", lambda *_: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda *_: ["ja3", "ip", "asn", "p_type", "timestamp"])
+    monkeypatch.setattr("backend.config.is_edge_only", lambda *_: False)
+    result = insight_availability(MagicMock(), {"name": "test"})
+    residential = next(item for item in result["insights"] if item["id"] == "residential_fingerprint_dispersion")
+    assert residential["available"] is True
+    with pytest.raises(AssertionError, match="residential_fingerprint_dispersion.*ja4"):
+        test_backend_detector_requirements_are_declared_in_availability_catalog()
+
+
+@pytest.mark.no_postgres
+def test_single_alternative_still_guarantees_the_required_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    definitions = [
+        {
+            **item,
+            "required_fields": [field for field in item["required_fields"] if field != "ja4"],
+            "required_any_fields": ["ja4"],
+            "cloud_rollup": {
+                **{key: value for key, value in item["cloud_rollup"].items() if key not in {"exclude_fields", "any"}},
+                "any": [{"field": "ja4", "group": "ins_ip/rfd_ja4"}],
+            },
+        }
+        if item["id"] == "residential_fingerprint_dispersion"
+        else item
+        for item in INSIGHT_DEFINITIONS
+    ]
+    residential_definition = next(item for item in definitions if item["id"] == "residential_fingerprint_dispersion")
+    _insight_summary_contract([residential_definition], {"ja4", "ip", "asn", "p_type", "timestamp"})
+    monkeypatch.setattr(sys.modules[__name__], "INSIGHT_DEFINITIONS", definitions)
+    test_backend_detector_requirements_are_declared_in_availability_catalog()
 
 
 @pytest.mark.no_postgres
