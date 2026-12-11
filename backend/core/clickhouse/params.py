@@ -10,7 +10,7 @@ from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 from uuid import UUID
 
-import orjson
+from pydantic_core import to_json
 
 from backend.core.clickhouse.constants import (
     _DDL_PASSWORD,
@@ -102,7 +102,9 @@ def canonical_bytes(row: tuple) -> bytes:
     for v in row:
         if isinstance(v, float) and not math.isfinite(v):
             raise ValueError("Out of range float values are not JSON compliant")
-    return orjson.dumps(row, option=orjson.OPT_APPEND_NEWLINE)
+        if isinstance(v, int) and not -(2**63) <= v < 2**64:
+            raise ValueError("Integer exceeds 64-bit range")
+    return to_json(row) + b"\n"
 
 
 def digest_rows(rows: Any) -> str:

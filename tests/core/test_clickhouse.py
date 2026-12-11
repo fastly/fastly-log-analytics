@@ -109,6 +109,23 @@ def test_canonical_and_deterministic_identity_and_sqlite_rejection(monkeypatch):
         PgManifest()
 
 
+def test_canonical_bytes_and_identities_are_stable_across_json_backends():
+    # Batch ids and artifact digests are persisted; these bytes must never drift.
+    r = ('src/é \x01"\\', 7, "2026-01-02 03:04:05.000006", None, "2001:db8::1", "/p?q=\U0001f600", -(2**63))
+    assert canonical_bytes(r) == (
+        b'["src/\xc3\xa9\xe2\x80\xa8\\u0001\\"\\\\",7,"2026-01-02 03:04:05.000006",null,'
+        b'"2001:db8::1","/p?q=\xf0\x9f\x98\x80",-9223372036854775808]\n'
+    )
+    assert build_batch_id("svc", "src", "c0ffee") == "6aa0c044a32c65535ae9ce9ab1bcd42c6c7573aefba5dce761d9ebf120b33c28"
+    assert digest_rows((r, r)) == "2888b9092d91e79fbc6c3b8668bfb0d9f854acf0ac6bf1956f7abe86625e6734"
+
+
+@pytest.mark.parametrize("value", [2**64, -(2**63) - 1, float("nan"), float("inf"), "\ud800"])
+def test_canonical_bytes_rejects_values_outside_the_json_contract(value):
+    with pytest.raises((TypeError, ValueError)):
+        canonical_bytes(("src", value))
+
+
 @pytest.mark.parametrize("bad_rows", [(row(),), (row(), row(3))])
 def test_bad_or_conflicting_payload_never_claims_or_inserts(bad_rows):
     dataset, artifact, batch = fixture_manifest()
@@ -420,6 +437,11 @@ def test_insert_rejects_non_allowlisted_tables(clients, table):
         (["country", "country"], [("US", "US")]),
         (["country"], [("US", 1)]),
         (["conn_requests"], [(float("nan"),)]),
+        (["conn_requests"], [(2**64,)]),
+        (["conn_requests"], [(-(2**63) - 1,)]),
+        (["country"], [("\ud800",)]),
+        (["country"], [({1},)]),
+        (["country"], [(b"US",)]),
     ],
 )
 def test_invalid_insert_never_reaches_transport(clients, columns, rows):
