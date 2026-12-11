@@ -712,6 +712,90 @@ async def test_cached_sampler_ttl_single_flight_and_errors(monkeypatch):
     assert (await sampler.sample_system_metrics_cached("svc")) == {"health_snapshot": {"ok": True}} and len(calls) == 2
 
 
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_reset_metrics_cache")
+def test_sample_system_metrics_runs_io_samplers_concurrently_and_isolates_errors(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(4, timeout=2.0)
+
+    def _snap():
+        barrier.wait()
+        return {"ok": True}
+
+    def _slow(_sid):
+        barrier.wait()
+        return {"count": 1}
+
+    def _acct(_sid):
+        barrier.wait()
+        return {"buckets": []}
+
+    def _meta(_sid):
+        barrier.wait()
+        return {"tables": {}}
+
+    monkeypatch.setattr(sampler, "_sample_health_snapshot", _snap)
+    monkeypatch.setattr(sampler, "_sample_slow_queries_count", _slow)
+    monkeypatch.setattr(sampler, "_sample_log_accounting", _acct)
+    monkeypatch.setattr(sampler, "_sample_metadata_storage", _meta)
+    monkeypatch.setattr(sampler, "_sample_queries_summary", lambda: {"active_total": 0})
+    monkeypatch.setattr(sampler, "_sample_system_jobs", lambda: {"jobs": []})
+
+    out = sampler.sample_system_metrics("svc-par")
+    assert out["health_snapshot"] == {"ok": True}
+    assert out["slow_queries_count"] == {"count": 1}
+    assert out["log_accounting"] == {"buckets": []}
+    assert out["metadata_storage"] == {"tables": {}}
+
+    def _boom(_sid):
+        raise RuntimeError("metadata down")
+
+    monkeypatch.setattr(sampler, "_sample_health_snapshot", lambda: {"ok": True})
+    monkeypatch.setattr(sampler, "_sample_slow_queries_count", lambda _sid: {"count": 2})
+    monkeypatch.setattr(sampler, "_sample_log_accounting", lambda _sid: {"buckets": []})
+    monkeypatch.setattr(sampler, "_sample_metadata_storage", _boom)
+
+    isolated = sampler.sample_system_metrics("svc-par")
+    assert isolated["metadata_storage"] is None
+    assert isolated["slow_queries_count"] == {"count": 2}
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_reset_metrics_cache")
+def test_health_snapshot_runs_cron_clickhouse_and_fos_concurrently(monkeypatch):
+    import threading
+
+    from backend import config as svcconfig
+
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    monkeypatch.setattr(svcconfig, "list_service_ids", lambda: ["svc-a", "svc-b"])
+    monkeypatch.setattr(svcconfig, "config_lock_degraded", lambda: False)
+
+    def _fake_cron(out):
+        barrier.wait()
+        out["recent_cron_failures"] = []
+        out["scheduler"] = {"last_run_at": None, "age_s": None, "running_count": 0}
+
+    def _fake_ch(out):
+        barrier.wait()
+        out["clickhouse"] = {"reachable": True}
+        out["high_scale"] = {"disk": None, "topology": None, "clickhouse": {"reachable": True}}
+
+    def _fake_fos():
+        barrier.wait()
+        return {"svc-a": {"reachable": True}}
+
+    monkeypatch.setattr(sampler, "_collect_cron_failures_and_scheduler_liveness", _fake_cron)
+    monkeypatch.setattr(sampler, "_collect_clickhouse_and_high_scale_health", _fake_ch)
+    monkeypatch.setattr(sampler, "_probe_fos_reachability_by_service", _fake_fos)
+
+    snap = sampler.health_snapshot(probe_fos=True)
+    assert snap["clickhouse"] == {"reachable": True}
+    assert snap["fos"] == {"svc-a": {"reachable": True}}
+
+
 def test_bot_sources_and_rdns_endpoints(client):
     fake_sources = [
         {

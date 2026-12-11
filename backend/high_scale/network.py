@@ -747,123 +747,123 @@ def network_health(
                 sample_stride = 1
             stride_sql = _network_time_sample_clause(sample_stride, bucket_seconds=bs, start=start, end=end)
             rtt_prewhere = f"{_BASE_WHERE}{filter_sql}{stride_sql} AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0'"
-            top_asn_ints: list[int] = []
-            raw_speed_rows: list[dict[str, Any]] | None = None
-            if not map_only and not filter_sql and start is not None and end is not None:
-                shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
-                if shared_asns:
-                    top_asn_ints = shared_asns[:top_n]
-                else:
-                    from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
-
-                    hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
-                    agg_fence = visible_publication_fence_sql(
-                        "request_aggregate", client=service.client, service_id=service.service_id
-                    )
-                    if hourly_bounds is not None:
-                        h_start, h_end = hourly_bounds
-                        edge_clause = _hourly_edge_time_clause(start, end, h_start, h_end)
-                        rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-                        union_sql = (
-                            "SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates_1h "
-                            "WHERE service_id={service_id:String} AND dimension='asn' AND value != '' "
-                            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                            f"AND {rollup_fence} GROUP BY asn_s"
-                        )
-                        if edge_clause is not None:
-                            union_sql += (
-                                f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates "
-                                f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' AND {edge_clause} AND {agg_fence} GROUP BY asn_s"
-                            )
-                        top_asn_sql = (
-                            f"SELECT toInt32OrNull(asn_s) AS asn, sum(cnt) AS cnt FROM ({union_sql}) "
-                            f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
-                        )
-                        top_asn_rows = trace.run(
-                            "top_asns",
-                            lambda: service.client.execute(top_asn_sql, {**params, "h_start": h_start, "h_end": h_end}),
-                            source="projection",
-                        )
-                    else:
-                        top_asn_sql = (
-                            f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM request_aggregates "
-                            f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
-                            f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
-                            f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
-                        )
-                        top_asn_rows = trace.run(
-                            "top_asns",
-                            lambda: service.client.execute(top_asn_sql, params),
-                            source="projection",
-                        )
-                    top_asn_ints = [int(r["asn"]) for r in top_asn_rows if r.get("asn") is not None][:top_n]
-            if not map_only and not top_asn_ints:
-                speed_sql = (
-                    f"SELECT {_ASN} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
-                    f"FROM request_facts PREWHERE {rtt_prewhere} AND custom_fields['asn'] != '' "
-                    f"WHERE {_ASN} IS NOT NULL AND {_RTT} > 0 GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
-                )
-                raw_speed_rows = trace.run("speed", lambda: service.client.execute(speed_sql, params), source="fact")
-                asn_totals: dict[int, int] = {}
-                for r in raw_speed_rows:
-                    if r["asn"] is not None:
-                        a_int = int(r["asn"])
-                        asn_totals[a_int] = asn_totals.get(a_int, 0) + int(r["cnt"])
-                top_asn_ints = sorted(asn_totals, key=lambda a: asn_totals[a], reverse=True)[:top_n]
-            asn_str_in = ", ".join(repr(str(a)) for a in top_asn_ints)
-            asn_in_filter = f" AND custom_fields['asn'] IN ({asn_str_in})" if top_asn_ints else " AND 1=0"
             combine_metro_in_map = map_only or map_asn == "all"
-            fast_queries_list: list[tuple[str, str]] = [
-                (
-                    "map",
-                    f"WITH {_RTT} AS _rtt "
-                    f"SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                    f"custom_fields['metro'] AS metro, {bucket_expr} AS bucket_ts, "
-                    "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat, "
-                    "anyIf(custom_fields['lon'], custom_fields['lon'] != '') AS lon, "
-                    f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
-                    f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS reqs "
-                    f"FROM request_facts PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
-                    "WHERE _rtt > 0 "
-                    "GROUP BY country, city, region, metro, bucket_ts ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000",
-                ),
+            map_sql = (
+                f"WITH {_RTT} AS _rtt "
+                f"SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
+                f"custom_fields['metro'] AS metro, {bucket_expr} AS bucket_ts, "
+                "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat, "
+                "anyIf(custom_fields['lon'], custom_fields['lon'] != '') AS lon, "
+                f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
+                f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS reqs "
+                f"FROM request_facts PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
+                "WHERE _rtt > 0 "
+                "GROUP BY country, city, region, metro, bucket_ts ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000"
+            )
+            metro_sql = (
+                f"WITH {_RTT} AS _rtt "
+                f"SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
+                f"custom_fields['metro'] AS metro, "
+                f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
+                f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs "
+                f"FROM request_facts PREWHERE {rtt_prewhere} AND country != '' "
+                "WHERE _rtt > 0 "
+                "GROUP BY country, city, region, metro ORDER BY total_reqs DESC LIMIT 200"
+            )
+
+            def _resolve_top_asns_and_heatmap() -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, str]:
+                local_top_asns: list[int] = []
+                local_speed_rows: list[dict[str, Any]] | None = None
+                if not filter_sql and start is not None and end is not None:
+                    shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
+                    if shared_asns:
+                        local_top_asns = shared_asns[:top_n]
+                    else:
+                        from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
+
+                        hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
+                        agg_fence = visible_publication_fence_sql(
+                            "request_aggregate", client=service.client, service_id=service.service_id
+                        )
+                        if hourly_bounds is not None:
+                            h_start, h_end = hourly_bounds
+                            edge_clause = _hourly_edge_time_clause(start, end, h_start, h_end)
+                            rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
+                            union_sql = (
+                                "SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates_1h "
+                                "WHERE service_id={service_id:String} AND dimension='asn' AND value != '' "
+                                "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+                                f"AND {rollup_fence} GROUP BY asn_s"
+                            )
+                            if edge_clause is not None:
+                                union_sql += (
+                                    f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates "
+                                    f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' AND {edge_clause} AND {agg_fence} GROUP BY asn_s"
+                                )
+                            top_asn_sql = (
+                                f"SELECT toInt32OrNull(asn_s) AS asn, sum(cnt) AS cnt FROM ({union_sql}) "
+                                f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
+                            )
+                            top_asn_rows = trace.run(
+                                "top_asns",
+                                lambda: service.client.execute(
+                                    top_asn_sql, {**params, "h_start": h_start, "h_end": h_end}
+                                ),
+                                source="projection",
+                            )
+                        else:
+                            top_asn_sql = (
+                                f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM request_aggregates "
+                                f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
+                                f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
+                                f"GROUP BY asn HAVING asn IS NOT NULL ORDER BY cnt DESC LIMIT {top_n}"
+                            )
+                            top_asn_rows = trace.run(
+                                "top_asns",
+                                lambda: service.client.execute(top_asn_sql, params),
+                                source="projection",
+                            )
+                        local_top_asns = [int(r["asn"]) for r in top_asn_rows if r.get("asn") is not None][:top_n]
+                if not local_top_asns:
+                    speed_sql = (
+                        f"SELECT {_ASN} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
+                        f"FROM request_facts PREWHERE {rtt_prewhere} AND custom_fields['asn'] != '' "
+                        f"WHERE {_ASN} IS NOT NULL AND {_RTT} > 0 GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
+                    )
+                    local_speed_rows = trace.run(
+                        "speed", lambda: service.client.execute(speed_sql, params), source="fact"
+                    )
+                    asn_totals: dict[int, int] = {}
+                    for r in local_speed_rows:
+                        if r["asn"] is not None:
+                            a_int = int(r["asn"])
+                            asn_totals[a_int] = asn_totals.get(a_int, 0) + int(r["cnt"])
+                    local_top_asns = sorted(asn_totals, key=lambda a: asn_totals[a], reverse=True)[:top_n]
+                asn_str_in = ", ".join(repr(str(a)) for a in local_top_asns)
+                asn_in_filter = f" AND custom_fields['asn'] IN ({asn_str_in})" if local_top_asns else " AND 1=0"
+                h_sql = (
+                    f"WITH {_RTT} AS _rtt, {_RTT_MIN} AS _rtt_min, {_RTT_VAR} AS _rtt_var, {_ELAPSED} AS _elapsed "
+                    f"SELECT grouping(bucket_ts) AS is_whole, {_ASN} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
+                    f"quantileTDigest(0.5)(if(position(custom_fields['cache'], 'HIT') > 0 AND _elapsed > 0, {_RESP_BYTES} * 1000000.0 / _elapsed, NULL)) AS throughput_bps, "
+                    f"avg(_rtt) AS rtt_avg_us, quantilesTDigest(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_quants, "
+                    f"quantileTDigest(0.5)(_rtt_min) AS rtt_baseline_us, "
+                    f"quantileTDigest(0.5)(_rtt - _rtt_min) AS rtt_congestion_us, avg({_PLOSS}) AS avg_ploss, "
+                    f"quantileTDigest(0.5)(_rtt_var) AS rtt_jitter_us, {err_pct_expr}, "
+                    "sumMap(if(custom_fields['c_speed'] != '', [custom_fields['c_speed']], []), "
+                    "if(custom_fields['c_speed'] != '', [toUInt64(1)], [])) AS speed_map "
+                    f"FROM request_facts PREWHERE {rtt_prewhere}{asn_in_filter} "
+                    f"WHERE {'_rtt > 0' if local_top_asns else f'{_ASN} IS NOT NULL AND _rtt > 0'} "
+                    f"GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}"
+                )
+                return service.client.execute(h_sql, params), local_speed_rows, h_sql
+
+            parallel_tasks: list[tuple[str, Callable[[], Any]]] = [
+                ("map", partial(service.client.execute, map_sql, params)),
             ]
             if not map_only:
-                fast_queries_list.insert(
-                    0,
-                    (
-                        "heatmap",
-                        f"WITH {_RTT} AS _rtt, {_RTT_MIN} AS _rtt_min, {_RTT_VAR} AS _rtt_var, {_ELAPSED} AS _elapsed "
-                        f"SELECT grouping(bucket_ts) AS is_whole, {_ASN} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
-                        f"quantileTDigest(0.5)(if(position(custom_fields['cache'], 'HIT') > 0 AND _elapsed > 0, {_RESP_BYTES} * 1000000.0 / _elapsed, NULL)) AS throughput_bps, "
-                        f"avg(_rtt) AS rtt_avg_us, quantilesTDigest(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_quants, "
-                        f"quantileTDigest(0.5)(_rtt_min) AS rtt_baseline_us, "
-                        f"quantileTDigest(0.5)(_rtt - _rtt_min) AS rtt_congestion_us, avg({_PLOSS}) AS avg_ploss, "
-                        f"quantileTDigest(0.5)(_rtt_var) AS rtt_jitter_us, {err_pct_expr}, "
-                        "sumMap(if(custom_fields['c_speed'] != '', [custom_fields['c_speed']], []), "
-                        "if(custom_fields['c_speed'] != '', [toUInt64(1)], [])) AS speed_map "
-                        f"FROM request_facts PREWHERE {rtt_prewhere}{asn_in_filter} "
-                        f"WHERE {'_rtt > 0' if top_asn_ints else f'{_ASN} IS NOT NULL AND _rtt > 0'} "
-                        f"GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}",
-                    ),
-                )
+                parallel_tasks.insert(0, ("heatmap_pipeline", _resolve_top_asns_and_heatmap))
             if not combine_metro_in_map:
-                fast_queries_list.append(
-                    (
-                        "metro",
-                        f"WITH {_RTT} AS _rtt "
-                        f"SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                        f"custom_fields['metro'] AS metro, "
-                        f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
-                        f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs "
-                        f"FROM request_facts PREWHERE {rtt_prewhere} AND country != '' "
-                        "WHERE _rtt > 0 "
-                        "GROUP BY country, city, region, metro ORDER BY total_reqs DESC LIMIT 200",
-                    )
-                )
-            parallel_tasks: list[tuple[str, Callable[[], Any]]] = [
-                (name, partial(service.client.execute, sql, params)) for name, sql in fast_queries_list
-            ]
+                parallel_tasks.append(("metro", partial(service.client.execute, metro_sql, params)))
             if not map_only and _want_shielding(sections):
                 parallel_tasks.append(
                     (
@@ -874,21 +874,31 @@ def network_health(
             q_results = trace.run_parallel(
                 parallel_tasks,
                 source="fact",
-                max_workers=2,
+                max_workers=len(parallel_tasks),
                 thread_name_prefix="hs-net-health",
             )
+            raw_speed_rows: list[dict[str, Any]] | None = None
+            heatmap_sql = ""
+            if not map_only:
+                raw_heatmap_rows, raw_speed_rows, heatmap_sql = q_results["heatmap_pipeline"]
+                q_results["heatmap"] = raw_heatmap_rows
             if sample_stride > 1 and not q_results.get("heatmap") and not q_results.get("map"):
+                fallback_specs: list[tuple[str, str]] = [("map", map_sql)]
+                if not map_only and heatmap_sql:
+                    fallback_specs.insert(0, ("heatmap", heatmap_sql))
+                if not combine_metro_in_map:
+                    fallback_specs.append(("metro", metro_sql))
                 fallback_tasks = [
                     (f"{name}_fallback", partial(service.client.execute, sql.replace(stride_sql, ""), params))
-                    for name, sql in fast_queries_list
+                    for name, sql in fallback_specs
                 ]
                 fb_res = trace.run_parallel(
                     fallback_tasks,
                     source="fact",
-                    max_workers=2,
+                    max_workers=len(fallback_tasks),
                     thread_name_prefix="hs-net-health-fb",
                 )
-                for name, _ in fast_queries_list:
+                for name, _ in fallback_specs:
                     q_results[name] = fb_res.get(f"{name}_fallback", [])
                 sample_stride = 1
             shielding = q_results.get("shielding_analysis") if (not map_only and _want_shielding(sections)) else None
@@ -1122,7 +1132,7 @@ def network_health(
             q_results = trace.run_parallel(
                 parallel_tasks,
                 source="fact",
-                max_workers=2,
+                max_workers=len(parallel_tasks),
                 thread_name_prefix="hs-net-health",
             )
             shielding = q_results.get("shielding_analysis") if _want_shielding(sections) else None
@@ -1694,7 +1704,7 @@ def network_quality(
                 q_res: dict[str, list[dict[str, Any]]] = trace.run_parallel(
                     q_tasks,
                     source="fact",
-                    max_workers=2,
+                    max_workers=len(q_tasks),
                     thread_name_prefix="hs-net-quality",
                 )
                 by_country, by_asn, by_region, by_pop, scatter_rows = (

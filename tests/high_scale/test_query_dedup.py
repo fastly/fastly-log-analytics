@@ -177,3 +177,132 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
     assert not any("FROM request_aggregates" in sql for sql, _ in client.calls)
     heatmap_sql = next(sql for sql, _ in client.calls if "AS throughput_bps" in sql)
     assert "'7922'" in heatmap_sql
+
+
+def test_network_health_runs_map_and_shielding_without_blocking_on_top_asn_fut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from concurrent.futures import Future
+
+    from backend.models.analytics import NetworkHealthRequest
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_network._network_memo.cache.clear()
+    hs_network._network_model_cache.clear()
+    hs_network._network_json_cache.clear()
+
+    end = datetime(2026, 11, 26, 6, 0, tzinfo=UTC)
+    start = end - timedelta(hours=6)
+
+    map_and_shield_started = threading.Barrier(2, timeout=2.0)
+    top_asn_fut: Future[list[int] | None] = Future()
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS lat" in sql and "AS rtt_quants" in sql:
+            map_and_shield_started.wait()
+            top_asn_fut.set_result([7922])
+            return [
+                {
+                    "country": "US",
+                    "city": "San Jose",
+                    "region": "CA",
+                    "metro": "807",
+                    "bucket_ts": int(start.timestamp()),
+                    "lat": "37.33",
+                    "lon": "-121.89",
+                    "rtt_quants": [10000.0, 20000.0],
+                    "avg_ploss": 0.0,
+                    "error_pct": 0.0,
+                    "reqs": 10,
+                }
+            ]
+        if "SELECT count() AS n" in sql:
+            map_and_shield_started.wait()
+            return [{"n": 0}]
+        if "AS throughput_bps" in sql:
+            assert top_asn_fut.done()
+            return []
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-net-health-nonblock",
+        client=client,
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
+        request_watermark=lambda: end,
+    )
+    resp = hs_network.network_health(
+        svc,
+        NetworkHealthRequest(bucket_seconds=300, top_n=10),
+        start.isoformat(),
+        end.isoformat(),
+        top_asn_fut=top_asn_fut,
+    )
+    assert resp.available is True
+    assert any("AS throughput_bps" in sql and "'7922'" in sql for sql, _ in client.calls)
+
+    # Error propagation from worker thread
+    hs_network._network_memo.cache.clear()
+    hs_network._network_model_cache.clear()
+    hs_network._network_json_cache.clear()
+    bad_fut: Future[list[int] | None] = Future()
+    bad_fut.set_result([7922])
+
+    def _failing_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS throughput_bps" in sql:
+            raise RuntimeError("heatmap boom")
+        return []
+
+    bad_client = _FakeRealCHClient(_failing_handler)
+    bad_svc = HighScaleService(
+        service_id="svc-net-health-fail",
+        client=bad_client,
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
+        request_watermark=lambda: end,
+    )
+    with pytest.raises(RuntimeError, match="heatmap boom"):
+        hs_network.network_health(
+            bad_svc,
+            NetworkHealthRequest(bucket_seconds=300, top_n=10),
+            start.isoformat(),
+            end.isoformat(),
+            top_asn_fut=bad_fut,
+        )
+
+
+def test_network_quality_filtered_runs_all_five_queries_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from backend.models.analytics import NetworkQualityRequest
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_network._network_memo.cache.clear()
+
+    end = datetime(2026, 11, 26, 6, 0, tzinfo=UTC)
+    start = end - timedelta(hours=6)
+    barrier = threading.Barrier(5, timeout=2.0)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        barrier.wait()
+        if "AS cache_state" in sql:
+            return [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 60
+        return [{"label": "13335" if "asn" in sql else "US", "rtt_ms": 10.0, "reqs": 5}]
+
+    client = _FakeRealCHClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-net-q-par5",
+        client=client,
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
+        request_watermark=lambda: end,
+    )
+    resp = hs_network.network_quality(
+        svc,
+        NetworkQualityRequest(filters={"country": {"mode": "include", "values": ["US"]}}),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    assert resp.available is True
+    assert len(client.calls) == 5

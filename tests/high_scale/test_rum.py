@@ -3019,3 +3019,193 @@ def test_parse_rum_line_ignores_non_strict_rum_body():
     }
     vitals, _ = _parse_rum_line(log_data, PARSE_SVC)
     assert [(row["metric_name"], row["metric_value"]) for row in vitals] == [("LCP", 1200.0)]
+
+
+@pytest.mark.no_postgres
+def test_rum_live_events_uses_prewhere_narrows_wide_window_and_parallelizes_backfills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from backend.high_scale import rum as hs_rum
+
+    client = _EnvClient(live_rows=[])
+    rum_live_events(service_for(client), START, END, 25, filters={"os": {"mode": "include", "values": ["Linux"]}})
+    live_sql, _ = client.sql("rum_live_events")
+    assert "FROM rum_vitals_facts PREWHERE " in live_sql
+    assert "FROM rum_error_facts PREWHERE " in live_sql
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    class _RealHttp:
+        _transport = object()
+
+    class _RealCHBase:
+        _http = _RealHttp()
+
+    # 1. Wide >1h window reads newest 1h first and skips full-window scan when >= limit rows returned.
+    class _FastWindowClient(_RealCHBase):
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            p = dict(params or {})
+            self.calls.append((sql, p))
+            if "/* rum_live_events */" in sql:
+                return [
+                    dict.fromkeys(_LIVE_STR_KEYS, "")
+                    | {
+                        "timestamp": datetime(2026, 9, 2, 11, 55, i, tzinfo=UTC),
+                        "pathname": "/home",
+                        "type": "pageview",
+                        "metric_name": "TTFB",
+                        "metric_value": 50.0,
+                        "metric_rating": "good",
+                        "cid": f"c{i}",
+                        "req_id": f"r{i}",
+                    }
+                    for i in range(10)
+                ]
+            return []
+
+    fast_client = _FastWindowClient()
+    fast_svc = service_for(fast_client)
+    fast_res = hs_rum._rum_live_events_compute(
+        fast_svc,
+        datetime(2026, 9, 1, 12, 0, tzinfo=UTC),
+        datetime(2026, 9, 2, 12, 0, tzinfo=UTC),
+        10,
+        [],
+        {},
+    )
+    assert len(fast_res) == 10
+    assert len(fast_client.calls) == 1
+    assert fast_client.calls[0][1]["start_time"] == datetime(2026, 9, 2, 11, 0, tzinfo=UTC)
+
+    # 2. Widens when newest 1h has fewer than limit rows, and runs nav_rid + ttfb_backfill concurrently.
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _ConcurrentBackfillClient(_RealCHBase):
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            p = dict(params or {})
+            self.calls.append((sql, p))
+            if "/* rum_live_events */" in sql:
+                if p["start_time"] == datetime(2026, 9, 2, 11, 0, tzinfo=UTC):
+                    return []
+                return [
+                    dict.fromkeys(_LIVE_STR_KEYS, "")
+                    | {
+                        "timestamp": datetime(2026, 9, 1, 13, 0, 0, tzinfo=UTC),
+                        "pathname": "/a",
+                        "type": "pageview",
+                        "metric_name": "LCP",
+                        "metric_value": 1000.0,
+                        "metric_rating": "good",
+                        "cid": "cid-resolved",
+                        "req_id": "req-known",
+                        "ttfb": None,
+                    },
+                    dict.fromkeys(_LIVE_STR_KEYS, "")
+                    | {
+                        "timestamp": datetime(2026, 9, 1, 13, 0, 1, tzinfo=UTC),
+                        "pathname": "/b",
+                        "type": "pageview",
+                        "metric_name": "CLS",
+                        "metric_value": 0.02,
+                        "metric_rating": "good",
+                        "cid": "cid-unres",
+                        "req_id": "",
+                        "ttfb": None,
+                    },
+                ]
+            if "rum_live_events_nav_rid" in sql:
+                barrier.wait()
+                return []
+            if "rum_live_ttfb_backfill" in sql:
+                barrier.wait()
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 13, 0, 0, tzinfo=UTC),
+                        "cid": "cid-resolved",
+                        "req_id": "req-known",
+                        "metric_value": 42.0,
+                    }
+                ]
+            return []
+
+    bf_client = _ConcurrentBackfillClient()
+    bf_res = hs_rum._rum_live_events_compute(
+        service_for(bf_client),
+        datetime(2026, 9, 1, 12, 0, tzinfo=UTC),
+        datetime(2026, 9, 2, 12, 0, tzinfo=UTC),
+        10,
+        [],
+        {},
+    )
+    assert [e["raw_log"]["ttfb"] for e in bf_res] == [42, None]
+    assert len(bf_client.calls) == 4  # narrow 1h + wide fallback + parallel (nav_rid, ttfb_backfill)
+
+
+@pytest.mark.no_postgres
+def test_hs_rum_waterfall_runs_queries_concurrently_and_propagates_errors() -> None:
+    import threading
+
+    from backend.high_scale import rum as hs_rum
+
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    class _WaterfallClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            barrier.wait()
+            if "rum_waterfall_req" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC),
+                        "rid": "r1",
+                        "trace_id": "t1",
+                        "edge_sid": "s1",
+                        "method": "GET",
+                        "url": "/home",
+                        "status": 200,
+                        "pop": "SJC",
+                        "cache": "HIT",
+                        "elapsed_ms": 50.0,
+                        "ttfb_ms": 10.0,
+                        "origin_ttfb_ms": None,
+                        "origin_ttlb_ms": None,
+                        "client_ip": "198.51.100.1",
+                    }
+                ]
+            if "rum_waterfall_vitals" in sql:
+                return [
+                    {
+                        "timestamp": datetime(2026, 9, 1, 12, 0, 1, tzinfo=UTC),
+                        "req_id": "r1",
+                        "trace_id": "t1",
+                        "edge_sid": "s1",
+                        "pathname": "/home",
+                        "metric_name": "LCP",
+                        "metric_value": 900.0,
+                        "metric_rating": "good",
+                    }
+                ]
+            if "rum_waterfall_errors" in sql:
+                return []
+            return []
+
+    wf = hs_rum.hs_rum_waterfall(service_for(_WaterfallClient()), rid="r1", timestamp="2026-09-01T12:00:00Z")
+    assert wf["found"] is True
+    assert wf["waterfall"]["rid"] == "r1"
+    assert "lcp" in wf["waterfall"]["vitals"]
+
+    class _FailingWaterfallClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "rum_waterfall_vitals" in sql:
+                raise RuntimeError("vitals failed")
+            return []
+
+    with pytest.raises(RuntimeError, match="vitals failed"):
+        hs_rum.hs_rum_waterfall(service_for(_FailingWaterfallClient()), rid="r1", timestamp="2026-09-01T12:00:00Z")

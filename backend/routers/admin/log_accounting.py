@@ -181,7 +181,7 @@ def _clickhouse_row_counts_per_bucket(
                 f"SELECT formatDateTime({trunc_fn}(req_start_time, 'UTC'), '{fmt}') AS bucket, "
                 "count() AS n "
                 "FROM request_facts "
-                "WHERE service_id = {service_id:String} "
+                "PREWHERE service_id = {service_id:String} "
                 f"  AND {fence} "
                 "  AND req_start_time >= {start:DateTime64(3, 'UTC')} "
                 "  AND req_start_time < {end:DateTime64(3, 'UTC')} "

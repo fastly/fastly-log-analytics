@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 def test_log_accounting_caches_are_swr_and_registered():
     from backend.routers.admin import log_accounting as _la
@@ -390,3 +392,26 @@ def test_initialize_service_runs_all_four_prewarms_concurrently():
         lifespan._initialize_service({"service_id": "svc-par"})
 
     assert sorted(passed) == ["log_accounting", "scoring", "sync", "usage_storage"]
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from backend.routers.admin import log_accounting as _la
+
+    _la._CLICKHOUSE_COUNTS_CACHE.clear()
+    captured: list[str] = []
+
+    class _FakeCHClient:
+        def execute(self, sql: str, _params: dict):
+            captured.append(sql)
+            return [{"bucket": "2026-12-11T10", "n": 42}]
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: _FakeCHClient())
+    end = datetime(2026, 12, 11, 11, 0, tzinfo=UTC)
+    start = end - timedelta(hours=2)
+    counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-prewhere"}, start, end, "hour")
+    assert counts == {"2026-12-11T10": 42}
+    assert len(captured) == 1
+    assert "FROM request_facts PREWHERE " in captured[0]

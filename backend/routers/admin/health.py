@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -94,15 +96,40 @@ def reset_metrics_cache() -> None:
     _locks_by_loop.clear()
 
 
+def _run_sampler_with_pg_cleanup(fn: Callable[[], Any]) -> Any:
+    try:
+        return _safe(fn)
+    finally:
+        try:
+            from backend.core.metadata import pg_pool
+
+            pg_pool.release_thread_connection()
+        except Exception:
+            pass
+
+
 def sample_system_metrics(service_id: str | None) -> dict[str, Any]:
     """Snapshot every admin-overview metric for ``service_id``."""
+    io_tasks: tuple[tuple[str, Callable[[], Any]], ...] = (
+        ("health_snapshot", _sample_health_snapshot),
+        ("slow_queries_count", lambda: _sample_slow_queries_count(service_id)),
+        ("log_accounting", lambda: _sample_log_accounting(service_id)),
+        ("metadata_storage", lambda: _sample_metadata_storage(service_id)),
+    )
+    with ThreadPoolExecutor(max_workers=len(io_tasks), thread_name_prefix="admin-sys-metrics") as pool:
+        futs = {
+            key: pool.submit(contextvars.copy_context().run, _run_sampler_with_pg_cleanup, fn) for key, fn in io_tasks
+        }
+        queries_summary = _safe(_sample_queries_summary)
+        system_jobs = _safe(_sample_system_jobs)
+        results = {key: fut.result() for key, fut in futs.items()}
     return {
-        "health_snapshot": _safe(_sample_health_snapshot),
-        "queries_summary": _safe(_sample_queries_summary),
-        "slow_queries_count": _safe(lambda: _sample_slow_queries_count(service_id)),
-        "log_accounting": _safe(lambda: _sample_log_accounting(service_id)),
-        "metadata_storage": _safe(lambda: _sample_metadata_storage(service_id)),
-        "system_jobs": _safe(_sample_system_jobs),
+        "health_snapshot": results["health_snapshot"],
+        "queries_summary": queries_summary,
+        "slow_queries_count": results["slow_queries_count"],
+        "log_accounting": results["log_accounting"],
+        "metadata_storage": results["metadata_storage"],
+        "system_jobs": system_jobs,
     }
 
 
@@ -194,16 +221,56 @@ def health_snapshot(probe_fos: bool = False) -> dict[str, Any]:
     out["memory"] = _collect_linux_memory_stats()
     _collect_disk_mount_usage(out)
     out["in_flight_runs"] = _collect_in_flight_cron_runs()
-    _collect_cron_failures_and_scheduler_liveness(out)
 
     from backend.config import config_lock_degraded
 
     out["config_lock_degraded"] = config_lock_degraded()
     out["observability"] = _collect_observability_mode()
     out["config_backup"] = _collect_config_backup_freshness()
-    if probe_fos:
-        out["fos"] = _probe_fos_reachability_by_service()
-    _collect_clickhouse_and_high_scale_health(out)
+
+    cron_out: dict[str, Any] = {"in_flight_runs": out["in_flight_runs"]}
+    ch_out: dict[str, Any] = {}
+
+    def _run_with_pg_cleanup(fn: Callable[[], Any]) -> Any:
+        try:
+            return fn()
+        finally:
+            try:
+                from backend.core.metadata import pg_pool
+
+                pg_pool.release_thread_connection()
+            except Exception:
+                pass
+
+    n_workers = 3 if probe_fos else 2
+    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="admin-health-snap") as pool:
+        cron_fut = pool.submit(
+            contextvars.copy_context().run,
+            _run_with_pg_cleanup,
+            lambda: _collect_cron_failures_and_scheduler_liveness(cron_out),
+        )
+        ch_fut = pool.submit(
+            contextvars.copy_context().run,
+            _run_with_pg_cleanup,
+            lambda: _collect_clickhouse_and_high_scale_health(ch_out),
+        )
+        fos_fut = (
+            pool.submit(
+                contextvars.copy_context().run,
+                _run_with_pg_cleanup,
+                lambda: _probe_fos_reachability_by_service(),
+            )
+            if probe_fos
+            else None
+        )
+        cron_fut.result()
+        ch_fut.result()
+        if fos_fut is not None:
+            out["fos"] = fos_fut.result()
+
+    cron_out.pop("in_flight_runs", None)
+    out.update(cron_out)
+    out.update(ch_out)
 
     if use_cache:
         _HEALTH_SNAPSHOT_CACHE.set(cache_key, dict(out))
@@ -293,30 +360,51 @@ def _collect_cron_failures_and_scheduler_liveness(out: dict[str, Any]) -> None:
         from backend.core.metadata.usage_log import latest_cron_per_task
 
         failures: list[dict[str, Any]] = []
-        for sid in _svcconfig.list_service_ids():
+        service_ids = list(_svcconfig.list_service_ids())
+
+        def _fetch_cron_for(sid: str) -> tuple[str, dict[str, Any] | None]:
             try:
-                for task, run in latest_cron_per_task(
-                    sid, exclude_error_messages=("Process interrupted by server restart",)
-                ).items():
-                    started_at = run.get("started_at")
-                    if (
-                        isinstance(started_at, str)
-                        and started_at
-                        and (latest_run_ts is None or started_at > latest_run_ts)
-                    ):
-                        latest_run_ts = started_at
-                    if run.get("status") == "error":
-                        failures.append(
-                            {
-                                "service_id": sid,
-                                "task": task,
-                                "status": run.get("status"),
-                                "started_at": started_at,
-                                "error_message": run.get("error_message"),
-                            }
-                        )
+                return sid, latest_cron_per_task(sid, exclude_error_messages=("Process interrupted by server restart",))
             except Exception:
+                return sid, None
+            finally:
+                try:
+                    from backend.core.metadata import pg_pool
+
+                    pg_pool.release_thread_connection()
+                except Exception:
+                    pass
+
+        if len(service_ids) > 1:
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(service_ids)), thread_name_prefix="admin-cron-health"
+            ) as pool:
+                per_service = [
+                    fut.result()
+                    for fut in [
+                        pool.submit(contextvars.copy_context().run, _fetch_cron_for, sid) for sid in service_ids
+                    ]
+                ]
+        else:
+            per_service = [_fetch_cron_for(sid) for sid in service_ids]
+
+        for sid, per_task in per_service:
+            if not per_task:
                 continue
+            for task, run in per_task.items():
+                started_at = run.get("started_at")
+                if isinstance(started_at, str) and started_at and (latest_run_ts is None or started_at > latest_run_ts):
+                    latest_run_ts = started_at
+                if run.get("status") == "error":
+                    failures.append(
+                        {
+                            "service_id": sid,
+                            "task": task,
+                            "status": run.get("status"),
+                            "started_at": started_at,
+                            "error_message": run.get("error_message"),
+                        }
+                    )
         failures.sort(key=lambda f: f.get("started_at") or "", reverse=True)
         out["recent_cron_failures"] = failures[:50]
     except Exception:
@@ -393,15 +481,23 @@ def _probe_fos_reachability_by_service() -> dict[str, Any] | None:
     try:
         from backend import config as _svcconfig
 
-        fos_out: dict[str, Any] = {}
-        for cfg in _svcconfig.list_configs():
+        configs = list(_svcconfig.list_configs())
+
+        def _probe_one(cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             sid = str(cfg.get("service_id") or cfg.get("name") or "")
             try:
                 src = _svcconfig.config_to_source(cfg)
-                fos_out[sid] = _db.fos_reachable(src)
+                return sid, _db.fos_reachable(src)
             except Exception as e:
-                fos_out[sid] = {"reachable": False, "error": redact_error_text(e)[:200]}
-        return fos_out
+                return sid, {"reachable": False, "error": redact_error_text(e)[:200]}
+
+        if len(configs) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(configs)), thread_name_prefix="admin-fos-probe") as pool:
+                return dict(
+                    fut.result()
+                    for fut in [pool.submit(contextvars.copy_context().run, _probe_one, cfg) for cfg in configs]
+                )
+        return dict(_probe_one(cfg) for cfg in configs)
     except Exception:
         return None
 

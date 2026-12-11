@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextvars
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import backend.utils.dir_size as _dir_size_mod
@@ -62,6 +64,50 @@ def get_enriched_services(active_service_id: str | None = None) -> list[dict[str
     configs = svcconfig.list_configs()
     name_map = svcconfig.refresh_all_service_names(configs)
 
+    hs_row_counts: dict[str, int] = {}
+    missing_row_count_sids = [
+        sid
+        for cfg in configs
+        if (sid := cfg.get("service_id", "")) and not svcconfig.get_status(sid).get("local_rows", 0)
+    ]
+    if missing_row_count_sids:
+        try:
+            from backend.high_scale.dashboard import header_metrics as hs_header_metrics
+            from backend.high_scale.ingest_controller import get_high_scale_service_registry
+
+            registry = get_high_scale_service_registry()
+            hs_targets = [(sid, hs) for sid in missing_row_count_sids if (hs := registry.resolve(sid)) is not None]
+
+            def _fetch_hs_rows(sid: str, hs_svc: Any) -> tuple[str, int]:
+                try:
+                    hm = hs_header_metrics(hs_svc)
+                    return sid, int((hm.get("request") or {}).get("total_rows") or 0)
+                except Exception:
+                    return sid, 0
+                finally:
+                    try:
+                        from backend.core.metadata import pg_pool
+
+                        pg_pool.release_thread_connection()
+                    except Exception:
+                        pass
+
+            if len(hs_targets) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(hs_targets)), thread_name_prefix="svc-hm") as pool:
+                    hs_row_counts = dict(
+                        fut.result()
+                        for fut in [
+                            pool.submit(contextvars.copy_context().run, _fetch_hs_rows, sid, hs)
+                            for sid, hs in hs_targets
+                        ]
+                    )
+            elif hs_targets:
+                sid0, hs0 = hs_targets[0]
+                _, cnt0 = _fetch_hs_rows(sid0, hs0)
+                hs_row_counts = {sid0: cnt0}
+        except Exception:
+            pass
+
     result = []
     for cfg in configs:
         sid = cfg.get("service_id", "")
@@ -75,18 +121,7 @@ def get_enriched_services(active_service_id: str | None = None) -> list[dict[str
         prov = cfg.get("provisioning", {})
         cached_status = svcconfig.get_status(sid)
         cron_stats = cached_status.get("cron_stats", {})
-        log_row_count = cached_status.get("local_rows", 0)
-        if not log_row_count:
-            try:
-                from backend.high_scale.dashboard import header_metrics as hs_header_metrics
-                from backend.high_scale.ingest_controller import get_high_scale_service_registry
-
-                hs_service = get_high_scale_service_registry().resolve(sid)
-                if hs_service is not None:
-                    hm = hs_header_metrics(hs_service)
-                    log_row_count = int((hm.get("request") or {}).get("total_rows") or 0)
-            except Exception:
-                pass
+        log_row_count = cached_status.get("local_rows", 0) or hs_row_counts.get(sid, 0)
 
         rum_val = cfg.get("rum")
         rum_dict: dict[str, Any] = rum_val if isinstance(rum_val, dict) else {}

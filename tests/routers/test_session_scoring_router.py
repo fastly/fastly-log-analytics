@@ -2531,3 +2531,226 @@ def test_scoring_health_cache_does_not_leak_l2_enforce_across_roles(monkeypatch)
             "/api/services/svc1/scoring/health", params={"since_hours": 2, "end_time": "2026-12-08T12:00:00Z"}
         )
         assert r_admin2.status_code == 200 and r_admin2.json()["l2_enforce"] == l2_stub
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_health_runs_snapshot_reasons_and_l2_enforce_concurrently(monkeypatch):
+    import threading
+
+    _ss._analytics_cache.clear()
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def _fake_query_logs(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            barrier.wait()
+            return [{"reason": "cookie-missing", "count": 5}]
+        barrier.wait()
+        return [
+            {
+                "total_edge_rows": 100,
+                "scored_rows": 40,
+                "distinct_sids": 10,
+                "avg_score": 30.0,
+                "p50_score": 25.0,
+                "p95_score": 80.0,
+                "max_score": 95,
+                "scorer_errors": 0,
+                "l2_evaluated": 20,
+                "l2_high_count": 2,
+            }
+        ]
+
+    def _fake_l2(_sid: str):
+        barrier.wait()
+        return {"available": True, "enabled": False}
+
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", _fake_l2)
+
+    out = _ss.scoring_health(request=_fake_request(None), service_id="svc-par-health", since_hours=24)
+    assert out["scored_rows"] == 40
+    assert out["top_reasons"] == [{"reason": "cookie-missing", "count": 5}]
+    assert out["l2_enforce"] == {"available": True, "enabled": False}
+
+    _ss._analytics_cache.clear()
+
+    def _failing_reason_query(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            raise RuntimeError("reason query failed")
+        return [
+            {
+                "total_edge_rows": 10,
+                "scored_rows": 5,
+                "distinct_sids": 2,
+                "avg_score": 10.0,
+                "p50_score": 10.0,
+                "p95_score": 10.0,
+                "max_score": 10,
+                "scorer_errors": 0,
+                "l2_evaluated": 0,
+                "l2_high_count": 0,
+            }
+        ]
+
+    monkeypatch.setattr(_sa, "query_logs", _failing_reason_query)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    with pytest.raises(RuntimeError, match="reason query failed"):
+        _ss.scoring_health(request=_fake_request(None), service_id="svc-par-health", since_hours=24)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(monkeypatch):
+    import threading
+
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+    sql_calls: list[str] = []
+    session_event_calls = 0
+    barrier = threading.Barrier(4, timeout=2.0)
+
+    def _fake_query_logs(_sid: str, sql: str, _params=()):
+        nonlocal session_event_calls
+        sql_calls.append(sql)
+        if "GROUPING SETS" in sql:
+            barrier.wait()
+            return [
+                {
+                    "g_dist": 0,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": "75-100",
+                    "compliance": None,
+                    "dist_count": 12,
+                    "comp_count": 0,
+                    "scored_count": 0,
+                    "fail_open_count": 0,
+                    "total_count": 0,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 0,
+                    "g_lat": 1,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": None,
+                    "compliance": "ok",
+                    "dist_count": 0,
+                    "comp_count": 15,
+                    "scored_count": 0,
+                    "fail_open_count": 0,
+                    "total_count": 0,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 0,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": None,
+                    "compliance": None,
+                    "dist_count": 0,
+                    "comp_count": 0,
+                    "scored_count": 12,
+                    "fail_open_count": 1,
+                    "total_count": 20,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "hour": None,
+                    "bucket": None,
+                    "compliance": None,
+                    "total_edge_rows": 20,
+                    "scored_rows": 12,
+                    "distinct_sids": 4,
+                    "avg_score": 55.0,
+                    "p50_score": 50.0,
+                    "p95_score": 90.0,
+                    "max_score": 95,
+                    "scorer_errors": 1,
+                    "l2_evaluated": 10,
+                    "l2_high_count": 2,
+                },
+            ]
+        if "ORDER BY edge_score DESC" in sql:
+            barrier.wait()
+            return [{"timestamp": "2026-12-11 10:00:00", "edge_sid": "s1", "edge_score": 95}]
+        if "ARRAY JOIN" in sql:
+            barrier.wait()
+            return [{"reason": "cookie-missing", "count": 4}]
+        if "WHERE edge_sid IN" in sql:
+            session_event_calls += 1
+            barrier.wait()
+            return [
+                {
+                    "edge_sid": f"{lbl}{i}",
+                    "ts": "2026-12-11 10:00:00",
+                    "url": "/",
+                    "status": 200,
+                    "ip": "198.51.100.1",
+                    "ua": "Mozilla/5.0",
+                    "edge_score": 10 if lbl == "good" else 90,
+                    "edge_cookie_compliance": "ok",
+                    "edge_score_reason": "cookie-missing",
+                }
+                for lbl in ("good", "bad")
+                for i in range(3)
+            ]
+        raise AssertionError(f"Unexpected SQL call: {sql}")
+
+    fake_labels = [{"id": i, "sid": f"good{i}", "label": "good"} for i in range(3)] + [
+        {"id": 10 + i, "sid": f"bad{i}", "label": "bad"} for i in range(3)
+    ]
+
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    monkeypatch.setattr(_sa, "_load_matrix", lambda _sid: {"version": "v-test", "transitions": {}})
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"scoring": {"matrix_version": "v-test"}})
+
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        result = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+
+    assert len(sql_calls) == 4
+    assert session_event_calls == 1
+    assert result["top_flagged"]["rows"][0]["edge_sid"] == "s1"
+    assert result["score_distribution"]["rows"] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
+    assert result["compliance_breakdown"]["rows"] == [{"hour": "2026-12-11 10:00:00", "compliance": "ok", "count": 15}]
+    assert result["latency_timeseries"]["rows"][0]["fail_open_count"] == 1
+    assert result["health"]["scored_rows"] == 12
+    assert result["health"]["top_reasons"] == [{"reason": "cookie-missing", "count": 4}]
+    assert result["evaluation"]["has_min_samples"] is True
+
+    # Individual endpoints must hit the populated analytics cache without issuing extra CH queries.
+    sql_calls.clear()
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        assert _ss.scoring_score_distribution(request=_fake_request(None), service_id="svc-comp", since_hours=24)[
+            "rows"
+        ] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
+        assert (
+            _ss.scoring_health(request=_fake_request(None), service_id="svc-comp", since_hours=24)["scored_rows"] == 12
+        )
+    assert sql_calls == []
+
+    # Worker exception must propagate cleanly.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+
+    def _boom(_sid: str, sql: str, _params=()):
+        if "GROUPING SETS" in sql:
+            raise RuntimeError("composite ch failed")
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _boom)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        with pytest.raises(RuntimeError, match="composite ch failed"):
+            _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)

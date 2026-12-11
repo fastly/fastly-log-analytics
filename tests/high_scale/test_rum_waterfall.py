@@ -18,61 +18,71 @@ def test_hs_rum_waterfall():
     with pytest.raises(ValueError):
         hs_rum_waterfall(mock_service)
 
-    mock_service.client.execute.side_effect = [[], [], []]
+    mock_service.client.execute.side_effect = None
+    mock_service.client.execute.return_value = []
     empty_res = hs_rum_waterfall(mock_service, rid="missing-rid")
     assert empty_res == {"found": False, "waterfall": None}
 
-    mock_service.client.execute.side_effect = [
-        [
-            {
-                "timestamp": "2026-12-01T00:00:00Z",
-                "rid": "123",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "edge_sid": "sid-1",
-                "method": "GET",
-                "url": "/checkout",
-                "host": "example.org",
-                "status": 200,
-                "cache": "MISS",
-                "pop": "IAD",
-                "elapsed_ms": 120.5,
-                "ttfb_ms": 45.2,
-                "origin_ttfb_ms": 30.0,
-                "origin_ttlb_ms": 60.0,
-                "client_ip": "192.0.2.10",
-                "cmcd_bl": "1200",
-                "cmcd_br": None,
-                "cmcd_ot": "v",
-                "cmcd_sf": None,
-            }
-        ],
-        [
-            {
-                "timestamp": "2026-12-01T00:00:01Z",
-                "req_id": "123",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "edge_sid": "sid-1",
-                "pathname": "/checkout",
-                "metric_name": "LCP",
-                "metric_value": 1850.0,
-                "metric_rating": "good",
-                "ttfb": 45.2,
-            }
-        ],
-        [
-            {
-                "timestamp": "2026-12-01T00:00:02Z",
-                "req_id": "123",
-                "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-                "edge_sid": "sid-1",
-                "pathname": "/checkout",
-                "error_message": "TypeError: x is null",
-                "error_file": "/app.js",
-                "error_line": 42,
-                "error_col": 7,
-            }
-        ],
+    req_rows = [
+        {
+            "timestamp": "2026-12-01T00:00:00Z",
+            "rid": "123",
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "edge_sid": "sid-1",
+            "method": "GET",
+            "url": "/checkout",
+            "host": "example.org",
+            "status": 200,
+            "cache": "MISS",
+            "pop": "IAD",
+            "elapsed_ms": 120.5,
+            "ttfb_ms": 45.2,
+            "origin_ttfb_ms": 30.0,
+            "origin_ttlb_ms": 60.0,
+            "client_ip": "192.0.2.10",
+            "cmcd_bl": "1200",
+            "cmcd_br": None,
+            "cmcd_ot": "v",
+            "cmcd_sf": None,
+        }
     ]
+    vital_rows = [
+        {
+            "timestamp": "2026-12-01T00:00:01Z",
+            "req_id": "123",
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "edge_sid": "sid-1",
+            "pathname": "/checkout",
+            "metric_name": "LCP",
+            "metric_value": 1850.0,
+            "metric_rating": "good",
+            "ttfb": 45.2,
+        }
+    ]
+    error_rows = [
+        {
+            "timestamp": "2026-12-01T00:00:02Z",
+            "req_id": "123",
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "edge_sid": "sid-1",
+            "pathname": "/checkout",
+            "error_message": "TypeError: x is null",
+            "error_file": "/app.js",
+            "error_line": 42,
+            "error_col": 7,
+        }
+    ]
+
+    def _route_wf(sql: str, _params=None):
+        if "rum_waterfall_req" in sql:
+            return req_rows
+        if "rum_waterfall_vitals" in sql:
+            return vital_rows
+        if "rum_waterfall_errors" in sql:
+            return error_rows
+        return []
+
+    mock_service.client.execute.side_effect = _route_wf
     res = hs_rum_waterfall(mock_service, rid="123")
     assert res["found"] is True
     wf = res["waterfall"]
@@ -96,7 +106,7 @@ def test_request_log_and_waterfall_use_precise_request_time():
 
     service.client.execute.reset_mock()
     hs_rum_waterfall(service, rid="request-1", timestamp="2026-09-11T20:00:00.078Z")
-    sql, params = service.client.execute.call_args_list[0].args
+    sql, params = next(c.args for c in service.client.execute.call_args_list if "rum_waterfall_req" in c.args[0])
     assert "custom_fields['ts_ms']" in sql
     assert params["scan_start"].microsecond == 0
 
@@ -145,7 +155,7 @@ def test_rum_request_queries_enforce_precise_boundaries_and_order(tmp_path):
         service.client = MagicMock()
         service.client.execute.return_value = []
         hs_rum_waterfall(service, rid="request-1", timestamp="2026-09-11T20:00:00.500Z")
-        query, params = service.client.execute.call_args_list[0].args
+        query, params = next(c.args for c in service.client.execute.call_args_list if "rum_waterfall_req" in c.args[0])
         query = query.replace("{service_id:String}", "'svc-test'").replace("{rid:String}", "'request-1'")
         for name in ("scan_start", "start", "end"):
             query = query.replace(
