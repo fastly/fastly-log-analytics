@@ -30,6 +30,8 @@ vi.mock('@/lib/generated/catalogMeta.generated', async (importOriginal) => {
 
 vi.mock('@/hooks/useBootstrap', () => ({
   useBootstrap: () => ({ data: state.bootstrap }),
+  useEffectiveServiceId: () => (state.bootstrap as { active_service_id?: string | null } | undefined)?.active_service_id ?? null,
+  useNgwafCapability: (bootstrap?: { ngwaf_configured?: boolean }) => bootstrap?.ngwaf_configured ?? null,
   useLogFieldsCatalog: () => ({ data: { fields: state.fields } }),
   useMounted: () => useSyncExternalStore(() => () => {}, () => true, () => false),
 }))

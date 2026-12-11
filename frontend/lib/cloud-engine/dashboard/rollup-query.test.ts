@@ -699,7 +699,7 @@ describe("queryRollup", () => {
           !k.startsWith("ins_lat/") &&
           !k.startsWith("ins_asn/"),
       ),
-    ).toEqual([connectionMixProof]);
+    ).toEqual(["ins_source/!stale_browser:exact_v1", connectionMixProof]);
   });
 
   it("plans around a listed summary whose object is gone, exactly", async () => {
