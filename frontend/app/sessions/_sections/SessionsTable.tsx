@@ -95,8 +95,8 @@ export function SessionsTable({
       cols.push({
         accessorKey: 'median_rtt_ms', header: 'Med. RTT',
         cell: ({ row }) => {
-          const val = row.getValue('median_rtt_ms') as number
-          return val ? `${val.toFixed(1)}ms` : '—'
+          const val = row.getValue('median_rtt_ms') as number | null | undefined
+          return val != null ? `${val.toFixed(1)}ms` : '—'
         },
       })
     }

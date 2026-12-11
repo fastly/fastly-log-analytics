@@ -239,6 +239,54 @@ describe('null/undefined vs 0 metric rendering', () => {
     expect(screen.getByText('0 / 0')).toBeTruthy()
   })
 
+  it('3b. SessionsTable renders — for null/undefined median_rtt_ms and preserves 0.0ms', () => {
+    const baseData = {
+      total: 1,
+      has_rtt: true,
+      sessions: [
+        {
+          ip: '10.0.0.1',
+          country: 'US',
+          session_start: '2026-01-01T00:00:00Z',
+          req_count: 10,
+          flagged: false,
+          median_rtt_ms: null,
+        },
+      ],
+    }
+    const { rerender } = render(
+      <SessionsTable
+        data={baseData as never}
+        activeServiceId="svc-1"
+        isLoadingInitial={false}
+        isFetching={false}
+        labelBySid={new Map()}
+        idBySid={new Map()}
+        onFlagged={vi.fn()}
+        onRowClick={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText('0.0ms')).toBeNull()
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(1)
+
+    rerender(
+      <SessionsTable
+        data={{
+          ...baseData,
+          sessions: [{ ...baseData.sessions[0], median_rtt_ms: 0 }],
+        } as never}
+        activeServiceId="svc-1"
+        isLoadingInitial={false}
+        isFetching={false}
+        labelBySid={new Map()}
+        idBySid={new Map()}
+        onFlagged={vi.fn()}
+        onRowClick={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('0.0ms')).toBeTruthy()
+  })
+
   it('4. ProxyWatchdogStatCards renders — for null/undefined and preserves 0', () => {
     const { rerender } = render(
       <ProxyWatchdogStatCards
