@@ -901,6 +901,8 @@ def sync_catalog_and_templates(
         ):
             if opt_key in raw_field:
                 item[opt_key] = raw_field[opt_key]
+        if raw_field.get("edge_capture") is not None:
+            item["edge_capture_key"] = raw_field["edge_capture"][0]
         item["vcl"] = raw_field["vcl"]
         item["vcl_format"] = raw_field["vcl_format"]
         item["duckdb_type"] = raw_field["sql_type"]

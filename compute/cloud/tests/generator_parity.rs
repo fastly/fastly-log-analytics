@@ -5,6 +5,17 @@ fn fixtures() -> Value {
     serde_json::from_str(include_str!("generator_fixtures.json")).unwrap()
 }
 
+#[test]
+fn catalog_exports_edge_capture_key_for_aliased_fields() {
+    let field = catalog::data()["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["id"] == "server_region")
+        .unwrap();
+    assert_eq!(field["edge_capture_key"], "srv_region");
+}
+
 fn endpoint_from_template(template: &Value, format: &Value) -> Value {
     let mut ep = template.as_object().unwrap().clone();
     ep.insert("format".into(), format.clone());

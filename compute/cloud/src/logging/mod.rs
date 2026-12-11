@@ -493,24 +493,36 @@ fn optional_limit(value: &Value) -> Result<Option<i64>, String> {
     number(value, 0).map(Some)
 }
 
+fn bounded_edge_header_vcl(field: &Value, header: &str, limit: i64) -> String {
+    let id = text(field, "id", "");
+    let key = text(field, "edge_capture_key", id);
+    format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{key} != \"\", req.http.x-fos-edge-data:{key}, req.http.{header}), 0, {}))}}V\"", limit / 6)
+}
+
 pub fn generate_log_format(config: &Value) -> Result<String, String> {
+    let fields = catalog::data()["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    generate_log_format_for_fields(config, fields)
+}
+
+fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<String, String> {
     if config["wire_format"].as_str() == Some("array") {
-        return generate_compact_log_format(config);
+        return generate_compact_log_format_for_fields(config, false, fields);
     }
     let enabled = catalog::resolve_enabled_fields(config);
     let custom = custom_fields(config);
     let mut budget = catalog::LOG_LINE_MAX_BYTES - (2 + (enabled.len() + custom.len()) as i64 * 5);
-    for field in catalog::data()["fields"].as_array().into_iter().flatten() {
+    for field in fields {
         let id = text(field, "id", "");
         if enabled.contains(id) && field["default_limit"].is_null() {
             budget -= field["typical_bytes"].as_i64().unwrap_or(0);
         }
     }
     let mut parts = Vec::new();
-    let mut ordered_logged: Vec<(usize, &Value)> = catalog::data()["fields"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut ordered_logged: Vec<(usize, &Value)> = fields
+        .iter()
         .enumerate()
         .filter(|(_, field)| catalog::logged_vcl(field).is_some())
         .collect();
@@ -577,7 +589,7 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
                 .min(budget)
                 .max(0);
             budget -= limit;
-            vcl = format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{id} != \"\", req.http.x-fos-edge-data:{id}, req.http.{header}), 0, {}))}}V\"", limit / 6);
+            vcl = bounded_edge_header_vcl(field, header, limit);
         }
         parts.push(vcl);
     }
@@ -667,11 +679,19 @@ fn generate_compact_log_format_with_capture(
     config: &Value,
     known_unsampled_condition: bool,
 ) -> Result<String, String> {
-    let enabled = catalog::resolve_enabled_fields(config);
     let fields = catalog::data()["fields"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    generate_compact_log_format_for_fields(config, known_unsampled_condition, fields)
+}
+
+fn generate_compact_log_format_for_fields(
+    config: &Value,
+    known_unsampled_condition: bool,
+    fields: &[Value],
+) -> Result<String, String> {
+    let enabled = catalog::resolve_enabled_fields(config);
     if !catalog::source_marker_wire_slots_available(fields) {
         return Err("catalog wire slot collides with reserved source metadata bits".into());
     }
@@ -788,7 +808,7 @@ fn generate_compact_log_format_with_capture(
             if limit / 6 == 0 {
                 captured.remove(id);
             }
-            vcl = format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{id} != \"\", req.http.x-fos-edge-data:{id}, req.http.{header}), 0, {}))}}V\"", limit / 6);
+            vcl = bounded_edge_header_vcl(field, header, limit);
         }
         let prefix = format!("\"{id}\":");
         let expr = vcl.strip_prefix(&prefix).unwrap_or(&vcl).to_owned();
@@ -957,6 +977,19 @@ fn capture_statements(
     config: &Value,
     resolved: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
+    let fields = catalog::data()["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    capture_statements_for_fields(config, resolved, fields, &templates()["edge_mapping"])
+}
+
+fn capture_statements_for_fields(
+    config: &Value,
+    resolved: &std::collections::BTreeSet<String>,
+    fields: &[Value],
+    edge_mapping: &Value,
+) -> Result<Vec<String>, String> {
     let mut lines = vec![
         "if (req.http.Fastly-Client-IP) {".into(),
         "  set req.http.x-fos-edge-data:ip = req.http.Fastly-Client-IP;".into(),
@@ -968,20 +1001,18 @@ fn capture_statements(
         if key == "ip" {
             continue;
         }
-        if let Some(expression) = templates()["edge_mapping"][&key].as_str() {
-            let field_meta = catalog::data()["fields"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|f| f["id"].as_str() == Some(key.as_str())));
-            let expression = if field_meta
-                .and_then(|f| f["edge_http_header"].as_str())
-                .is_some()
-            {
-                let default_lim = field_meta
+        if let Some(expression) = edge_mapping[&key].as_str() {
+            let field = fields
+                .iter()
+                .find(|f| text(f, "edge_capture_key", text(f, "id", "")) == key);
+            let expression = if field.and_then(|f| f["edge_http_header"].as_str()).is_some() {
+                let default_lim = field
                     .and_then(|f| f["default_limit"].as_i64())
                     .unwrap_or(1000);
+                let field_id = field.map(|f| text(f, "id", &key)).unwrap_or(&key);
                 format!(
                     "substr({expression}, 0, {})",
-                    number(&config["field_limits"][&key], default_lim)?
+                    number(&config["field_limits"][field_id], default_lim)?
                 )
             } else {
                 expression.to_owned()
@@ -1720,4 +1751,57 @@ pub fn uncaptured_fields(state: &Value, existing_vcl: &[&str]) -> Result<Vec<Str
         })
         .map(|(name, _)| name)
         .collect())
+}
+
+#[cfg(test)]
+mod edge_capture_tests {
+    use super::*;
+
+    fn aliased_bounded_fields() -> Vec<Value> {
+        let mut fields = catalog::data()["fields"].as_array().unwrap().clone();
+        let field = fields
+            .iter_mut()
+            .find(|field| field["id"] == "server_region")
+            .unwrap();
+        field["edge_http_header"] = json!("X-Region");
+        field["default_limit"] = json!(60);
+        fields
+    }
+
+    #[test]
+    fn both_wire_formats_read_the_declared_capture_alias() {
+        let fields = aliased_bounded_fields();
+        for wire_format in ["object", "array"] {
+            let config = json!({
+                "groups": [],
+                "field_overrides": {"server_region": true},
+                "field_limits": {"server_region": 18},
+                "wire_format": wire_format,
+            });
+            let format = generate_log_format_for_fields(&config, &fields).unwrap();
+            assert!(format.contains("req.http.x-fos-edge-data:srv_region"));
+            assert!(!format.contains("req.http.x-fos-edge-data:server_region"));
+            assert!(format.contains("req.http.X-Region), 0, 3)"));
+            assert!(format.len() <= catalog::LOG_FORMAT_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn capture_limit_lookup_uses_the_declared_capture_alias() {
+        let fields = aliased_bounded_fields();
+        let config = json!({
+            "groups": [],
+            "field_overrides": {"server_region": true},
+            "field_limits": {"server_region": 18},
+        });
+        let resolved = catalog::resolve_enabled_fields(&config);
+        let mut edge_mapping = templates()["edge_mapping"].clone();
+        edge_mapping["srv_region"] = json!("req.http.X-Region");
+        let statements =
+            capture_statements_for_fields(&config, &resolved, &fields, &edge_mapping).unwrap();
+        assert!(statements.contains(
+            &"set req.http.x-fos-edge-data:srv_region = substr(req.http.X-Region, 0, 18);"
+                .to_owned()
+        ));
+    }
 }
