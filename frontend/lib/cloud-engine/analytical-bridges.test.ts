@@ -24,6 +24,38 @@ async function seedCacheCollapse(marker: string, currentCache: "MISS" | "PASS" =
 }
 
 describe("Cloud analytical wire bridges", () => {
+  it("includes the most recent misses across the cache-detail lookback", async () => {
+    const endMs = Date.parse(end);
+    const marker = fixtureSourceMarker(["timestamp", "url", "cache", "ip", "status"], { completeProbability: true });
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, cache, ip, status, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 50 * 3600000}), ${endMs - 50 * 3600000}, '/hot', 'MISS', '192.0.2.1', 503, '${marker}'),
+             (epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000}, '/hot', 'MISS', '192.0.2.2', 502, '${marker}'),
+             (epoch_ms(${endMs - 1800000}), ${endMs - 1800000}, '/hot', 'MISS', '192.0.2.3', 501, '${marker}'),
+             (epoch_ms(${endMs - 1000000}), ${endMs - 1000000}, '/other', 'MISS', '192.0.2.4', 500, '${marker}')`);
+    const body = { url: "/hot", window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
+    const detail = await queryCloudCacheCollapse(body, { signal, maskIps: true });
+    expect(detail.recent_misses.map(({ status, ip }) => ({ status, ip }))).toEqual([
+      { status: 501, ip: "192.0.2.xxx" },
+      { status: 502, ip: "192.0.2.xxx" },
+    ]);
+  });
+
+  it("limits the combined lookback to the 50 newest misses", async () => {
+    const endMs = Date.parse(end);
+    const baselineMs = endMs - 26 * 3600000;
+    const marker = fixtureSourceMarker(["timestamp", "url", "cache", "status"], { completeProbability: true });
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, cache, status, _fla_source_fields_v1)
+      SELECT epoch_ms(${baselineMs} + range * 1000), ${baselineMs} + range * 1000, '/hot', 'MISS', 200 + range, '${marker}'
+      FROM range(60)`);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, cache, status, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 1800000}), ${endMs - 1800000}, '/hot', 'MISS', 501, '${marker}')`);
+    const body = { url: "/hot", window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
+    const detail = await queryCloudCacheCollapse(body, { signal, maskIps: false });
+    expect(detail.recent_misses.map(({ status }) => status)).toEqual([
+      501, ...Array.from({ length: 49 }, (_, i) => 259 - i),
+    ]);
+  });
+
   it.each([
     ["PASS", false],
     ["MISS", true],

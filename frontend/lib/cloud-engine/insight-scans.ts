@@ -781,7 +781,7 @@ export async function queryCloudCacheCollapse(
       COUNT(*) FILTER (WHERE starts_with(cache, 'MISS')) AS misses
       FROM requests WHERE ${where} GROUP BY 1 ORDER BY 1`, [], options.signal),
     engine.executeSql(`SELECT timestamp::VARCHAR AS timestamp, cache, pop, ip, status FROM requests
-      WHERE ${where} AND ts_ms >= ${windowStart} AND starts_with(cache, 'MISS')
+      WHERE ${where} AND starts_with(cache, 'MISS')
       ORDER BY ts_ms DESC LIMIT 50`, [], options.signal),
   ]);
   type Context = NonNullable<Parameters<typeof handleCacheCollapseDetail>[1]>;
