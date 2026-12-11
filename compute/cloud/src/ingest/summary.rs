@@ -2208,6 +2208,44 @@ const NOT_HUMAN: [&str; 9] = [
     "headless",
 ];
 
+fn is_crawler_ua(ua: &str) -> bool {
+    const TOKENS: [&str; 19] = [
+        "bot",
+        "crawler",
+        "spider",
+        "slurp",
+        "archiver",
+        "scraper",
+        "externalagent",
+        "extended",
+        "other",
+        "preview",
+        "headless",
+        "go-http-client",
+        "curl",
+        "wget",
+        "scrapy",
+        "aiohttp",
+        "httpx",
+        "okhttp",
+        "axios",
+    ];
+    if TOKENS.iter().any(|t| contains_ci(ua, t)) {
+        return true;
+    }
+    let ua_l = lower(ua);
+    let mut rest = ua_l.as_bytes();
+    while let Some(pos) = rest.windows(7).position(|w| w == b"python-") {
+        if rest.get(pos + 7).is_some_and(|&c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+        }) {
+            return true;
+        }
+        rest = &rest[pos + 7..];
+    }
+    false
+}
+
 /// `regexp_extract(ua_l, '([a-z0-9]+)-(?:user|externalfetcher)', 1)`: the first run of
 /// `[a-z0-9]` followed by `-user` or `-externalfetcher`, else ''.
 fn agent_stem(ua_l: &str) -> &str {
@@ -3459,6 +3497,33 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
         ]);
     }
     drop(kept);
+
+    let crawler_uas: FastMap<Cow<str>, (i64, i64)> = uas
+        .iter()
+        .filter(|(ua, _)| is_crawler_ua(ua))
+        .map(|(ua, t)| (ua.clone(), (t.requests, t.bytes)))
+        .collect();
+    let (kept_crawlers, total_crawlers, truncated_crawlers) =
+        top_untimed(crawler_uas, |&(reqs, _)| reqs, DIM_K);
+    push_total(
+        out,
+        bucket,
+        "crawler_ua",
+        "ua",
+        total_crawlers,
+        truncated_crawlers,
+    );
+    for (ua, (requests, bytes)) in &kept_crawlers {
+        out.push(&[
+            (C::Bundle, V::S("crawler_ua")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ua")),
+            (C::Value, V::S(ua)),
+            (C::Requests, V::I(*requests)),
+            (C::RespBytesSum, V::I(*bytes)),
+        ]);
+    }
+    drop(kept_crawlers);
 
     let total = uas.values().map(|t| t.requests).sum();
     let (kept, _, truncated) = top_untimed(uas, |t| t.bytes, DIM_K);
@@ -4936,6 +5001,100 @@ mod map_metro_tests {
         ba.merge(&a);
         assert_eq!(ab.to_bytes(), ba.to_bytes());
         assert_eq!(SpaceSaving::from_bytes(&ab.to_bytes()), Some(ab));
+    }
+
+    #[test]
+    fn crawler_ua_emits_byte_bearing_rows_and_dim_totals_presence_row() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "ua": "GPTBot/1.0",
+                "resp_bytes": 1200
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "ua": "GPTBot/1.0",
+                "resp_bytes": 800
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:03Z",
+                "ua": "python-requests/2.31",
+                "resp_bytes": 500
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:04Z",
+                "ua": "Mozilla/5.0 Chrome/120.0",
+                "resp_bytes": 5000
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut crawler_rows = BTreeMap::new();
+        let mut dim_total = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let bytes = col::<Int64Array>(&rb, "resp_bytes_sum").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "crawler_ua" && f.value(i) == "ua" {
+                    crawler_rows.insert(v.value(i).to_owned(), (reqs.value(i), bytes.value(i)));
+                } else if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                    dim_total = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(dim_total, Some(3));
+        assert_eq!(crawler_rows.get("GPTBot/1.0"), Some(&(2, 2000)));
+        assert_eq!(crawler_rows.get("python-requests/2.31"), Some(&(1, 500)));
+        assert!(!crawler_rows.contains_key("Mozilla/5.0 Chrome/120.0"));
+
+        // Empty crawler traffic still emits dim_totals presence row with requests = 0.
+        let human_only = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:05Z",
+            "ua": "Mozilla/5.0 Chrome/120.0",
+            "resp_bytes": 100
+        })
+        .to_string();
+        let gz_h = zstd::stream::encode_all(human_only.as_bytes(), 1).unwrap();
+        let conv_h = convert::convert_object_capped(&gz_h, 300, start, u64::MAX, &schema).unwrap();
+        let batch_h = conv_h.windows.into_values().next().unwrap();
+        let pq_h = write_summary(&[&batch_h], start).unwrap();
+        let reader_h = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(pq_h))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut saw_presence = None;
+        for rb in reader_h {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                    saw_presence = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(saw_presence, Some(0));
     }
 }
 

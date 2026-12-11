@@ -302,6 +302,7 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
     "ins_lat/metro_dr",
     "ins_lat/asn_metro",
     "ins_asn/c_type_mix",
+    "crawler_ua/ua",
   ]),
 };
 
@@ -309,10 +310,10 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
-    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
+    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "crawler_ua",
   ],
   columns: [
-    "count", "requests", "errors",
+    "count", "requests", "errors", "resp_bytes_sum",
     "status_5xx", "hit_requests", "miss_requests", "pass_requests",
     "ost_5xx_count", "ost_total_count",
     "elapsed_sum", "elapsed_count", "elapsed_hist", "overhead_hist",
@@ -320,8 +321,9 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   ],
   only: {
     count: ["all_fields", "ins_ip", "ins_asn"],
-    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes"],
+    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
     errors: ["dims", "ins_ip"],
+    resp_bytes_sum: ["dims", "crawler_ua"],
     status_5xx: ["ins_url"],
     hit_requests: ["ins_url"],
     miss_requests: ["ins_url"],
@@ -350,10 +352,10 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
 export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
-    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes",
+    "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "crawler_ua",
   ],
   columns: [
-    "count", "requests", "errors",
+    "count", "requests", "errors", "resp_bytes_sum",
     "status_5xx", "hit_requests", "miss_requests", "pass_requests",
     "ost_5xx_count", "ost_total_count",
     "elapsed_sum", "elapsed_count", "elapsed_hist", "overhead_hist",
@@ -361,8 +363,9 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   ],
   only: {
     count: ["all_fields", "ins_ip", "ins_asn"],
-    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes"],
+    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
     errors: ["dims", "ins_ip"],
+    resp_bytes_sum: ["dims", "crawler_ua"],
     status_5xx: ["ins_url"],
     hit_requests: ["ins_url"],
     miss_requests: ["ins_url"],
@@ -396,6 +399,21 @@ function sumTotalRequests(rollup: Rollup): number {
     let total = 0;
     for (const agg of rollup.series.get("overall")?.get("")?.values() ?? []) total += agg.requests;
     return total;
+  }
+  return 0;
+}
+
+function sumTotalBytes(rollup: Rollup): number {
+  const protos = rollup.dims.get("proto");
+  if (protos?.size) {
+    let total = 0;
+    for (const agg of protos.values()) {
+      if (Number.isFinite(agg.respBytes)) total += agg.respBytes;
+    }
+    return total;
+  }
+  if (rollup.overview && Number.isFinite(rollup.overview.totalBandwidth)) {
+    return rollup.overview.totalBandwidth;
   }
   return 0;
 }
@@ -702,6 +720,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
   const insLatPop = rollup.groups?.get("ins_lat")?.get("pop");
   const insAsn = rollup.groups?.get("ins_asn")?.get("asn");
   const shieldRoutes = rollup.groups?.get("shield_routes")?.get("route");
+  const crawlerUa = rollup.groups?.get("crawler_ua")?.get("ua");
   const groups = new Map<string, Map<string, Map<string, RollupAgg>>>();
   if (insUrl) {
     groups.set("ins_url", new Map([["url", new Map([...insUrl].map(([k, a]) => [k, {
@@ -802,6 +821,13 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       }];
     }))]]));
   }
+  if (crawlerUa) {
+    groups.set("crawler_ua", new Map([["ua", new Map([...crawlerUa].map(([k, a]) => [k, {
+      ...emptyAgg(),
+      requests: a.requests,
+      respBytes: a.respBytes,
+    }]))]]));
+  }
   const fieldIpSketchBytes = new Map<string, Map<string, Uint8Array>>();
   for (const field of IP_SKETCH_FIELDS) {
     const src = rollup.fieldIpSketches?.get(field);
@@ -817,6 +843,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       "ins_lat/city", "ins_lat/pop", "ins_lat/metro_dr", "ins_lat/asn_metro",
       "ins_asn/asn", "ins_asn/c_type_mix",
       "shield_routes/route",
+      "crawler_ua/ua",
       ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
     ].filter((key) => rollup.present?.has(key)),
   ]);
@@ -1125,20 +1152,37 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   });
 
   const hasRefStem = Boolean(rollup.present?.has(`all_fields_ip/${REF_STEM}`));
+  const hasBaselineCrawlerBytes = Boolean(rollup.present?.has("crawler_ua/ua"));
   const crawlerDisparity = (() => {
     if (!rows.crawlerDisparity || !hasRefStem) return rows.crawlerDisparity;
     const BOT_STEM_STRIP_RE = /(-searchbot|-assistbot|-externalagent|-externalfetcher|-extended|-user|searchbot|assistbot|externalagent|externalfetcher|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$/;
     const UA_DOM_RE = /http[s]*:\/\/(?:www\.)*([^/.:;\s)]+)/;
+    const bCrawlerUa = hasBaselineCrawlerBytes ? rollupGroup(rollup, "crawler_ua", "ua") : null;
     const bUa = fields("ua");
     const bRefSketches = fpSketchMap(REF_STEM) ?? new Map<string, Hll | Uint8Array>();
     const bCrawlsByStem = new Map<string, number>();
-    for (const [uaStr, count] of bUa) {
-      if (!uaStr || count <= 0) continue;
-      const m = CRAWLER_UA_RE.exec(uaStr.toLowerCase());
-      if (!m) continue;
-      const rawTok = m[1];
-      const stem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
-      bCrawlsByStem.set(stem, (bCrawlsByStem.get(stem) ?? 0) + count);
+    const bBytesByStem = new Map<string, number>();
+    if (bCrawlerUa) {
+      for (const [uaStr, agg] of bCrawlerUa) {
+        if (!uaStr || agg.requests <= 0) continue;
+        const m = CRAWLER_UA_RE.exec(uaStr.toLowerCase());
+        if (!m) continue;
+        const rawTok = m[1];
+        const stem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
+        bCrawlsByStem.set(stem, (bCrawlsByStem.get(stem) ?? 0) + agg.requests);
+        if (Number.isFinite(agg.respBytes)) {
+          bBytesByStem.set(stem, (bBytesByStem.get(stem) ?? 0) + agg.respBytes);
+        }
+      }
+    } else {
+      for (const [uaStr, count] of bUa) {
+        if (!uaStr || count <= 0) continue;
+        const m = CRAWLER_UA_RE.exec(uaStr.toLowerCase());
+        if (!m) continue;
+        const rawTok = m[1];
+        const stem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
+        bCrawlsByStem.set(stem, (bCrawlsByStem.get(stem) ?? 0) + count);
+      }
     }
     const refStems = [...bRefSketches.keys()].filter(Boolean);
     return rows.crawlerDisparity.map((row) => {
@@ -1148,6 +1192,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
       const botStem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
       const uaDom = UA_DOM_RE.exec(low)?.[1] ?? "";
       const bCrawls = bCrawlsByStem.get(botStem) ?? 0;
+      const bBytes = bBytesByStem.get(botStem) ?? 0;
       let bRefUnion: Hll | null = null;
       for (const rs of refStems) {
         if (stemsMatch(botStem, rs) || (uaDom && uaDom === rs)) {
@@ -1159,7 +1204,11 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
         }
       }
       const bRefs = bRefUnion?.count() ?? 0;
-      return { ...row, baseline_crawls_per_referral: bCrawls / Math.max(bRefs, 1) };
+      return {
+        ...row,
+        baseline_crawls_per_referral: bCrawls / Math.max(bRefs, 1),
+        ...(hasBaselineCrawlerBytes ? { baseline_bytes_per_referral: bBytes / Math.max(bRefs, 1) } : {}),
+      };
     });
   })();
 
@@ -1992,16 +2041,33 @@ export async function insightsFromRollup(
   const canCrawler = Boolean(
     wRollup.present?.has(`all_fields_ip/${REF_STEM}`) && bRollup.present?.has(`all_fields_ip/${REF_STEM}`),
   );
+  const hasJointCrawlerBytes = Boolean(
+    wRollup.present?.has("crawler_ua/ua") && bRollup.present?.has("crawler_ua/ua"),
+  );
   const crawlerDisparityRows: Row[] = [];
   if (canCrawler) {
     const BOT_STEM_STRIP_RE = /(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$/;
     const UA_DOM_RE = /http[s]*:\/\/(?:www\.)*([^/.:;\s)]+)/;
+    const wCrawlerUa = hasJointCrawlerBytes ? rollupGroup(wRollup, "crawler_ua", "ua") : null;
+    const bCrawlerUa = hasJointCrawlerBytes ? rollupGroup(bRollup, "crawler_ua", "ua") : null;
     const wUa = wRollup.fields.get("ua") ?? new Map<string, number>();
     const bUa = bRollup.fields.get("ua") ?? new Map<string, number>();
     const wRefSketches = wRollup.fieldIpSketches?.get(REF_STEM) ?? new Map<string, Hll>();
     const bRefSketches = bRollup.fieldIpSketches?.get(REF_STEM) ?? new Map<string, Hll>();
-    const crawlers = new Map<string, { rawTok: string; sampleUa: string; uaDom: string; wCrawls: number; bCrawls: number }>();
-    for (const uaStr of new Set([...wUa.keys(), ...bUa.keys()])) {
+    const totalSiteBytes = hasJointCrawlerBytes ? Math.max(sumTotalBytes(wRollup), 1) : 1;
+    const crawlers = new Map<string, {
+      rawTok: string;
+      sampleUa: string;
+      uaDom: string;
+      wCrawls: number;
+      wBytes: number;
+      bCrawls: number;
+      bBytes: number;
+    }>();
+    const uaKeys = hasJointCrawlerBytes
+      ? new Set([...(wCrawlerUa?.keys() ?? []), ...(bCrawlerUa?.keys() ?? [])])
+      : new Set([...wUa.keys(), ...bUa.keys()]);
+    for (const uaStr of uaKeys) {
       if (!uaStr) continue;
       const low = uaStr.toLowerCase();
       const m = CRAWLER_UA_RE.exec(low);
@@ -2009,8 +2075,12 @@ export async function insightsFromRollup(
       const rawTok = m[1];
       const botStem = rawTok.replace(BOT_STEM_STRIP_RE, "") || rawTok;
       const uaDom = UA_DOM_RE.exec(low)?.[1] ?? "";
-      const wCnt = wUa.get(uaStr) ?? 0;
-      const bCnt = bUa.get(uaStr) ?? 0;
+      const wAgg = wCrawlerUa?.get(uaStr);
+      const bAgg = bCrawlerUa?.get(uaStr);
+      const wCnt = hasJointCrawlerBytes ? (wAgg?.requests ?? 0) : (wUa.get(uaStr) ?? 0);
+      const bCnt = hasJointCrawlerBytes ? (bAgg?.requests ?? 0) : (bUa.get(uaStr) ?? 0);
+      const wBytes = hasJointCrawlerBytes && wAgg && Number.isFinite(wAgg.respBytes) ? wAgg.respBytes : 0;
+      const bBytes = hasJointCrawlerBytes && bAgg && Number.isFinite(bAgg.respBytes) ? bAgg.respBytes : 0;
       const prev = crawlers.get(botStem);
       if (!prev) {
         crawlers.set(botStem, {
@@ -2018,11 +2088,15 @@ export async function insightsFromRollup(
           sampleUa: wCnt > 0 ? uaStr : "",
           uaDom: wCnt > 0 ? uaDom : "",
           wCrawls: wCnt,
+          wBytes,
           bCrawls: bCnt,
+          bBytes,
         });
       } else {
         prev.wCrawls += wCnt;
+        prev.wBytes += wBytes;
         prev.bCrawls += bCnt;
+        prev.bBytes += bBytes;
         if (wCnt > 0) {
           if (!prev.rawTok || rawTok < prev.rawTok) prev.rawTok = rawTok;
           if (!prev.sampleUa) prev.sampleUa = uaStr;
@@ -2054,22 +2128,30 @@ export async function insightsFromRollup(
       const bRefs = bRefUnion?.count() ?? 0;
       const cPerR = c.wCrawls / Math.max(wRefs, 1);
       const bCPerR = c.bCrawls / Math.max(bRefs, 1);
-      if (wRefs === 0 || cPerR >= 100) {
+      const bytesPerR = hasJointCrawlerBytes ? c.wBytes / Math.max(wRefs, 1) : 0;
+      const bBytesPerR = hasJointCrawlerBytes ? c.bBytes / Math.max(bRefs, 1) : 0;
+      const bwSharePct = hasJointCrawlerBytes
+        ? Math.round((c.wBytes * 100 / totalSiteBytes) * 100) / 100
+        : 0;
+      if (wRefs === 0 || cPerR >= 100 || (hasJointCrawlerBytes && bytesPerR >= 1048576)) {
         crawlerDisparityRows.push({
           label: c.rawTok,
           sample_ua: c.sampleUa,
           w_crawls: c.wCrawls,
           w_referrals: wRefs,
-          w_bytes: 0,
+          w_bytes: hasJointCrawlerBytes ? c.wBytes : 0,
           crawls_per_referral: cPerR,
           baseline_crawls_per_referral: bCPerR,
-          bytes_per_referral: 0,
-          baseline_bytes_per_referral: 0,
-          bandwidth_share_pct: 0,
+          bytes_per_referral: bytesPerR,
+          baseline_bytes_per_referral: bBytesPerR,
+          bandwidth_share_pct: bwSharePct,
         });
       }
     }
-    crawlerDisparityRows.sort((a, b) => Number(b.crawls_per_referral) - Number(a.crawls_per_referral));
+    crawlerDisparityRows.sort(
+      (a, b) => Number(b.crawls_per_referral) - Number(a.crawls_per_referral)
+        || Number(b.w_bytes) - Number(a.w_bytes),
+    );
     crawlerDisparityRows.splice(10);
   }
 

@@ -925,6 +925,8 @@ const HEADER_IP_COLS: &[(C, Op)] = &[(C::ValueMax, Max)];
 
 const BOT_UA_COLS: &[(C, Op)] = &[(C::RespBytesSum, Sum), (C::Requests, Sum), (C::Count, Sum)];
 
+const CRAWLER_UA_COLS: &[(C, Op)] = &[(C::Requests, Sum), (C::RespBytesSum, Sum)];
+
 const TLS_FP_COLS: &[(C, Op)] = &[(C::Requests, Sum), (C::Count, Sum)];
 
 const VALUE_COLS: &[(C, Op)] = &[
@@ -1062,7 +1064,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::OttlbHist, Merge),
 ];
 
-const GROUPS: [Group; 22] = [
+const GROUPS: [Group; 23] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -1237,6 +1239,13 @@ const GROUPS: [Group; 22] = [
         fields: &[],
         gated: &[],
     },
+    Group {
+        name: "crawler_ua",
+        cols: CRAWLER_UA_COLS,
+        timed: false,
+        fields: &["ua"],
+        gated: &["ua"],
+    },
 ];
 
 #[inline]
@@ -1264,6 +1273,7 @@ fn group_index(name: &str) -> Option<usize> {
         "shield_routes" => Some(19),
         "filtered_rollups" => Some(20),
         "ins_source" => Some(21),
+        "crawler_ua" => Some(22),
         _ => None,
     }
 }
@@ -2915,6 +2925,7 @@ impl Acc {
             "shield_routes",
             "filtered_rollups",
             "ins_source",
+            "crawler_ua",
             "sample",
         ];
         let bucket = start * 1000;
@@ -6177,7 +6188,7 @@ mod tests {
         assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "7604404ac52c62f1cea12d291ee2c36f46e8bd45ce8141ce667ee09c09d47ba0"
+            "b51f91112cb6897c1907747f9ca95089fde04711b32f61bc8e40cfdf4600495f"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert_eq!(
@@ -7460,5 +7471,122 @@ mod tests {
         head.extend_from_slice(&1u32.to_le_bytes());
         head.extend_from_slice(&((64u64 << 20) + 1).to_le_bytes());
         assert_eq!(unpack_partial(&[head]).unwrap_err(), "partial_unreadable");
+    }
+
+    #[test]
+    fn crawler_ua_roundtrips_and_gates_legacy_sources() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "ua": "GPTBot/1.0",
+                "resp_bytes": 4096
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "ua": "Mozilla/5.0 Chrome/120.0",
+                "resp_bytes": 1024
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+        let legacy_win = {
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_win.clone()))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let mut filtered_batches = Vec::new();
+            for rb in reader {
+                let rb = rb.unwrap();
+                let b_col = rb
+                    .column_by_name("bundle")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let v_col = rb
+                    .column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let mut cols_vec = rb.columns().to_vec();
+                let new_bundles: StringArray = (0..rb.num_rows())
+                    .map(|i| {
+                        let bundle = b_col.value(i);
+                        let drop_row = bundle == "crawler_ua"
+                            || (bundle == "dim_totals" && !v_col.is_null(i) && v_col.value(i) == "crawler_ua");
+                        Some(if drop_row { "legacy_ignored" } else { bundle })
+                    })
+                    .collect();
+                let b_idx = rb.schema().index_of("bundle").unwrap();
+                cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+                filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+            }
+            let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+            convert::write_with_metadata(
+                summary::schema(),
+                &refs,
+                vec![KeyValue::new(
+                    "flp_summary".into(),
+                    summary::SUMMARY_VERSION.to_string(),
+                )],
+            )
+            .unwrap()
+        };
+
+        let mut clean_acc = Acc::new(Unit::Hour);
+        clean_acc.fold(new_win.clone(), 1).unwrap();
+        clean_acc.fold(new_win.clone(), 1).unwrap();
+        clean_acc.prune();
+        let packed = clean_acc.encode_packed_owned(1_000_000).unwrap();
+        let clean_bundle = Acc::decode_packed_partial(&packed, Unit::Hour)
+            .unwrap()
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap();
+
+        let read_crawler_ua = |bytes: &[u8]| -> (Option<i64>, Option<(i64, i64)>) {
+            let reader =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let mut dim_total = None;
+            let mut gpt_row = None;
+            for rb in reader {
+                let rb = rb.unwrap();
+                let b = rb.column_by_name("bundle").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                let f = rb.column_by_name("field").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                let v = rb.column_by_name("value").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                let reqs = rb.column_by_name("requests").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let rbytes = rb.column_by_name("resp_bytes_sum").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                for i in 0..rb.num_rows() {
+                    if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                        dim_total = Some(reqs.value(i));
+                    } else if b.value(i) == "crawler_ua" && f.value(i) == "ua" && v.value(i) == "GPTBot/1.0" {
+                        gpt_row = Some((reqs.value(i), rbytes.value(i)));
+                    }
+                }
+            }
+            (dim_total, gpt_row)
+        };
+
+        assert_eq!(read_crawler_ua(&clean_bundle), (Some(2), Some((2, 8192))));
+
+        let mixed_bundle = merge(
+            &[new_win.as_slice(), legacy_win.as_slice()],
+            start,
+            Unit::Hour,
+        )
+        .unwrap();
+        assert_eq!(read_crawler_ua(&mixed_bundle), (None, None));
     }
 }

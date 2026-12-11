@@ -1400,7 +1400,8 @@ describe("IP detectors from the window's ins_ip", () => {
 describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment", () => {
   it("omits series5 and scopes expensive columns in INSIGHTS_SUMMARY_SPEC to their owning groups", () => {
     expect(INSIGHTS_SUMMARY_SPEC.groups.has("series5")).toBe(false);
-    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["dims", "ins_asn", "ins_ip", "ins_url", "shield_routes"]);
+    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["crawler_ua", "dims", "ins_asn", "ins_ip", "ins_url", "shield_routes"]);
+    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])].sort()).toEqual(["crawler_ua", "dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("errors") ?? [])].sort()).toEqual(["dims", "ins_ip"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])].sort()).toEqual(["ins_ip", "ins_lat", "urls"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_count") ?? [])].sort()).toEqual(["ins_lat", "urls"]);
@@ -3419,6 +3420,224 @@ describe("P2-5 summary-backed Insights detectors", () => {
         lease.release();
         await engine.reset();
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("computes crawler_disparity byte metrics when both window and baseline carry crawler_ua/ua and falls back for legacy v3", async () => {
+    const mkRollup = (opts: {
+      crawlerReqs: number;
+      crawlerBytes?: number;
+      totalBytes: number;
+      refIps: string[];
+      hasCrawlerUa: boolean;
+    }) => {
+      const refHll = new Hll();
+      for (const ip of opts.refIps) refHll.add(ip);
+      const groups = new Map<string, Map<string, Map<string, ReturnType<typeof emptyAgg>>>>();
+      if (opts.hasCrawlerUa) {
+        groups.set(
+          "crawler_ua",
+          new Map([
+            [
+              "ua",
+              new Map([
+                [
+                  "GPTBot/1.0",
+                  {
+                    ...emptyAgg(),
+                    requests: opts.crawlerReqs,
+                    respBytes: opts.crawlerBytes ?? 0,
+                  },
+                ],
+              ]),
+            ],
+          ]),
+        );
+      }
+      const present = new Set<string>([
+        "ins_source/ua",
+        "ins_source/referer",
+        "ins_source/ip",
+        "ins_source/resp_bytes",
+        "ins_source/timestamp",
+        "all_fields_ip/_ref_stem",
+        ...(opts.hasCrawlerUa ? ["crawler_ua/ua"] : []),
+      ]);
+      return {
+        dims: new Map([
+          ["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 500, respBytes: opts.totalBytes }]])],
+        ]),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map([["ua", new Map([["GPTBot/1.0", opts.crawlerReqs]])]]),
+        fieldIpSketches: new Map([["_ref_stem", new Map([["gpt", refHll]])]]),
+        truncated: new Set<string>(),
+        groups,
+        present,
+      };
+    };
+
+    const bNew = mkRollup({ crawlerReqs: 100, crawlerBytes: 1_500_000, totalBytes: 10_000_000, refIps: ["3.3.3.3"], hasCrawlerUa: true });
+    const bLegacy = mkRollup({ crawlerReqs: 100, totalBytes: 10_000_000, refIps: ["3.3.3.3"], hasCrawlerUa: false });
+
+    const tier2Joint = rollupInsightsBaseline(
+      { rollup: bNew, dataFromMs: 0, dataThroughMs: 1_000_000 },
+      {
+        ip: [],
+        city: [],
+        dimension: [],
+        asn: [],
+        scalar: [],
+        crawlerDisparity: [
+          {
+            label: "gptbot",
+            sample_ua: "GPTBot/1.0",
+            w_crawls: 200,
+            w_referrals: 2,
+            w_bytes: 4_000_000,
+            crawls_per_referral: 100,
+            baseline_crawls_per_referral: 0,
+            bytes_per_referral: 2_000_000,
+            baseline_bytes_per_referral: 0,
+            bandwidth_share_pct: 40,
+          },
+        ],
+      },
+    );
+    expect(tier2Joint.rows.crawlerDisparity?.[0]).toMatchObject({
+      baseline_crawls_per_referral: 100,
+      baseline_bytes_per_referral: 1_500_000,
+    });
+
+    const tier2Legacy = rollupInsightsBaseline(
+      { rollup: bLegacy, dataFromMs: 0, dataThroughMs: 1_000_000 },
+      {
+        ip: [],
+        city: [],
+        dimension: [],
+        asn: [],
+        scalar: [],
+        crawlerDisparity: [
+          {
+            label: "gptbot",
+            sample_ua: "GPTBot/1.0",
+            w_crawls: 200,
+            w_referrals: 2,
+            w_bytes: 4_000_000,
+            crawls_per_referral: 100,
+            baseline_crawls_per_referral: 0,
+            bytes_per_referral: 2_000_000,
+            baseline_bytes_per_referral: 0,
+            bandwidth_share_pct: 40,
+          },
+        ],
+      },
+    );
+    expect(tier2Legacy.rows.crawlerDisparity?.[0]).toMatchObject({
+      baseline_crawls_per_referral: 100,
+      baseline_bytes_per_referral: 0,
+    });
+
+    const W0 = Date.UTC(2030, 0, 3, 0, 0, 0);
+    const W1 = W0 + 3_600_000;
+    const W2 = W1 + 3_600_000;
+    const mkSummaryBuf = (opts: {
+      startMs: number;
+      crawlerReqs: number;
+      crawlerBytes: number;
+      totalBytes: number;
+      refIps: string[];
+      includeCrawlerUa: boolean;
+    }) => {
+      const refHll = new Hll();
+      for (const ip of opts.refIps) refHll.add(ip);
+      const rows = [
+        { bundle: "overview", bucket: opts.startMs, field: null as string | null, value: null as string | null, requests: 500, resp_bytes_sum: null as number | null, count: null as number | null, truncated: null as boolean | null, ip_sketch: null as Uint8Array | null },
+        { bundle: "dims", bucket: opts.startMs, field: "proto", value: "HTTP/2", requests: 500, resp_bytes_sum: opts.totalBytes, count: null, truncated: null, ip_sketch: null },
+        { bundle: "dim_totals", bucket: opts.startMs, field: "proto", value: "dims", requests: 500, resp_bytes_sum: null, count: null, truncated: false, ip_sketch: null },
+        { bundle: "all_fields", bucket: opts.startMs, field: "ua", value: "GPTBot/1.0", requests: opts.crawlerReqs, resp_bytes_sum: null, count: opts.crawlerReqs, truncated: null, ip_sketch: null },
+        { bundle: "field_totals", bucket: opts.startMs, field: "ua", value: null, requests: null, resp_bytes_sum: null, count: 500, truncated: false, ip_sketch: null },
+        { bundle: "all_fields_ip", bucket: opts.startMs, field: "_ref_stem", value: "gpt", requests: null, resp_bytes_sum: null, count: opts.refIps.length, truncated: null, ip_sketch: refHll.toBytes() },
+        { bundle: "field_ip_totals", bucket: opts.startMs, field: "_ref_stem", value: null, requests: null, resp_bytes_sum: null, count: opts.refIps.length, truncated: false, ip_sketch: null },
+        { bundle: "dim_totals", bucket: opts.startMs, field: "_unsampled", value: "ins_source", requests: 0, resp_bytes_sum: null, count: null, truncated: false, ip_sketch: null },
+        ...(["ua", "referer", "ip", "resp_bytes", "timestamp"].map((f) => ({
+          bundle: "dim_totals", bucket: opts.startMs, field: f, value: "ins_source", requests: 0, resp_bytes_sum: null, count: null, truncated: false, ip_sketch: null,
+        }))),
+        ...(opts.includeCrawlerUa
+          ? [
+              { bundle: "dim_totals", bucket: opts.startMs, field: "ua", value: "crawler_ua", requests: opts.crawlerReqs, resp_bytes_sum: null, count: null, truncated: false, ip_sketch: null },
+              { bundle: "crawler_ua", bucket: opts.startMs, field: "ua", value: "GPTBot/1.0", requests: opts.crawlerReqs, resp_bytes_sum: opts.crawlerBytes, count: null, truncated: null, ip_sketch: null },
+            ]
+          : []),
+      ];
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+          { name: "bucket", type: "INT64", data: rows.map((r) => BigInt(r.bucket)) },
+          { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+          { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+          { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => (r.resp_bytes_sum == null ? null : BigInt(r.resp_bytes_sum))) },
+          { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+          { name: "ip_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.ip_sketch) },
+        ],
+      });
+    };
+
+    const bKey = "processed/summary_bundle/request/year=2030/month=01/day=03/hour_bundle=00-c1-n500-h1.parquet";
+    const wKey = "processed/summary_bundle/request/year=2030/month=01/day=03/hour_bundle=01-c1-n500-h2.parquet";
+    const jointBufs = {
+      [bKey]: mkSummaryBuf({ startMs: W0, crawlerReqs: 100, crawlerBytes: 1_500_000, totalBytes: 10_000_000, refIps: ["3.3.3.3"], includeCrawlerUa: true }),
+      [wKey]: mkSummaryBuf({ startMs: W1, crawlerReqs: 200, crawlerBytes: 4_000_000, totalBytes: 10_000_000, refIps: ["1.1.1.1", "2.2.2.2"], includeCrawlerUa: true }),
+    };
+    const mixedBufs = {
+      [bKey]: mkSummaryBuf({ startMs: W0, crawlerReqs: 100, crawlerBytes: 1_500_000, totalBytes: 10_000_000, refIps: ["3.3.3.3"], includeCrawlerUa: false }),
+      [wKey]: jointBufs[wKey],
+    };
+    const mkSumFiles = (bufs: Record<string, ArrayBuffer>) => [
+      { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bufs[bKey].byteLength, rows: 500, kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(W1).toISOString(), end: new Date(W2).toISOString(), size: bufs[wKey].byteLength, rows: 500, kind: "hour" as const, sources: 1 },
+    ];
+    vi.useFakeTimers({ toFake: ["Date"], now: W2 });
+    try {
+      const jointSrc = fixtureSource([], jointBufs, { json: [], files: [] }, [fixturePage(mkSumFiles(jointBufs))]);
+      jointSrc.cacheScope = "crawler-disparity-joint";
+      const jointRes = (await insightsFromRollup(
+        withSettings({ service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(W2).toISOString(), earliest_log_at: new Date(W0).toISOString() }),
+        [],
+        jointSrc,
+        new AbortController().signal,
+      ))!;
+      const jointCard = jointRes.insights.find((c) => c.id === "crawler_disparity")!;
+      expect(jointCard).toMatchObject({ placeholder: true });
+      expect(jointRes.deferred_detectors).toContain("crawler_disparity");
+
+      const mixedSrc = fixtureSource([], mixedBufs, { json: [], files: [] }, [fixturePage(mkSumFiles(mixedBufs))]);
+      mixedSrc.cacheScope = "crawler-disparity-mixed";
+      const mixedRes = (await insightsFromRollup(
+        withSettings({ service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(W2).toISOString(), earliest_log_at: new Date(W0).toISOString() }),
+        [],
+        mixedSrc,
+        new AbortController().signal,
+      ))!;
+      const mixedCard = mixedRes.insights.find((c) => c.id === "crawler_disparity")!;
+      expect(mixedCard).toMatchObject({ placeholder: true });
+      expect(mixedRes.deferred_detectors).toContain("crawler_disparity");
+
+      const baselineSnapshot = insightsBaselineRollup({
+        rollup: bNew,
+        dataFromMs: 0,
+        dataThroughMs: 1_000_000,
+      });
+      expect(baselineSnapshot.rollup.present?.has("crawler_ua/ua")).toBe(true);
+      expect(baselineSnapshot.rollup.groups?.get("crawler_ua")?.get("ua")?.get("GPTBot/1.0")).toMatchObject({
+        requests: 100,
+        respBytes: 1_500_000,
+      });
     } finally {
       vi.useRealTimers();
     }

@@ -338,7 +338,7 @@ export type RollupSample = {
   rttUs: number | null;
 };
 
-const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups"]);
+const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups", "crawler_ua"]);
 
 /**
  * One field of a `transport`, `origin`, `urls` or `quality` group, or null when

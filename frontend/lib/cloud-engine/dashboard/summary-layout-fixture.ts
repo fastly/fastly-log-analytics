@@ -24,6 +24,7 @@ export const LAYOUT_B: readonly (readonly string[])[] = [
   ["shield_routes"],
   ["filtered_rollups"],
   ["ins_source"],
+  ["crawler_ua"],
 ];
 
 /**

@@ -1467,4 +1467,74 @@ describe("queryRollup", () => {
       }),
     ).toBe(false);
   });
+
+  it("decodes, merges, serializes, and intersects crawler_ua/ua presence and bytes", async () => {
+    const mkBuf = (includeCrawlerUa: boolean) => {
+      const rows = [
+        {
+          bundle: "dim_totals",
+          bucket: T0,
+          field: includeCrawlerUa ? "ua" : "proto",
+          value: includeCrawlerUa ? "crawler_ua" : "dims",
+          requests: includeCrawlerUa ? 3 : 10,
+          truncated: false,
+          resp_bytes_sum: null as number | null,
+        },
+        ...(includeCrawlerUa
+          ? [
+              {
+                bundle: "crawler_ua",
+                bucket: T0,
+                field: "ua",
+                value: "GPTBot/1.0",
+                requests: 3,
+                truncated: null as boolean | null,
+                resp_bytes_sum: 9000 as number | null,
+              },
+            ]
+          : []),
+      ];
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+          { name: "bucket", type: "INT64", data: rows.map((r) => BigInt(r.bucket)) },
+          { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+          { name: "requests", type: "INT64", data: rows.map((r) => BigInt(r.requests)) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+          { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => (r.resp_bytes_sum == null ? null : BigInt(r.resp_bytes_sum))) },
+        ],
+      });
+    };
+    const spec = defineSummarySpec({
+      groups: ["crawler_ua", "dim_totals"],
+      columns: ["requests", "resp_bytes_sum"],
+    });
+    const rNew = (await decodeRollup(mkBuf(true), 300_000, spec))!;
+    const rLegacy = (await decodeRollup(mkBuf(false), 300_000, spec))!;
+    expect(rNew.present?.has("crawler_ua/ua")).toBe(true);
+    expect(rollupGroup(rNew, "crawler_ua", "ua")?.get("GPTBot/1.0")).toMatchObject({
+      requests: 3,
+      respBytes: 9000,
+    });
+
+    const roundtripped = deserializeDecodedRollup(serializeDecodedRollup(rNew), spec)!;
+    expect(roundtripped.present?.has("crawler_ua/ua")).toBe(true);
+    expect(rollupGroup(roundtripped, "crawler_ua", "ua")?.get("GPTBot/1.0")).toMatchObject({
+      requests: 3,
+      respBytes: 9000,
+    });
+
+    const cleanMerged = mergeRollups([rNew, roundtripped]);
+    expect(cleanMerged.present?.has("crawler_ua/ua")).toBe(true);
+    expect(rollupGroup(cleanMerged, "crawler_ua", "ua")?.get("GPTBot/1.0")).toMatchObject({
+      requests: 6,
+      respBytes: 18000,
+    });
+
+    const mixedMerged = mergeRollups([rNew, rLegacy]);
+    expect(mixedMerged.present?.has("crawler_ua/ua")).toBe(false);
+    expect(rollupGroup(mixedMerged, "crawler_ua", "ua")).toBeNull();
+  });
 });
