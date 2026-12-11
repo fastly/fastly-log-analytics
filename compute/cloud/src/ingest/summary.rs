@@ -4068,7 +4068,14 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
         .into_iter()
         .map(|(major, agg)| (Cow::Owned(format!("Chrome {major}")), agg))
         .collect();
-    push_total(out, bucket, "ins_source", "!stale_browser:exact_v1", 0, false);
+    push_total(
+        out,
+        bucket,
+        "ins_source",
+        "!stale_browser:exact_v1",
+        0,
+        false,
+    );
     for (field, map) in [
         ("stale_browser", stale_map),
         ("ip_odc", ip_odc),
@@ -5056,7 +5063,10 @@ mod map_metro_tests {
             for i in 0..rb.num_rows() {
                 if b.value(i) == "crawler_ua" && f.value(i) == "ua" {
                     crawler_rows.insert(v.value(i).to_owned(), (reqs.value(i), bytes.value(i)));
-                } else if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                } else if b.value(i) == "dim_totals"
+                    && f.value(i) == "ua"
+                    && v.value(i) == "crawler_ua"
+                {
                     dim_total = Some(reqs.value(i));
                 }
             }

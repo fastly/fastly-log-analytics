@@ -7523,7 +7523,9 @@ mod tests {
                     .map(|i| {
                         let bundle = b_col.value(i);
                         let drop_row = bundle == "crawler_ua"
-                            || (bundle == "dim_totals" && !v_col.is_null(i) && v_col.value(i) == "crawler_ua");
+                            || (bundle == "dim_totals"
+                                && !v_col.is_null(i)
+                                && v_col.value(i) == "crawler_ua");
                         Some(if drop_row { "legacy_ignored" } else { bundle })
                     })
                     .collect();
@@ -7563,15 +7565,46 @@ mod tests {
             let mut gpt_row = None;
             for rb in reader {
                 let rb = rb.unwrap();
-                let b = rb.column_by_name("bundle").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-                let f = rb.column_by_name("field").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-                let v = rb.column_by_name("value").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
-                let reqs = rb.column_by_name("requests").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
-                let rbytes = rb.column_by_name("resp_bytes_sum").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let b = rb
+                    .column_by_name("bundle")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let f = rb
+                    .column_by_name("field")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let v = rb
+                    .column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let reqs = rb
+                    .column_by_name("requests")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let rbytes = rb
+                    .column_by_name("resp_bytes_sum")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
                 for i in 0..rb.num_rows() {
-                    if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                    if b.value(i) == "dim_totals"
+                        && f.value(i) == "ua"
+                        && v.value(i) == "crawler_ua"
+                    {
                         dim_total = Some(reqs.value(i));
-                    } else if b.value(i) == "crawler_ua" && f.value(i) == "ua" && v.value(i) == "GPTBot/1.0" {
+                    } else if b.value(i) == "crawler_ua"
+                        && f.value(i) == "ua"
+                        && v.value(i) == "GPTBot/1.0"
+                    {
                         gpt_row = Some((reqs.value(i), rbytes.value(i)));
                     }
                 }
@@ -7640,8 +7673,7 @@ mod tests {
                     .map(|i| {
                         let bundle = b_col.value(i);
                         let field = f_col.value(i);
-                        let drop_row =
-                            bundle == "dim_totals" && field == "!stale_browser:exact_v1";
+                        let drop_row = bundle == "dim_totals" && field == "!stale_browser:exact_v1";
                         Some(if drop_row { "legacy_ignored" } else { bundle })
                     })
                     .collect();

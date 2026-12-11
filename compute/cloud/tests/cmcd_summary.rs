@@ -488,8 +488,14 @@ fn dim_totals_distinguishes_captured_zero_sessions_from_uncaptured_cmcd_sid() {
     let captured_bytes = cmcd_summary::write_cmcd_summary(&[&captured_batch], BASE).unwrap();
     let captured_rows = read_rows(&captured_bytes);
     assert_eq!(find(&captured_rows, "dim_totals", "cmcd_sid")["reqs"], 0);
-    assert_eq!(find(&captured_rows, "dim_totals", "bitrate_ladder")["reqs"], 1);
-    assert_eq!(find(&captured_rows, "dim_totals", "stream_type_dist")["reqs"], 0);
+    assert_eq!(
+        find(&captured_rows, "dim_totals", "bitrate_ladder")["reqs"],
+        1
+    );
+    assert_eq!(
+        find(&captured_rows, "dim_totals", "stream_type_dist")["reqs"],
+        0
+    );
 
     let uncaptured_batch = convert_rows(&[json!({
         "timestamp": iso(BASE * 1000 + 2_000),
@@ -502,13 +508,18 @@ fn dim_totals_distinguishes_captured_zero_sessions_from_uncaptured_cmcd_sid() {
     let uncaptured_bytes = cmcd_summary::write_cmcd_summary(&[&uncaptured_batch], BASE).unwrap();
     let uncaptured_rows = read_rows(&uncaptured_bytes);
     assert!(
-        !uncaptured_rows
-            .iter()
-            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
+        !uncaptured_rows.iter().any(|r| r["kind"] == "dim_totals"
+            && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
         "uncaptured cmcd_sid must not emit dim_totals cmcd_sid"
     );
-    assert_eq!(find(&uncaptured_rows, "dim_totals", "bitrate_ladder")["reqs"], 1);
-    assert_eq!(find(&uncaptured_rows, "dim_totals", "stream_type_dist")["reqs"], 1);
+    assert_eq!(
+        find(&uncaptured_rows, "dim_totals", "bitrate_ladder")["reqs"],
+        1
+    );
+    assert_eq!(
+        find(&uncaptured_rows, "dim_totals", "stream_type_dist")["reqs"],
+        1
+    );
 
     let legacy_batch = convert_rows(&[json!({
         "timestamp": iso(BASE * 1000 + 3_000),
@@ -519,22 +530,23 @@ fn dim_totals_distinguishes_captured_zero_sessions_from_uncaptured_cmcd_sid() {
     let legacy_bytes = cmcd_summary::write_cmcd_summary(&[&legacy_batch], BASE).unwrap();
     let legacy_rows = read_rows(&legacy_bytes);
     assert!(
-        !legacy_rows
-            .iter()
-            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
+        !legacy_rows.iter().any(|r| r["kind"] == "dim_totals"
+            && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")),
         "missing _fla_source_fields_v1 with null cmcd_sid must not emit dim_totals cmcd_sid"
     );
 
     // Merging captured + uncaptured drops cmcd_sid capture proof; merging two captured windows keeps it.
     let mixed_merged = cmcd_summary::merge_windows(&[&captured_bytes, &uncaptured_bytes]).unwrap();
     let mixed_rows = read_rows(&mixed_merged);
-    assert!(
-        !mixed_rows
-            .iter()
-            .any(|r| r["kind"] == "dim_totals" && r.get("key").and_then(Value::as_str) == Some("cmcd_sid"))
-    );
+    assert!(!mixed_rows
+        .iter()
+        .any(|r| r["kind"] == "dim_totals"
+            && r.get("key").and_then(Value::as_str) == Some("cmcd_sid")));
     assert_eq!(find(&mixed_rows, "dim_totals", "bitrate_ladder")["reqs"], 2);
-    assert_eq!(find(&mixed_rows, "dim_totals", "stream_type_dist")["reqs"], 1);
+    assert_eq!(
+        find(&mixed_rows, "dim_totals", "stream_type_dist")["reqs"],
+        1
+    );
 
     let both_captured = cmcd_summary::merge_windows(&[&captured_bytes, &captured_bytes]).unwrap();
     let both_rows = read_rows(&both_captured);

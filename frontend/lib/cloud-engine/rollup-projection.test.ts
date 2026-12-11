@@ -216,6 +216,7 @@ const PAGES: Record<string, Page> = {
       "ost_5xx_count",
       "ost_total_count",
       "overhead_hist",
+      "resp_bytes_sum",
     ],
   },
 };
