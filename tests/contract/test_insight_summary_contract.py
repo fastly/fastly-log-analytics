@@ -94,6 +94,7 @@ def test_excluding_a_field_not_required_by_the_insight_is_rejected() -> None:
         {"raw_only": "false"},
         {"all": "ins_ip/ip"},
         {"uncut": [123]},
+        {"any": []},
         {"any": [{"field": "ip"}]},
         {"any": [{"field": "ip", "group": ""}]},
     ],

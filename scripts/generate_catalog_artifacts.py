@@ -75,6 +75,7 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
                 raise ValueError(f"{definition['id']}: {key} must be a list of non-empty strings")
         if "any" in spec and (
             not isinstance(spec["any"], list)
+            or not spec["any"]
             or not all(
                 isinstance(choice, dict)
                 and set(choice) == {"field", "group"}
