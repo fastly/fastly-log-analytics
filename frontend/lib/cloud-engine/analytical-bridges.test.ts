@@ -24,6 +24,28 @@ async function seedCacheCollapse(marker: string, currentCache: "MISS" | "PASS" =
 }
 
 describe("Cloud analytical wire bridges", () => {
+  it.each([
+    ["PASS", false],
+    ["MISS", true],
+  ] as const)("keeps a %s-only baseline distinct from a measured zero", async (baselineCache, available) => {
+    const endMs = Date.parse(end);
+    const marker = fixtureSourceMarker(["timestamp", "url", "cache"], { completeProbability: true });
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, cache, _fla_source_fields_v1)
+      VALUES (epoch_ms(${endMs - 26 * 3600000}), ${endMs - 26 * 3600000}, '/baseline', '${baselineCache}', '${marker}'),
+             (epoch_ms(${endMs - 1800000}), ${endMs - 1800000}, '/baseline', 'MISS', '${marker}')`);
+    const body = { url: "/baseline", window_size_hrs: 1, baseline_hours: 48, clamp_end: end };
+    const detail = await queryCloudCacheCollapse(body, { signal, maskIps: false });
+    expect(detail.baseline_hit_rate).toBe(0);
+    expect(detail.baseline_hit_rate_defined).toBe(available);
+    expect(detail.window_hit_rate).toBe(0);
+    expect(detail.timeline[0].hit_rate).toBe(0);
+    expect(detail.timeline[0].hit_rate_defined).toBe(available);
+    expect(detail.timeline[1].hit_rate).toBe(0);
+    expect(detail.timeline[1].hit_rate_defined).toBe(true);
+    expect(detail.timeline[1].expected_hits).toBe(0);
+    expect(detail.timeline[1].expected_hits_defined).toBe(available);
+  });
+
   it("exposes a cacheability regression with no cacheable recent requests", async () => {
     const marker = fixtureSourceMarker(
       ["timestamp", "url", "ip", "status", "cache"],

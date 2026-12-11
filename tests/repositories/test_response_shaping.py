@@ -290,6 +290,7 @@ def test_empty_response_scaffolding_builders() -> None:
     assert query_env["explain_plan"] == "SCAN"
 
 
+@pytest.mark.no_postgres
 def test_top_n_and_breakdown_shaping() -> None:
     keyed = rs.shape_keyed_rows([("/index.html", 10)], ("url", "requests"))
     assert keyed == {"has_data": True, "rows": [{"url": "/index.html", "requests": 10}]}
@@ -333,11 +334,25 @@ def test_top_n_and_breakdown_shaping() -> None:
     assert point == {
         "bucket": "2026-07-01T00:00:00Z",
         "expected_hits": 72.0,
+        "expected_hits_defined": None,
         "real_hits": 60,
         "misses": 20,
         "total_requests": 100,
         "hit_rate": 0.75,
+        "hit_rate_defined": True,
     }
+    assert (
+        rs.shape_cache_collapse_timeline_point("b", 1, 0, 1, 0.0, baseline_hit_rate_defined=True)[
+            "expected_hits_defined"
+        ]
+        is True
+    )
+    assert (
+        rs.shape_cache_collapse_timeline_point("b", 1, 0, 1, 0.0, baseline_hit_rate_defined=False)[
+            "expected_hits_defined"
+        ]
+        is False
+    )
 
 
 @pytest.mark.parametrize(

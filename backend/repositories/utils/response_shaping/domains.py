@@ -879,6 +879,8 @@ def shape_cache_collapse_timeline_point(
     real_hits: Any,
     misses: Any,
     baseline_hit_rate: float,
+    *,
+    baseline_hit_rate_defined: bool | None = None,
 ) -> dict[str, Any]:
     """Shape a single timeline point for the ``cache_collapse`` insight."""
     total_i = int(total_requests or 0)
@@ -888,10 +890,12 @@ def shape_cache_collapse_timeline_point(
     return {
         "bucket": bucket_str,
         "expected_hits": float(cacheable * baseline_hit_rate),
+        "expected_hits_defined": baseline_hit_rate_defined,
         "real_hits": hits_i,
         "misses": misses_i,
         "total_requests": total_i,
         "hit_rate": float(hits_i / cacheable) if cacheable > 0 else 0.0,
+        "hit_rate_defined": cacheable > 0,
     }
 
 

@@ -5521,6 +5521,11 @@ export interface components {
              */
             baseline_hit_rate: number;
             /**
+             * Baseline Hit Rate Defined
+             * @description Whether the baseline hit ratio has a nonzero denominator; not capture coverage.
+             */
+            baseline_hit_rate_defined?: boolean | null;
+            /**
              * Window Hit Rate
              * @default 0
              */
@@ -5586,6 +5591,11 @@ export interface components {
             bucket: string;
             /** Expected Hits */
             expected_hits: number;
+            /**
+             * Expected Hits Defined
+             * @description Whether the baseline hit ratio has a nonzero denominator; not capture coverage.
+             */
+            expected_hits_defined?: boolean | null;
             /** Real Hits */
             real_hits: number;
             /** Misses */
@@ -5594,6 +5604,11 @@ export interface components {
             total_requests: number;
             /** Hit Rate */
             hit_rate: number;
+            /**
+             * Hit Rate Defined
+             * @description Whether the bucket hit ratio has a nonzero denominator; not capture coverage.
+             */
+            hit_rate_defined?: boolean | null;
         };
         /** CacheHitCliffInsightCard */
         CacheHitCliffInsightCard: {

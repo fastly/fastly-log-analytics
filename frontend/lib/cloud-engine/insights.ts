@@ -2061,6 +2061,7 @@ export interface CacheCollapseDetailResponse {
   url: string;
   window_hit_rate: number;
   baseline_hit_rate: number;
+  baseline_hit_rate_defined: boolean;
   window_pass_rate: number;
   baseline_pass_rate: number;
   breakdown: {
@@ -2133,7 +2134,9 @@ export async function handleCacheCollapseDetail(
         real_hits: pt.real_hits,
         misses: pt.misses,
         expected_hits: Math.round(cacheable * bHitRateRatio),
+        expected_hits_defined: bCacheable > 0,
         hit_rate: cacheable > 0 ? pt.real_hits / cacheable : 0,
+        hit_rate_defined: cacheable > 0,
       };
     },
   );
@@ -2152,6 +2155,7 @@ export async function handleCacheCollapseDetail(
     url: body.url,
     window_hit_rate: wHitRateRatio * 100,
     baseline_hit_rate: bHitRateRatio * 100,
+    baseline_hit_rate_defined: bCacheable > 0,
     window_pass_rate: wPassRateRatio * 100,
     baseline_pass_rate: bPassRateRatio * 100,
     breakdown: {

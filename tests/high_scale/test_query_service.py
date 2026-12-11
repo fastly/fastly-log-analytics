@@ -3748,6 +3748,43 @@ def _collapse_detail(client: Any, *, mask_ips: bool = False, window: float = 24.
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("baseline_misses, available", [(0, False), (4, True)])
+def test_cache_collapse_detail_undefined_and_measured_zero(baseline_misses, available) -> None:
+    class Client(_InsightsDetailClient):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "cache_collapse_rates" in sql:
+                return [
+                    {
+                        "w_hits": 0,
+                        "w_miss": 2,
+                        "w_pass": 0,
+                        "w_total": 2,
+                        "b_hits": 0,
+                        "b_miss": baseline_misses,
+                        "b_pass": 4 - baseline_misses,
+                        "b_total": 4,
+                    }
+                ]
+            if "cache_collapse_timeline" in sql:
+                return [
+                    {"bucket": "2026-09-14 10:00:00", "total_requests": 4, "real_hits": 0, "misses": baseline_misses},
+                    {"bucket": "2026-09-14 11:00:00", "total_requests": 2, "real_hits": 0, "misses": 2},
+                ]
+            return []
+
+    result = _collapse_detail(Client())
+    assert result["baseline_hit_rate"] == 0.0
+    assert result["baseline_hit_rate_defined"] is available
+    assert result["window_hit_rate"] == 0.0
+    assert result["timeline"][1]["hit_rate"] == 0.0
+    assert result["timeline"][1]["hit_rate_defined"] is True
+    assert result["timeline"][1]["expected_hits"] == 0.0
+    assert result["timeline"][1]["expected_hits_defined"] is available
+    assert result["timeline"][0]["hit_rate"] == 0.0
+    assert result["timeline"][0]["hit_rate_defined"] is available
+
+
+@pytest.mark.no_postgres
 def test_cache_collapse_detail_timeline_misses_scoping_and_empty() -> None:
     client = _InsightsDetailClient()
     result = _collapse_detail(client)
@@ -3792,6 +3829,7 @@ def test_cache_collapse_detail_timeline_misses_scoping_and_empty() -> None:
     empty_res = _collapse_detail(_InsightsDetailClient(empty=True))
     assert empty_res["has_data"] is False and empty_res["timeline"] == [] and empty_res["recent_misses"] == []
     assert empty_res["breakdown"] == {"hits": 0, "misses": 0, "passes": 0, "other": 0}
+    assert empty_res["baseline_hit_rate_defined"] is False
 
 
 @pytest.mark.no_postgres

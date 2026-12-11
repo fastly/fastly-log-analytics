@@ -471,6 +471,7 @@ def shape_cache_collapse_detail(
             r["real_hits"] if isinstance(r, Mapping) else r[2],
             r["misses"] if isinstance(r, Mapping) else r[3],
             b_rate,
+            baseline_hit_rate_defined=b_hits + b_miss > 0,
         )
         for r in timeline_rows
     ]
@@ -481,6 +482,7 @@ def shape_cache_collapse_detail(
         "recent_misses": recent_misses,
         "breakdown": build_cache_collapse_breakdown(w_hits, w_miss, w_pass, w_total),
         "baseline_hit_rate": float(b_rate) * 100,
+        "baseline_hit_rate_defined": b_hits + b_miss > 0,
         "window_hit_rate": float(w_rate) * 100,
         "baseline_pass_rate": float(b_pass_rate) * 100,
         "window_pass_rate": float(w_pass_rate) * 100,

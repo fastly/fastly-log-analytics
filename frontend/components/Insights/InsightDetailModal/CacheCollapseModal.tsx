@@ -73,7 +73,9 @@ export function CacheCollapseModal({
     return {
       totalRequests,
       realHits,
-      baselineHitRate: data.baseline_hit_rate,
+      baselineHitRate: (data.baseline_hit_rate_defined ?? data.baseline_hit_rate > 0)
+        ? data.baseline_hit_rate
+        : null,
       windowHitRate: data.breakdown && data.breakdown.hits + data.breakdown.misses > 0
         ? data.window_hit_rate
         : null,
@@ -85,7 +87,7 @@ export function CacheCollapseModal({
     return [
       {
         x: data.timeline.map((p) => p.bucket),
-        y: data.timeline.map((p) => p.expected_hits),
+        y: data.timeline.map((p) => (p.expected_hits_defined ?? (data.baseline_hit_rate_defined ?? data.baseline_hit_rate > 0)) ? p.expected_hits : null),
         type: 'scatter',
         mode: 'lines',
         name: 'Expected HITs',
@@ -209,7 +211,7 @@ export function CacheCollapseModal({
             <InsightStatCard
               icon={<Clock className="h-3 w-3" />}
               label="Baseline Hit Ratio"
-              value={`${stats.baselineHitRate.toFixed(2)}%`}
+              value={stats.baselineHitRate == null ? '—' : `${stats.baselineHitRate.toFixed(2)}%`}
               valueClass="text-blue-500"
               hint="cacheable (HIT/(HIT+MISS))"
             />

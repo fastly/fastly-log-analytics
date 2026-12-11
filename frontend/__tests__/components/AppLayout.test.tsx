@@ -34,7 +34,9 @@ const { realInsightSubcomponentsRef } = vi.hoisted(() => ({ realInsightSubcompon
 vi.mock('@tanstack/react-virtual', async () => (await import('../helpers/page-smoke')).reactVirtualModuleMock())
 vi.mock('@/components/AnalyticsCard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/AnalyticsCard')>()),
-  TimeSeriesChart: () => <div data-testid="timeseries" />,
+  TimeSeriesChart: ({ data }: { data: { y: unknown[] }[] }) => (
+    <div data-testid="timeseries" data-y={JSON.stringify(data.map((trace) => trace.y))} />
+  ),
 }))
 vi.mock('@/components/Insights/InsightHelpModal', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/Insights/InsightHelpModal')>()),
@@ -993,6 +995,27 @@ describe('CacheCollapseModal recent misses', () => {
   beforeEach(() => {
     realInsightSubcomponentsRef.value = true
     useServiceStore.setState({ activeServiceId: 'svc-cache', isInitialized: true })
+  })
+
+  it.each([
+    [false, 0, '—', null],
+    [true, 0, '0.00%', 0],
+    [undefined, 0, '—', null],
+    [undefined, 90, '90.00%', 1],
+  ])('displays the baseline ratio and expected line when known', async (available, baseline, expected, expectedHit) => {
+    server.use(
+      http.post(`${getApiBase()}/api/insights/cache-collapse-detail`, () =>
+        HttpResponse.json({
+          timeline: [{ bucket: '2026-10-01T10:00:00Z', expected_hits: baseline ? 1 : 0, expected_hits_defined: available, real_hits: 0, misses: 1, total_requests: 1, hit_rate: 0, hit_rate_defined: true }],
+          recent_misses: [], breakdown: { hits: 0, misses: 1, passes: 0, other: 0 },
+          baseline_hit_rate: baseline, baseline_hit_rate_defined: available, window_hit_rate: 0, baseline_pass_rate: 0, window_pass_rate: 0,
+        }),
+      ),
+    )
+    renderWithQuery(<CacheCollapseModal isOpen onOpenChange={() => {}} url="/hot" windowHours="1" baselineHours="24" />)
+    const label = await screen.findByText('Baseline Hit Ratio')
+    expect(label.parentElement?.textContent).toContain(expected)
+    expect(JSON.parse(screen.getByTestId('timeseries').getAttribute('data-y')!)[0]).toEqual([expectedHit])
   })
 
   it.each([

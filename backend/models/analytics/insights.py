@@ -722,10 +722,16 @@ class CacheCollapseDetailRequest(_WindowBaselineHoursMixin):
 class CacheCollapseTimelinePoint(BaseModel):
     bucket: str
     expected_hits: float
+    expected_hits_defined: bool | None = Field(
+        default=None, description="Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+    )
     real_hits: int
     misses: int
     total_requests: int
     hit_rate: float
+    hit_rate_defined: bool | None = Field(
+        default=None, description="Whether the bucket hit ratio has a nonzero denominator; not capture coverage."
+    )
 
 
 class CacheMissPoint(BaseModel):
@@ -749,6 +755,9 @@ class CacheCollapseDetailResponse(BaseResponse):
     recent_misses: list[CacheMissPoint] = Field(default_factory=list)
     breakdown: CacheBreakdown = Field(default_factory=CacheBreakdown)
     baseline_hit_rate: float = 0.0
+    baseline_hit_rate_defined: bool | None = Field(
+        default=None, description="Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+    )
     window_hit_rate: float = 0.0
     baseline_pass_rate: float = 0.0
     window_pass_rate: float = 0.0

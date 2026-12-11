@@ -42323,6 +42323,18 @@
             "title": "Baseline Hit Rate",
             "default": 0.0
           },
+          "baseline_hit_rate_defined": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Hit Rate Defined",
+            "description": "Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+          },
           "window_hit_rate": {
             "type": "number",
             "title": "Window Hit Rate",
@@ -42517,6 +42529,18 @@
             "type": "number",
             "title": "Expected Hits"
           },
+          "expected_hits_defined": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Hits Defined",
+            "description": "Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+          },
           "real_hits": {
             "type": "integer",
             "title": "Real Hits"
@@ -42532,6 +42556,18 @@
           "hit_rate": {
             "type": "number",
             "title": "Hit Rate"
+          },
+          "hit_rate_defined": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hit Rate Defined",
+            "description": "Whether the bucket hit ratio has a nonzero denominator; not capture coverage."
           }
         },
         "type": "object",
