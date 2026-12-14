@@ -3,7 +3,7 @@
 The admin supplies a VCL expression per id — subscriber id and/or content id —
 that derives the value from the request (typically a header or a ``regsub()``
 over a token). The generated ``vcl_recv`` code sets the id's header
-(``req.http.x-cs-sub-id`` / ``req.http.x-cs-content-id``) from that expression;
+(``req.http.X-Fastly-Media:subscriber-id`` / ``req.http.X-Fastly-Media:content-id``) from that expression;
 the client-supplied header is unset alongside the other scrubs in
 ``fastly_api.get_scrub_vcl_statements`` (keyed on the field being enabled) so a
 client cannot forge it. The system-managed custom field (``cs_sub_id`` /
@@ -34,8 +34,8 @@ class TokenId(NamedTuple):
     label: str
 
 
-SUBSCRIBER_ID = TokenId("subscriber_id_expr", "cs_sub_id", "req.http.x-cs-sub-id", "Subscriber ID")
-CONTENT_ID = TokenId("content_id_expr", "cs_content_id", "req.http.x-cs-content-id", "Content ID")
+SUBSCRIBER_ID = TokenId("subscriber_id_expr", "cs_sub_id", "req.http.X-Fastly-Media:subscriber-id", "Subscriber ID")
+CONTENT_ID = TokenId("content_id_expr", "cs_content_id", "req.http.X-Fastly-Media:content-id", "Content ID")
 
 # Canonical order — decides custom_fields order, so keep it stable (see the
 # deterministic-order note in system_fields.reconcile_system_custom_fields).
@@ -63,42 +63,42 @@ class EnforcementField(NamedTuple):
 ENFORCEMENT_FIELDS: tuple[EnforcementField, ...] = (
     EnforcementField(
         "cs_status",
-        "req.http.cs-status",
+        "req.http.X-Fastly-Media:enforcement",
         "Enforcement Status",
         "Content Security outcome: allowed, blocked, throttled, check_failed, counted or rate_limited.",
         12,
     ),
     EnforcementField(
         "cs_mode",
-        "req.http.cs-mode",
+        "req.http.X-Fastly-Media:enforcement-mode",
         "Block Mode",
         "Whether the block/throttle result was enforced (ENFORCE) or only recorded (WARN).",
         7,
     ),
     EnforcementField(
         "cs_rl_mode",
-        "req.http.cs-rl-mode",
+        "req.http.X-Fastly-Media:enforcement-rl-mode",
         "Rate Limit Mode",
         "Whether the rate-limit result was enforced (ENFORCE) or only recorded (WARN).",
         7,
     ),
     EnforcementField(
         "cs_pace_kbps",
-        "req.http.cs-pace-kbps",
+        "req.http.X-Fastly-Media:enforcement-pace-kbps",
         "Throttle Rate (KB/s)",
         "Effective throttle rate in KB/s; only set when the request was throttled.",
         6,
     ),
     EnforcementField(
         "cs_policy_id",
-        "req.http.cs-policy",
+        "req.http.X-Fastly-Media:enforcement-policy",
         "Policy ID",
         "The Content Security policy whose rules were evaluated for the request, when one applied.",
         36,
     ),
     EnforcementField(
         "cs_policy_reason",
-        "req.http.cs-reason",
+        "req.http.X-Fastly-Media:enforcement-reason",
         "Policy Reason",
         "Which rule decided the outcome: a category (country, asn, ...), country_regex, subscriber_id, ip, or exempt:<category>.",
         24,

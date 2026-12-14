@@ -202,7 +202,7 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
                 if line.strip():
                     edge_first_hop_statements.append(f"  {line}")
 
-        # Token extraction likewise feeds capture (x-cs-sub-id / x-cs-content-id →
+        # Token extraction likewise feeds capture (X-Fastly-Media:subscriber-id / X-Fastly-Media:content-id →
         # x-fos-edge-data:cs_sub_id / cs_content_id), so it must also come first.
         if state.token.enabled and (state.token.subscriber_id_expr or state.token.content_id_expr):
             from backend.provision.token_fields import generate_token_vcl_lines

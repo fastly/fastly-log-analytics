@@ -10,8 +10,8 @@ import { useDebounce } from '@/hooks/useDebounce'
 import { customFieldsApi } from '@/lib/api/custom-fields'
 
 /** Headers the generated VCL sets; promoted into the `cs_sub_id` / `cs_content_id` log fields. */
-export const SUBSCRIBER_ID_HEADER = 'req.http.x-cs-sub-id'
-export const CONTENT_ID_HEADER = 'req.http.x-cs-content-id'
+export const SUBSCRIBER_ID_HEADER = 'req.http.X-Fastly-Media:subscriber-id'
+export const CONTENT_ID_HEADER = 'req.http.X-Fastly-Media:content-id'
 
 /**
  * Client-side mirror of the backend's expression guard (backend/core/log_fields.py
@@ -294,8 +294,8 @@ export function ContentSecurityConfigSection({
               <span id="content-security-enforcement-desc" className="text-muted-foreground">
                 {' '}
                 (+~60 bytes) Record whether each request was allowed, blocked, throttled or rate limited, as set by your
-                service&apos;s own VCL in <code>req.http.cs-status</code>, <code>cs-mode</code>, <code>cs-rl-mode</code>{' '}
-                and <code>cs-pace-kbps</code>. Feeds the Enforcement section of Content Security.
+                service&apos;s own VCL in <code>req.http.X-Fastly-Media:enforcement</code>, <code>enforcement-mode</code>,{' '}
+                <code>enforcement-rl-mode</code> and <code>enforcement-pace-kbps</code>. Feeds the Enforcement section of Content Security.
               </span>
             </div>
           </div>

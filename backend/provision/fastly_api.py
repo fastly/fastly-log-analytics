@@ -178,7 +178,7 @@ def get_scrub_vcl_statements(log_fields_config: dict | None) -> list[str]:
         "unset req.http.X-Edge-Prev-Anchor;",
         "unset req.http.x-sigsci-skip-inspection-once;",
     ]
-    # Token: x-cs-sub-id / x-cs-content-id are set from the admin's
+    # Token: X-Fastly-Media:subscriber-id / X-Fastly-Media:content-id are set from the admin's
     # expressions later in this block; a client-supplied value must never
     # survive to be logged.
     from backend.provision.token_fields import TOKEN_FIELD_HEADERS
@@ -366,7 +366,7 @@ def generate_capture_vcl(
             cmcd_lines.pop()
         scrub_lines.extend(cmcd_lines)
 
-    # Token extraction sets req.http.x-cs-sub-id / x-cs-content-id, which
+    # Token extraction sets req.http.X-Fastly-Media:subscriber-id / X-Fastly-Media:content-id, which
     # capture promotes into x-fos-edge-data:cs_sub_id / cs_content_id — so it
     # too must precede capture.
     if token_subscriber_id_expr or token_content_id_expr:

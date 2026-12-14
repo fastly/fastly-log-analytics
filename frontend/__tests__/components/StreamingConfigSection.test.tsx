@@ -88,8 +88,8 @@ test('groups CMCD Metrics and Content Security as independent sub-options', asyn
   expect(screen.getByText('CMCD Metrics')).toBeInTheDocument()
   expect(screen.getByText(/HMAC, JWT, or CAT tokens/)).toBeInTheDocument()
   expect(screen.getByText(/deploys a VCL snippet to your service to extract it/)).toBeInTheDocument()
-  expect(screen.getByText('set req.http.x-cs-sub-id =')).toBeInTheDocument()
-  expect(screen.getByText('set req.http.x-cs-content-id =')).toBeInTheDocument()
+  expect(screen.getByText('set req.http.X-Fastly-Media:subscriber-id =')).toBeInTheDocument()
+  expect(screen.getByText('set req.http.X-Fastly-Media:content-id =')).toBeInTheDocument()
 
   await userEvent.click(box('Enable Content Security'))
   expect(box('Enable Content Security')).toBeChecked()

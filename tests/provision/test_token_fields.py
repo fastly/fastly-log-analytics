@@ -1,7 +1,7 @@
 """Token (subscriber id / content id) system fields + VCL extraction.
 
-Each id is extracted into its header (``req.http.x-cs-sub-id`` /
-``req.http.x-cs-content-id``) by an admin-supplied VCL expression and promoted
+Each id is extracted into its header (``req.http.X-Fastly-Media:subscriber-id`` /
+``req.http.X-Fastly-Media:content-id``) by an admin-supplied VCL expression and promoted
 into the log line by its system-managed field (``cs_sub_id`` /
 ``cs_content_id``). Same two failure modes as CMCD: a field silently dropping
 out of ``log_fields`` (Trap #27) and extraction being emitted after capture
@@ -213,7 +213,7 @@ def test_capture_vcl_orders_extraction_before_capture_for_both_ids():
 
 def test_capture_vcl_omits_extraction_when_disabled():
     recv = generate_capture_vcl({"groups": ["A"], "custom_fields": []})["recv"]
-    assert "x-cs-sub-id" not in recv and "x-cs-content-id" not in recv
+    assert "X-Fastly-Media:subscriber-id" not in recv and "X-Fastly-Media:content-id" not in recv
 
 
 def _state(**token_kw) -> FeatureState:
@@ -241,7 +241,7 @@ def test_declarative_state_content_id_only():
     assert CONTENT_ID_FIELD in names and SUBSCRIBER_ID_FIELD not in names
     recv = generate_consolidated_snippet(state, "vcl_recv")
     _assert_ordered(recv, _CID)
-    assert "x-cs-sub-id" not in recv
+    assert "X-Fastly-Media:subscriber-id" not in recv
 
 
 def test_declarative_state_strips_stale_field_for_cleared_id():
@@ -260,7 +260,7 @@ def test_declarative_state_disabled_emits_nothing():
     state = _state()
     assert not _BOTH & {cf["name"] for cf in state.log_fields.custom_fields}
     recv = generate_consolidated_snippet(state, "vcl_recv")
-    assert "x-cs-sub-id" not in recv and "x-cs-content-id" not in recv
+    assert "X-Fastly-Media:subscriber-id" not in recv and "X-Fastly-Media:content-id" not in recv
 
 
 @pytest.mark.parametrize(
@@ -302,15 +302,15 @@ def test_enforcement_fields_need_token_enabled_and_the_flag():
 def test_enforcement_fields_are_deliver_stage_strings_reading_the_operators_headers():
     defs = {cf["name"]: cf for cf in get_token_fields(_ENFORCEMENT)}
     assert set(defs) == {"cs_status", "cs_mode", "cs_rl_mode", "cs_pace_kbps", "cs_policy_id", "cs_policy_reason"}
-    assert defs["cs_status"]["vcl_log_expression"] == "req.http.cs-status"
-    assert defs["cs_rl_mode"]["vcl_log_expression"] == "req.http.cs-rl-mode"
+    assert defs["cs_status"]["vcl_log_expression"] == "req.http.X-Fastly-Media:enforcement"
+    assert defs["cs_rl_mode"]["vcl_log_expression"] == "req.http.X-Fastly-Media:enforcement-rl-mode"
     assert all(cf["collection_stage"] == "deliver" and cf["duckdb_type"] == "VARCHAR" for cf in defs.values())
     # "check_failed" / "rate_limited" are the longest values; the cap must hold them.
     assert defs["cs_status"]["byte_limit"] >= len("check_failed")
     # A UUID policy id and the longest reason ("exempt:proxy_description") must fit their caps.
-    assert defs["cs_policy_id"]["vcl_log_expression"] == "req.http.cs-policy"
+    assert defs["cs_policy_id"]["vcl_log_expression"] == "req.http.X-Fastly-Media:enforcement-policy"
     assert defs["cs_policy_id"]["byte_limit"] >= 6 * 36
-    assert defs["cs_policy_reason"]["vcl_log_expression"] == "req.http.cs-reason"
+    assert defs["cs_policy_reason"]["vcl_log_expression"] == "req.http.X-Fastly-Media:enforcement-reason"
     assert defs["cs_policy_reason"]["byte_limit"] >= 6 * len("exempt:proxy_description")
 
 
@@ -340,8 +340,8 @@ def test_cfg_reconcile_reasserts_and_drops_enforcement_fields():
 
 def test_enforcement_headers_are_scrubbed_only_while_their_field_is_enabled():
     on = get_scrub_vcl_statements({"custom_fields": get_token_fields(_ENFORCEMENT)})
-    assert {"unset req.http.cs-status;", "unset req.http.cs-rl-mode;"} <= set(on)
-    assert "unset req.http.cs-status;" not in get_scrub_vcl_statements({"custom_fields": []})
+    assert {"unset req.http.X-Fastly-Media:enforcement;", "unset req.http.X-Fastly-Media:enforcement-rl-mode;"} <= set(on)
+    assert "unset req.http.X-Fastly-Media:enforcement;" not in get_scrub_vcl_statements({"custom_fields": []})
 
 
 def test_enforcement_fields_are_promoted_in_vcl_deliver():
@@ -349,5 +349,5 @@ def test_enforcement_fields_are_promoted_in_vcl_deliver():
 
     snippets = generate_capture_vcl({"groups": ["A"], "custom_fields": get_token_fields(_ENFORCEMENT)})
     deliver = snippets["deliver"]
-    assert 'req.http.cs-status != ""' in deliver
-    assert "set req.http.x-fos-edge-data:cs_status = req.http.cs-status;" in deliver
+    assert 'req.http.X-Fastly-Media:enforcement != ""' in deliver
+    assert "set req.http.x-fos-edge-data:cs_status = req.http.X-Fastly-Media:enforcement;" in deliver
