@@ -1,14 +1,10 @@
-"""ClickHouse HTTP boundary, manifest/publication, and high-scale control-plane tests."""
-
 from __future__ import annotations
 
 import asyncio
 import contextvars
 import json
-import os
 import threading
 import traceback
-import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -19,7 +15,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
-import duckdb
 import httpx
 import pytest
 from psycopg_pool import ConnectionPool
@@ -61,6 +56,7 @@ from backend.models.common import DebugQuery
 from backend.utils import telemetry
 from scripts import clickhouse_replay
 from scripts.clickhouse_replay import parser, run
+from tests.gates import require_gate
 
 
 def row(ordinal=0):
@@ -276,6 +272,7 @@ def response(rows=None):
     )
 
 
+@pytest.mark.no_postgres
 def test_allowlisted_tables_and_columns():
     for table in (
         "origin_minute_summary",
@@ -316,12 +313,27 @@ def test_allowlisted_tables_and_columns():
         "origin_ms",
         "edge_ms",
         "cache",
+        "semantic_version",
     ):
         assert column in ch.CLICKHOUSE_HIGH_SCALE_COLUMNS
     assert {"country", "asn", "cmcd"} <= ch.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"]
-    environment = {"browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "country"}
+    environment = {"browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "country", "edge_sid", "trace_id"}
     assert environment <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_vitals_facts"]
     assert environment | {"error_line", "error_col"} <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_error_facts"]
+
+    from backend.high_scale.archive.clickhouse_batch import (
+        _DOMAIN_COLUMNS,
+        _DOMAIN_TABLES,
+        _PUBLICATION_COLUMNS,
+        _PUBLICATION_TABLE,
+    )
+    from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
+
+    assert set(_PUBLICATION_COLUMNS) <= ch.CLICKHOUSE_TABLE_COLUMNS[_PUBLICATION_TABLE]
+    for domain, cols in _DOMAIN_COLUMNS.items():
+        assert set(cols) <= ch.CLICKHOUSE_TABLE_COLUMNS[_DOMAIN_TABLES[domain]]
+    for table_name, cols in _ORIGIN_COLUMNS.values():
+        assert set(cols) <= ch.CLICKHOUSE_TABLE_COLUMNS[table_name]
 
 
 def query_form(request):
@@ -366,6 +378,7 @@ def test_parameters_are_bound_not_interpolated_or_in_url(clients):
     assert seen[0].url.params["query_id"] != seen[1].url.params["query_id"]
 
 
+@pytest.mark.no_postgres
 def test_internal_ddl_and_insert_and_delete(clients, settings):
     sql = f"CREATE TABLE IF NOT EXISTS {ch.CLICKHOUSE_FACT_TABLE} (service_id String) ENGINE = Memory"
     assert (
@@ -412,14 +425,53 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
     assert clients(handler).insert_rows(ch.CLICKHOUSE_FACT_TABLE, columns, [r]) is None
     clients(lambda _: pytest.fail("HTTP called for empty batch")).insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [])
 
-    seen = {}
-    clients(lambda req: seen.update(query_form(req)) or httpx.Response(200, content=b"")).delete_batch_rows(
-        "request_facts", "123e4567-e89b-12d3-a456-426614174000"
-    )
-    assert seen["query"] == [
-        "ALTER TABLE `request_facts` DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2"
+    seen: list[dict] = []
+
+    def delete_handler(req):
+        form = query_form(req)
+        assert "system.tables" not in form["query"][0]
+        seen.append(form)
+        return httpx.Response(200, content=b"")
+
+    def deleted(table: str) -> list[str]:
+        seen.clear()
+        client.delete_batch_rows(table, "123e4567-e89b-12d3-a456-426614174000")
+        assert all(form["param_batch_id"] == ["123e4567-e89b-12d3-a456-426614174000"] for form in seen)
+        return [form["query"][0].split("`")[1] for form in seen]
+
+    client = clients(delete_handler)
+    assert deleted("request_facts") == [
+        "request_facts",
+        "request_insight_hourly_v2",
+        "request_insight_hourly_v2_repair",
+        "request_insight_hourly_v2_repair_marker",
+        "slo_burn_5m",
+        "slo_burn_hourly",
     ]
-    assert seen["param_batch_id"] == ["123e4567-e89b-12d3-a456-426614174000"]
+    assert deleted("request_aggregates") == ["request_aggregates", "request_aggregates_1h"]
+    assert deleted("rum_vitals_facts") == ["rum_vitals_facts"]
+    assert all(
+        form["query"][0].endswith("DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2") for form in seen
+    )
+
+
+def test_high_scale_tables_are_exactly_the_fresh_install_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+
+    from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    statements: list[str] = []
+
+    class _Recorder:
+        def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict]:
+            statements.append(sql)
+            return []
+
+    install_clickhouse_schema(_Recorder())  # type: ignore[arg-type]
+    created = {m.group(1) for s in statements if (m := re.match(r"CREATE TABLE IF NOT EXISTS (\w+)", s))}
+    assert len(created) > 20
+    assert ch.CLICKHOUSE_HIGH_SCALE_TABLES == created
 
 
 @pytest.mark.parametrize("table", ["arbitrary_table", "system.users", "logs; DROP TABLE logs", "`logs`", ""])
@@ -539,6 +591,7 @@ def test_active_query_monitor_pool_acquisition_and_close(clients):
         c.execute("SELECT 1")
 
 
+@pytest.mark.no_postgres
 def test_statistics_and_client_phases_and_section_identity(clients, monkeypatch):
     events = []
     monkeypatch.setattr(ch.logger, "info", lambda event, **kw: events.append((event, kw)))
@@ -711,11 +764,13 @@ def test_app_lifecycle_initializes_probes_and_always_closes(monkeypatch, failure
         patch("backend.main._enforce_data_dir_mounted"),
         patch("backend.main._enforce_proxy_headers_configured"),
         patch("backend.core.metadata.base.ensure_pg_schema"),
-        patch("backend.config.validate_deployment_mode"),
-        patch("backend.utils.telemetry.start_proxy_server"),
+        patch(
+            "backend.main.register_high_scale_services_from_environment",
+            side_effect=RuntimeError("startup") if failure == "startup" else None,
+            return_value=(),
+        ),
         patch("backend.utils.tunnel.get_tunnel_manager"),
         patch("backend.main._bounded_scheduler_shutdown"),
-        patch("backend.core.duckdb.close_all_connections"),
         patch("backend.core.clickhouse.get_clickhouse_client", return_value=c) as initialize,
         patch("backend.core.clickhouse.close_clickhouse_client") as close,
     ):
@@ -727,10 +782,6 @@ def test_app_lifecycle_initializes_probes_and_always_closes(monkeypatch, failure
                 if failure == "serving":
                     raise RuntimeError("serving failure")
 
-        if failure == "startup":
-            monkeypatch.setattr(
-                main, "register_high_scale_services_from_environment", MagicMock(side_effect=RuntimeError("startup"))
-            )
         if failure:
             with pytest.raises((RuntimeError, ch.ClickHouseError)):
                 asyncio.run(run_lifespan())
@@ -842,15 +893,22 @@ def test_summary_headers_and_settings_and_credential_redaction(clients, monkeypa
         assert recorded[-1]["rows_read"] == 10 and recorded[-1]["bytes_read"] == 100
 
 
+@pytest.mark.no_postgres
 def test_query_settings_and_credential_redaction(clients):
     filters = "{'request_facts': 'service_id = \\'svc\\''}"
     seen = []
     clients(lambda req: (seen.append(req), response([{"n": 1}]))[1]).execute(
         "SELECT 1 AS n",
-        settings={"additional_table_filters": filters, "max_result_rows": "11", "result_overflow_mode": "break"},
+        settings={
+            "additional_table_filters": filters,
+            "max_result_rows": "11",
+            "result_overflow_mode": "break",
+            "insert_deduplication_token": "repair-token",
+        },
     )
     params = seen[0].url.params
     assert params["additional_table_filters"] == filters and params["max_result_rows"] == "11"
+    assert params["insert_deduplication_token"] == "repair-token"
 
     for name in ("readonly", "max_memory_usage", "max_execution_time", "query_id", "database", "not_a_setting"):
         with pytest.raises(ValueError, match="setting"):
@@ -865,6 +923,62 @@ def test_query_settings_and_credential_redaction(clients):
     finally:
         telemetry._QUERIES.reset(token)
     assert "hunter2-super-secret" not in recorded and "BY '[REDACTED]'" in recorded
+
+
+@pytest.mark.no_postgres
+def test_query_registry_receives_normalized_redacted_sql_without_query_id(clients, monkeypatch):
+    registered: list[tuple[str, str, str | None]] = []
+    monkeypatch.setattr(
+        ch.query_registry,
+        "register",
+        lambda db_type, sql, *, service_id=None, con=None, pool_slot=None: (
+            registered.append((db_type, sql, service_id)) or 1
+        ),
+    )
+    monkeypatch.setattr(ch.query_registry, "deregister", lambda qid, **kw: None)
+
+    c = clients(lambda _req: response([{"ok": 1}]))
+    c.execute("  SELECT count() FROM request_facts WHERE service_id = {service_id:String}  ", {"service_id": "svc-1"})
+    c.execute("ALTER USER `u` IDENTIFIED WITH sha256_password BY 'top-secret-pw' DEFAULT DATABASE `d`")
+    c.insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [("US",)])
+
+    assert len(registered) == 3
+    assert registered[0][0] == "ClickHouse"
+    assert registered[0][1] == "SELECT count() FROM request_facts WHERE service_id = {service_id:String}"
+    assert "query_id=" not in registered[0][1]
+    assert "top-secret-pw" not in registered[1][1] and "BY '[REDACTED]'" in registered[1][1]
+    assert "query_id=" not in registered[1][1]
+    assert registered[2][1].startswith("INSERT INTO `log_facts`") and "query_id=" not in registered[2][1]
+
+    analyzer_seen: list[httpx.Request] = []
+
+    class AnalyzerTransport(httpx.BaseTransport):
+        def handle_request(self, req: httpx.Request) -> httpx.Response:
+            analyzer_seen.append(req)
+            if "enable_analyzer" in req.url.params:
+                return httpx.Response(
+                    500,
+                    headers={"X-ClickHouse-Exception-Code": "452"},
+                    text="Code: 452. DB::Exception: Setting 'enable_analyzer' cannot be disabled",
+                )
+            return response([{"n": 1}])
+
+    subquery_filter = "{'request_facts': 'batch_id IN (SELECT batch_id FROM pub)'}"
+    ch_client = ch.ClickHouseClient(
+        ch.config.ClickHouseConfig(
+            host="localhost", port=8123, database="analytics", user="default", password="", secure=False
+        ),
+        transport=AnalyzerTransport(),
+    )
+    try:
+        assert ch_client.execute("SELECT 1 AS n", settings={"additional_table_filters": subquery_filter}) == [{"n": 1}]
+        assert ch_client.execute("SELECT 1 AS n", settings={"additional_table_filters": subquery_filter}) == [{"n": 1}]
+    finally:
+        ch_client.close()
+    assert len(analyzer_seen) == 3
+    assert "enable_analyzer" in analyzer_seen[0].url.params
+    assert "enable_analyzer" not in analyzer_seen[1].url.params
+    assert "enable_analyzer" not in analyzer_seen[2].url.params
 
 
 @pytest.fixture
@@ -965,11 +1079,12 @@ def test_observer_gauges_errors_and_stop(monkeypatch):
     make.assert_not_called()
 
 
-def _rows_from_fixture(con) -> list[tuple]:
+def _rows_from_fixture(rows_data: list[dict]) -> list[tuple]:
     out = []
-    for idx, r in enumerate(con.execute("SELECT * FROM fixture").fetch_arrow_table().to_pylist()):
-        r["row_ordinal"] = idx
-        out.append(canonical_row(r))
+    for idx, r in enumerate(rows_data):
+        row_copy = dict(r)
+        row_copy["row_ordinal"] = idx
+        out.append(canonical_row(row_copy))
     return out
 
 
@@ -990,19 +1105,23 @@ def fixture():
         0,
         digest_rows(()),
     )
-    con = duckdb.connect()
-    con.execute(
-        "CREATE TABLE fixture AS SELECT 'source' AS source_identity, "
-        "'2026-09-01 00:00:00'::TIMESTAMP AS timestamp, NULL::VARCHAR AS country, "
-        "'192.0.2.1' AS ip, '/' AS url, 1::BIGINT AS conn_requests FROM range(5)"
-    )
-    yield dataset, objects, fos, con
-    con.close()
+    rows_data = [
+        {
+            "source_identity": "source",
+            "timestamp": datetime(2026, 9, 1, 0, 0, 0),
+            "country": None,
+            "ip": "192.0.2.1",
+            "url": "/",
+            "conn_requests": 1,
+        }
+        for _ in range(5)
+    ]
+    yield dataset, objects, fos, rows_data
 
 
 def test_fos_artifacts_roundtrip_corrupt_and_head_mismatch(fixture):
-    dataset, objects, fos, con = fixture
-    all_rows = _rows_from_fixture(con)
+    dataset, objects, fos, rows_data = fixture
+    all_rows = _rows_from_fixture(rows_data)
     artifacts = [objects.put(dataset, tuple(all_rows[i : i + 2])) for i in range(0, len(all_rows), 2)]
     rows = tuple(r for a in artifacts for r in objects.load(a).rows)
     assert [r[1] for r in rows] == list(range(5)) and digest_rows(rows) == digest_rows(tuple(all_rows))
@@ -1060,11 +1179,6 @@ def test_cli_dryrun_and_validation_and_flush(monkeypatch, mode):
     events.clear()
     monkeypatch.setattr(clickhouse_replay, "run", MagicMock(side_effect=ValueError("PRIVATE")))
     assert clickhouse_replay.main() == 1 and events == ["flush", "close"]
-
-
-@unittest.skipUnless(os.getenv("RUN_CLICKHOUSE_INTEGRATION") == "1", "explicit real-engine gate")
-class PublicationIntegration(unittest.TestCase):
-    pass
 
 
 @pytest.fixture
@@ -1299,9 +1413,6 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
     pool2.close.assert_called_once()
 
 
-# ── Merged from tests/core/test_high_scale_postgres_control.py ──
-
-
 def _fake_store() -> tuple[PostgresControlPlane, MagicMock, MagicMock]:
     pool, connection = MagicMock(), MagicMock()
     pool.connection.return_value.__enter__.return_value = connection
@@ -1400,15 +1511,20 @@ def _archive_row(
 def test_schema_and_operational_snapshot_and_db_errors() -> None:
     store, pool, connection = _fake_store()
     store.create_schema()
-    pool.connection.assert_called_once_with()
+    # The schema transaction commits first; the reaper index then builds on its own autocommit connection.
+    assert pool.connection.call_count == 2
     connection.transaction.assert_called_once_with()
-    ddl = connection.execute.call_args.args[0]
+    statements = [c.args[0] for c in connection.execute.call_args_list]
+    ddl = next(s for s in statements if "CREATE TABLE IF NOT EXISTS" in s)
+    assert statements.index(ddl) < statements.index("SELECT pg_try_advisory_lock(%s)")
     for tbl in (
         "high_scale_ownership",
         "high_scale_source_objects",
         "high_scale_archive_manifests",
         "high_scale_batch_claims",
         "high_scale_deletion_authorizations",
+        "high_scale_migration_state",
+        "high_scale_migration_desired_membership",
     ):
         assert f"CREATE TABLE IF NOT EXISTS {tbl}" in ddl
 
@@ -1625,9 +1741,7 @@ def _manifest(*, service_id: str = "svc", manifest_id: str = "manifest-1") -> Ar
 
 @pytest.mark.postgres_integration
 def test_postgres_control_plane_end_to_end() -> None:
-    dsn = os.getenv("HIGH_SCALE_POSTGRES_TEST_DSN")
-    if not dsn:
-        pytest.skip("HIGH_SCALE_POSTGRES_TEST_DSN is not set")
+    dsn = require_gate("HIGH_SCALE_POSTGRES_TEST_DSN")
 
     service_id = f"test-high-scale-{uuid4()}"
     pool = ConnectionPool(conninfo=dsn, kwargs={"autocommit": False}, min_size=1, max_size=2, timeout=5)
@@ -1667,7 +1781,11 @@ def test_postgres_control_plane_end_to_end() -> None:
                 expected_owner_epoch=owner.owner_epoch,
             )
         store.acknowledge_sources_batch(
-            service_id, [source.object_key], manifest_id=manifest.manifest_id, expected_owner_epoch=owner.owner_epoch
+            service_id,
+            [source.object_key],
+            manifest_id=manifest.manifest_id,
+            expected_owner_epoch=owner.owner_epoch,
+            claim_tokens=(store.source(service_id, source.object_key).claim_token,),
         )
         store.transition_archive_manifest(
             manifest.manifest_id,
@@ -1698,9 +1816,6 @@ def test_postgres_control_plane_end_to_end() -> None:
                     connection.execute(f"DELETE FROM {tbl} WHERE service_id=%s", (service_id,))
         finally:
             pool.close()
-
-
-# ── Merged from tests/core/test_high_scale_sections.py ──
 
 
 def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) -> None:
@@ -1779,3 +1894,444 @@ def test_sections_propagation_queue_wait_persistence_and_nesting(monkeypatch) ->
     assert [r["service_id"] for r in scopes] == ["service-parent", "service-child", "service-parent"]
     assert scopes[1]["parent_section_id"] == scopes[0]["section_id"] and child.timings()[0]["outcome"] == "error"
     assert "private-value" not in str(child.timings()) and current_clickhouse_scope()["section_id"] is None
+
+
+@pytest.mark.no_postgres
+def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_and_star_subqueries(
+    settings, monkeypatch
+) -> None:
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        c._enable_cf_rewrite_in_tests = True
+        monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: _snapshot({"request": (_BATCH_A,)}))
+
+        direct_sql = "SELECT custom_fields['pop'] FROM request_facts WHERE service_id = {service_id:String}"
+        assert "`_cf_pop`" in c.rewrite_publication_fence(direct_sql, {"service_id": "svc_alpha"})
+
+        for console_or_star_sql in (
+            "SELECT * FROM (\nSELECT url, custom_fields['pop'], custom_fields['status'] FROM request_facts\n) LIMIT 51",
+            "WITH q AS (SELECT * FROM request_facts) SELECT q.url, q.custom_fields['pop'] FROM q WHERE q.custom_fields['status'] = '200'",
+            "SELECT sub.url, sub.custom_fields['pop'] FROM (SELECT a.* FROM request_facts AS a) AS sub WHERE sub.custom_fields['status'] = '200'",
+        ):
+            out = c.rewrite_publication_fence(console_or_star_sql, {"service_id": "svc_alpha"})
+            assert "`_cf_" not in out, f"Unexpected _cf_ rewrite in: {out}"
+            assert "custom_fields['pop']" in out
+
+        # Explicit rewrite_cf=False skips `_cf_*` while preserving publication fence:
+        fenced_sql = (
+            "SELECT custom_fields['pop'] FROM request_facts WHERE service_id = {service_id:String} "
+            "AND batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+            "WHERE domain = 'request' AND service_id = {service_id:String})"
+        )
+        out_no_cf = c.rewrite_publication_fence(fenced_sql, {"service_id": "svc_alpha"}, rewrite_cf=False)
+        assert "`_cf_pop`" not in out_no_cf
+        assert "custom_fields['pop']" in out_no_cf
+        assert (
+            f"(batch_id NOT IN (toUUID('{_BATCH_A}')) AND batch_id NOT IN (SELECT toUUID(batch_id) "
+            "FROM high_scale_batch_publications " in out_no_cf
+        )
+
+        regex_literal_sql = (
+            "SELECT 'impossible_distance' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+            "WITH base AS (SELECT custom_fields['ja4'] AS ja4 FROM request_facts WHERE service_id = {service_id:String}) "
+            "SELECT ja4 FROM base"
+            ") UNION ALL "
+            "SELECT 'crawler_disparity' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+            "WITH base AS (SELECT custom_fields['ua'] AS ua FROM request_facts WHERE service_id = {service_id:String}) "
+            "SELECT replaceRegexpOne(ua, '(bot).*$', '') FROM base"
+            ")"
+        )
+        out_regex = c.rewrite_publication_fence(regex_literal_sql, {"service_id": "svc_alpha"})
+        assert "custom_fields[" not in out_regex
+        assert "`_cf_ja4`" in out_regex
+        assert "`_cf_ua`" in out_regex
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_chunks_large_uuid_sets(settings, monkeypatch) -> None:
+    calls: list[tuple[str, dict]] = []
+    stale_bids = [str(UUID(int=i + 1)) for i in range(2500)]
+    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[2499]}
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        calls.append((data["query"], dict(data)))
+        return [{"batch_id": bid} for bid in non_empty_bids if f"'{bid}'" in data["query"]]
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        empty = c._filter_empty_stale_batches("svc_alpha", "request", dict.fromkeys([*stale_bids, "not-a-uuid"], 1))
+        assert len(calls) == 3
+        assert all(f"toUUID('{bid}')" in sql for (sql, _), bid in zip(calls, stale_bids[::1000], strict=True))
+        assert all(len(sql.encode("utf-8")) < 65536 for sql, _ in calls)
+        assert all("not-a-uuid" not in sql for sql, _ in calls)
+        assert empty == set(stale_bids) - non_empty_bids
+    finally:
+        c.close()
+
+
+_FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
+_BATCH_A = str(UUID(int=1))
+_BATCH_B = str(UUID(int=2))
+_REQUEST_FENCE = (
+    "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+    "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible')"
+)
+_REQUEST_DELTA = (
+    "batch_id NOT IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+    "PREWHERE updated_at >= toDateTime64('2026-12-14 09:58:00.250', 3, 'UTC') "
+    "WHERE service_id={service_id:String} AND domain='request' "
+    "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
+)
+
+
+def _fenced(fence: str = _REQUEST_FENCE) -> str:
+    return f"SELECT count() FROM request_facts WHERE publication_state='visible' AND {fence}"
+
+
+@pytest.fixture
+def fence_client(settings, monkeypatch):
+    opened = []
+
+    def build(snapshot):
+        c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+        monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: snapshot)
+        opened.append(c)
+        return c
+
+    yield build
+    for c in opened:
+        c.close()
+
+
+def _snapshot(by_domain=None, taken_at=_FENCE_SNAPSHOT_AT):
+    return ch.client.PendingBatchSnapshot(taken_at=taken_at, by_domain=by_domain or {})
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_with_empty_snapshot_keeps_a_delta_check_instead_of_1_eq_1(fence_client) -> None:
+    out = fence_client(_snapshot()).rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"})
+    assert "1=1" not in out
+    assert out == _fenced(f"({_REQUEST_DELTA})")
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_combines_cached_ids_with_delta_since_snapshot_minus_margin(fence_client) -> None:
+    snapshot = _snapshot({"request": (_BATCH_A, _BATCH_B), "rum": (str(UUID(int=3)),)})
+    out = fence_client(snapshot).rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"})
+    assert out == _fenced(f"(batch_id NOT IN (toUUID('{_BATCH_A}'), toUUID('{_BATCH_B}')) AND {_REQUEST_DELTA})")
+    cutoff = _FENCE_SNAPSHOT_AT - timedelta(seconds=ch.client._PUB_FENCE_DELTA_MARGIN_S)
+    assert ch.client._PUB_FENCE_DELTA_MARGIN_S == 120
+    assert f"updated_at >= toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.250', 3, 'UTC')" in out
+
+
+@pytest.mark.no_postgres
+def test_non_publication_subquery_detection_ignores_only_the_generated_delta(fence_client) -> None:
+    rewritten = fence_client(_snapshot({"request": (_BATCH_A,)})).rewrite_publication_fence(
+        _fenced(), {"service_id": "svc_alpha"}
+    )
+    assert "SELECT" in rewritten.removeprefix("SELECT count() FROM request_facts WHERE")
+    assert ch.client.has_non_publication_subquery(rewritten.split(" WHERE ", 1)[1]) is False
+    assert ch.client.has_non_publication_subquery(_REQUEST_FENCE) is True
+    other = "client_ip IN (SELECT ip FROM blocked) AND " + rewritten.split(" WHERE ", 1)[1]
+    assert ch.client.has_non_publication_subquery(other) is True
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("insert_timeout_s", "pool_timeout_s", "expected_stale_s"),
+    [(30.0, 30.0, 300), (300.0, 60.0, 480)],
+)
+def test_pending_snapshot_stale_threshold_outlasts_the_slowest_chunk_insert(
+    settings, monkeypatch, insert_timeout_s, pool_timeout_s, expected_stale_s
+) -> None:
+    c = ch.ClickHouseClient(
+        replace(settings, insert_timeout_s=insert_timeout_s, pool_timeout_s=pool_timeout_s),
+        transport=_NoNetworkTransport(),
+    )
+    queries: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        queries.append(data["query"])
+        return []
+
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        assert c._compute_pending_batches("svc_alpha") is not None
+        assert f"now() - INTERVAL {expected_stale_s} SECOND) AS is_stale" in queries[0]
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_publication_insert_keeps_the_pending_snapshot_cache(settings) -> None:
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        snapshot = _snapshot({"request": ("ab-1",)})
+        c._pub_fence_cache["svc_alpha"] = (1.0, snapshot)
+        publication = {
+            "batch_id": "ab-1",
+            "service_id": "svc_alpha",
+            "domain": "request",
+            "generation": "1",
+            "batch_digest": "d",
+            "expected_rows": 1,
+            "visible_rows": 0,
+            "quorum_acked": 0,
+            "publication_state": "pending",
+            "manifest_version": 2,
+            "updated_at": _FENCE_SNAPSHOT_AT,
+        }
+        columns, row = list(publication), tuple(publication.values())
+        c.insert_rows("high_scale_batch_publications", columns, [row])
+        assert c._pub_fence_cache.get("svc_alpha") == (1.0, snapshot)
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("replica_rows", "rewritten"),
+    [([{"replicas": 2}], False), ([{"replicas": 1}], True), ([{"replicas": 0}], True), (RuntimeError("denied"), True)],
+)
+def test_publication_fence_rewrite_detects_replicated_publication_table_once_per_client(
+    settings, monkeypatch, replica_rows, rewritten
+) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    replica_queries: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        replica_queries.append(data["query"])
+        if isinstance(replica_rows, Exception):
+            raise replica_rows
+        return replica_rows
+
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: _snapshot())
+        for _ in range(2):
+            out = c.rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"})
+            assert (out != _fenced()) is rewritten
+        assert len(replica_queries) == 1
+        assert "FROM system.replicas" in replica_queries[0]
+        assert "table = 'high_scale_batch_publications'" in replica_queries[0]
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_keeps_original_fence_without_snapshot_or_over_limit(fence_client) -> None:
+    sql = _fenced()
+    assert fence_client(None).rewrite_publication_fence(sql, {"service_id": "svc_alpha"}) == sql
+    too_many = tuple(str(UUID(int=i)) for i in range(251))
+    over = fence_client(_snapshot({"request": too_many}))
+    assert over.rewrite_publication_fence(sql, {"service_id": "svc_alpha"}) == sql
+    for invalid in ("ab-1", "x') OR 1=1 --"):
+        bad_id = fence_client(_snapshot({"request": (_BATCH_A, invalid)}))
+        assert bad_id.rewrite_publication_fence(sql, {"service_id": "svc_alpha"}) == sql
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_keeps_occurrences_without_domain_or_service_predicate(fence_client) -> None:
+    from backend.high_scale._common import VISIBLE_PUBLICATION_FENCE_SQL
+
+    c = fence_client(_snapshot({"request": (_BATCH_A,)}))
+    no_domain = f"SELECT count() FROM request_facts WHERE {VISIBLE_PUBLICATION_FENCE_SQL}"
+    assert c.rewrite_publication_fence(no_domain, {"service_id": "svc_alpha"}) == no_domain
+    no_service = _fenced(
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE domain='request' AND publication_state='visible')"
+    )
+    assert c.rewrite_publication_fence(no_service, {"service_id": "svc_alpha"}) == no_service
+    mixed = f"{_fenced()} UNION ALL {no_domain}"
+    rewritten = _fenced(f"(batch_id NOT IN (toUUID('{_BATCH_A}')) AND {_REQUEST_DELTA})")
+    assert c.rewrite_publication_fence(mixed, {"service_id": "svc_alpha"}) == f"{rewritten} UNION ALL {no_domain}"
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_copies_literal_service_predicate_into_delta(fence_client) -> None:
+    c = fence_client(_snapshot({"request": (_BATCH_A,)}))
+    literal_fence = (
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE service_id = 'svc_alpha' AND domain = 'request' AND publication_state = 'visible')"
+    )
+    out = c.rewrite_publication_fence(_fenced(literal_fence), {"service_id": "svc_alpha"})
+    assert "PREWHERE updated_at >= toDateTime64('2026-12-14 09:58:00.250', 3, 'UTC') " in out
+    assert (
+        "WHERE service_id = 'svc_alpha' AND domain = 'request' "
+        "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')" in out
+    )
+    assert f"batch_id NOT IN (toUUID('{_BATCH_A}')) AND " in out
+    other_service = literal_fence.replace("'svc_alpha'", "'svc_beta'")
+    assert c.rewrite_publication_fence(_fenced(other_service), {"service_id": "svc_alpha"}) == _fenced(other_service)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("profile", ["portable-production", "not-a-profile"])
+def test_publication_fence_rewrite_keeps_original_fence_on_replicated_or_unknown_topology(
+    settings, monkeypatch, profile
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", profile)
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+
+        def _no_snapshot(_sid):
+            raise AssertionError("replicated topology must not consult the pending snapshot")
+
+        monkeypatch.setattr(c, "_get_pending_batches", _no_snapshot)
+        assert c.rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"}) == _fenced()
+    finally:
+        c.close()
+
+
+class _NoNetworkTransport(httpx.BaseTransport):
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no network expected")
+
+
+@pytest.mark.no_postgres
+def test_pending_snapshot_query_runs_outside_the_fence_lock_and_is_single_flight(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    started, release = threading.Event(), threading.Event()
+    queries: list[str] = []
+    lock_held: list[bool] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        queries.append(data["query"])
+        lock_held.append(c._pub_fence_lock.locked())
+        started.set()
+        assert release.wait(5)
+        return [{"domain": "request", "batch_id": "ab-1", "is_stale": 0, "latest_version": 1}]
+
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(c._get_pending_batches, "svc_alpha") for _ in range(4)]
+            assert started.wait(5)
+            assert c._pub_fence_lock.acquire(timeout=2)
+            c._pub_fence_lock.release()
+            release.set()
+            results = [f.result(timeout=5) for f in futures]
+        assert len(queries) == 1 and lock_held == [False]
+        assert all(r is results[0] for r in results)
+        assert dict(results[0].by_domain) == {"request": ("ab-1",)}
+        assert results[0].taken_at.tzinfo is not None
+    finally:
+        release.set()
+        c.close()
+
+
+def _cf_probe_rows(sql: str) -> list[dict]:
+    keys = sorted(ch._MATERIALIZED_CF_KEYS)
+    if "system.columns" in sql:
+        return [{"name": f"_cf_{k}"} for k in keys]
+    if "system.mutations" in sql:
+        return [{"command": f"MATERIALIZE COLUMN _cf_{keys[0]}"}]
+    if "system.parts_columns" in sql:
+        return [{"column": f"_cf_{k}", "with_col": 2} for k in keys[1:]] + [
+            {"column": f"_cf_{keys[1]}_x", "with_col": 1}
+        ]
+    return [{"active_parts": 2}]
+
+
+@pytest.mark.no_postgres
+def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_closed(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._enable_cf_rewrite_in_tests = True
+    queries: list[str] = []
+    fail = False
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        queries.append(data["query"])
+        if fail:
+            raise RuntimeError("clickhouse down")
+        return _cf_probe_rows(data["query"])
+
+    expected = frozenset(sorted(ch._MATERIALIZED_CF_KEYS)[1:])
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = [f.result(timeout=5) for f in [pool.submit(c._ready_materialized_cf_keys) for _ in range(4)]]
+        assert results == [expected] * 4
+        assert len(queries) == 4
+        assert c._ready_materialized_cf_keys() == expected and len(queries) == 4
+        assert c._has_materialized_cf_columns() is False
+
+        cached_at, _ = c._cf_materialized_cache
+        c._cf_materialized_cache = (cached_at - 10.5, expected)
+        fail = True
+        assert c._ready_materialized_cf_keys() == frozenset()
+        assert len(queries) == 5
+        assert c._ready_materialized_cf_keys() == frozenset() and len(queries) == 5
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_materialized_cf_probe_runs_outside_the_fence_lock_and_is_single_flight(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._enable_cf_rewrite_in_tests = True
+    started, release = threading.Event(), threading.Event()
+    queries: list[str] = []
+    lock_held: list[bool] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        queries.append(data["query"])
+        lock_held.append(c._pub_fence_lock.locked())
+        started.set()
+        assert release.wait(5)
+        return _cf_probe_rows(data["query"])
+
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(c._ready_materialized_cf_keys) for _ in range(4)]
+            assert started.wait(5)
+            acquired = c._pub_fence_lock.acquire(timeout=2)
+            if acquired:
+                c._pub_fence_lock.release()
+            release.set()
+            results = [f.result(timeout=5) for f in futures]
+        assert acquired
+        assert len(queries) == 4 and lock_held == [False] * 4
+        assert results == [frozenset(sorted(ch._MATERIALIZED_CF_KEYS)[1:])] * 4
+    finally:
+        release.set()
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_empty_stale_verdict_is_reprobed_when_the_batch_gets_a_newer_publication_version(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(51)]
+    retried = stale_bids[7]
+    versions = dict.fromkeys(stale_bids, 1)
+    landed: set[str] = set()
+    probes: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        if "FROM `request_facts`" in sql:
+            probes.append(sql)
+            return [{"batch_id": bid} for bid in landed if f"'{bid}'" in sql]
+        return [
+            {"domain": "request", "batch_id": bid, "is_stale": 1, "latest_version": versions[bid]} for bid in stale_bids
+        ]
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        first = c._compute_pending_batches("svc_alpha")
+        assert first is not None and first.by_domain == {}
+        assert len(probes) == 1
+
+        versions[retried] = 2
+        landed.add(retried)
+        second = c._compute_pending_batches("svc_alpha")
+        assert second is not None
+        assert second.by_domain == {"request": (retried,)}
+        assert len(probes) == 2 and f"'{retried}'" in probes[1]
+        assert all(f"'{bid}'" not in probes[1] for bid in stale_bids if bid != retried)
+    finally:
+        c.close()

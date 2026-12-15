@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Globe, Info, Zap } from 'lucide-react'
 import * as maplibregl from 'maplibre-gl'
+import 'maplibre-gl/dist/maplibre-gl.css'
 import { useTheme } from 'next-themes'
 import { addCountryBaseLayer, updateCountryBaseLayerTheme, useMapResize } from '@/components/Map/ChoroplethMap'
 import { CHART_COLORS, cn, formatCount } from '@/lib/utils'
@@ -12,17 +13,21 @@ import { InsightModalShell } from './InsightModalShell'
 maplibregl.setWorkerUrl('/maplibre-gl-worker.mjs')
 
 function buildPhysicsFeatures(data: ImpossibleDistanceData): GeoJSON.FeatureCollection {
+  const clientLon = data.client_lon!
+  const clientLat = data.client_lat!
+  const popLon = data.pop_lon!
+  const popLat = data.pop_lat!
   return {
     type: 'FeatureCollection',
     features: [
       {
         type: 'Feature',
-        geometry: { type: 'Point', coordinates: [data.client_lon, data.client_lat] },
+        geometry: { type: 'Point', coordinates: [clientLon, clientLat] },
         properties: { type: 'client', title: 'Client' },
       },
       {
         type: 'Feature',
-        geometry: { type: 'Point', coordinates: [data.pop_lon, data.pop_lat] },
+        geometry: { type: 'Point', coordinates: [popLon, popLat] },
         properties: { type: 'pop', title: `POP: ${data.pop}` },
       },
       {
@@ -30,8 +35,8 @@ function buildPhysicsFeatures(data: ImpossibleDistanceData): GeoJSON.FeatureColl
         geometry: {
           type: 'LineString',
           coordinates: [
-            [data.client_lon, data.client_lat],
-            [data.pop_lon, data.pop_lat],
+            [clientLon, clientLat],
+            [popLon, popLat],
           ],
         },
         properties: { type: 'path' },
@@ -42,8 +47,8 @@ function buildPhysicsFeatures(data: ImpossibleDistanceData): GeoJSON.FeatureColl
 
 function fitPhysicsBounds(map: maplibregl.Map, data: ImpossibleDistanceData): void {
   const bounds = new maplibregl.LngLatBounds()
-  bounds.extend([data.client_lon, data.client_lat])
-  bounds.extend([data.pop_lon, data.pop_lat])
+  bounds.extend([data.client_lon!, data.client_lat!])
+  bounds.extend([data.pop_lon!, data.pop_lat!])
   map.fitBounds(bounds, { padding: 50, maxZoom: 5, duration: 0 })
 }
 
@@ -53,6 +58,10 @@ function PhysicsMap({ data, isDark }: { data: ImpossibleDistanceData; isDark: bo
   const [mapError, setMapError] = useState<string | null>(null)
 
   const hasCoords =
+    data.client_lat != null &&
+    data.client_lon != null &&
+    data.pop_lat != null &&
+    data.pop_lon != null &&
     Number.isFinite(data.client_lat) &&
     Number.isFinite(data.client_lon) &&
     Number.isFinite(data.pop_lat) &&
@@ -76,7 +85,7 @@ function PhysicsMap({ data, isDark }: { data: ImpossibleDistanceData; isDark: bo
               },
             ],
           },
-          center: [(data.client_lon + data.pop_lon) / 2, (data.client_lat + data.pop_lat) / 2],
+          center: [(data.client_lon! + data.pop_lon!) / 2, (data.client_lat! + data.pop_lat!) / 2],
           zoom: 1,
           renderWorldCopies: false,
           preserveDrawingBuffer: true,
@@ -181,6 +190,10 @@ export function ImpossibleDistanceModal({
   if (!data) return null
 
   const hasCoords =
+    data.client_lat != null &&
+    data.client_lon != null &&
+    data.pop_lat != null &&
+    data.pop_lon != null &&
     Number.isFinite(data.client_lat) &&
     Number.isFinite(data.client_lon) &&
     Number.isFinite(data.pop_lat) &&
@@ -188,10 +201,10 @@ export function ImpossibleDistanceModal({
 
   const c = 299792.458
   const c_fibre = 200000
-  const one_way_ms = data.tcp_rtt / 2 / 1000
-  const required_speed = data.distance_km / (one_way_ms / 1000)
-  const violation_ratio = required_speed / c_fibre
-  const exceeds_vacuum = required_speed > c
+  const one_way_ms = data.tcp_rtt != null && data.tcp_rtt > 0 ? data.tcp_rtt / 2 / 1000 : null
+  const required_speed = data.distance_km != null && one_way_ms != null ? data.distance_km / (one_way_ms / 1000) : null
+  const violation_ratio = required_speed != null ? required_speed / c_fibre : null
+  const exceeds_vacuum = required_speed != null && required_speed > c
 
   return (
     <InsightModalShell
@@ -211,7 +224,7 @@ export function ImpossibleDistanceModal({
               <div className="flex items-center gap-2 bg-background/90 backdrop-blur-sm px-2 py-1 rounded border text-[11px] sm:text-[10px] shadow-sm">
                 <div className="h-2 w-2 rounded-full bg-[#3b82f6]" />
                 <span>
-                  Client: {data.client_lat.toFixed(2)}, {data.client_lon.toFixed(2)}
+                  Client: {data.client_lat!.toFixed(2)}, {data.client_lon!.toFixed(2)}
                   {data.city || data.country
                     ? ` (${[data.city, data.country].filter(Boolean).join(', ')})`
                     : ''}
@@ -220,7 +233,7 @@ export function ImpossibleDistanceModal({
               <div className="flex items-center gap-2 bg-background/90 backdrop-blur-sm px-2 py-1 rounded border text-[11px] sm:text-[10px] shadow-sm">
                 <div className="h-2 w-2 rounded-full bg-[#22c55e]" />
                 <span>
-                  POP ({data.pop}): {data.pop_lat.toFixed(2)}, {data.pop_lon.toFixed(2)}
+                  POP ({data.pop}): {data.pop_lat!.toFixed(2)}, {data.pop_lon!.toFixed(2)}
                 </span>
               </div>
             </div>
@@ -235,11 +248,15 @@ export function ImpossibleDistanceModal({
             <div className="grid grid-cols-2 gap-2">
               <div className="p-2 rounded-md bg-muted/50 border">
                 <p className="text-[11px] sm:text-[10px] text-muted-foreground">TCP RTT</p>
-                <p className="font-mono text-sm">{(data.tcp_rtt / 1000).toFixed(1)} ms</p>
+                <p className="font-mono text-sm">
+                  {data.tcp_rtt != null ? `${(data.tcp_rtt / 1000).toFixed(1)} ms` : '—'}
+                </p>
               </div>
               <div className="p-2 rounded-md bg-muted/50 border">
                 <p className="text-[11px] sm:text-[10px] text-muted-foreground">Geo Distance</p>
-                <p className="font-mono text-sm">{formatCount(data.distance_km)} km</p>
+                <p className="font-mono text-sm">
+                  {data.distance_km != null ? `${formatCount(data.distance_km)} km` : '—'}
+                </p>
               </div>
             </div>
           </div>
@@ -257,17 +274,18 @@ export function ImpossibleDistanceModal({
             </h4>
             <div className="space-y-1">
               <p className="text-xs leading-relaxed">
-                To cover {formatCount(data.distance_km)} km in {one_way_ms.toFixed(2)} ms (one-way),
+                To cover {data.distance_km != null ? `${formatCount(data.distance_km)} km` : '—'} in{' '}
+                {one_way_ms != null ? `${one_way_ms.toFixed(2)} ms` : '—'} (one-way),
                 the signal would need to travel at:
               </p>
               <p className="font-mono text-lg font-bold text-center py-1">
-                {formatCount(required_speed, { maximumFractionDigits: 0 })} km/s
+                {required_speed != null ? `${formatCount(required_speed, { maximumFractionDigits: 0 })} km/s` : '—'}
               </p>
               <div className="space-y-1 text-xs sm:text-[11px]">
                 <div className="flex justify-between items-center">
                   <span>vs. Fibre Speed (~200k km/s)</span>
                   <span className="font-bold text-red-500">
-                    {(violation_ratio * 100).toFixed(0)}% of limit
+                    {violation_ratio != null ? `${(violation_ratio * 100).toFixed(0)}% of limit` : '—'}
                   </span>
                 </div>
                 {exceeds_vacuum && (

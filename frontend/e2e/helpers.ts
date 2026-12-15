@@ -1,7 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test'
-import { adminGatewayContextOptions } from '../../scripts/lib/admin_gateway_client.cjs'
+import { expect, type APIRequestContext, type Locator, type Page } from '@playwright/test'
 import type { DebugQuery } from '../types/api'
+export { virtualAuthenticator, installPasskeyAuthenticator } from './cloud/authenticator'
 
 declare global {
   interface Window {
@@ -19,21 +19,6 @@ export type DebugResponse = {
   debug_queries?: DebugQuery[]
   _debug_sqlite?: unknown[]
   [key: string]: unknown
-}
-
-/**
- * Configure external origin and admin gateway client TLS options when
- * `PLAYWRIGHT_BASE_URL` is set in the environment.
- */
-export function configureExternalAdminOrigin(): string {
-  const externalOrigin = process.env.PLAYWRIGHT_BASE_URL || ''
-  if (externalOrigin) {
-    test.use({
-      baseURL: externalOrigin,
-      ...adminGatewayContextOptions(externalOrigin),
-    })
-  }
-  return externalOrigin
 }
 
 /**
@@ -82,7 +67,6 @@ export function clsInitScript(): void {
     })
     obs.observe({ type: 'layout-shift', buffered: true })
   } catch {
-    // layout-shift observer unsupported in this browser
   }
 }
 
@@ -111,7 +95,6 @@ export async function measureWarmPaintAndCls(
           if (entries.length > 0) lcp = entries[entries.length - 1].startTime
         }).observe({ type: 'largest-contentful-paint', buffered: true })
       } catch {
-        // ignore if unsupported
       }
       setTimeout(() => resolve({ fcp, lcp, cls: Number(window.__clsScore ?? 0) }), waitMs)
     })
@@ -271,7 +254,6 @@ export async function assertAnalyst403(
   label: string,
   urlBuilder: (serviceId: string) => string[],
 ) {
-  if (process.env.PLAYWRIGHT_BASE_URL) return
   const serviceId = (await getFirstServiceId(page)) ?? 'svc-playwright-e2e'
   let inviteId: string | null = null
   try {
@@ -284,7 +266,9 @@ export async function assertAnalyst403(
     })
     inviteId = seeded.inviteId
     for (const url of urlBuilder(serviceId)) {
-      const res = await page.request.get(url, { headers: { 'x-remote-analyst': '1' } })
+      const res = await page.request.get(url, {
+        headers: { 'x-remote-analyst': '1', host: 'share-e2e.example.com' },
+      })
       expect(res.status()).toBe(403)
       const body = await res.json().catch(() => ({}))
       if (body.error) expect(body.error).toBe('admin_only')

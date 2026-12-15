@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
@@ -30,7 +31,7 @@ from backend.models.admin import (
     SharingTeardownRequest,
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES, OkMessageResponse, OkResponse
-from backend.provision.fastly_api import delete_remote_frontend, deploy_remote_frontend
+from backend.provision.fastly_api import delete_remote_frontend, deploy_remote_frontend, probe_origin_tls
 from backend.utils.remote_access import client_ip
 from backend.utils.runtime_modes import mock_mode_enabled
 from backend.utils.tunnel import build_share_live_payload, get_tunnel_manager
@@ -55,7 +56,6 @@ def _audit(
     share_db.log_share_audit_event(event_type=event_type, email=email, ip_address=resolved_ip, details=details or "")
 
 
-# ── Status & Audit ──────────────────────────────────────────────────────────
 @tunnel_admin_router.get("/banner", response_model=ShareBannerResponse, response_model_exclude_unset=True)
 def share_banner():
     mgr = get_tunnel_manager()
@@ -64,6 +64,8 @@ def share_banner():
 
 def _list_invites_with_last_login() -> list[dict]:
     invites = share_db.get_remote_invites()
+    if not invites:
+        return []
     last_login_by_email = share_db.get_last_login_by_email()
     for inv in invites:
         inv["last_login_at"] = last_login_by_email.get((inv.get("email") or "").strip().lower())
@@ -129,7 +131,6 @@ def audit_logs(
     return {"audit_logs": rows}
 
 
-# ── Tunnel lifecycle ───────────────────────────────────────────────────────
 @tunnel_admin_router.post("/start", response_model=ShareStartResponse, response_model_exclude_unset=True)
 def share_start(payload: ShareStartPayload):
     mgr = get_tunnel_manager()
@@ -150,7 +151,6 @@ def share_panic():
     return get_tunnel_manager().panic()
 
 
-# ── Sharing Domain Deployment ────────────────────────────────────────────────
 def _resolve_fastly_token(token_override: str | None) -> str:
     from backend.utils.router_utils import make_error, stored_fastly_token
 
@@ -172,19 +172,36 @@ def _resolve_fastly_token(token_override: str | None) -> str:
 
 @sharing_domain_router.post("/deploy-frontend", response_model=SharingDeployResponse)
 def deploy_frontend(payload: SharingDeployRequest):
-    from backend.utils.router_utils import mutate_service_config, raise_internal
+    from backend import config as svcconfig
+    from backend.utils.router_utils import make_error, mutate_service_config, raise_internal
 
     token = _resolve_fastly_token(payload.token_override)
+    origin_tls, origin_tls_detail = probe_origin_tls(payload.origin_host, payload.override_host or payload.origin_host)
+    if payload.use_ssl and not origin_tls:
+        raise HTTPException(
+            status_code=422,
+            detail=make_error("origin_tls_unavailable", f"HTTPS to the origin was requested but {origin_tls_detail}"),
+        )
+    origin_port = 443 if origin_tls else payload.origin_port
+    logger.info(
+        "front service origin uses %s on port %d (%s)",
+        "HTTPS" if origin_tls else "plain HTTP",
+        origin_port,
+        origin_tls_detail,
+    )
+    baseline_raw = svcconfig.snapshot_config(payload.service_id) if payload.service_id else None
     try:
         res = deploy_remote_frontend(
             service_name=payload.service_name,
             domain_name=payload.domain_name,
             origin_host=payload.origin_host,
-            origin_port=payload.origin_port,
-            use_ssl=payload.use_ssl,
+            origin_port=origin_port,
+            use_ssl=origin_tls,
             token=token,
             override_host=payload.override_host,
         )
+        res = {**res, "origin_tls": origin_tls, "origin_port": origin_port, "origin_tls_detail": origin_tls_detail}
+        saved_remote = False
         if payload.service_id:
             remote_frontend_spec = {
                 "service_id": res["service_id"],
@@ -196,47 +213,68 @@ def deploy_frontend(payload: SharingDeployRequest):
                 mutate_service_config(
                     payload.service_id, lambda c: c.__setitem__("remote_frontend", remote_frontend_spec)
                 )
+                saved_remote = True
             except Exception as e:
                 logger.warning(f"Could not save remote_frontend to config of service {payload.service_id}: {e}")
         try:
             get_tunnel_manager().start_sharing(public_endpoint=f"https://{res['domain_name']}")
         except Exception as e:
             logger.warning(f"Could not automatically activate sharing for {res['domain_name']}: {e}")
+        if payload.service_id and saved_remote and baseline_raw is not None:
+            svcconfig.record_deployed_config(payload.service_id)
         return res
     except Exception as exc:
+        if payload.service_id and baseline_raw is not None:
+            svcconfig.restore_config_snapshot(payload.service_id, baseline_raw)
         raise_internal(logger, exc)
 
 
 @sharing_domain_router.post("/teardown-frontend", response_model=OkMessageResponse, response_model_exclude_unset=True)
 def teardown_frontend(payload: SharingTeardownRequest):
+    from backend import config as svcconfig
     from backend.utils.router_utils import load_service_config, mutate_service_config, raise_internal
 
     token = _resolve_fastly_token(payload.token_override)
+    baseline_raw: str | None = None
     try:
         cfg = load_service_config(payload.service_id)
+        baseline_raw = svcconfig.snapshot_config(payload.service_id)
         remote_frontend = cfg.get("remote_frontend")
         if not remote_frontend or not remote_frontend.get("service_id"):
             return {"ok": True, "message": "No remote frontend configured or already torn down"}
         remote_service_id = remote_frontend["service_id"]
         delete_remote_frontend(remote_service_id=remote_service_id, token=token)
         mutate_service_config(payload.service_id, lambda c: c.pop("remote_frontend", None))
+        if baseline_raw is not None:
+            svcconfig.record_deployed_config(payload.service_id)
         return {"ok": True, "message": f"Successfully deleted remote frontend service {remote_service_id}"}
     except HTTPException:
         raise
     except Exception as exc:
+        if baseline_raw is not None:
+            svcconfig.restore_config_snapshot(payload.service_id, baseline_raw)
         raise_internal(logger, exc)
 
 
-# ── In-process mock OIDC provider (E2E/dev ONLY, gated on OAUTH_MOCK_IDP=1) ──
-
-mock_idp_router = APIRouter(prefix="/mock-idp", tags=["mock-idp"])
-
 _KID = "mock-idp-key"
 _key: RSAKey | None = None
+_MOCK_IDP_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def mock_idp_enabled() -> bool:
     return mock_mode_enabled("OAUTH_MOCK_IDP")
+
+
+def _require_mock_idp_enabled() -> None:
+    if not mock_idp_enabled():
+        raise HTTPException(status_code=404, detail={"error": "not_found"})
+
+
+mock_idp_router = APIRouter(
+    prefix="/mock-idp",
+    tags=["mock-idp"],
+    dependencies=[Depends(_require_mock_idp_enabled)],
+)
 
 
 def _signing_key() -> RSAKey:
@@ -276,15 +314,67 @@ def jwks():
     return {"keys": [_signing_key().as_dict(private=False)]}
 
 
+def _allowed_mock_idp_origins() -> set[tuple[str, str]]:
+    origins: set[tuple[str, str]] = set()
+    candidates = [
+        os.getenv("OAUTH_REDIRECT_BASE", "").strip(),
+        _issuer(),
+        get_tunnel_manager().state.public_endpoint or "",
+    ]
+    for raw in candidates:
+        if not raw:
+            continue
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            continue
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            origins.add((parsed.scheme.lower(), parsed.netloc.lower()))
+    return origins
+
+
+def _validate_mock_idp_redirect_uri(redirect_uri: str) -> str:
+    if (
+        not redirect_uri
+        or not isinstance(redirect_uri, str)
+        or "\\" in redirect_uri
+        or "#" in redirect_uri
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in redirect_uri)
+        or any(c.isspace() for c in redirect_uri)
+    ):
+        raise HTTPException(status_code=400, detail={"error": "invalid_redirect_uri"})
+    if redirect_uri.startswith("/"):
+        if redirect_uri.startswith("//") or "://" in redirect_uri:
+            raise HTTPException(status_code=400, detail={"error": "invalid_redirect_uri"})
+        return redirect_uri
+    try:
+        parsed = urlsplit(redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "invalid_redirect_uri"}) from exc
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise HTTPException(status_code=400, detail={"error": "invalid_redirect_uri"})
+    host = parsed.hostname.lower().rstrip(".")
+    origin = (parsed.scheme.lower(), parsed.netloc.lower())
+    if host not in _MOCK_IDP_LOOPBACK_HOSTS and origin not in _allowed_mock_idp_origins():
+        raise HTTPException(status_code=400, detail={"error": "invalid_redirect_uri"})
+    return redirect_uri
+
+
 @mock_idp_router.get("/authorize")
 def authorize(request: Request, redirect_uri: str, state: str, nonce: str):
     """Auto-approve: bounce straight back to redirect_uri with an authorization
     code that carries the (test-controlled) identity + the request nonce."""
+    safe_redirect = _validate_mock_idp_redirect_uri(redirect_uri)
     email = request.cookies.get("mock_idp_email") or os.getenv("OAUTH_MOCK_IDP_EMAIL", "e2e-analyst@example.com")
     email_verified = (request.cookies.get("mock_idp_email_verified") or "true").lower() != "false"
     code = _b64url({"email": email, "nonce": nonce, "sub": f"mock-sub-{email}", "ev": email_verified})
-    sep = "&" if "?" in redirect_uri else "?"
-    return RedirectResponse(f"{redirect_uri}{sep}code={code}&state={state}", status_code=302)
+    sep = "&" if "?" in safe_redirect else "?"
+    return RedirectResponse(f"{safe_redirect}{sep}code={code}&state={quote(state, safe='')}", status_code=302)
 
 
 @mock_idp_router.post("/token")

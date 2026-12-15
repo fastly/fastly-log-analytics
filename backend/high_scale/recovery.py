@@ -106,7 +106,6 @@ class RecoveryReport:
 def _evaluate_capacity_gate(
     measurement: RecoveryCapacityMeasurement | None, *, service_id: str, domain: str, rebuild_id: str
 ) -> RecoveryCapacityReport | None:
-    """Evaluate the measured profile before any replay work starts."""
     if measurement is None:
         return None
     report = evaluate_recovery_capacity(measurement)

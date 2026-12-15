@@ -1,7 +1,7 @@
 /**
- * R-13 (testing_suite_audit_2026-06-14.md). Drive the openapi-fetch client
- * against a real FastAPI process so the wire serialisation (Pydantic →
- * JSON → openapi-fetch decode → generated TS type) is verified end-to-end.
+ * Drive the openapi-fetch client against a real FastAPI process so the wire
+ * serialisation (Pydantic → JSON → openapi-fetch decode → generated TS type)
+ * is verified end-to-end.
  *
  * Lives outside __tests__/ so this file is the only one in the project
  * that pays the ~3 s backend boot cost. The rest of the vitest suite
@@ -58,7 +58,6 @@ describe('frontend → backend HTTP contract', () => {
     }
   })
 
-  // ── Meta + health ────────────────────────────────────────────────
   it('GET /api/health returns {status: string}', async () => {
     const { data, error, response } = await client.GET('/api/health')
     expect(error).toBeUndefined()
@@ -66,13 +65,11 @@ describe('frontend → backend HTTP contract', () => {
     expect(typeof (data as { status?: string } | undefined)?.status).toBe('string')
   })
 
-  // ── Bootstrap (FE reads on every page) ───────────────────────────
   it('GET /api/bootstrap returns the bootstrap envelope shape', async () => {
     const { data, error, response } = await client.GET('/api/bootstrap')
     expect(error).toBeUndefined()
     expect(response.status).toBe(200)
     expect(Array.isArray(data?.services)).toBe(true)
-    // Fresh sandbox has no services configured.
     expect(data?.services).toEqual([])
   })
 
@@ -92,7 +89,6 @@ describe('frontend → backend HTTP contract', () => {
     expect(Array.isArray(data?.services)).toBe(true)
   })
 
-  // ── Admin (sandbox-empty 200s) ───────────────────────────────────
   it('GET /api/admin/system-jobs returns {jobs: array}', async () => {
     const { data, error, response } = await client.GET('/api/admin/system-jobs')
     expect(error).toBeUndefined()
@@ -106,7 +102,6 @@ describe('frontend → backend HTTP contract', () => {
     expect(response.status).toBe(200)
     const body = data as { sources?: unknown[]; rdns?: { total?: number; pending?: number } }
     expect(Array.isArray(body?.sources)).toBe(true)
-    // BotSourcesPanel reads data.rdns.total without optional chaining.
     expect(typeof body?.rdns?.total).toBe('number')
   })
 
@@ -125,21 +120,11 @@ describe('frontend → backend HTTP contract', () => {
     expect(response.status).toBe(200)
   })
 
-  // ── Admin (service-scoped — accept either 200 or 4xx on empty
+  // Service-scoped admin route: accept either 200 or 4xx on an empty
   // sandbox; assert the wire layer is reachable and the error envelope
-  // matches FastAPI's {detail} contract) ───────────────────────────
-  it('GET /api/admin/storage-info is callable; reachable on the wire', async () => {
-    const { response } = await client.GET('/api/admin/storage-info')
-    expect([200, 400].includes(response.status)).toBe(true)
-  })
-
+  // matches FastAPI's {detail} contract.
   it('GET /api/admin/metadata-storage is callable; reachable on the wire', async () => {
     const { response } = await client.GET('/api/admin/metadata-storage')
-    expect([200, 400].includes(response.status)).toBe(true)
-  })
-
-  it('GET /api/admin/storage-calendar is callable; reachable on the wire', async () => {
-    const { response } = await client.GET('/api/admin/storage-calendar')
     expect([200, 400].includes(response.status)).toBe(true)
   })
 
@@ -148,7 +133,6 @@ describe('frontend → backend HTTP contract', () => {
   // socket in a state that causes the NEXT fetch on the same agent to
   // fail with TypeError. Covered on dev/prod where the fixture exists.
 
-  // ── Admin share ──────────────────────────────────────────────────
   it('GET /api/admin/share/banner is callable; reachable on the wire', async () => {
     // Empty sandbox can 4xx on share-table reads before the share is
     // ever initialized. Pin only that the call completes — when sharing
@@ -166,8 +150,6 @@ describe('frontend → backend HTTP contract', () => {
     const { data, error, response } = await client.GET('/api/admin/share/wordphrase')
     expect(error).toBeUndefined()
     expect(response.status).toBe(200)
-    // The route returns a one-shot passcode the admin uses to mint an
-    // analyst invite. Pin the key name; treat the value as opaque.
     expect(typeof (data as { passcode?: string } | undefined)?.passcode).toBe('string')
   })
 
@@ -178,7 +160,6 @@ describe('frontend → backend HTTP contract', () => {
     expect(Array.isArray((data as { audit_logs?: unknown[] } | undefined)?.audit_logs)).toBe(true)
   })
 
-  // ── Cron / observability ─────────────────────────────────────────
   it('GET /api/cron-runs is callable; reachable on the wire', async () => {
     // Requires active service; 400 with {detail: {no_service: true}} is
     // the documented empty-sandbox response. When seeded the response
@@ -188,12 +169,10 @@ describe('frontend → backend HTTP contract', () => {
   })
 
   it('GET /api/audit-logs is callable; reachable on the wire', async () => {
-    // Same pattern as cron-runs — service-scoped, 400 on empty sandbox.
     const { response } = await client.GET('/api/audit-logs')
     expect([200, 400].includes(response.status)).toBe(true)
   })
 
-  // ── Log fields catalog ───────────────────────────────────────────
   it('GET /api/log-fields/catalog returns {groups: array}', async () => {
     const { data, error, response } = await client.GET('/api/log-fields/catalog')
     expect(error).toBeUndefined()
@@ -201,18 +180,14 @@ describe('frontend → backend HTTP contract', () => {
     expect(Array.isArray((data as { groups?: unknown[] } | undefined)?.groups)).toBe(true)
   })
 
-  // ── Service-scoped read (without seeded config) ──────────────────
   it('GET /api/services/{service_id}/log-fields is callable; reachable on the wire', async () => {
     const { response } = await client.GET(
       '/api/services/{service_id}/log-fields',
       { params: { path: { service_id: 'svc-not-seeded' } } },
     )
-    // Empty sandbox → 404 on an unknown service. Contract value is the
-    // call decodes.
     expect([200, 400, 404].includes(response.status)).toBe(true)
   })
 
-  // ── Saved views / alerts (admin-side, sandbox-empty 200s) ────────
   it('GET /api/views/{service_id} is callable; reachable on the wire', async () => {
     const { response } = await client.GET(
       '/api/views/{service_id}',
@@ -229,7 +204,6 @@ describe('frontend → backend HTTP contract', () => {
     expect(Array.isArray((data as { data?: unknown[] } | undefined)?.data)).toBe(true)
   })
 
-  // ── Share / Auth config & OAuth ──────────────────────────────────
   it('GET /api/share/auth-config returns {passcode_enabled, providers}', async () => {
     const { data, error, response } = await client.GET('/api/share/auth-config')
     expect(error).toBeUndefined()
@@ -248,7 +222,6 @@ describe('frontend → backend HTTP contract', () => {
     expect(adminTos.response.status).toBe(200)
   })
 
-  // ── Admin slow-queries / quarantine / insight-availability ───────
   it('GET /api/admin/slow-queries is callable; reachable on the wire', async () => {
     const { response } = await client.GET('/api/admin/slow-queries')
     expect([200, 400].includes(response.status)).toBe(true)

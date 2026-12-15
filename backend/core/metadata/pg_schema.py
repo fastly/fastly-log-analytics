@@ -9,6 +9,7 @@ import sys
 import threading
 import time as _t
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from backend.core.metadata import pg_pool as pg_connection
@@ -17,44 +18,12 @@ from backend.core.metadata.pg_pool import (
     get_con_readonly,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.date_utils import iso_z
 
 logger = logging.getLogger(__name__)
 
 
-# ── Schema ────────────────────────────────────────────────────────────────────
-
-
 _SCHEMA = [
-    """
-    CREATE TABLE IF NOT EXISTS ingest_ledger (
-        service_id TEXT NOT NULL,
-        object_key TEXT NOT NULL,
-        etag TEXT,
-        size_bytes INTEGER,
-        status TEXT NOT NULL CHECK (status IN ('discovered','claimed','committed','quarantined','dead_letter')),
-        claimed_by TEXT,
-        claimed_at REAL,
-        lease_generation INTEGER NOT NULL DEFAULT 0,
-        committed_at REAL,
-        published_at REAL,
-        snapshot_ref TEXT,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT,
-        error_kind TEXT,
-        next_attempt_at REAL,
-        discovered_at REAL,
-        originating_task TEXT,
-        originating_run_id INTEGER,
-        outcome_counters TEXT NOT NULL DEFAULT '{}',
-        raw_deleted_at REAL,
-        raw_delete_claim_token TEXT,
-        raw_delete_claimed_at REAL,
-        PRIMARY KEY (service_id, object_key)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_claimed_scan ON ingest_ledger(service_id, status, claimed_at)",
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_commit_scan "
-    "ON ingest_ledger(service_id, status, committed_at, raw_deleted_at)",
     """
     CREATE TABLE IF NOT EXISTS job_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,9 +43,10 @@ _SCHEMA = [
     # INSERT targets this index with ON CONFLICT ... DO NOTHING and reads
     # back rowcount to learn whether it won the lease — a single atomic
     # statement, unlike the old check-then-insert (SELECT count, then
-    # INSERT), which raced under autocommit (see cron_log.py).
+    # INSERT), which raced under autocommit (see cron_runs.py).
     """CREATE UNIQUE INDEX IF NOT EXISTS idx_job_runs_running_lease
         ON job_runs(service_id, job_name) WHERE status = 'running'""",
+    "CREATE INDEX IF NOT EXISTS idx_job_runs_prune ON job_runs(service_id, started_at, id) WHERE status != 'running'",
     """CREATE TABLE IF NOT EXISTS sources (
         name TEXT PRIMARY KEY,
         config TEXT,
@@ -99,39 +69,18 @@ _SCHEMA = [
     # bounded `list_unbackfilled_fastly_edge_files` scan. The composite also
     # serves source_name-only lookups through its leading column.
     "CREATE INDEX IF NOT EXISTS idx_ingested_files_source_ingested_at ON ingested_files(source_name, ingested_at)",
-    # Single-row-per-service rollup maintained by ``insert_ingested_files``.
-    # Without it, ``get_ingested_files_status_summary`` had to SUM(row_count)
-    # + SUM(file_size_bytes) across the whole table on every cron tick —
-    # ~4 s on services with >1 M rows since SQLite couldn't satisfy the SUMs
-    # from any existing index. Lazy-bootstrapped from the full scan on first
-    # read after upgrade; transactional delta updates after that.
+    # Single-row-per-service rollup maintained by ``insert_ingested_files`` so
+    # ``get_ingested_files_status_summary`` avoids scanning >1M ``ingested_files``
+    # rows on every status poll. Lazy-bootstrapped on first read; delta-updated thereafter.
     """CREATE TABLE IF NOT EXISTS ingested_files_summary (
         source_name TEXT PRIMARY KEY,
-        file_count INTEGER NOT NULL DEFAULT 0,
-        total_rows INTEGER NOT NULL DEFAULT 0,
-        total_bytes INTEGER NOT NULL DEFAULT 0,
-        count_with_bytes INTEGER NOT NULL DEFAULT 0,
+        file_count BIGINT NOT NULL DEFAULT 0,
+        total_rows BIGINT NOT NULL DEFAULT 0,
+        total_bytes BIGINT NOT NULL DEFAULT 0,
+        count_with_bytes BIGINT NOT NULL DEFAULT 0,
         latest_file_name TEXT,
         last_ingested TEXT
     )""",
-    # Atomic ingest manifest. A row is written BEFORE the buffer Parquet
-    # appears on disk and deleted AFTER ingested_files is updated. On startup
-    # the ingest loop sweeps this table: if the buffer file exists the row is
-    # promoted (commit ingested_files, drop the in_flight row); if it is
-    # missing the row is dropped without touching ingested_files (the buffer
-    # write itself crashed — files will re-LIST on the next tick). Combined
-    # with deterministic buffer filenames (sha256 of sorted source filenames)
-    # this makes the ingest → buffer → metadata commit sequence crash-safe
-    # without ever double-committing a row to DuckLake.
-    """CREATE TABLE IF NOT EXISTS ingest_in_flight (
-        buffer_filename TEXT NOT NULL,
-        source_name TEXT NOT NULL,
-        files_json TEXT NOT NULL,
-        started_at TEXT DEFAULT (datetime('now')),
-        table_name TEXT NOT NULL DEFAULT 'logs',
-        PRIMARY KEY (buffer_filename, table_name)
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_in_flight_source ON ingest_in_flight(source_name)",
     """CREATE TABLE IF NOT EXISTS cron_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         service_id TEXT,
@@ -145,7 +94,6 @@ _SCHEMA = [
         rows_ingested INTEGER DEFAULT 0,
         corrupt_rows INTEGER DEFAULT 0,
         parquet_files_created INTEGER DEFAULT 0,
-        parquet_files_optimized INTEGER DEFAULT 0,
         parquet_keys TEXT DEFAULT '[]',
         outcome_counters TEXT NOT NULL DEFAULT '{}',
         summary TEXT,
@@ -155,12 +103,8 @@ _SCHEMA = [
     # Covers the every-5s running-check hot path in start_cron_run
     # (`WHERE task = ? AND status = 'running'`).
     "CREATE INDEX IF NOT EXISTS idx_cron_task_status ON cron_runs(task, status, started_at)",
-    # Covers `/logs`'s unfiltered pagination
-    # (`ORDER BY started_at DESC LIMIT ? OFFSET ?` with no `WHERE task`) and
-    # `main.py`'s sync-status probe (`WHERE task='log_discovery' AND status != 'running'
-    # ORDER BY started_at DESC LIMIT 1`). Without it, SQLite falls back to a
-    # TEMP B-TREE sort over the full table because `idx_cron_task_started`
-    # requires a leading-`task` predicate to satisfy the ORDER BY.
+    # Covers `/logs` unfiltered pagination (`ORDER BY started_at DESC LIMIT ? OFFSET ?`)
+    # when `idx_cron_task_started` cannot be used without a leading `task` predicate.
     "CREATE INDEX IF NOT EXISTS idx_cron_started ON cron_runs(started_at DESC)",
     # Covers status polls and startup reap_running_cron_runs without a task filter
     "CREATE INDEX IF NOT EXISTS idx_cron_status ON cron_runs(status)",
@@ -197,6 +141,8 @@ _SCHEMA = [
         id TEXT PRIMARY KEY,
         service_id TEXT NOT NULL,
         name TEXT NOT NULL,
+        alert_type TEXT DEFAULT 'standard',
+        config_json TEXT,
         category TEXT DEFAULT 'reliability',
         metric TEXT NOT NULL,
         evaluation_type TEXT DEFAULT 'absolute',
@@ -211,7 +157,9 @@ _SCHEMA = [
         zscore_threshold REAL DEFAULT 3.0,
         baseline_period_days INTEGER DEFAULT 7,
         enabled INTEGER DEFAULT 1,
+        is_alerting INTEGER DEFAULT 0,
         last_triggered_at TEXT,
+        last_evaluated_at TEXT,
         created_at TEXT DEFAULT (datetime('now'))
     )""",
     # Admin-flagged sessions for the edge session-scoring system. Each row
@@ -253,7 +201,7 @@ _SCHEMA = [
     # tables.
     "CREATE INDEX IF NOT EXISTS idx_scoring_audit_ts ON scoring_audit(timestamp DESC)",
     # service_id — not source_name — is the tenant discriminator, matching
-    # every other table under a shared Postgres metadata database (ADR-15).
+    # every other table under a shared Postgres metadata database (ADR-22).
     # source_name is retained as informational only: readers used to filter
     # on it while binding service_id, which worked solely because the two
     # coincide today (src["name"] is the service id).
@@ -290,19 +238,21 @@ _SCHEMA = [
         quarantined_at TEXT NOT NULL DEFAULT (datetime('now'))
     )""",
     "CREATE INDEX IF NOT EXISTS idx_quarantine_evidence_fifo ON quarantine_evidence(service_id, quarantined_at, id)",
+    """CREATE TABLE IF NOT EXISTS service_configs (
+        service_id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        deployed_config_json TEXT,
+        previous_deployed_config_json TEXT,
+        previous_activated_version INTEGER,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )""",
 ]
 
-# No ``_init_schema`` here anymore: nothing calls ``get_con`` against a raw
-# SQLite connection needing bootstrap, so the old SQLite-pool ``schema_fn``
-# has no caller left. Postgres schema bootstrap goes through
-# ``backend.core.metadata.pg_schema.ensure_pg_schema()`` (wired at API/Celery
-# startup — see that module's docstring), which imports ``_SCHEMA`` above and
-# runs it through ``pg_schema._to_postgres()``. ``_SCHEMA`` itself MUST stay
-# SQLite-flavored and MUST NOT be deleted — it is the schema-of-record for
-# both backends, not a SQLite-only artifact.
+# Postgres schema bootstrap runs via ``ensure_pg_schema()`` at startup,
+# rewriting ``_SCHEMA`` above through ``_to_postgres()``. Keep ``_SCHEMA``
+# in this canonical DDL dialect so ``_to_postgres()`` remains deterministic.
 
-
-# ── Postgres schema DDL & boot-time ensure (folded from pg_schema.py) ─────────
 
 CLICKHOUSE_CONTROL_DDL = (
     """
@@ -429,23 +379,6 @@ _SLOW_QUERIES_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_slow_queries_started_at ON slow_queries (started_at_utc DESC)",
 )
 
-
-_METRIC_SNAPSHOTS_DDL = """
-CREATE TABLE IF NOT EXISTS metric_snapshots (
-    ts          TEXT NOT NULL,
-    metric      TEXT NOT NULL,
-    service_id  TEXT NOT NULL DEFAULT '',
-    task        TEXT NOT NULL DEFAULT '',
-    value       DOUBLE PRECISION NOT NULL,
-    PRIMARY KEY (metric, service_id, task, ts)
-)
-"""
-
-_METRIC_SNAPSHOTS_INDEX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_metric_lookup ON metric_snapshots (metric, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_ts ON metric_snapshots (ts)",
-)
-
 _SEED_INITIAL_TOS_DDL = """
 INSERT INTO share_tos_versions (version, text, published_at)
 VALUES (
@@ -463,7 +396,9 @@ CREATE TABLE IF NOT EXISTS ngwaf_bots (
     category           TEXT,
     wellknown_bot_id   TEXT,
     wellknown_bot_name TEXT,
-    synced_at          TEXT
+    synced_at          TEXT,
+    event_timestamp    TEXT,
+    workspace_id       TEXT
 )
 """
 
@@ -488,20 +423,43 @@ _RDNS_INDEX_DDL = """
 CREATE INDEX IF NOT EXISTS idx_rdns_status_looked_up_at ON rdns (status, looked_up_at)
 """
 
-_INGEST_LEDGER_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_claimed_scan ON ingest_ledger(service_id, status, claimed_at)",
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_commit_scan "
-    "ON ingest_ledger(service_id, status, committed_at, raw_deleted_at)",
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_raw_delete_scan "
-    "ON ingest_ledger(service_id, status, published_at, committed_at, raw_deleted_at, raw_delete_claimed_at)",
-    "CREATE INDEX IF NOT EXISTS idx_ingest_ledger_retry_scan ON ingest_ledger(service_id, status, next_attempt_at)",
-)
-_INGEST_LEDGER_INDEX_NAMES = (
-    "idx_ingest_ledger_claimed_scan",
-    "idx_ingest_ledger_commit_scan",
-    "idx_ingest_ledger_raw_delete_scan",
-    "idx_ingest_ledger_retry_scan",
-)
+_RDNS_NONPENDING_INDEX_DDL = """
+DO $$
+BEGIN
+    IF to_regclass('rdns') IS NOT NULL AND to_regclass('idx_rdns_nonpending_looked_up_at') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_rdns_nonpending_looked_up_at ON rdns (looked_up_at) WHERE status != 'pending';
+    END IF;
+END
+$$
+"""
+
+_USAGE_LOG_AUTOVACUUM_DDL = """
+DO $$
+BEGIN
+    IF to_regclass('usage_log') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_class
+        WHERE oid = 'usage_log'::regclass
+          AND reloptions @> ARRAY['autovacuum_vacuum_insert_scale_factor=0.0']
+    ) THEN
+        ALTER TABLE usage_log SET (
+            autovacuum_vacuum_insert_scale_factor = 0.0,
+            autovacuum_vacuum_insert_threshold = 5000,
+            autovacuum_vacuum_scale_factor = 0.01,
+            autovacuum_analyze_scale_factor = 0.02
+        );
+    END IF;
+END $$
+"""
+
+_JOB_RUNS_PRUNE_INDEX_DDL = """
+DO $$
+BEGIN
+    IF to_regclass('job_runs') IS NOT NULL AND to_regclass('idx_job_runs_prune') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_job_runs_prune
+            ON job_runs(service_id, started_at, id) WHERE status <> 'running';
+    END IF;
+END $$
+"""
 
 _RACE_SQLSTATES = frozenset({"42P07", "42710", "23505"})
 
@@ -510,7 +468,6 @@ _ensure_lock = threading.Lock()
 
 
 def _to_postgres(sql: str) -> str:
-    """Rewrite a SQLite DDL statement into Postgres dialect."""
     pg_sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
     pg_sql = pg_sql.replace("INTEGER PRIMARY KEY", "SERIAL PRIMARY KEY")
     pg_sql = pg_sql.replace("SERIAL PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
@@ -532,26 +489,30 @@ def pg_schema_statements() -> list[str]:
     """Every DDL statement the Postgres metadata store needs, in order."""
     from backend.core.metadata.usage_log import _SCHEMA as _USAGE_SCHEMA
     from backend.core.share_db import _SCHEMA as _SHARE_DB_SCHEMA
-    from backend.high_scale.postgres_control import SCHEMA_DDL as HIGH_SCALE_CONTROL_DDL
+    from backend.high_scale.postgres_control import (
+        AUTHORITATIVE_MEMBERSHIP_SYNC_DDL,
+    )
+    from backend.high_scale.postgres_control import (
+        SCHEMA_DDL as HIGH_SCALE_CONTROL_DDL,
+    )
 
     statements = [_to_postgres(sql) for sql in _SCHEMA + _USAGE_SCHEMA + _SHARE_DB_SCHEMA]
     statements = [
-        statement
-        for statement in statements
-        if not any(f"CREATE INDEX IF NOT EXISTS {name}" in statement for name in _INGEST_LEDGER_INDEX_NAMES)
+        statement for statement in statements if "CREATE INDEX IF NOT EXISTS idx_job_runs_prune" not in statement
     ]
     statements.append(_SLOW_QUERIES_DDL)
     statements.extend(_SLOW_QUERIES_INDEX_DDL)
-    statements.append(_METRIC_SNAPSHOTS_DDL)
-    statements.extend(_METRIC_SNAPSHOTS_INDEX_DDL)
-    statements.extend(_INGEST_LEDGER_INDEXES)
     statements.extend(CLICKHOUSE_CONTROL_DDL)
     statements.append(HIGH_SCALE_CONTROL_DDL)
+    statements.append(AUTHORITATIVE_MEMBERSHIP_SYNC_DDL)
     statements.append(_SEED_INITIAL_TOS_DDL)
     statements.append(_NGWAF_BOTS_DDL)
     statements.append(_NGWAF_SYNC_STATE_DDL)
     statements.append(_RDNS_DDL)
     statements.append(_RDNS_INDEX_DDL)
+    statements.append(_RDNS_NONPENDING_INDEX_DDL)
+    statements.append(_JOB_RUNS_PRUNE_INDEX_DDL)
+    statements.append(_USAGE_LOG_AUTOVACUUM_DDL)
     return statements
 
 
@@ -619,10 +580,8 @@ def reset_ensure_flag_for_tests() -> None:
     setattr(sys.modules[__name__], "_ensured", False)
 
 
-# ── Metadata storage stats + age-based cleanup (folded from reconciliation.py) ─
-
 DEFAULT_METADATA_RETENTION = {
-    "usage_log_days": 1,
+    "usage_log_days": 2,
     "ingested_files_days": 1,
     "cron_runs_days": 7,
     "rollups_days": 90,
@@ -639,13 +598,6 @@ class _UsageLogDbProxy:
 
 _usage_log_db: Any = _UsageLogDbProxy()
 
-
-def recompute_ingested_files_summary(con: Any, service_id: str) -> None:
-    from backend.core.metadata import ingest_log as _il
-
-    _il.recompute_ingested_files_summary(con, service_id)
-
-
 _STATS_TABLES = (
     ("usage_log", "usage_log"),
     ("ingested_files", "ingested_files"),
@@ -653,9 +605,9 @@ _STATS_TABLES = (
     ("alerts", "alerts"),
     ("views", "saved_views"),
     ("audit_logs", "audit_log"),
-    ("ingest_in_flight", "in_flight_buffers"),
     ("slow_queries", "slow_queries"),
     ("quarantined_files", "quarantined_files"),
+    ("service_configs", "service_configs"),
 )
 
 _CLEANUP_TABLES = (
@@ -670,16 +622,16 @@ _USAGE_LOG_TABLE = "usage_log"
 
 
 def _retention_timestamp_expr(ts_col: str) -> str:
-    """Return the timestamp expression used by a Postgres retention predicate."""
     return f"CAST({ts_col} AS TIMESTAMPTZ)"
 
 
-_STATS_SOURCE_NAME_TABLES = frozenset({"ingested_files", "audit_logs", "ingest_in_flight"})
-_STATS_SERVICE_ID_TABLES = frozenset({"cron_runs", "alerts", "views", "slow_queries", "quarantined_files"})
+_STATS_SOURCE_NAME_TABLES = frozenset({"ingested_files", "audit_logs"})
+_STATS_SERVICE_ID_TABLES = frozenset(
+    {"cron_runs", "alerts", "views", "slow_queries", "quarantined_files", "service_configs"}
+)
 
 
 def _stats_table_count_query(sql_table: str, service_id: str) -> tuple[str, tuple[Any, ...]]:
-    """Return a tenant-scoped row-count query and params for ``sql_table``."""
     if sql_table == "ingested_files":
         return (
             f"SELECT count(*) FROM {sql_table} WHERE (source_name = ? OR source_name = 'fos' OR source_name = '')",
@@ -699,14 +651,12 @@ def _stats_table_count_query(sql_table: str, service_id: str) -> tuple[str, tupl
 
 
 def _tenant_where_clause(table: str, service_id: str) -> tuple[str, tuple[Any, ...]]:
-    """Return a SQL predicate and params scoping a cleanup table to ``service_id``."""
     if table == "ingested_files":
         return "(source_name = ? OR source_name IN ('fos', 'test_service') OR source_name IS NULL)", (service_id,)
     return "(service_id = ? OR service_id IS NULL)", (service_id,)
 
 
 def _open_usage_log(service_id: str) -> Any | None:
-    """Open the per-service usage_log connection if available; else None."""
     try:
         return _usage_log_db.open_readonly(service_id)
     except Exception:
@@ -797,14 +747,6 @@ def get_metadata_storage_stats(service_id: str, *, force: bool = False) -> dict:
     return result
 
 
-def is_ingested_files_dedup_active(service_id: str) -> bool:
-    """Return True when the ``ingested_files`` table is the active dedup gate."""
-    from backend import config as svcconfig
-
-    cfg = svcconfig.load_config(service_id) or {}
-    return svcconfig.resolve_raw_delete_after(cfg)
-
-
 def cleanup_metadata(
     service_id: str,
     retention: dict | None = None,
@@ -822,34 +764,31 @@ def cleanup_metadata(
 
     cfg = {**DEFAULT_METADATA_RETENTION, **(retention or {})}
 
-    if not is_ingested_files_dedup_active(service_id):
-        configured = int(cfg.get("ingested_files_days") or 0)
-        if configured > 0:
-            _emit(
-                {
-                    "type": "status",
-                    "message": (
-                        f"ingested_files retention ({configured}d) ignored — "
-                        "cron_sync.delete_after=false makes this table the dedup gate. "
-                        "Trimming would cause full_sync to re-ingest aged-out files."
-                    ),
-                }
-            )
-        cfg["ingested_files_days"] = 0
-
     con = get_con(service_id)
     t0 = _t.time()
 
     total_steps = len(_CLEANUP_TABLES) + 2
 
-    def _snapshot_counts() -> dict[str, int]:
+    def _snapshot_counts(only_tables: set[str] | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
         for table, _, _ in _CLEANUP_TABLES:
+            if only_tables is not None and table not in only_tables:
+                continue
             try:
-                t_where, t_params = _tenant_where_clause(table, service_id)
-                counts[table] = int(
-                    con.execute(f"SELECT count(*) FROM {table} WHERE {t_where}", t_params).fetchone()[0] or 0
-                )
+                if table == "ingested_files":
+                    t_where, t_params = _tenant_where_clause(table, service_id)
+                    counts[table] = int(
+                        con.execute(f"SELECT count(*) FROM {table} WHERE {t_where}", t_params).fetchone()[0] or 0
+                    )
+                else:
+                    counts[table] = int(
+                        con.execute(
+                            f"SELECT (SELECT count(*) FROM {table} WHERE service_id = ?) "
+                            f"+ (SELECT count(*) FROM {table} WHERE service_id IS NULL)",
+                            (service_id,),
+                        ).fetchone()[0]
+                        or 0
+                    )
             except Exception:
                 counts[table] = 0
         return counts
@@ -880,42 +819,61 @@ def cleanup_metadata(
         t_where, t_params = _tenant_where_clause(table, service_id)
         try:
             total_n = 0
-            while True:
-                if table == _SLOW_QUERIES_TABLE:
-                    cutoff_epoch = _t.time() - days_int * 86400
-                    cur = con.execute(
-                        f"DELETE FROM {table} WHERE ctid IN "
-                        f"(SELECT ctid FROM {table} WHERE {t_where} AND {ts_col} < ? LIMIT ?)",
-                        (*t_params, cutoff_epoch, _BATCH),
-                    )
-                elif table == "ingested_files":
-                    from backend import config as svcconfig
+            if table == _USAGE_LOG_TABLE:
+                # Split tenant vs. NULL scope and compare ISO strings directly so Postgres uses idx_usage_service_ts.
+                cutoff_iso = iso_z(datetime.now(UTC) - timedelta(days=days_int))
+                for scope_sql, scope_params in (
+                    ("service_id = ?", (service_id,)),
+                    ("service_id IS NULL", ()),
+                ):
+                    while True:
+                        cur = con.execute(
+                            f"DELETE FROM {table} WHERE ctid IN "
+                            f"(SELECT ctid FROM {table} WHERE {scope_sql} AND {ts_col} < ? LIMIT ?)",
+                            (*scope_params, cutoff_iso, _BATCH),
+                        )
+                        n = int(cur.rowcount or 0)
+                        total_n += n
+                        con.commit()
+                        if n < _BATCH:
+                            break
+            else:
+                while True:
+                    if table == _SLOW_QUERIES_TABLE:
+                        cutoff_epoch = _t.time() - days_int * 86400
+                        cur = con.execute(
+                            f"DELETE FROM {table} WHERE ctid IN "
+                            f"(SELECT ctid FROM {table} WHERE {t_where} AND {ts_col} < ? LIMIT ?)",
+                            (*t_params, cutoff_epoch, _BATCH),
+                        )
+                    elif table == "ingested_files":
+                        from backend import config as svcconfig
 
-                    cfg_svc = svcconfig.load_config(service_id) or {}
-                    raw_retention_days = int(cfg_svc.get("log_retention_days", 90))
-                    rum_days_int = max(days_int, raw_retention_days + 1)
-                    timestamp_expr = _retention_timestamp_expr(ts_col)
-                    cur = con.execute(
-                        f"DELETE FROM {table} WHERE ctid IN "
-                        f"(SELECT ctid FROM {table} WHERE {t_where} AND ("
-                        f"(table_name NOT IN ('client_vitals', 'client_errors') AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day')) "
-                        f"OR (table_name IN ('client_vitals', 'client_errors') AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day'))"
-                        f") LIMIT ?)",
-                        (*t_params, days_int, rum_days_int, _BATCH),
-                    )
-                else:
-                    timestamp_expr = _retention_timestamp_expr(ts_col)
-                    cur = con.execute(
-                        f"DELETE FROM {table} WHERE ctid IN "
-                        f"(SELECT ctid FROM {table} "
-                        f"WHERE {t_where} AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day') LIMIT ?)",
-                        (*t_params, days_int, _BATCH),
-                    )
-                n = int(cur.rowcount or 0)
-                total_n += n
-                con.commit()
-                if n < _BATCH:
-                    break
+                        cfg_svc = svcconfig.load_config(service_id) or {}
+                        raw_retention_days = int(cfg_svc.get("log_retention_days", 90))
+                        rum_days_int = max(days_int, raw_retention_days + 1)
+                        timestamp_expr = _retention_timestamp_expr(ts_col)
+                        cur = con.execute(
+                            f"DELETE FROM {table} WHERE ctid IN "
+                            f"(SELECT ctid FROM {table} WHERE {t_where} AND ("
+                            f"(table_name NOT IN ('client_vitals', 'client_errors') AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day')) "
+                            f"OR (table_name IN ('client_vitals', 'client_errors') AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day'))"
+                            f") LIMIT ?)",
+                            (*t_params, days_int, rum_days_int, _BATCH),
+                        )
+                    else:
+                        timestamp_expr = _retention_timestamp_expr(ts_col)
+                        cur = con.execute(
+                            f"DELETE FROM {table} WHERE ctid IN "
+                            f"(SELECT ctid FROM {table} "
+                            f"WHERE {t_where} AND {timestamp_expr} < CURRENT_TIMESTAMP - (? * INTERVAL '1 day') LIMIT ?)",
+                            (*t_params, days_int, _BATCH),
+                        )
+                    n = int(cur.rowcount or 0)
+                    total_n += n
+                    con.commit()
+                    if n < _BATCH:
+                        break
             deleted[table] = total_n
             _emit(
                 {
@@ -937,16 +895,6 @@ def cleanup_metadata(
                 }
             )
 
-    if deleted.get("ingested_files", 0) > 0:
-        try:
-            recompute_ingested_files_summary(con, service_id)
-        except Exception as e:
-            logger.warning(
-                "[metadata_cleanup] %s: ingested_files_summary recompute failed — %s",
-                service_id,
-                e,
-            )
-
     vacuumed = False
     _emit(
         {
@@ -957,7 +905,9 @@ def cleanup_metadata(
         }
     )
 
-    after = _snapshot_counts()
+    changed_tables = {t for t, n in deleted.items() if n > 0}
+    recounted = _snapshot_counts(changed_tables) if changed_tables else {}
+    after = {table: recounted[table] if table in recounted else before[table] for table, _, _ in _CLEANUP_TABLES}
     _emit(
         {
             "type": "progress",
@@ -968,27 +918,6 @@ def cleanup_metadata(
     )
 
     rollups_deleted = 0
-    try:
-        rollups_days = int(cfg.get("rollups_days") or 0)
-    except (TypeError, ValueError):
-        rollups_days = 0
-    if rollups_days > 0:
-        try:
-            from backend.core import rollups as _rollups
-            from backend.core.duckdb import get_source_for_service
-
-            src = get_source_for_service(service_id)
-            if src is not None:
-                rollups_deleted = _rollups.cleanup_old_rollups(service_id, src, rollups_days)
-                if rollups_deleted:
-                    _emit(
-                        {
-                            "type": "status",
-                            "message": f"Rollups: dropped {rollups_deleted} hour-dir(s) older than {rollups_days}d",
-                        }
-                    )
-        except Exception as e:
-            logger.warning("[metadata_cleanup] %s: rollups cleanup skipped — %s", service_id, e)
 
     invalidate_storage_stats_cache(service_id)
     return {

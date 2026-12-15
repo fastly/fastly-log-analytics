@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest 3.x release. Older releases are not actively patched.
+Security fixes are applied to the current 3.0.0 line: the latest 3.0.0 pre-release until 3.0.0 is released, then the latest 3.0.x release. Because 3.0.0 pre-releases have no upgrade path, a fix for a pre-release ships in a new pre-release that needs a fresh install. Older releases, including 2.x, are not actively patched.
 
 ## Reporting a Vulnerability
 
@@ -49,7 +49,7 @@ Regardless of which mode you pick, the share feature enforces:
 - **Instant revoke** — single-invite revoke or **Sever All Access** (immediate eviction of every analyst + tunnel teardown).
 - **Audit log** — every login, heartbeat, query, and admin action is appended to the share audit log for forensic review.
 
-For implementation details, see [docs/pages/admin/share.md](docs/pages/admin/share.md) and the **Live Dashboard Sharing Architecture** section of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#4-live-dashboard-sharing-architecture).
+For implementation details, see [docs/pages/admin/share.md](docs/pages/admin/share.md) and the **Live Dashboard Sharing Architecture** section of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#5-live-dashboard-sharing-architecture).
 
 ## Admin Access — Trust Model
 

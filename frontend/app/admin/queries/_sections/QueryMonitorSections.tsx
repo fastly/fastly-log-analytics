@@ -12,6 +12,8 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { LiveQueriesPanelHelp, RecentlyCompletedQueriesHelp, SlowQueriesPanelHelp } from '../../_sections/AdminHelp'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { formatCount } from '@/lib/utils'
@@ -147,6 +149,9 @@ export function ActiveQueriesCard({
               isError={isError}
               paused={paused}
             />
+            <CardHelpButton title="Active & Just-Finished Queries" label="Active and just-finished queries help">
+              <LiveQueriesPanelHelp />
+            </CardHelpButton>
           </CardTitle>
           <div className="flex items-center gap-2 shrink-0 ml-auto">
             <Button
@@ -211,7 +216,7 @@ export function ActiveQueriesCard({
             <div data-testid="admin-queries-active-skeleton">
               <Skeleton className="h-10 w-full rounded-none" />
               <div className="h-[520px] flex items-center justify-center text-xs text-muted-foreground">
-                Inspecting DuckDB connection pool...
+                Inspecting ClickHouse and Postgres queries...
               </div>
             </div>
           ) : (
@@ -275,6 +280,9 @@ export function SlowQueriesCard({
                 Loading query telemetry...
               </span>
             )}
+            <CardHelpButton title="Notable Slow Queries" label="Notable Slow Queries help">
+              <SlowQueriesPanelHelp />
+            </CardHelpButton>
           </CardTitle>
           <div className="flex items-center gap-1">
             <div className="flex items-center gap-1 mr-2">
@@ -374,11 +382,14 @@ export function CompletedQueriesCard({
       className="min-h-[200px] [contain-intrinsic-size:auto_200px] [content-visibility:visible]"
     >
       <Card>
-        <CardHeader className="pb-3">
+        <CardHeader className="pb-3 flex flex-row items-center justify-between space-y-0">
           <CardTitle className="text-base flex items-center gap-2">
             Recently Completed
             <Badge variant="outline">{completed.length}</Badge>
           </CardTitle>
+          <CardHelpButton title="Recently Completed" label="Recently Completed help">
+            <RecentlyCompletedQueriesHelp />
+          </CardHelpButton>
         </CardHeader>
         <CardContent
           className={`p-0 transition-opacity duration-150 ${

@@ -23,12 +23,15 @@ spec:
         app.kubernetes.io/component: clickhouse
         app.kubernetes.io/shard: {{ printf "%02d" (add $s 1) }}
     spec:
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "clickhouse.fullname" $ }}
       securityContext:
         fsGroup: 3000
         runAsGroup: 3000
         runAsNonRoot: true
         runAsUser: 3000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
       - name: init-macros
         image: {{ $.Values.image.repository }}:{{ $.Values.image.tag }}
@@ -168,7 +171,8 @@ spec:
           name: {{ include "clickhouse.fullname" $ }}-config
       {{- if not $.Values.persistence.enabled }}
       - name: data
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: {{ $.Values.persistence.size | default "10Gi" }}
       {{- end }}
   {{- if $.Values.persistence.enabled }}
   volumeClaimTemplates:

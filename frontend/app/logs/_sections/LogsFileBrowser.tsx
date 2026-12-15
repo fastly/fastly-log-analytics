@@ -4,7 +4,6 @@ import React, { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   HardDrive,
-  Archive,
   RefreshCw,
   Download,
   Bot,
@@ -27,9 +26,16 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DataTableReadonly, ColumnVisibilityDropdown } from '@/components/DataTable'
 import { Input } from '@/components/ui/input'
-import type { ColumnDef } from '@tanstack/react-table'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { LogIngestionHistoryHelp, SchemaStatisticsHelp } from './LogsHelp'
+import type { ColumnDef } from '@/lib/table'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { components } from '@/types/api.generated'
+import { useCapabilities } from '@/hooks/useBootstrap'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { clearManifestCache } from '@/lib/cloud-engine/dashboard/manifest'
+import { clearDashboardBrowserCaches, getStoreStats } from '@/lib/cloud-engine/dashboard/sources'
+import { clearOpsCaches } from '@/lib/cloud-engine/telemetry/sources'
 import type { CronRun } from './useLogsPageState'
 
 type CronRunsResponse = components['schemas']['CronRunsResponse']
@@ -41,65 +47,69 @@ const hasStats = (col: SchemaColumn) => col.null_percentage !== undefined
 const populatedPct = (col: SchemaColumn) =>
   col.null_percentage != null ? Math.max(0, 100 - col.null_percentage) : null
 
-const SCHEMA_COLUMNS: ColumnDef<SchemaColumn>[] = [
-  {
-    id: 'name',
-    header: 'Column Name',
-    accessorFn: (c) => c.name,
-    size: 220,
-    cell: ({ row }) => <span className="font-mono text-xs font-bold">{row.original.name}</span>,
-  },
-  {
-    id: 'type',
-    header: 'DuckDB Type',
-    accessorFn: (c) => c.type,
-    size: 160,
-    cell: ({ row }) => <span className="font-mono text-xs text-muted-foreground">{row.original.type}</span>,
-  },
-  {
-    id: 'populated',
-    header: 'Populated %',
-    accessorFn: (c) => populatedPct(c) ?? -1,
-    size: 130,
-    cell: ({ row }) => {
-      const pct = populatedPct(row.original)
-      const text = pct != null ? pct.toFixed(1) : '—'
-      return (
-        <span className="block font-mono text-xs text-right tabular-nums">
-          {hasStats(row.original) ? (
-            <span className={text === '0.0' ? 'text-muted-foreground/30' : ''}>{text}%</span>
-          ) : (
-            '—'
-          )}
-        </span>
-      )
+const SYNC_TASK_NAMES = new Set(['log_discovery', 'request_ingest', 'rum_ingest', 'cloud_ingest_clock'])
+
+function buildSchemaColumns(cloudMode: boolean): ColumnDef<SchemaColumn>[] {
+  return [
+    {
+      id: 'name',
+      header: 'Column Name',
+      accessorFn: (c) => c.name,
+      size: 220,
+      cell: ({ row }) => <span className="font-mono text-xs font-bold">{row.original.name}</span>,
     },
-  },
-  {
-    id: 'approx_unique',
-    header: 'Approx Unique',
-    accessorFn: (c) => c.approx_unique ?? -1,
-    size: 140,
-    cell: ({ row }) => (
-      <span className="block font-mono text-xs text-right text-muted-foreground tabular-nums">
-        {hasStats(row.original) ? formatCountMaybe(row.original.approx_unique) ?? '—' : '—'}
-      </span>
-    ),
-  },
-  ...(['min', 'max'] as const).map(
-    (field): ColumnDef<SchemaColumn> => ({
-      id: field,
-      header: field === 'min' ? 'Min Value' : 'Max Value',
-      accessorFn: (c) => c[field] ?? '',
-      size: 200,
+    {
+      id: 'type',
+      header: cloudMode ? 'Parquet / Arrow Type' : 'ClickHouse Type',
+      accessorFn: (c) => c.type,
+      size: 160,
+      cell: ({ row }) => <span className="font-mono text-xs text-muted-foreground">{row.original.type}</span>,
+    },
+    {
+      id: 'populated',
+      header: 'Populated %',
+      accessorFn: (c) => populatedPct(c) ?? -1,
+      size: 130,
+      cell: ({ row }) => {
+        const pct = populatedPct(row.original)
+        const text = pct != null ? pct.toFixed(1) : '—'
+        return (
+          <span className="block font-mono text-xs text-right tabular-nums">
+            {hasStats(row.original) ? (
+              <span className={text === '0.0' ? 'text-muted-foreground/30' : ''}>{text}%</span>
+            ) : (
+              '—'
+            )}
+          </span>
+        )
+      },
+    },
+    {
+      id: 'approx_unique',
+      header: 'Approx Unique',
+      accessorFn: (c) => c.approx_unique ?? -1,
+      size: 140,
       cell: ({ row }) => (
-        <span className="font-mono text-xs text-muted-foreground" title={row.original[field] ?? undefined}>
-          {hasStats(row.original) ? row.original[field] ?? '—' : '—'}
+        <span className="block font-mono text-xs text-right text-muted-foreground tabular-nums">
+          {hasStats(row.original) ? formatCountMaybe(row.original.approx_unique) ?? '—' : '—'}
         </span>
       ),
-    }),
-  ),
-]
+    },
+    ...(['min', 'max'] as const).map(
+      (field): ColumnDef<SchemaColumn> => ({
+        id: field,
+        header: field === 'min' ? 'Min Value' : 'Max Value',
+        accessorFn: (c) => c[field] ?? '',
+        size: 200,
+        cell: ({ row }) => (
+          <span className="font-mono text-xs text-muted-foreground" title={row.original[field] ?? undefined}>
+            {hasStats(row.original) ? row.original[field] ?? '—' : '—'}
+          </span>
+        ),
+      }),
+    ),
+  ]
+}
 
 export function SchemaTab({
   schemaData,
@@ -108,21 +118,56 @@ export function SchemaTab({
   schemaData: components['schemas']['SchemaResponse'] | undefined
   isLoadingSchema: boolean
 }) {
+  const capabilities = useCapabilities()
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const schemaColumns = React.useMemo(() => buildSchemaColumns(cloudMode), [cloudMode])
+  const [clearingCache, setClearingCache] = useState(false)
+  const handleClearBrowserCache = async () => {
+    setClearingCache(true)
+    try {
+      clearManifestCache()
+      await Promise.allSettled([clearDashboardBrowserCaches(), clearOpsCaches(), getStoreStats()])
+      showToast('Browser Parquet & operational caches cleared', 'success')
+    } finally {
+      setClearingCache(false)
+    }
+  }
   return (
     <>
       <div className="p-4 border-b flex justify-between items-center">
         <div>
-          <h3 className="text-sm font-medium">DuckDB Table Schema & Statistics</h3>
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-medium">
+              {cloudMode ? 'Parquet Schema & Statistics' : 'ClickHouse Table Schema & Statistics'}
+            </h3>
+            <CardHelpButton
+              title={cloudMode ? 'About Parquet Schema & Statistics' : 'About ClickHouse Schema & Statistics'}
+              ariaLabel="About Table Schema & Statistics"
+            >
+              <SchemaStatisticsHelp cloudMode={cloudMode} />
+            </CardHelpButton>
+          </div>
           <p className="text-xs text-muted-foreground mt-1">Based on a fast statistical sample of your logs.</p>
         </div>
+        {cloudMode && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => { void handleClearBrowserCache() }}
+            disabled={clearingCache}
+            data-testid="clear-browser-cache-btn"
+          >
+            Clear Browser Cache
+          </Button>
+        )}
       </div>
       <DataTableReadonly
-        columns={SCHEMA_COLUMNS}
+        columns={schemaColumns}
         data={schemaData?.schema ?? []}
         isLoading={isLoadingSchema}
         hideToolbar
         showPagination={false}
-        tableCaption="DuckDB Table Schema and Statistics"
+        tableCaption={cloudMode ? 'Parquet Table Schema and Statistics' : 'ClickHouse Table Schema and Statistics'}
       />
     </>
   )
@@ -132,33 +177,61 @@ export function IngestionTab({
   ingestedColumns,
   ingestedFiles,
   isLoadingIngested,
+  isErrorIngested,
+  ingestedError,
+  onRetryIngested,
 }: {
   ingestedColumns: ColumnDef<IngestedFile>[]
   ingestedFiles: components['schemas']['IngestedFilesResponse'] | undefined
   isLoadingIngested: boolean
+  isErrorIngested?: boolean
+  ingestedError?: unknown
+  onRetryIngested?: () => void
 }) {
   return (
-    <DataTableReadonly
-      columns={ingestedColumns}
-      data={ingestedFiles?.files || []}
-      isLoading={isLoadingIngested}
-      searchKey="file_name"
-      initialSorting={[{ id: 'ingested_at', desc: true }]}
-      renderToolbar={(table) => (
-        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-4">
-          <h3 className="text-sm font-medium">Log Ingestion History</h3>
-          <div className="flex items-center gap-2 ml-auto">
-            <Input
-              placeholder="Filter by filename..."
-              className="max-w-sm h-8"
-              value={(table.getColumn('file_name')?.getFilterValue() as string) ?? ''}
-              onChange={(event) => table.getColumn('file_name')?.setFilterValue(event.target.value)}
-            />
-            <ColumnVisibilityDropdown table={table} compact />
-          </div>
+    <div data-testid="ingested-files">
+      {isErrorIngested ? (
+        <div
+          role="alert"
+          className="m-4 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          <span>
+            Failed to load ingestion history{ingestedError ? `: ${extractApiError(ingestedError)}` : '.'}
+          </span>
+          {onRetryIngested ? (
+            <Button variant="outline" size="sm" onClick={onRetryIngested}>
+              Retry
+            </Button>
+          ) : null}
         </div>
-      )}
-    />
+      ) : null}
+      <DataTableReadonly
+        columns={ingestedColumns}
+        data={ingestedFiles?.files || []}
+        isLoading={isLoadingIngested}
+        searchKey="file_name"
+        initialSorting={[{ id: 'ingested_at', desc: true }]}
+        renderToolbar={(table) => (
+          <div className="p-4 border-b flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-1.5">
+              <h3 className="text-sm font-medium">Log Ingestion History</h3>
+              <CardHelpButton title="About Log Ingestion History" ariaLabel="About Log Ingestion History">
+                <LogIngestionHistoryHelp />
+              </CardHelpButton>
+            </div>
+            <div className="flex items-center gap-2 ml-auto">
+              <Input
+                placeholder="Filter by filename..."
+                className="max-w-sm h-8"
+                value={(table.getColumn('file_name')?.getFilterValue() as string) ?? ''}
+                onChange={(event) => table.getColumn('file_name')?.setFilterValue(event.target.value)}
+              />
+              <ColumnVisibilityDropdown table={table} compact />
+            </div>
+          </div>
+        )}
+      />
+    </div>
   )
 }
 
@@ -193,7 +266,7 @@ export function QuickActionsBar({
 }) {
   const queryClient = useQueryClient()
   const triggerCronAction = async (
-    endpoint: '/api/admin/ingest-logs' | '/api/admin/commit-storage',
+    endpoint: '/api/admin/ingest-logs',
     title: string,
     description: string,
   ) => {
@@ -244,24 +317,10 @@ export function QuickActionsBar({
         size="sm"
         variant="outline"
         className="h-8 text-xs bg-background"
-        onClick={() =>
-          triggerCronAction(
-            '/api/admin/commit-storage',
-            'Committing Buffer',
-            'Committing the local Parquet buffer to DuckLake and pushing it to cloud storage...',
-          )
-        }
-      >
-        <Archive className="h-3 w-3 mr-1.5" /> Commit Buffer
-      </Button>
-      <Button
-        size="sm"
-        variant="outline"
-        className="h-8 text-xs bg-background"
         onClick={() => {
           const latestSync =
-            recentCrons?.entries?.find((e) => e.task === 'log_discovery') ||
-            cronLogs?.entries?.find((e) => e.task === 'log_discovery')
+            recentCrons?.entries?.find((e) => SYNC_TASK_NAMES.has(e.task)) ||
+            cronLogs?.entries?.find((e) => SYNC_TASK_NAMES.has(e.task))
           if (latestSync) {
             setDisplayedJobs((prev) =>
               prev.some((j) => j.id === latestSync.id) ? prev : [...prev, { ...latestSync, status: latestSync.status }],
@@ -309,6 +368,8 @@ function Node({ node, prefix, level, type, forceExpand }: TreeProps & { node: Tr
   const [isOpen, setIsOpen] = useState(false)
   const { full, abbr, relative } = useDateFormat()
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
+  const capabilities = useCapabilities()
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
   const [seenForceExpand, setSeenForceExpand] = useState<boolean | undefined>(undefined)
 
   if (forceExpand !== seenForceExpand) {
@@ -351,13 +412,15 @@ function Node({ node, prefix, level, type, forceExpand }: TreeProps & { node: Tr
                 variant="ghost"
                 size="icon"
                 aria-label="Download folder as ZIP"
+                hidden={cloudMode}
                 title="Download folder as ZIP"
                 className="h-6 w-6 text-muted-foreground transition-opacity"
                 onClick={(e) => {
                   e.stopPropagation()
                   window.open(
-                    `/api/download-folder?service=${activeServiceId}&root=${type}&prefix=${encodeURIComponent(node.prefix || prefix + node.name)}`,
+                    `/api/download-folder?service=${encodeURIComponent(activeServiceId ?? '')}&root=${encodeURIComponent(type)}&prefix=${encodeURIComponent(node.prefix || prefix + node.name)}`,
                     '_blank',
+                    'noopener,noreferrer',
                   )
                 }}
               >
@@ -432,7 +495,7 @@ function Node({ node, prefix, level, type, forceExpand }: TreeProps & { node: Tr
               <Cloud className="w-3 h-3 mr-1" /> Cloud
             </Badge>
           )}
-          {node.key && (
+          {node.key && (!cloudMode || type === 'storage') && (
             <Button
               variant="ghost"
               size="icon"
@@ -441,7 +504,9 @@ function Node({ node, prefix, level, type, forceExpand }: TreeProps & { node: Tr
               className="h-6 w-6 text-muted-foreground transition-opacity"
               onClick={(e) => {
                 e.stopPropagation()
-                window.open(`/api/download?service=${activeServiceId}&key=${encodeURIComponent(node.key as string)}`, '_blank')
+                window.open(cloudMode
+                  ? `/api/file?service_id=${encodeURIComponent(activeServiceId ?? '')}&key=${encodeURIComponent(node.key as string)}`
+                  : `/api/download?service=${encodeURIComponent(activeServiceId ?? '')}&key=${encodeURIComponent(node.key as string)}`, '_blank', 'noopener,noreferrer')
               }}
             >
               <Download className="h-3.5 w-3.5" />
@@ -550,7 +615,7 @@ export function FileBrowser({ type }: { type: 'storage' | 'raw' }) {
     <div className="flex flex-col font-sans h-full relative">
       <div className="flex items-center justify-between px-4 py-2 border-b bg-muted/5 sticky top-0 z-10 backdrop-blur-sm">
         <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest">
-          {type === 'storage' ? 'DuckLake Data' : 'Raw Archives'}
+          {type === 'storage' ? 'Archive Parquet' : 'Raw Archives'}
         </span>
         <div className="flex items-center gap-2">
           <Button

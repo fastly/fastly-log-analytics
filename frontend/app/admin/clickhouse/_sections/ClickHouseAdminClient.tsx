@@ -3,7 +3,7 @@
 import React, { useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { parseAsString, useQueryState } from 'nuqs'
-import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,7 +14,11 @@ import {
 } from 'lucide-react'
 
 import { client, queryKeys, unwrapClient } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
+import { useMounted } from '@/hooks/useBootstrap'
+import { keepPreviousWithinService } from '@/hooks/useDashboardCards'
+import { ClickHousePanelFallback } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ClickHouseReplayControlPanel } from './ClickHouseReplayControlPanel'
@@ -59,6 +63,7 @@ async function fetchClickHouseStatus(
 }
 
 export function ClickHouseAdminClient({ initialServiceId }: ClickHouseAdminClientProps) {
+  const mounted = useMounted()
   const searchParams = useSearchParams()
   const [nuqsService] = useQueryState('service', parseAsString)
   const urlServiceId =
@@ -76,11 +81,12 @@ export function ClickHouseAdminClient({ initialServiceId }: ClickHouseAdminClien
   const [replayError, setReplayError] = useState<string | null>(null)
   const [replayResult, setReplayResult] = useState<ClickHouseReplayResponse | null>(null)
 
+  const statusQueryKey = queryKeys.admin.clickhouseStatus(resolvedServiceId || null)
   const statusQuery = useQuery({
-    queryKey: queryKeys.admin.clickhouseStatus(resolvedServiceId || null),
+    queryKey: statusQueryKey,
     queryFn: ({ signal }) => fetchClickHouseStatus(resolvedServiceId, signal),
-    enabled: Boolean(resolvedServiceId),
-    placeholderData: keepPreviousData,
+    enabled: mounted && !isCloudMode() && Boolean(resolvedServiceId),
+    placeholderData: keepPreviousWithinService(statusQueryKey, 3),
     staleTime: 15_000,
     retry: false,
   })
@@ -155,6 +161,8 @@ export function ClickHouseAdminClient({ initialServiceId }: ClickHouseAdminClien
       setReferenceValue(activeGen.generation)
     }
   }
+
+  if (!mounted) return <ClickHousePanelFallback />
 
   return (
     <div className="space-y-6">

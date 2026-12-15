@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from backend.models.analytics._common import (
+    AnalyticsCompletenessMixin,
     ShieldingRow,
     _aliased_optional_field,
 )
@@ -126,14 +127,14 @@ class NetworkCityEntry(BaseModel):
 
 
 class NetworkHealthSummary(BaseModel):
-    global_health_score: float | int
-    avg_rtt_ms: float | int
+    global_health_score: float | int | None
+    avg_rtt_ms: float | int | None
     total_reqs: int
     worst_asn: NetworkWorstEntry | None = None
     worst_country: NetworkWorstEntry | None = None
 
 
-class NetworkHealthResponse(BaseResponse):
+class NetworkHealthResponse(AnalyticsCompletenessMixin, BaseResponse):
     has_data: bool = True
     reason: str | None = None
     available: bool
@@ -147,12 +148,11 @@ class NetworkHealthResponse(BaseResponse):
     metro_leaderboard: list[NetworkMetroRow] = []
     summary: NetworkHealthSummary | None = None
     countries: list[str] = []
-    _approx: bool = False
     has_metro: bool = False
     shielding_analysis: ShieldingAnalysis | None = None
 
 
-class NetworkQualityResponse(BaseResponse):
+class NetworkQualityResponse(AnalyticsCompletenessMixin, BaseResponse):
     available: bool
     by_country: list[NetworkQualityBarRow] = []
     by_asn: list[NetworkQualityBarRow] = []
@@ -161,7 +161,6 @@ class NetworkQualityResponse(BaseResponse):
     by_pop: list[NetworkQualityBarRow] = []
     scatter: list[NetworkQualityScatterPoint] = []
     countries: list[str] = []
-    _approx: bool = False
 
 
 class PopHealthItem(BaseModel):
@@ -172,10 +171,12 @@ class PopHealthItem(BaseModel):
     p50_rtt_us: float | None = None
     p95_ttfb_ms: float | None = None
     cache_hit_rate: float
+    cache_hits: int | None = None
+    cache_cacheable: int | None = None
     bandwidth_bytes: int
 
 
-class PopHealthListResponse(BaseResponse):
+class PopHealthListResponse(AnalyticsCompletenessMixin, BaseResponse):
     data: list[PopHealthItem]
 
 
@@ -186,6 +187,7 @@ class TransportProtocolShare(BaseModel):
 
 
 class TransportMetrics(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
     section_timings: list[SectionTimingEntry] | None = Field(
         default=None, serialization_alias="_section_timings", exclude_if=lambda value: value is None
     )
@@ -202,6 +204,8 @@ class TransportMetrics(BaseModel):
     total_requests: int = 0
     protocol_distribution: list[TransportProtocolShare] = []
     missing_fields: list[str] = []
+    approx: bool = Field(default=False, alias="_approx")
+    approx_note: str | None = Field(default=None, alias="_approx_note", exclude_if=lambda value: value is None)
 
 
 NetworkSectionName = Literal[
@@ -236,7 +240,7 @@ class NetworkBundleRequest(NetworkHealthRequest):
     region_country: str = "US"
 
 
-class NetworkBundleResponse(BaseResponse):
+class NetworkBundleResponse(AnalyticsCompletenessMixin, BaseResponse):
     component_observations: dict[str, BaseResponse] | None = Field(
         default=None, serialization_alias="_component_observations"
     )

@@ -4,7 +4,6 @@ import shutil
 import subprocess
 import sys
 
-# Ensure project root is in sys.path (scripts/ lives one level below root)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend.main import app
@@ -14,15 +13,6 @@ def refresh_api_types(
     schema_path: str = "openapi.json",
     types_path: str = "types/api.generated.ts",
 ) -> None:
-    def _mtime(path: str) -> float:
-        try:
-            return os.stat(path).st_mtime
-        except OSError:
-            return 0.0
-
-    if _mtime(schema_path) <= _mtime(types_path):
-        print(f"{types_path} already up-to-date with {schema_path}, skipping openapi-typescript")
-        return
     cmd = (
         ["openapi-typescript", schema_path, "-o", types_path]
         if shutil.which("openapi-typescript")
@@ -35,7 +25,7 @@ def generate_openapi(output_path: str | None = None, *, refresh_ts: bool = False
     schema = json.dumps(app.openapi(), indent=2)
     if output_path:
         # Skip the write (and preserve mtime) when the schema is byte-identical
-        # to what's already on disk so downstream openapi-typescript can skip regen.
+        # to what's already on disk.
         try:
             with open(output_path) as f:
                 if f.read() == schema:

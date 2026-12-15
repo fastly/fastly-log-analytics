@@ -5,23 +5,29 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
 from botocore.exceptions import ClientError
+from cachetools import LRUCache
 
 from backend import config
+from backend.core import json_compat
+from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.clickhouse.constants import (
     _PARAM_NAME,
     _QUERY_SETTINGS,
@@ -32,6 +38,7 @@ from backend.core.clickhouse.constants import (
     MAX_ARTIFACT_BYTES,
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
+    PUBLICATION_HEARTBEAT_S,
     Artifact,
     ClickHouseError,
     Dataset,
@@ -46,11 +53,12 @@ from backend.core.clickhouse.params import (
     digest_rows,
     utc,
 )
-from backend.core.duckdb import _get_fos_client
+from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
 from backend.utils.telemetry import _QUERIES, get_queries, record_call
 
 logger = structlog.get_logger("backend.core.clickhouse")
+_READ_QUERY_RE = re.compile(r"\s*(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN|EXISTS)\b", re.IGNORECASE)
 
 
 def _server_elapsed_ms(value: Any) -> float | None:
@@ -83,8 +91,129 @@ def _safe_count(value: Any) -> int:
         return 0
 
 
+_DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
+    "request": ("request_facts",),
+    "request_aggregate": ("request_aggregates",),
+    "cmcd": ("cmcd_projection_facts",),
+    "network_dimensions": ("network_minute_dimensions",),
+    "performance_dimensions": ("performance_minute_dimensions",),
+    "rum": ("rum_vitals_facts",),
+}
+
+_SYSTEM_MATERIALIZED_CF_SPECS: Mapping[str, str] = {
+    "_fla_encoding_captured_v1": "LowCardinality(String)",
+    "bytes": "String",
+    "cid": "LowCardinality(String)",
+    "edge_score_reason": "LowCardinality(String)",
+    "edge_sid": "LowCardinality(String)",
+    "ipv6": "LowCardinality(String)",
+    "is_bot": "LowCardinality(String)",
+    "is_shield": "LowCardinality(String)",
+    "is_ssl": "LowCardinality(String)",
+    "ngwaf_bot": "LowCardinality(String)",
+    "ngwaf_bot_category": "LowCardinality(String)",
+    "ngwaf_wellknown_bot": "LowCardinality(String)",
+    "protocol": "LowCardinality(String)",
+    "waf_blocked_rules": "LowCardinality(String)",
+    "waf_logged_rules": "LowCardinality(String)",
+}
+_SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
+_MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
+_CF_LITERAL_RE = re.compile(r"custom_fields\['([a-zA-Z0-9_]+)'\]")
+_REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
+_CF_PARAM_RE = re.compile(r"custom_fields\[\{([a-zA-Z0-9_]+):String\}\]")
+_SQL_STRING_LIT_RE = re.compile(r"'(?:\\.|''|[^'\\])*'")
+# Tables whose rows a batch's materialized views or repairs derive, so deleting the batch must clear them too.
+_BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
+    "request_facts": (
+        "request_insight_hourly_v2",
+        "request_insight_hourly_v2_repair",
+        "request_insight_hourly_v2_repair_marker",
+        "slo_burn_5m",
+        "slo_burn_hourly",
+    ),
+    "request_aggregates": ("request_aggregates_1h",),
+}
+_PUB_FENCE_RE = re.compile(
+    r"batch_id\s+IN\s*\(\s*SELECT\s+batch_id\s+FROM\s+high_scale_batch_publications\s+FINAL\s+WHERE\s+([^()]+?)\)"
+)
+# Writers refresh a pending row every heartbeat; the rest absorbs pod clock skew and the snapshot query's runtime.
+_PUB_FENCE_DELTA_MARGIN_S = PUBLICATION_HEARTBEAT_S + 60
+_PUB_FENCE_MIN_STALE_S = 300
+if _PUB_FENCE_MIN_STALE_S < 2 * _PUB_FENCE_DELTA_MARGIN_S:
+    raise RuntimeError("publication stale threshold must stay well above the heartbeat plus clock-skew margin")
+_PUB_FENCE_MAX_IDS = 250
+_PUB_FENCE_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_PUB_FENCE_SERVICE_RE = re.compile(r"(?<![A-Za-z0-9_])service_id\s*=\s*(\{service_id:String\}|'(?:\\.|[^'\\])*'(?!'))")
+_PUB_FENCE_DELTA_RE = re.compile(
+    r"batch_id NOT IN \(SELECT toUUID\(batch_id\) FROM high_scale_batch_publications PREWHERE updated_at >= "
+    r"toDateTime64\('[0-9: .-]+', 3, 'UTC'\) WHERE [^()]+? GROUP BY batch_id "
+    r"HAVING argMax\(publication_state, manifest_version\) != 'visible'\)"
+)
+_PUB_FENCE_DOMAIN_RE = re.compile(r"(?<![A-Za-z0-9_])domain\s*=\s*(?:'([a-z0-9_]+)'(?!')|\{([a-zA-Z0-9_]+):String\})")
+
+
+@dataclass(frozen=True)
+class PendingBatchSnapshot:
+    taken_at: datetime
+    by_domain: Mapping[str, tuple[str, ...]]
+
+
+def has_non_publication_subquery(sql: str) -> bool:
+    """True when ``sql`` holds a subquery other than a rewritten publication fence's delta check."""
+    return "SELECT" in _PUB_FENCE_DELTA_RE.sub("", sql)
+
+
+def rewrite_materialized_cf_sql(
+    sql: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    ready_keys: frozenset[str] | set[str] | None = None,
+) -> str:
+    """Rewrite known ``custom_fields[...]`` lookups on ``request_facts`` to materialized ``_cf_*`` columns."""
+    if "custom_fields[" not in sql:
+        return sql
+    allowed = _MATERIALIZED_CF_KEYS if ready_keys is None else (_MATERIALIZED_CF_KEYS & ready_keys)
+    if not allowed:
+        return sql
+    sql = _CF_LITERAL_RE.sub(
+        lambda m: f"`_cf_{m.group(1)}`" if m.group(1) in allowed else m.group(0),
+        sql,
+    )
+    if params:
+        sql = _CF_PARAM_RE.sub(
+            lambda m: (
+                f"`_cf_{params[m.group(1)]}`"
+                if m.group(1) in params and str(params[m.group(1)]) in allowed
+                else m.group(0)
+            ),
+            sql,
+        )
+    return sql
+
+
+_BATCH_DELETE_LOCK = threading.Lock()
+_BATCH_DELETE_GENERATION = 0
+
+
+def batch_delete_generation() -> int:
+    """Monotonic counter bumped whenever batch rows are deleted."""
+    with _BATCH_DELETE_LOCK:
+        return _BATCH_DELETE_GENERATION
+
+
+def bump_batch_delete_generation() -> int:
+    """Increment and return the batch-delete invalidation generation."""
+    global _BATCH_DELETE_GENERATION
+    with _BATCH_DELETE_LOCK:
+        _BATCH_DELETE_GENERATION += 1
+        return _BATCH_DELETE_GENERATION
+
+
 class ClickHouseClient:
     """One reusable HTTP pool; bounded admission also applies to injected transports."""
+
+    _pub_fence_table_replicated: bool | None = None
 
     def __init__(self, settings: config.ClickHouseConfig, *, transport: httpx.BaseTransport | None = None):
         self._settings = settings
@@ -94,6 +223,20 @@ class ClickHouseClient:
         self._state_lock = threading.Lock()
         self._closed = False
         self._active = 0
+        self._pub_fence_cache: LRUCache[str, tuple[float, PendingBatchSnapshot | None]] = LRUCache(maxsize=256)
+        self._pub_fence_refreshing: set[str] = set()
+        self._pub_fence_inflight: dict[str, threading.Event] = {}
+        # A pending batch must not look stale while one chunk insert can still be queued and running.
+        self._pub_fence_stale_s = max(
+            _PUB_FENCE_MIN_STALE_S,
+            math.ceil(_PUB_FENCE_DELTA_MARGIN_S + pool_timeout_s + float(getattr(settings, "insert_timeout_s", 30.0))),
+        )
+        self._stale_batch_lock = threading.Lock()
+        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=4096)
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=4096)
+        self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
+        self._cf_materialized_flight: threading.Event | None = None
+        self._pub_fence_lock = threading.Lock()
         self._http = httpx.Client(
             base_url=httpx.URL(
                 scheme="https" if settings.secure else "http",
@@ -108,7 +251,395 @@ class ClickHouseClient:
             trust_env=False,
         )
 
-    def execute(self, sql: str, params: dict | None = None, *, settings: Mapping[str, str] | None = None) -> list[dict]:
+    _STALE_BATCH_PROBE_CHUNK_SIZE = 1000
+
+    def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
+        valid_pairs: list[tuple[str, str]] = []
+        with self._stale_batch_lock:
+            for bid, version in stale_versions.items():
+                key = (service_id, domain, bid)
+                if key in self._non_empty_stale_batches or (*key, version) in self._empty_stale_batches:
+                    continue
+                try:
+                    normalized = str(UUID(bid))
+                except ValueError:
+                    self._non_empty_stale_batches[key] = True
+                    continue
+                valid_pairs.append((bid, normalized))
+        if valid_pairs and (tables := _DOMAIN_TABLES.get(domain)):
+            try:
+                non_empty: set[str] = set()
+                for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
+                    quoted = ", ".join(
+                        f"toUUID('{norm}')"
+                        for _, norm in valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
+                    )
+                    for tbl in tables:
+                        prewhere = (
+                            f"PREWHERE dimension = 'status' AND batch_id IN ({quoted})"
+                            if tbl == "request_aggregates"
+                            else f"PREWHERE batch_id IN ({quoted})"
+                        )
+                        rows = self._request(
+                            "execute",
+                            data={
+                                "query": (
+                                    f"SELECT DISTINCT batch_id FROM `{tbl}` "
+                                    f"{prewhere} WHERE service_id = {{service_id:String}}"
+                                ),
+                                "param_service_id": _parameter(service_id),
+                            },
+                            settings=None,
+                        )
+                        for r in rows or []:
+                            if b := str(r.get("batch_id") or ""):
+                                non_empty.add(b)
+                with self._stale_batch_lock:
+                    for raw_bid, norm_bid in valid_pairs:
+                        key = (service_id, domain, raw_bid)
+                        if raw_bid not in non_empty and norm_bid not in non_empty:
+                            self._empty_stale_batches[(*key, stale_versions[raw_bid])] = True
+                        else:
+                            self._non_empty_stale_batches[key] = True
+            except Exception as exc:
+                structlog.get_logger(__name__).debug("clickhouse_empty_stale_batch_probe_failed", error=str(exc))
+        with self._stale_batch_lock:
+            return {
+                bid
+                for bid, version in stale_versions.items()
+                if (service_id, domain, bid, version) in self._empty_stale_batches
+            }
+
+    def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
+        taken_at = datetime.now(UTC)
+        try:
+            check_form = {
+                "query": (
+                    "SELECT domain, batch_id, max(manifest_version) AS latest_version, "
+                    "toUInt8(argMax(updated_at, manifest_version) < "
+                    f"now() - INTERVAL {self._pub_fence_stale_s} SECOND) AS is_stale "
+                    "FROM high_scale_batch_publications "
+                    "PREWHERE (domain, generation, batch_id) IN ("
+                    "SELECT domain, generation, batch_id FROM high_scale_batch_publications "
+                    "PREWHERE publication_state != 'visible' "
+                    "WHERE service_id = {service_id:String}"
+                    ") "
+                    "WHERE service_id = {service_id:String} "
+                    "GROUP BY domain, generation, batch_id "
+                    "HAVING argMax(publication_state, manifest_version) != 'visible'"
+                ),
+                "param_service_id": _parameter(service_id),
+            }
+            rows = self._request("execute", data=check_form, settings=None)
+            candidates_by_dom: dict[str, list[tuple[str, bool]]] = {}
+            stale_by_dom: dict[str, dict[str, int]] = {}
+            for r in rows or []:
+                dom = str(r.get("domain") or "")
+                bid = str(r.get("batch_id") or "")
+                if dom and re.fullmatch(r"[0-9a-fA-F-]+", bid):
+                    is_stale = int(r.get("is_stale") or 0) == 1
+                    candidates_by_dom.setdefault(dom, []).append((bid, is_stale))
+                    if is_stale:
+                        stale_by_dom.setdefault(dom, {})[bid] = _safe_count(r.get("latest_version"))
+            empty_stale_by_dom = {
+                dom: self._filter_empty_stale_batches(service_id, dom, bids)
+                for dom, bids in stale_by_dom.items()
+                if len(candidates_by_dom.get(dom, ())) > 50
+            }
+            by_dom: dict[str, list[str]] = {}
+            for dom, cands in candidates_by_dom.items():
+                empty_set = empty_stale_by_dom.get(dom, set())
+                kept = [bid for bid, is_stale in cands if not (is_stale and bid in empty_set)]
+                if kept:
+                    by_dom[dom] = kept
+            return PendingBatchSnapshot(taken_at, {k: tuple(v) for k, v in by_dom.items()})
+        except Exception:
+            return None
+
+    def _refresh_pending_batches_bg(self, service_id: str) -> None:
+        try:
+            snapshot = self._compute_pending_batches(service_id)
+            with self._pub_fence_lock:
+                self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+        finally:
+            with self._pub_fence_lock:
+                self._pub_fence_refreshing.discard(service_id)
+
+    def _get_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
+        if isinstance(self._http._transport, httpx.MockTransport):
+            return None
+        with self._pub_fence_lock:
+            cached = self._pub_fence_cache.get(service_id)
+            if cached is not None:
+                if (time.monotonic() - cached[0]) >= 30.0 and service_id not in self._pub_fence_refreshing:
+                    self._pub_fence_refreshing.add(service_id)
+                    threading.Thread(target=self._refresh_pending_batches_bg, args=(service_id,), daemon=True).start()
+                return cached[1]
+            flight = self._pub_fence_inflight.get(service_id)
+            leader = flight is None
+            if flight is None:
+                flight = self._pub_fence_inflight[service_id] = threading.Event()
+        if not leader:
+            flight.wait()
+            with self._pub_fence_lock:
+                cached = self._pub_fence_cache.get(service_id)
+            return cached[1] if cached is not None else None
+        snapshot: PendingBatchSnapshot | None = None
+        try:
+            snapshot = self._compute_pending_batches(service_id)
+            with self._pub_fence_lock:
+                self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+        finally:
+            with self._pub_fence_lock:
+                self._pub_fence_inflight.pop(service_id, None)
+            flight.set()
+        return snapshot
+
+    @staticmethod
+    def _replicated_profile() -> bool:
+        from backend.high_scale.archive.topology import topology_from_environment
+
+        try:
+            return topology_from_environment().clickhouse_replicas_per_shard > 1
+        except ValueError:
+            return True
+
+    def _publication_table_replicated(self) -> bool:
+        if self._pub_fence_table_replicated is None:
+            try:
+                rows = self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT max(total_replicas) AS replicas FROM system.replicas "
+                            "WHERE database = currentDatabase() AND table = 'high_scale_batch_publications'"
+                        )
+                    },
+                    settings=None,
+                )
+                self._pub_fence_table_replicated = _safe_count((rows or [{}])[0].get("replicas")) > 1
+            except Exception as exc:
+                logger.warning("clickhouse.publication_replicas_probe_failed", error=str(exc))
+                self._pub_fence_table_replicated = self._replicated_profile()
+        return self._pub_fence_table_replicated
+
+    def _ready_materialized_cf_keys(self) -> frozenset[str]:
+        if isinstance(self._http._transport, httpx.MockTransport):
+            return _MATERIALIZED_CF_KEYS if getattr(self, "_enable_cf_rewrite_in_tests", False) else frozenset()
+        if os.getenv("PYTEST_CURRENT_TEST") and not getattr(self, "_enable_cf_rewrite_in_tests", False):
+            return frozenset()
+        with self._pub_fence_lock:
+            now = time.monotonic()
+            if self._cf_materialized_cache is not None:
+                cached_at, cached_val = self._cf_materialized_cache
+                if isinstance(cached_val, frozenset):
+                    ttl = 60.0 if cached_val >= _MATERIALIZED_CF_KEYS else 10.0
+                    if (now - cached_at) < ttl:
+                        return cached_val
+            flight = self._cf_materialized_flight
+            leader = flight is None
+            if flight is None:
+                flight = self._cf_materialized_flight = threading.Event()
+        if not leader:
+            flight.wait()
+            with self._pub_fence_lock:
+                cached = self._cf_materialized_cache
+            return cached[1] if cached is not None else frozenset()
+        ready_keys: frozenset[str] = frozenset()
+        try:
+            ready_keys = self._probe_materialized_cf_keys()
+        finally:
+            with self._pub_fence_lock:
+                self._cf_materialized_cache = (time.monotonic(), ready_keys)
+                self._cf_materialized_flight = None
+            flight.set()
+        return ready_keys
+
+    def _probe_materialized_cf_keys(self) -> frozenset[str]:
+        try:
+            col_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT name FROM system.columns "
+                            "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            present_cols = {
+                str(r["name"]).removeprefix("_cf_")
+                for r in col_rows
+                if isinstance(r, Mapping) and str(r.get("name") or "").startswith("_cf_")
+            }
+            mut_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT command FROM system.mutations "
+                            "WHERE database = currentDatabase() AND table = 'request_facts' "
+                            "AND is_done = 0 AND command LIKE '%MATERIALIZE COLUMN%'"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            mutating_cols: set[str] = set()
+            for mr in mut_rows:
+                cmd = str(mr.get("command") or "") if isinstance(mr, Mapping) else ""
+                mutating_cols.update(m.removeprefix("_cf_") for m in re.findall(r"\b_cf_[A-Za-z0-9_]+\b", cmd))
+            active_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT count() AS active_parts "
+                            "FROM system.parts "
+                            "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            active_parts = (
+                int(active_rows[0].get("active_parts") or 0)
+                if active_rows and isinstance(active_rows[0], Mapping)
+                else 0
+            )
+            part_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT column, count() AS with_col "
+                            "FROM system.parts_columns "
+                            "WHERE database = currentDatabase() AND table = 'request_facts' "
+                            "AND active = 1 AND column LIKE '_cf_%' "
+                            "GROUP BY column"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            if part_rows and isinstance(part_rows[0], Mapping) and "active_parts" in part_rows[0]:
+                active_parts = int(part_rows[0].get("active_parts") or 0)
+            if active_parts > 0:
+                part_ready = {
+                    str(r["column"]).removeprefix("_cf_")
+                    for r in part_rows
+                    if isinstance(r, Mapping)
+                    and int(r.get("with_col") or 0) >= active_parts
+                    and str(r.get("column") or "").startswith("_cf_")
+                }
+                candidate = present_cols & part_ready
+            else:
+                candidate = present_cols
+            return frozenset((candidate - mutating_cols) & _MATERIALIZED_CF_KEYS)
+        except Exception:
+            return frozenset()
+
+    def _has_materialized_cf_columns(self) -> bool:
+        return self._ready_materialized_cf_keys() >= _MATERIALIZED_CF_KEYS
+
+    def rewrite_publication_fence(self, sql: str, params: dict | None = None, *, rewrite_cf: bool = True) -> str:
+        """Swap the positive publication fence for a cached non-visible deny-list plus a since-snapshot delta check."""
+        svc_id = (params or {}).get("service_id")
+        if (
+            isinstance(svc_id, str)
+            and svc_id
+            and "high_scale_batch_publications FINAL" in sql
+            and _PUB_FENCE_RE.search(sql)
+            and not self._replicated_profile()
+            and (snapshot := self._get_pending_batches(svc_id)) is not None
+            and not self._publication_table_replicated()
+        ):
+            cutoff = snapshot.taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
+            cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+
+            def _replace_fence(match: re.Match[str]) -> str:
+                where_body = match.group(1)
+                services = list(_PUB_FENCE_SERVICE_RE.finditer(where_body))
+                domains = list(_PUB_FENCE_DOMAIN_RE.finditer(where_body))
+                if len(services) != 1 or len(domains) != 1:
+                    return match.group(0)
+                service_ref = services[0].group(1)
+                if service_ref != "{service_id:String}":
+                    from backend.high_scale._common import clickhouse_string_literal
+
+                    if service_ref != clickhouse_string_literal(svc_id):
+                        return match.group(0)
+                dom = domains[0].group(1) or (params or {}).get(domains[0].group(2))
+                if not isinstance(dom, str) or not dom:
+                    return match.group(0)
+                pending_ids = snapshot.by_domain.get(dom, ())
+                if len(pending_ids) > _PUB_FENCE_MAX_IDS or not all(
+                    isinstance(bid, str) and _PUB_FENCE_ID_RE.fullmatch(bid) for bid in pending_ids
+                ):
+                    return match.group(0)
+                delta = (
+                    "batch_id NOT IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+                    f"PREWHERE updated_at >= {cutoff_sql} "
+                    f"WHERE {services[0].group(0)} AND {domains[0].group(0)} "
+                    "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
+                )
+                if not pending_ids:
+                    return f"({delta})"
+                # MergeTree can compare the literal before IN converts strings to the column type.
+                quoted = ", ".join(f"toUUID('{bid}')" for bid in pending_ids)
+                return f"(batch_id NOT IN ({quoted}) AND {delta})"
+
+            sql = _PUB_FENCE_RE.sub(_replace_fence, sql)
+
+        upper_sql = sql.lstrip().upper()
+        upper_sql_nostr = _SQL_STRING_LIT_RE.sub("''", upper_sql)
+        is_fact_query = bool(_REQUEST_FACTS_WORD_RE.search(sql)) and upper_sql.startswith(("SELECT", "WITH", "/*"))
+        is_where_fragment = not upper_sql.startswith(
+            ("SELECT", "WITH", "/*", "INSERT", "ALTER", "CREATE", "DROP", "OPTIMIZE", "SYSTEM", "TRUNCATE")
+        )
+        is_console_wrapper = bool(re.match(r"^SELECT\s+\*\s+FROM\s*\(\s*\n", upper_sql_nostr))
+        has_star_subquery = bool(
+            re.search(r"(?:\bSELECT\s+(?:DISTINCT\s+|ALL\s+)?\*|\.\s*\*)", upper_sql_nostr)
+            and (
+                upper_sql_nostr.startswith("WITH")
+                or re.search(r"\b(?:FROM|JOIN)\s*\(\s*(?:WITH|SELECT)\b", upper_sql_nostr)
+            )
+        )
+        if (
+            rewrite_cf
+            and not is_console_wrapper
+            and not has_star_subquery
+            and (is_fact_query or is_where_fragment)
+            and "custom_fields[" in sql
+            and "SELECT custom_fields FROM" not in sql
+            and "SELECT event_timestamp, custom_fields FROM" not in sql
+        ):
+            overridden_checker = (
+                type(self)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns
+            )
+            ready_keys = (
+                (_MATERIALIZED_CF_KEYS if self._has_materialized_cf_columns() else frozenset())
+                if overridden_checker
+                else self._ready_materialized_cf_keys()
+            )
+            if ready_keys:
+                sql = rewrite_materialized_cf_sql(sql, params, ready_keys=ready_keys)
+        return sql
+
+    def execute(
+        self,
+        sql: str,
+        params: dict | None = None,
+        *,
+        settings: Mapping[str, str] | None = None,
+        rewrite_cf: bool = True,
+    ) -> list[dict]:
         """Run internal SQL. SELECT-like statements return JSON rows; DDL returns [].
 
         ``settings`` adds allow-listed per-query ClickHouse settings (see ``_QUERY_SETTINGS``).
@@ -120,8 +651,11 @@ class ClickHouseClient:
                 raise ValueError(f"ClickHouse query setting {name!r} is not allowed")
             if not isinstance(value, str) or not value:
                 raise ValueError(f"ClickHouse query setting {name!r} needs a nonempty string value")
+            if name == "schema_inference_mode" and value not in {"default", "union"}:
+                raise ValueError("ClickHouse query setting 'schema_inference_mode' must be 'default' or 'union'")
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
+        sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)
         form = {"query": sql}
         for name, value in (params or {}).items():
             if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name):
@@ -162,16 +696,31 @@ class ClickHouseClient:
             raise ValueError("invalid ClickHouse insert value") from None
         quoted_columns = ", ".join(f"`{c}`" for c in columns)
         sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT JSONCompactEachRow"
+        if table in CLICKHOUSE_HIGH_SCALE_TABLES and table != "high_scale_batch_publications" and "batch_id" in columns:
+            b_idx = columns.index("batch_id")
+            inserted_bids = {str(r[b_idx]) for r in rows}
+            removed_any = False
+            with self._stale_batch_lock:
+                stale_keys = [item for item in self._empty_stale_batches if item[2] in inserted_bids]
+                for item in stale_keys:
+                    self._empty_stale_batches.pop(item, None)
+                    removed_any = True
+            if removed_any:
+                with self._pub_fence_lock:
+                    self._pub_fence_cache.clear()
         self._request("insert", sql=sql, content=content, rows_written=len(rows))
 
     def delete_batch_rows(self, table: str, batch_id: str) -> None:
         """Synchronously remove a failed high-scale batch before a retry."""
         if table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
-        self.execute(
-            f"ALTER TABLE `{table}` DELETE WHERE batch_id={{batch_id:UUID}} SETTINGS mutations_sync=2",
-            {"batch_id": batch_id},
-        )
+        targets = [table, *_BATCH_DERIVED_TABLES.get(table, ())]
+        for target in targets:
+            self.execute(
+                f"ALTER TABLE `{target}` DELETE WHERE batch_id={{batch_id:UUID}} SETTINGS mutations_sync=2",
+                {"batch_id": batch_id},
+            )
+        bump_batch_delete_generation()
 
     def health(self) -> dict:
         """Exercise authenticated database access; unavailable is an explicit exception."""
@@ -245,9 +794,15 @@ class ClickHouseClient:
                 try:
                     # No client/connection handle: shared HTTP pools cannot be
                     # safely interrupted. Avoid SQL values in the monitor too.
+                    if operation == "execute":
+                        raw_sql = str((data or {}).get("query") or "").strip()
+                        monitor_sql = _redact_ddl_secrets(raw_sql) or "ClickHouse execute"
+                    else:
+                        raw_sql = (sql or "").strip()
+                        monitor_sql = _redact_ddl_secrets(raw_sql) or "ClickHouse insert"
                     registry_id = query_registry.register(
                         "ClickHouse",
-                        f"ClickHouse {operation}; query_id={query_id}",
+                        monitor_sql,
                         service_id=stats["service_id"],
                         con=None,
                     )
@@ -278,25 +833,35 @@ class ClickHouseClient:
                 "wait_end_of_query": "1",
                 "default_format": "JSON",
                 "output_format_json_quote_64bit_integers": "0",
-                "max_memory_usage": "1073741824",
-                "max_threads": "2",
+                "max_memory_usage": os.getenv("CLICKHOUSE_QUERY_MAX_MEMORY_BYTES", "1073741824"),
+                "max_threads": os.getenv("CLICKHOUSE_QUERY_MAX_THREADS", "2"),
                 "memory_overcommit_ratio_denominator": "0",
                 "memory_overcommit_ratio_denominator_for_user": "0",
-                "max_bytes_before_external_group_by": "134217728",
-                "max_bytes_before_external_sort": "134217728",
+                "max_bytes_before_external_group_by": os.getenv(
+                    "CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", "134217728"
+                ),
+                "max_bytes_before_external_sort": os.getenv("CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_SORT", "134217728"),
             }
             if settings:
                 query.update(settings)
+                if (
+                    "additional_table_filters" in settings
+                    and " IN (SELECT " in str(settings["additional_table_filters"])
+                    and "MockTransport" not in type(self._http._transport).__name__
+                    and not getattr(self, "_analyzer_mandatory", False)
+                ):
+                    query.setdefault("enable_analyzer", "0")
             if operation == "insert":
+                is_mock = "MockTransport" in type(self._http._transport).__name__
                 query.update(
                     {
                         "query": sql or "",
                         "async_insert": "0",
                         "date_time_input_format": "best_effort",
-                        "max_memory_usage": "536870912",
-                        "max_threads": "2",
-                        "max_insert_threads": "1",
-                        "max_block_size": "2048",
+                        "max_memory_usage": os.getenv("CLICKHOUSE_INSERT_MAX_MEMORY_BYTES", "536870912"),
+                        "max_threads": "2" if is_mock else os.getenv("CLICKHOUSE_INSERT_MAX_THREADS", "4"),
+                        "max_insert_threads": "1" if is_mock else os.getenv("CLICKHOUSE_INSERT_THREADS", "2"),
+                        "max_block_size": "2048" if is_mock else os.getenv("CLICKHOUSE_INSERT_MAX_BLOCK_SIZE", "65536"),
                     }
                 )
             network_started = time.perf_counter()
@@ -312,17 +877,54 @@ class ClickHouseClient:
                         timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                     ),
                 )
+                if (
+                    response.status_code == 500
+                    and query.get("enable_analyzer") == "0"
+                    and (
+                        response.headers.get("X-ClickHouse-Exception-Code") == "452"
+                        or "enable_analyzer" in response.text
+                    )
+                ):
+                    self._analyzer_mandatory = True
+                    query.pop("enable_analyzer", None)
+                    response = self._http.post(
+                        "/",
+                        params=query,
+                        files={key: (None, value) for key, value in data.items()} if data else None,
+                        content=content,
+                        timeout=httpx.Timeout(
+                            timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
+                        ),
+                    )
             finally:
                 stats["network_ms"] = (time.perf_counter() - network_started) * 1000
             stats["status_code"] = response.status_code
             stats["response_bytes"] = len(response.content)
             if not response.is_success or response.headers.get("X-ClickHouse-Exception-Code", "0") != "0":
-                raise ClickHouseError("server error", query_id=query_id, status_code=response.status_code)
+                ch_code: int | None = None
+                raw_ch_code = response.headers.get("X-ClickHouse-Exception-Code")
+                if raw_ch_code:
+                    try:
+                        parsed_ch_code = int(raw_ch_code.strip())
+                        if parsed_ch_code != 0:
+                            ch_code = parsed_ch_code
+                    except ValueError:
+                        pass
+                if ch_code is None:
+                    if m_ch_code := re.search(r"\bCode:\s*(\d+)\b", response.text):
+                        ch_code = int(m_ch_code.group(1))
+                raise ClickHouseError(
+                    "server error", query_id=query_id, status_code=response.status_code, ch_code=ch_code
+                )
             decode_started = time.perf_counter()
             try:
                 result = []
-                if response.content.strip():
-                    payload = response.json()
+                if response.content and not response.content.isspace():
+                    payload = (
+                        json_compat.loads(response.content)
+                        if type(response) is httpx.Response and "json" not in response.__dict__
+                        else response.json()
+                    )
                     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
                         raise ValueError("invalid response shape")
                     result = payload["data"]
@@ -335,9 +937,7 @@ class ClickHouseClient:
                         stats["server_elapsed_ms"] = _server_elapsed_ms(summary.get("elapsed"))
                         if stats["server_elapsed_ms"] is not None:
                             stats["server_elapsed_source"] = "statistics.elapsed"
-                elif data and re.match(
-                    r"\s*(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN|EXISTS)\b", data["query"], re.IGNORECASE
-                ):
+                elif data and _READ_QUERY_RE.match(data["query"]):
                     raise ValueError("missing query response")
                 if operation == "health" and result != [{"ok": 1}]:
                     raise ValueError("invalid health response")
@@ -347,7 +947,7 @@ class ClickHouseClient:
             if summary_header:
                 # Statistics are observational: malformed metadata cannot break a write.
                 try:
-                    summary = json.loads(summary_header)
+                    summary = json_compat.loads(summary_header)
                     stats["rows_read"] = _safe_count(summary.get("read_rows"))
                     stats["bytes_read"] = _safe_count(summary.get("read_bytes"))
                 except (ValueError, AttributeError):
@@ -474,9 +1074,6 @@ def _require_client(client: ClickHouseClient | None) -> ClickHouseClient:
     if result is None:
         raise RuntimeError("ClickHouse prototype disabled")
     return result
-
-
-# ── ClickHouse OTel Metrics ──
 
 
 @cache

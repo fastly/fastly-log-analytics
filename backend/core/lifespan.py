@@ -16,13 +16,14 @@ from fastapi import FastAPI
 from backend import config as svcconfig
 from backend.core import clickhouse as clickhouse_client
 from backend.core import clickhouse as clickhouse_observer
-from backend.core import duckdb as _db
+from backend.core import fos_client as _fos
 from backend.core import request_telemetry
 from backend.high_scale import postgres_control as console_access
 from backend.high_scale.ingest_controller import (
     get_high_scale_service_registry,
     register_high_scale_services_from_environment,
 )
+from backend.high_scale.insights.rollup_migration import start_rollup_migration_worker
 from backend.utils.remote_access import validate_admin_gateway_config
 from backend.utils.telemetry import bridge_uvicorn_loggers
 
@@ -30,14 +31,13 @@ logger = logging.getLogger("backend.main")
 
 
 def _initialize_service(cfg: dict):
-    """Initialise a single service's status cache in the background."""
     sid = cfg.get("service_id")
     if not sid:
         return
     # ThreadPoolExecutor worker threads don't inherit the parent's
     # ContextVar; process_context_scope sets both the ContextVar and pushes
     # onto the global active-contexts stack so out-of-thread I/O fallback
-    # (get_process_context_with_fallback) attributes this worker's DuckLake
+    # (get_process_context_with_fallback) attributes this worker's FOS
     # I/O correctly. A bare ContextVar setter (no scope) would race with
     # concurrent scheduler ticks: their process_context_scope exit pops the
     # empty stack and nulls the mirror, untagging any I/O still in flight.
@@ -57,10 +57,6 @@ def _initialize_service(cfg: dict):
                 if n:
                     logger.info("[fastapi] Service %s: reaped %d orphaned cron run(s).", sid, n)
             except Exception as e:
-                # Transient on the first boot after an unclean shutdown — SQLite
-                # WAL recovery rolls the file forward on the next connection, so
-                # subsequent calls succeed. Log INFO if it's the recoverable
-                # malformed-image case, WARN otherwise.
                 msg = str(e)
                 if "malformed" in msg or "is locked" in msg:
                     logger.info(
@@ -71,86 +67,98 @@ def _initialize_service(cfg: dict):
                 else:
                     logger.warning("[fastapi] Could not reap orphaned cron runs for %s: %s", sid, e)
 
-            src = _db.get_source_for_service(sid)
+            src = _fos.get_source_for_service(sid)
             if src:
-                _db.refresh_config_status(sid)
-                _ensure_persistent_view(sid, src)
-                # Pre-warm compute_sync_status_cached so the very first
-                # /api/sync-status?skip_fos=true after restart doesn't pay
-                # the ~700ms _get_dir_size walk (19k files on a populated
-                # rollups cache). The FilterBar, header badge, and every
-                # CSR page fires this endpoint within the first second of
-                # nav — landing here cold added 1.7s to /dashboard cold
-                # load in the 2026-06-11 audit.
-                try:
-                    _admin_mod = importlib.import_module("backend.routers.admin")
-                    _admin_mod.compute_sync_status_cached(sid)
-                except Exception as e:
-                    logger.warning("[fastapi] Service %s: sync-status pre-warm failed: %s", sid, e)
+
+                def _warm_sync_status() -> None:
+                    try:
+                        _admin_mod = importlib.import_module("backend.routers.admin")
+                        _admin_mod.compute_sync_status_cached(sid)
+                    except Exception as e:
+                        logger.warning("[fastapi] Service %s: sync-status pre-warm failed: %s", sid, e)
+
+                def _warm_scoring_status() -> None:
+                    try:
+                        _scoring_vcl_mod = importlib.import_module("backend.routers.session_scoring.scoring_vcl")
+                        _scoring_vcl_mod.prewarm_scoring_status(sid)
+                    except Exception as e:
+                        logger.warning("[fastapi] Service %s: scoring-status pre-warm failed: %s", sid, e)
+
+                def _warm_log_accounting() -> None:
+                    try:
+                        _accounting_mod = importlib.import_module("backend.routers.admin.log_accounting")
+                        _accounting_mod.prewarm_log_accounting(sid)
+                    except Exception as e:
+                        logger.warning("[fastapi] Service %s: log-accounting pre-warm failed: %s", sid, e)
+
+                def _warm_usage_storage() -> None:
+                    try:
+                        _usage_mod = importlib.import_module("backend.routers.usage")
+                        _usage_mod.prewarm_usage_storage(sid)
+                    except Exception as e:
+                        logger.warning("[fastapi] Service %s: usage-storage pre-warm failed: %s", sid, e)
+
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="startup-warm") as warm_pool:
+                    f_sync = warm_pool.submit(_warm_sync_status)
+                    f_scoring = warm_pool.submit(_warm_scoring_status)
+                    f_accounting = warm_pool.submit(_warm_log_accounting)
+                    f_usage = warm_pool.submit(_warm_usage_storage)
+                    f_sync.result()
+                    f_scoring.result()
+                    f_accounting.result()
+                    f_usage.result()
 
                 logger.info("[fastapi] Service %s initialised.", sid)
         except Exception as e:
             logger.warning("[fastapi] Could not initialise service %s: %s", sid, e)
 
 
-def _ensure_persistent_view(sid: str, src: dict) -> None:
-    """Build the per-service DuckLake view at startup if it's missing from
-    the .duckdb file.
-
-    Why this exists: ``refresh_config_status`` opens a read-only connection
-    with ``skip_view_update=True``, so it can't (and won't) create the
-    view. The scheduler's data sync builds the view only at the END of a
-    full sync cycle (after potentially 1015+ files / 3+ minutes). So
-    after any restart where the persisted view was previously dropped
-    (manual DROP VIEW, .duckdb file deletion) the dashboard, security
-    top-bots, and query page all surface "Catalog Error: Table with name
-    logs_xxx does not exist" until the first sync completes.
-
-    Building the view here uses only the DuckLake catalog + local
-    parquet/buffer files — no FOS round-trip. When the view already exists, this is
-    a single information_schema lookup and a no-op."""
-    if svcconfig.is_durable_serving_mode(src):
-        logger.info("[fastapi] Service %s: durable serving uses per-connection views; skipping file pre-warm", sid)
+def _refresh_all_usage_storage() -> None:
+    try:
+        configs = svcconfig.list_configs()
+    except Exception as e:
+        logger.warning("[fastapi] usage-storage periodic refresh failed listing configs: %s", e)
+        return
+    if not configs:
         return
     try:
-        from backend.core import storage as _storage
-        from backend.core.duckdb import get_connection
-
-        # Always refresh the view at startup so the first dashboard load
-        # after a restart doesn't pay the 500-900ms CREATE OR REPLACE VIEW
-        # cost mid-request. Subsequent dashboard loads reuse the warm view
-        # until a sync writer rebuilds it again. The previous "skip if
-        # already exists" behaviour kept stale views around when buffer
-        # files had been appended since the last writer close.
-        logger.info("[fastapi] Service %s: pre-warming DuckLake view at startup", sid)
-        writer = get_connection(source=src, read_only=False)
-        try:
-            _storage.update_storage_view(writer, src)
-        finally:
-            writer.close()
-        logger.info("[fastapi] Service %s: view pre-warmed", sid)
+        _usage_mod = importlib.import_module("backend.routers.usage")
     except Exception as e:
-        logger.warning("[fastapi] Service %s: view pre-warm failed: %s", sid, e)
+        logger.warning("[fastapi] usage-storage periodic refresh failed importing usage router: %s", e)
+        return
+    for cfg in configs:
+        sid = cfg.get("service_id")
+        if not sid:
+            continue
+        try:
+            _usage_mod.prewarm_usage_storage(sid)
+        except Exception as e:
+            logger.warning("[fastapi] Service %s: usage-storage periodic refresh failed: %s", sid, e)
+
+
+def _start_usage_storage_refresher(
+    stop_event: threading.Event,
+    *,
+    interval_seconds: float = 300.0,
+) -> threading.Thread:
+    from backend.utils.telemetry import process_context_scope
+
+    def _loop() -> None:
+        while not stop_event.wait(interval_seconds):
+            with process_context_scope("background:usage_storage_prewarm"):
+                _refresh_all_usage_storage()
+
+    thread = threading.Thread(
+        target=_loop,
+        name="usage-storage-refresher",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def _ensure_pop_cache():
-    """Fetch POP location data at startup if the cache file is missing and a key is available."""
-    try:
-        from backend.utils.pop_utils import CACHE_FILE, fetch_pop_locations
-
-        if os.path.exists(CACHE_FILE):
-            return
-        for cfg in svcconfig.list_configs():
-            api_key = cfg.get("fastly_api_key", "").strip()
-            if api_key:
-                ok = fetch_pop_locations(api_key)
-                if ok:
-                    logger.info("[fastapi] POP locations cached at startup.")
-                else:
-                    logger.warning("[fastapi] POP locations fetch failed at startup.")
-                break
-    except Exception as e:
-        logger.warning("[fastapi] Could not prefetch POP locations: %s", e)
+    """The canonical POP dataset is bundled; refresh overlays are admin-triggered and durable."""
 
 
 def _ensure_scoring_matrix():
@@ -166,10 +174,9 @@ def _ensure_scoring_matrix():
     Each service's matrix lands at the tenant-scoped path
     ``matrix_{sid}.json`` (matches what ``_load_matrix`` checks first in
     ``backend/routers/session_scoring/``) so multiple
-    scoring-enabled services don't trample each other. Pre-audit-finding-005
-    the loop wrote everyone to the shared ``matrix.json`` and broke after
-    the first success; service A's matrix would then serve service B until
-    B's first retrain.
+    scoring-enabled services don't trample each other; previously writing to a
+    single shared ``matrix.json`` broke multi-service setups where service A's
+    matrix would serve service B until B's first retrain.
     """
     try:
         import json as _json
@@ -210,7 +217,6 @@ _startup_complete = False
 
 
 def _background_startup():
-    """Run initialisation tasks that should not block the web server startup."""
     global _startup_complete
     try:
         # Tag everything done here so the boto3 hooks attribute their
@@ -218,15 +224,15 @@ def _background_startup():
         # MUST be process_context_scope (the context manager): the scheduler
         # starts below and its first cron's scope exit would pop the
         # active-contexts stack and null the mirror, untagging any in-flight
-        # DuckLake I/O from the init_service workers. The scope keeps "startup" on
+        # FOS I/O from the init_service workers. The scope keeps "startup" on
         # the stack as a base so the mirror falls back to "startup" instead of
         # None when nested scopes (cron, init_service) exit.
         from backend.utils.telemetry import process_context_scope
 
         with process_context_scope("startup"):
             try:
-                _db.reload_default_source()
-                logging.info("[fastapi] db module initialised.")
+                _fos.reload_default_source()
+                logging.info("[fastapi] fos_client module initialised.")
             except Exception as e:
                 logging.warning("[fastapi] reload_default_source failed: %s", e)
 
@@ -235,7 +241,7 @@ def _background_startup():
 
             # Pre-compile the bot-UA matcher off the request path. build_matcher
             # is mtime-cached, but a fresh process pays the full pattern compile
-            # on the first /top-bots (or bot_name field-values) request otherwise
+            # on the first bot_name field-values request otherwise
             # — ~300ms observed on prod after each deploy (2026-07-06). Best-
             # effort: on failure the first request compiles it as before.
             try:
@@ -246,6 +252,7 @@ def _background_startup():
             except Exception as e:
                 logging.warning("[fastapi] bot matcher prewarm failed (first request pays the compile): %s", e)
 
+            executor: ThreadPoolExecutor | None = None
             try:
                 from backend.cron.scheduler import get_scheduler
 
@@ -258,6 +265,12 @@ def _background_startup():
 
                 executor = ThreadPoolExecutor(max_workers=4)
                 futures = [executor.submit(_initialize_service, cfg) for cfg in configs]
+                if configs and not os.environ.get("PYTEST_CURRENT_TEST"):
+                    try:
+                        _ingest_status_mod = importlib.import_module("backend.ingest_status")
+                        futures.append(executor.submit(_ingest_status_mod.prewarm_ingest_status))
+                    except Exception as e:
+                        logging.warning("[fastapi] Ingest status pre-warm scheduling failed: %s", e)
                 from concurrent.futures import wait as _futures_wait
 
                 done, not_done = _futures_wait(futures, timeout=1.0)
@@ -265,10 +278,12 @@ def _background_startup():
                     logging.info(
                         "[fastapi] Some services are taking longer to initialize; continuing startup in background."
                     )
-                executor.shutdown(wait=False)
 
             except Exception as e:
                 logging.error("[fastapi] Background startup error: %s", e, exc_info=True)
+            finally:
+                if executor is not None:
+                    executor.shutdown(wait=False)
     finally:
         _startup_complete = True
         for _mod_name in ("backend.routers.root_system", "backend.main"):
@@ -378,18 +393,15 @@ def _enforce_proxy_headers_configured() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Own ClickHouse cleanup even if a later startup/shutdown step raises."""
-    from backend.core.request_telemetry import observer as request_metrics_observer
-
     try:
         async with _application_lifespan(app):
-            try:
-                # Serving observation is independent of ingestion cron guards.
-                request_metrics_observer.start()
-                yield
-            finally:
-                await asyncio.to_thread(request_metrics_observer.stop)
+            yield
     finally:
         await asyncio.to_thread(request_telemetry.force_flush)
+        await asyncio.to_thread(_fos.clear_fos_client)
+        from backend.utils.telemetry import log_flusher
+
+        await asyncio.to_thread(log_flusher.stop_log_flusher)
         await asyncio.to_thread(clickhouse_observer.stop_clickhouse_observer)
         await asyncio.to_thread(console_access.close_console_clients)
         await asyncio.to_thread(clickhouse_client.close_clickhouse_client)
@@ -397,11 +409,10 @@ async def lifespan(app: FastAPI):
 
 @asynccontextmanager
 async def _application_lifespan(app: FastAPI):
-    """Startup / shutdown lifecycle."""
-    from backend.celery_app import publisher as _sync_status_publisher
-    from backend.core.realtime.publisher import publisher as _rt_publisher
+    from backend.core.realtime import publisher as _rt_publisher
     from backend.cron.scheduler import get_scheduler
     from backend.cron.scheduler import publisher as _cron_runs_publisher
+    from backend.ingest_status import publisher as _sync_status_publisher
 
     # Bind all in-process SSE publishers to this loop so worker threads
     # can fan tick-updates out to connected subscribers via
@@ -429,33 +440,47 @@ async def _application_lifespan(app: FastAPI):
     validate_admin_gateway_config()
 
     # Ensure the Postgres metadata schema BEFORE anything issues a metadata
-    # query. SQLite self-initialises via the pool's schema_fn; Postgres had
-    # no equivalent, so a stack that skipped scripts/setup_pg_schema.py
-    # booted clean and then failed every metadata query with
-    # `relation "cron_runs" does not exist`. Idempotent, once per process,
-    # cheap no-op when METADATA_DSN is unset, and non-fatal on failure (it
-    # logs CRITICAL — see ensure_pg_schema).
+    # query so a stack that skipped scripts/setup_pg_schema.py does not fail
+    # every metadata query with `relation "cron_runs" does not exist`.
+    # Idempotent, once per process, cheap no-op when METADATA_DSN is unset,
+    # and non-fatal on failure (logs CRITICAL — see ensure_pg_schema).
     from backend.core.metadata.base import ensure_pg_schema
 
     ensure_pg_schema()
-
-    # Deployment-mode sanity: DEPLOYMENT_MODE is the single gate for the
-    # high-scale data plane (standard vs high_scale), and
-    # high_scale mode requires a multi-writer (Postgres) DuckLake catalog.
-    svcconfig.validate_deployment_mode()
+    try:
+        _fos.reload_default_source()
+    except Exception as e:
+        logging.warning("[fastapi] reload_default_source failed: %s", e)
 
     # Opt-in and fail explicitly; never claim a healthy ClickHouse dependency
     # or silently switch engines when this startup probe fails.
+    migration_stop = threading.Event()
+    migration_thread: threading.Thread | None = None
     clickhouse = clickhouse_client.get_clickhouse_client()
     if clickhouse is not None:
         await asyncio.to_thread(clickhouse.health)
         clickhouse_observer.start_clickhouse_observer()
+        schema_synced = False
+        try:
+            from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+            await asyncio.to_thread(install_clickhouse_schema, clickhouse)
+            schema_synced = True
+        except Exception as e:
+            logging.warning("[fastapi] High-scale ClickHouse schema sync failed at startup: %s", e)
         registered_high_scale = register_high_scale_services_from_environment(
             get_high_scale_service_registry(),
             client=clickhouse,
+            allow_empty=True,
         )
         if registered_high_scale:
             logging.info("[fastapi] Registered %d high-scale service(s).", len(registered_high_scale))
+            if schema_synced:
+                migration_thread = start_rollup_migration_worker(
+                    clickhouse,
+                    registered_high_scale,
+                    migration_stop,
+                )
 
             # Per-service least-privilege ClickHouse identities for analyst SQL (no-op without a console secret).
             def _provision() -> tuple[str, ...]:
@@ -466,7 +491,6 @@ async def _application_lifespan(app: FastAPI):
             if provisioned:
                 logging.info("[fastapi] Provisioned analyst console access for %d service(s).", len(provisioned))
 
-    # Verify dependencies
     try:
         import pyarrow  # noqa: F401
     except ImportError as e:
@@ -474,22 +498,15 @@ async def _application_lifespan(app: FastAPI):
             "\n[CRITICAL] Missing required dependency: %s\n[CRITICAL] Please run: pip install -e .\n", e.name
         )
 
-    # Eagerly start the local telemetry proxy. Idempotent —
-    # boto3/DuckDB would lazy-start it on first call otherwise; eager
-    # start moves the ~hundreds-of-ms port bind out of the first request's
-    # latency.
-    try:
-        from backend.utils import telemetry as telemetry_proxy
-
-        telemetry_proxy.start_proxy_server()
-    except Exception as e:
-        logging.warning("[fastapi] telemetry proxy failed to start at lifespan boot: %s", e)
-
-    # All initialisation (scheduler, DuckDB views, status cache) runs in a
-    # background daemon thread so slow S3/DuckLake calls never block startup.
+    prewarm_stop = threading.Event()
+    prewarm_thread: threading.Thread | None = None
+    # All initialisation (scheduler, status cache) runs in a
+    # background daemon thread so slow S3 calls never block startup.
     # Skip during testing to avoid background logging after sys.stdout is closed.
     if "pytest" not in sys.modules:
         threading.Thread(target=_background_startup, daemon=True).start()
+        if os.environ.get("FLA_DISABLE_STARTUP_PREWARM", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            prewarm_thread = _start_usage_storage_refresher(prewarm_stop, interval_seconds=300.0)
 
     # Rehydrate any persisted analyst sessions so a uvicorn restart does not
     # silently log every analyst out mid-engagement.
@@ -505,13 +522,17 @@ async def _application_lifespan(app: FastAPI):
     try:
         yield
     finally:
-        # Shutdown
+        prewarm_stop.set()
+        migration_stop.set()
+        if migration_thread is not None:
+            migration_thread.join(timeout=2.0)
+        if prewarm_thread is not None:
+            prewarm_thread.join(timeout=1.0)
         try:
             _bounded_scheduler_shutdown(get_scheduler(), timeout_secs=60.0)
         except Exception as e:
             logging.warning("[fastapi] Failed to stop scheduler: %s", e)
 
-        _db.close_all_connections()
         logging.info("[fastapi] Shutdown complete.")
 
 
@@ -523,15 +544,15 @@ def _bounded_scheduler_shutdown(scheduler, *, timeout_secs: float = 60.0) -> Non
     indefinitely waiting for running jobs — fine when nothing is running
     (returns in ms) but a 4-minute ``_run_service_cron`` mid-flight at
     SIGTERM would otherwise be killed at Docker's 10 s grace period
-    every restart, producing partial buffers + the orphan ``in_flight``
-    rows ``_recover_in_flight`` then has to reconcile.
+    every restart, leaving orphan ``running`` ``cron_runs`` rows that
+    ``reap_running_cron_runs`` has to reap on next boot.
 
     Bound the wait so a long-running cron gets a chance to land cleanly
     (sync.py's ``max_seconds=240`` is the hard ceiling on any one
     tick, but 60s covers the realistic finish-current-chunk case).
     If the deadline expires, log + return so the lifespan can keep
     going. The daemon worker threads die when the process exits;
-    ``_recover_in_flight`` cleans up on next boot.
+    ``reap_running_cron_runs`` cleans up on next boot.
 
     Pairs with ``docker-compose.prod.yml``'s ``stop_grace_period: 75s``
     on the backend service (60 s drain budget + 15 s uvicorn /

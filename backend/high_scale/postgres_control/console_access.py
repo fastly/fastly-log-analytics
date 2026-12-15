@@ -15,22 +15,61 @@ from typing import Any
 
 from backend import config
 from backend.core.clickhouse import ClickHouseClient
-from backend.core.share_db import IP_FAMILY_KEYS, SESSION_ID_KEYS
+from backend.core.share_db import (
+    _CONSOLE_AFFIX_PREFIX_RE as _PII_AFFIX_PREFIX_RE,
+)
+from backend.core.share_db import (
+    _CONSOLE_PII_CAMEL_IPV_RE as _PII_CAMEL_IPV_RE,
+)
+from backend.core.share_db import (
+    _CONSOLE_PII_CAMEL_RE_1 as _PII_CAMEL_RE_1,
+)
+from backend.core.share_db import (
+    _CONSOLE_PII_CAMEL_RE_2 as _PII_CAMEL_RE_2,
+)
+from backend.core.share_db import (
+    _CONSOLE_PII_IPV_RE as _PII_IPV_RE,
+)
+from backend.core.share_db import (
+    _CONSOLE_SUFFIX_RE as _PII_SUFFIX_RE,
+)
+from backend.core.share_db import (
+    CMCD_SESSION_ALIAS_KEYS,
+    CONSOLE_EXTRA_MAP_MASKED_KEYS,
+    PII_SESSION_KEYS,
+    SHARED_PII_KEYS,
+    classify_console_pii_key,
+)
+from backend.high_scale._common import clickhouse_string_literal
 
 logger = logging.getLogger("backend.high_scale.postgres_control")
 
-# ── Least-Privilege ClickHouse Console Access (folded from console_access.py) ─
 FACT_DOMAINS = {"request_facts": "request", "rum_vitals_facts": "rum_vitals", "rum_error_facts": "rum_errors"}
+SLO_TABLES = ("slo_burn_5m", "slo_burn_hourly")
+_SLO_COLUMNS = ("service_id", "window_start", "total_requests", "error_requests")
 PUBLICATIONS_TABLE = "high_scale_batch_publications"
 PROFILE = "fla_console_ro"
 MIN_SECRET_BYTES = 32
 MIN_DISTINCT_SECRET_BYTES = 8
 REDACTED = "[redacted]"
-MASKED_KEYS = tuple(
-    sorted(
-        IP_FAMILY_KEYS | SESSION_ID_KEYS | {"client_id", "sid", "x-forwarded-for", "true-client-ip", "fastly-client-ip"}
-    )
+MASKED_KEYS = tuple(sorted(SHARED_PII_KEYS))
+_MAP_MASKED_KEYS = CONSOLE_EXTRA_MAP_MASKED_KEYS
+_MAP_MASKED_KEY_SET = frozenset(_MAP_MASKED_KEYS)
+_MAP_MASKED_NONWORD_KEYS = tuple(sorted({re.sub(r"[^a-z0-9]+", "", k.lower()) for k in _MAP_MASKED_KEYS}))
+_MAP_MASKED_NONWORD_SET = frozenset(_MAP_MASKED_NONWORD_KEYS)
+_PII_WS_RE2_CHARS = (
+    r"\x00-\x1f \x7f\x{0085}\x{00a0}\x{1680}\x{180e}\x{2000}-\x{200d}"
+    r"\x{2028}\x{2029}\x{202f}\x{205f}\x{2060}\x{3000}\x{feff}"
 )
+_PII_WS_TRIM_RE2 = f"^[{_PII_WS_RE2_CHARS}]+|[{_PII_WS_RE2_CHARS}]+$"
+_PII_SPLIT_OUTER_RE2 = f"[\\[\\]/:;|,&=?{_PII_WS_RE2_CHARS}]+"
+_PII_SPLIT_ALL_RE2 = f"[.\\[\\]/:;|,&=?{_PII_WS_RE2_CHARS}]+"
+
+
+def _is_console_pii_identifier(name: str) -> bool:
+    return classify_console_pii_key(name) is not None
+
+
 _DATABASE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _PROFILE_SETTINGS = (
     "readonly = 1, additional_table_filters CHANGEABLE_IN_READONLY, "
@@ -41,15 +80,14 @@ _PROFILE_SETTINGS = (
     "max_bytes_before_external_group_by = 134217728 MAX 134217728 CHANGEABLE_IN_READONLY, "
     "max_bytes_before_external_sort = 134217728 MAX 134217728 CHANGEABLE_IN_READONLY, "
     "timeout_overflow_mode CHANGEABLE_IN_READONLY, timeout_before_checking_execution_speed CHANGEABLE_IN_READONLY, "
-    "output_format_json_quote_64bit_integers CHANGEABLE_IN_READONLY, "
+    "output_format_json_quote_64bit_integers CHANGEABLE_IN_READONLY, date_time_input_format CHANGEABLE_IN_READONLY, "
     "memory_overcommit_ratio_denominator CHANGEABLE_IN_READONLY, "
     "memory_overcommit_ratio_denominator_for_user CHANGEABLE_IN_READONLY, "
     "max_memory_usage_for_user = 2147483648 MAX 2147483648, max_result_bytes = 67108864"
 )
 
 
-def _literal(value: str) -> str:
-    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+_literal = clickhouse_string_literal
 
 
 def _service_hash(service_id: str) -> str:
@@ -72,8 +110,10 @@ def console_identity(service_id: str, secret: bytes, masked: bool = True) -> tup
 
 
 def console_tables(service_id: str, masked: bool) -> dict[str, str]:
-    """Canonical fact table name -> the view this identity reads it through."""
-    return {table: f"fla_cv_{_service_hash(service_id)}_{_mode(masked)}_{table}" for table in FACT_DOMAINS}
+    """Canonical fact or SLO rollup table name -> the view this identity reads it through."""
+    return {
+        table: f"fla_cv_{_service_hash(service_id)}_{_mode(masked)}_{table}" for table in (*FACT_DOMAINS, *SLO_TABLES)
+    }
 
 
 def _redaction(name: str, type_: str, keys: str) -> str | None:
@@ -83,11 +123,91 @@ def _redaction(name: str, type_: str, keys: str) -> str | None:
         match = re.fullmatch(r"Map\((.+?),\s*(.+)\)", type_)
         if not match or "String" not in match.group(1) or "String" not in match.group(2):
             raise RuntimeError(f"cannot redact column {name} of type {type_}")
-        return (
-            f"mapApply((k, v) -> (k, if(lower(k) IN ({keys}) AND NOT (isNull(v) OR v = ''), {redacted}, v)), "
-            f"`{name}`) AS `{name}`"
+        ws_trim_pat = _literal(_PII_WS_TRIM_RE2)
+        u_idot_pat = _literal(r"\x{0130}")
+        u_comb_dot_pat = _literal(r"\x{0307}")
+        u_kelvin_pat = _literal(r"\x{212a}")
+
+        def _ch_norm_u(expr: str) -> str:
+            return (
+                f"replaceRegexpAll(replaceRegexpAll(replaceRegexpAll({expr}, "
+                f"{u_idot_pat}, 'I'), {u_comb_dot_pat}, ''), {u_kelvin_pat}, 'K')"
+            )
+
+        def _ch_url_decode_pass(expr: str) -> str:
+            return (
+                "arrayMap(parts -> arrayStringConcat(arrayMap((p, idx) -> "
+                "if(idx = 1, p, if(match(p, '^[0-9A-Fa-f]{2}'), "
+                "concat(unhex(substring(p, 1, 2)), substring(p, 3)), concat('%', p))), "
+                f"parts, arrayEnumerate(parts))), [splitByChar('%', {expr})])[1]"
+            )
+
+        k_raw_pre = f"lower(replaceRegexpAll({_ch_norm_u('toValidUTF8(k)')}, {ws_trim_pat}, ''))"
+        k_decoded = f"toValidUTF8({_ch_url_decode_pass(_ch_url_decode_pass('k'))})"
+        k_norm = _ch_norm_u(k_decoded)
+        k_raw_lower = f"lower(replaceRegexpAll({k_norm}, {ws_trim_pat}, ''))"
+        camel_ipv_pat = _literal(_PII_CAMEL_IPV_RE.pattern)
+        camel_ipv_repl = _literal(r"Ipv\1")
+        camel1_pat = _literal(_PII_CAMEL_RE_1.pattern)
+        camel2_pat = _literal(_PII_CAMEL_RE_2.pattern)
+        camel_repl = _literal(r"\1_\2")
+        k_camel_src = f"replaceRegexpAll({k_norm}, {camel_ipv_pat}, {camel_ipv_repl})"
+        k_camel = (
+            f"lower(replaceRegexpAll(replaceRegexpAll(replaceRegexpAll({k_camel_src}, "
+            f"{camel1_pat}, {camel_repl}), {camel2_pat}, {camel_repl}), {ws_trim_pat}, ''))"
         )
-    if name.lower() in MASKED_KEYS:
+        bracket_tok_pat = _literal(r"(?s)\[|\]|[^\[\]]+")
+
+        def _ch_strip_brackets(expr: str) -> str:
+            return (
+                "arrayMap(_bs -> if(position(_bs, '[') = 0, _bs, "
+                "arrayStringConcat(arrayFold((_bacc, _btok) -> "
+                "if(_btok = '[', arrayPushBack(_bacc, '['), "
+                "if(_btok = ']', if(length(_bacc) > 1, arrayPopBack(_bacc), [concat(_bacc[1], ']')]), "
+                "arrayPushBack(arrayPopBack(_bacc), concat(_bacc[-1], _btok)))), "
+                f"extractAll(_bs, {bracket_tok_pat}), ['']))), [{expr}])[1]"
+            )
+
+        k_raw_unbrack = f"replaceRegexpAll({_ch_strip_brackets(k_raw_lower)}, {ws_trim_pat}, '')"
+        k_camel_unbrack = f"replaceRegexpAll({_ch_strip_brackets(k_camel)}, {ws_trim_pat}, '')"
+        split_outer_pat = _literal(_PII_SPLIT_OUTER_RE2)
+        split_all_pat = _literal(_PII_SPLIT_ALL_RE2)
+        ipv_pat = _literal(_PII_IPV_RE.pattern)
+        ipv_repl = _literal(r"\1ip_")
+        affix_pat = _literal(_PII_AFFIX_PREFIX_RE.pattern)
+        suffix_pat = _literal(_PII_SUFFIX_RE.pattern)
+        seg_canon = "trimBoth(replaceRegexpAll(seg, '[^a-z0-9]+', '_'), '_')"
+        seg_ipv = f"trimBoth(replaceRegexpAll({seg_canon}, {ipv_pat}, {ipv_repl}), '_')"
+        seg_affix = f"trimBoth(replaceRegexpOne({seg_ipv}, {affix_pat}, ''), '_')"
+        seg_no_suf = f"trimBoth(replaceRegexpOne({seg_ipv}, {suffix_pat}, ''), '_')"
+        seg_stripped = f"trimBoth(replaceRegexpOne({seg_affix}, {suffix_pat}, ''), '_')"
+        seg_nw_under = "replaceRegexpAll(seg, '[^a-z0-9_]+', '')"
+        seg_nw_ipv = f"replaceRegexpAll({seg_nw_under}, {ipv_pat}, {ipv_repl})"
+        seg_nw_affix = f"trimBoth(replaceRegexpOne({seg_nw_ipv}, {affix_pat}, ''), '_')"
+        seg_nw_stripped = f"trimBoth(replaceRegexpOne({seg_nw_affix}, {suffix_pat}, ''), '_')"
+        nw_keys = ", ".join(_literal(nk) for nk in _MAP_MASKED_NONWORD_KEYS)
+        candidates_expr = (
+            f"arrayConcat([{k_raw_pre}, {k_raw_lower}, {k_camel}, {k_raw_unbrack}, {k_camel_unbrack}], "
+            f"splitByRegexp({split_outer_pat}, {k_raw_lower}), "
+            f"splitByRegexp({split_all_pat}, {k_raw_lower}), "
+            f"splitByRegexp({split_outer_pat}, {k_camel}), "
+            f"splitByRegexp({split_all_pat}, {k_camel}), "
+            f"splitByRegexp({split_outer_pat}, {k_raw_unbrack}), "
+            f"splitByRegexp({split_all_pat}, {k_raw_unbrack}), "
+            f"splitByRegexp({split_outer_pat}, {k_camel_unbrack}), "
+            f"splitByRegexp({split_all_pat}, {k_camel_unbrack}))"
+        )
+        cmcd_extra = f" OR {k_camel} = 'session'" if name.lower() == "cmcd" else ""
+        return (
+            f"mapApply((k, v) -> (k, if((arrayExists(seg -> seg != '' AND ("
+            f"seg IN ({keys}) OR arrayExists(cand -> cand != '' AND ("
+            f"cand IN ({keys}) OR replaceRegexpAll(cand, '_', '') IN ({nw_keys})"
+            f"), [{seg_canon}, {seg_ipv}, {seg_affix}, {seg_no_suf}, {seg_stripped}, "
+            f"{seg_nw_affix}, {seg_nw_stripped}])"
+            f"), {candidates_expr}){cmcd_extra}) "
+            f"AND NOT (isNull(v) OR v = ''), {redacted}, v)), `{name}`) AS `{name}`"
+        )
+    if _is_console_pii_identifier(name):
         if "String" not in type_:
             raise RuntimeError(f"cannot redact column {name} of type {type_}")
         return f"if(isNull(`{name}`) OR `{name}` = '', `{name}`, {redacted}) AS `{name}`"
@@ -103,9 +223,19 @@ def _view_select(database: str, table: str, columns: list[tuple[str, str]], serv
     source = f"FROM `{database}`.`{table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
     if not masked:
         return f"SELECT * {source}"
-    keys = ", ".join(_literal(key) for key in MASKED_KEYS)
+    keys = ", ".join(_literal(key) for key in _MAP_MASKED_KEYS)
     projection = ", ".join(_redaction(name, type_, keys) or f"`{name}`" for name, type_ in columns)
     return f"SELECT {projection} {source}"
+
+
+def _slo_view_select(database: str, table: str, service_id: str) -> str:
+    sid = _literal(service_id)
+    projection = ", ".join(f"`{name}`" for name in _SLO_COLUMNS)
+    fence = (
+        f"batch_id IN (SELECT toUUID(batch_id) FROM `{database}`.`{PUBLICATIONS_TABLE}` FINAL "
+        f"WHERE service_id = {sid} AND domain = 'request' AND publication_state = 'visible')"
+    )
+    return f"SELECT {projection} FROM `{database}`.`{table}` WHERE service_id = {sid} AND {fence}"
 
 
 def provision_console_access(admin: Any, database: str, service_id: str, secret: bytes) -> dict[str, str]:
@@ -114,7 +244,11 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
         raise ValueError("ClickHouse database must be a simple identifier")
     db = f"`{database}`"
     schemas = {
-        table: [(str(row["name"]), str(row["type"])) for row in admin.execute(f"DESCRIBE TABLE {db}.`{table}`")]
+        table: [
+            (str(row["name"]), str(row["type"]))
+            for row in admin.execute(f"DESCRIBE TABLE {db}.`{table}`")
+            if str(row.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")
+        ]
         for table in FACT_DOMAINS
     }
     for table, columns in schemas.items():
@@ -137,7 +271,11 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
             admin.execute(f"DROP VIEW IF EXISTS {db}.`{view}`")
             admin.execute(
                 f"CREATE VIEW {db}.`{view}` DEFINER = CURRENT_USER SQL SECURITY DEFINER AS "
-                + _view_select(database, table, schemas[table], service_id, masked)
+                + (
+                    _view_select(database, table, schemas[table], service_id, masked)
+                    if table in FACT_DOMAINS
+                    else _slo_view_select(database, table, service_id)
+                )
             )
         present = {
             row.get("name")
@@ -249,13 +387,38 @@ class ConsoleClients:
             if not rows or int(rows[0].get("n", 1)) != 0:
                 raise RuntimeError(f"console identity for {service_id} failed the row isolation check on {view}")
         if masked:
+            req_view = access.tables["request_facts"]
+            desc_rows = access.client.execute(f"DESCRIBE TABLE {req_view}")
+            if any(str(row.get("name") or "").lower().startswith("_cf_") for row in desc_rows):
+                raise RuntimeError(
+                    f"console identity for {service_id} failed the masking check on {req_view}: "
+                    "materialized _cf_* columns exposed"
+                )
             red = _literal(REDACTED)
+            cf_probe_keys = tuple(
+                sorted(
+                    (
+                        SHARED_PII_KEYS
+                        | frozenset(_MAP_MASKED_KEYS)
+                        | {k.replace("_", "-") for k in _MAP_MASKED_KEYS if "_" in k}
+                        | {"filter-session-id", "req.http.session_id"}
+                    )
+                    - {"client_ip", "ip"}
+                )
+            )
+            cf_probes = " ".join(f"OR custom_fields[{_literal(k)}] NOT IN ('', {red})" for k in cf_probe_keys)
+            cmcd_probe_keys = tuple(
+                sorted(
+                    {
+                        k
+                        for base in (PII_SESSION_KEYS | CMCD_SESSION_ALIAS_KEYS)
+                        for k in ((base, f"cmcd.{base.removeprefix('cmcd_')}") if base.startswith("cmcd_") else (base,))
+                    }
+                )
+            )
+            cmcd_probes = " ".join(f"OR cmcd[{_literal(k)}] NOT IN ('', {red})" for k in cmcd_probe_keys)
             unmasked = {
-                "request_facts": (
-                    f"(client_ip != '' AND client_ip != {red}) "
-                    f"OR custom_fields['cookie_session'] NOT IN ('', {red}) "
-                    f"OR custom_fields['cid'] NOT IN ('', {red})"
-                ),
+                "request_facts": (f"(client_ip != '' AND client_ip != {red}) {cf_probes} {cmcd_probes}"),
                 "rum_vitals_facts": f"client_id != '' AND client_id != {red}",
                 "rum_error_facts": f"client_id != '' AND client_id != {red}",
             }

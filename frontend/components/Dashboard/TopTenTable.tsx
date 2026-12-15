@@ -1,9 +1,10 @@
 'use client'
 
 import React, { useMemo, useState } from 'react'
-import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
+import { flexRender, useTable } from '@tanstack/react-table'
+import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import { DashboardTableData } from '@/types/api'
-import { useFilterStore } from '@/stores/filterStore'
+import { useFilterStore, usePopGeoStore } from '@/stores/filterStore'
 import { Copy, Check, EyeOff, TrendingUp, TrendingDown, Search, Loader2, X } from 'lucide-react'
 import {
   Dialog,
@@ -18,16 +19,18 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
 import { cn, isIpFamilyField, formatValue, calculateDelta, formatCount, formatCountMaybe } from "@/lib/utils";
-import { PopLabel } from '@/components/DataTable'
+import { PopLabel, formatPopGeo } from '@/components/DataTable'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useDebounce } from '@/hooks/useDashboardCards'
-import { useFieldValues, useLogFieldsCatalog } from '@/hooks/useBootstrap'
-import { useMaskIps } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useFieldValues, useLogFieldsCatalog, useMaskIps } from '@/hooks/useBootstrap'
+import { GENERATED_VIRTUAL_FIELD_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { useCopyToClipboard } from '@/hooks/useSSE'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { TopDimensionTableHelp } from '@/app/dashboard/_sections/DashboardHelp'
 
 interface FieldSearchDialogProps {
   field: string
@@ -37,23 +40,64 @@ interface FieldSearchDialogProps {
 export function FieldSearchDialog({ field, title }: FieldSearchDialogProps) {
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')
+  const [knownLabels, setKnownLabels] = useState<Record<string, string>>({})
+  const [syncedValues, setSyncedValues] = useState<NonNullable<typeof data>['values'] | undefined>(undefined)
   const debouncedSearch = useDebounce(search)
 
   const addFilter = useFilterStore(s => s.addFilter)
   const removeFilter = useFilterStore(s => s.removeFilter)
   const filters = useFilterStore(s => s.filters)
+  const popGeoMap = usePopGeoStore(s => s.map)
 
-  const { data, isLoading, isFetching } = useFieldValues({ field, search: debouncedSearch, limit: 100, enabled: open })
+  const { data, isLoading, isFetching, error, refetch } = useFieldValues({ field, search: debouncedSearch, limit: 50, enabled: open })
+
+  if (data?.values !== syncedValues) {
+    setSyncedValues(data?.values)
+    const values = data?.values
+    if (values?.length) {
+      let next: Record<string, string> | null = null
+      for (const entry of values) {
+        if (!entry.label) continue
+        const key = `${field}:${String(entry.value)}`
+        if (knownLabels[key] !== entry.label) {
+          if (!next) next = { ...knownLabels }
+          next[key] = entry.label
+        }
+      }
+      if (next) setKnownLabels(next)
+    }
+  }
+
+  const currentLabelByValue = useMemo(
+    () =>
+      new Map(
+        (data?.values ?? [])
+          .filter((v): v is typeof v & { label: string } => Boolean(v.label))
+          .map((v) => [String(v.value), v.label]),
+      ),
+    [data?.values],
+  )
+  const getLabel = (val: string | number) =>
+    currentLabelByValue.get(String(val)) ?? knownLabels[`${field}:${String(val)}`]
 
   // Filters already active for this field are pinned to the top of the list,
   // so re-opening the dialog shows what's currently selected. They follow the
   // live search text (the pins are client-side, no need to wait for the
   // debounced fetch) and clicking a pin removes that filter without closing
   // the dialog, so several can be cleared in one visit.
-  const selectedPills = filters.filter(f =>
-    f.column === field &&
-    (!search || f.value.toLowerCase().includes(search.toLowerCase()))
-  )
+  const searchLower = search.toLowerCase()
+  const selectedPills = filters.filter((f) => {
+    if (f.column !== field) return false
+    if (!search) return true
+    if (f.value.toLowerCase().includes(searchLower)) return true
+    const lbl = getLabel(f.value)
+    if (lbl && lbl.toLowerCase().includes(searchLower)) return true
+    if (field === 'pop') {
+      const popGeo = formatPopGeo(popGeoMap[f.value.toUpperCase()])
+      if (popGeo && popGeo.toLowerCase().includes(searchLower)) return true
+    }
+    return String(formatValue(field, f.value)).toLowerCase().includes(searchLower)
+  })
   const selectedValues = new Set(selectedPills.map(f => f.value))
   const countByValue = new Map((data?.values ?? []).map(v => [String(v.value), v.count]))
   const unselected = (data?.values ?? []).filter(v => !selectedValues.has(String(v.value)))
@@ -116,7 +160,7 @@ export function FieldSearchDialog({ field, title }: FieldSearchDialogProps) {
                         ) : (
                           <Check className="h-3.5 w-3.5 shrink-0 text-green-500" aria-hidden="true" />
                         )}
-                        {renderValue(pill.value)}
+                        {renderValue(pill.value, getLabel(pill.value))}
                       </span>
                       <span className="text-muted-foreground text-xs">
                         {formatCountMaybe(countByValue.get(pill.value)) ?? ''}
@@ -126,7 +170,14 @@ export function FieldSearchDialog({ field, title }: FieldSearchDialogProps) {
                   <div className="border-t my-1" aria-hidden="true" />
                 </>
               )}
-              {isLoading ? (
+              {error ? (
+                <div role="alert" className="space-y-2 p-4 text-sm">
+                  <p>{error.message}</p>
+                  <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+                    Retry search
+                  </Button>
+                </div>
+              ) : isLoading ? (
                 <div className="space-y-2 p-2">
                   <Skeleton className="h-8 w-full" />
                   <Skeleton className="h-8 w-full" />
@@ -199,6 +250,7 @@ type TopTenItem = DashboardTableData['top'][number]
 export const TopTenTable = React.memo(function TopTenTable({ title, icon, field, data, compareData, onRowClick, inActiveFormat = true }: TopTenTableProps) {
   const { copied, copy } = useCopyToClipboard(2000)
   const { data: catalog } = useLogFieldsCatalog()
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
   // PII: a masking analyst can't drill down by client IP (value is masked,
   // backend 403s the filter). Make the `ip` card's rows non-interactive and
   // hide its value-search dialog. Other cards (incl. `oip`) are unaffected.
@@ -209,7 +261,7 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
   const maxCount = useMemo(() => (topItems.length > 0 ? Math.max(...topItems.map((i) => i.count)) : 1), [topItems])
   const compareMap = useMemo(() => new Map(compareData?.top?.map((i) => [i.value, i.count]) || []), [compareData?.top])
 
-  const columns = useMemo<ColumnDef<TopTenItem>[]>(
+  const columns = useMemo<BasicColumnDef<TopTenItem>[]>(
     () => [
       {
         id: 'row',
@@ -295,43 +347,61 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
     ],
     [field, compareMap, maxCount, filterBlocked, onRowClick],
   )
-  const table = useReactTable({ data: topItems, columns, getCoreRowModel: getCoreRowModel() })
+  const table = useTable({ features: basicTableFeatures, data: topItems, columns })
 
   if (!data || !data.top || data.top.length === 0) {
     let requiredGroupMessage = ''
     if (field && catalog?.fields) {
       const fieldMeta = catalog.fields.find(f => f.id === field)
       const groupId = fieldMeta?.group
+      const prereq = GENERATED_VIRTUAL_FIELD_PREREQS[field]
 
-      if (groupId) {
-        // Only surface "Requires X to be enabled" when the field's group is
-        // genuinely not in the active log format. If the group IS enabled
-        // and the empty state is just due to no rows for this dimension,
-        // the message would be misleading (the field IS being logged).
+      if (groupId === 'VIRTUAL' || prereq) {
+        if (prereq) {
+          const reqAll = prereq.required_fields ?? []
+          const reqAny = prereq.required_any_fields ?? []
+          const missingAll = activeFieldsReady
+            ? reqAll.filter((id) => !isFieldActive(id))
+            : !inActiveFormat
+              ? reqAll
+              : []
+          const missingAny = activeFieldsReady
+            ? reqAny.length > 0 && !reqAny.some((id) => isFieldActive(id))
+            : !inActiveFormat && reqAny.length > 0
+          if (missingAll.length > 0 || missingAny) {
+            if (prereq.prereq_message) {
+              requiredGroupMessage = prereq.prereq_message
+            } else {
+              const labels = (missingAll.length > 0 ? missingAll : reqAny).map(
+                (id) => (catalog.fields ?? []).find((f) => f.id === id)?.label || id,
+              )
+              requiredGroupMessage = `Requires ${labels.join(' / ')} field${labels.length > 1 ? 's' : ''} to be enabled in Fastly logging.`
+            }
+          }
+        }
+      } else if (groupId) {
         if (!inActiveFormat) {
           const groupMeta = catalog.groups?.find(g => g.id === groupId)
           if (groupMeta) {
             requiredGroupMessage = `Requires ${groupMeta.label} fields to be enabled in Fastly logging.`
           }
         }
-      } else if (field === '_ngwaf_bot_name' || field === 'waf_sig_ind') {
-        // Virtual fields are FORCE_VISIBLE — inActiveFormat doesn't reflect
-        // whether the underlying NGWAF fields are enabled, so the message
-        // is the only signal we can give the user.
-        requiredGroupMessage = `Requires NGWAF fields to be enabled in Fastly logging.`
-      } else if (field === '_bot_name') {
-        requiredGroupMessage = `Requires User-Agent field to be enabled in Fastly logging.`
       }
     }
 
     return (
-      <div className="flex flex-col border rounded-lg p-4 h-full bg-card [content-visibility:auto] [contain-intrinsic-size:300px]">
+      <div className="flex flex-col border rounded-lg p-4 min-h-[392px] h-full bg-card [content-visibility:auto] [contain-intrinsic-size:392px]">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-medium tracking-tight flex items-center gap-1.5">
             {icon} {title}
             {!inActiveFormat && <NotLoggedIndicator />}
           </h3>
-          {field && !filterBlocked && <FieldSearchDialog field={field} title={title} />}
+          <div className="flex items-center gap-1">
+            {field && !filterBlocked && <FieldSearchDialog field={field} title={title} />}
+            <CardHelpButton title={title} label={`${title} help`}>
+              <TopDimensionTableHelp title={title} field={field} />
+            </CardHelpButton>
+          </div>
         </div>
         <div data-empty-placeholder="true" className="flex flex-col flex-1 items-center justify-center text-muted-foreground text-sm border-t border-dashed mt-1 pt-4 text-center">
           <span className="mb-1">No data available</span>
@@ -364,7 +434,7 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
   }
 
   return (
-    <div className="flex flex-col border rounded-lg p-4 h-full bg-card [content-visibility:auto] [contain-intrinsic-size:300px]">
+    <div className="flex flex-col border rounded-lg p-4 min-h-[392px] h-full bg-card [content-visibility:auto] [contain-intrinsic-size:392px]">
       <div className="flex items-center justify-between mb-3">
         <h3 className="text-sm font-medium tracking-tight flex items-center gap-1.5">
           {icon} {title} <span className="text-muted-foreground font-normal text-xs ml-1">(Top 10)</span>
@@ -391,7 +461,11 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
             <TooltipContent>
               <p className="text-[10px]">{copied ? 'Copied!' : 'Copy as CSV'}</p>
             </TooltipContent>
-          </Tooltip>          {field && !filterBlocked && <FieldSearchDialog field={field} title={title} />}
+          </Tooltip>
+          {field && !filterBlocked && <FieldSearchDialog field={field} title={title} />}
+          <CardHelpButton title={title} label={`${title} help`}>
+            <TopDimensionTableHelp title={title} field={field} />
+          </CardHelpButton>
         </div>
       </div>
       <Table className="flex-1 table-fixed">

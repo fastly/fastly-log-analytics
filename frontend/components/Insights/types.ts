@@ -27,14 +27,14 @@ export type BotFindingModalData =
 
 export interface ImpossibleDistanceData {
   label: string
-  client_lat: number
-  client_lon: number
-  pop_lat: number
-  pop_lon: number
+  client_lat: number | null
+  client_lon: number | null
+  pop_lat: number | null
+  pop_lon: number | null
   pop: string
-  tcp_rtt: number
-  distance_km: number
-  max_km: number
+  tcp_rtt: number | null
+  distance_km: number | null
+  max_km: number | null
   country?: string
   city?: string
 }

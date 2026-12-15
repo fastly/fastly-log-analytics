@@ -1,8 +1,8 @@
 'use client'
 
 import React from 'react'
-import type { ColumnDef } from '@tanstack/react-table'
-import { formatCount } from '@/lib/utils'
+import type { ColumnDef } from '@/lib/table'
+import { formatCount, formatCountMaybe } from '@/lib/utils'
 import { FilterValueCell } from '@/components/DataTable'
 import {
   Activity,
@@ -126,14 +126,14 @@ export function useWatchdogColumns({
                   e.stopPropagation()
                   onSelectMapItem({
                     label: row.ip,
-                    client_lat: row.client_lat ?? 0,
-                    client_lon: row.client_lon ?? 0,
-                    pop_lat: row.pop_lat ?? 0,
-                    pop_lon: row.pop_lon ?? 0,
+                    client_lat: row.client_lat ?? null,
+                    client_lon: row.client_lon ?? null,
+                    pop_lat: row.pop_lat ?? null,
+                    pop_lon: row.pop_lon ?? null,
                     pop: row.pop ?? 'Unknown',
-                    tcp_rtt: (row.tcp_rtt_ms ?? 0) * 1000,
-                    distance_km: row.distance_km ?? 0,
-                    max_km: (row.rtt_min_ms ?? 0) * 100.0 + 150.0,
+                    tcp_rtt: row.tcp_rtt_ms != null ? row.tcp_rtt_ms * 1000 : null,
+                    distance_km: row.distance_km ?? null,
+                    max_km: row.rtt_min_ms != null ? row.rtt_min_ms * 100.0 + 150.0 : null,
                     country: row.country || undefined,
                     city: row.city || undefined,
                   })
@@ -184,16 +184,16 @@ export function ProxyWatchdogStatCards({
   tunnelDashboardUrl,
 }: {
   isLoading: boolean
-  activeProxiesCount: number
-  tunnelRequestsCount: number
-  distanceMismatchesCount: number
+  activeProxiesCount: number | null | undefined
+  tunnelRequestsCount: number | null | undefined
+  distanceMismatchesCount: number | null | undefined
   tunnelDashboardUrl: string
 }) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 [contain-intrinsic-size:120px] [content-visibility:auto]">
       <StatCard
         title="Active VPN & Proxy Users"
-        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCount(activeProxiesCount)}
+        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCountMaybe(activeProxiesCount) ?? '—'}
         sub="Unique suspicious IP addresses detected"
         icon={Globe}
         iconClassName="text-blue-500"
@@ -235,7 +235,7 @@ export function ProxyWatchdogStatCards({
         value={
           isLoading ? (
             <Skeleton className="h-8 w-16" />
-          ) : (
+          ) : tunnelRequestsCount != null ? (
             <a
               href={tunnelDashboardUrl}
               target="_blank"
@@ -246,6 +246,8 @@ export function ProxyWatchdogStatCards({
               {formatCount(tunnelRequestsCount)}
               <ExternalLink className="h-3 w-3 opacity-0 group-hover/link:opacity-100 transition-opacity text-muted-foreground" />
             </a>
+          ) : (
+            '—'
           )
         }
         sub="HTTP requests routed via anonymizers"
@@ -281,7 +283,7 @@ export function ProxyWatchdogStatCards({
       />
       <StatCard
         title="Impossible Distance Mismatches"
-        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCount(distanceMismatchesCount)}
+        value={isLoading ? <Skeleton className="h-8 w-16" /> : formatCountMaybe(distanceMismatchesCount) ?? '—'}
         sub="IP-to-latency geographical anomalies"
         icon={AlertTriangle}
         iconClassName="text-amber-500"
@@ -367,19 +369,23 @@ export function TrafficQualityAndIspCards({
           ) : (
             trafficQuality.map((item) => {
               const label = String(item.label || 'Unknown')
-              const val = Number(item.value || 0)
+              const val = item.value != null ? Number(item.value) : null
               return (
                 <div key={label} className="space-y-1">
                   <div className="flex justify-between text-xs font-medium">
                     <span>{label}</span>
-                    <span className="font-mono text-muted-foreground">{val}%</span>
+                    <span className="font-mono text-muted-foreground">{val != null ? `${val}%` : '—'}</span>
                   </div>
                   <div className="h-2 w-full bg-muted rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full ${
-                        label === 'High' ? 'bg-emerald-500' : label === 'Medium' ? 'bg-amber-500' : 'bg-rose-500'
+                        label === 'Direct Connection'
+                          ? 'bg-emerald-500'
+                          : label === 'WiFi / Mobile'
+                            ? 'bg-amber-500'
+                            : 'bg-rose-500'
                       }`}
-                      style={{ width: `${val}%` }}
+                      style={{ width: `${val ?? 0}%` }}
                     />
                   </div>
                 </div>
@@ -444,12 +450,12 @@ export function TrafficQualityAndIspCards({
                           variant="outline"
                           className="font-mono hover:bg-violet-50 dark:hover:bg-violet-950/30 hover:border-violet-300 dark:hover:border-violet-700 hover:text-violet-600 dark:hover:text-violet-400 cursor-pointer transition-colors"
                         >
-                          {formatCount(Number(item.count || 0))} reqs
+                          {item.count != null ? `${formatCount(Number(item.count))} reqs` : '—'}
                         </Badge>
                       </a>
                     ) : (
                       <Badge variant="outline" className="font-mono">
-                        {formatCount(Number(item.count || 0))} reqs
+                        {item.count != null ? `${formatCount(Number(item.count))} reqs` : '—'}
                       </Badge>
                     )}
                   </div>

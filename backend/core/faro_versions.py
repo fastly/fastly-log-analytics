@@ -18,7 +18,9 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 
 REGISTRY_URL = "https://registry.npmjs.org/@grafana/faro-web-sdk"
 _BUNDLE_MEMBER_NAME = "package/dist/bundle/faro-web-sdk.iife.js"
-DEFAULT_FARO_VERSION = "2.10.0"
+DEFAULT_FARO_VERSION = "2.13.0"
+
+
 _TIMEOUT = 10.0
 _TARBALL_TIMEOUT = 20.0
 _TARBALL_MAX_BYTES = 10 * 1024 * 1024
@@ -183,8 +185,26 @@ async def fetch_faro_bundle(version: str) -> bytes:
             dist = await _fetch_version_dist(client, version)
             tarball_url = _tarball_url_from_dist(dist, version)
             with tracked_call("GET", tarball_url, service="NPM Registry"):
-                response = await client.get(tarball_url, timeout=_TARBALL_TIMEOUT)
-            response.raise_for_status()
+                async with client.stream("GET", tarball_url, timeout=_TARBALL_TIMEOUT) as response:
+                    response.raise_for_status()
+                    content_length = response.headers.get("Content-Length")
+                    if content_length is not None:
+                        try:
+                            declared_bytes = int(content_length)
+                        except ValueError:
+                            declared_bytes = None
+                        if declared_bytes is not None and declared_bytes > _TARBALL_MAX_BYTES:
+                            raise ValueError(
+                                f"Faro tarball {version} Content-Length {declared_bytes} bytes exceeds size ceiling"
+                            )
+
+                    chunks: list[bytes] = []
+                    downloaded_bytes = 0
+                    async for chunk in response.aiter_bytes():
+                        downloaded_bytes += len(chunk)
+                        if downloaded_bytes > _TARBALL_MAX_BYTES:
+                            raise ValueError(f"Faro tarball {version} exceeds size ceiling ({downloaded_bytes} bytes)")
+                        chunks.append(chunk)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             raise ValueError(f"Faro version {version} not found (404)") from exc
@@ -192,9 +212,7 @@ async def fetch_faro_bundle(version: str) -> bytes:
     except httpx.RequestError as exc:
         raise ValueError(f"Failed to download Faro tarball {version}: {exc}") from exc
 
-    tarball = response.content
-    if len(tarball) > _TARBALL_MAX_BYTES:
-        raise ValueError(f"Faro tarball {version} exceeds size ceiling ({len(tarball)} bytes)")
+    tarball = b"".join(chunks)
     if not _verify_artifact_integrity(tarball, dist):
         raise ValueError(
             f"Faro tarball {version} failed integrity verification against the npm registry's "

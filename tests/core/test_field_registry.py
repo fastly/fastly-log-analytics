@@ -1,5 +1,3 @@
-"""Unit tests for the typed log field registry."""
-
 from __future__ import annotations
 
 import pytest
@@ -49,7 +47,11 @@ def test_registry_invariants_and_parity() -> None:
         == {entry["id"] for entry in LOG_FIELD_CATALOG if entry.get("default_off")}
         == DEFAULT_OFF_FIELD_IDS
     )
-    assert "cookie_session" in default_off_codes
+    assert default_off_codes == {"trace_id", "span_id", "sample_prob", "tls_cipher"}
+    assert fr.get("tls_cipher").group == "H"
+    assert fr.get("tls_cipher").individually_toggleable is True
+    assert fr.get("tls_cipher").default_off is True
+    assert "cookie_session" not in BY_CODE
 
     seen: set[str] = set()
     for group, fields in BY_GROUP.items():
@@ -61,7 +63,7 @@ def test_registry_invariants_and_parity() -> None:
 
     for insight in INSIGHT_DEFINITIONS:
         for code in insight["required_fields"]:
-            assert fr.try_get(code) is not None
+            assert fr.try_get(code) is not None or code in fr._CANONICAL_SYSTEM_FIELD_SPECS
 
 
 @pytest.mark.security_regression

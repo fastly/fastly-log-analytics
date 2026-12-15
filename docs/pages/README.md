@@ -1,53 +1,60 @@
 # Page Specifications (`docs/pages/`)
 
-One document per route. Each describes what the page shows, the backend endpoints it calls, who can use it, and the tests that cover it. For system design see [ARCHITECTURE.md](../ARCHITECTURE.md) and [AGENTS.md](../../AGENTS.md); background jobs are in [docs/cron](../cron/README.md).
+One document per route. Each describes what the page shows, High-Scale vs Cloud Serverless edition behavior, the backend/browser APIs it calls, who can use it, and the tests that cover it. For system design see [ARCHITECTURE.md](../ARCHITECTURE.md) and [AGENTS.md](../../AGENTS.md); background jobs are in [docs/cron](../cron/README.md) (High-Scale) and [docs/cloud/crons](../cloud/crons/README.md) (Cloud Serverless).
 
 ## Pages
 
-| Route | Spec | Focus |
-|---|---|---|
-| `/dashboard` | [dashboard.md](dashboard.md) | Traffic chart, country map, Top-N cards, global filters |
-| `/origin` | [origin.md](origin.md) | Origin latency, errors, status codes, slow URLs, per-IP health |
-| `/performance` | [performance.md](performance.md) | Latency waterfall, slowest URLs and networks, cache TTL, origin vs edge |
-| `/security` | [security.md](security.md) | Bots, TLS fingerprints, header anomalies, proxy watchdog |
-| `/network` | [network.md](network.md) | ASN and PoP health, transport metrics, RTT breakdowns, shielding |
-| `/insights` | [insights.md](insights.md) | 51 anomaly detectors in five categories |
-| `/streaming` | [streaming.md](streaming.md) | CMCD video quality across all viewers |
-| `/rum` | [rum.md](rum.md) | Core Web Vitals, JS errors, environments, live events |
-| `/sessions` | [sessions.md](sessions.md) | Reconstructed request sessions, flagging, inspector |
-| `/sessions/stream` | [sessions-stream.md](sessions-stream.md) | Per-session video QoE |
-| `/fastly-value` | [fastly-value.md](fastly-value.md) | Offload, cache, bandwidth, threats, Image Optimizer |
-| `/assets-shield` | [assets-shield.md](assets-shield.md) | Cache and compression by asset type |
-| `/query` | [query.md](query.md) | Read-only SQL pad and structured log browser |
-| `/logs` | [logs.md](logs.md) | Data management: crons, audit, ingestion, storage, schema |
-| `/alerts` | [alerts.md](alerts.md) | Alert rules and notifications |
-| `/usage` | [usage-and-cost.md](usage-and-cost.md) | Storage and API usage, cost estimator |
-| `/control-room` | [control-room.md](control-room.md) | Real-time metrics and recent errors |
-| `/high-scale/request-facts` | [high-scale-request-facts.md](high-scale-request-facts.md) | Paged request-fact explorer |
-| `/share-login` | [share-login.md](share-login.md) | Analyst sign-in and terms gate |
-| `/admin` | [admin/overview.md](admin/overview.md) | Status cards, services, health, quarantine, settings |
-| `/admin/queries` | [admin/queries.md](admin/queries.md) | Live query monitor |
-| `/admin/queue` | [admin/queue.md](admin/queue.md) | Ingest ledger, Celery queues, scheduler |
-| `/admin/trends` | [admin/trends.md](admin/trends.md) | Sampled system vitals |
-| `/admin/usage-log` | [admin/usage-log.md](admin/usage-log.md) | Per-operation FOS and CDN ledger |
-| `/admin/rum` | [admin/rum.md](admin/rum.md) | RUM enablement and settings |
-| `/admin/session-scoring` | [admin/session-scoring.md](admin/session-scoring.md) | Edge session scoring console |
-| `/admin/share` | [admin/share.md](admin/share.md) | Remote sharing, invites, sessions, audit |
-| `/admin/clickhouse` | [admin/clickhouse.md](admin/clickhouse.md) | ClickHouse status and bounded replay |
+| Route | Edition | Spec | Focus |
+|---|---|---|---|
+| `/dashboard` | Both | [dashboard.md](dashboard.md) | Traffic chart, country map, Top-N cards, global filters |
+| `/origin` | Both | [origin.md](origin.md) | Origin latency, errors, status codes, slow URLs, per-IP health |
+| `/performance` | Both | [performance.md](performance.md) | Latency waterfall, slowest URLs and networks, cache TTL, origin vs edge |
+| `/security` | Both | [security.md](security.md) | Bots, TLS fingerprints, header anomalies, proxy watchdog |
+| `/network` | Both | [network.md](network.md) | ASN and PoP health, transport metrics, RTT breakdowns, shielding |
+| `/insights` | Both | [insights.md](insights.md) | 51 anomaly detectors in five categories (full 51/51 parity on Cloud) |
+| `/streaming` | Both | [streaming.md](streaming.md) | CMCD video quality across all viewers |
+| `/rum` | Both | [rum.md](rum.md) | Core Web Vitals, JS errors, environments, live events |
+| `/sessions` | Both | [sessions.md](sessions.md) | Reconstructed request sessions, flagging, inspector |
+| `/sessions/detail` | Both | [sessions.md#request-trace](sessions.md#request-trace-sessionsdetail) | Standalone non-media session request trace (`?token=...`) |
+| `/sessions/stream` | Both | [sessions-stream.md](sessions-stream.md) | Per-session video QoE |
+| `/fastly-value` | Both | [fastly-value.md](fastly-value.md) | Offload, cache, bandwidth, threats, Image Optimizer |
+| `/assets-shield` | Both | [assets-shield.md](assets-shield.md) | Cache and compression by asset type |
+| `/query` | Both | [query.md](query.md) | Read-only SQL pad (ClickHouse or DuckDB-WASM) and structured log browser |
+| `/logs` | Both | [logs.md](logs.md) | Data management: crons, audit, ingestion, archive storage, schema |
+| `/alerts` | High-Scale only | [alerts.md](alerts.md) | Alert rules and notifications |
+| `/usage` | Both | [usage-and-cost.md](usage-and-cost.md) | Storage and API usage, cost estimator |
+| `/cache` | Both *(Cloud functional)* | [browser-cache.md](browser-cache.md) | Cloud browser Parquet/OPFS/CacheStorage usage and clear controls |
+| `/control-room` | Both | [control-room.md](control-room.md) | Real-time metrics, recent errors, and WAF signal correlation |
+| `/high-scale/request-facts` | High-Scale only | [high-scale-request-facts.md](high-scale-request-facts.md) | Paged request-fact explorer |
+| `/share-login` | Both | [share-login.md](share-login.md) | Analyst sign-in / Cloud WebAuthn passkeys and High-Scale terms gate |
+| `/how-it-works` | Both | [how-it-works.md](how-it-works.md) | Public explainer of the Cloud or High-Scale install |
+| `/admin` | Both | [admin/overview.md](admin/overview.md) | Status cards, services, health, quarantine, settings |
+| `/admin/queries` | High-Scale only | [admin/queries.md](admin/queries.md) | Live query monitor |
+| `/admin/queue` | High-Scale only | [admin/queue.md](admin/queue.md) | Ingest ledger, schedules |
+| `/admin/usage-log` | Both | [admin/usage-log.md](admin/usage-log.md) | Per-operation FOS and CDN ledger |
+| `/admin/rum` | Both | [admin/rum.md](admin/rum.md) | RUM enablement and settings |
+| `/admin/session-scoring` | Both | [admin/session-scoring.md](admin/session-scoring.md) | Edge session scoring console & DuckDB retraining |
+| `/admin/share` | Both | [admin/share.md](admin/share.md) | High-Scale remote share invites OR Cloud WebAuthn passkeys & users |
+| `/admin/clickhouse` | High-Scale only | [admin/clickhouse.md](admin/clickhouse.md) | ClickHouse status and bounded replay |
 
 ## Conventions shared by the pages
 
-**Layout and state.** Analytics pages are built on `ReportLayout` ([`frontend/components/ReportLayout.tsx`](../../frontend/components/ReportLayout.tsx)), which provides the service selector, time range, filter bar, saved views and compare mode. Global state lives in [`frontend/stores/filterStore.ts`](../../frontend/stores/filterStore.ts) (filters, time range, compare, edge-only) and the service store; per-page hooks are in [`frontend/hooks/`](../../frontend/hooks/). Multi-panel pages fetch one composite endpoint (for example `POST /api/dashboard/bundle`, `/api/origin/aggregates`) instead of one request per panel.
+**Layout and state.** Analytics pages are built on `ReportLayout` ([`frontend/components/ReportLayout.tsx`](../../frontend/components/ReportLayout.tsx)), which provides the service selector, time range, filter bar, saved views and compare mode; navigation arrays and Cloud pruning live in [`frontend/components/AppLayoutChrome.tsx`](../../frontend/components/AppLayoutChrome.tsx) and enforcement/redirects live in [`frontend/components/AppLayout.tsx`](../../frontend/components/AppLayout.tsx). Global state lives in [`frontend/stores/filterStore.ts`](../../frontend/stores/filterStore.ts) (filters, time range, compare, edge-only) and the service store; per-page hooks are in [`frontend/hooks/`](../../frontend/hooks/). Multi-panel pages fetch one composite endpoint (for example `POST /api/dashboard/bundle`, `POST /api/origin/aggregates`, `POST /api/network/bundle`) instead of one request per panel. Casebooks (`/casebooks`, `/api/casebooks/*`) have been removed across both editions.
 
-**Time range.** The default window is the last 24 hours. A service with less history uses its full extent (`isAutoRange`). Requests can carry a relative `range_token` plus an `anchor`; the server resolves the window from them (`backend/utils/time_window.py`) and clamps it to the caller's ceiling. Real-time pages (`/control-room`, `/sessions/stream`) and the admin trend pages use their own windows.
+**Time range.** The default window is the last 24 hours. A service with less history uses its full extent (`isAutoRange`). Requests can carry a relative `range_token` plus an `anchor`; the server resolves the window from them (`backend/utils/time_window.py`) and clamps it to the caller's ceiling. Real-time pages (`/control-room`, `/sessions/stream`) use their own windows.
 
-**Loading.** Every route has a `loading.tsx`. Cards reserve their height and show a per-panel loading message; refetches dim existing content rather than replacing it with a skeleton. Pages whose first-paint query key is reproducible on the server (`/security`, `/insights`, `/streaming`, `/assets-shield`, `/alerts`, `/logs`, `/admin/trends`) prefetch and dehydrate their default data; see the frontend section of [AGENTS.md](../../AGENTS.md).
+**Loading.** Almost every route has a `loading.tsx` (the exceptions are `/cache`, `/how-it-works`, and `/sessions/detail`, which renders an inline `<Suspense>` `<Loading />` fallback). Cards reserve their height and show a per-panel loading message; refetches dim existing content rather than replacing it with a skeleton. On High-Scale, routes whose default first-paint query key is deterministic on the server (`/origin`, `/performance`, `/security`, `/insights`, `/streaming`, `/assets-shield`, `/alerts`, `/logs`) prefetch and dehydrate their default data via `HydrationBoundary`; Cloud Serverless serves statically exported pages (`STATIC_EXPORT=1`) with `earlyHintsDuckdbRoutes` preloading listed in `frontend/static-export-policy.json`.
 
-**Roles.** There are two personas. The admin has full access. The analyst is a remote share session: read-only, limited to the invited services and time ceiling, with client IPs and session IDs masked according to the invite's PII policy. Enforcement is server-side: `RemoteAccessMiddleware` ([`backend/utils/remote_access.py`](../../backend/utils/remote_access.py)) blocks admin prefixes and non-allow-listed writes for analysts, and `RequestContext` ([`backend/core/request_context.py`](../../backend/core/request_context.py)) enforces service access and time clamping. Pages that are admin-only for analysts: `/alerts`, `/usage`, `/logs`, `/high-scale/*` and everything under `/admin`.
+**Roles.**
+Both editions share the unified three-role model `admin`, `analyst`, and `analyst_masked` ([`frontend/types/product-role.ts`](../../frontend/types/product-role.ts)). `AppLayout` (`frontend/components/AppLayout.tsx`, `frontend/components/AppLayoutChrome.tsx`) gates sidebar items via `analystVisible` uniformly across analyst roles (without `isShareAnalyst` or `shareAnalystVisible`) and treats `/logs` as admin-only on both editions.
+- **High-Scale:** Two personas — Admin (`admin`, `read_write`) and remote-share Analyst (`analyst` or `analyst_masked` via passcode or OAuth/OIDC SSO + `/share-login/acknowledge` ToS gate, `analyst_session_id` cookie). `RemoteAccessMiddleware` ([`backend/utils/remote_access.py`](../../backend/utils/remote_access.py)) and `RequestContext` ([`backend/core/request_context.py`](../../backend/core/request_context.py)) enforce service access, time clamping, PII masking, and API blocklists (`_ANALYST_BLOCKED_PREFIXES`: `/api/admin/`, `/api/provision/`, `/api/debug/`, `/api/usage/`, `/api/cron-runs`, `/api/audit-logs`, `/api/alerts`, plus `_ANALYST_BLOCKED_SUBPATHS`); `AppLayout.tsx` enforces UI route blocks (`/admin`, `/alerts`, `/logs`, `/high-scale/*`, and `/usage` on High-Scale).
+- **Cloud Serverless:** WebAuthn Passkey sessions (`flp_session` cookie) with the roles `admin`, `analyst`, and `analyst_masked`. Compute (`compute/cloud/src/shell.rs`) rejects non-admins (`403`) on `/admin/*`, `/logs`, `/api/admin/*`, `/api/provision/*`, and **all** `/api/services/*/scoring/*` routes, and blocks `/api/file` and `ops*` datasets for `analyst_masked` while client-side DuckDB/adapter handlers mask client and stable-session identifiers. `AppLayout` keeps `/usage` visible in the Cloud analyst sidebar (`cloudMode`), while Compute `/api/admin/usage/*` and `ops*` endpoints enforce admin-only (`403`).
 
-**Deployment modes.** `DEPLOYMENT_MODE=standard` serves from DuckDB over DuckLake plus the local Parquet buffer, using rollups where eligible. `DEPLOYMENT_MODE=high_scale` serves from ClickHouse readers in `backend/high_scale/`, which return real data or fail loudly. Operational metadata is PostgreSQL in both ([ADR-22](../adr/22-postgres-only-metadata.md)). Each page document notes where the two modes differ.
+**Serving architecture.**
+- **High-Scale:** FastAPI + ClickHouse readers in `backend/high_scale/` (returning real data or failing loudly), with operational metadata and ingest control state in PostgreSQL 16 ([ADR-21](../adr/21-high-scale-serving-architecture.md), [ADR-22](../adr/22-postgres-only-metadata.md)).
+- **Cloud Serverless:** Static Next.js export (`frontend/static-export-policy.json`, pruning `app/high-scale`, `app/alerts`, `/admin/clickhouse`, `/admin/queries`, `/admin/queue` at build time) served by Fastly Compute (`compute/cloud/src/`). Analytical endpoints execute client-side in [`frontend/lib/cloud-engine/adapter.ts`](../../frontend/lib/cloud-engine/adapter.ts) via browser DuckDB-WASM, Parquet column projection, and v3 summary/rollup bundles (`summary_bundle`), backed by hour and closed-day compaction (`day_bundle=`, [`compute/cloud/src/ingest/compaction.rs`](../../compute/cloud/src/ingest/compaction.rs)). Single DuckDB-WASM loads are bounded by browser scan limits (`64 MiB` compressed per scan, `256` request files or `2,048` RUM files); when a raw analytical scan exceeds those bounds, `streamCloudRange` ([`frontend/lib/cloud-engine/chunk-runner.ts`](../../frontend/lib/cloud-engine/chunk-runner.ts), [`range-loader.ts`](../../frontend/lib/cloud-engine/range-loader.ts)) replaces `RAW_WINDOW_ROUTES` narrowing by streaming disjoint file/time chunks with between-chunk eviction (`evictUnpinned`) and merging results across the full requested range.
 
-**Telemetry.** The frontend API client sends `X-Page-Load-ID` on every request; when debug responses are enabled it also sends `x-debug-responses: 1`, and responses then include `_debug_queries` / `_debug_calls` that the Debug Panel renders. `GET /api/debug/page-telemetry` returns the telemetry recorded for a page load (admin only).
+**Telemetry.** The frontend API client sends `X-Page-Load-ID` on every request; when debug responses are enabled it also sends `x-debug-responses: 1`, and responses then include `_debug_queries` / `_debug_calls` that the Debug Panel renders.
 
 ## Test layout
 
@@ -57,4 +64,6 @@ One document per route. Each describes what the page shows, the backend endpoint
 
 ## Writing or updating a page spec
 
-State only what exists: the route and its source files, URL parameters, panels, roles, endpoints with request and response fields taken from the Pydantic models, deployment-mode differences, and tests that exist in the repository. Keep it short.
+State only what exists: the route and its source files, URL parameters, panels, roles, endpoints with request and response fields taken from the Pydantic models, and tests that exist in the repository. Keep it short.
+
+Every page that loads data has a **Widgets and data** section: one row per request the page makes, naming the caller, the data it needs, the High-Scale source, the Cloud source, and what Cloud does when the page is filtered or over the scan limit. Read the code for each row before writing it, and update the row in the same change as the code.

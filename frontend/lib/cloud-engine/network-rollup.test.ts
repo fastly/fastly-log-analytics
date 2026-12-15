@@ -1,0 +1,991 @@
+// @vitest-environment node
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+vi.mock("./active-log-fields", () => ({
+  cloudActiveLogFieldIds: async () => new Set(["client_rtt_us", "client_ploss", "client_tcpi_rtt", "client_tcpi_rttvar"]),
+}));
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { Histogram } from "./dashboard/histogram";
+import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
+import type { ManifestFile } from "./dashboard/manifest";
+import {
+  decodeRollup,
+  markCacheClassified,
+  mergeRollups,
+  type Rollup,
+  type RollupResult,
+} from "./dashboard/rollup-query";
+import {
+  FIXTURE_START,
+  SUMMARY_FIXTURE_BUFFERS as BUFFERS,
+  fixtureFiles,
+  fixturePage,
+} from "./dashboard/summary-fixtures";
+import { fixtureSource } from "./dashboard/test-fixtures";
+import { handleNetworkRequest, queryNetworkHealth, queryNetworkQuality, queryPopHealth } from "./network";
+import { NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
+import {
+  canServeHealthFromRollup,
+  isNetworkPartial,
+  mapFromRollup,
+  mergeNetworkPartial,
+  networkFromRollup,
+  networkHealthFromRollup,
+  networkRollupEligible,
+  POP_HEALTH_SUMMARY_SPEC,
+  popHealthFromRollup,
+  qualityFromRollup,
+  SHIELDING_PREFLIGHT_SUMMARY_SPEC,
+  transportFromRollup,
+} from "./network-rollup";
+import { shieldingFromRollup } from "./origin-rollup";
+
+const HOUR = 3_600_000;
+const T0 = FIXTURE_START * 1000;
+const T1 = T0 + 2 * HOUR;
+const RAW = fixtureFiles("raw");
+const WINDOWS = fixtureFiles("window");
+const HOURS = fixtureFiles("hour").filter((f) => f.key.includes("-c4-"));
+const SECTIONS = ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets"];
+const MAP = ["buckets", "cities", "map_buckets"];
+
+async function rollupOf(files: ManifestFile[], stepMs = 300_000): Promise<RollupResult> {
+  const parts = await Promise.all(files.map((f) => decodeRollup(BUFFERS[f.key], stepMs)));
+  return {
+    rollup: mergeRollups(parts.map((p) => p!)),
+    dataFromMs: T0,
+    dataThroughMs: T1,
+  };
+}
+
+const near = (actual: unknown, expected: number, rel = 0.1) => {
+  expect(actual).not.toBeNull();
+  expect(Math.abs(Number(actual) - expected)).toBeLessThanOrEqual(Math.abs(expected) * rel);
+};
+
+const withoutRows = (result: RollupResult, ...rows: string[]): RollupResult => {
+  const present = new Set(result.rollup.present);
+  for (const row of rows) present.delete(row);
+  return { ...result, rollup: { ...result.rollup, present } };
+};
+
+type MapAnswer = NonNullable<ReturnType<typeof mapFromRollup>>;
+const mapCells = (map: Pick<MapAnswer, "cities" | "map_buckets">) => new Map(map.map_buckets.flatMap((b) =>
+  b.cities.map(({ city_idx, ...c }) => [`${b.bucket}|${b.bucket_idx}|${c.country}|${map.cities[city_idx as number].name}`, c]),
+));
+
+const byKey = <T extends Record<string, unknown>>(rows: readonly T[], key: (row: T) => string) =>
+  new Map(rows.map((row) => [key(row), row]));
+
+describe("network rollup vs raw DuckDB over the same rows", () => {
+  const engine = new ParquetEngine();
+  const lease = engine.lease([]);
+  let raw: Awaited<ReturnType<typeof queryNetworkHealth>>;
+  let rawPops: Awaited<ReturnType<typeof queryPopHealth>>;
+  let rawBundle: Record<string, unknown>;
+  let rawTransport: Record<string, unknown>;
+  let rawMap: Awaited<ReturnType<typeof queryNetworkHealth>>;
+  type QualityAsn = { asn: number; avg_ploss_pct: number; avg_rttvar_ms: number };
+  let rawQuality: Awaited<ReturnType<typeof queryNetworkQuality>>;
+  const rawAsns = () => rawQuality.by_asn as QualityAsn[];
+  let rawParts: Record<string, unknown>;
+
+  beforeAll(async () => {
+    for (const file of RAW) {
+      await lease.ingestFile(file.key, `${file.key}.parquet`, BUFFERS[file.key], undefined, undefined, "request", {
+        deferView: true,
+      });
+    }
+    await lease.publishView();
+    const params = { engine: lease.readContext(), start_time: T0, end_time: T1, bucket_seconds: 900, top_n: 30 };
+    raw = await queryNetworkHealth({ ...params, sections: SECTIONS });
+    rawPops = await queryPopHealth(params);
+    rawBundle = await handleNetworkRequest("/api/network/bundle", { ...params, sections: [...SECTIONS, "pop_health"] });
+    rawTransport = (await handleNetworkRequest("/api/network/bundle", { ...params, sections: ["transport"] }) as {
+      transport: Record<string, unknown>;
+    }).transport;
+    rawMap = await queryNetworkHealth({ ...params, sections: [...SECTIONS, "cities", "map_buckets"] });
+    rawQuality = await queryNetworkQuality({ ...params, region_country: "US" });
+    rawParts = await handleNetworkRequest("/api/network-quality", {
+      ...params, region_country: "US", quality_parts: ["throughput", "region", "asn_client"],
+      quality_asns: rawAsns().map((row) => row.asn),
+    }) as Record<string, unknown>;
+  }, 60_000);
+
+  afterAll(async () => {
+    lease.release();
+    await engine.reset();
+  });
+
+  it("matches the raw summary counts exactly and its RTT quantiles approximately", async () => {
+    const health = networkHealthFromRollup(await rollupOf(WINDOWS), { bucket_seconds: 900, top_n: 30 })!;
+    expect(raw.has_data).toBe(true);
+    expect(health.summary.total_requests).toBe(raw.summary.total_requests);
+    expect(health.summary.avg_rtt_ms).toBe(raw.summary.avg_rtt_ms);
+    expect(health.summary.avg_ploss_pct).toBe(raw.summary.avg_ploss_pct);
+    near(health.summary.median_rtt_ms, raw.summary.median_rtt_ms);
+    near(health.summary.p95_rtt_ms, raw.summary.p95_rtt_ms);
+    // The score moves with the histogram median and p10, so allow a few points either way.
+    expect(Math.abs(health.summary.global_health_score! - raw.summary.global_health_score!)).toBeLessThanOrEqual(5);
+  });
+
+  it("matches raw per-country, per-ASN and per-metro counts, loss and 5xx shares", async () => {
+    const health = networkHealthFromRollup(await rollupOf(WINDOWS), { bucket_seconds: 900, top_n: 30 })!;
+    const exact = (row: Record<string, unknown>) => [row.reqs, row.avg_ploss, row.error_pct];
+
+    const countries = byKey(health.by_country, (r) => String(r.country));
+    expect([...countries.keys()].toSorted()).toEqual(raw.by_country.map((r) => String(r.country)).toSorted());
+    expect(countries.has("Unknown")).toBe(true);
+    for (const row of raw.by_country) {
+      const got = countries.get(String(row.country))!;
+      expect(exact(got), String(row.country)).toEqual(exact(row));
+      near(got.rtt_med_us, Number(row.rtt_med_us));
+    }
+
+    const asns = byKey(health.by_asn, (r) => String(r.asn));
+    expect([...asns.keys()].toSorted()).toEqual(raw.by_asn.map((r) => String(r.asn)).toSorted());
+    expect(asns.has("0")).toBe(false);
+    for (const row of raw.by_asn) {
+      const got = asns.get(String(row.asn))!;
+      expect([...exact(got), got.as_name], String(row.asn)).toEqual([...exact(row), row.as_name]);
+      if (row.p95_rtt_us != null) expect(got.p95_rtt_us, String(row.asn)).toEqual(expect.any(Number));
+      if (row.p99_rtt_us != null) expect(got.p99_rtt_us, String(row.asn)).toEqual(expect.any(Number));
+    }
+    expect(health.leaderboard.map((r) => [r.asn, r.total_reqs]).toSorted())
+      .toEqual(raw.leaderboard.map((r) => [r.asn, r.total_reqs]).toSorted());
+
+    const metroKey = (r: Record<string, unknown>) => `${r.country}|${r.city}`;
+    const metros = byKey(health.metro_leaderboard as Record<string, unknown>[], metroKey);
+    const rawMetros = raw.metro_leaderboard as Record<string, unknown>[];
+    expect([...metros.keys()].toSorted()).toEqual(rawMetros.map(metroKey).toSorted());
+    for (const row of rawMetros) {
+      expect(exact(metros.get(metroKey(row))!), metroKey(row)).toEqual(exact(row));
+    }
+    expect(health.has_metro).toBe(raw.has_metro);
+  });
+
+  it("matches the raw ASN heatmap cell counts and buckets", async () => {
+    const health = networkHealthFromRollup(await rollupOf(WINDOWS), { bucket_seconds: 900, top_n: 30 })!;
+    expect(health.buckets).toEqual(raw.buckets);
+    expect(health.buckets).toHaveLength(8);
+    type Row = { asn: number; label: string; total_reqs: number; buckets: Record<string, unknown>[] };
+    const cells = (rows: readonly Row[]) =>
+      Object.fromEntries(rows.map((row) => [
+        row.asn,
+        [row.label, row.total_reqs, row.buckets.map((b) => [
+          b.bucket, b.bucket_idx, b.reqs, b.avg_ploss == null ? null : Number(Number(b.avg_ploss).toFixed(12)), b.error_pct,
+        ])],
+      ]));
+    expect(cells(health.heatmap as Row[])).toEqual(cells(raw.heatmap as Row[]));
+  });
+
+  it("matches raw PoP counts, bytes and 5xx rates, with approximate latency", async () => {
+    const pops = popHealthFromRollup(await rollupOf(WINDOWS))!;
+    const exact = (row: Record<string, unknown>) =>
+      [row.requests, row.errors, row.error_rate, row.error_pct, row.bandwidth_bytes, row.cache_hit_rate];
+    const rawByPop = byKey(rawPops.data, (r) => String(r.pop));
+    expect(pops.data.map((r) => String(r.pop)).toSorted()).toEqual([...rawByPop.keys()].toSorted());
+    for (const row of pops.data) {
+      const want = rawByPop.get(String(row.pop))!;
+      expect(exact(row), String(row.pop)).toEqual(exact(want));
+      near(row.p50_rtt_us, Number(want.p50_rtt_us));
+      near(row.p95_ttfb_ms, Number(want.p95_ttfb_ms));
+    }
+    expect(pops.total_pops).toBe(rawPops.total_pops);
+  });
+
+  it("answers a health and PoP bundle like the raw bundle, from summaries alone", async () => {
+    const source = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(WINDOWS)]);
+    const served = await networkFromRollup("/api/network/bundle", {
+      start_time: T0, end_time: T1, bucket_seconds: 900, top_n: 30, sections: [...SECTIONS, "pop_health"],
+    }, source) as Record<string, unknown>;
+    expect(source.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
+    const health = served.network_health as typeof raw;
+    const rawHealth = rawBundle.network_health as typeof raw;
+    expect(Object.keys(served).toSorted()).toEqual(Object.keys(rawBundle).toSorted());
+    expect([served.available, served.quality, served.transport, served.network_quality])
+      .toEqual([rawBundle.available, rawBundle.quality, rawBundle.transport, rawBundle.network_quality]);
+    expect(served.missing_tcp_fields).toEqual(health.missing_tcp_fields);
+    expect(rawBundle.missing_tcp_fields).toEqual(expect.arrayContaining(served.missing_tcp_fields as string[]));
+    expect(served.health).toBe(served.network_health);
+    expect([health.summary.total_requests, health.summary.avg_rtt_ms, health.summary.avg_ploss_pct])
+      .toEqual([rawHealth.summary.total_requests, rawHealth.summary.avg_rtt_ms, rawHealth.summary.avg_ploss_pct]);
+    near(health.summary.median_rtt_ms, rawHealth.summary.median_rtt_ms);
+    expect(health.by_asn.map((r) => [r.asn, r.reqs, r.error_pct]).toSorted())
+      .toEqual(rawHealth.by_asn.map((r) => [r.asn, r.reqs, r.error_pct]).toSorted());
+    const pops = served.pop_health as typeof rawPops.data;
+    const rawBundlePops = rawBundle.pop_health as typeof rawPops.data;
+    expect(pops.map((r) => [r.pop, r.requests, r.errors, r.bandwidth_bytes]).toSorted())
+      .toEqual(rawBundlePops.map((r) => [r.pop, r.requests, r.errors, r.bandwidth_bytes]).toSorted());
+  });
+
+  it("answers the map alone from a map-only raw pass exactly as the full pass does", async () => {
+    const only = await queryNetworkHealth({ engine: lease.readContext(), start_time: T0, end_time: T1, bucket_seconds: 900, sections: MAP });
+    expect(only.buckets).toEqual(rawMap.buckets);
+    expect(only.cities.toSorted((a, b) => a.name.localeCompare(b.name)))
+      .toEqual(rawMap.cities.toSorted((a, b) => a.name.localeCompare(b.name)));
+    expect(mapCells(only as unknown as MapAnswer)).toEqual(mapCells(rawMap as unknown as MapAnswer));
+    expect([only.heatmap, only.by_asn, only.summary.total_requests]).toEqual([[], [], 0]);
+    expect(only.has_data).toBe(true);
+  });
+
+  it("matches the raw city map's counts, loss and 5xx shares, with approximate RTT and coordinates", async () => {
+    for (const files of [WINDOWS, HOURS]) {
+      const map = mapFromRollup(await rollupOf(files), { bucket_seconds: 900 })!;
+      expect(map.buckets).toEqual(rawMap.buckets);
+      const got = mapCells(map);
+      const want = mapCells(rawMap as unknown as MapAnswer);
+      expect(want.size).toBeGreaterThan(20);
+      expect([...got.keys()].toSorted()).toEqual([...want.keys()].toSorted());
+      for (const [key, row] of want) {
+        const cell = got.get(key)!;
+        const exact = (c: Record<string, unknown>) =>
+          [c.reqs, c.error_pct, c.avg_ploss == null ? null : Number(Number(c.avg_ploss).toFixed(12)), c.country, c.metro_code];
+        expect(exact(cell), key).toEqual(exact(row));
+        if (row.rtt_med_us == null) expect(cell.rtt_med_us, key).toBeNull();
+        else if (Number(row.reqs) >= 20) near(cell.rtt_med_us, Number(row.rtt_med_us), 0.15);
+        else expect(cell.rtt_med_us, key).toEqual(expect.any(Number));
+      }
+      for (const city of rawMap.cities) {
+        const mine = map.cities.find((c) => c.name === city.name)!;
+        expect(mine.lat).toBeCloseTo(city.lat!, 9);
+        expect(mine.lon).toBeCloseTo(city.lon!, 9);
+      }
+      for (const bucket of map.map_buckets) {
+        const reqs = bucket.cities.map((c) => c.reqs as number);
+        expect(reqs).toEqual(reqs.toSorted((x, y) => y - x));
+      }
+    }
+  });
+
+  it("matches the raw quality tables and summary, with an approximate scatter", async () => {
+    const pick = (q: Record<string, unknown>) => {
+      const rows = (name: string, key: string) =>
+        (q[name] as Record<string, unknown>[]).map((row) => JSON.stringify(row, Object.keys(row).toSorted())).toSorted()
+          .map((row) => JSON.parse(row)).toSorted((a, b) => String(a[key]).localeCompare(String(b[key])));
+      return {
+        available: q.available,
+        summary: q.summary,
+        by_country: rows("by_country", "value"),
+        by_asn: rows("by_asn", "value"),
+        by_pop: rows("by_pop", "value"),
+        by_region: rows("by_region", "value"),
+        countries: (q.countries as string[]).toSorted(),
+        protocol_distribution: q.protocol_distribution,
+        region_country: q.region_country,
+      };
+    };
+    expect((rawQuality.by_region as unknown[]).length).toBeGreaterThan(1);
+    expect(rawQuality.summary.avg_throughput_mbps).toBeGreaterThan(0);
+    expect(rawAsns().some((row) => row.avg_ploss_pct > 0 && row.avg_rttvar_ms > 0)).toBe(true);
+    for (const [files, step] of [[WINDOWS, 300_000], [HOURS, 300_000], [fixtureFiles("day"), HOUR]] as const) {
+      const got = qualityFromRollup(await rollupOf([...files], step), { region_country: "US" }) as Record<string, unknown>;
+      expect(isNetworkPartial(got)).toBe(false);
+      expect(pick(got)).toEqual(pick(rawQuality as Record<string, unknown>));
+      expect(rawQuality.missing_tcp_fields).toEqual(expect.arrayContaining(got.missing_tcp_fields as string[]));
+      const scatter = got.scatter as { rtt_ms: number; ttfb_ms: number; cache: string }[];
+      expect(scatter.length).toBeGreaterThan(100);
+      expect(scatter.every((p) => p.rtt_ms > 0 && p.ttfb_ms >= 0 && typeof p.cache === "string")).toBe(true);
+      expect((got.rollup as { approximate: string[] }).approximate).toEqual(["scatter"]);
+    }
+  });
+
+  it("fills a summary answer that predates the quality rows from a raw read of only the missing parts", async () => {
+    const full = qualityFromRollup(await rollupOf(WINDOWS), { region_country: "US" });
+    for (const [rows, parts] of [
+      [["quality/overall"], ["throughput"]],
+      [["quality/region"], ["region"]],
+      [["quality/asn"], ["asn_client"]],
+      [["quality/overall", "quality/region", "quality/asn"], ["throughput", "region", "asn_client"]],
+    ] as const) {
+      const partial = qualityFromRollup(withoutRows(await rollupOf(WINDOWS), ...rows), { region_country: "US" });
+      if (!isNetworkPartial(partial)) throw new Error(`not partial: ${rows}`);
+      expect(partial.residual).toEqual({
+        quality_parts: parts,
+        ...parts.includes("asn_client" as never) ? { quality_asns: expect.any(Array) } : {},
+        start_time: new Date(T0).toISOString(),
+        end_time: new Date(T1).toISOString(),
+      });
+      const raw = await handleNetworkRequest("/api/network-quality", {
+        engine: lease.readContext(), region_country: "US", ...partial.residual,
+      });
+      expect(Object.keys(raw)).toEqual(["quality_parts"]);
+      expect(mergeNetworkPartial(partial, raw as never)).toEqual(full);
+    }
+    expect(Object.keys(rawParts.quality_parts as object).toSorted()).toEqual(["asn_client", "region", "throughput"]);
+  });
+
+  it("matches the raw transport counts, bytes, loss, delivery rate and protocol shares, with approximate RTT", async () => {
+    expect(rawTransport.has_transport_data).toBe(true);
+    expect((rawTransport.protocol_distribution as unknown[]).length).toBeGreaterThan(2);
+    for (const [list, step] of [[WINDOWS, 300_000], [HOURS, 300_000], [fixtureFiles("day"), HOUR]] as const) {
+      const got = transportFromRollup(await rollupOf([...list], step))! as Record<string, unknown>;
+      const exact = ["total_requests", "has_transport_data", "missing_fields"];
+      expect(Object.fromEntries(exact.map((k) => [k, got[k]]))).toEqual(Object.fromEntries(exact.map((k) => [k, rawTransport[k]])));
+      expect(got.bandwidth_bytes).toBe(Number(String(rawTransport.bandwidth_bytes).replaceAll('"', "")));
+      const shares = got.protocol_distribution as { protocol: string; requests: number }[];
+      const byProtocol = (rows: unknown) => (rows as { protocol: string }[]).toSorted((x, y) => x.protocol.localeCompare(y.protocol));
+      expect(byProtocol(shares)).toEqual(byProtocol(rawTransport.protocol_distribution));
+      expect(shares.map((r) => r.requests)).toEqual(shares.map((r) => r.requests).toSorted((x, y) => y - x));
+      expect(got.packet_loss_pct).toBeCloseTo(rawTransport.packet_loss_pct as number, 9);
+      expect(got.delivery_rate_mbps).toBeCloseTo(rawTransport.delivery_rate_mbps as number, 9);
+      for (const q of ["p50", "p90", "p95", "p99"]) near(got[`tcp_rtt_${q}_ms`], rawTransport[`tcp_rtt_${q}_ms`] as number);
+      expect([got._approx, typeof got._approx_note]).toEqual([true, "string"]);
+      const keys = (o: Record<string, unknown>) => Object.keys(o).filter((k) => !k.startsWith("_") && k !== "rollup").toSorted();
+      expect(keys(got)).toEqual(keys(rawTransport));
+    }
+  });
+});
+
+describe("transportFromRollup", () => {
+  it("returns null when a summary predates the transport rows, so raw answers", async () => {
+    const result = await rollupOf(WINDOWS);
+    for (const row of ["transport/overall", "transport/proto"]) {
+      const present = new Set(result.rollup.present);
+      present.delete(row);
+      expect(transportFromRollup({ ...result, rollup: { ...result.rollup, present } }), row).toBeNull();
+    }
+  });
+
+  it("labels RTT approximate and protocol counts lower bounds when protocols were cut to a top K", async () => {
+    const result = await rollupOf(WINDOWS);
+    const cut: Rollup = { ...result.rollup, truncated: new Set(["transport/proto"]) };
+    expect(transportFromRollup(result)!.rollup.lower_bound).toEqual([]);
+    expect(transportFromRollup({ ...result, rollup: cut })!.rollup).toMatchObject({
+      approximate: ["tcp_rtt_p50_ms", "tcp_rtt_p90_ms", "tcp_rtt_p95_ms", "tcp_rtt_p99_ms"],
+      lower_bound: ["protocol_distribution"],
+    });
+  });
+
+  it("answers an empty span like the raw scan of no rows", () => {
+    const empty: Rollup = {
+      dims: new Map(), series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set(),
+      present: new Set(["transport/overall", "transport/proto"]),
+    };
+    expect(transportFromRollup({ rollup: empty, dataFromMs: T0, dataThroughMs: T1 })).toMatchObject({
+      total_requests: 0, bandwidth_bytes: null, tcp_rtt_p50_ms: null, packet_loss_pct: null, delivery_rate_mbps: null,
+      has_transport_data: false, missing_fields: ["tcp_rtt"], protocol_distribution: [],
+    });
+  });
+});
+
+describe("networkHealthFromRollup", () => {
+  it("labels histogram percentiles and scores approximate and reports the data span", async () => {
+    const health = networkHealthFromRollup(
+      { ...(await rollupOf(WINDOWS)), dataThroughMs: T0 + HOUR + 45 * 60_000 },
+      { bucket_seconds: 900 },
+    )!;
+    expect(health.rollup).toEqual({
+      data_from: new Date(T0).toISOString(),
+      data_through: new Date(T0 + HOUR + 45 * 60_000).toISOString(),
+      approximate: expect.arrayContaining(["median_rtt_ms", "p95_rtt_ms", "health_score", "global_health_score"]),
+      lower_bound: [],
+    });
+    expect(health.rollup.approximate).not.toContain("avg_rtt_ms");
+  });
+
+  it("marks the counts of top-K-truncated ASN and metro tables as lower bounds", async () => {
+    const result = await rollupOf(WINDOWS);
+    const truncated: Rollup = { ...result.rollup, truncated: new Set(["dims/asn", "series5/city", "series5/asn"]) };
+    const health = networkHealthFromRollup({ ...result, rollup: truncated }, { bucket_seconds: 900 })!;
+    expect(health.rollup.lower_bound.toSorted()).toEqual(["by_asn", "cities", "heatmap", "leaderboard", "map_buckets", "metro_leaderboard"]);
+  });
+
+  it("returns null when the heatmap bucket is not a whole number of rollup steps", async () => {
+    expect(networkHealthFromRollup(await rollupOf(WINDOWS), { bucket_seconds: 60 })).toBeNull();
+    const day = await rollupOf(fixtureFiles("day"), HOUR);
+    expect(networkHealthFromRollup(day, { bucket_seconds: 900 })).toBeNull();
+    const hourly = networkHealthFromRollup(day, { bucket_seconds: 3600 })!;
+    expect(hourly.buckets).toEqual([new Date(T0).toISOString(), new Date(T0 + HOUR).toISOString()]);
+  });
+
+  it("answers an empty rollup with the empty response, still carrying its span", () => {
+    const empty: Rollup = { dims: new Map(), series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set() };
+    const health = networkHealthFromRollup({ rollup: empty, dataFromMs: T0, dataThroughMs: T1 }, {})!;
+    expect(health.has_data).toBe(false);
+    expect(health.summary.total_requests).toBe(0);
+    expect(health.rollup.data_through).toBe(new Date(T1).toISOString());
+  });
+});
+
+describe("popHealthFromRollup", () => {
+  it("leaves the PoP table to raw when an older producer wrote any PoP row", async () => {
+    const pure = await rollupOf(WINDOWS);
+    markCacheClassified(pure.rollup);
+    const [, first] = [...pure.rollup.dims.get("pop")!][0];
+    first.cacheV2Requests -= 1;
+    expect(popHealthFromRollup(pure)).toBeNull();
+  });
+
+  it("serves an exact hit ratio from classified PoP rows, with only latency approximate", async () => {
+    const pure = await rollupOf(WINDOWS);
+    markCacheClassified(pure.rollup);
+    const [pop, agg] = [...pure.rollup.dims.get("pop")!][0];
+    agg.cacheHits = 3;
+    agg.missRequests = 1;
+    const pops = popHealthFromRollup(pure)!;
+    expect(pops.rollup.approximate).toEqual(expect.arrayContaining(["p50_rtt_us", "p95_ttfb_ms"]));
+    expect(pops.rollup.approximate).not.toContain("cache_hit_rate");
+    expect(pops.rollup.lower_bound).toEqual([]);
+    expect(pops.data.find((row) => row.pop === pop)).toMatchObject({ cache_hit_rate: 75, cache_hits: 3, cache_cacheable: 4 });
+  });
+});
+
+describe("canServeHealthFromRollup", () => {
+  it("accepts the rollup-served sections and the all-ASN map, never shielding or one ASN's map", () => {
+    expect(canServeHealthFromRollup(SECTIONS)).toBe(true);
+    expect(canServeHealthFromRollup(["summary"])).toBe(true);
+    expect(canServeHealthFromRollup([...SECTIONS, "cities"])).toBe(true);
+    expect(canServeHealthFromRollup(MAP, "all")).toBe(true);
+    expect(canServeHealthFromRollup(MAP, "13335")).toBe(false);
+    expect(canServeHealthFromRollup(["shielding_analysis"])).toBe(true);
+    expect(canServeHealthFromRollup(["shielding_analysis"], "13335")).toBe(false);
+    expect(canServeHealthFromRollup([...MAP, "shielding_analysis"])).toBe(true);
+    expect(canServeHealthFromRollup(undefined)).toBe(false);
+    expect(canServeHealthFromRollup([])).toBe(false);
+  });
+});
+
+describe("networkFromRollup", () => {
+  const source = (summaries: ManifestFile[] = WINDOWS, buffers = BUFFERS) =>
+    fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(summaries)]);
+  const health = { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString(), sections: SECTIONS };
+
+  it("answers unfiltered health and PoP bundle reads from summaries without reading raw files", async () => {
+    const s = source();
+    const served = await networkFromRollup("/api/network-health", health, s) as { summary: { total_requests: number } };
+    const direct = networkHealthFromRollup(await rollupOf(WINDOWS), {})!;
+    expect(served.summary.total_requests).toBe(direct.summary.total_requests);
+    const pops = await networkFromRollup("/api/network/bundle", { start_time: T0, end_time: T1, sections: ["pop_health"] }, s);
+    expect(pops).toMatchObject({ pop_health: popHealthFromRollup(await rollupOf(WINDOWS))!.data });
+    expect(await networkFromRollup("/api/network/pop-health", { start_time: T0, end_time: T1 }, s)).toBeNull();
+    expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
+  });
+
+  it("answers the transport card from summaries without reading raw files", async () => {
+    const s = source();
+    const served = await networkFromRollup("/api/network/bundle", { ...health, sections: ["transport"] }, s) as Record<string, unknown>;
+    expect(served.transport).toEqual(transportFromRollup(await rollupOf(WINDOWS)));
+    expect([served.network_health, served.pop_health, served.quality]).toEqual([null, null, null]);
+    expect(s.log.files.length).toBeGreaterThan(0);
+    expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
+    const both = await networkFromRollup("/api/network/bundle", { ...health, sections: ["summary", "transport"] }, source()) as unknown as
+      Record<string, { total_requests?: number; summary?: { total_requests: number } }>;
+    expect(both.transport.total_requests).toBe(both.network_health.summary!.total_requests);
+  });
+
+  it("answers the all-ASN map and quality from summaries without reading raw files", async () => {
+    const s = source();
+    const map = await networkFromRollup("/api/network-health", { ...health, sections: MAP, map_asn: "all", bucket_seconds: 3600 }, s) as
+      Record<string, unknown>;
+    expect(map).toMatchObject(mapFromRollup(await rollupOf(WINDOWS), { bucket_seconds: 3600 })!);
+    expect([map.heatmap, map.by_asn]).toEqual([[], []]);
+    const both = await networkFromRollup("/api/network-health", { ...health, sections: [...SECTIONS, "cities", "map_buckets"] }, s) as
+      Record<string, unknown>;
+    expect(both.cities).toEqual(mapFromRollup(await rollupOf(WINDOWS), {})!.cities);
+    expect((both.summary as { total_requests: number }).total_requests).toBeGreaterThan(0);
+    const quality = await networkFromRollup("/api/network-quality", { ...health, region_country: "US" }, s);
+    expect(quality).toEqual(qualityFromRollup(await rollupOf(WINDOWS), { region_country: "US" }));
+    expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
+  });
+
+  it("leaves the map to raw when summaries predate its rows, and names only the missing quality parts", async () => {
+    const result = await rollupOf(WINDOWS);
+    expect(mapFromRollup(withoutRows(result, "series5/city"), {})).toBeNull();
+    expect(mapFromRollup(result, { bucket_seconds: 60 })).toBeNull();
+    expect(qualityFromRollup(withoutRows(result, "quality/region"), {})).toMatchObject({
+      network_partial: true, residual: { quality_parts: ["region"] },
+    });
+    expect(networkRollupEligible("/api/network-quality", { network_residual: true })).toBe(false);
+  });
+
+  it("rolls up unsummarized tail raw files via NETWORK_RESIDUAL to match full summaries", async () => {
+    const served = await networkFromRollup("/api/network-health", health, source(WINDOWS.slice(0, 6))) as {
+      summary: { total_requests: number }; rollup: { data_through: string };
+    };
+    const full = networkHealthFromRollup(await rollupOf(WINDOWS), {})!;
+    expect(served.summary.total_requests).toBe(full.summary.total_requests);
+    expect(served.summary).toHaveProperty("avg_rtt_ms", full.summary.avg_rtt_ms);
+    expect(served.rollup.data_through).toBe(WINDOWS[7].end);
+  });
+
+  it("leaves filtered reads, raw-only sections and non-v3 windows to the raw scan", async () => {
+    for (const params of [
+      { ...health, filter_pop: "IAD" },
+      { ...health, filter_country: "US" },
+      { ...health, filter_asn: 64512 },
+      { ...health, filters: { proto: { values: ["2"], mode: "include" as const } } },
+      { ...health, sections: MAP, map_asn: "13335" },
+      { ...health, sections: undefined },
+      { ...health, end_time: "not a time" },
+    ]) {
+      const s = source();
+      expect(await networkFromRollup("/api/network-health", params, s), JSON.stringify(params)).toBeNull();
+      expect(s.log.json).toEqual([]);
+      expect(s.log.files).toEqual([]);
+    }
+    for (const params of [
+      { ...health, filter_pop: "IAD" },
+      { ...health, network_residual: true },
+      { ...health, quality_parts: ["throughput" as const] },
+    ]) {
+      expect(await networkFromRollup("/api/network-quality", params, source()), JSON.stringify(params)).toBeNull();
+    }
+    for (const sections of [[], undefined]) {
+      const s = source();
+      expect(await networkFromRollup("/api/network/bundle", { ...health, sections }, s), String(sections)).toBeNull();
+      expect(s.log.json).toEqual([]);
+    }
+    expect(await networkFromRollup("/api/network/bundle", { ...health, sections: ["pop_health"], filter_pop: "IAD" }, source()))
+      .toBeNull();
+    const stale = { ...BUFFERS, [WINDOWS[3].key]: BUFFERS[RAW[3].key] };
+    expect(await networkFromRollup("/api/network-health", health, source(WINDOWS, stale))).toBeNull();
+  });
+
+  it("serves unified unfiltered /api/network/bundle (map + quality + health + pop_health + transport) and omits missing legacy parts gracefully", async () => {
+    const unifiedSections = [
+      "summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets",
+      "cities", "map_buckets", "pop_health", "quality", "transport",
+    ];
+    expect(networkRollupEligible("/api/network/bundle", { sections: unifiedSections })).toBe(true);
+    const s = source();
+    const served = await networkFromRollup(
+      "/api/network/bundle",
+      { ...health, sections: unifiedSections },
+      s,
+    ) as {
+      health: { summary: { total_requests: number }; cities?: unknown[]; map_buckets?: unknown[] };
+      pop_health: unknown[];
+      quality: { summary: { total_requests: number } } | null;
+      transport: { total_requests: number };
+    };
+    expect(served.health.summary.total_requests).toBeGreaterThan(0);
+    expect(served.health.cities?.length).toBeGreaterThan(0);
+    expect(served.health.map_buckets?.length).toBeGreaterThan(0);
+    expect(served.pop_health.length).toBeGreaterThan(0);
+    expect(served.quality?.summary.total_requests).toBe(served.health.summary.total_requests);
+    expect(served.transport.total_requests).toBe(served.health.summary.total_requests);
+
+    const legacyMap = await networkFromRollup(
+      "/api/network/bundle",
+      { ...health, sections: unifiedSections },
+      source(WINDOWS, {
+        ...BUFFERS,
+      }),
+    ) as { health: Record<string, unknown>; quality: unknown } | null;
+    expect(legacyMap?.health).toBeDefined();
+
+    // When summaries lack series5/city or quality/*, bundle still serves core sections and omits missing map/quality.
+    const t = new Date(T0);
+    const partialBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["overview", "dim_totals", "series5", "dims"], type: "STRING" },
+        { name: "bucket", data: [t, t, t, t], type: "TIMESTAMP" },
+        { name: "field", data: ["", "overall", "overall", "country"], type: "STRING" },
+        { name: "value", data: ["", "series5", "", "US"], type: "STRING" },
+        { name: "requests", data: [BigInt(10), BigInt(10), BigInt(10), BigInt(10)], type: "INT64" },
+        { name: "truncated", data: [null, false, null, null], type: "BOOLEAN" },
+      ],
+    });
+    const partialWin = WINDOWS[0];
+    const partialBundle = await networkFromRollup(
+      "/api/network/bundle",
+      { start_time: partialWin.start, end_time: partialWin.end, bucket_seconds: 300, sections: ["summary", "cities", "map_buckets", "quality"] },
+      source([partialWin], { [partialWin.key]: partialBuf }),
+    ) as { health: { cities?: unknown; map_buckets?: unknown }; quality: unknown };
+    expect(partialBundle.health.cities).toBeUndefined();
+    expect(partialBundle.health.map_buckets).toBeUndefined();
+    expect(partialBundle.quality).toBeNull();
+    for (const path of ["/api/network/bundle", "/api/network-health"]) {
+      const sections = path === "/api/network/bundle" ? ["summary", "metro_leaderboard", "cities"] : ["metro_leaderboard"];
+      expect(await networkFromRollup(
+        path,
+        { start_time: partialWin.start, end_time: partialWin.end, sections },
+        source([partialWin], { [partialWin.key]: partialBuf }),
+      )).toBeNull();
+    }
+  });
+
+  it("short-circuits shielding_analysis when series5/origin shows zero shield requests, and falls back to raw otherwise", async () => {
+    const h = new Histogram();
+    h.min = 30_000;
+    h.max = 30_000;
+    h.buckets.set(52, 10);
+    const hBytes = h.toBytes()!;
+    const t = new Date(T0);
+    const summaryBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["overview", "dim_totals", "shield_routes"], type: "STRING" },
+        { name: "bucket", data: [t, t, t], type: "TIMESTAMP" },
+        { name: "field", data: ["", "route", "route"], type: "STRING" },
+        { name: "value", data: ["", "shield_routes", JSON.stringify(["EWR", "IAD"])], type: "STRING" },
+        { name: "requests", data: [BigInt(10), BigInt(10), BigInt(10)], type: "INT64" },
+        { name: "errors", data: [null, null, BigInt(0)], type: "INT64" },
+        { name: "truncated", data: [null, false, null], type: "BOOLEAN" },
+        { name: "overhead_hist", data: [null, null, hBytes], type: "BYTE_ARRAY" },
+      ],
+    });
+    const win = WINDOWS[0];
+    const s = source([win], { [win.key]: summaryBuf });
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+        s,
+      ),
+    ).toBeNull();
+
+    const makeOriginBuf = (shieldReqs: number) => parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["overview", "dim_totals", "series5", ...(shieldReqs > 0 ? ["series5"] : [])], type: "STRING" },
+        { name: "bucket", data: [t, t, t, ...(shieldReqs > 0 ? [t] : [])], type: "TIMESTAMP" },
+        { name: "field", data: ["", "origin", "origin", ...(shieldReqs > 0 ? ["origin"] : [])], type: "STRING" },
+        { name: "value", data: ["", "series5", "true", ...(shieldReqs > 0 ? ["false"] : [])], type: "STRING" },
+        { name: "requests", data: [BigInt(10), BigInt(10), BigInt(10), ...(shieldReqs > 0 ? [BigInt(shieldReqs)] : [])], type: "INT64" },
+        { name: "truncated", data: [null, false, null, ...(shieldReqs > 0 ? [null] : [])], type: "BOOLEAN" },
+      ],
+    });
+    const zeroShield = await networkFromRollup(
+      "/api/network-health",
+      { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+      source([win], { [win.key]: makeOriginBuf(0) }),
+    ) as { shielding_analysis: { has_data: boolean; rows: unknown[]; total_routes: number } };
+    expect(zeroShield.shielding_analysis).toMatchObject({ has_data: false, rows: [], total_routes: 0 });
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+        source([win], { [win.key]: makeOriginBuf(4) }),
+      ),
+    ).toBeNull();
+
+    const rollup = await decodeRollup(summaryBuf, 300_000);
+    const served = shieldingFromRollup(
+      { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
+      30,
+    )!;
+    expect(served.has_data).toBe(true);
+    expect(served.total_routes).toBe(1);
+    expect(served._approx).toBe(true);
+    expect(served._approx_note).toBe("≈ (window-local join)");
+    expect(served.rows[0]).toMatchObject({
+      edge_pop: "EWR",
+      shield_pop: "IAD",
+      requests: 10,
+    });
+    expect(served.rows[0].p50_ms).toBeGreaterThan(20);
+
+    const edgeOnlyServed = shieldingFromRollup(
+      { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
+      30,
+      { edge_only: true },
+    )!;
+    expect(edgeOnlyServed).toMatchObject({
+      has_data: false,
+      edge_only: true,
+      rows: [],
+      total_routes: 0,
+      truncated: false,
+    });
+  });
+
+  it("narrows quality residual start_time/end_time to only the uncovered sub-range", async () => {
+    const makeSummary = (startIso: string, includeQuality: boolean) => {
+      const t = new Date(startIso);
+      const bundle = ["series5", ...(includeQuality ? ["dim_totals", "dim_totals", "dim_totals"] : [])];
+      const bucket = bundle.map(() => t);
+      const field = ["overall", ...(includeQuality ? ["overall", "region", "asn"] : [])];
+      const value = ["", ...(includeQuality ? ["quality", "quality", "quality"] : [])];
+      const requests = bundle.map(() => BigInt(10));
+      const truncated = [null, ...(includeQuality ? [false, false, false] : [])];
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", data: bundle, type: "STRING" },
+          { name: "bucket", data: bucket, type: "TIMESTAMP" },
+          { name: "field", data: field, type: "STRING" },
+          { name: "value", data: value, type: "STRING" },
+          { name: "requests", data: requests, type: "INT64" },
+          { name: "truncated", data: truncated, type: "BOOLEAN" },
+        ],
+      });
+    };
+
+    const span = WINDOWS.slice(0, 3);
+    const partialBuffers = {
+      [span[0].key]: makeSummary(span[0].start, true),
+      [span[1].key]: makeSummary(span[1].start, false),
+      [span[2].key]: makeSummary(span[2].start, true),
+    };
+    const partial = await networkFromRollup(
+      "/api/network-quality",
+      { start_time: span[0].start, end_time: span[2].end, region_country: "US" },
+      source(span, partialBuffers),
+    );
+    if (!isNetworkPartial(partial)) throw new Error("expected NetworkPartial");
+    expect(partial.residual.quality_parts).toEqual(["throughput", "region", "asn_client"]);
+    expect(partial.residual.start_time).toBe(span[1].start);
+    expect(partial.residual.end_time).toBe(span[1].end);
+
+    const noneBuffers = {
+      [span[0].key]: makeSummary(span[0].start, false),
+      [span[1].key]: makeSummary(span[1].start, false),
+      [span[2].key]: makeSummary(span[2].start, false),
+    };
+    const fullFallback = await networkFromRollup(
+      "/api/network-quality",
+      { start_time: span[0].start, end_time: span[2].end, region_country: "US" },
+      source(span, noneBuffers),
+    );
+    if (!isNetworkPartial(fullFallback)) throw new Error("expected NetworkPartial");
+    expect(fullFallback.residual.start_time).toBe(span[0].start);
+    expect(fullFallback.residual.end_time).toBe(span[2].end);
+  });
+
+  it("emits metro_code on mapFromRollup cities from series5/city label and preserves it when re-bucketing", async () => {
+    const t0 = new Date(T0);
+    const t1 = new Date(T0 + 300_000);
+    const summaryBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["dim_totals", "dim_totals", "series5", "series5", "series5", "series5", "series5", "series5"], type: "STRING" },
+        { name: "bucket", data: [t0, t0, t0, t1, t0, t1, t0, t0], type: "TIMESTAMP" },
+        { name: "field", data: ["overall", "city", "overall", "overall", "city", "city", "city", "city"], type: "STRING" },
+        {
+          name: "value",
+          data: [
+            "series5",
+            "series5",
+            "",
+            "",
+            JSON.stringify(["US", "New York"]),
+            JSON.stringify(["US", "New York"]),
+            JSON.stringify(["GB", "London"]),
+            JSON.stringify(["US", "BadMetro"]),
+          ],
+          type: "STRING",
+        },
+        { name: "requests", data: [10, 10, 6, 4, 3, 4, 2, 1].map((n) => BigInt(n)), type: "INT64" },
+        { name: "status_5xx", data: [null, null, ...[0, 0, 0, 0, 0, 0].map((n) => BigInt(n))], type: "INT64" },
+        { name: "lat_sum", data: [null, null, null, null, 122.13, 162.84, 103.02, 39.04], type: "DOUBLE" },
+        { name: "lon_sum", data: [null, null, null, null, -222.03, -296.04, -0.26, -77.49], type: "DOUBLE" },
+        { name: "geo_count", data: [null, null, null, null, ...[3, 4, 2, 1].map((n) => BigInt(n))], type: "INT64" },
+        { name: "label", data: [null, null, null, null, null, "501", null, "0"], type: "STRING" },
+        { name: "truncated", data: [false, false, null, null, null, null, null, null], type: "BOOLEAN" },
+      ],
+    });
+    const win = WINDOWS[0];
+    const served = await networkFromRollup(
+      "/api/network-health",
+      { start_time: win.start, end_time: win.end, bucket_seconds: 900, sections: ["buckets", "cities", "map_buckets"] },
+      source([win], { [win.key]: summaryBuf }),
+    ) as MapAnswer;
+    const byCity = new Map(
+      served.map_buckets[0].cities.map((c) => [served.cities[c.city_idx as number].name, c.metro_code]),
+    );
+    expect(byCity.get("New York")).toBe(501);
+    expect(byCity.get("London")).toBeNull();
+    expect(byCity.get("BadMetro")).toBeNull();
+    const core = await networkFromRollup(
+      "/api/network-health",
+      { start_time: win.start, end_time: win.end, bucket_seconds: 900, sections: SECTIONS, active_log_field_ids: [] },
+      source([win], { [win.key]: summaryBuf }),
+    );
+    expect(core).toMatchObject({
+      has_metro: true,
+      metro_leaderboard: [{ raw_city: "New York", total_reqs: 4 }],
+      summary: { global_health_score: null, avg_rtt_ms: null, worst_asn: null },
+    });
+  });
+
+  it("keeps historical retransmission coverage unknown while normalizing protocols and leaderboard trends", async () => {
+    const rttHist = new Histogram();
+    rttHist.min = 20_000;
+    rttHist.max = 20_000;
+    rttHist.buckets.set(50, 100);
+    const rttBytes = rttHist.toBytes()!;
+    const t = new Date(T0);
+    const summaryBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["dim_totals", "dim_totals", "dim_totals", "dim_totals", "transport", "transport", "transport", "dims", "dims", "series5", "series5"], type: "STRING" },
+        { name: "bucket", data: [t, t, t, t, t, t, t, t, t, t, t], type: "TIMESTAMP" },
+        { name: "field", data: ["overall", "proto", "country", "asn", "overall", "proto", "proto", "country", "asn", "overall", "asn"], type: "STRING" },
+        { name: "value", data: ["transport", "transport", "dims", "dims", "", "1.1", "HTTP/1.1", "US", "64500", "", "64500"], type: "STRING" },
+        { name: "requests", data: [BigInt(100), BigInt(100), BigInt(100), BigInt(100), BigInt(100), BigInt(60), BigInt(40), BigInt(100), BigInt(100), BigInt(100), BigInt(100)], type: "INT64" },
+        { name: "resp_bytes_sum", data: [null, null, null, null, BigInt(50000), null, null, BigInt(50000), BigInt(50000), BigInt(50000), BigInt(50000)], type: "INT64" },
+        { name: "rtt_sum", data: [null, null, null, null, null, null, null, BigInt(2_000_000), BigInt(2_000_000), BigInt(2_000_000), BigInt(2_000_000)], type: "INT64" },
+        { name: "rtt_count", data: [null, null, null, null, null, null, null, BigInt(100), BigInt(100), BigInt(100), BigInt(100)], type: "INT64" },
+        { name: "retrans_count", data: [null, null, null, null, null, null, null, BigInt(2), BigInt(2), null, null], type: "INT64" },
+        { name: "truncated", data: [false, false, false, false, null, false, null, false, false, null, false], type: "BOOLEAN" },
+        { name: "rtt_hist", data: [null, null, null, null, rttBytes, null, null, rttBytes, rttBytes, rttBytes, rttBytes], type: "BYTE_ARRAY" },
+      ],
+    });
+    const decoded = await decodeRollup(summaryBuf, 300_000);
+    const rollupRes: RollupResult = { rollup: decoded!, dataFromMs: T0, dataThroughMs: T0 + 300_000 };
+    const tr = transportFromRollup(rollupRes)! as { retrans_rate_pct?: number; protocol_distribution: { protocol: string; requests: number; share_pct: number }[] };
+    expect(tr.retrans_rate_pct).toBeNull();
+    expect(tr.protocol_distribution).toEqual([{ protocol: "HTTP/1.1", requests: 100, share_pct: 100 }]);
+    const nh = networkHealthFromRollup(rollupRes, { bucket_seconds: 300 })! as { leaderboard: { health_score_1h_ago: unknown; trend?: string }[] };
+    expect(nh.leaderboard[0].health_score_1h_ago).toEqual(expect.any(Number));
+    expect(nh.leaderboard[0].trend).toBe("stable");
+  });
+
+  it("excludes dead shielding columns and shield_routes from NETWORK_RESIDUAL while keeping edge for series5/origin", () => {
+    for (const col of ["ottfb", "rid", "prid"]) {
+      expect(NETWORK_RESIDUAL.columns).not.toContain(col);
+    }
+    expect(NETWORK_RESIDUAL.columns).toContain("edge");
+    expect(NETWORK_RESIDUAL.keys.has("series5/origin")).toBe(true);
+    expect(NETWORK_RESIDUAL.keys.has("shield_routes/route")).toBe(false);
+  });
+
+  it("keeps core health and transport on legacy hour_bundle when only pop_health replans via POP_HEALTH_RESIDUAL", async () => {
+    expect(POP_HEALTH_RESIDUAL.columns.length).toBeLessThan(20);
+    for (const omitted of ["url", "city", "asn", "country"]) {
+      expect(POP_HEALTH_RESIDUAL.columns).not.toContain(omitted);
+    }
+    expect(POP_HEALTH_SUMMARY_SPEC.groups).toEqual(new Set(["dims", "dim_totals"]));
+    expect(POP_HEALTH_SUMMARY_SPEC.fields).toEqual(new Map([["dims", new Set(["pop"])]]));
+
+    // Build a 1-hour summary covering [T0, T0 + 1h) whose dims/pop rows have legacy cache_state_v2_requests = 0
+    // while series5, dims/country, dims/asn, transport, and quality are valid.
+    const rttHist = new Histogram();
+    rttHist.min = 10_000;
+    rttHist.max = 10_000;
+    rttHist.buckets.set(45, 10);
+    const rttBytes = rttHist.toBytes()!;
+    const ttfbHist = new Histogram();
+    ttfbHist.min = 50_000;
+    ttfbHist.max = 50_000;
+    ttfbHist.buckets.set(55, 10);
+    const ttfbBytes = ttfbHist.toBytes()!;
+    const t = new Date(T0);
+    const legacyHourBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        {
+          name: "bundle",
+          data: [
+            "dim_totals", "dim_totals", "dim_totals", "dim_totals", "dim_totals",
+            "dim_totals", "dim_totals", "dim_totals",
+            "dims", "dims", "dims",
+            "series5", "series5", "series5",
+            "transport", "transport",
+          ],
+          type: "STRING",
+        },
+        { name: "bucket", data: Array(16).fill(t), type: "TIMESTAMP" },
+        {
+          name: "field",
+          data: [
+            "country", "asn", "pop", "overall", "proto",
+            "overall", "asn", "city",
+            "country", "asn", "pop",
+            "overall", "asn", "city",
+            "overall", "proto",
+          ],
+          type: "STRING",
+        },
+        {
+          name: "value",
+          data: [
+            "dims", "dims", "dims", "transport", "transport",
+            "series5", "series5", "series5",
+            "US", "64500", "IAD",
+            "", "64500", JSON.stringify(["US", "New York"]),
+            "", "HTTP/2",
+          ],
+          type: "STRING",
+        },
+        { name: "requests", data: Array(16).fill(BigInt(10)), type: "INT64" },
+        { name: "status_5xx", data: Array(16).fill(BigInt(0)), type: "INT64" },
+        { name: "cache_hits", data: [null, null, null, null, null, null, null, null, BigInt(5), BigInt(5), BigInt(5), null, null, null, null, null], type: "INT64" },
+        { name: "miss_requests", data: [null, null, null, null, null, null, null, null, BigInt(5), BigInt(5), BigInt(5), null, null, null, null, null], type: "INT64" },
+        {
+          name: "cache_state_v2_requests",
+          data: [null, null, null, null, null, null, null, null, BigInt(10), BigInt(10), BigInt(0), null, null, null, null, null],
+          type: "INT64",
+        },
+        { name: "resp_bytes_sum", data: Array(16).fill(BigInt(10000)), type: "INT64" },
+        { name: "rtt_sum", data: Array(16).fill(BigInt(100_000)), type: "INT64" },
+        { name: "rtt_count", data: Array(16).fill(BigInt(10)), type: "INT64" },
+        {
+          name: "truncated",
+          data: [false, false, false, false, false, false, false, false, null, null, null, null, false, false, null, false],
+          type: "BOOLEAN",
+        },
+        {
+          name: "rtt_hist",
+          data: [null, null, null, null, null, null, null, null, rttBytes, rttBytes, rttBytes, rttBytes, rttBytes, rttBytes, rttBytes, null],
+          type: "BYTE_ARRAY",
+        },
+        { name: "ttfb_hist", data: [null, null, null, null, null, null, null, null, null, null, ttfbBytes, null, null, null, null, null], type: "BYTE_ARRAY" },
+      ],
+    });
+    const hourFile: ManifestFile = {
+      ...HOURS[0],
+      rows: 10,
+      size: legacyHourBuf.byteLength,
+    };
+    const rawHourFiles = RAW.filter((f) => Date.parse(f.start) >= Date.parse(HOURS[0].start) && Date.parse(f.end) <= Date.parse(HOURS[0].end));
+    const s = fixtureSource(
+      [fixturePage(rawHourFiles)],
+      { ...BUFFERS, [hourFile.key]: legacyHourBuf },
+      { json: [], files: [] },
+      [fixturePage([hourFile])],
+    );
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      { start_time: HOURS[0].start, end_time: HOURS[0].end, sections: [...SECTIONS, "pop_health", "transport"] },
+      s,
+    ) as {
+      health: { summary: { total_requests: number } };
+      pop_health: Array<{ pop: string; requests: number; cache_hits: number }>;
+      transport: { total_requests: number };
+    } | null;
+    expect(bundle).not.toBeNull();
+    // Core health and transport stayed on the hour_bundle sentinel total (10), not raw rows!
+    expect(bundle!.health.summary.total_requests).toBe(10);
+    expect(bundle!.transport.total_requests).toBe(10);
+    // While pop_health replanned cleanly from the raw files for that hour via POP_HEALTH_RESIDUAL.
+    expect(bundle!.pop_health.length).toBeGreaterThan(0);
+    expect(bundle!.pop_health.reduce((sum, r) => sum + r.requests, 0)).toBeGreaterThan(10);
+  });
+
+  it("uses SHIELDING_PREFLIGHT_SUMMARY_SPEC and SHIELDING_PREFLIGHT_RESIDUAL for standalone shielding preflight", async () => {
+    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.groups).toEqual(new Set(["series5", "dims", "dim_totals"]));
+    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.fields).toEqual(new Map([["series5", new Set(["origin"])], ["dims", new Set(["country"])]]));
+    expect(SHIELDING_PREFLIGHT_RESIDUAL.columns).toEqual(["timestamp", "edge"]);
+    expect(SHIELDING_PREFLIGHT_RESIDUAL.keys).toEqual(new Set(["series5/origin"]));
+
+    const t = new Date(T0);
+    const makeOriginBuf = (shieldReqs: number) => parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["overview", "dim_totals", "series5", ...(shieldReqs > 0 ? ["series5"] : [])], type: "STRING" },
+        { name: "bucket", data: [t, t, t, ...(shieldReqs > 0 ? [t] : [])], type: "TIMESTAMP" },
+        { name: "field", data: ["", "origin", "origin", ...(shieldReqs > 0 ? ["origin"] : [])], type: "STRING" },
+        { name: "value", data: ["", "series5", "true", ...(shieldReqs > 0 ? ["false"] : [])], type: "STRING" },
+        { name: "requests", data: [BigInt(10), BigInt(10), BigInt(10), ...(shieldReqs > 0 ? [BigInt(shieldReqs)] : [])], type: "INT64" },
+        { name: "truncated", data: [null, false, null, ...(shieldReqs > 0 ? [null] : [])], type: "BOOLEAN" },
+      ],
+    });
+    const win = WINDOWS[0];
+    const zeroShield = await networkFromRollup(
+      "/api/network-health",
+      { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+      source([win], { [win.key]: makeOriginBuf(0) }),
+    ) as { shielding_analysis: { has_data: boolean; rows: unknown[]; total_routes: number } };
+    expect(zeroShield.shielding_analysis).toMatchObject({ has_data: false, rows: [], total_routes: 0 });
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+        source([win], { [win.key]: makeOriginBuf(3) }),
+      ),
+    ).toBeNull();
+  });
+});

@@ -1,23 +1,16 @@
 [project]
 name = "fastly-log-analytics"
-version = "3.0.0rc1"
-description = "Interactive log analytics for Fastly logs stored in Fastly Object Storage, powered by DuckDB"
+version = "3.0.0rc2"
+description = "Interactive log analytics for Fastly logs stored in Fastly Object Storage, powered by ClickHouse"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 # The codebase uses PEP 695 type-parameter syntax (``def foo[T]``) and
 # ``from datetime import UTC``, which require 3.12 and 3.11 respectively; the
 # Docker image and CI both run 3.13. Declaring the true floor keeps a ``pip
 # install`` on an older interpreter from failing with a bare SyntaxError.
 requires-python = ">=3.12"
 dependencies = [
-    # Pin to the 1.5 line specifically. Pre-1.3 ships without the
-    # canonical ``.to_arrow_table()`` method on DuckDBPyConnection
-    # (only the now-deprecated ``.fetch_arrow_table()`` alias), so
-    # ingest.py / storage/_core.py / rollups/recompute.py — which all
-    # use ``.to_arrow_table()`` — silently break on a dev box that
-    # resolved an older version. Prod docker has consistently shipped
-    # 1.5.x; matching that here closes the dev/prod drift window.
-    # 1.5.6 fixes empty-UNION window finalization (duckdb/duckdb#25713).
-    # Keep the 2.x API changes out until separately audited.
-    "duckdb>=1.5.6,<3",
     "python-dotenv>=1.0",
     "boto3>=1.34",
     "cymruwhois>=1.6",
@@ -29,30 +22,14 @@ dependencies = [
     # clean version; this raises the declared floor so Dependabot stops
     # flagging the <23.0.1 range.
     "pyarrow>=23.0.1",
-    "pandas>=2.3.3",
     "httpx>=0.28.1",
     "certifi>=2026.10.23",
     # Floor at 4.14.2 to clear GHSA-82r6-8w77-94w6 (TLSStream IDNA
     # certificate-spoofing vulnerability).
     "anyio>=4.14.2",
-    # pytz is loaded at RUNTIME by DuckDB's icu_collations / TIMESTAMP WITH
-    # TIME ZONE handling. An earlier dedup pass dropped this thinking it
-    # was unused (no direct `import pytz` in Python sources) — that broke
-    # every scoring analytics endpoint with "Required module 'pytz' failed
-    # to import" the moment they ran `WHERE timestamp >= now() - INTERVAL`.
-    # Don't drop again without confirming DuckDB no longer needs it.
+    # pytz is loaded at runtime for timezone-aware timestamp handling in
+    # pyarrow and APScheduler.
     "pytz>=2026.1.post1",
-    # Upper-bound lifted 2026-06-17 after vcrpy 8.2.0 (PR #996) shipped
-    # the AsyncStreamReaderMixin removal compat. Floor raised to 3.14.1
-    # to clear 7 Dependabot alerts: websocket frame payload bypass
-    # (med), pipelined request queue (med), compressed body cleanup
-    # (med), max_line_size fragment bypass (med), DigestAuth cross-
-    # origin credential leak (med), TLS hostname override on conn-reuse
-    # (low), host-only cookie persistence drift (low).
-    "aiohttp>=3.14.3,<4",
-    # Floor raised 2026-06-17 to clear Dependabot #18 (high): cryptography
-    # wheels bundled vulnerable OpenSSL across all platforms. 48.0.1
-    # ships patched OpenSSL.
     "cryptography>=50.0.0",
     # Pinned ≥1.3.1 to clear Dependabot #19 (low, unvalidated authority
     # poisoning) + #20 (high, request.form() limits silently ignored).
@@ -68,20 +45,15 @@ dependencies = [
     "starlette-compress>=1.7",
     "sse-starlette>=2.1",
     "cachetools>=6.2",
-    "filelock>=3.16",
+    "filelock>=4.2.1",
     # OpenTelemetry + structlog provide structured telemetry across backend
     # and workers. Default exporter is 'none'; set OTEL_EXPORTER=console or
     # OTEL_EXPORTER=otlp (see .env.example).
-    "opentelemetry-api>=1.27",
-    "opentelemetry-sdk>=1.27",
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-sdk>=1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.48b0",
-    "opentelemetry-instrumentation-botocore>=0.48b0",
-    "opentelemetry-instrumentation-aiohttp-client>=0.48b0",
     "structlog>=24.4",
-    # aiodns implements concurrent reverse DNS with FCrDNS verification.
     "aiodns>=3.2",
-    # tenacity provides standardized declarative retry decorators for
-    # provision/fastly_api.py, utils/ngwaf.py, and storage/metadata paths.
     "tenacity>=9.0",
     # argon2-cffi provides argon2id passcode hashing per OWASP 2026
     # guidance. Used by backend.core.share_db for invite passcode
@@ -94,27 +66,30 @@ dependencies = [
     # `python -m backend.provision.cli` exposes a real --help.
     "rich>=13.7",
     "typer>=0.12",
-    "authlib>=1.9.0",
-    "joserfc>=1.7.1",
+    "joserfc>=1.7.6",
     "psycopg[binary]>=3.3.4",
     "psycopg-pool>=3.3.1",
-    "celery[redis]>=5.6.3",
     "redis>=6.4.0",
-    "opentelemetry-exporter-otlp-proto-http>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2",
     "opentelemetry-exporter-prometheus>=0.63b1",
     "prometheus-client>=0.26.0",
     "zstandard>=0.23.0",
     "pytricia>=1.0.2",
     "pydantic-core>=2.23",
+    "numpy>=2.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/fastly/fastly-log-analytics"
+Security = "https://www.fastly.com/security/report-security-issue"
 
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pandas>=2.3.3",
     "pytest-cov>=5.0",
     "httpx>=0.28",
     "mypy>=1.15",
-    "types-python-dateutil",
     "ruff>=0.11",
     "pre-commit>=4.0",
     "moto[s3,server]>=5.0",
@@ -123,13 +98,13 @@ dev = [
     "pytest-asyncio>=0.23",
     "pytest-xdist>=3.6",
     # vcrpy hooks the socket layer so it captures the production
-    # urllib.request transport without us rewriting clients to httpx.
-    # TESTING_PLAN_3 item 8. Floor raised to 8.2.0 — earlier releases
-    # inherited `streams.AsyncStreamReaderMixin` which aiohttp 3.14
-    # removed, so the import broke at collection time. PR #996 in
-    # vcrpy shipped 8.2.0 with the compat shim.
+    # urllib.request transport without rewriting clients to httpx. Floor
+    # raised to 8.2.0 — earlier releases inherited
+    # `streams.AsyncStreamReaderMixin` which aiohttp 3.14 removed, so the
+    # import broke at collection time. PR #996 in vcrpy shipped 8.2.0
+    # with the compat shim.
     "vcrpy>=8.2.0",
-    # syrupy provides string-snapshot assertions. Used by R-4 to pin
+    # syrupy provides string-snapshot assertions to pin
     # SQL strings emitted by the repository builders so a future
     # query rewrite that keeps the response shape valid but alters
     # semantics fails with a readable diff.
@@ -138,7 +113,7 @@ dev = [
     # imports, core stays router-free). Configured under
     # [tool.importlinter] below; CI runs `uv run lint-imports`.
     "import-linter>=2.0",
-    # testcontainers-python (A-4) — opt-in dependency for the rare
+    # testcontainers-python — opt-in dependency for the rare
     # integration test that needs a real-container dep (Postgres,
     # LocalStack S3, etc.). Most of the suite is happy with moto's
     # in-process mocks; this dep stays unused until a future test
@@ -170,62 +145,66 @@ dev = [
     # deptry: dep-hygiene scan. Used by ``make deps-check`` to catch
     # imports of transitive deps (DEP003), unused declared deps
     # (DEP002), and missing declared deps (DEP001). Configured under
-    # [tool.deptry] below — runtime-only deps (uvicorn CLI, pytz for
-    # DuckDB ICU, python-dotenv, python-multipart for FastAPI form
-    # parsing) get DEP002 ignores.
+    # [tool.deptry] below — runtime-only deps (uvicorn CLI, pytz,
+    # python-dotenv, python-multipart for FastAPI form parsing) get
+    # DEP002 ignores.
     "deptry>=0.20",
     # time-machine: deterministic time travel for tests. Enables
     # tests that assert on time boundaries (cron orphan threshold,
-    # rollup bucket cut-overs, snapshot retention windows) without
-    # the flaky-at-23:59 problem of relying on real wall-clock.
+    # snapshot retention windows) without the flaky-at-23:59 problem
+    # of relying on real wall-clock.
     # Preferred over freezegun: time-machine ticks the clock forward
     # during the call (so time.monotonic() / perf_counter() still
     # measure real elapsed time inside the frozen window).
     "time-machine>=2.13",
     "schemathesis>=4.21.7",
+    # chdb runs ClickHouse in-process for the SQL parity tests (tests/high_scale, tests/core);
+    # without it they skip, and they skipped everywhere until it was listed here.
+    "chdb>=4.5.1",
 ]
 
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["backend"]
+packages = ["backend", "catalog_data"]
+
+[tool.setuptools.package-data]
+catalog_data = ["bot_sources.json", "catalogs.json"]
 
 [tool.deptry]
-# Treat ``backend`` as first-party so ``from backend.X import Y`` doesn't
-# show as DEP003 (transitive — which it isn't; it's our own package).
-known_first_party = ["backend"]
-extend_exclude = ["tests/.*", "scripts/.*", "scratch/.*"]
+# Treat ``backend`` and ``catalog_data`` as first-party so internal imports
+# don't show as DEP003 (transitive — they're our own packages).
+known_first_party = ["backend", "catalog_data"]
+extend_exclude = ["tests/.*", "scripts/.*", "scratch/.*", "compute/cloud/infra/.*", "compute/cloud/tools/.*"]
 
 [tool.deptry.per_rule_ignores]
-# DEP002 — declared but not directly imported. All four are runtime/CLI
-# needs deptry can't statically detect:
+# DEP002 — declared but not directly imported. Runtime/CLI/security-floor packages
+# deptry can't statically detect:
 #   uvicorn:         CLI runner (`uvicorn backend.main:app …`)
 #   python-dotenv:   loaded by uv via --env-file at process start
-#   pytz:            DuckDB ICU loads it at runtime for TIMESTAMP TZ
-#                    (regression of the 2026-05 dedup; do NOT drop)
+#   pytz:            loaded at runtime for timezone-aware timestamp handling
 #   python-multipart: FastAPI form-data parser, never imported directly
 DEP002 = ["python-dotenv", "uvicorn", "pytz", "python-multipart", "anyio", "certifi"]
 # DEP003 — direct import of a transitive dep. The codebase imports
 # these on purpose; they're guaranteed by the listed first-class deps:
 #   botocore:  via boto3
-#   yarl:      via aiohttp (used by telemetry_proxy URL parsing)
 #   dateutil:  via pandas (used for ISO-8601 parsing)
 #   numpy:     via pandas/pyarrow (used by utils/hll.py register arrays)
+#   httpcore:  via httpx (used by core/oauth DNS-pinning transport)
 # (starlette removed 2026-06-17 — promoted to a direct dep above to
 # pin >=1.3.1 for Dependabot #19/#20.)
-DEP003 = ["botocore", "yarl", "dateutil", "numpy"]
+DEP003 = ["botocore", "dateutil", "numpy", "httpcore"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Worker cap: -n auto spawns cpu_count() workers, and each worker re-imports
-# the full backend (DuckDB, boto3, fastapi) at ~500 MB resident.
-# On an 8-10 core Mac that's 4-5 GB just for pytest workers, which combined
-# with `make ci -j2` running vitest in parallel was pushing 16 GB Macs into
-# swap. -n 4 caps the worker pool at 4 regardless of CPU count.
+# the full backend (boto3, fastapi, pyarrow) at ~500 MB resident.
+# On an 8-10 core Mac that's 4-5 GB just for pytest workers, which alongside
+# local containers or frontend tooling can push 16 GB Macs into swap. -n 4 caps the worker pool at 4 regardless of CPU count.
 #
-# --strict-markers (GATE-02): unregistered markers used in a `-m EXPR`
+# --strict-markers: unregistered markers used in a `-m EXPR`
 # selection are an error. (The companion guard for a typo'd *applied*
 # @pytest.mark.<typo> — which pytest 9 only warns about — is the
 # `error::pytest.PytestUnknownMarkWarning` filter below; together they ensure a
@@ -233,7 +212,11 @@ testpaths = ["tests"]
 # count gate.) Every custom marker must be registered in `markers` below;
 # builtin/plugin markers (parametrize, asyncio, timeout, benchmark, skip/skipif)
 # are registered by their plugins.
-addopts = "-q -n 4 --strict-markers"
+#
+# --dist loadgroup: tests/conftest.py puts every real-database module in one
+# xdist group so their containers start one module at a time (ignored at -n 0).
+# -rfEs: always list skip reasons, so a skip is never just a count.
+addopts = "-q -n 4 --dist loadgroup -rfEs --strict-markers"
 asyncio_mode = "auto"
 # Per-test wall-clock ceiling (pytest-timeout). Hanging async tests and
 # deadlocked SSE consumers used to wait out the suite-wide 10-minute CI
@@ -245,6 +228,7 @@ timeout = 60
 # method requires the main thread and breaks pytest-xdist.
 timeout_method = "thread"
 markers = [
+    "no_postgres: unit test intentionally runs without metadata PostgreSQL",
     # Tests covering a verified security fix or invariant that refactors must
     # not silently regress. CI asserts the count is monotonically >= the
     # baseline so a refactor can't delete coverage of a verified fix without
@@ -257,7 +241,7 @@ markers = [
 ]
 # Test-only warning suppressions for third-party and test-runner noise:
 filterwarnings = [
-    # GATE-02: a misspelled marker applied via @pytest.mark.<typo> only WARNS
+    # A misspelled marker applied via @pytest.mark.<typo> only WARNS
     # under pytest 9's --strict-markers (which still gates -m EXPR typos), so a
     # typo'd @pytest.mark.security_regression would silently fall out of the
     # count gate. Elevate the unknown-mark warning to a collection ERROR so the
@@ -273,11 +257,6 @@ filterwarnings = [
     # longer exists. Filtering on the type at module-level would crash
     # pytest config parsing during ``getattr(starlette.exceptions, …)``.
     "ignore:.*httpx.*:UserWarning",
-    # aiohttp prints "enable_cleanup_closed ignored because <python bug
-    # fixed in 3.13.3>" on every ClientSession import. The fix the
-    # warning references is already in our Python, so the message is
-    # noise — there's nothing to act on.
-    "ignore:enable_cleanup_closed ignored:DeprecationWarning",
     # pytest-benchmark warns once per xdist worker at startup that
     # benchmarks are auto-disabled under ``-n`` (parallel timing is
     # unreliable). That's expected — the default suite never runs the
@@ -285,32 +264,13 @@ filterwarnings = [
     # warning is pure noise on every ``-n 4`` run. Suppress by message so a
     # dedicated ``--benchmark-only`` run still surfaces real benchmark output.
     "ignore:Benchmarks are automatically disabled because xdist plugin is active",
-    # DuckDB deprecated ``fetch_record_batch()`` in favour of
-    # ``to_arrow_reader()``. We still instrument it by name in
-    # query_instrumentation._READER_METHODS because callers may use either,
-    # and tests/core/test_metrics_and_telemetry.py deliberately exercises the
-    # deprecated path to pin that the wrapper defers deregistration until the
-    # reader drains. The deprecation is DuckDB's, not ours to fix.
-    "ignore:fetch_record_batch.. is deprecated:DeprecationWarning",
 ]
 
 # Coverage tip — focused per-module coverage:
 #
 # Use ``--cov=backend`` for the full tree (what CI runs) and read the
 # per-file row from the report. For a SINGLE module use the file-path
-# form ``--cov=backend/path/to/file.py``. Do NOT use the dotted-module
-# form (``--cov=backend.path.to.file``) — pytest-cov resolves it by
-# eagerly importing the named module BEFORE conftest runs, and for
-# any module whose import chain transitively reaches duckdb, that
-# races duckdb's lazy ``_duckdb._sqltypes`` setup and crashes with
-# ``ModuleNotFoundError: No module named '_duckdb._sqltypes';
-# '_duckdb' is not a package`` (duckdb stages its submodules into
-# sys.modules from the .so's PyInit; coverage's import-instrumentation
-# starts before that stage completes). No ``[tool.coverage.run]``
-# block exists because every config we tried either no-ops against
-# this path or conflicts with the ``--cov=PATH`` filter. Workaround
-# is the path form; for an upstream-flavor fix this would need
-# coverage.py to defer the dotted-name resolution past plugin import.
+# form ``--cov=backend/path/to/file.py``.
 
 [tool.mypy]
 python_version = "3.13"
@@ -321,59 +281,21 @@ disallow_untyped_defs = false
 check_untyped_defs = false
 ignore_missing_imports = true
 implicit_optional = true
-exclude = ["frontend/", "docs/", "scripts/"]
+exclude = ["frontend/", "docs/", "scripts/", "compute/cloud/infra/", "compute/cloud/tools/"]
 
-# ignore_errors burndown — Phase 10.13.
-#
-# This list is the **explicit** set of backend modules that still have
-# pre-existing type errors mypy is suppressing. Each subsequent burndown
-# session picks one module, fixes its errors, removes it from the list.
-# Plan target: ≤ 3 entries by v2.0.0 tag.
-#
-# History:
-#   - r1: broad wildcards (backend.routers.*, backend.utils.*, etc.) —
-#     silently covered 120 files in those packages even though 98 were
-#     already clean by default mypy. Effectively zero coverage on those
-#     packages because the patterns ate everything.
-#   - r2 (this commit): wildcards replaced with the per-file list of the
-#     22 files that actually have errors today. Net effect: 93 files
-#     that had no real mypy coverage are now type-checked. The remaining
-#     28 entries below are the actual burndown list.
-#
-# Refresh procedure when burning down an entry:
-#   1. Remove the line from this list.
-#   2. Run `uv run mypy backend/` — fix or annotate the errors.
-#   3. Run `make test` to make sure no behavior changed.
-#   4. Commit the fix + the override removal in the same commit.
-# NOTE: per the v2.0 zero-tech-debt goal (cleanup_plan §10.13), this
-# block is intentionally empty — every backend module now type-checks
-# under the default settings. Re-add a module here ONLY as a last resort
-# when a fix is genuinely impractical, and document why in a comment
-# alongside the entry.
+# Keep this override block empty under default settings; add a module here only
+# when a fix is genuinely impractical and document why alongside the entry.
 [[tool.mypy.overrides]]
 module = []
 ignore_errors = true
 
-# Per-module mypy-strict ratchet (cleanup_plan §10.14). Modules listed
-# below are checked with `disallow_untyped_defs` + friends — every
-# function declares its parameter and return types, no `Any` return
-# leakage from declared concrete types, no unused `# type: ignore` slips.
-# Add a module here once it's clean under default checks AND has the
-# annotations to support the stricter set; new files in these packages
-# inherit the stricter checks automatically.
+# Per-module mypy-strict ratchet. Modules listed below are checked with
+# `disallow_untyped_defs` + friends — every function declares parameter and
+# return types, no `Any` return leakage from concrete types, and no unused
+# `# type: ignore` comments. Add a module here once it is clean under default
+# checks and typed tightly enough for strict checking.
 [[tool.mypy.overrides]]
 module = [
-    # v2.0 final wave (2026-06-12): post-split modules with fresh test
-    # coverage. Each verified clean under the strict flags below before
-    # opt-in; new files in these packages inherit the stricter checks
-    # automatically.
-    "backend.core.rollups._common",
-    "backend.core.rollups.bundle_builder",
-    "backend.core.rollups.session_rollups",
-    "backend.core.rollups.day_bundles",
-    "backend.core.rollups.day_compaction_sql",
-    "backend.core.rollups.partial_hour",
-    "backend.core.rollups.recompute",
     "backend.routers.admin.health",
 ]
 disallow_untyped_defs = true
@@ -408,13 +330,15 @@ ignore = [
 # CLI tools and one-off scripts legitimately print to stdout.
 "scripts/*" = ["T201"]
 "backend/provision/cli.py" = ["T201"]
+"compute/cloud/infra/**" = ["T201"]
+"compute/cloud/tools/**" = ["T201"]
 # Tests can print benchmark timings, debug dumps, etc. — not production code.
 "tests/*" = ["T201"]
 
-# R-9: import-linter contracts.
+# import-linter contracts.
 #
-# The forbidden contracts prevent two specific drift patterns the audit
-# flagged: routers reaching across to other routers (the dependency
+# The forbidden contracts prevent two specific structural drift
+# patterns: routers reaching across to other routers (the dependency
 # direction should always be router → repository → core), and core
 # modules importing router code (which would invert the layering and
 # pull web-framework concerns into the analytics engine).
@@ -434,10 +358,7 @@ name = "Routers are independent of each other"
 type = "independence"
 modules = ["backend.routers.*"]
 ignore_imports = [
-    # backend.cron.jobs.sync's gap-heal detector reuses the admin router's
-    # compute_log_accounting (sync.py `from backend.routers.admin import
-    # compute_log_accounting`). Extracting log accounting out of the router
-    # package is the next refactor; for now, allow that single edge.
+    # DEBT(FLA-DEBT-006): backend.cron.jobs.sync imports compute_log_accounting from backend.routers.admin until extracted out of routers.
     "backend.cron.jobs.sync -> backend.routers.admin",
 ]
 

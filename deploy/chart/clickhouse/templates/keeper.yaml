@@ -76,12 +76,15 @@ spec:
         {{- include "clickhouse.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: keeper
     spec:
+      automountServiceAccountToken: false
       serviceAccountName: {{ include "clickhouse.fullname" . }}
       securityContext:
         fsGroup: 3000
         runAsGroup: 3000
         runAsNonRoot: true
         runAsUser: 3000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
       - name: init-keeper-config
         image: {{ .Values.keeper.image.repository }}:{{ .Values.keeper.image.tag }}
@@ -164,7 +167,8 @@ spec:
           name: {{ include "clickhouse.fullname" . }}-keeper-config
       {{- if not .Values.keeper.persistence.enabled }}
       - name: data
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: {{ .Values.keeper.persistence.size | default "2Gi" }}
       {{- end }}
   {{- if .Values.keeper.persistence.enabled }}
   volumeClaimTemplates:

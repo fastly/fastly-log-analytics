@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="760" viewBox="0 0 1200 760" role="img" aria-labelledby="title description">
+  <title id="title">Fastly Log Analytics ingestion and query paths by edition</title>
+  <desc id="description">Fastly streams raw logs to Object Storage. High-Scale workers publish canonical archives to ClickHouse using PostgreSQL control state. Cloud Compute workers create Parquet windows and summaries that browsers query with JavaScript rollups and DuckDB-WASM.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#081421"/>
+      <stop offset="1" stop-color="#18243a"/>
+    </linearGradient>
+    <linearGradient id="source" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="highScale" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#86efac"/>
+    </linearGradient>
+    <linearGradient id="cloud" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="760" rx="28" fill="url(#background)"/>
+  <text x="600" y="66" fill="#f8fafc" font-family="Inter, Arial, sans-serif" font-size="44" font-weight="700" text-anchor="middle">
+    Ingestion and Query Paths
+  </text>
+  <text x="600" y="102" fill="#a9b5c8" font-family="Inter, Arial, sans-serif" font-size="20" text-anchor="middle">
+    Fastly Object Storage is the durable source. Each edition builds a different serving path.
+  </text>
+
+  <g font-family="Inter, Arial, sans-serif">
+    <rect x="70" y="135" width="220" height="92" rx="18" fill="#11283a" stroke="#38bdf8" stroke-width="2"/>
+    <text x="180" y="173" fill="#f8fafc" font-size="23" font-weight="700" text-anchor="middle">Fastly services</text>
+    <text x="180" y="202" fill="#b9d7e8" font-size="17" text-anchor="middle">Structured log streams</text>
+
+    <path d="M302 181 H440" stroke="url(#source)" stroke-width="7" stroke-linecap="round" filter="url(#glow)"/>
+    <path d="M426 168 L444 181 L426 194" fill="none" stroke="#22d3ee" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="372" y="157" fill="#9fe7f3" font-size="16" text-anchor="middle">raw .zst / .gz objects</text>
+
+    <rect x="456" y="135" width="288" height="92" rx="18" fill="#11283a" stroke="#38bdf8" stroke-width="2"/>
+    <text x="600" y="173" fill="#f8fafc" font-size="23" font-weight="700" text-anchor="middle">Fastly Object Storage</text>
+    <text x="600" y="202" fill="#b9d7e8" font-size="17" text-anchor="middle">Durable raw log source</text>
+
+    <path d="M600 239 V276 H323 V305" fill="none" stroke="#4fd1c5" stroke-width="5" stroke-linecap="round"/>
+    <path d="M600 239 V276 H877 V305" fill="none" stroke="#c084fc" stroke-width="5" stroke-linecap="round"/>
+
+    <rect x="48" y="304" width="536" height="400" rx="24" fill="#101f2c" stroke="#2dd4bf" stroke-width="2"/>
+    <text x="316" y="352" fill="url(#highScale)" font-size="30" font-weight="700" text-anchor="middle">
+      High-Scale
+    </text>
+    <text x="316" y="381" fill="#b7c8d8" font-size="17" text-anchor="middle">
+      Kubernetes or Docker
+    </text>
+
+    <rect x="84" y="419" width="200" height="88" rx="15" fill="#152b34" stroke="#5eead4"/>
+    <text x="184" y="452" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">Python workers</text>
+    <text x="184" y="479" fill="#c7d9de" font-size="15" text-anchor="middle">Decode + fenced claims</text>
+
+    <path d="M294 463 H344" stroke="url(#highScale)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M334 452 L348 463 L334 474" fill="none" stroke="#86efac" stroke-width="4"/>
+
+    <rect x="358" y="419" width="190" height="88" rx="15" fill="#152b34" stroke="#5eead4"/>
+    <text x="453" y="452" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">Archive Parquet</text>
+    <text x="453" y="479" fill="#c7d9de" font-size="15" text-anchor="middle">Canonical copy in FOS</text>
+
+    <path d="M453 519 V552" stroke="url(#highScale)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M442 542 L453 556 L464 542" fill="none" stroke="#86efac" stroke-width="4"/>
+
+    <rect x="84" y="570" width="200" height="88" rx="15" fill="#152b34" stroke="#5eead4"/>
+    <text x="184" y="603" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">PostgreSQL</text>
+    <text x="184" y="630" fill="#c7d9de" font-size="15" text-anchor="middle">Metadata + control plane</text>
+
+    <rect x="358" y="570" width="190" height="88" rx="15" fill="#152b34" stroke="#5eead4"/>
+    <text x="453" y="603" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">ClickHouse</text>
+    <text x="453" y="630" fill="#c7d9de" font-size="15" text-anchor="middle">Visible analytical tables</text>
+
+    <path d="M294 614 H344" stroke="url(#highScale)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M334 603 L348 614 L334 625" fill="none" stroke="#86efac" stroke-width="4"/>
+
+    <text x="316" y="686" fill="#a7f3d0" font-size="17" font-weight="700" text-anchor="middle">
+      Dashboards and SQL queries run server-side
+    </text>
+
+    <rect x="616" y="304" width="536" height="400" rx="24" fill="#191a30" stroke="#c084fc" stroke-width="2"/>
+    <text x="884" y="352" fill="url(#cloud)" font-size="30" font-weight="700" text-anchor="middle">
+      Cloud
+    </text>
+    <text x="884" y="381" fill="#cdc5dd" font-size="17" text-anchor="middle">
+      Fastly Compute
+    </text>
+
+    <rect x="652" y="419" width="200" height="88" rx="15" fill="#28213c" stroke="#d8b4fe"/>
+    <text x="752" y="452" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">Coordinator</text>
+    <text x="752" y="479" fill="#d8cde4" font-size="15" text-anchor="middle">Dispatches shard workers</text>
+
+    <path d="M862 463 H912" stroke="url(#cloud)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M902 452 L916 463 L902 474" fill="none" stroke="#e879f9" stroke-width="4"/>
+
+    <rect x="926" y="419" width="190" height="88" rx="15" fill="#28213c" stroke="#d8b4fe"/>
+    <text x="1021" y="452" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">Compute workers</text>
+    <text x="1021" y="479" fill="#d8cde4" font-size="15" text-anchor="middle">Build Parquet windows</text>
+
+    <path d="M1021 519 V552" stroke="url(#cloud)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M1010 542 L1021 556 L1032 542" fill="none" stroke="#e879f9" stroke-width="4"/>
+
+    <rect x="652" y="570" width="200" height="88" rx="15" fill="#28213c" stroke="#d8b4fe"/>
+    <text x="752" y="603" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">FOS + edge cache</text>
+    <text x="752" y="630" fill="#d8cde4" font-size="15" text-anchor="middle">Windows + summaries</text>
+
+    <rect x="926" y="570" width="190" height="88" rx="15" fill="#28213c" stroke="#d8b4fe"/>
+    <text x="1021" y="603" fill="#f8fafc" font-size="20" font-weight="700" text-anchor="middle">Browser analytics</text>
+    <text x="1021" y="630" fill="#d8cde4" font-size="15" text-anchor="middle">Rollups + DuckDB-WASM</text>
+
+    <path d="M862 614 H912" stroke="url(#cloud)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M902 603 L916 614 L902 625" fill="none" stroke="#e879f9" stroke-width="4"/>
+
+    <text x="884" y="686" fill="#f0c4fc" font-size="17" font-weight="700" text-anchor="middle">
+      Queries run locally with short-lived signed access
+    </text>
+  </g>
+</svg>

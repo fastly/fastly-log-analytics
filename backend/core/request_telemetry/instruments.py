@@ -21,7 +21,6 @@ from opentelemetry.trace.status import Status, StatusCode
 
 logger = logging.getLogger("backend.core.request_telemetry")
 
-# ── OpenTelemetry SDK & RequestTelemetry ─────────────────────────────────────
 
 _SERVICE_NAME = "fastly-log-analytics"
 _TRACER_NAME = "backend.core.request_telemetry"
@@ -203,13 +202,11 @@ def thread_wait_histogram() -> Any:
             if _thread_wait_histogram is None:
                 _thread_wait_histogram = get_meter().create_histogram(
                     name="app.thread_wait_ms",
-                    description="DuckDB connection-pool acquire wait time",
+                    description="Database connection-pool acquire wait time",
                     unit="ms",
                 )
     return _thread_wait_histogram
 
-
-# ── Opt-in JSONL sink for client Web Vitals samples ──────────────────────────
 
 _web_vitals_logger = logging.getLogger("backend.web_vitals")
 LOG_PATH = Path("data") / "system" / "web_vitals.jsonl"
@@ -251,7 +248,7 @@ def _rotate_if_needed() -> None:
     try:
         backup.unlink(missing_ok=True)
         LOG_PATH.replace(backup)
-    except OSError as exc:  # pragma: no cover - defensive
+    except OSError as exc:  # pragma: no cover
         _web_vitals_logger.warning("[web_vitals] log rotation failed: %s", exc)
 
 
@@ -264,5 +261,5 @@ def append_sample(sample: dict[str, Any]) -> None:
             _rotate_if_needed()
             with LOG_PATH.open("a", encoding="utf-8") as fh:
                 fh.write(line)
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:  # pragma: no cover
         _web_vitals_logger.warning("[web_vitals] sample append failed: %s", exc)

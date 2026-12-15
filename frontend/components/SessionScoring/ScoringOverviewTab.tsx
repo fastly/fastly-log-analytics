@@ -5,12 +5,13 @@ import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCa
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import { client } from '@/lib/api'
+import { client, queryKeys } from '@/lib/api'
 import {
   CHART_COLORS,
   denseBarTrace,
   denseTimeGrid,
   lineTrace,
+  normalizeCookieCompliance,
   withSecondaryAxis,
 } from '@/lib/utils'
 import type { components, PlotlyLayout, PlotlyTrace } from '@/types/api'
@@ -125,12 +126,23 @@ export function ComplianceChart({
   sinceHours?: number
 }) {
   const { data, isLoading, isFetching, isError, error } = useScoringQuery(
-    ['scoring-compliance', serviceId, sinceHours],
+    queryKeys.scoring.compliance(serviceId, sinceHours),
     () =>
       client.GET('/api/services/{service_id}/scoring/compliance-breakdown', {
         params: { path: { service_id: serviceId }, query: { since_hours: sinceHours } },
       }),
   )
+  const normalizedRows = React.useMemo(() => {
+    const merged = new Map<string, CompRow>()
+    for (const row of data?.rows ?? []) {
+      const compliance = normalizeCookieCompliance(row.compliance)
+      const key = `${row.hour}|${compliance}`
+      const existing = merged.get(key)
+      if (existing) existing.count += row.count
+      else merged.set(key, { ...row, compliance })
+    }
+    return Array.from(merged.values())
+  }, [data?.rows])
   return (
     <StackedHourlyBarChart<CompRow>
       title={`Cookie compliance — last ${sinceHours}h`}
@@ -140,7 +152,7 @@ export function ComplianceChart({
       isLoading={isLoading}
       isFetching={isFetching}
       error={isError ? (error as AnalyticsCardError) : null}
-      rows={data?.rows ?? []}
+      rows={normalizedRows}
       categoryKey="compliance"
       colors={COMPLIANCE_COLORS}
     />
@@ -164,7 +176,7 @@ export function ScoreDistChart({
   sinceHours?: number
 }) {
   const { data, isLoading, isFetching, isError, error } = useScoringQuery(
-    ['scoring-score-dist', serviceId, sinceHours],
+    queryKeys.scoring.scoreDistribution(serviceId, sinceHours),
     () =>
       client.GET('/api/services/{service_id}/scoring/score-distribution', {
         params: { path: { service_id: serviceId }, query: { since_hours: sinceHours } },
@@ -330,7 +342,7 @@ export function ScorerLatencyChart({
   sinceHours?: number
 }) {
   const hasLatency = ({ data, rows }: { data?: { has_latency?: boolean }; rows: LatencyRow[] }) =>
-    (data?.has_latency ?? false) && rows.some((r) => r.rtt_p95_us != null)
+    (data?.has_latency ?? false) && rows.some((r) => r.rtt_p95_us != null || r.exec_p95_us != null)
 
   return (
     <ScorerSeriesCard
@@ -385,22 +397,5 @@ export function ScorerLatencyChart({
         }
       }}
     />
-  )
-}
-
-export function ScoringOverviewTab({
-  serviceId,
-  sinceHours = 24,
-}: {
-  serviceId: string
-  sinceHours?: number
-}) {
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <ComplianceChart serviceId={serviceId} sinceHours={sinceHours} />
-      <ScoreDistChart serviceId={serviceId} sinceHours={sinceHours} />
-      <ScorerLatencyChart serviceId={serviceId} sinceHours={sinceHours} />
-      <ScorerErrorsChart serviceId={serviceId} sinceHours={sinceHours} />
-    </div>
   )
 }

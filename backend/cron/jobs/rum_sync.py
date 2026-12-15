@@ -3,38 +3,17 @@
 from __future__ import annotations
 
 import logging
-import sys as _sys
 import time
 
 from backend import config as svcconfig
-from backend.core.rum_ingest import ingest_rum_logs
-from backend.cron.jobs._common import _resolve_sync_hook
-from backend.cron.scheduler import cron_run, cron_task
 
 logger = logging.getLogger("backend.scheduler")
 
-_orig_ingest_rum_logs = ingest_rum_logs
-
 
 def _faro_purge_surrogate_key(logging_service_id: str, token: str) -> None:
-    """Fire-and-forget surrogate-key purge on the logging service after a Faro bundle (re)upload.
+    from backend.core.fastly.client import purge_surrogate_key_quietly
 
-    Purges on ``logging_service_id`` — NOT the CDN service fronting FOS for
-    log downloads (F-1 audit finding). ``Surrogate-Key: rum-faro-sdk`` is
-    set only in the RUM fetch-cache snippet, which is deployed to the
-    instrumented *logging* service, never the CDN service — a purge
-    targeting the CDN service can never match anything there. Fire-and-forget:
-    a missing service id/token or a purge failure must never surface — the
-    FOS upload it follows already succeeded.
-    """
-    if not logging_service_id or not token:
-        return
-    try:
-        from backend.core.fastly.client import fastly
-
-        fastly("POST", f"/service/{logging_service_id}/purge/rum-faro-sdk", token=token, expect_empty=True)
-    except Exception:
-        logger.warning("Faro surrogate-key purge failed for %s (non-fatal)", logging_service_id, exc_info=True)
+    purge_surrogate_key_quietly(logging_service_id, token, logger)
 
 
 def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
@@ -57,8 +36,8 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
     one-time — the next tick sees a pinned version and skips straight to the
     normal integrity check, so this never repeats or thrashes).
 
-    That one-time self-heal also calls ``reconcile_vcl_state`` (F-4 audit
-    finding): a service in this state was enabled before ``faro_version``
+    That one-time self-heal also calls ``reconcile_vcl_state``:
+    a service in this state was enabled before ``faro_version``
     existed, so its LIVE VCL was generated with ``faro_version=None`` — the
     ``/js/faro-sdk.js`` route, the SigV4 object-path rewrite, and the
     fetch-cache snippet are all absent from it. Uploading the bundle alone
@@ -69,8 +48,8 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
     those never need to touch VCL.
 
     Each ``download_and_upload_faro`` call below passes
-    ``expected_current_version`` — a compare-and-set guard (F-5 audit
-    finding) against an operator's concurrent ``upgrade_faro_version`` call
+    ``expected_current_version`` — a compare-and-set guard
+    against an operator's concurrent ``upgrade_faro_version`` call
     moving the pin while this (possibly slow, unpkg-round-trip-bearing)
     call is in flight; see that function's docstring.
 
@@ -120,6 +99,9 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
         pinned_version = (rum_cfg if isinstance(rum_cfg, dict) else {}).get("faro_version")
         if not pinned_version:
             # Self-heal: adopt the default rather than leave /js/faro-sdk.js 404ing.
+            import copy
+
+            prev_rum = copy.deepcopy(rum_cfg) if isinstance(rum_cfg, dict) else None
             report(f"RUM enabled with no pinned Faro version; adopting default v{DEFAULT_FARO_VERSION}")
             if not _upload_and_purge(
                 DEFAULT_FARO_VERSION,
@@ -145,12 +127,20 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
             except Exception:
                 logger.warning(
                     "Faro default-version VCL reconcile failed for %s "
-                    "(bundle uploaded to FOS, but /js/faro-sdk.js may still 404 until the next successful reconcile)",
+                    "(bundle uploaded to FOS; restoring Faro pin in config so next tick retries VCL reconcile)",
                     service_id,
                     exc_info=True,
                 )
 
-        # 1. Cheap integrity check — every tick.
+                def _restore_faro_pin(c: dict) -> None:
+                    if prev_rum is None:
+                        c.pop("rum", None)
+                    else:
+                        c["rum"] = copy.deepcopy(prev_rum)
+
+                svcconfig.mutate_config(service_id, _restore_faro_pin)
+                return False
+
         if not faro_bundle_intact(cfg, pinned_version):
             report(f"Faro bundle v{pinned_version} missing/corrupt in FOS, restoring")
             if not _upload_and_purge(
@@ -199,92 +189,3 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
 
 
 _orig_reconcile_faro_bundle = _reconcile_faro_bundle
-
-
-@cron_task("cron_rum_sync", job_name="rum_sync")
-def _run_rum_sync(service_id: str, **kwargs) -> None:
-    """Sync RUM beacon logs from FOS raw/rum/ into local DuckDB tables.
-
-    Calls ingest_rum_logs generator which handles orphan-row safety internally.
-    """
-    # No start-of-tick active-request gate here (mirroring 5a7541fd): a deferred
-    # tick waits a full interval, and dashboard/SSE polling kept it tripped.
-    logger.info(f"RUM sync starting for {service_id}")
-    is_manual = kwargs.get("is_manual", False) or kwargs.get("run_id") is not None
-    pass_max_seconds = 20 if not is_manual else 240
-
-    from backend.core import metadata
-    from backend.cron.scheduler import add_progress
-
-    ingest_fn = _resolve_sync_hook("ingest_rum_logs", ingest_rum_logs, _orig_ingest_rum_logs)
-    reconcile_fn = _resolve_sync_hook("_reconcile_faro_bundle", _reconcile_faro_bundle, _orig_reconcile_faro_bundle)
-
-    had_warning = False
-    with cron_run(
-        service_id,
-        "rum_sync",
-        run_id=kwargs.get("run_id"),
-        include_log_output=False,
-        finalize_running_backstop=True,
-    ) as run:
-        if not run.ok:
-            return
-        run_id = run.run_id
-        try:
-            for event in ingest_fn(service_id, max_seconds=pass_max_seconds, run_id=run_id):
-                kind = event[0]
-                if kind == "started":
-                    add_progress(run_id, {"type": "status", "message": f"RUM sync starting for {service_id}"})
-                    if not reconcile_fn(service_id, run_id):
-                        had_warning = True
-                elif kind == "file_done":
-                    msg = f"{event[1]}: {event[2]} rows"
-                    logger.debug(f"  {msg}")
-                    add_progress(run_id, {"type": "status", "message": msg})
-                elif kind == "error":
-                    err_msg = f"Error in {event[1]}: {event[2]}"
-                    logger.warning(f"  {err_msg}")
-                    add_progress(run_id, {"type": "error", "message": err_msg})
-                elif kind == "cleanup_done":
-                    msg = f"RUM cleanup deleted {event[1]} files, freed {event[2] / (1024 * 1024):.2f} MB"
-                    logger.info(msg)
-                    add_progress(run_id, {"type": "status", "message": msg})
-                elif kind == "done":
-                    total = event[1]
-                    msg = f"RUM sync complete: {total} total rows" + (" (with warnings)" if had_warning else "")
-                    logger.info(msg)
-                    add_progress(run_id, {"type": "status", "message": msg})
-                    if had_warning:
-                        try:
-                            con = metadata.get_con(service_id)
-                            con.execute(
-                                "UPDATE cron_runs SET status = 'warning' "
-                                "WHERE id = ? AND service_id = ? AND status = 'success'",
-                                (run_id, service_id),
-                            )
-                            con.commit()
-                        except Exception:
-                            logger.warning(
-                                "Could not mark RUM cron run as warning",
-                                extra={"service_id": service_id, "run_id": run_id},
-                                exc_info=True,
-                            )
-                    if total > 0:
-                        try:
-                            logger.info(
-                                "⚡ [rum_sync] %s: triggering post-sync RUM commit for %d new rows", service_id, total
-                            )
-                            from backend.cron.jobs import rum_commit as _rc_mod
-
-                            commit_fn = _rc_mod._run_rum_commit
-                            for mod_name in ("backend.cron.jobs.rum_sync", "backend.cron.jobs.sync"):
-                                mod = _sys.modules.get(mod_name)
-                                if mod is not None and "_run_rum_commit" in mod.__dict__:
-                                    commit_fn = mod.__dict__["_run_rum_commit"]
-                                    break
-                            commit_fn(service_id)
-                        except Exception as commit_err:
-                            logger.warning("RUM post-sync commit failed for %s: %s", service_id, commit_err)
-        except Exception as e:
-            logger.error(f"RUM sync failed: {e}", exc_info=True)
-            add_progress(run_id, {"type": "error", "message": f"RUM sync failed: {e}"})

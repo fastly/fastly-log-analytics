@@ -1,6 +1,7 @@
 'use client'
 
 import React from 'react'
+import Link from 'next/link'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -13,10 +14,24 @@ import {
   ShieldOff,
 } from 'lucide-react'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
-import { SSEModal } from '@/components/SSEModal'
+import { ControlledSSEModal, SSEModal } from '@/components/SSEModal'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { useSSE } from '@/hooks/useSSE'
 import { client } from '@/lib/api'
+import { invalidateCloudConfigMetadata } from '@/lib/cloud-engine/metadata-cache'
+import { invalidateLogFieldQueries, queryKeys } from '@/lib/api'
 import { formatLocalDateTime } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { StatusPanelHelp } from './help-content'
@@ -33,14 +48,13 @@ import {
   StepListDescription,
 } from './ScoringVclTab'
 
-export { StorageCalendar, StorageStatus, MetadataStorageCard } from './StoragePanels'
+export { MetadataStorageCard } from './StoragePanels'
 export {
   L2EnforcementCard,
   type L2EnforcementCardProps,
   RocPrCurves,
   type RocPrCurvesProps,
   PerReasonAucCard,
-  ScoringEvaluationPanel,
 } from './ScoringEvaluationPanel'
 export {
   StackedHourlyBarChart,
@@ -52,7 +66,6 @@ export {
   type ScorerSeriesCardProps,
   ScorerErrorsChart,
   ScorerLatencyChart,
-  ScoringOverviewTab,
 } from './ScoringOverviewTab'
 export {
   REDEPLOY_STEPS,
@@ -61,15 +74,11 @@ export {
   StepListDescription,
   CalloutBanner,
   PragmaMissingDialog,
-  ScoringVclTab,
 } from './ScoringVclTab'
-export {
-  ScoringRulesDialog,
-  type ScoringRulesDialogProps,
-} from './ScoringRulesDialog'
 
 export interface StatusPanelProps {
   serviceId: string
+  waitForEvaluation?: boolean
 }
 
 type ScoringEvaluation = components['schemas']['ScoringEvaluationResponse']
@@ -136,37 +145,135 @@ function AucField({ evalData }: { evalData: ScoringEvaluation }) {
   )
 }
 
-export function StatusPanel({ serviceId }: StatusPanelProps) {
+function TeardownScoringButton({
+  serviceId,
+  generation,
+  onComplete,
+}: {
+  serviceId: string
+  generation?: string
+  onComplete: () => void
+}) {
+  const [confirmOpen, setConfirmOpen] = React.useState(false)
+  const [sseOpen, setSseOpen] = React.useState(false)
+  const [confirmSid, setConfirmSid] = React.useState('')
+  const { lines, status, error, start, stop, reset } = useSSE()
+
+  const handleStartTeardown = () => {
+    reset()
+    setConfirmOpen(false)
+    setSseOpen(true)
+    start(`/api/services/${encodeURIComponent(serviceId)}/scoring/teardown`, {
+      confirm_service_id: confirmSid.trim(),
+      ...(generation ? { generation } : {}),
+    })
+  }
+
+  return (
+    <>
+      <Dialog
+        open={confirmOpen}
+        onOpenChange={(next) => {
+          setConfirmOpen(next)
+          if (!next) setConfirmSid('')
+        }}
+      >
+        <DialogTrigger
+          render={
+            <Button variant="destructive" size="sm" data-testid="admin-session-scoring-teardown-btn">
+              Teardown
+            </Button>
+          }
+        />
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Teardown Scorer</DialogTitle>
+            <DialogDescription>
+              Strips scoring VCL snippets and session_scorer backend first, then deletes the Compute
+              scorer, stores, and FOS scoring artifacts.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1 py-2 text-xs">
+            <Label htmlFor="scoring-confirm-sid" className="text-xs">
+              Type <code>{serviceId}</code> to confirm teardown
+            </Label>
+            <Input
+              id="scoring-confirm-sid"
+              value={confirmSid}
+              onChange={(e) => setConfirmSid(e.target.value)}
+              placeholder={serviceId}
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setConfirmOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={handleStartTeardown}
+              disabled={confirmSid.trim() !== serviceId}
+            >
+              Teardown Scorer
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <ControlledSSEModal
+        isSSEModalOpen={sseOpen}
+        setIsSSEModalOpen={(open) => {
+          setSseOpen(open)
+          if (!open) onComplete()
+        }}
+        sseStatus={status}
+        sseTitle="Teardown Scorer"
+        sseError={error}
+        sseDescription="Removing session scoring resources..."
+        lines={lines}
+        stop={stop}
+      />
+    </>
+  )
+}
+
+export function StatusPanel({ serviceId, waitForEvaluation = false }: StatusPanelProps) {
   const queryClient = useQueryClient()
   const { data, isLoading, isFetching, error, refetch } = useScoringQuery(
-    ['scoring-status', serviceId],
+    queryKeys.scoring.status(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/status', {
         params: { path: { service_id: serviceId } },
       }),
   )
 
-  const enabled = !!data?.enabled
-  const pragmasMissing = !enabled && data?.preflight_pragmas_ready === false
+  const isAttached = data?.capture === 'attached'
+  const scoringFieldsEnabled = data?.scoring_fields_enabled === true
+  const enabled = isAttached ? scoringFieldsEnabled : !!data?.enabled
+  const pragmasMissing = !isAttached && !enabled && data?.preflight_pragmas_ready === false
   const [pragmaModalOpen, setPragmaModalOpen] = React.useState(false)
   if (data?.preflight_pragmas_ready === true && pragmaModalOpen) setPragmaModalOpen(false)
 
   const refreshScoring = React.useCallback(() => {
+    invalidateCloudConfigMetadata()
+    invalidateLogFieldQueries(queryClient, serviceId)
+    void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap() })
+    void queryClient.invalidateQueries({ queryKey: queryKeys.services() })
     refetch()
     invalidateServiceScoringQueries(queryClient, serviceId)
   }, [queryClient, refetch, serviceId])
 
   const { data: evalData } = useScoringQuery(
-    ['scoring-evaluation', serviceId],
+    queryKeys.scoring.evaluation(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/evaluation', {
         params: { path: { service_id: serviceId } },
       }),
-    { enabled, staleTime: 30_000 },
+    { enabled: enabled && !waitForEvaluation, staleTime: 30_000 },
   )
 
   const extLinkCls =
     'text-muted-foreground hover:text-foreground opacity-50 hover:opacity-100 transition-opacity'
+  const cloudGeneration = (data as { generation?: string } | undefined)?.generation
 
   return (
     <div data-testid="admin-session-scoring-status-card">
@@ -182,7 +289,18 @@ export function StatusPanel({ serviceId }: StatusPanelProps) {
         helpTitle="About Session Scoring"
         className="min-h-[236px]"
         headerAction={
-          enabled ? (
+          isAttached ? (
+            <Link
+              href={`/admin?service=${encodeURIComponent(serviceId)}`}
+              className={buttonVariants({
+                variant: scoringFieldsEnabled ? 'outline' : 'default',
+                size: 'sm',
+              })}
+              data-testid="admin-session-scoring-configure-fields-btn"
+            >
+              Configure Log Fields
+            </Link>
+          ) : enabled ? (
             <div className="flex items-center gap-2">
               <SSEModal
                 title="Redeploy Scorer"
@@ -229,6 +347,13 @@ export function StatusPanel({ serviceId }: StatusPanelProps) {
                   </Button>
                 }
               />
+              {cloudGeneration && (
+                <TeardownScoringButton
+                  serviceId={serviceId}
+                  generation={cloudGeneration}
+                  onComplete={refreshScoring}
+                />
+              )}
             </div>
           ) : pragmasMissing ? (
             <>
@@ -301,7 +426,21 @@ export function StatusPanel({ serviceId }: StatusPanelProps) {
         <div className="space-y-3 text-sm">
           <div className="flex items-center gap-2" data-testid="admin-session-scoring-status-line">
             <span className="text-muted-foreground">Status:</span>
-            {enabled ? (
+            {isAttached ? (
+              scoringFieldsEnabled ? (
+                <Badge
+                  variant="default"
+                  className="bg-emerald-600"
+                  data-testid="admin-session-scoring-status-badge"
+                >
+                  Enabled (Attached)
+                </Badge>
+              ) : (
+                <Badge variant="secondary" data-testid="admin-session-scoring-status-badge">
+                  Log Fields Off (Attached)
+                </Badge>
+              )
+            ) : enabled ? (
               <Badge
                 variant="default"
                 className="bg-emerald-600"
@@ -316,7 +455,28 @@ export function StatusPanel({ serviceId }: StatusPanelProps) {
             )}
           </div>
 
-          {enabled && (
+          {isAttached && !isLoading && (
+            scoringFieldsEnabled ? (
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">
+                  This service is running in <strong>Attached</strong> capture mode. The{' '}
+                  <code>edge_score*</code> log fields are enabled so Cloud ingests scored
+                  requests, while the primary install manages the edge scorer Compute service and
+                  VCL.
+                </p>
+                {evalData && <AucField evalData={evalData} />}
+              </div>
+            ) : (
+              <CalloutBanner testId="admin-session-scoring-attached-fields-warning">
+                <span className="font-semibold">Attached mode: scoring log fields are off.</span>{' '}
+                Cloud does not provision or modify the primary install&apos;s edge scorer Compute
+                service or VCL. To view scored requests here, enable the <code>edge_score*</code>{' '}
+                custom log fields in Service Settings and reconcile Cloud logging.
+              </CalloutBanner>
+            )
+          )}
+
+          {!isAttached && enabled && (
             <>
               {data?.scorer_drift && (
                 <CalloutBanner>
@@ -422,7 +582,7 @@ export function StatusPanel({ serviceId }: StatusPanelProps) {
             </>
           )}
 
-          {!enabled && !isLoading && (
+          {!isAttached && !enabled && !isLoading && (
             <>
               {pragmasMissing && (
                 <CalloutBanner testId="admin-session-scoring-pragma-warning">

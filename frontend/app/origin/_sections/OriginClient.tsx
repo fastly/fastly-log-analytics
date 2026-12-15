@@ -11,6 +11,7 @@ import {
   INTERVAL_SECONDS,
   statusHex,
   useTimeseriesToTraces,
+  type RangeWire,
   type RangeWireArgs,
 } from '@/lib/utils'
 import {
@@ -19,7 +20,12 @@ import {
   useReportPageState,
 } from '@/hooks/useReportPageState'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
+import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { ORIGIN_SSR_SECTIONS } from '@/lib/ssr/sections'
+import { hasFilterValues, originRollupSections } from '@/lib/cloud-engine/rollup-sections'
 import {
   Aggregates,
   ApproxBadge,
@@ -38,18 +44,16 @@ import {
 import {
   ORIGIN_METRICS,
   ORIGIN_PERCENTILES,
-  Timeseries,
   type OriginMetric,
   type OriginPercentile,
-  type TimeseriesProps,
-} from './Timeseries'
+} from './originMetrics'
+import { Timeseries, type TimeseriesProps } from './Timeseries'
 import { LatencyHeatmap, type LatencyHeatmapProps } from './LatencyHeatmap'
 
 export {
   Aggregates,
   ApproxBadge,
   Timeseries,
-  LatencyHeatmap,
   type OriginAggregates,
   type OriginSummary,
   type OriginTimeseries,
@@ -67,15 +71,16 @@ export {
   type LatencyHeatmapProps,
 }
 
-// Must stay in lockstep with ORIGIN_SSR_SECTIONS in lib/ssr/origin.ts
-const ORIGIN_SECTIONS: NonNullable<components['schemas']['OriginAggregatesRequest']['sections']> = [
-  'summary', 'timeseries', 'slow_urls', 'status_codes', 'path_breakdown', 'pop_latency', 'ip_health',
-]
+type OriginSection = NonNullable<components['schemas']['OriginAggregatesRequest']['sections']>[number]
+
+const ORIGIN_SECTIONS: OriginSection[] = [...ORIGIN_SSR_SECTIONS]
 
 type OriginReportContentProps = ReportLayoutRenderProps &
   Pick<RangeWireArgs, 'relativeRange' | 'isAutoRange' | 'anchor'>
 
-const INTERVAL_MAP: Record<string, number> = { '1 second': 1 / 60, '1 minute': 1, '1 hour': 60, '1 day': 1440 }
+const INTERVAL_MAP: Record<string, number> = Object.fromEntries(
+  Object.entries(INTERVAL_SECONDS).map(([interval, seconds]) => [interval, seconds / 60]),
+)
 const TREND_MAP: Record<string, number> = { '1m': 60, '5m': 300, '1h': 3600, '1d': 86400 }
 
 function OriginReportContent({
@@ -88,43 +93,142 @@ function OriginReportContent({
   const [urlVisibility, setUrlVisibility, onUrlVisChange] = useColumnVisibility()
   const [popVisibility, setPopVisibility, onPopVisChange] = useColumnVisibility()
   const [ipVisibility, setIpVisibility, onIpVisChange] = useColumnVisibility()
-  const bucketMinutes = INTERVAL_MAP[config.effectiveInterval] || 5
+  const cloudMode = isCloudMode()
+  const rawBucketMinutes = INTERVAL_MAP[config.effectiveInterval] || 5
+  const bucketMinutes = cloudMode ? rawBucketMinutes : Math.max(1, rawBucketMinutes)
+  const unfilteredCloud = cloudMode && !hasFilterValues(filterPayload)
+  const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
+
+  const bundleScopeKey = React.useMemo(
+    () => JSON.stringify([activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload]),
+    [activeServiceId, relativeRange, isAutoRange, startTime, endTime, filterPayload],
+  )
+  const [initialTs, setInitialTs] = React.useState(() => ({
+    scopeKey: bundleScopeKey,
+    bucketMinutes,
+    metric: originMetric,
+    percentile: originPercentile,
+  }))
+  if (initialTs.scopeKey !== bundleScopeKey) {
+    setInitialTs({
+      scopeKey: bundleScopeKey,
+      bucketMinutes,
+      metric: originMetric,
+      percentile: originPercentile,
+    })
+  }
+  const tsParamsChanged =
+    bucketMinutes !== initialTs.bucketMinutes ||
+    originMetric !== initialTs.metric ||
+    originPercentile !== initialTs.percentile
+
+  // Cloud answers these sections from summaries only when unfiltered; read them apart so they paint
+  // without waiting on the raw scan the remaining sections need.
+  const rollupSections: OriginSection[] = unfilteredCloud
+    ? originRollupSections({ metric: initialTs.metric, bucketMinutes: initialTs.bucketMinutes, splitByLeg: false })
+    : []
+  const rawSections = ORIGIN_SECTIONS.filter((section) => !rollupSections.includes(section))
+
+  const postOrigin = (
+    sections: OriginSection[],
+    rangeBody: RangeWire['rangeBody'],
+    signal: AbortSignal | undefined,
+    tsOpts: { bucketMinutes: number; metric: OriginMetric; percentile: OriginPercentile } = {
+      bucketMinutes: initialTs.bucketMinutes,
+      metric: initialTs.metric,
+      percentile: initialTs.percentile,
+    },
+  ) =>
+    unwrapClient(
+      client.POST('/api/origin/aggregates', {
+        signal,
+        body: {
+          filters: filterPayload,
+          bucket_minutes: tsOpts.bucketMinutes,
+          split_by_leg: false,
+          timeseries_metric: tsOpts.metric,
+          timeseries_percentile: tsOpts.percentile,
+          slow_urls_limit: 20,
+          slow_urls_min_requests: 50,
+          pop_latency_limit: 30,
+          ip_health_limit: 30,
+          sections,
+          ...rangeBody,
+        },
+      }),
+      'Failed to load origin aggregates',
+    )
 
   const bundle = useAnalyticsReportQuery<OriginAggregates | undefined>({
     namespace: ['origin', 'aggregates'],
     serviceId: activeServiceId,
     filterPayload,
-    range: { relativeRange, isAutoRange, startTime, endTime, anchor },
-    keyParts: [bucketMinutes, originMetric, originPercentile, ORIGIN_SECTIONS],
-    queryFn: async ({ rangeBody, signal }) =>
-      unwrapClient(
-        client.POST('/api/origin/aggregates', {
-          signal,
-          body: {
-            filters: filterPayload,
-            bucket_minutes: bucketMinutes,
-            split_by_leg: false,
-            timeseries_metric: originMetric,
-            timeseries_percentile: originPercentile,
-            slow_urls_limit: 20,
-            slow_urls_min_requests: 50,
-            pop_latency_limit: 30,
-            ip_health_limit: 30,
-            sections: ORIGIN_SECTIONS,
-            ...rangeBody,
-          },
-        }),
-        'Failed to load origin aggregates',
-      ),
+    range,
+    keyParts: [initialTs.bucketMinutes, initialTs.metric, initialTs.percentile, rawSections],
+    queryOptions: { enabled: rawSections.length > 0 },
+    queryFn: ({ rangeBody, signal }) => postOrigin(rawSections, rangeBody, signal),
   })
 
-  const { isLoading, isFetching, error } = bundle
-  const summary = React.useMemo(() => ({ data: bundle.data?.summary, isLoading, isFetching, error }), [bundle.data?.summary, isLoading, isFetching, error])
-  const originTs = React.useMemo(() => ({ data: bundle.data?.timeseries, isLoading, isFetching, error }), [bundle.data?.timeseries, isLoading, isFetching, error])
-  const slowUrls = React.useMemo(() => ({ data: bundle.data?.slow_urls, isLoading, isFetching, error }), [bundle.data?.slow_urls, isLoading, isFetching, error])
-  const statusCodes = React.useMemo(() => ({ data: bundle.data?.status_codes, isLoading, isFetching, error }), [bundle.data?.status_codes, isLoading, isFetching, error])
-  const popLatency = React.useMemo(() => ({ data: bundle.data?.pop_latency, isLoading, isFetching, error }), [bundle.data?.pop_latency, isLoading, isFetching, error])
-  const ipHealth = React.useMemo(() => ({ data: bundle.data?.ip_health, isLoading, isFetching, error }), [bundle.data?.ip_health, isLoading, isFetching, error])
+  const rollupHasSeries = rollupSections.includes('timeseries')
+  const rollupQuery = useAnalyticsReportQuery<OriginAggregates | undefined>({
+    namespace: ['origin', 'aggregates', 'rollup'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: rollupHasSeries
+      ? [initialTs.bucketMinutes, initialTs.metric, initialTs.percentile, rollupSections]
+      : [rollupSections],
+    queryOptions: { enabled: rollupSections.length > 0 },
+    queryFn: ({ rangeBody, signal }) => postOrigin(rollupSections, rangeBody, signal),
+  })
+
+  const tsOverrideQuery = useAnalyticsReportQuery<OriginAggregates | undefined>({
+    namespace: ['origin', 'aggregates', 'timeseries'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketMinutes, originMetric, originPercentile],
+    queryOptions: { enabled: tsParamsChanged },
+    queryFn: ({ rangeBody, signal }) =>
+      postOrigin(['timeseries'], rangeBody, signal, {
+        bucketMinutes,
+        metric: originMetric,
+        percentile: originPercentile,
+      }),
+  })
+  const rollup = rollupSections.length > 0 ? readRollupMeta(rollupQuery.data) : undefined
+
+  const sourceOf = (section: OriginSection) => (rollupSections.includes(section) ? rollupQuery : bundle)
+  const summarySource = sourceOf('summary')
+  const summary = React.useMemo(
+    () => ({ data: summarySource.data?.summary, isLoading: summarySource.isLoading, isFetching: summarySource.isFetching, error: summarySource.error }),
+    [summarySource.data?.summary, summarySource.isLoading, summarySource.isFetching, summarySource.error],
+  )
+  const tsSource = tsParamsChanged ? tsOverrideQuery : sourceOf('timeseries')
+  const originTs = React.useMemo(
+    () => ({ data: tsSource.data?.timeseries, isLoading: tsSource.isLoading, isFetching: tsSource.isFetching, error: tsSource.error }),
+    [tsSource.data?.timeseries, tsSource.isLoading, tsSource.isFetching, tsSource.error],
+  )
+  const slowSource = sourceOf('slow_urls')
+  const slowUrls = React.useMemo(
+    () => ({ data: slowSource.data?.slow_urls, isLoading: slowSource.isLoading, isFetching: slowSource.isFetching, error: slowSource.error }),
+    [slowSource.data?.slow_urls, slowSource.isLoading, slowSource.isFetching, slowSource.error],
+  )
+  const statusSource = sourceOf('status_codes')
+  const statusCodes = React.useMemo(
+    () => ({ data: statusSource.data?.status_codes, isLoading: statusSource.isLoading, isFetching: statusSource.isFetching, error: statusSource.error }),
+    [statusSource.data?.status_codes, statusSource.isLoading, statusSource.isFetching, statusSource.error],
+  )
+  const popSource = sourceOf('pop_latency')
+  const popLatency = React.useMemo(
+    () => ({ data: popSource.data?.pop_latency, isLoading: popSource.isLoading, isFetching: popSource.isFetching, error: popSource.error }),
+    [popSource.data?.pop_latency, popSource.isLoading, popSource.isFetching, popSource.error],
+  )
+  const ipSource = sourceOf('ip_health')
+  const ipHealth = React.useMemo(
+    () => ({ data: ipSource.data?.ip_health, isLoading: ipSource.isLoading, isFetching: ipSource.isFetching, error: ipSource.error }),
+    [ipSource.data?.ip_health, ipSource.isLoading, ipSource.isFetching, ipSource.error],
+  )
 
   const baseOriginTraces = useTimeseriesToTraces(
     originTs.data?.series,
@@ -137,7 +241,7 @@ function OriginReportContent({
     const traces: PlotlyTrace[] = baseOriginTraces.map((t) => ({ ...t, mode: 'lines+markers', marker: { size: 4, color: t.line?.color } }))
     if (trend !== 'off' && originSeries?.length) {
       const xValues = originSeries.map((d) => formatDate(d.time, timezone, 'yyyy-MM-dd HH:mm:ss'))
-      const yValues = originSeries.map((d) => Number(d.value) || 0)
+      const yValues = originSeries.map((d) => (d.value != null && Number.isFinite(Number(d.value)) ? Number(d.value) : null))
       const n = yValues.length
       const windowSize =
         trend === 'auto'
@@ -179,24 +283,25 @@ function OriginReportContent({
     }]
   }, [statusRows])
 
-  if (summary.data?.has_data === false) {
+  if (summary.data?.has_data === false && ![originTs, slowUrls, statusCodes, popLatency, ipHealth]
+    .some(section => section.isLoading || section.data?.has_data || section.error)) {
     return (
-      <div className="flex flex-col items-center justify-center py-24 text-center">
-        <div className="bg-muted h-16 w-16 rounded-full flex items-center justify-center mb-4">
-          <Server className="h-8 w-8 text-muted-foreground" />
+      <div data-testid="origin-report-shell" className="min-h-[960px] flex flex-col items-center justify-center py-8 text-center">
+        <div className="bg-muted h-10 w-10 rounded-full flex items-center justify-center mb-2">
+          <Server className="h-5 w-5 text-muted-foreground" />
         </div>
-        {isFieldActive('ottfb') ? (
+        {areCatalogRequirementsMet('origin_overview', isFieldActive) ? (
           <>
-            <h3 className="text-lg font-bold">No Origin Metrics Yet</h3>
-            <p className="text-muted-foreground max-w-md mt-2">
-              No origin/shield requests in this time range. Origin metrics only populate on cache MISS/PASS.
+            <h3 className="text-xs font-semibold">No Origin Metrics Yet</h3>
+            <p className="text-xs text-muted-foreground max-w-md mt-1">
+              No origin measurements are available for the full range. Check field coverage and MISS/PASS traffic.
             </p>
           </>
         ) : (
           <>
-            <h3 className="text-lg font-bold">No Origin Metrics Found</h3>
-            <p className="text-muted-foreground max-w-md mt-2">
-              Origin metrics require Group L (Origin Metrics) to be enabled in your log settings.
+            <h3 className="text-xs font-semibold">No Origin Metrics Found</h3>
+            <p className="text-xs text-muted-foreground max-w-md mt-1">
+              {GENERATED_WIDGET_PREREQS.origin_overview.prereq_message}{' '}
               If recently enabled, it may take a few minutes for data to appear.
             </p>
           </>
@@ -206,8 +311,11 @@ function OriginReportContent({
   }
 
   return (
-    <>
-      <Aggregates summary={summary} />
+    <div data-testid="origin-report-shell" className="min-h-[960px]">
+      <RollupDataThroughSlot reserve={rollupSections.length > 0} meta={rollup} className="mb-4" />
+      <div data-testid="origin-aggregates-slot" className="min-h-[338px]">
+        {summary.data?.has_data !== false && <Aggregates summary={summary} />}
+      </div>
       <Timeseries
         originTs={originTs}
         originTsChartData={originTsChartData}
@@ -229,6 +337,7 @@ function OriginReportContent({
         slowUrls={slowUrls}
         popLatency={popLatency}
         ipHealth={ipHealth}
+        ipRollup={rollup}
         summary={summary}
         urlVisibility={urlVisibility}
         setUrlVisibility={setUrlVisibility}
@@ -240,7 +349,7 @@ function OriginReportContent({
         setIpVisibility={setIpVisibility}
         onIpVisChange={onIpVisChange}
       />
-    </>
+    </div>
   )
 }
 
@@ -254,6 +363,7 @@ export default function OriginClient({
       description="Real-time backend health, fetch timing, and error analysis."
       icon={Server}
       defaultInterval="1 minute"
+      syncMetricFromUrl={false}
     >
       {(props) => (
         <OriginReportContent

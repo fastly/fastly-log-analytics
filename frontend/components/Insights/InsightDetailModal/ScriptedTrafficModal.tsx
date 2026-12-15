@@ -20,7 +20,6 @@ export interface ScriptedTrafficModalProps {
   data: ScriptedTrafficData | null
 }
 
-// Inter-arrival gap: keep sub-90s readable in seconds, humanize longer cadences.
 function formatInterval(sec: number | null): string {
   if (sec == null) return '—'
   if (sec < 90) return `${formatCount(sec, { maximumFractionDigits: 1 })}s`
@@ -50,7 +49,6 @@ export function ScriptedTrafficModal({ isOpen, onOpenChange, data }: ScriptedTra
         </DialogHeader>
 
         <div className="flex-1 min-h-0 flex flex-col gap-6 py-4 overflow-y-auto">
-          {/* Plain-language verdict assembled from the evidence below. */}
           <div className="p-4 rounded-lg bg-muted/30 border border-border">
             <p className="text-sm leading-relaxed">
               <span className="font-semibold">{data.label}</span> made{' '}
@@ -66,7 +64,6 @@ export function ScriptedTrafficModal({ isOpen, onOpenChange, data }: ScriptedTra
             </p>
           </div>
 
-          {/* Measured signals. */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <InsightStatCard
               icon={<Gauge className="h-3 w-3" />}
@@ -116,7 +113,6 @@ export function ScriptedTrafficModal({ isOpen, onOpenChange, data }: ScriptedTra
             />
           </div>
 
-          {/* Why each signal matters — keep the score from being a black box. */}
           <div className="rounded-lg bg-muted/10 border border-border p-4">
             <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-1.5">
               <ScanSearch className="h-3.5 w-3.5" /> How we read the evidence

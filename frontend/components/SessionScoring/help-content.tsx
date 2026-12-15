@@ -432,3 +432,51 @@ export const AuditLogHelp = () => (
     ]}
   />
 )
+
+export const L2EnforcementHelp = () => (
+  <HelpList
+    intro="Controls whether long-term behavioral L2 scoring contributes to edge request enforcement alongside instant L1 rules."
+    items={[
+      [
+        ShieldAlert,
+        'text-amber-500',
+        <>
+          <strong>Warm-up Guardrail:</strong> L2 requires sufficient observation days before opting into blocking so
+          legitimate recurring workflows are learned first.
+        </>,
+      ],
+      [
+        Gauge,
+        'text-primary',
+        <>
+          <strong>Gradual Ramp:</strong> Once enabled, L2 weight fades in linearly over the configured ramp period to
+          avoid sudden false-positive blocks.
+        </>,
+      ],
+    ]}
+  />
+)
+
+export const ExcludeRegexHelp = () => (
+  <HelpList
+    intro="RE2 regular expression matching request paths that should bypass the Compute session scorer at the Fastly edge."
+    items={[
+      [
+        CheckCircle,
+        'text-emerald-500',
+        <>
+          <strong>Why Exclude URLs:</strong> Static assets, health checks, and public webhooks rarely need behavioral
+          scoring and excluding them cuts Compute worker calls and latency.
+        </>,
+      ],
+      [
+        AlertTriangle,
+        'text-amber-500',
+        <>
+          <strong>Validation:</strong> Patterns are linted against Fastly RE2 constraints (no quotes or control bytes,
+          2 KB limit) before publishing to edge ConfigStore.
+        </>,
+      ],
+    ]}
+  />
+)

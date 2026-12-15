@@ -7,11 +7,10 @@ import threading
 import time
 from typing import Any
 
-import boto3
-from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from backend.core.fastly.client import fastly, is_mock_mode, region_endpoint  # noqa: E402
+from backend.core.fastly.client import fastly, is_fastly_auth_error, is_mock_mode  # noqa: E402
+from backend.core.fos_client import build_direct_fos_s3_client
 from backend.provision.cli import BOLD, _c, info, ok, warn  # noqa: E402
 
 _PROVISION_CLASS_A: set[str] = {
@@ -90,7 +89,6 @@ class _ProvisioningTracker:
             )
 
     def flush(self) -> int:
-        """Persist accumulated calls. Returns rows written."""
         with self._lock:
             if not self._calls:
                 return 0
@@ -104,10 +102,13 @@ class _ProvisioningTracker:
         except Exception:
             return 0
 
+    def close(self) -> None:
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
 
 class _ProvisioningPaginator:
-    """Page iterator that records each underlying list_objects_v2 call."""
-
     def __init__(self, paginator, operation_name: str, tracker: _ProvisioningTracker):
         self._paginator = paginator
         self._operation_name = operation_name
@@ -169,65 +170,95 @@ def _get_fos_s3_client(
     if is_mock_mode():
         client: Any = _MockS3ClientForProvisioning()
     else:
-        endpoint = region_endpoint(region)
-        boto_config = Config(
-            signature_version="s3v4", s3={"addressing_style": "path"}, retries={"max_attempts": 5, "mode": "standard"}
-        )
-        client = boto3.client(
-            "s3",
-            endpoint_url=f"https://{endpoint}",
-            aws_access_key_id=access_key,
-            aws_secret_access_key=secret_key,
-            region_name=region,
-            config=boto_config,
-        )
+        client = build_direct_fos_s3_client(access_key=access_key, secret_key=secret_key, region=region)
     if service_id:
         return _ProvisioningTracker(client, service_id, bucket_name, context or f"provision:{bucket_name}")
     return client
 
 
 def ensure_fos_bucket(
-    name: str, region: str, access_key: str, secret_key: str, status_cb=None, *, service_id: str | None = None
+    name: str,
+    region: str,
+    access_key: str,
+    secret_key: str,
+    status_cb=None,
+    *,
+    service_id: str | None = None,
+    on_created=None,
+    system_generated: bool = True,
+    on_name_selected=None,
+    max_attempts: int | None = None,
 ) -> bool:
     """Create the bucket via Boto3 (S3 API). Returns True on success."""
-    s3 = _get_fos_s3_client(
-        access_key, secret_key, region, service_id=service_id, bucket_name=name, context=f"provision:{name}"
+    from backend.provision.opaque_names import (
+        MAX_COLLISION_ATTEMPTS,
+        generate_opaque_bucket_name,
+        is_bucket_collision_error,
     )
-    try:
+
+    attempts = (max_attempts or MAX_COLLISION_ATTEMPTS) if system_generated else 1
+    candidate = name
+    for attempt in range(1, attempts + 1):
+        if on_name_selected:
+            on_name_selected(candidate)
+        s3 = _get_fos_s3_client(
+            access_key,
+            secret_key,
+            region,
+            service_id=service_id,
+            bucket_name=candidate,
+            context=f"provision:{candidate}",
+        )
         try:
-            s3.head_bucket(Bucket=name)
-            ok(f"FOS bucket already exists: {_c(BOLD, name)}")
+            try:
+                s3.head_bucket(Bucket=candidate)
+                if system_generated and attempt < attempts:
+                    warn(f"FOS bucket '{candidate}' already exists (attempt {attempt}/{attempts}); retrying…")
+                    candidate = generate_opaque_bucket_name()
+                    continue
+                raise RuntimeError(f"Bucket {_c(BOLD, candidate)} already exists and cannot be adopted")
+            except ClientError as exc:
+                error_code = exc.response.get("Error", {}).get("Code", "")
+                if error_code == "404":
+                    pass
+                elif error_code in ("403", "Forbidden", "AccessDenied"):
+                    if system_generated and attempt < attempts:
+                        warn(f"FOS bucket '{candidate}' is unavailable (attempt {attempt}/{attempts}); retrying…")
+                        candidate = generate_opaque_bucket_name()
+                        continue
+                    raise RuntimeError(
+                        f"Bucket {_c(BOLD, candidate)} exists but access denied. "
+                        f"Verify FOS credentials have permission to HeadBucket: {exc}"
+                    )
+                else:
+                    raise RuntimeError(f"Could not check FOS bucket status: {exc}")
+            info(f"Creating FOS bucket {_c(BOLD, candidate)} in {_c(BOLD, region)}…")
             if status_cb:
-                status_cb(f"✅ Bucket '{name}' already exists.")
-            return True
-        except ClientError as exc:
-            error_code = exc.response.get("Error", {}).get("Code", "")
-            if error_code == "404":
-                pass
-            elif error_code in ("403", "Forbidden", "AccessDenied"):
-                raise RuntimeError(
-                    f"Bucket {_c(BOLD, name)} exists but access denied. "
-                    f"Verify FOS credentials have permission to HeadBucket: {exc}"
-                )
-            else:
-                raise RuntimeError(f"Could not check FOS bucket status: {exc}")
-        info(f"Creating FOS bucket {_c(BOLD, name)} in {_c(BOLD, region)}…")
-        if status_cb:
-            status_cb(f"⏳ Creating bucket '{name}' in {region}...")
-        try:
-            if region == "us-east-1":
-                s3.create_bucket(Bucket=name)
-            else:
-                s3.create_bucket(Bucket=name, CreateBucketConfiguration={"LocationConstraint": region})
-            ok("FOS bucket created")
-            if status_cb:
-                status_cb("✅ Bucket created.")
-            return True
-        except ClientError as exc:
-            raise RuntimeError(f"Could not create FOS bucket via S3 API: {exc}")
-    finally:
-        if isinstance(s3, _ProvisioningTracker):
-            s3.flush()
+                status_cb(f"⏳ Creating bucket '{candidate}' in {region}...")
+            try:
+                if region == "us-east-1":
+                    s3.create_bucket(Bucket=candidate)
+                else:
+                    s3.create_bucket(Bucket=candidate, CreateBucketConfiguration={"LocationConstraint": region})
+                ok("FOS bucket created")
+                if on_created:
+                    on_created()
+                if status_cb:
+                    status_cb("✅ Bucket created.")
+                return True
+            except ClientError as exc:
+                if system_generated and attempt < attempts and is_bucket_collision_error(exc):
+                    warn(f"FOS bucket '{candidate}' collision on create (attempt {attempt}/{attempts}); retrying…")
+                    candidate = generate_opaque_bucket_name()
+                    continue
+                raise RuntimeError(f"Could not create FOS bucket via S3 API: {exc}")
+        finally:
+            if isinstance(s3, _ProvisioningTracker):
+                s3.flush()
+            close_fn = getattr(s3, "close", None)
+            if callable(close_fn):
+                close_fn()
+    raise RuntimeError(f"Could not allocate an available FOS bucket name after {attempts} attempts.")
 
 
 def delete_fos_bucket(
@@ -335,15 +366,38 @@ def delete_fos_bucket(
     finally:
         if isinstance(s3, _ProvisioningTracker):
             s3.flush()
+        close_fn = getattr(s3, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+class FastlyTokenPermissionError(RuntimeError):
+    """The Fastly API refused the token (HTTP 401/403), so the answer is unknown."""
+
+    def __init__(self, message: str, *, status: str) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def product_enabled(token: str, product_id: str) -> bool:
-    """Return True if the Fastly account behind ``token`` has ``product_id`` enabled."""
+    """Return True if the Fastly account behind ``token`` has ``product_id`` enabled.
+
+    Fastly answers 404 for a product that is not enabled. A 401/403 means the token cannot
+    ask, which raises ``FastlyTokenPermissionError``; any other failure is treated as enabled
+    so the later product call reports the real error.
+    """
     try:
-        fastly("GET", f"/enabled-products/v1/{product_id}", token=token)
-        return True
+        body = fastly("GET", f"/enabled-products/v1/{product_id}", token=token)
     except RuntimeError as exc:
-        return "HTTP 4" not in str(exc)
+        message = str(exc)
+        if is_fastly_auth_error(exc):
+            status = "401" if message.startswith("HTTP 401 ") else "403"
+            raise FastlyTokenPermissionError(
+                f"Fastly refused this API token (HTTP {status}) when checking whether {product_id} is enabled.",
+                status=status,
+            ) from exc
+        return not message.startswith("HTTP 404 ")
+    return not (isinstance(body, dict) and body.get("enabled") is False)
 
 
 def object_storage_enabled(token: str) -> bool:
@@ -416,35 +470,38 @@ def delete_fos_access_key(key_id: str, token: str, status_cb=None):
 
 
 def delete_fos_tokens_for_service(service_id: str, token: str, status_cb=None):
-    """List all FOS access keys and delete ones matching this service's patterns."""
-    try:
-        resp = fastly("GET", "/resources/object-storage/access-keys", token=token)
-        keys = resp.get("data", [])
-        patterns = [
-            f"fos-log-analysis-{service_id}",
-            f"fos-log-analysis-temp-admin-{service_id}",
-            f"temp-teardown-{service_id}",
-        ]
-        deleted_count = 0
-        for key in keys:
-            desc = key.get("description", "")
-            if any(desc.startswith(p) for p in patterns):
-                try:
-                    key_id = key.get("access_key")
-                    fastly("DELETE", f"/resources/object-storage/access-keys/{key_id}", token=token, expect_empty=True)
-                    info(f"Deleted FOS key: {desc}")
-                    deleted_count += 1
-                except RuntimeError as exc:
-                    if "404" not in str(exc):
-                        warn(f"Failed to delete FOS key {desc}: {exc}")
-        if deleted_count > 0:
-            ok(f"Deleted {deleted_count} FOS access key(s)")
-        if status_cb:
-            status_cb(f"✅ Deleted {deleted_count} FOS access key(s).")
-    except RuntimeError as exc:
-        warn(f"Failed to list FOS keys: {exc}")
-        if status_cb:
-            status_cb(f"⚠️ Could not clean up FOS keys: {exc}")
+    """List all FOS access keys and delete ones matching this service's patterns.
+
+    A key that is already gone (404) counts as deleted; any other failure raises after every
+    matching key has been tried.
+    """
+    resp = fastly("GET", "/resources/object-storage/access-keys", token=token)
+    keys = resp.get("data", [])
+    patterns = [
+        f"fos-log-analysis-{service_id}",
+        f"fos-log-analysis-temp-admin-{service_id}",
+        f"temp-teardown-{service_id}",
+    ]
+    deleted_count = 0
+    failed: list[str] = []
+    for key in keys:
+        desc = key.get("description", "")
+        if any(desc.startswith(p) for p in patterns):
+            key_id = key.get("access_key")
+            try:
+                fastly("DELETE", f"/resources/object-storage/access-keys/{key_id}", token=token, expect_empty=True)
+                info(f"Deleted FOS key: {desc}")
+                deleted_count += 1
+            except RuntimeError as exc:
+                if "404" not in str(exc):
+                    warn(f"Failed to delete FOS key {desc}: {exc}")
+                    failed.append(f"{key_id}: {exc}")
+    if deleted_count > 0:
+        ok(f"Deleted {deleted_count} FOS access key(s)")
+    if status_cb:
+        status_cb(f"✅ Deleted {deleted_count} FOS access key(s).")
+    if failed:
+        raise RuntimeError(f"Could not delete FOS access key(s): {'; '.join(failed)}")
 
 
 def delete_fos_prefix(
@@ -499,3 +556,9 @@ def delete_fos_prefix(
     except Exception as e:
         if status_cb:
             status_cb(f"⚠️ Warning: Failed to delete cloud files under prefix '{prefix}': {e}")
+    finally:
+        if isinstance(s3, _ProvisioningTracker):
+            s3.flush()
+        close_fn = getattr(s3, "close", None)
+        if callable(close_fn):
+            close_fn()

@@ -1,0 +1,8 @@
+{
+  "default_asset_ext_regex": "^[^?#;]*\\.(aif|aiff|au|avi|bin|bmp|cab|carb|cct|cdf|class|css|dcr|doc|dtd|exe|flv|gcf|gff|gif|grv|hdml|hqx|ico|ini|jpeg|jpg|js|mov|mp3|mp4|nc|pct|pdf|png|ppc|pws|svg|swa|swf|txt|vbs|w32|wav|wbmp|wml|wmlc|wmls|wmlsc|xsd|zip|webp|woff|woff2|ttf|bz2|gz|tgz|tar|lzma|rar|war|bz|7z|ts|m3u8)($|\\?|#)",
+  "enforce_status_code": {
+    "default": 429,
+    "min": 400,
+    "max": 599
+  }
+}

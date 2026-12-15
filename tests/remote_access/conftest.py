@@ -1,10 +1,4 @@
-"""Shared fixtures for the remote-share test suite.
-
-Every test gets its own ``REMOTE_SHARE_DB_DIR`` (per-test tmp_path) and a
-freshly reset ``TunnelManager`` singleton. The autouse fixture also drops
-the cached share_db connection pool — otherwise a connection bound to a
-previous test's tmp directory would leak across cases.
-"""
+"""Shared OIDC, FastAPI app, TunnelManager, and PostgreSQL share_db isolation fixtures for tests/remote_access/."""
 
 from __future__ import annotations
 
@@ -177,13 +171,20 @@ def make_remote_access_app(*routers):
 
 
 @pytest.fixture(autouse=True)
-def isolate_share_db(tmp_path, monkeypatch):
-    """Point the share DB at a per-test temp directory and isolate state."""
+def isolate_share_db(tmp_path, monkeypatch, request):
+    """Truncate PostgreSQL share_db tables and reset TunnelManager and rate-limiter singletons per test."""
     from backend.core import share_db
+    from backend.utils import remote_access as ra
     from backend.utils import tunnel
 
     monkeypatch.setenv("REMOTE_SHARE_DB_DIR", str(tmp_path / "system"))
     tunnel.reset_for_tests()
+    ra._static_limiter.clear()
+    ra._analyst_api_limiter.clear()
+    if request.node.get_closest_marker("no_postgres") is not None:
+        yield
+        tunnel.reset_for_tests()
+        return
     con = share_db.get_global_share_con()
     try:
         con.execute("DELETE FROM remote_sessions")

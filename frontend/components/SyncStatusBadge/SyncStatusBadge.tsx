@@ -26,7 +26,9 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
-import { useIsAnalyst, useBootstrap, useMounted } from '@/hooks/useBootstrap'
+import { useIsAnalyst, useBootstrap, useCapabilities, useMounted } from '@/hooks/useBootstrap'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { ADMIN_PAGE_PREFIXES } from '@/lib/generated/routes.generated'
 import {
   useAdminEventStream,
   useElapsedTime,
@@ -350,10 +352,19 @@ export function SyncStatusBadge() {
 function SyncStatusBadgeInner() {
   const activeServiceId = useServiceStore(s => s.activeServiceId)
   const pathname = usePathname()
+
+  // Bootstrap runs before header queries/streams so `['bootstrap']` is always registered in
+  // QueryClient before `useSyncStatus` inspects its pending/settled state, and provides the
+  // analyst-safe `header_badge` fallback (/api/sync-status is admin-only -> 403 for analysts).
+  const { data: bootstrap } = useBootstrap()
+  const headerBadge = bootstrap?.header_badge
+
   const { data: status } = useSyncStatus()
   const { data: lastSync } = useLastSync()
 
   const isAnalyst = useIsAnalyst()
+  const capabilities = useCapabilities()
+  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
 
   // /share-login is the anonymous landing for unauthenticated remote
   // visitors. The header still mounts during the redirect window, but
@@ -363,20 +374,8 @@ function SyncStatusBadgeInner() {
   // burst of failing connections.
   const streamsEnabled = !pathname.startsWith('/share-login')
 
-  // ONE multiplexed admin SSE connection feeds the header (collapsed from
-  // three separate streams that each held an HTTP/1.1 connection open and
-  // starved the tunnel). Channels:
-  //  - sync-status: full snapshot → ['sync-status', svc]
-  //  - cron-runs: cron-run state changes → invalidates ['admin','cron-logs'],
-  //      ['admin','cron-logs-recent'], ['last-sync', svc] (on task === 'sync'),
-  //      and the storage/audit/ingested/schema keys.
-  //  - system-metrics: bundled snapshot → the seven admin-overview slice keys.
-  //  - share: lean tunnel-live snapshot → ['admin','share','live'] (only on
-  //      /admin/share; replaces the page's separate useShareStream connection).
-  // Mounted in the always-present header so the channels stay open across
-  // navigation; /logs + /admin read from the warm cache for free.
-  // The analyst path keeps its own single projected stream (log-extents).
-  useHeaderBadgeStream(streamsEnabled && isAnalyst)
+  // ADR-023: Persistent header mounts one multiplexed admin SSE stream (plus analyst/Cloud log-extents) to avoid HTTP/1.1 tunnel exhaustion.
+  useHeaderBadgeStream(streamsEnabled && (isAnalyst || cloudMode))
 
   // system-metrics only feeds the admin-overview cards (SystemHealthCard,
   // OperationsOverview teasers, MetadataStorageCard, SystemStatus) — add it
@@ -385,8 +384,9 @@ function SyncStatusBadgeInner() {
   // share likewise only feeds the /admin/share dashboard's live tile; gating
   // it here (instead of a second useShareStream connection on that page) keeps
   // /admin/share at ONE SSE connection over the H1 admin tunnel.
-  const adminPageMounted =
-    pathname.startsWith('/admin') || pathname.startsWith('/logs')
+  const adminPageMounted = ADMIN_PAGE_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  )
   const sharePageMounted = pathname.startsWith('/admin/share')
   const adminChannels = useMemo<AdminEventChannel[]>(() => {
     const ch: AdminEventChannel[] = ['sync-status', 'cron-runs']
@@ -395,16 +395,6 @@ function SyncStatusBadgeInner() {
     return ch
   }, [adminPageMounted, sharePageMounted])
   useAdminEventStream(streamsEnabled && !isAnalyst, adminChannels)
-
-  // Bootstrap fallback for analyst sessions — /api/sync-status is
-  // admin-only (RemoteAccessMiddleware blocks analysts → 403), so
-  // useSyncStatus returns no data for them. Bootstrap exposes an
-  // analyst-safe `header_badge` with the two fields this badge
-  // renders so analysts see Latest Log / Total Logs the same way
-  // admins do. Refreshes at bootstrap's 5-min staleTime — fine for an
-  // at-a-glance header.
-  const { data: bootstrap } = useBootstrap()
-  const headerBadge = bootstrap?.header_badge
 
   // a11y (WCAG 4.1.2): announce sync state transitions to screen readers
   // via an sr-only role="status" live region. We only fire on actual
@@ -436,7 +426,6 @@ function SyncStatusBadgeInner() {
   const rumMetrics = snapshot?.rum
   const requestMetrics = snapshot?.request
 
-  // Derive real-time values for REQUEST using the live-updated sync status query
   const rumTotal = rumMetrics?.total_rows ?? 0
   const liveLocalRows = snapshot?.local_rows ?? null
   const requestTotal =
@@ -448,7 +437,12 @@ function SyncStatusBadgeInner() {
   const requestLatestLogAt = snapshot?.request !== undefined
     ? requestMetrics?.latest_log_at ?? null
     : snapshot?.latest_log_at ?? null
-  const requestLastSyncAt = lastSync?.started_at ?? requestMetrics?.last_sync_at ?? null
+  const requestLastSyncAt =
+    lastSync?.started_at && requestMetrics?.last_sync_at
+      ? (toUTCDate(requestMetrics.last_sync_at).getTime() >= toUTCDate(lastSync.started_at).getTime()
+          ? requestMetrics.last_sync_at
+          : lastSync.started_at)
+      : (requestMetrics?.last_sync_at ?? lastSync?.started_at ?? null)
 
   const renderStreamRow = (
     label: string,
@@ -460,10 +454,8 @@ function SyncStatusBadgeInner() {
   ) => {
     return (
       <div key={label} className="flex items-center gap-1 min-w-0 text-[10px]">
-        {/* Column 0: Label (fixed w-[58px]) */}
         <span className="w-[58px] flex-shrink-0 font-semibold text-muted-foreground whitespace-nowrap">{label}</span>
 
-        {/* Column 1: Latest Log TimeAgo (fixed w-[124px] + tabular-nums) */}
         {latestTs ? (
           <span className="w-[124px] flex-shrink-0 text-muted-foreground whitespace-nowrap tabular-nums inline-flex items-center gap-1">
             <span className="text-muted-foreground/80 font-normal">latest:</span>
@@ -476,14 +468,12 @@ function SyncStatusBadgeInner() {
           </span>
         )}
 
-        {/* Column 2: Row Count (fixed w-[110px] + tabular-nums + text-right + pr-2) */}
         {totalRows != null && totalRows > 0 ? (
           <span className="w-[110px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-left pr-2 tabular-nums">total: {formatCount(totalRows)}</span>
         ) : (
           <span className="w-[110px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-left pr-2">—</span>
         )}
 
-        {/* Column 3: Last Sync (fixed w-[105px] + tabular-nums + text-right) */}
         {lastSyncTs ? (
           <span className="w-[105px] flex-shrink-0 text-muted-foreground whitespace-nowrap text-[9px] inline-flex items-center justify-start gap-1 tabular-nums">
             <span className="text-muted-foreground/80">sync:</span>
@@ -503,29 +493,34 @@ function SyncStatusBadgeInner() {
     )
   }
 
+  const lastTickAt = (snapshot as { last_tick_at?: string | null } | undefined)?.last_tick_at ?? null
+  const clockIntervalS = (snapshot as { clock_interval_s?: number | null } | undefined)?.clock_interval_s ?? null
+
   return (
     <div className="hidden md:flex flex-col gap-0.5 min-w-[409px] mr-2 animate-in fade-in zoom-in-95">
       <div className="flex flex-col gap-0.5">
-        {/* REQUEST logs row */}
         {renderStreamRow(
           'REQUEST',
           requestLatestLogAt,
           requestTotal,
-          requestLastSyncAt,
+          requestLastSyncAt ?? lastTickAt,
           lastSync?.status === 'running',
           lastSync?.started_at,
         )}
 
-        {/* RUM logs row */}
         {isRumEnabled && renderStreamRow(
           'RUM',
           rumMetrics?.latest_log_at,
           rumMetrics?.total_rows,
-          rumMetrics?.last_sync_at,
+          rumMetrics?.last_sync_at ?? lastTickAt,
         )}
       </div>
+      {clockIntervalS != null && (
+        <span className="sr-only" data-clock-interval={clockIntervalS}>
+          Autonomous clock interval: {clockIntervalS}s
+        </span>
+      )}
 
-      {/* a11y: sr-only live region for screen readers */}
       <span role="status" aria-live="polite" className="sr-only">
         {a11yAnnouncement}
       </span>

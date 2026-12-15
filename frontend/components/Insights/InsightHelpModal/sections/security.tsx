@@ -14,6 +14,7 @@ import {
   User,
   Zap,
 } from 'lucide-react'
+import { HelpBullets } from '@/components/ui/confirm-dialog'
 import type { InsightContent } from '../../types'
 import { getAdvancedSecurityContent } from './securityAdvanced'
 
@@ -29,20 +30,14 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>This insight acts as a <strong>physics check</strong> to detect users spoofing their location via VPNs, proxies, or private relays.</p>
-            <ul className="space-y-3 list-none pl-0">
-              <li className="flex gap-3">
-                <MapPin className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>The Claim:</strong> We check the geographical location the user&apos;s IP address claims to be from, and calculate the distance to the exact Fastly datacenter they connected to.</span>
-              </li>
-              <li className="flex gap-3">
-                <Activity className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>The Reality:</strong> Data travels through fiber optic cables at roughly 200,000 km/s. Using the exact <code>TCP RTT</code> (Network Latency), we calculate the absolute maximum distance the client could physically be from the server.</span>
-              </li>
-              <li className="flex gap-3">
-                <ShieldAlert className="h-5 w-5 shrink-0 text-red-500" />
-                <span><strong>The Catch:</strong> We double the theoretical limit to account for network routing. If their claimed location is still further away than the speed of light allows, they are spoofing their location.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              listClassName="space-y-3 list-none pl-0"
+              items={[
+                { icon: MapPin, color: 'text-blue-500', content: <><strong>The Claim:</strong> We check the geographical location the user&apos;s IP address claims to be from, and calculate the distance to the exact Fastly datacenter they connected to.</> },
+                { icon: Activity, color: 'text-yellow-500', content: <><strong>The Reality:</strong> Data travels through fiber optic cables at roughly 200,000 km/s. Using the exact <code>TCP RTT</code> (Network Latency), we calculate the absolute maximum distance the client could physically be from the server.</> },
+                { icon: ShieldAlert, color: 'text-red-500', content: <><strong>The Catch:</strong> We double the theoretical limit to account for network routing. If their claimed location is still further away than the speed of light allows, they are spoofing their location.</> },
+              ]}
+            />
           </div>
         ),
         diagram: (
@@ -85,20 +80,13 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Identifies when a single User-Agent suddenly accounts for a disproportionate share of your traffic compared to your historical baseline.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Activity className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Baseline Comparison:</strong> We calculate the &quot;normal&quot; percentage of traffic for each User-Agent over your selected baseline period.</span>
-              </li>
-              <li className="flex gap-3">
-                <Fingerprint className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Anomaly Detection:</strong> We flag any User-Agent that has jumped significantly (e.g., from 2% to 40% of total traffic) in the current window.</span>
-              </li>
-              <li className="flex gap-3">
-                <AlertTriangle className="h-5 w-5 shrink-0 text-orange-500" />
-                <span><strong>Security Risk:</strong> Automated bot waves often hit with a single, static User-Agent before rotating to another. This is a high-signal indicator of a scraper or credential stuffing attempt.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Activity, color: 'text-blue-500', content: <><strong>Baseline Comparison:</strong> We calculate the &quot;normal&quot; percentage of traffic for each User-Agent over your selected baseline period.</> },
+                { icon: Fingerprint, color: 'text-yellow-500', content: <><strong>Anomaly Detection:</strong> We flag any User-Agent that has jumped significantly (e.g., from 2% to 40% of total traffic) in the current window.</> },
+                { icon: AlertTriangle, color: 'text-orange-500', content: <><strong>Security Risk:</strong> Automated bot waves often hit with a single, static User-Agent before rotating to another. This is a high-signal indicator of a scraper or credential stuffing attempt.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -111,20 +99,13 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Flags requests to &quot;sensitive&quot; paths that have never appeared in your logs before today.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Clock className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Zero-Trust History:</strong> We maintain a bloom filter/index of every unique URL ever requested on your service.</span>
-              </li>
-              <li className="flex gap-3">
-                <Search className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Vulnerability Patterns:</strong> We specifically look for &quot;new&quot; URLs containing patterns like <code>/admin</code>, <code>.env</code>, <code>wp-login.php</code>, or <code>config.json</code>.</span>
-              </li>
-              <li className="flex gap-3">
-                <ShieldAlert className="h-5 w-5 shrink-0 text-red-500" />
-                <span><strong>Intent:</strong> These are almost exclusively automated scanners looking for misconfigured servers or unpatched vulnerabilities.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Clock, color: 'text-blue-500', content: <><strong>Zero-Trust History:</strong> We maintain a bloom filter/index of every unique URL ever requested on your service.</> },
+                { icon: Search, color: 'text-yellow-500', content: <><strong>Vulnerability Patterns:</strong> We specifically look for &quot;new&quot; URLs containing patterns like <code>/admin</code>, <code>.env</code>, <code>wp-login.php</code>, or <code>config.json</code>.</> },
+                { icon: ShieldAlert, color: 'text-red-500', content: <><strong>Intent:</strong> These are almost exclusively automated scanners looking for misconfigured servers or unpatched vulnerabilities.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -137,16 +118,12 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Monitors Next-Gen WAF (NGWAF) signals for sudden increases in attack patterns like SQL Injection or Cross-Site Scripting.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Activity className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Statistical Baseline:</strong> We track the rate of every WAF signal (SQLI, XSS, CMDEXE, etc) over the selected historical baseline.</span>
-              </li>
-              <li className="flex gap-3">
-                <Zap className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Spike Detection:</strong> Flags any signal where the current frequency is at least 3x higher than the baseline average.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Activity, color: 'text-blue-500', content: <><strong>Statistical Baseline:</strong> We track the rate of every WAF signal (SQLI, XSS, CMDEXE, etc) over the selected historical baseline.</> },
+                { icon: Zap, color: 'text-yellow-500', content: <><strong>Spike Detection:</strong> Flags any signal where the current frequency is at least 3x higher than the baseline average.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -159,16 +136,12 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Identifies a sudden increase in traffic originating from VPNs, Tor exit nodes, or public proxies.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <MapPin className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Proxy Metadata:</strong> Powered by Fastly&apos;s real-time Geolocation metadata which identifies the &quot;type&quot; of IP address (hosting, vpn, proxy, tor).</span>
-              </li>
-              <li className="flex gap-3">
-                <Activity className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Volume Check:</strong> We flag when these &quot;anonymous&quot; traffic types suddenly account for a larger-than-normal percentage of your overall requests.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: MapPin, color: 'text-blue-500', content: <><strong>Proxy Metadata:</strong> Powered by Fastly&apos;s real-time Geolocation metadata which identifies the &quot;type&quot; of IP address (hosting, vpn, proxy, tor).</> },
+                { icon: Activity, color: 'text-yellow-500', content: <><strong>Volume Check:</strong> We flag when these &quot;anonymous&quot; traffic types suddenly account for a larger-than-normal percentage of your overall requests.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -181,16 +154,12 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Groups suspicious traffic by combining multiple identifiers (IP, User-Agent, and JA4 TLS Fingerprints) to identify coordinated botnets.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Lock className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>JA4 Fingerprints:</strong> We look beyond just IPs (which can be rotated easily) to TLS negotiation patterns, which reliably identify the underlying software/script being used by the attacker.</span>
-              </li>
-              <li className="flex gap-3">
-                <ShieldAlert className="h-5 w-5 shrink-0 text-red-500" />
-                <span><strong>Distributed Attacks:</strong> Uncovers the true size of an attack by linking thousands of seemingly unrelated IPs that are all using the exact same custom scripting tool.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Lock, color: 'text-blue-500', content: <><strong>JA4 Fingerprints:</strong> We look beyond just IPs (which can be rotated easily) to TLS negotiation patterns, which reliably identify the underlying software/script being used by the attacker.</> },
+                { icon: ShieldAlert, color: 'text-red-500', content: <><strong>Distributed Attacks:</strong> Uncovers the true size of an attack by linking thousands of seemingly unrelated IPs that are all using the exact same custom scripting tool.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -203,16 +172,12 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Detects stealthy, distributed attacks where individual IPs stay below traditional rate-limiting thresholds.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Clock className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Time Analysis:</strong> We analyze the time span between requests from the same IP, looking for unnaturally consistent or deliberately spaced intervals.</span>
-              </li>
-              <li className="flex gap-3">
-                <AlertTriangle className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Evasion Tactics:</strong> Flags traffic that generates a small but steady stream of errors over hours or days, bypassing standard WAF velocity rules.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Clock, color: 'text-blue-500', content: <><strong>Time Analysis:</strong> We analyze the time span between requests from the same IP, looking for unnaturally consistent or deliberately spaced intervals.</> },
+                { icon: AlertTriangle, color: 'text-yellow-500', content: <><strong>Evasion Tactics:</strong> Flags traffic that generates a small but steady stream of errors over hours or days, bypassing standard WAF velocity rules.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -225,20 +190,13 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Detects spikes of authentication failures (<code>401</code> / <code>403</code>) concentrated on login and identity paths — the fingerprint of credential stuffing and brute-force attempts.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <KeyRound className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Auth path focus:</strong> We isolate requests to sensitive endpoints such as <code>/login</code>, <code>/auth</code>, <code>/oauth</code>, and <code>/password-reset</code>, where a burst of rejected credentials is meaningful rather than noise.</span>
-              </li>
-              <li className="flex gap-3">
-                <AlertTriangle className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>Failure-rate spike:</strong> We flag when the volume of <code>401</code>/<code>403</code> responses on those paths jumps well above the historical baseline — a single IP hammering a login, or many IPs replaying leaked credential lists.</span>
-              </li>
-              <li className="flex gap-3">
-                <ShieldAlert className="h-5 w-5 shrink-0 text-red-500" />
-                <span><strong>Intent:</strong> Attackers cycle through username/password pairs looking for a valid one. A sudden cluster of auth failures is the earliest signal of an account-takeover campaign in progress.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: KeyRound, color: 'text-blue-500', content: <><strong>Auth path focus:</strong> We isolate requests to sensitive endpoints such as <code>/login</code>, <code>/auth</code>, <code>/oauth</code>, and <code>/password-reset</code>, where a burst of rejected credentials is meaningful rather than noise.</> },
+                { icon: AlertTriangle, color: 'text-yellow-500', content: <><strong>Failure-rate spike:</strong> We flag when the volume of <code>401</code>/<code>403</code> responses on those paths jumps well above the historical baseline — a single IP hammering a login, or many IPs replaying leaked credential lists.</> },
+                { icon: ShieldAlert, color: 'text-red-500', content: <><strong>Intent:</strong> Attackers cycle through username/password pairs looking for a valid one. A sudden cluster of auth failures is the earliest signal of an account-takeover campaign in progress.</> },
+              ]}
+            />
           </div>
         )
       }
@@ -251,20 +209,13 @@ export function getSecurityContent(id: string): InsightContent | null {
         description: (
           <div className="space-y-4">
             <p>Detects a single IP generating a burst of <code>404 Not Found</code> responses across many <em>distinct</em> URLs — the fingerprint of directory and endpoint enumeration probing for hidden or vulnerable paths.</p>
-            <ul className="space-y-3 list-none pl-0 text-sm text-muted-foreground">
-              <li className="flex gap-3">
-                <Search className="h-5 w-5 shrink-0 text-blue-500" />
-                <span><strong>Breadth, not one broken link:</strong> We require many distinct 404 URLs from the same IP, so a single stale asset or a bad deploy won&apos;t trip the card — only a client sweeping the URL space does.</span>
-              </li>
-              <li className="flex gap-3">
-                <AlertTriangle className="h-5 w-5 shrink-0 text-yellow-500" />
-                <span><strong>404-dominated traffic:</strong> We flag IPs whose window traffic is overwhelmingly 404s, the signature of a scanner walking a wordlist rather than a user browsing real pages.</span>
-              </li>
-              <li className="flex gap-3">
-                <ShieldAlert className="h-5 w-5 shrink-0 text-red-500" />
-                <span><strong>Intent:</strong> Attackers enumerate paths (<code>/.git</code>, <code>/admin</code>, backup files, API routes) to find something the app never meant to expose. A 404 sweep is reconnaissance that usually precedes a targeted exploit.</span>
-              </li>
-            </ul>
+            <HelpBullets
+              items={[
+                { icon: Search, color: 'text-blue-500', content: <><strong>Breadth, not one broken link:</strong> We require many distinct 404 URLs from the same IP, so a single stale asset or a bad deploy won&apos;t trip the card — only a client sweeping the URL space does.</> },
+                { icon: AlertTriangle, color: 'text-yellow-500', content: <><strong>404-dominated traffic:</strong> We flag IPs whose window traffic is overwhelmingly 404s, the signature of a scanner walking a wordlist rather than a user browsing real pages.</> },
+                { icon: ShieldAlert, color: 'text-red-500', content: <><strong>Intent:</strong> Attackers enumerate paths (<code>/.git</code>, <code>/admin</code>, backup files, API routes) to find something the app never meant to expose. A 404 sweep is reconnaissance that usually precedes a targeted exploit.</> },
+              ]}
+            />
           </div>
         )
       }

@@ -35,21 +35,27 @@ spec:
         app.kubernetes.io/name: {{ include "fastly-log-analytics.name" . }}-grafana
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      automountServiceAccountToken: false
+      {{- with .Values.observability.grafana.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: grafana
           image: {{ .Values.observability.grafana.image | quote }}
+          {{- with .Values.observability.grafana.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
-            # Anonymous Admin, same as the docker-compose observability
-            # sidecar -- safe here for the same reason it's safe there: the
-            # access boundary is network-level (ClusterIP, no Ingress route
-            # -- see this chart's README/values comment), reached only via
-            # `kubectl port-forward`, matching every other admin surface in
-            # this deployment. Not a substitute for real auth if this
-            # Service is ever exposed beyond that.
+            # Default anonymousAdmin=false; only reached via `kubectl port-forward`
+            # when explicitly enabled by the operator (NetworkPolicy blocks pod ingress).
             - name: GF_AUTH_ANONYMOUS_ENABLED
               value: {{ .Values.observability.grafana.anonymousAdmin | quote }}
+            {{- if .Values.observability.grafana.anonymousAdmin }}
             - name: GF_AUTH_ANONYMOUS_ORG_ROLE
               value: "Admin"
+            {{- end }}
           ports:
             - name: http
               containerPort: 3000
@@ -60,8 +66,14 @@ spec:
             - name: config
               mountPath: /etc/grafana/provisioning/dashboards/fla.yml
               subPath: dashboards-provider.yml
+            - name: data
+              mountPath: /var/lib/grafana
             - name: dashboards
               mountPath: /var/lib/grafana/dashboards
+            - name: logs
+              mountPath: /var/log/grafana
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.observability.resources | nindent 12 }}
       volumes:
@@ -71,6 +83,15 @@ spec:
         - name: dashboards
           configMap:
             name: {{ include "fastly-log-analytics.fullname" . }}-grafana-dashboards
+        - name: data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: logs
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
 ---
 apiVersion: v1
 kind: Service

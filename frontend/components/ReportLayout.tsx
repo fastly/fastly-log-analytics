@@ -88,6 +88,7 @@ interface ReportShellProps {
   children: React.ReactNode
   isReadyOverride?: boolean
   requireService?: boolean
+  hideHeader?: boolean
   className?: string
   queryError?: { message: string; onRetry?: () => void } | null
 }
@@ -100,6 +101,7 @@ export function ReportShell({
   children,
   isReadyOverride,
   requireService = true,
+  hideHeader = false,
   className,
   queryError
 }: ReportShellProps) {
@@ -121,9 +123,11 @@ export function ReportShell({
 
   return (
     <div className={cn("space-y-6", className)}>
-      <PageHeader title={title} description={description}>
-        {headerActions}
-      </PageHeader>
+      {!hideHeader && (
+        <PageHeader title={title} description={description}>
+          {headerActions}
+        </PageHeader>
+      )}
 
       {queryError ? (
         <div
@@ -153,19 +157,7 @@ export function ReportShell({
   )
 }
 
-// All sync URL → filterStore mapping (range, ?filters, ?filter_<col>=)
-// now happens inside ``hydrateFilterStoreFromUrl`` BEFORE first render,
-// so every consumer's first React Query key already reflects the URL.
-// This hook only handles the two cases that can't run synchronously:
-//
-//   - ``?view=<id>`` — needs an async API call into /api/views/{sid}
-//     (or the React Query cache the bootstrap seeds), so it has to wait
-//     for ``activeServiceId`` to be known.
-//   - ``?metric=<val>`` — feeds per-page useState in useReportConfig
-//     (the report-level metric is a page-local choice, not on filterStore).
-//
-// Anything else in the URL has already been consumed and stripped by
-// the time this effect runs.
+// ADR-023: Sync URL filters hydrate before first render; this effect handles only async ?view=<id> resolution and page-local ?metric=.
 const viewMetricParsers = { view: parseAsString, metric: parseAsString }
 // Hoisted so nuqs hands back a stable setter and the effect below doesn't re-fire per render.
 const viewMetricOptions = { history: 'replace', shallow: true } as const
@@ -226,8 +218,8 @@ export function useViewMetricUrlSync(options?: { setMetric?: (m: string) => void
       return
     }
 
-    if (urlMetric) {
-      setMetric?.(urlMetric)
+    if (urlMetric && setMetric) {
+      setMetric(urlMetric)
       void setUrlParams({ metric: null })
     }
     // addFilter/setRange/setMetric/clearFilters are Zustand store methods —
@@ -302,6 +294,9 @@ interface ReportLayoutProps {
   defaultInterval?: ChartInterval
   headerActions?: React.ReactNode
   serviceId?: string | null
+  hideHeader?: boolean
+  /** Set false when the child page owns the ?metric= URL query param directly via nuqs (e.g. /origin). */
+  syncMetricFromUrl?: boolean
   children: (props: ReportLayoutRenderProps) => React.ReactNode
 }
 
@@ -313,6 +308,8 @@ export function ReportLayout({
   defaultInterval = '1 hour',
   headerActions,
   serviceId,
+  hideHeader = false,
+  syncMetricFromUrl = true,
   children
 }: ReportLayoutProps) {
   const { startTime, endTime } = useTimeRange()
@@ -333,7 +330,7 @@ export function ReportLayout({
     }
   }, [queryClient, queryKey])
 
-  useViewMetricUrlSync({ setMetric })
+  useViewMetricUrlSync(syncMetricFromUrl ? { setMetric } : undefined)
 
   const bucketSeconds = INTERVAL_SECONDS[config.effectiveInterval as keyof typeof INTERVAL_SECONDS] ?? 3600
 
@@ -351,6 +348,7 @@ export function ReportLayout({
       description={description}
       icon={icon}
       headerActions={headerActions}
+      hideHeader={hideHeader}
     >
       {children({
         config,

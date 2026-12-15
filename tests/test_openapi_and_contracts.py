@@ -1,20 +1,10 @@
-"""Consolidated tests for test_main."""
-
 from __future__ import annotations
 
 import json
+import os
 from unittest.mock import patch
 
 import pytest
-
-# ── Shared Helpers ───────────────────────────────────────────────────────────
-
-# ── Merged from tests/test_openapi_and_contracts.py ──
-
-"""Consolidated tests for test_openapi_and_contracts."""
-
-
-import os
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SNAPSHOT_PATH = os.path.join(REPO_ROOT, "frontend", "openapi.json")
@@ -47,8 +37,6 @@ def test_openapi_snapshot_matches_live_app():
     if live == snapshot:
         return
 
-    # Helpful diff: name the top-level keys that drifted so the reader
-    # can find the offending router without ploughing through 16k lines.
     live_paths = set(live.get("paths", {}).keys())
     snap_paths = set(snapshot.get("paths", {}).keys())
     added = sorted(live_paths - snap_paths)
@@ -59,7 +47,6 @@ def test_openapi_snapshot_matches_live_app():
     added_schemas = sorted(live_schemas - snap_schemas)
     removed_schemas = sorted(snap_schemas - live_schemas)
 
-    # Find paths whose definitions changed (same key, different value)
     shared_paths = live_paths & snap_paths
     changed = sorted(p for p in shared_paths if live["paths"][p] != snapshot["paths"][p])
 
@@ -71,8 +58,6 @@ def test_openapi_snapshot_matches_live_app():
     if removed:
         msg.append(f"\nRoutes removed (in snapshot, not in live): {removed}")
     if changed:
-        # Cap the list to avoid wall-of-text — first 10 is plenty to
-        # point the reader at the offending router.
         shown = changed[:10]
         rest = len(changed) - len(shown)
         msg.append(f"\nRoutes whose schema drifted: {shown}")
@@ -83,7 +68,6 @@ def test_openapi_snapshot_matches_live_app():
     if removed_schemas:
         msg.append(f"\nModels removed: {removed_schemas}")
     if not (added or removed or changed or added_schemas or removed_schemas):
-        # Top-level diff (version bump, info change, etc.)
         live_keys = set(live.keys())
         snap_keys = set(snapshot.keys())
         msg.append(f"\nTop-level diff: live={sorted(live_keys)} snapshot={sorted(snap_keys)}")
@@ -93,10 +77,6 @@ def test_openapi_snapshot_matches_live_app():
     pytest.fail("\n".join(msg))
 
 
-# ── Merged from test_openapi_typed_responses.py ──────────────────────────────────────────────
-
-
-# Empty: every JSON route has a response_model. Never add an entry — type the route instead.
 UNTYPED_JSON: frozenset[str] = frozenset()
 
 NON_JSON_EXEMPT = frozenset(
@@ -107,7 +87,6 @@ NON_JSON_EXEMPT = frozenset(
         "GET /api/admin/usage-log/export",
         "GET /api/cron-runs/{run_id}/stream",
         "GET /api/download",
-        "GET /api/download-all",
         "GET /api/download-folder",
         "GET /api/log-extents/stream",
         "GET /api/security/proxies/export",
@@ -121,12 +100,9 @@ NON_JSON_EXEMPT = frozenset(
         "POST /api/admin/reset-logs",
         "POST /api/admin/reset-rum",
         "POST /api/admin/share/backup/export",
-        "POST /api/dashboard/raw/csv",
         "POST /api/provision/execute",
         "POST /api/provision/reconcile",
         "POST /api/provision/teardown",
-        "POST /api/services/{service_id}/cmcd/disable",
-        "POST /api/services/{service_id}/cmcd/enable",
         "POST /api/services/{service_id}/cron-settings",
         "POST /api/services/{service_id}/logging-settings/update",
         "POST /api/services/{service_id}/ngwaf-sync",
@@ -189,7 +165,6 @@ def test_untyped_json_backlog_only_shrinks():
 
 
 def test_export_downloads_declare_their_body_in_openapi():
-    """File-download routes must say what they return so the client never sees ``unknown``."""
     from backend.main import app
 
     paths = app.openapi()["paths"]
@@ -210,8 +185,6 @@ def test_custom_fields_export_file_matches_import_body():
     )
 
 
-# ── Merged from test_error_envelope_contract.py ──────────────────────────────────────────────
-
 from backend.main import app
 
 _HTTP_METHODS = ("get", "post", "put", "patch", "delete")
@@ -223,18 +196,14 @@ _CANONICAL_CODES = {"400", "401", "403", "404", "429", "500", "502", "503"}
 
 # Operations that intentionally keep FastAPI's auto-generated
 # ``HTTPValidationError`` 422 instead of the canonical ``ErrorEnvelope``.
-# ``GET /api/health`` is live-fuzzed by tests/test_schemathesis_smoke.py and
-# has typed query params, so its documented 422 must match the REAL
-# request-validation body. There is no app-wide RequestValidationError
-# reshaper, so the only accurate documentation for its 422 is
-# HTTPValidationError (reshaping the body would be an out-of-scope
-# wire-format change). The carve-out asserts that exact shape below so it
-# can't silently mask some other wrong model.
+# ``GET /api/health`` is live-fuzzed by ``test_safe_read_endpoints_conform``
+# below and has typed query params, so its documented 422 must match the real
+# request-validation body (reshaping RequestValidationError app-wide would be
+# an out-of-scope wire-format change).
 _ACCURATE_VALIDATION_422 = {"GET    /api/health"}
 
 
 def _operations():
-    """Yield ``(label, operation_dict)`` for every documented HTTP op."""
     paths = app.openapi()["paths"]
     for path, item in sorted(paths.items()):
         for method, op in item.items():
@@ -243,7 +212,6 @@ def _operations():
 
 
 def _ref_of(op: dict, code: str) -> str | None:
-    """The response-schema ``$ref`` for ``code``, or None if absent."""
     try:
         return op["responses"][code]["content"]["application/json"]["schema"]["$ref"]
     except (KeyError, TypeError):
@@ -251,8 +219,6 @@ def _ref_of(op: dict, code: str) -> str | None:
 
 
 def test_documented_422_is_error_envelope():
-    """(A) Any operation documenting a 422 must reference ErrorEnvelope,
-    except the explicitly-carved-out auto-validation endpoints."""
     offenders = [
         (label, ref.split("/")[-1])
         for label, op in _operations()
@@ -283,7 +249,6 @@ def test_carved_out_422_is_the_accurate_auto_validation_shape():
 
 
 def test_every_operation_documents_a_canonical_error_code():
-    """(B) Every operation documents at least one canonical error code."""
     missing = [label for label, op in _operations() if not (_CANONICAL_CODES & set(op.get("responses", {}).keys()))]
     assert not missing, (
         "These operations document none of the canonical error codes "
@@ -292,13 +257,11 @@ def test_every_operation_documents_a_canonical_error_code():
     )
 
 
-# ── Merged from test_response_contract.py ──────────────────────────────────────────────
-
+import types
+from unittest.mock import patch as _patch
 
 import pytest
 from pydantic import AliasChoices
-
-from tests._helpers.duckdb_fixtures import make_seeded_logs_con
 
 # Telemetry / debug keys that every repo merges in via `**runner.telemetry()`.
 # These are intentionally stripped from the FE-visible payload because the
@@ -308,17 +271,16 @@ from tests._helpers.duckdb_fixtures import make_seeded_logs_con
 _ALLOWED_DROPPED_KEYS = {
     "debug_queries",
     "debug_calls",
+    "debug_sqlite",
+    "debug_postgres",
+    "section_timings",
+    "is_cached",
     "_debug_queries",
     "_debug_calls",
+    "_debug_sqlite",
+    "_debug_postgres",
     "_is_cached",
-    # The session-scoring reads run through the `_cached` wrapper, which also
-    # bakes a per-handler `_section_timings` entry into the envelope (the
-    # dashboard repos emit it under the same name). It's telemetry, not data.
     "_section_timings",
-    # `insights.get_insights` computes a window-total row count that the FE
-    # doesn't currently render. Keeping it as repo-internal telemetry rather
-    # than declaring it on InsightsResponse keeps the FE TS surface minimal.
-    # Move to the model if/when the FE actually needs it.
     "window_total_requests",
 }
 
@@ -326,12 +288,38 @@ _TABLE_NAME = "test_service"
 _src = {"name": _TABLE_NAME, "service_id": "tsid"}
 
 
+class _StubClickHouseClient:
+    def execute(self, sql: str, params=None):
+        return []
+
+
 @pytest.fixture
-def seeded_con():
-    """Seeded DuckDB used across every contract test."""
-    con = make_seeded_logs_con(_TABLE_NAME, num_rows=20)
-    yield con
-    con.close()
+def hs_service():
+    from datetime import UTC, datetime
+
+    from backend.high_scale.archive import ServingWatermark
+
+    return types.SimpleNamespace(
+        service_id="tsid",
+        client=_StubClickHouseClient(),
+        watermark_for=lambda domain: ServingWatermark(
+            service_id="tsid",
+            domain=domain,
+            owner_epoch=1,
+            coverage_start=datetime(2026, 9, 15, tzinfo=UTC),
+            coverage_end=datetime(2026, 9, 16, tzinfo=UTC),
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        ),
+    )
+
+
+def _capture_with_telemetry(monkeypatch, model_cls) -> dict:
+    captured: dict = {}
+    monkeypatch.setattr(model_cls, "with_telemetry", classmethod(lambda cls, **kw: (captured.update(kw), cls(**kw))[1]))
+    return captured
 
 
 def _check_no_dropped_keys(repo_result: dict, response_model_cls, label: str):
@@ -355,9 +343,6 @@ def _check_no_dropped_keys(repo_result: dict, response_model_cls, label: str):
     )
 
 
-# ── dashboard.get_aggregates ↔ AggregatesResponse ────────────────────────
-
-
 def test_cache_observation_alias_is_declared_and_preserved():
     from backend.models.common import BaseResponse
 
@@ -368,126 +353,72 @@ def test_cache_observation_alias_is_declared_and_preserved():
         _check_no_dropped_keys({"undeclared_key": True}, BaseResponse, "invalid observation")
 
 
-def test_dashboard_aggregates_contract(seeded_con):
-    """`get_aggregates` return keys must match `AggregatesResponse` —
-    minus the explicit telemetry allowlist. Pinned because losing this
-    would let a repo refactor silently drop a field the FE renders
-    (the regression mode of the `window_total_requests` bug)."""
-    from backend.models.analytics import AggregatesResponse
-    from backend.repositories.dashboard import _dashboard_cache, get_aggregates
+def test_dashboard_aggregates_contract(hs_service, monkeypatch):
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.models.analytics import AggregatesRequest, AggregatesResponse
 
-    _dashboard_cache.clear()
-    result = get_aggregates(
-        con=seeded_con,
-        src=_src,
-        start_time=None,
-        end_time=None,
-        filters={},
-        chart_interval="1 minute",
-        chart_metric="requests",
+    captured = _capture_with_telemetry(monkeypatch, AggregatesResponse)
+    hs_dashboard.aggregates(
+        hs_service,
+        AggregatesRequest(chart_interval="1 minute", chart_metric="requests"),
+        None,
+        None,
     )
-    _check_no_dropped_keys(result, AggregatesResponse, "dashboard.get_aggregates")
+    _check_no_dropped_keys(captured, AggregatesResponse, "dashboard.aggregates")
 
 
-# ── insights.get_insights ↔ InsightsResponse ─────────────────────────────
+def test_insights_get_insights_contract(hs_service, monkeypatch):
+    from backend.high_scale.insights import _INSIGHTS_CACHE, insights_endpoint
+    from backend.models.analytics import InsightsRequest, InsightsResponse
 
-
-def test_insights_get_insights_contract(seeded_con):
-    """`get_insights` return keys must match `InsightsResponse`.
-
-    Regression-pinned for the original drop: ``window_total_requests``
-    was in the repo's return dict but not declared on
-    ``InsightsResponse``, so Pydantic silently stripped it and the FE
-    saw `undefined`. The fix was to add it to the model — this test
-    keeps it from regressing."""
-    from backend.models.analytics import InsightsResponse
-    from backend.repositories.insights import _insights_cache, get_insights
-
-    _insights_cache.clear()
+    _INSIGHTS_CACHE.clear()
+    captured = _capture_with_telemetry(monkeypatch, InsightsResponse)
     with patch("backend.utils.pop_utils.get_pop_lat_lon_map", return_value={"LAX": (33.94, -118.4)}):
-        result = get_insights(seeded_con, _src, window_hours=1, baseline_hours=1)
-    _check_no_dropped_keys(result, InsightsResponse, "insights.get_insights")
+        insights_endpoint(
+            hs_service,
+            InsightsRequest(window_size_hrs=1, baseline_hours=1),
+            None,
+            None,
+        )
+    _check_no_dropped_keys(captured, InsightsResponse, "insights.insights_endpoint")
 
 
-# ── origin.get_summary ↔ OriginSummaryResponse ───────────────────────────
+def test_origin_get_timeseries_contract(hs_service):
+    from backend.high_scale.origin import origin_section
+    from backend.models.analytics import OriginTimeseriesRequest, OriginTimeseriesResponse
 
-
-def test_origin_get_summary_contract(seeded_con):
-    """`get_summary` return keys must match `OriginSummaryResponse`."""
-    from backend.models.analytics import OriginSummaryResponse
-    from backend.repositories.origin import get_summary
-
-    result = get_summary(seeded_con, _src, None, None, {})
-    _check_no_dropped_keys(result, OriginSummaryResponse, "origin.get_summary")
-
-
-# ── origin.get_timeseries ↔ OriginTimeseriesResponse ─────────────────────
-
-
-def test_origin_get_timeseries_contract(seeded_con):
-    """`get_timeseries` return keys must match `OriginTimeseriesResponse`."""
-    from backend.models.analytics import OriginTimeseriesResponse
-    from backend.repositories.origin import get_timeseries
-
-    result = get_timeseries(seeded_con, _src, None, None, {})
+    result = origin_section(hs_service, OriginTimeseriesRequest(), None, None, "timeseries")
     _check_no_dropped_keys(result, OriginTimeseriesResponse, "origin.get_timeseries")
 
 
-# ── performance.get_performance_aggregates ↔ PerformanceAggregatesResponse
+def test_performance_aggregates_contract(hs_service, monkeypatch):
+    from backend.high_scale.performance import performance_aggregates
+    from backend.models.analytics import PerformanceAggregatesResponse, PerformanceRequest
+
+    captured = _capture_with_telemetry(monkeypatch, PerformanceAggregatesResponse)
+    performance_aggregates(hs_service, PerformanceRequest(), None, None)
+    _check_no_dropped_keys(captured, PerformanceAggregatesResponse, "performance.performance_aggregates")
 
 
-def test_performance_aggregates_contract(seeded_con):
-    """`get_performance_aggregates` return keys must match
-    `PerformanceAggregatesResponse`."""
-    from backend.models.analytics import PerformanceAggregatesResponse
-    from backend.repositories.performance import get_performance_aggregates
+def test_security_aggregates_contract(hs_service, monkeypatch):
+    from backend.high_scale.security import security_aggregates
+    from backend.models.analytics import SecurityAggregatesRequest, SecurityAggregatesResponse
 
-    result = get_performance_aggregates(seeded_con, _src, None, None, {})
-    _check_no_dropped_keys(result, PerformanceAggregatesResponse, "performance.get_performance_aggregates")
-
-
-# ── security.get_security_aggregates ↔ SecurityAggregatesResponse ────────
+    captured = _capture_with_telemetry(monkeypatch, SecurityAggregatesResponse)
+    security_aggregates(hs_service, SecurityAggregatesRequest(), None, None)
+    _check_no_dropped_keys(captured, SecurityAggregatesResponse, "security.security_aggregates")
 
 
-def test_security_aggregates_contract(seeded_con):
-    """`get_security_aggregates` return keys must match
-    `SecurityAggregatesResponse`."""
-    from backend.models.analytics import SecurityAggregatesResponse
-    from backend.repositories.security import get_security_aggregates
+def test_network_health_contract(hs_service, monkeypatch):
+    from backend.high_scale.network import network_health
+    from backend.models.analytics import NetworkHealthRequest, NetworkHealthResponse
 
-    result = get_security_aggregates(seeded_con, _src, None, None, {})
-    _check_no_dropped_keys(result, SecurityAggregatesResponse, "security.get_security_aggregates")
-
-
-# ── network.get_health ↔ NetworkHealthResponse ───────────────────────────
-
-
-def test_network_health_contract(seeded_con):
-    """`get_health` return keys must match `NetworkHealthResponse`."""
-    from backend.models.analytics import NetworkHealthResponse
-    from backend.repositories.network import get_health
-
-    result = get_health(lambda: seeded_con, _src, None, None, {})
-    _check_no_dropped_keys(result, NetworkHealthResponse, "network.get_health")
-
-
-# ── Session-scoring analyst-safe reads ↔ scoring response models ──────────
-#
-# Unlike the repo contracts above (which take a `con`), the scoring reads are
-# router handlers that pull rows via `_query_logs` and route through `_cached`,
-# so we patch `_query_logs`/`_table_columns`/labels and call the handler
-# directly with a stub admin request (no analyst session → maximal key set).
-# The handlers' `extra="allow"` + `response_model_exclude_unset` mean nothing
-# is stripped at runtime; this guard keeps each DECLARED model a superset of
-# the produced shape so the generated TS types stay complete and a future key
-# can't slip past the FE contract.
-
-import types
-from unittest.mock import patch as _patch
+    captured = _capture_with_telemetry(monkeypatch, NetworkHealthResponse)
+    network_health(hs_service, NetworkHealthRequest(), None, None)
+    _check_no_dropped_keys(captured, NetworkHealthResponse, "network.network_health")
 
 
 def _admin_request():
-    """Stub Request on the admin (loopback) path — no analyst session."""
     return types.SimpleNamespace(state=types.SimpleNamespace(analyst_session=None))
 
 
@@ -516,7 +447,7 @@ def test_scoring_top_flagged_contract():
             "country": "US",
         }
     ]
-    with _patch("backend.repositories.sessions.query_logs", return_value=rows):
+    with _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=rows):
         result = ss.scoring_top_flagged(request=_admin_request(), service_id="csvc", since_hours=24, limit=50)
     _check_scoring_keys(result, ScoringTopFlaggedResponse, "scoring.top_flagged")
     _check_no_dropped_keys(result["rows"][0], ScoringTopFlaggedRow, "scoring.top_flagged[row]")
@@ -528,7 +459,7 @@ def test_scoring_score_distribution_contract():
 
     ss._analytics_cache.clear()
     rows = [{"hour": "2026-06-01T10:00:00+00:00", "bucket": "75-100", "count": 5}]
-    with _patch("backend.repositories.sessions.query_logs", return_value=rows):
+    with _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=rows):
         result = ss.scoring_score_distribution(request=_admin_request(), service_id="csvc", since_hours=24)
     _check_scoring_keys(result, ScoringScoreDistributionResponse, "scoring.score_distribution")
     _check_no_dropped_keys(result["rows"][0], ScoringDistributionRow, "scoring.score_distribution[row]")
@@ -540,7 +471,7 @@ def test_scoring_compliance_breakdown_contract():
 
     ss._analytics_cache.clear()
     rows = [{"hour": "2026-06-01T10:00:00+00:00", "compliance": "ok", "count": 200}]
-    with _patch("backend.repositories.sessions.query_logs", return_value=rows):
+    with _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=rows):
         result = ss.scoring_compliance_breakdown(request=_admin_request(), service_id="csvc", since_hours=24)
     _check_scoring_keys(result, ScoringComplianceBreakdownResponse, "scoring.compliance_breakdown")
     _check_no_dropped_keys(result["rows"][0], ScoringComplianceRow, "scoring.compliance_breakdown[row]")
@@ -568,7 +499,7 @@ def test_scoring_latency_timeseries_contract():
     ]
     cols = {"edge_score", "edge_score_reason", "edge_score_rtt_us", "edge_score_exec_us"}
     with (
-        _patch("backend.repositories.sessions.query_logs", return_value=rows),
+        _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=rows),
         _patch.object(ss, "_table_columns", lambda sid: cols),
     ):
         result = ss.scoring_latency_timeseries(request=_admin_request(), service_id="csvc", since_hours=24)
@@ -618,7 +549,7 @@ def test_scoring_health_contract():
         "edge_score_exec_us",
     }
     with (
-        _patch("backend.repositories.sessions.query_logs", return_value=agg),
+        _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=agg),
         _patch.object(ss, "_table_columns", lambda sid: cols),
         _patch("backend.routers.session_scoring.l2_enforce_readiness_block", lambda sid: {"enabled": False}),
     ):
@@ -630,8 +561,6 @@ def test_scoring_health_contract():
 
 
 def test_scoring_evaluation_contract():
-    """Exercise the scored branch (the maximal key set: auc / passed /
-    threshold / default_min_auc / n_reconstructed / n_labels_total)."""
     from backend.models.analytics import ScoringEvaluationResponse
     from backend.routers import session_scoring as ss
 
@@ -650,7 +579,6 @@ def test_scoring_evaluation_contract():
 
 
 def test_scoring_curves_contract():
-    """Exercise the scored branch (roc / pr / auc / average_precision)."""
     from backend.models.analytics import ScoringCurvePoint, ScoringCurvesResponse
     from backend.routers import session_scoring as ss
 
@@ -685,7 +613,7 @@ def test_scoring_threshold_preview_contract():
         }
     ]
     with (
-        _patch("backend.repositories.sessions.query_logs", return_value=agg),
+        _patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=agg),
         _patch("backend.scoring.list_labels", return_value=[{"sid": "s1", "label": "bad"}]),
         _patch("backend.scoring.counts_by_label", return_value={"good": 5, "bad": 5}),
     ):
@@ -696,8 +624,6 @@ def test_scoring_threshold_preview_contract():
 
 
 def test_scoring_analytics_composite_contract():
-    """Admin path includes all five analyst-safe sub-keys plus the two
-    admin-only evaluation blocks — all must be declared on the composite."""
     import backend.routers.session_scoring as ss_admin
     from backend.models.analytics import ScoringAnalyticsResponse
     from backend.routers import session_scoring as ss
@@ -715,8 +641,6 @@ def test_scoring_analytics_composite_contract():
         result = ss.scoring_analytics_composite(request=_admin_request(), service_id="csvc", since_hours=24)
     _check_scoring_keys(result, ScoringAnalyticsResponse, "scoring.analytics")
 
-
-# ── Merged from test_schemathesis_smoke.py ──────────────────────────────────────────────
 
 import hypothesis
 import pytest
@@ -789,8 +713,6 @@ def test_safe_read_endpoints_conform(case):
     )
 
 
-# ── Merged from test_changelog_breaking_parity.py ──────────────────────────────────────────────
-
 import os
 import re
 
@@ -809,7 +731,6 @@ def _normalize_params(text: str) -> str:
 
 
 def _changelog_breaking_section() -> str:
-    """Return all ``### Breaking`` sections across the changelog."""
     with open(_CHANGELOG_PATH) as f:
         text = f.read()
     headings = list(re.finditer(r"^### Breaking\s*$", text, flags=re.MULTILINE))

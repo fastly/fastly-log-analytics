@@ -353,6 +353,8 @@ class _WindowBaselineHoursMixin(BaseModel):
 
 class InsightsRequest(_WindowBaselineHoursMixin, FilteredRequest):
     force_refresh: bool = False
+    end_time: str | None = None
+    clamp_end: str | None = None
 
 
 class InsightItem[MetaT: WireSafeModel](BaseModel):
@@ -367,6 +369,35 @@ class InsightItem[MetaT: WireSafeModel](BaseModel):
     tooltip: str | None = None
 
 
+class InsightValueCoverage(BaseModel):
+    reason: Literal["value_coverage"]
+
+
+class InsightSourceCoverage(BaseModel):
+    reason: Literal["source_coverage"]
+
+
+class InsightSummarySchema(BaseModel):
+    reason: Literal["summary_schema"]
+
+
+class InsightSampling(BaseModel):
+    reason: Literal["sampling"]
+
+
+class InsightScanBudget(BaseModel):
+    reason: Literal["scan_budget"]
+    unit: Literal["bytes", "files"]
+    needed: Num
+    limit: Num
+
+
+InsightNotEvaluated = Annotated[
+    InsightValueCoverage | InsightSourceCoverage | InsightSummarySchema | InsightSampling | InsightScanBudget,
+    Field(discriminator="reason"),
+]
+
+
 class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     id: str
     title: str
@@ -375,6 +406,9 @@ class InsightCardBase[MetaT: WireSafeModel](BaseModel):
     summary: str
     items: list[InsightItem[MetaT]]
     category: str | None = None
+    # True on the "Evaluating…" cards of a pending high-scale response; those are not results.
+    placeholder: bool | None = None
+    not_evaluated: InsightNotEvaluated | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorSpikesInsightCard(InsightCardBase[ErrorSpikesMeta]):
@@ -651,6 +685,16 @@ class InsightsResponse(BaseResponse):
     computed_at: str
     window_hours: float
     baseline_hours: float
+    window_total_requests: int = 0
+    approx: bool = Field(False, alias="_approx")
+    approx_note: str | None = Field(None, alias="_approx_note")
+    sampling: dict[str, Any] | None = None
+    estimates: dict[str, Any] | None = None
+    # High-scale only: ``pending`` cards are placeholders while the first evaluation runs; ``refreshing``
+    # marks a previous result served while a newer one is computed; ``refresh_error`` is why the last refresh failed.
+    pending: bool = False
+    refreshing: bool = False
+    refresh_error: str | None = None
 
 
 class InsightAvailability(BaseModel):
@@ -660,6 +704,7 @@ class InsightAvailability(BaseModel):
     category: str | None = None
     missing_fields: list[str] | None = None
     required_fields: list[str] | None = None
+    required_any_fields: list[str] | None = None
     required_groups: list[str] | None = None
     available: bool
 
@@ -677,10 +722,16 @@ class CacheCollapseDetailRequest(_WindowBaselineHoursMixin):
 class CacheCollapseTimelinePoint(BaseModel):
     bucket: str
     expected_hits: float
+    expected_hits_defined: bool | None = Field(
+        default=None, description="Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+    )
     real_hits: int
     misses: int
     total_requests: int
     hit_rate: float
+    hit_rate_defined: bool | None = Field(
+        default=None, description="Whether the bucket hit ratio has a nonzero denominator; not capture coverage."
+    )
 
 
 class CacheMissPoint(BaseModel):
@@ -704,6 +755,9 @@ class CacheCollapseDetailResponse(BaseResponse):
     recent_misses: list[CacheMissPoint] = Field(default_factory=list)
     breakdown: CacheBreakdown = Field(default_factory=CacheBreakdown)
     baseline_hit_rate: float = 0.0
+    baseline_hit_rate_defined: bool | None = Field(
+        default=None, description="Whether the baseline hit ratio has a nonzero denominator; not capture coverage."
+    )
     window_hit_rate: float = 0.0
     baseline_pass_rate: float = 0.0
     window_pass_rate: float = 0.0

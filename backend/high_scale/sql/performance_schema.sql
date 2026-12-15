@@ -10,6 +10,11 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions
     latency_p50_ms Nullable(Float64),
     latency_p95_ms Nullable(Float64),
     latency_p99_ms Nullable(Float64),
+    latency_min_us Nullable(Float64),
+    latency_max_us Nullable(Float64),
+    latency_sk_v Array(Float64),
+    latency_sk_w Array(UInt32),
+    semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2)
 )
@@ -28,7 +33,10 @@ CREATE TABLE IF NOT EXISTS performance_minute_summary
     origin_download_sum_ms Float64,
     client_download_sum_ms Float64,
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    first_byte_count UInt64 DEFAULT 0,
+    last_byte_count UInt64 DEFAULT 0,
+    semantic_version UInt8 DEFAULT 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -43,6 +51,7 @@ CREATE TABLE IF NOT EXISTS performance_scatter_samples
     origin_ms Float64,
     edge_ms Float64,
     cache LowCardinality(String),
+    semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2)
 )

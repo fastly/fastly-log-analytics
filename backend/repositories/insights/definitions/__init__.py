@@ -15,15 +15,6 @@ from backend.repositories.insights.definitions import (
     traffic,
 )
 from backend.repositories.insights.definitions.errors_and_cache import (
-    CACHE_COLLAPSE,
-    CACHE_HIT_CLIFF,
-    CACHE_TTL_MISMATCH,
-    CACHEABILITY_REGRESSION,
-    CITY_ERROR_SPIKES,
-    ERROR_SPIKES,
-    ORIGIN_ERROR_RATE,
-    ORIGIN_IP_FAILURE,
-    ORIGIN_RETRIES,
     cache_collapse_processor,
     cache_hit_cliff_processor,
     cache_ttl_mismatch_processor,
@@ -35,20 +26,6 @@ from backend.repositories.insights.definitions.errors_and_cache import (
     origin_retries_processor,
 )
 from backend.repositories.insights.definitions.performance import (
-    ASN_METRO_PERFORMANCE,
-    CITY_LATENCY_REGRESSIONS,
-    HTTP3_FALLBACK,
-    IMAGE_OPTIMIZATION_OPPORTUNITIES,
-    LATENCY_REGRESSION,
-    METRO_DELIVERY_DEGRADATION,
-    NETWORK_ASN_HEALTH,
-    ORIGIN_LATENCY_SPIKE,
-    PAYLOAD_COMPRESSION_REGRESSION,
-    POP_LATENCY_REGRESSION,
-    REGION_LATENCY,
-    SHIELD_PATH_DEGRADATION,
-    TAIL_LATENCY,
-    TIMEOUT_SPLIT,
     asn_metro_performance_processor,
     city_latency_processor,
     http3_fallback_processor,
@@ -65,23 +42,6 @@ from backend.repositories.insights.definitions.performance import (
     timeout_split_processor,
 )
 from backend.repositories.insights.definitions.security import (
-    BOTNET_GROUPING,
-    CIPHER_SPREAD,
-    CONNECTION_ABUSE,
-    CONTENT_DISCOVERY,
-    CRAWLER_DISPARITY,
-    CREDENTIAL_ENUMERATION,
-    LOW_AND_SLOW,
-    NEW_PROBE_URLS,
-    ORPHANED_DEEP_CRAWL,
-    PROXY_SURGE,
-    REPEATED_PATTERNS,
-    REPEATED_PATTERNS_FP,
-    REQUEST_SIZE_ANOMALY,
-    RESIDENTIAL_FINGERPRINT_DISPERSION,
-    SESSION_HARVESTING,
-    STALE_BROWSER_VERSION,
-    WAF_SIGNAL_SPIKES,
     _process_repeated_patterns,  # noqa: F401
     botnet_grouping_processor,
     cipher_spread_processor,
@@ -104,37 +64,13 @@ from backend.repositories.insights.definitions.security import (
     waf_signal_spikes_processor,
 )
 from backend.repositories.insights.definitions.sql_coalesced import (
-    _AUTH_PATHS,  # noqa: F401
-    _BOT_UA_TOKENS,  # noqa: F401
-    _COALESCED_URL_CORE_COLS,  # noqa: F401
-    _COMPRESSIBLE_EXTS,  # noqa: F401
-    AUTH_PATHS_REGEX,
-    COALESCED_ASN_AGGREGATES,
-    COALESCED_CITY_AGGREGATES,
-    COALESCED_DIM_AGGREGATES,
-    COALESCED_FP_AGGREGATES,
-    COALESCED_GEO_LATENCY_AGGREGATES,
-    COALESCED_IP_EXTENDED_AGGREGATES,
-    COALESCED_IP_SECURITY_AGGREGATES,
-    COALESCED_SCALAR_EXTENDED_AGGREGATES,
-    COALESCED_URL_AGGREGATES,
-    COALESCED_URL_EXTENDED_AGGREGATES,
     COMPRESSIBLE_REGEX,
-    NEW_PROBE_REGEX,
     NEW_PROBES,
-    REPEATED_BOT_UA_REGEX,
-    _build_ip_max_vs_p95_sql,  # noqa: F401
-    _build_ip_spread_sql,  # noqa: F401
-    _build_monoculture_sql,  # noqa: F401
-    _build_new_dim_traffic_sql,  # noqa: F401
-    _build_p95_latency_regression_sql,  # noqa: F401
-    _build_repeated_patterns_sql,  # noqa: F401
     _city_filters,  # noqa: F401
     _error_rate_spike_item,  # noqa: F401
     _fmt_asn_label,  # noqa: F401
     _fmt_metro_label,  # noqa: F401
     _ip_max_vs_p95_processor,  # noqa: F401
-    _ip_sec_core_cols,  # noqa: F401
     _item,  # noqa: F401
     _mask_ip_if_needed,  # noqa: F401
     _monoculture_processor,  # noqa: F401
@@ -146,17 +82,6 @@ from backend.repositories.insights.definitions.sql_coalesced import (
     _zero_baseline_count_item,  # noqa: F401
 )
 from backend.repositories.insights.definitions.traffic import (
-    ASN_CONCENTRATION,
-    ASN_HOSTING_SHIFT,
-    CITY_SURGES,
-    CONNECTION_TYPE_MIX,
-    IMPOSSIBLE_DISTANCE,
-    METHOD_DRIFT,
-    NEW_ASN_TRAFFIC,
-    NEW_CITY_TRAFFIC,
-    NEW_COUNTRY_TRAFFIC,
-    REFERER_MONOCULTURE,
-    UA_MONOCULTURE,
     asn_concentration_processor,
     asn_hosting_shift_processor,
     city_surges_processor,
@@ -248,71 +173,7 @@ _sys.modules["backend.repositories._sql.insights"] = _sys.modules[__name__]
 
 __all__ = [
     "NEW_PROBES",
-    "NEW_PROBE_REGEX",
-    "ERROR_SPIKES",
-    "BOTNET_GROUPING",
-    "NEW_COUNTRY_TRAFFIC",
-    "CITY_SURGES",
-    "CITY_ERROR_SPIKES",
-    "CITY_LATENCY_REGRESSIONS",
-    "NEW_CITY_TRAFFIC",
-    "UA_MONOCULTURE",
-    "NEW_PROBE_URLS",
-    "WAF_SIGNAL_SPIKES",
-    "PROXY_SURGE",
-    "ASN_CONCENTRATION",
-    "ASN_METRO_PERFORMANCE",
-    "CACHE_COLLAPSE",
-    "CACHEABILITY_REGRESSION",
-    "LATENCY_REGRESSION",
-    "IMPOSSIBLE_DISTANCE",
-    "TAIL_LATENCY",
-    "CIPHER_SPREAD",
-    "REQUEST_SIZE_ANOMALY",
-    "CONNECTION_ABUSE",
-    "REGION_LATENCY",
-    "CACHE_TTL_MISMATCH",
-    "IMAGE_OPTIMIZATION_OPPORTUNITIES",
-    "ORIGIN_LATENCY_SPIKE",
-    "ORIGIN_ERROR_RATE",
-    "ORIGIN_RETRIES",
-    "ORIGIN_IP_FAILURE",
-    "SHIELD_PATH_DEGRADATION",
-    "REPEATED_BOT_UA_REGEX",
-    "REPEATED_PATTERNS",
-    "REPEATED_PATTERNS_FP",
-    "LOW_AND_SLOW",
-    "AUTH_PATHS_REGEX",
-    "CREDENTIAL_ENUMERATION",
-    "NETWORK_ASN_HEALTH",
-    "CONTENT_DISCOVERY",
-    "REFERER_MONOCULTURE",
-    "METHOD_DRIFT",
-    "NEW_ASN_TRAFFIC",
-    "ASN_HOSTING_SHIFT",
-    "METRO_DELIVERY_DEGRADATION",
-    "CONNECTION_TYPE_MIX",
-    "POP_LATENCY_REGRESSION",
-    "HTTP3_FALLBACK",
-    "CACHE_HIT_CLIFF",
     "COMPRESSIBLE_REGEX",
-    "PAYLOAD_COMPRESSION_REGRESSION",
-    "SESSION_HARVESTING",
-    "TIMEOUT_SPLIT",
-    "CRAWLER_DISPARITY",
-    "STALE_BROWSER_VERSION",
-    "ORPHANED_DEEP_CRAWL",
-    "RESIDENTIAL_FINGERPRINT_DISPERSION",
-    "COALESCED_CITY_AGGREGATES",
-    "COALESCED_URL_AGGREGATES",
-    "COALESCED_URL_EXTENDED_AGGREGATES",
-    "COALESCED_IP_SECURITY_AGGREGATES",
-    "COALESCED_IP_EXTENDED_AGGREGATES",
-    "COALESCED_ASN_AGGREGATES",
-    "COALESCED_SCALAR_EXTENDED_AGGREGATES",
-    "COALESCED_FP_AGGREGATES",
-    "COALESCED_DIM_AGGREGATES",
-    "COALESCED_GEO_LATENCY_AGGREGATES",
     "asn_concentration_processor",
     "asn_hosting_shift_processor",
     "asn_metro_performance_processor",

@@ -1,6 +1,6 @@
-# High-scale analyst SQL console: least-privilege ClickHouse identities
+# Analyst SQL console: least-privilege ClickHouse identities
 
-On a high-scale deployment the free-form SQL console (`POST /api/query`) runs on ClickHouse. Analysts are an
+The free-form SQL console (`POST /api/query`) runs on ClickHouse. Analysts are an
 adversary in this repo's trust model, so their SQL never runs as the application's ClickHouse user.
 
 ## How the boundary is enforced
@@ -12,14 +12,18 @@ ClickHouse users, `masked` (for invites with `mask_ips`) and `raw`, and each use
 
 | Control | What it does |
 |---|---|
-| Reads only its own three **views** (`request_facts`, `rum_vitals_facts`, `rum_error_facts`) | The users have `GRANT SELECT` on those views and nothing else: no base table, no publication table, no other identity's views, no `system.query_log` / `system.users`, no `remote()` / `url()` / `file()` / `s3()` sources, no inserts, no DDL. |
-| Views fix the service and the publication fence | Each view is `WHERE service_id = '<svc>'` plus the visible-batch fence and runs with `SQL SECURITY DEFINER`, so the identity never needs access to the base tables. No query text and no `SETTINGS` clause can reach another service. |
+| Reads only its own five **views** (`request_facts`, `rum_vitals_facts`, `rum_error_facts`, `slo_burn_5m`, `slo_burn_hourly`) | The users have `GRANT SELECT` on those views and nothing else: no base table, no publication table, no other identity's views, no `system.query_log` / `system.users`, no direct `remote()` / `url()` / `file()` / user-supplied `s3()` table functions, no inserts, no DDL. Analyst SQL that names `slo_burn_5m` / `slo_burn_hourly` reads the identity's own SLO views (the console prepends `WITH slo_burn_5m AS (SELECT * FROM <view>)`), so a reference that escapes that rename hits an ungranted base table and fails. Archive tables (`archive_logs`, `fla_cv_archive`) are admin-only: they read the bucket through `s3()` with its credentials, which no scoped identity may hold. Any analyst SQL that mentions either name, even inside a string literal, gets 403 `console_unavailable_for_analysts` (`ConsoleUnavailableError`) before a client is chosen, and `query_endpoint` refuses archive tables on a scoped identity before any bucket credential is read. Analysts' presets and schema omit `archive_logs`. |
+| Views fix the service and the publication fence | Each fact view is `WHERE service_id = '<svc>'` plus the visible-batch fence and each SLO view is `WHERE service_id = '<svc>'` over a fixed column list; all run with `SQL SECURITY DEFINER`, so the identity never needs access to the base tables. No query text and no `SETTINGS` clause can reach another service. |
 | Masked views redact in the data | In the `masked` views `client_ip` and every `custom_fields` / `cmcd` key in `ip`, `client_ip`, `ip_address`, `remote_addr`, `cookie_session`, `cid`, `client_id` read `'[redacted]'` (empty stays empty). The data never leaves ClickHouse unmasked, so `replaceAll(client_ip, ...)`, `substring`, `reverse`, `extract`, `mapValues(custom_fields)` and every other string trick return only redacted text. The masked user has no grant on the raw view. |
 | Settings profile `fla_console_ro` | `readonly = 1`; memory, threads and timeout are capped with `MAX`; per-user memory (2 GiB) and result size (64 MiB) ceilings cannot be changed. Only the settings the client sends are `CHANGEABLE_IN_READONLY`. |
 
 The analyst's time window is still applied by the console through `additional_table_filters` keyed on the view
 name; it narrows rows inside the service the view already restricts. The router picks the identity from the
 invite's `mask_ips` policy (`mask_ips_for(analyst_session)`): masked invites can only ever query the masked views.
+SLO rollups include only buckets fully contained in the effective time window. A bucket that crosses either
+boundary is omitted, since its aggregate cannot be split into in-window and out-of-window events.
+Bounded SLO queries return `slo_window_may_be_incomplete: true`; the console displays a warning even for
+empty results. An event exactly at the inclusive end may also be omitted when the end is bucket-aligned.
 
 Credentials are derived: `password = HMAC-SHA256(CLICKHOUSE_CONSOLE_SECRET, "console:<service_id>:<m|r>")`. Nothing
 per service is stored. User names are `fla_console_<first 16 hex of sha256(service_id)>_m` / `_r`; views are
@@ -36,10 +40,11 @@ Set it as a secret on the backend deployment only (the workers do not need it). 
 
 ## Provisioning
 
-The backend provisions every registered high-scale service at startup (`provision_configured_services`), using the
-application's own ClickHouse user, which therefore needs access management (the bundled ClickHouse chart sets
-`CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`). It is idempotent. A failure is logged and leaves that service without
-an analyst console; it never blocks startup.
+The backend provisions every registered high-scale service at startup (`provision_configured_services`), using
+`CLICKHOUSE_PROVISION_USER`/`CLICKHOUSE_PROVISION_PASSWORD` when set or the application's own ClickHouse user
+otherwise (the bundled ClickHouse chart defaults `auth.accessManagement: false` for least privilege, so either
+set `auth.accessManagement=true` or enable `provisioner.enabled=true`). It is idempotent. A failure is logged and
+leaves that service without an analyst console; it never blocks startup.
 
 Statement order is deliberate: **each user's views are created and verified present before that user is granted
 anything.** A half-finished provision leaves a grantless user, never a leaky one. Provisioning also removes the
@@ -54,10 +59,10 @@ to serve, so even a mis-provisioned user fails closed.
 
 ## Keeping access management away from the application user (recommended)
 
-By default the application's own ClickHouse user provisions the identities, which requires it to hold access
-management (the ClickHouse chart sets `CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1`). Anything that can run SQL as that
-user could then mint users and grants. To avoid it, give provisioning its own account that is used only during
-backend startup and then closed:
+Without `CLICKHOUSE_PROVISION_USER`, the application's own ClickHouse user provisions the identities, which
+requires it to hold access management (`auth.accessManagement=true` in the ClickHouse chart, which defaults to
+`false`). Anything that can run SQL as that user could then mint users and grants. To avoid it, give
+provisioning its own account that is used only during provisioning and backend startup and then closed:
 
 1. **ClickHouse chart** (`deploy/chart/clickhouse`): set `provisioner.enabled=true`, `provisioner.password=<secret>`
    and `auth.accessManagement=false`. The chart then defines `fla_provisioner` in `users.d` (password read from
@@ -91,7 +96,7 @@ configs:
           <quota>default</quota>
           <grants>
             <query>GRANT ACCESS MANAGEMENT ON *.* WITH GRANT OPTION</query>
-            <query>GRANT SELECT, CREATE VIEW, DROP VIEW ON fastly_log_analytics.* WITH GRANT OPTION</query>
+            <query>GRANT SELECT, CREATE VIEW, DROP VIEW ON fla.* WITH GRANT OPTION</query>
           </grants>
         </fla_provisioner>
       </users>
@@ -128,8 +133,9 @@ Things to know before applying it:
 
 ## Adding a service
 
-Nothing to do: it is provisioned the next time the backend starts. Until then analysts on that service see
-`console_unavailable_for_analysts`.
+Nothing to do: new high-scale services provision their console identities immediately during service provisioning
+(and again on backend startup). If provisioning fails (for instance, because the ClickHouse account lacks
+rights), analysts on that service see `console_unavailable_for_analysts` until repaired.
 
 ## Verifying
 

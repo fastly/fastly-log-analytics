@@ -1,5 +1,3 @@
-"""Consolidated tests for test_fastly_api."""
-
 from __future__ import annotations
 
 import json
@@ -9,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from backend import config as svcconfig
+from backend.core.cache_state import VCL_ORIGIN_FETCHED_REGEX
 from backend.provision import fastly_api
 from backend.provision import session_scoring_orchestrator as sso
 from backend.provision.cmcd_fields import _CMCD_FIELD_NAMES, cmcd_snippet_names
@@ -21,8 +20,7 @@ from backend.provision.fastly_api import (
     load_log_format,
 )
 from backend.provision.session_scoring_orchestrator import scoring_snippet_names
-
-# ── load_log_format: defaults + override ───────────────────────────────────
+from tests.gates import docker_problem
 
 
 @pytest.fixture()
@@ -35,7 +33,6 @@ def _isolate_configs_dir(tmp_path, monkeypatch):
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_load_log_format_uses_standard_preset_and_respects_groups():
-    """No config supplied uses standard preset; custom groups produce a distinct log format."""
     out = fastly_api.load_log_format(None)
     assert isinstance(out, str) and "%{" in out and len(out) > 50
     out_min = fastly_api.load_log_format({"groups": ["A"], "field_overrides": {}})
@@ -44,7 +41,6 @@ def test_load_log_format_uses_standard_preset_and_respects_groups():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_load_log_format_keeps_standard_fields_when_only_custom_fields_present():
-    """A log_fields carrying custom_fields but no groups/preset must still emit standard fields."""
     fmt = load_log_format(
         {
             "custom_fields": [
@@ -63,9 +59,6 @@ def test_load_log_format_keeps_standard_fields_when_only_custom_fields_present()
     assert "req.url" in load_log_format(None)
 
 
-# ── validate_log_format: length + regex paths ──────────────────────────────
-
-
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_validate_log_format_standard_preset_and_falco_fallback():
     """Default preset is valid with or without falco on PATH."""
@@ -78,7 +71,6 @@ def test_validate_log_format_standard_preset_and_falco_fallback():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_validate_log_format_flags_oversize_format_with_attribution():
-    """Log format > 16000 chars → LOG_FORMAT_TOO_LONG with built-in vs custom breakdown."""
     cfg = {
         "groups": ["A"],
         "custom_fields": [{"name": f"f{i}", "enabled": True, "vcl_log_expression": "X" * 100} for i in range(50)],
@@ -92,13 +84,9 @@ def test_validate_log_format_flags_oversize_format_with_attribution():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_validate_log_format_swallows_generation_failure():
-    """If log_fields.generate_log_format raises, return a single error rather than crashing."""
     with patch("backend.provision.fastly_api.lf.generate_log_format", side_effect=ValueError("bad config")):
         errors = fastly_api.validate_log_format({"groups": ["A"]})
     assert len(errors) == 1 and "Could not generate log format" in errors[0] and "bad config" in errors[0]
-
-
-# ── _validate_log_format_regex: pure VCL syntax checks ─────────────────────
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
@@ -122,7 +110,6 @@ def test_validate_log_format_swallows_generation_failure():
     ],
 )
 def test_validate_log_format_regex_cases(raw: str, expected_substrings: list[str]):
-    """Validate pure VCL regex checks across clean, broken, multi-slot, and nested inputs."""
     errors = fastly_api._validate_log_format_regex(raw)
     if not expected_substrings:
         assert errors == []
@@ -135,17 +122,12 @@ def test_validate_log_format_regex_cases(raw: str, expected_substrings: list[str
 @pytest.mark.usefixtures("_isolate_configs_dir")
 @pytest.mark.parametrize("op", [">", "<", ">=", "<=", "!=", "=="])
 def test_validate_log_format_regex_catches_bare_comparison_for_each_operator(op):
-    """All 6 comparison operators trigger the missing left-hand side check."""
     errors = fastly_api._validate_log_format_regex(f'%{{if({op} 5, "a", "b")}}V')
     assert any("missing left-hand side" in e for e in errors)
 
 
-# ── generate_capture_vcl: snippet keys & invariants ────────────────────────
-
-
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_generate_capture_vcl_subroutine_keys_and_group_l():
-    """Base subroutines always emitted; Group L adds origin subroutines and instrumentation."""
     base = fastly_api.generate_capture_vcl({"groups": ["A"], "field_overrides": {}})
     assert {"recv", "miss", "pass"} <= base.keys()
     assert not ({"fetch", "error", "deliver"} & base.keys())
@@ -169,7 +151,6 @@ def test_capture_vcl_uses_fastly_ff_edge_detect_and_never_references_shield_auth
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_edge_data_mapping_and_safe_max_invariants():
-    """EDGE_DATA_MAPPING covers documented subfields with non-empty VCL expressions; safe max is within bounds."""
     m = fastly_api.EDGE_DATA_MAPPING
     for key in ("country", "city", "lat", "lon", "asn", "rtt", "ja3", "ja4"):
         assert key in m
@@ -180,7 +161,6 @@ def test_edge_data_mapping_and_safe_max_invariants():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_generate_capture_vcl_custom_edge_and_origin_fields():
-    """Custom edge fields land in recv; custom origin fields emit fetch snippet even without Group L."""
     edge_out = fastly_api.generate_capture_vcl(
         {
             "groups": ["A"],
@@ -190,7 +170,7 @@ def test_generate_capture_vcl_custom_edge_and_origin_fields():
                     "name": "my_custom",
                     "enabled": True,
                     "collection_stage": "edge",
-                    "duckdb_type": "VARCHAR",
+                    "sql_type": "VARCHAR",
                     "value_type": "string",
                     "vcl_log_expression": "req.url",
                     "bytes_estimate": 20,
@@ -209,7 +189,7 @@ def test_generate_capture_vcl_custom_edge_and_origin_fields():
                     "name": "my_origin_field",
                     "enabled": True,
                     "collection_stage": "origin",
-                    "duckdb_type": "VARCHAR",
+                    "sql_type": "VARCHAR",
                     "value_type": "string",
                     "vcl_log_expression": "beresp.status",
                     "bytes_estimate": 20,
@@ -224,9 +204,6 @@ def test_generate_capture_vcl_custom_edge_and_origin_fields():
     )
 
 
-# ── miss_pass deliver-gate (falco-free string coverage, py SEAM-01) ─────────
-
-
 def _miss_pass_cfg(frequency: str) -> dict:
     return {
         "groups": ["A"],
@@ -236,7 +213,7 @@ def _miss_pass_cfg(frequency: str) -> dict:
                 "name": "origin_cache_state",
                 "enabled": True,
                 "collection_stage": "origin",
-                "duckdb_type": "VARCHAR",
+                "sql_type": "VARCHAR",
                 "value_type": "string",
                 "vcl_log_expression": "beresp.http.X-Cache",
                 "origin_log_frequency": frequency,
@@ -248,10 +225,10 @@ def _miss_pass_cfg(frequency: str) -> dict:
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_generate_capture_vcl_miss_pass_vs_all_frequency_deliver_gate():
-    """miss_pass fields promote only inside `fastly_info.state !~ "HIT"`, while `all` promotes unconditionally."""
+    """miss_pass fields promote only when the state's origin is ``fetched``, while `all` promotes unconditionally."""
     deliver = fastly_api.generate_capture_vcl(_miss_pass_cfg("miss_pass"))["deliver"]
     lines = deliver.splitlines()
-    guard = '  if (fastly_info.state !~ "HIT") {'
+    guard = f'  if (fastly_info.state ~ "{VCL_ORIGIN_FETCHED_REGEX}") {{'
     assert guard in lines, f"miss_pass deliver-gate missing or changed.\nDELIVER:\n{deliver}"
     gi = lines.index(guard)
     promote = "    set req.http.x-fos-origin-data:origin_cache_state = resp.http.x-fos-origin-data:origin_cache_state;"
@@ -294,12 +271,8 @@ def test_pure_statement_helpers_and_sampling_and_unified_edge_block():
         assert "set req.http.x-fos-edge-data:ip = client.ip;" in recv
 
 
-# ── Merged from test_fastly_api_orchestrators.py ─────────────────────────────
-
-
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_delete_cdn_service_deactivates_active_version_before_deleting():
-    """Must deactivate the active version FIRST and emit status callback events."""
     calls, statuses = [], []
 
     def fake_fastly(method, path, body=None, **kwargs):
@@ -328,7 +301,6 @@ def test_delete_cdn_service_deactivates_active_version_before_deleting():
     ids=["404_on_list", "404_on_delete", "502_on_delete_reraises"],
 )
 def test_delete_cdn_service_error_handling(list_exc, delete_exc, expected_calls, expect_raise):
-    """404 on version-list or DELETE is a no-op success; non-404 on DELETE propagates."""
     call_count = [0]
 
     def fake_fastly(method, path, **kwargs):
@@ -351,12 +323,56 @@ def test_delete_cdn_service_error_handling(list_exc, delete_exc, expected_calls,
     assert call_count[0] == expected_calls
 
 
-# ── remove_logging_endpoint ───────────────────────────────────────────────
+_SERVICE_DELETERS = {
+    "cdn": ("backend.provision.fastly_api.fastly", lambda: fastly_api.delete_cdn_service("svc", "Name", "tok")),
+    "frontend": (
+        "backend.provision.fastly_api.fastly",
+        lambda: fastly_api.delete_remote_frontend(remote_service_id="svc", token="tok"),
+    ),
+    "scoring": (
+        "backend.provision.session_scoring_orchestrator.fastly",
+        lambda: sso.delete_scoring_service("svc", scoring_config_store_id="cfg", token="tok"),
+    ),
+}
+
+
+@pytest.mark.usefixtures("_isolate_configs_dir")
+@pytest.mark.parametrize("deleter", sorted(_SERVICE_DELETERS))
+@pytest.mark.parametrize(
+    ("fail", "expect_service_delete", "expect_raise"),
+    [
+        (("PUT", "HTTP 503 deactivate"), True, None),
+        (("GET", "HTTP 404 not found"), False, None),
+        (("DELETE", "HTTP 500 boom"), True, "500"),
+    ],
+    ids=["deactivate_error_still_deletes", "missing_service_is_done", "delete_error_raises"],
+)
+def test_every_fastly_service_deleter_shares_one_error_policy(deleter, fail, expect_service_delete, expect_raise):
+    target, run = _SERVICE_DELETERS[deleter]
+    calls: list[tuple[str, str]] = []
+
+    def fake_fastly(method, path, body=None, **kwargs):
+        calls.append((method, path))
+        if method == fail[0] and path.startswith("/service/svc"):
+            raise RuntimeError(fail[1])
+        if method == "GET":
+            return [{"number": 3, "active": True}]
+        return {}
+
+    with patch(target, side_effect=fake_fastly):
+        if expect_raise:
+            with pytest.raises(RuntimeError, match=expect_raise):
+                run()
+        else:
+            run()
+
+    assert (("DELETE", "/service/svc") in calls) is expect_service_delete
+    if deleter == "scoring" and not expect_raise:
+        assert ("DELETE", "/resources/stores/config/cfg") in calls
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_remove_logging_endpoint_no_op_when_no_active_version():
-    """No active version → warn and return (no API mutations)."""
     with (
         patch("backend.provision.fastly_api.get_active_version", return_value=None),
         patch("backend.provision.fastly_api.fastly") as mock_fastly,
@@ -366,7 +382,7 @@ def test_remove_logging_endpoint_no_op_when_no_active_version():
 
 
 def _run_remove_endpoint_scenario(
-    endpoints: list[str],
+    endpoints: dict[str, str],
     *,
     snippets: list[dict] | None = None,
     snippet_delete_404: bool = False,
@@ -388,7 +404,7 @@ def _run_remove_endpoint_scenario(
 
     with (
         patch("backend.provision.fastly_api.get_active_version", return_value=5),
-        patch("backend.provision.fastly_api.list_s3_endpoints", return_value=endpoints),
+        patch("backend.provision.fastly_api.list_log_endpoints", return_value=endpoints),
         patch("backend.provision.fastly_api.fastly", side_effect=fake_fastly),
     ):
         fastly_api.remove_logging_endpoint("svc-id", "MyEndpoint", "tok")
@@ -397,26 +413,45 @@ def _run_remove_endpoint_scenario(
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_remove_logging_endpoint_absent_vs_present_and_404_tolerance():
-    """Absent endpoint skips endpoint DELETE; present endpoint deletes endpoint+snippets; 404 on snippet is swallowed."""
-    absent_calls = _run_remove_endpoint_scenario(["OtherEndpoint"])
+    absent_calls = _run_remove_endpoint_scenario({"OtherEndpoint": "fos"})
     assert any("clone" in p for _, p in absent_calls)
-    assert not any("logging/s3/MyEndpoint" in p for m, p in absent_calls if m == "DELETE")
+    assert not any("logging/fos/MyEndpoint" in p for m, p in absent_calls if m == "DELETE")
+    assert not any("logging/s3" in p for _, p in absent_calls)
     assert any("validate" in p for _, p in absent_calls)
 
     present_calls = _run_remove_endpoint_scenario(
-        ["MyEndpoint"],
+        {"MyEndpoint": "fos"},
         snippets=[{"name": "Fastly Log Analytics - vcl_recv"}, {"name": "Fastly Log Analytics - vcl_deliver"}],
     )
-    assert any("logging/s3/MyEndpoint" in p for m, p in present_calls if m == "DELETE")
+    assert any("logging/fos/MyEndpoint" in p for m, p in present_calls if m == "DELETE")
+    assert not any("logging/s3" in p for _, p in present_calls)
     assert any("snippet/" in p for m, p in present_calls if m == "DELETE")
     assert any("activate" in p for m, p in present_calls if m == "PUT")
 
-    _run_remove_endpoint_scenario(["MyEndpoint"], snippet_delete_404=True)
+    _run_remove_endpoint_scenario({"MyEndpoint": "fos"}, snippet_delete_404=True)
+
+
+@pytest.mark.usefixtures("_isolate_configs_dir")
+def test_remove_logging_endpoint_deletes_each_managed_fos_endpoint():
+    calls = _run_remove_endpoint_scenario(
+        {
+            "MyEndpoint": "fos",
+            "Fastly RUM Logs": "fos",
+            "Fastly Object Storage Logs": "fos",
+            "MyEndpoint (copy)": "fos",
+            "Customer Archive": "fos",
+        }
+    )
+    deleted = sorted(p.split("/version/6/", 1)[1] for m, p in calls if m == "DELETE" and "/logging/" in p)
+    assert deleted == [
+        "logging/fos/Fastly%20Object%20Storage%20Logs",
+        "logging/fos/Fastly%20RUM%20Logs",
+        "logging/fos/MyEndpoint",
+    ]
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_remove_logging_endpoint_rolls_back_on_validation_failure():
-    """If validation of the draft fails, the old active version (5) is re-activated."""
     activate_calls = []
 
     def fake_fastly(method, path, body=None, **kwargs):
@@ -430,7 +465,7 @@ def test_remove_logging_endpoint_rolls_back_on_validation_failure():
 
     with (
         patch("backend.provision.fastly_api.get_active_version", return_value=5),
-        patch("backend.provision.fastly_api.list_s3_endpoints", return_value=["MyEndpoint"]),
+        patch("backend.provision.fastly_api.list_log_endpoints", return_value={"MyEndpoint": "fos"}),
         patch("backend.provision.fastly_api.fastly", side_effect=fake_fastly),
     ):
         with pytest.raises(RuntimeError, match="Validation failed"):
@@ -439,17 +474,18 @@ def test_remove_logging_endpoint_rolls_back_on_validation_failure():
     assert any("/version/5/activate" in p for p in activate_calls)
 
 
-# ── ensure_cdn_service & redeploy_cdn_vcl ─────────────────────────────────
-
-
-def _reconciler_writing_cdn_id(cdn_id: str, *, then_raise: Exception | None = None, version: int = 1) -> MagicMock:
+def _reconciler_writing_cdn_id(
+    cdn_id: str, *, then_raise: Exception | None = None, version: int = 1, created: bool = True
+) -> MagicMock:
     """Stand-in for ``reconcile_cdn_service_state`` that persists the CDN id the way the real one does."""
 
-    def _reconcile(logging_service_id, token, status_cb=None, activate=True):
+    def _reconcile(logging_service_id, token, status_cb=None, activate=True, on_created=None):
         svcconfig.mutate_config(logging_service_id, lambda c: c.setdefault("fos_proxy", {}).update(service_id=cdn_id))
+        if created and on_created is not None:
+            on_created(cdn_id)
         if then_raise is not None:
             raise then_raise
-        return ReconciliationResult(service_id=cdn_id, activated_version=version)
+        return ReconciliationResult(service_id=cdn_id, activated_version=version, created=created)
 
     return MagicMock(side_effect=_reconcile)
 
@@ -462,7 +498,6 @@ def test_ensure_cdn_service_missing_logging_service_id():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_redeploy_cdn_vcl_success_and_error_paths():
-    """Verify redeploy_cdn_vcl maps cdn_service_id, persists rate_limiting, and handles missing/failing reconciles."""
     mock_config = {"service_id": "service-id", "cdn_service_id": "cdn-id", "fos_proxy": {}}
     svcconfig.save_config("service-id", dict(mock_config))
 
@@ -494,7 +529,6 @@ def test_redeploy_cdn_vcl_success_and_error_paths():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_ensure_cdn_service_success():
-    """Verify ensure_cdn_service merges configs, writes them to disk, calls reconciler, and detects rate limiting."""
     input_cfg = {
         "logging_service_id": "log-svc-123",
         "cdn_service_name": "MyCDN",
@@ -508,12 +542,18 @@ def test_ensure_cdn_service_success():
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=True) as mock_detect,
     ):
         result = fastly_api.ensure_cdn_service(input_cfg, "AK", "SK", "tok", status_cb=statuses.append)
-        assert result == {"id": "cdn-new-123", "name": "MyCDN", "rate_limiting": True}
+        assert result == {
+            "id": "cdn-new-123",
+            "name": "MyCDN",
+            "cdn_url": "https://mycdn.example.com",
+            "rate_limiting": True,
+            "created": True,
+        }
         written_json = svcconfig.load_config("log-svc-123")
         assert written_json["fos_access_key_id"] == "AK" and written_json["fos_secret_access_key"] == "SK"
         assert written_json["cdn_service_name"] == "MyCDN"
         mock_reconcile.assert_called_with(
-            logging_service_id="log-svc-123", token="tok", status_cb=statuses.append, activate=True
+            logging_service_id="log-svc-123", token="tok", status_cb=statuses.append, activate=True, on_created=None
         )
         mock_detect.assert_called_with("tok", "log-svc-123")
 
@@ -533,13 +573,21 @@ def test_ensure_cdn_service_rate_limiting_scenarios(detection_val):
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
-@pytest.mark.parametrize("then_raise", [None, RuntimeError("Validation failed")], ids=["success", "after_failure"])
-def test_ensure_cdn_service_on_created_callback(then_raise):
+@pytest.mark.parametrize(
+    ("then_raise", "created", "expected_ids"),
+    [
+        (None, True, ["cdn-new-123"]),
+        (RuntimeError("Validation failed"), True, ["cdn-new-123"]),
+        (None, False, []),
+    ],
+    ids=["success", "after_failure", "existing_reused"],
+)
+def test_ensure_cdn_service_on_created_callback(then_raise, created, expected_ids):
     created_ids = []
     with (
         patch(
             "backend.provision.declarative.reconciler.reconcile_cdn_service_state",
-            _reconciler_writing_cdn_id("cdn-new-123", then_raise=then_raise),
+            _reconciler_writing_cdn_id("cdn-new-123", then_raise=then_raise, created=created),
         ),
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=None),
     ):
@@ -552,14 +600,10 @@ def test_ensure_cdn_service_on_created_callback(then_raise):
             fastly_api.ensure_cdn_service(
                 {"logging_service_id": "log-svc-123"}, "AK", "SK", "tok", on_created=created_ids.append
             )
-    assert created_ids == ["cdn-new-123"]
-
-
-# ── update_logging_endpoint (SSE generator) ──────────────────────────────
+    assert created_ids == expected_ids
 
 
 def _drain(gen):
-    """Consume an SSE generator into (events, exception_or_None)."""
     events = []
     try:
         for e in gen:
@@ -576,11 +620,13 @@ def _run_reconciled_endpoint_update(
     active_version: int | None = 10,
     stored_cfg: dict | None = None,
 ):
+    sid = cfg_in["logging_service_id"]
     if stored_cfg is None:
-        stored_cfg = {"logging_enabled": True, "log_fields": {}}
+        stored_cfg = {"service_id": sid, "logging_enabled": True, "log_fields": {}}
+    else:
+        stored_cfg = {"service_id": sid, **stored_cfg}
+    svcconfig.save_config(sid, stored_cfg)
     with (
-        patch("backend.config.load_config", return_value=stored_cfg),
-        patch("backend.config.save_config"),
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=None),
         patch("backend.core.fastly.client.get_active_version", return_value=active_version),
         patch("backend.provision.declarative.reconciler.reconcile_vcl_state", return_value=reconcile_result),
@@ -685,12 +731,13 @@ def _run_update_logging_endpoint(cfg_in, stored_cfg):
     ):
         events, exc = _drain(fastly_api.update_logging_endpoint(cfg_in, "tok"))
     assert exc is None, f"generator raised: {exc}"
-    return json.loads(svcconfig.config_path("svc-id").read_text()), events
+    cfg = svcconfig._read_config_fresh("svc-id")
+    assert cfg is not None
+    return cfg, events
 
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_update_logging_endpoint_cmcd_and_custom_fields_convergence():
-    """Preserve custom_fields on group-only updates, re-assert CMCD when enabled, and strip CMCD when disabled."""
     stored_enabled = {
         "logging_enabled": True,
         "cmcd": {"enabled": True, "mode": "query_string", "version": 1},
@@ -698,8 +745,8 @@ def test_update_logging_endpoint_cmcd_and_custom_fields_convergence():
             "schema_version": 2,
             "groups": ["A", "B"],
             "custom_fields": [
-                {"name": "my_custom", "duckdb_type": "VARCHAR", "enabled": True},
-                {"name": "cmcd_sid", "duckdb_type": "VARCHAR", "enabled": True},
+                {"name": "my_custom", "sql_type": "VARCHAR", "enabled": True},
+                {"name": "cmcd_sid", "sql_type": "VARCHAR", "enabled": True},
             ],
         },
     }
@@ -740,18 +787,21 @@ def test_update_logging_endpoint_cmcd_and_custom_fields_convergence():
 
 @pytest.mark.usefixtures("_isolate_configs_dir")
 def test_update_logging_endpoint_rate_limiting_flag_refresh_and_skip():
-    """Refreshes rate_limiting flag when service config exists; skips probe when load_config returns None."""
     svcconfig.save_config("svc", {"provisioning": {"rate_limiting": True}, "log_fields": {"groups": ["A"]}})
     with (
         patch("backend.provision.fastly_api.account_has_rate_limiting", return_value=False),
-        patch("backend.provision.fastly_api.get_active_version", return_value=None),
+        patch(
+            "backend.provision.declarative.reconciler.transactional_vcl_reconcile",
+            side_effect=RuntimeError("no active version"),
+        ),
     ):
         events, exc = _drain(
             fastly_api.update_logging_endpoint(
                 {"logging_service_id": "svc", "endpoint_name": "ep", "log_period": 60}, "tok"
             )
         )
-    assert json.loads(svcconfig.config_path("svc").read_text())["provisioning"]["rate_limiting"] is False
+    cfg_after = svcconfig._read_config_fresh("svc")
+    assert cfg_after is not None and cfg_after["provisioning"]["rate_limiting"] is True
     assert any(e.get("type") == "status" and "rate limiting" in e.get("message", "").lower() for e in events)
     assert isinstance(exc, RuntimeError)
 
@@ -767,9 +817,6 @@ def test_update_logging_endpoint_rate_limiting_flag_refresh_and_skip():
             )
         )
     assert isinstance(exc2, RuntimeError)
-
-
-# ── account_has_rate_limiting & service_has_scoring_pragmas ──────────────
 
 
 def _vcl_with(pragma_line: str) -> str:
@@ -865,8 +912,6 @@ def test_service_has_scoring_pragmas_requires_both_pragmas(vcl, expected):
         assert fastly_api.service_has_scoring_pragmas("svc_1", "tok") is None
 
 
-# ── Merged from test_teardown_dereference_order.py ───────────────────────────
-
 CUSTOMER_SNIPPETS = ["Session Tracking - Recv", "Session Tracking - Deliver", "force_ssl", "Cache Overrides"]
 OUR_SNIPPETS = [
     "Fastly Log Analytics - vcl_recv",
@@ -879,7 +924,6 @@ OUR_SNIPPETS = [
 
 
 def _run_remove(snippet_names, deleted_sink):
-    """Drive remove_logging_endpoint against a faked Fastly."""
 
     def fake_fastly(method, path, body=None, **kwargs):
         if method == "GET" and path.endswith("/snippet"):
@@ -901,7 +945,7 @@ def _run_remove(snippet_names, deleted_sink):
     with (
         patch.object(fastly_api, "fastly", side_effect=fake_fastly),
         patch.object(fastly_api, "get_active_version", return_value=98),
-        patch.object(fastly_api, "list_s3_endpoints", return_value=["Fastly Object Storage Logs"]),
+        patch.object(fastly_api, "list_log_endpoints", return_value={"Fastly Object Storage Logs": "fos"}),
     ):
         fastly_api.remove_logging_endpoint("svc-td", "Fastly Object Storage Logs", "tok")
 
@@ -954,23 +998,12 @@ def test_scoring_teardown_aborts_when_vcl_strip_fails_and_proceeds_when_gone():
     mock_delete_ok.assert_called_once()
 
 
-# ── Merged from tests/utils/test_fastly_utils.py ──
-
-"""Consolidated tests for test_fastly_utils."""
-
-
 import pytest
 
 from backend.core.fastly.client import load_vcl, parse_period, region_endpoint
 
 
 def test_load_vcl_orders_auth_before_native_request_handling():
-    """Verify the authentication check (and its 401 Unauthorized block) is
-    strictly defined before Fastly's native request handling — the
-    ``#FASTLY recv`` macro, which is where the FASTLYPURGE method is
-    processed. This ordering prevents an unauthenticated client from
-    triggering a cache eviction.
-    """
     vcl = load_vcl()
     assert vcl is not None
 
@@ -1009,10 +1042,8 @@ def test_load_vcl_authenticates_only_at_the_edge():
     """
     vcl = load_vcl()
 
-    # The marker mechanism must be fully gone.
     assert "X-Edge-CDN-Auth" not in vcl, "X-Edge-CDN-Auth shield marker should be removed"
 
-    # The auth 401 must live inside the edge-only guard.
     recv_start = vcl.index("sub vcl_recv {")
     recv_body = vcl[recv_start : vcl.index("sub vcl_hash")]
     edge_guard = "if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {"
@@ -1021,13 +1052,12 @@ def test_load_vcl_authenticates_only_at_the_edge():
     assert guard_pos != -1, "missing edge-only guard (req.restarts == 0 && visits_this_service == 0)"
     assert auth_401_pos != -1, "missing auth 401 block in vcl_recv"
     assert guard_pos < auth_401_pos, "auth gate must be inside the edge-only guard"
-    # The auth gate must still check the client key from the cdn_auth dict.
     assert 'table.lookup(cdn_auth, "secret"' in recv_body, "auth gate must check cdn_auth.secret"
 
 
 @pytest.mark.security_regression
 def test_load_vcl_x_amz_date_rounds_seconds_to_minute_boundary():
-    """Finding 006: a per-request ``x-amz-date`` makes every concurrent
+    """A per-request ``x-amz-date`` makes every concurrent
     request to the same FOS object produce a unique SigV4 signature, which
     defeats Fastly's per-(URL, method) collapsed-forwarding / request
     coalescing — instead of one in-flight fetch serving an entire burst,
@@ -1044,18 +1074,10 @@ def test_load_vcl_x_amz_date_rounds_seconds_to_minute_boundary():
     amz_lines = [line for line in vcl.splitlines() if "x-amz-date" in line and "strftime" in line]
     assert amz_lines, "x-amz-date assignment line missing from VCL"
     assignment = amz_lines[0]
-    # The fix replaces ``%S`` (per-second) with literal ``00`` so all
-    # requests within a minute produce the same signed timestamp.
-    assert "%H%M00Z" in assignment, (
-        f"x-amz-date strftime format must pin seconds to 00 (finding 006); got: {assignment!r}"
-    )
-    # Negative: the pre-fix per-second ``%S`` form must NOT remain.
+    assert "%H%M00Z" in assignment, f"x-amz-date strftime format must pin seconds to 00; got: {assignment!r}"
     assert 'strftime({"%Y%m%dT%H%M%SZ"}, now);' not in vcl, (
         "unrounded x-amz-date strftime still present — fix not applied"
     )
-
-
-# ── region_endpoint: FOS host construction ─────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1067,9 +1089,6 @@ def test_load_vcl_x_amz_date_rounds_seconds_to_minute_boundary():
 )
 def test_region_endpoint(region, expected):
     assert region_endpoint(region) == expected
-
-
-# ── parse_period: input validation ─────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1092,9 +1111,6 @@ def test_parse_period_valid_inputs(raw, expected):
 def test_parse_period_invalid_format_raises(raw):
     with pytest.raises(ValueError, match="Cannot parse period"):
         parse_period(raw)
-
-
-# ── load_vcl: rate_limiting=False strips the rate-limit blocks ─────────────────
 
 
 def test_load_vcl_with_rate_limiting_false_strips_ratelimit_blocks():
@@ -1121,10 +1137,8 @@ def test_load_vcl_with_rate_limiting_false_strips_ratelimit_blocks():
     assert 'error 401 "Unauthorized"' in vcl_without
 
 
-# ── Merged from test_fastly_mock_mode.py ──────────────────────────────────────────────
-
 from backend.core.fastly.client import fastly, is_mock_mode, mock_response
-from backend.core.rollups.security_dims import fetch_verified_bots_paged
+from backend.cron.jobs.metadata import fetch_verified_bots_paged
 
 
 def test_is_mock_mode_reads_env(monkeypatch):
@@ -1144,21 +1158,16 @@ def test_mock_response_post_service_returns_id_and_name():
 
 
 def test_mock_response_get_service_returns_empty_list():
-    # find_service_by_name pages this — empty means "name is novel".
     assert mock_response("GET", "/service") == []
 
 
 def test_mock_response_unknown_endpoint_returns_ok_envelope():
-    # Default catch-all — keeps an unfamiliar journey moving without
-    # making up specific fields a future test could false-pin against.
     assert mock_response("GET", "/totally/uncovered/endpoint") == {"ok": True}
 
 
 def test_mock_response_access_key_create_shape():
-    # The mock returns the FLAT shape `ensure_fos_access_key` reads
-    # (`key["access_key"]` / `key["secret_key"]`), not the JSON:API
-    # `data.attributes.*` wrapper. Mirrors the orchestrator's
-    # actual access pattern (backend/provision/fos_setup.py:368-376).
+    # mock_response returns the flat `access_key` / `secret_key` shape read by
+    # `backend.provision.fos_setup.ensure_fos_access_key` rather than JSON:API `data.attributes`.
     out = mock_response("POST", "/resources/object-storage/access-keys", {"description": "x"})
     assert out["access_key"] == "AKIA_MOCK"
     assert out["secret_key"] == "SECRET_MOCK"  # gitleaks:allow — canned mock secret, not real
@@ -1166,8 +1175,6 @@ def test_mock_response_access_key_create_shape():
 
 
 def test_fastly_client_short_circuits_in_mock_mode(monkeypatch):
-    """In mock mode the production fastly() must skip the real urlopen
-    path entirely and return the fixture shape. Sanity: any token works."""
     monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
     out = fastly("POST", "/service", {"name": "Smoke"}, token="any-token")
     assert out["id"] == "mock-svc-id"
@@ -1175,8 +1182,6 @@ def test_fastly_client_short_circuits_in_mock_mode(monkeypatch):
 
 
 def test_ngwaf_short_circuits_in_mock_mode(monkeypatch):
-    """In mock mode fetch_verified_bots_paged yields one empty page and
-    stops — no real /ngwaf/v1/workspaces/:id/requests call is made."""
     monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
     pages = list(
         fetch_verified_bots_paged(
@@ -1187,8 +1192,6 @@ def test_ngwaf_short_circuits_in_mock_mode(monkeypatch):
     )
     assert pages == [([], None, 0)]
 
-
-# ── Merged from test_refresh_fastly_cidrs.py ──────────────────────────────────────────────
 
 import importlib.util
 import sys
@@ -1201,7 +1204,6 @@ SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "refresh_fastly_
 
 
 def _load_module():
-    """Load ``refresh_fastly_cidrs`` from scripts/ as an importable module."""
     spec = importlib.util.spec_from_file_location("refresh_fastly_cidrs", SCRIPT_PATH)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -1213,8 +1215,6 @@ def _load_module():
 refresh = _load_module()
 
 
-# Captured 2026-06-03 Fastly public-ip-list payload (trimmed; ipv6 retained
-# so we exercise the "ignore v6" path of the script).
 SAMPLE_FASTLY_RESPONSE = {
     "addresses": [
         "151.101.0.0/16",
@@ -1243,8 +1243,6 @@ SAMPLE_CADDYFILE = """\
 
 
 def test_sort_cidrs_orders_by_octet_then_prefix():
-    """Sort must produce a deterministic, human-readable order so refreshes
-    with no upstream change are a no-op (idempotency)."""
     out = refresh.sort_cidrs(["199.232.0.0/16", "23.235.32.0/20", "151.101.0.0/16"])
     assert out == ["23.235.32.0/20", "151.101.0.0/16", "199.232.0.0/16"]
 
@@ -1258,18 +1256,13 @@ def test_rewrite_caddyfile_replaces_remote_ip_line_only():
     out = refresh.rewrite_caddyfile(SAMPLE_CADDYFILE, cidrs)
 
     assert "remote_ip 23.235.32.0/20 151.101.0.0/16" in out
-    # Original CIDRs are gone.
     assert "1.1.1.0/24" not in out
-    # Surrounding lines untouched.
     assert "import security_headers" in out
     assert "request_header @from_fastly_v4 X-Forwarded-For" in out
-    # Tab indentation preserved.
     assert "\t\tremote_ip" in out
 
 
 def test_rewrite_caddyfile_is_idempotent():
-    """Running twice with the same CIDR list must converge — second pass
-    is a no-op. Guards against the script appending instead of replacing."""
     cidrs = ["23.235.32.0/20", "151.101.0.0/16"]
     once = refresh.rewrite_caddyfile(SAMPLE_CADDYFILE, cidrs)
     twice = refresh.rewrite_caddyfile(once, cidrs)
@@ -1277,14 +1270,11 @@ def test_rewrite_caddyfile_is_idempotent():
 
 
 def test_rewrite_caddyfile_raises_when_matcher_missing():
-    """If somebody renames the matcher the script must fail loud, not
-    silently leave the Caddyfile unchanged."""
     with pytest.raises(RuntimeError, match="@from_fastly_v4"):
         refresh.rewrite_caddyfile(":80 {\n\tlog\n}\n", ["1.1.1.0/24"])
 
 
 def test_fetch_fastly_cidrs_parses_v4_only_and_sorts():
-    """Mocked transport — exercises JSON parsing + sort without network."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url == refresh.FASTLY_PUBLIC_IP_LIST
@@ -1294,7 +1284,6 @@ def test_fetch_fastly_cidrs_parses_v4_only_and_sorts():
     with httpx.Client(transport=transport) as client:
         out = refresh.fetch_fastly_cidrs(client=client)
 
-    # Sorted by octet; ipv6 dropped entirely.
     assert out == [
         "23.235.32.0/20",
         "43.249.72.0/22",
@@ -1305,8 +1294,6 @@ def test_fetch_fastly_cidrs_parses_v4_only_and_sorts():
 
 
 def test_fetch_fastly_cidrs_rejects_empty_v4_list():
-    """Empty allow-list would lock the matcher to nothing — refuse loudly
-    instead of writing an empty CIDR set into production."""
 
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b'{"addresses": [], "ipv6_addresses": []}')
@@ -1314,9 +1301,6 @@ def test_fetch_fastly_cidrs_rejects_empty_v4_list():
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(RuntimeError, match="empty allow-list"):
             refresh.fetch_fastly_cidrs(client=client)
-
-
-# ── Merged from test_pop_utils.py ──────────────────────────────────────────────
 
 
 import pytest
@@ -1327,36 +1311,43 @@ from backend.utils import pop_utils
 @pytest.fixture
 def isolated_cache(tmp_path, monkeypatch):
     cache = tmp_path / "pop_locations.json"
-    monkeypatch.setattr(pop_utils, "CACHE_FILE", str(cache))
+    cache.write_text("{}")
+    monkeypatch.setattr(pop_utils, "_BUNDLED_FILE", cache)
+    monkeypatch.setattr("backend.config.list_configs", lambda: [])
+    pop_utils._lat_lon_cache.clear()
+    pop_utils._loc_cache.clear()
     return cache
-
-
-# ── fetch_pop_locations ──────────────────────────────────────────────────────
 
 
 def test_fetch_returns_false_for_empty_api_key(isolated_cache):
     assert pop_utils.fetch_pop_locations("") is False
     assert pop_utils.fetch_pop_locations(None) is False  # type: ignore[arg-type]
-    # Nothing was written
-    assert not isolated_cache.exists()
+    assert isolated_cache.read_text() == "{}"
 
 
 def test_fetch_writes_cache_on_success(isolated_cache):
     sample = [{"code": "JFK", "coordinates": {"latitude": 40.6, "longitude": -73.8}}]
+    saved: dict = {}
 
-    with patch("backend.core.fastly.client.fastly", return_value=sample):
-        ok = pop_utils.fetch_pop_locations("api-key")
+    def _mutate(_service_id, updater):
+        updater(saved)
+        return saved
+
+    with (
+        patch("backend.core.fastly.client.fastly", return_value=sample),
+        patch("backend.utils.router_utils.mutate_service_config", side_effect=_mutate),
+    ):
+        ok = pop_utils.fetch_pop_locations("api-key", "svc")
 
     assert ok is True
-    assert isolated_cache.exists()
-    assert json.loads(isolated_cache.read_text()) == sample
+    assert saved["pop_locations_overlay"]["source"] == "fastly_datacenters_api"
+    assert saved["pop_locations_overlay"]["pops"] == sample
 
 
 def test_fetch_returns_false_on_network_error(isolated_cache):
     with patch("backend.core.fastly.client.fastly", side_effect=RuntimeError("boom")):
-        ok = pop_utils.fetch_pop_locations("api-key")
+        ok = pop_utils.fetch_pop_locations("api-key", "svc")
     assert ok is False
-    assert not isolated_cache.exists()
 
 
 def test_fetch_passes_api_key_to_fastly_client(isolated_cache):
@@ -1365,13 +1356,13 @@ def test_fetch_passes_api_key_to_fastly_client(isolated_cache):
     a missing/wrong token returns the API's public dataset (different
     shape) and silently breaks the cache.
     """
-    with patch("backend.core.fastly.client.fastly", return_value=[]) as mock_fastly:
-        pop_utils.fetch_pop_locations("my-secret-token")
+    with (
+        patch("backend.core.fastly.client.fastly", return_value=[]) as mock_fastly,
+        patch("backend.utils.router_utils.mutate_service_config"),
+    ):
+        pop_utils.fetch_pop_locations("my-secret-token", "svc")
 
     mock_fastly.assert_called_once_with("GET", "/datacenters", token="my-secret-token")
-
-
-# ── get_pop_locations ────────────────────────────────────────────────────────
 
 
 def test_get_returns_empty_when_cache_missing(isolated_cache):
@@ -1379,52 +1370,36 @@ def test_get_returns_empty_when_cache_missing(isolated_cache):
 
 
 def test_get_returns_cached_data(isolated_cache):
-    data = [{"code": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}}]
+    data = {"LHR": [51.5, -0.1]}
     isolated_cache.write_text(json.dumps(data))
-    assert pop_utils.get_pop_locations() == data
+    assert pop_utils.get_pop_locations() == [
+        {"code": "LHR", "name": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}}
+    ]
 
 
-def test_get_returns_empty_for_corrupt_cache(isolated_cache):
-    """A truncated or non-JSON file must not raise — just return empty."""
-    isolated_cache.write_text("{ not valid json")
+def test_get_ignores_malformed_bundled_entries(isolated_cache):
+    isolated_cache.write_text(json.dumps({"BAD": [1.0], "ALSO_BAD": "not-coordinates"}))
     assert pop_utils.get_pop_locations() == []
 
 
-# ── get_pop_lat_lon_map ──────────────────────────────────────────────────────
-
-
 def test_lat_lon_map_extracts_coords_per_code(isolated_cache):
-    data = [
-        {"code": "JFK", "coordinates": {"latitude": 40.6, "longitude": -73.8}},
-        {"code": "LHR", "coordinates": {"latitude": 51.5, "longitude": -0.1}},
-    ]
+    data = {"JFK": [40.6, -73.8], "LHR": [51.5, -0.1]}
     isolated_cache.write_text(json.dumps(data))
     got = pop_utils.get_pop_lat_lon_map()
     assert got == {"JFK": (40.6, -73.8), "LHR": (51.5, -0.1)}
 
 
 def test_lat_lon_map_skips_entries_missing_required_fields(isolated_cache):
-    """A POP without coordinates (or with missing latitude/longitude) must
-    be silently skipped — the alternative is a crash in the consumer."""
-    data = [
-        {"code": "GOOD", "coordinates": {"latitude": 1.0, "longitude": 2.0}},
-        {"code": "NO_COORDS"},  # no coordinates key
-        {"code": "PARTIAL", "coordinates": {"latitude": 3.0}},  # missing longitude
-        {"coordinates": {"latitude": 4.0, "longitude": 5.0}},  # no code
-    ]
+    data = {"GOOD": [1.0, 2.0], "NO_COORDS": None, "PARTIAL": [3.0]}
     isolated_cache.write_text(json.dumps(data))
     got = pop_utils.get_pop_lat_lon_map()
     assert got == {"GOOD": (1.0, 2.0)}
 
 
-def test_lat_lon_map_returns_empty_for_non_list_cache(isolated_cache):
-    """Defensive: if the cache ever contains a dict instead of a list
-    (legacy format, manual edit, etc.), don't crash."""
+def test_lat_lon_map_returns_empty_for_malformed_bundled_coordinates(isolated_cache):
     isolated_cache.write_text(json.dumps({"some": "object"}))
     assert pop_utils.get_pop_lat_lon_map() == {}
 
-
-# ── Merged from test_geo.py ──
 
 from backend.utils.countries import format_city_label
 
@@ -1459,7 +1434,6 @@ class TestFormatCityLabel:
         assert ", ARA" in result
 
     def test_none_like_empty_strings(self):
-        # The function coerces falsy to "" via `city = city or ""`
         result = format_city_label("", "", "")
         assert result == "Unknown"
 
@@ -1473,14 +1447,9 @@ class TestFormatCityLabel:
         assert lower == upper
 
 
-# ── Merged from test_provision_utils.py ──────────────────────────────────────────────
-
-
 import pytest
 
 import backend.provision.cli as pu
-
-# ── _highlight: regex-driven quote highlighting ──────────────────────────────
 
 
 def test_highlight_wraps_single_quoted_substring_in_magenta():
@@ -1503,9 +1472,6 @@ def test_highlight_handles_message_without_quotes():
     assert pu._highlight("no quotes here") == "no quotes here"
 
 
-# ── ask: prompt + default handling ───────────────────────────────────────────
-
-
 def test_ask_returns_user_input_when_provided():
     with patch("builtins.input", return_value="user-value"):
         assert pu.ask("what?") == "user-value"
@@ -1519,8 +1485,6 @@ def test_ask_returns_default_on_empty_input():
 
 
 def test_ask_returns_empty_string_when_no_default_and_no_input():
-    """No default and no input → empty string (not None) so callers can
-    safely call ``.strip()``, ``len()``, etc. without a None-check."""
     with patch("builtins.input", return_value=""):
         assert pu.ask("optional?") == ""
 
@@ -1528,9 +1492,6 @@ def test_ask_returns_empty_string_when_no_default_and_no_input():
 def test_ask_strips_whitespace_from_input():
     with patch("builtins.input", return_value="  value  "):
         assert pu.ask("what?") == "value"
-
-
-# ── ask_yes: Y/n parsing ─────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -1544,7 +1505,7 @@ def test_ask_strips_whitespace_from_input():
         ("N", False),
         ("no", False),
         ("NO", False),
-        ("", True),  # default=True (the default default)
+        ("", True),
     ],
 )
 def test_ask_yes_with_default_true(answer, expected):
@@ -1565,9 +1526,6 @@ def test_ask_yes_non_y_prefix_treated_as_no():
         assert pu.ask_yes("destroy?", default=False) is False
 
 
-# ── ask_int: validation retry loop ───────────────────────────────────────────
-
-
 def test_ask_int_returns_parsed_integer():
     with patch("builtins.input", return_value="42"):
         assert pu.ask_int("n?", default=10) == 42
@@ -1579,8 +1537,6 @@ def test_ask_int_returns_default_on_empty_input():
 
 
 def test_ask_int_retries_on_non_integer():
-    """First input is garbage → loop, second is valid → return. The
-    operator should never get a Python traceback for a typo."""
     inputs = iter(["abc", "9"])
     with patch("builtins.input", side_effect=lambda _: next(inputs)):
         assert pu.ask_int("n?", default=0) == 9
@@ -1598,12 +1554,7 @@ def test_ask_int_rejects_above_max_then_accepts():
         assert pu.ask_int("n?", default=0, max_val=100) == 50
 
 
-# ── Print helpers: structural pinning (no escape-code lock-in) ──────────────
-
-
 def test_fail_writes_to_stderr(capsys):
-    """``fail`` goes to stderr so the CLI ``set -o pipefail`` users
-    catch errors. The other helpers default to stdout."""
     pu.fail("boom")
     captured = capsys.readouterr()
     assert "boom" in captured.err
@@ -1633,11 +1584,7 @@ def test_banner_draws_separator_around_title(capsys):
     pu.banner("Welcome")
     out = capsys.readouterr().out
     assert "Welcome" in out
-    # Bar uses U+2501 BOX DRAWINGS HEAVY HORIZONTAL repeated 64 times
     assert "━" * 10 in out
-
-
-# ── _c: trivial wrapper, exercised here so it's not "uncovered" ─────────────
 
 
 def test_c_wraps_text_with_colour_and_reset():
@@ -1647,15 +1594,10 @@ def test_c_wraps_text_with_colour_and_reset():
     assert "hello" in wrapped
 
 
-# ── Merged from tests/utils/test_bounded_cache.py ──
-
 import ast
 import logging
 import math
-import os
 import re
-import shutil
-import socket
 import threading
 import time
 from datetime import UTC, datetime, timedelta, timezone
@@ -1671,11 +1613,10 @@ import backend.core.request_telemetry as query_registry
 import backend.cron.scheduler as system_jobs
 import backend.utils.telemetry as active_requests
 import backend.utils.telemetry as log_throttle
-import backend.utils.telemetry as sqlite_profiler
+import backend.utils.telemetry as statement_profiler
 import backend.utils.telemetry as structlog_config
 import backend.utils.tunnel as _session_mod
 from backend.core.metadata import base
-from backend.core.rollups._common import parse_hour_token
 from backend.utils import remote_access, tunnel
 from backend.utils.bounded_cache import BoundedLRUCache, BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import (
@@ -1728,9 +1669,19 @@ ROOT = Path(__file__).resolve().parents[2]
 _NOW = datetime(2026, 6, 29, 12, 30, 45, tzinfo=UTC)
 _INSIGHTS_NOW = datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC)
 _TS_SOURCE = ROOT / "frontend" / "lib" / "chartUtils.ts"
-_HOUR_KEYS = ["2026-10-19-00", "2026-10-19-23", "2026-02-28-23", "2024-02-29-12", "2026-1-5-3"]
-_BAD_KEYS = ["", "2026-10-19", "2026-10-19-24", "2026-13-01-00", "garbage", "2026-10-19T05", "2026-10-19-05-00"]
-_DROP_TABLE_FILES = sorted([*(ROOT / "backend" / "repositories").glob("*.py"), ROOT / "backend" / "core" / "duckdb.py"])
+_HOUR_KEYS = ["2026-10-19-00", "2026-10-19-23", "2026-02-28-23", "2024-02-29-12"]
+_BAD_KEYS = [
+    "",
+    "2026-10-19",
+    "2026-10-19-24",
+    "2026-13-01-00",
+    "garbage",
+    "2026-10-19T05",
+    "2026-10-19-05-00",
+    "2026-1-5-3",
+    "2026-01-05-3",
+]
+_DROP_TABLE_FILES = sorted((ROOT / "backend" / "repositories").glob("*.py"))
 
 
 @pytest.fixture(autouse=True)
@@ -1738,7 +1689,7 @@ def _auto_isolate_all(monkeypatch):
     snapshot_names = CacheRegistry.names()
     monkeypatch.setattr(log_throttle, "_last", {})
     _reset_for_tests()
-    sqlite_profiler.clear()
+    statement_profiler.clear()
     structlog.reset_defaults()
     structlog_config.configure_structlog()
     with system_jobs._status_lock:
@@ -1749,12 +1700,9 @@ def _auto_isolate_all(monkeypatch):
             with CacheRegistry._lock:
                 CacheRegistry._entries.pop(n, None)
     _reset_for_tests()
-    sqlite_profiler.clear()
+    statement_profiler.clear()
     structlog.reset_defaults()
     structlog_config.configure_structlog()
-
-
-# ── BoundedTTLCache ──────────────────────────────────────────────────────────
 
 
 def test_basic_set_get_and_miss():
@@ -1884,9 +1832,6 @@ def test_bounded_lru_cache_operations_and_eviction():
     assert len(cache) == 0
 
 
-# ── CacheRegistry ────────────────────────────────────────────────────────────
-
-
 def test_cache_registry_register_and_clear():
     d: dict[str, int] = {"x": 1, "y": 2}
     s: set[str] = {"a", "b"}
@@ -1910,24 +1855,16 @@ def test_cache_registry_register_and_clear():
 
 
 def test_storage_caches_are_registered_at_import():
-    import backend.core.duckdb  # noqa: F401
-    import backend.core.storage  # noqa: F401
-    import backend.repositories.dashboard  # noqa: F401
-    import backend.repositories.network  # noqa: F401
+    import backend.config  # noqa: F401
+    import backend.core.fos_client  # noqa: F401
 
     names = set(CacheRegistry.names())
     for required in (
-        "storage._view_cache",
-        "dashboard._dashboard_cache",
-        "network._response_cache",
-        "duckdb._fos_client_cache",
-        "duckdb._initialized_paths",
-        "core._duckdb_status._schema_cache",
+        "config._config_cache",
+        "config._name_cache",
+        "fos_client._fos_client_cache",
     ):
         assert required in names, f"missing registration: {required}"
-
-
-# ── Log throttle ─────────────────────────────────────────────────────────────
 
 
 def test_log_throttle_interval_independence_and_bounding(monkeypatch, caplog):
@@ -1994,18 +1931,13 @@ def _unthrottled(path: str, only_funcs: set[str] | None, only_msg: str | None) -
 @pytest.mark.parametrize(
     ("path", "funcs", "msg"),
     [
-        ("backend/core/duckdb_pool.py", None, None),
         ("backend/core/ingest/parser.py", None, "_parse_rum_line"),
         ("backend/core/ingest/parser.py", {"extract_metrics_from_faro_payload"}, None),
-        ("backend/repositories/dashboard.py", None, "analyst"),
         *[(p.relative_to(ROOT).as_posix(), None, "DROP TABLE") for p in _DROP_TABLE_FILES],
     ],
 )
 def test_hot_path_debug_tracebacks_are_throttled(path, funcs, msg):
     assert _unthrottled(path, funcs, msg) == []
-
-
-# ── Rate limit characterization ──────────────────────────────────────────────
 
 
 class Clock:
@@ -2212,9 +2144,6 @@ def test_concurrent_distinct_keys_stay_within_cap():
     assert len(lim._events) <= 100
 
 
-# ── Date & time_window utils ─────────────────────────────────────────────────
-
-
 def _dt(iso: str) -> datetime:
     return datetime.fromisoformat(iso.replace("Z", "+00:00"))
 
@@ -2283,17 +2212,18 @@ def test_parse_window_valid_and_invalid():
         assert parse_window(start, end) is None
 
 
+@pytest.mark.no_postgres
 def test_hour_and_day_key_parsers_and_ensure_utc():
     for key in _HOUR_KEYS:
         raw = datetime.strptime(key, "%Y-%m-%d-%H").replace(tzinfo=UTC)
         assert parse_hour_key(key) == raw == parse_hour_key_strict(key) and parse_hour_key(key).tzinfo is UTC
     for key in _BAD_KEYS:
-        assert parse_hour_key(key) is None and parse_hour_token(key) is None
+        assert parse_hour_key(key) is None
         with pytest.raises(ValueError):
             parse_hour_key_strict(key)
-    for key in ("2026-10-19", "2024-02-29", "2026-1-5"):
+    for key in ("2026-10-19", "2024-02-29"):
         assert parse_day_key_strict(key) == datetime.strptime(key, "%Y-%m-%d").replace(tzinfo=UTC)
-    for key in ("", "2026-02-30", "2026-10-19-05", "x"):
+    for key in ("", "2026-02-30", "2026-10-19-05", "x", "2026-1-5", "2026-01-5"):
         with pytest.raises(ValueError):
             parse_day_key_strict(key)
 
@@ -2417,9 +2347,6 @@ def test_insights_defaults_and_ts_band_mirror() -> None:
     assert m is not None and (float(m.group(1)), float(m.group(2))) == STATIC_DEFAULT
 
 
-# ── Active requests & cron deferral ──────────────────────────────────────────
-
-
 def test_active_request_counter_primitives_and_reset():
     _reset_for_tests()
     assert active_request_count() == 0
@@ -2519,9 +2446,6 @@ def test_yield_to_api_behavior():
     assert len(sleep_calls) >= 2 and all(s == 0.05 for s in sleep_calls)
 
 
-# ── SQLite / PG profiler ─────────────────────────────────────────────────────
-
-
 @pytest.fixture()
 def _request_collector():
     token = _SQLITE_QUERIES.set(None)
@@ -2529,95 +2453,96 @@ def _request_collector():
     _SQLITE_QUERIES.reset(token)
 
 
-def test_sqlite_profiler_recording_and_ring_buffer(monkeypatch):
-    sqlite_profiler._record("CREATE TABLE t (x INTEGER)", None, 0.5, 0, "execute")
-    snap = sqlite_profiler.get_recent()
+def test_statement_profiler_recording_and_ring_buffer(monkeypatch):
+    statement_profiler._record("CREATE TABLE t (x INTEGER)", None, 0.5, 0, "execute")
+    snap = statement_profiler.get_recent()
     assert snap["buffer_size"] == 1 and snap["queries"][0]["sql"] == "CREATE TABLE t (x INTEGER)"
 
-    sqlite_profiler.clear()
-    sqlite_profiler._record("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)], 1.2, 3, "executemany")
-    assert sqlite_profiler.get_recent()["queries"][0]["params_kind"] == "seq[3]"
+    statement_profiler.clear()
+    statement_profiler._record("INSERT INTO t VALUES (?)", [(1,), (2,), (3,)], 1.2, 3, "executemany")
+    assert statement_profiler.get_recent()["queries"][0]["params_kind"] == "seq[3]"
 
-    sqlite_profiler.clear()
+    statement_profiler.clear()
     secret = "user-pii-do-not-capture@example.com"
-    sqlite_profiler._record("INSERT INTO t VALUES (?)", (secret,), 0.4, 1, "execute")
-    entry = sqlite_profiler.get_recent()["queries"][0]
+    statement_profiler._record("INSERT INTO t VALUES (?)", (secret,), 0.4, 1, "execute")
+    entry = statement_profiler.get_recent()["queries"][0]
     assert secret not in entry["sql"] and all(secret not in str(v) for v in entry.values())
 
-    sqlite_profiler.clear()
+    statement_profiler.clear()
     for i in range(1, 5):
-        sqlite_profiler._record(f"SELECT {i}", None, 0.1, 1, "execute")
+        statement_profiler._record(f"SELECT {i}", None, 0.1, 1, "execute")
         if i == 2:
-            midpoint = sqlite_profiler.get_recent()["last_seq"]
-    sqls = [q["sql"] for q in sqlite_profiler.get_recent(since_seq=midpoint)["queries"]]
+            midpoint = statement_profiler.get_recent()["last_seq"]
+    sqls = [q["sql"] for q in statement_profiler.get_recent(since_seq=midpoint)["queries"]]
     assert sqls == ["SELECT 3", "SELECT 4"]
 
-    sqlite_profiler.clear()
+    statement_profiler.clear()
     for i in range(20):
-        sqlite_profiler._record(f"SELECT {i}", None, 0.1, 1, "execute")
-    assert [q["sql"] for q in sqlite_profiler.get_recent(limit=5)["queries"]] == [f"SELECT {i}" for i in range(15, 20)]
+        statement_profiler._record(f"SELECT {i}", None, 0.1, 1, "execute")
+    assert [q["sql"] for q in statement_profiler.get_recent(limit=5)["queries"]] == [
+        f"SELECT {i}" for i in range(15, 20)
+    ]
 
-    last_seq_before = sqlite_profiler.get_recent()["last_seq"]
-    sqlite_profiler.clear()
-    assert sqlite_profiler.get_recent()["buffer_size"] == 0
-    sqlite_profiler._record("SELECT 2", None, 0.1, 1, "execute")
-    assert sqlite_profiler.get_recent()["last_seq"] > last_seq_before
+    last_seq_before = statement_profiler.get_recent()["last_seq"]
+    statement_profiler.clear()
+    assert statement_profiler.get_recent()["buffer_size"] == 0
+    statement_profiler._record("SELECT 2", None, 0.1, 1, "execute")
+    assert statement_profiler.get_recent()["last_seq"] > last_seq_before
 
-    monkeypatch.setattr(sqlite_profiler, "_buffer", type(sqlite_profiler._buffer)(maxlen=10))
-    monkeypatch.setattr(sqlite_profiler, "_dropped", 0)
+    monkeypatch.setattr(statement_profiler, "_buffer", type(statement_profiler._buffer)(maxlen=10))
+    monkeypatch.setattr(statement_profiler, "_dropped", 0)
     for _ in range(25):
-        sqlite_profiler._record("SELECT 1", None, 0.1, 1, "execute")
-    snap_cap = sqlite_profiler.get_recent()
+        statement_profiler._record("SELECT 1", None, 0.1, 1, "execute")
+    snap_cap = statement_profiler.get_recent()
     assert snap_cap["buffer_size"] == 10 and snap_cap["dropped"] >= 15
 
 
-def test_sqlite_profiler_helpers_and_con_integration(monkeypatch, _request_collector):
+def test_statement_profiler_helpers_and_con_integration(monkeypatch, _request_collector):
     con = base.get_con("test-svc-traffic")
     assert isinstance(con, pg_connection.PgConnectionWrapper)
     con.execute("SELECT 1")
-    assert any("SELECT 1" in q["sql"] for q in sqlite_profiler.get_recent()["queries"])
+    assert any("SELECT 1" in q["sql"] for q in statement_profiler.get_recent()["queries"])
 
     long_sql = "SELECT " + ", ".join(f"col_{i}" for i in range(1000))
-    assert "chars]" in sqlite_profiler._summarize_sql(long_sql)
-    assert "SELECT 1" in sqlite_profiler._summarize_sql(b"SELECT 1") and sqlite_profiler._summarize_sql(42) == "42"
+    assert "chars]" in statement_profiler._summarize_sql(long_sql)
     assert (
-        sqlite_profiler._describe_params(None) == "none"
-        and sqlite_profiler._describe_params([1, 2, 3]) == "seq[3]"
-        and sqlite_profiler._describe_params((1,)) == "seq[1]"
-        and sqlite_profiler._describe_params({"a": 1, "b": 2}) == "map[2]"
-        and sqlite_profiler._describe_params(42) == "int"
+        "SELECT 1" in statement_profiler._summarize_sql(b"SELECT 1") and statement_profiler._summarize_sql(42) == "42"
+    )
+    assert (
+        statement_profiler._describe_params(None) == "none"
+        and statement_profiler._describe_params([1, 2, 3]) == "seq[3]"
+        and statement_profiler._describe_params((1,)) == "seq[1]"
+        and statement_profiler._describe_params({"a": 1, "b": 2}) == "map[2]"
+        and statement_profiler._describe_params(42) == "int"
     )
 
-    sqlite_profiler.clear()
-    sqlite_profiler._record("SELECT 1", None, 0.1, 1, "execute")
+    statement_profiler.clear()
+    statement_profiler._record("SELECT 1", None, 0.1, 1, "execute")
     assert _SQLITE_QUERIES.get() is None
 
     log_throttle.start_call_tracking()
-    sqlite_profiler._record("CREATE TABLE t (x INTEGER)", None, 0.2, 0, "execute")
+    statement_profiler._record("CREATE TABLE t (x INTEGER)", None, 0.2, 0, "execute")
     assert len(log_throttle.get_sqlite_queries()) == 1
 
     def _raise_collector_broken(_e):
         raise RuntimeError("collector broken")
 
     monkeypatch.setattr(log_throttle, "record_sqlite_query", _raise_collector_broken)
-    sqlite_profiler._record("SELECT 1", None, 0.1, 1, "execute")
+    statement_profiler._record("SELECT 1", None, 0.1, 1, "execute")
 
     bad = MagicMock()
     bad.append.side_effect = RuntimeError("buffer borked")
-    monkeypatch.setattr(sqlite_profiler, "_buffer", bad)
-    sqlite_profiler._record("SELECT 1", None, 0.5, 1, "execute")
+    monkeypatch.setattr(statement_profiler, "_buffer", bad)
+    statement_profiler._record("SELECT 1", None, 0.5, 1, "execute")
 
     def _raise_down(*_a, **_kw):
         raise RuntimeError("down")
 
     monkeypatch.setattr(query_registry.query_registry, "register", _raise_down)
-    assert sqlite_profiler._live_register("SQLite", "SELECT 1", con=None) == -1
-    sqlite_profiler._live_deregister(-1, error=None)
+    assert statement_profiler._live_register("SQLite", "SELECT 1", con=None) == -1
+    statement_profiler._live_deregister(-1, error=None)
     monkeypatch.setattr(query_registry.query_registry, "deregister", MagicMock(side_effect=RuntimeError("dereg fail")))
-    sqlite_profiler._live_deregister(42, error=None)
-
-
-# ── Structlog config ─────────────────────────────────────────────────────────
+    statement_profiler._live_deregister(42, error=None)
 
 
 def test_structlog_configuration_and_otel_context(monkeypatch):
@@ -2699,9 +2624,6 @@ def test_console_exception_traceback_never_renders_local_secrets(monkeypatch, ca
     assert "RuntimeError" in output and "Faro reconcile failed for svc-fake" in output
 
 
-# ── System jobs & testcontainers smoke ───────────────────────────────────────
-
-
 def test_system_jobs_status_recording():
     assert system_jobs.get_system_job_status() == {}
     system_jobs.record_job_run("rdns", status="success", duration_s=1.234, detail="processed 12")
@@ -2720,21 +2642,7 @@ def test_system_jobs_status_recording():
     assert system_jobs.get_system_job_status()["bots"]["last_run_at"] == "2026-05-15T12:30:45Z"
 
 
-def _docker_available() -> bool:
-    if shutil.which("docker") is None:
-        return False
-    for path in ("/var/run/docker.sock", f"/Users/{os.environ.get('USER') or ''}/.docker/run/docker.sock"):
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.5)
-                s.connect(path)
-                return True
-        except OSError:
-            continue
-    return False
-
-
-@pytest.mark.skipif(not _docker_available(), reason="testcontainers requires a running Docker daemon")
+@pytest.mark.skipif(docker_problem() is not None, reason="testcontainers requires a running Docker daemon")
 def test_can_spawn_a_container_and_read_back_its_id():
     pytest.importorskip("testcontainers.core.container")
     from testcontainers.core.container import DockerContainer
@@ -2743,26 +2651,10 @@ def test_can_spawn_a_container_and_read_back_its_id():
         assert c.get_wrapped_container().id
 
 
-# ── Merged from tests/utils/test_fos_setup.py ──
-
-"""Tests for ``backend.provision.fos_setup`` — FOS bucket + access-key CRUD.
-
-This module is the provisioning CLI's S3 layer. Its operations are
-hard-to-reverse (creating buckets, generating keys) and rarely run in
-production, so the tests pin happy paths + the idempotency branches
-(already-exists detection) that protect against double-provisioning
-when a user re-runs the wizard.
-
-All boto3 + Fastly API calls are mocked at the client boundary.
-"""
-
-
 import pytest
 from botocore.exceptions import ClientError
 
 from backend.provision import fos_setup
-
-# ── _get_fos_s3_client ─────────────────────────────────────────────────────
 
 
 def test_get_fos_s3_client_returns_raw_boto_when_no_service_id():
@@ -2806,20 +2698,14 @@ def test_get_fos_s3_client_uses_region_endpoint():
     assert kwargs["region_name"] == "eu-west-1"
 
 
-# ── ensure_fos_bucket ──────────────────────────────────────────────────────
-
-
-def test_ensure_fos_bucket_returns_true_when_bucket_exists():
-    """``head_bucket`` succeeds → bucket exists → no create call.
-    Pinned because re-creating would fail with BucketAlreadyExists
-    and break the provisioning wizard on re-runs."""
+def test_ensure_fos_bucket_rejects_existing_bucket_by_default():
     fake_s3 = MagicMock()
-    fake_s3.head_bucket.return_value = {}  # 200 OK
+    fake_s3.head_bucket.return_value = {}
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
-        out = fos_setup.ensure_fos_bucket("my-bucket", "us-east-1", "k", "s")
+        with pytest.raises(RuntimeError, match="already exists and cannot be adopted"):
+            fos_setup.ensure_fos_bucket("my-bucket", "us-east-1", "k", "s", max_attempts=2)
 
-    assert out is True
     fake_s3.create_bucket.assert_not_called()
 
 
@@ -2867,9 +2753,6 @@ def test_ensure_fos_bucket_raises_runtime_error_on_create_failure():
             fos_setup.ensure_fos_bucket("b", "us-east-1", "k", "s")
 
 
-# ── delete_fos_bucket ─────────────────────────────────────────────────────
-
-
 def test_delete_fos_bucket_short_circuits_when_already_deleted():
     """head_bucket → 404 → no list_objects / delete_bucket calls.
     Pinned because the teardown is idempotent — running it twice
@@ -2878,7 +2761,7 @@ def test_delete_fos_bucket_short_circuits_when_already_deleted():
     fake_s3.head_bucket.side_effect = ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
-        fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")  # must not raise
+        fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")
 
     fake_s3.delete_bucket.assert_not_called()
 
@@ -2920,12 +2803,11 @@ def test_delete_fos_bucket_raises_after_max_retries_on_bucket_not_empty():
 
     with (
         patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3),
-        patch("time.sleep"),  # skip the retry backoff
+        patch("time.sleep"),
     ):
         with pytest.raises(RuntimeError, match="Could not delete FOS bucket after 15 attempts"):
             fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")
 
-    # All 15 attempts hit the API
     assert fake_s3.delete_bucket.call_count == 15
 
 
@@ -2945,7 +2827,6 @@ def test_delete_fos_bucket_raises_on_unexpected_client_error():
         with pytest.raises(RuntimeError):
             fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")
 
-    # Only one attempt, not 15
     assert fake_s3.delete_bucket.call_count == 1
 
 
@@ -2976,12 +2857,9 @@ def test_delete_fos_bucket_tolerates_multipart_listing_failure():
     fake_s3.get_paginator.return_value.paginate.return_value = []
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
-        fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")  # must not raise
+        fos_setup.delete_fos_bucket("b", "us-east-1", "k", "s")
 
     fake_s3.delete_bucket.assert_called()
-
-
-# ── find_fos_key ──────────────────────────────────────────────────────────
 
 
 def test_find_fos_key_returns_matching_key():
@@ -3010,11 +2888,7 @@ def test_find_fos_key_swallows_runtime_error_from_fastly_api():
         assert fos_setup.find_fos_key("any", token="tkn") is None
 
 
-# ── ensure_fos_access_key ─────────────────────────────────────────────────
-
-
 def test_ensure_fos_access_key_creates_new_key():
-    """No existing key → POST /access-keys → return id+secret."""
     fake_resp = {"access_key": "AK999", "secret_key": "SK999"}
     with (
         patch("backend.provision.fos_setup.find_fos_key", return_value=None),
@@ -3023,7 +2897,6 @@ def test_ensure_fos_access_key_creates_new_key():
         out = fos_setup.ensure_fos_access_key("fos-log-analysis-test", state={}, token="tkn", buckets=["b1"])
 
     assert out == {"id": "AK999", "access_key": "AK999", "secret_key": "SK999"}
-    # The POST body must include both permission and buckets
     args, kwargs = mock_fastly.call_args[:2] if len(mock_fastly.call_args) > 1 else (mock_fastly.call_args[0], {})
     payload = mock_fastly.call_args[0][2] if len(mock_fastly.call_args[0]) > 2 else {}
     assert payload.get("permission") == "read-write-objects"
@@ -3052,7 +2925,6 @@ def test_ensure_fos_access_key_recreates_managed_key():
     ):
         out = fos_setup.ensure_fos_access_key("fos-log-analysis-svc1", state={}, token="tkn")
 
-    # DELETE happened first, then POST
     assert ("DELETE", "/resources/object-storage/access-keys/AK_OLD") in calls
     assert any(call[0] == "POST" for call in calls)
     assert out["access_key"] == "AK_NEW"
@@ -3085,14 +2957,11 @@ def test_ensure_fos_access_key_omits_buckets_when_none_supplied():
     assert "buckets" not in payload
 
 
-# ── delete_fos_access_key ─────────────────────────────────────────────────
-
-
 def test_delete_fos_access_key_calls_delete_endpoint():
     with patch("backend.provision.fos_setup.fastly") as mock_fastly:
         fos_setup.delete_fos_access_key("AK123", token="tkn")
 
-    args, kwargs = mock_fastly.call_args[0], mock_fastly.call_args[1]
+    args = mock_fastly.call_args[0]
     assert args[0] == "DELETE"
     assert "AK123" in args[1]
 
@@ -3102,7 +2971,7 @@ def test_delete_fos_access_key_treats_404_as_already_deleted():
     Pinned because the teardown CLI may run twice (manual retry); the
     second run must not error on a missing key."""
     with patch("backend.provision.fos_setup.fastly", side_effect=RuntimeError("404 Not Found")):
-        fos_setup.delete_fos_access_key("AK123", token="tkn")  # must not raise
+        fos_setup.delete_fos_access_key("AK123", token="tkn")
 
 
 def test_delete_fos_access_key_raises_on_other_errors():
@@ -3146,25 +3015,19 @@ def test_ensure_fos_access_key_emits_status_callbacks_on_recreate():
             status_cb=statuses.append,
         )
 
-    # Status callbacks fired in expected order
     joined = " ".join(statuses)
     assert "Recreating" in joined
-    # The existing key was DELETEd then a new POST happened
     assert any(m == "DELETE" for m, _ in fastly_calls)
     assert any(m == "POST" for m, _ in fastly_calls)
     assert result["access_key"] == "AKNEW"
 
 
-# ── provisioning capture (writes to usage_log) ────────────────────────────
-
-
 def test_provisioning_tracker_records_create_bucket_to_usage_log():
     """The headline pin: when service_id is supplied, every S3 call
     made during ``ensure_fos_bucket`` lands in usage_log via
-    ``metadata_db.log_usage_calls``. Pinned because provisioning ops
-    were silently dropped pre-fix — the wrapper did not exist, so
-    head_bucket / create_bucket attempts never appeared in any
-    dashboard, hiding a class of cost from the operator."""
+    ``metadata_db.log_usage_calls``. Pinned so provisioning ops are
+    never silently dropped — otherwise head_bucket / create_bucket
+    attempts never appear in any dashboard, hiding cost from the operator."""
     fake_s3 = MagicMock()
     fake_s3.head_bucket.side_effect = ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
     fake_s3.create_bucket.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
@@ -3179,7 +3042,6 @@ def test_provisioning_tracker_records_create_bucket_to_usage_log():
     args, kwargs = mock_log.call_args
     assert args[0] == "svc-x"
     methods = [c["method"] for c in args[1]]
-    # Both the existence probe and the creation land as rows
     assert "HEAD_BUCKET" in methods
     assert "CREATE_BUCKET" in methods
     assert kwargs["process_context"] == "provision:new-bucket"
@@ -3271,13 +3133,13 @@ def test_provisioning_tracker_skips_logging_when_no_service_id():
     must not be called. Pinned because a NameError trying to flush
     to a missing service file would crash the CLI."""
     fake_s3 = MagicMock()
-    fake_s3.head_bucket.return_value = {}
+    fake_s3.head_bucket.side_effect = ClientError({"Error": {"Code": "404", "Message": "x"}}, "HeadBucket")
 
     with (
         patch("boto3.client", return_value=fake_s3),
         patch("backend.core.metadata.log_usage_calls") as mock_log,
     ):
-        fos_setup.ensure_fos_bucket("b", "us-east-1", "k", "s")  # no service_id
+        fos_setup.ensure_fos_bucket("b", "us-east-1", "k", "s")
 
     mock_log.assert_not_called()
 
@@ -3317,19 +3179,18 @@ def test_provisioning_tracker_records_delete_objects_pagination():
     assert "DELETE_BUCKET" in methods
 
 
-def test_ensure_fos_bucket_calls_status_callback_on_already_exists():
-    """When the bucket already exists (head_bucket succeeds), the
-    status_cb receives an "already exists" message. Pinned because
-    the wizard's idempotent re-run UX depends on this distinction
-    vs the "creating..." message admins see on first run."""
+def test_ensure_fos_bucket_retries_on_already_exists_with_status_callback():
     fake_s3 = MagicMock()
-    fake_s3.head_bucket.return_value = {}  # success
+    fake_s3.head_bucket.side_effect = [
+        {},
+        ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadBucket"),
+    ]
 
     statuses = []
 
     with patch("backend.provision.fos_setup._get_fos_s3_client", return_value=fake_s3):
         result = fos_setup.ensure_fos_bucket(
-            "my-bucket",
+            "fla-111111111111111111111111",
             "us-east-1",
             "AK",
             "SK",
@@ -3337,10 +3198,8 @@ def test_ensure_fos_bucket_calls_status_callback_on_already_exists():
         )
 
     assert result is True
-    # create_bucket was NOT called (idempotency)
-    fake_s3.create_bucket.assert_not_called()
-    # Status callback got the "already exists" signal
-    assert any("already exists" in s.lower() for s in statuses)
+    assert fake_s3.create_bucket.call_count == 1
+    assert any("creating bucket" in s.lower() for s in statuses)
 
 
 def test_delete_fos_prefix_happy_path():

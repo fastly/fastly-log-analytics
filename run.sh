@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # run.sh - Starts the FastAPI backend and Next.js frontend.
-# Usage: ./run.sh [--dev] [--no-reload] [--kill] [--stop] [--refresh] [--no-refresh]
+# Usage: ./run.sh [--dev] [--no-reload] [--kill] [--stop]
 #                 [--frontend-port PORT] [--backend-port PORT]
 #   --kill  kill any stale stack, THEN start a fresh one.
 #   --stop  kill the stale stack and return to the shell (do NOT start).
@@ -13,7 +13,6 @@
 # uv can correctly discover the project-local .venv without warnings.
 unset VIRTUAL_ENV
 
-# Load environment variables from .env if it exists, so they can set defaults
 if [ -f ".env" ]; then
     set -a
     source .env
@@ -27,8 +26,6 @@ DEV_MODE=false
 NO_RELOAD=false
 KILL_EXISTING=false
 STOP_ONLY=false
-FORCE_REFRESH=false
-SKIP_REFRESH=false
 # Track whether each port was explicitly chosen (env var now, or a CLI flag
 # in the arg loop below) vs left at the built-in default. The reserved-port
 # guard further down only trips on an explicit choice, so a bare `./run.sh`
@@ -37,11 +34,19 @@ FRONTEND_PORT_EXPLICIT=false; [ -n "${FRONTEND_PORT:-}" ] && FRONTEND_PORT_EXPLI
 BACKEND_PORT_EXPLICIT=false; [ -n "${BACKEND_PORT:-}" ] && BACKEND_PORT_EXPLICIT=true
 FRONTEND_PORT=${FRONTEND_PORT:-3000}
 BACKEND_PORT=${BACKEND_PORT:-8000}
-LOCAL_REFRESH_MAX_AGE_HOURS=${LOCAL_REFRESH_MAX_AGE_HOURS:-24}
-: "${DUCKLAKE_PG_PASSWORD:=fla_local_dev}"
-: "${METADATA_DSN:=postgresql://fla:${DUCKLAKE_PG_PASSWORD}@127.0.0.1:5432/ducklake}"
-: "${DUCKLAKE_CATALOG:=postgresql://fla:${DUCKLAKE_PG_PASSWORD}@127.0.0.1:5432/ducklake}"
-export DUCKLAKE_PG_PASSWORD METADATA_DSN DUCKLAKE_CATALOG
+: "${POSTGRES_PASSWORD:=fla_local_dev}"
+: "${METADATA_DSN:=postgresql://fla:${POSTGRES_PASSWORD}@127.0.0.1:5432/fla}"
+: "${CLICKHOUSE_ENABLED:=true}"
+: "${CLICKHOUSE_HOST:=127.0.0.1}"
+: "${CLICKHOUSE_PORT:=8123}"
+: "${CLICKHOUSE_USER:=fla}"
+: "${CLICKHOUSE_PASSWORD:=fla_local_dev}"
+: "${CLICKHOUSE_DATABASE:=fla}"
+: "${CLICKHOUSE_SECURE:=false}"
+: "${CLICKHOUSE_URL:=http://${CLICKHOUSE_HOST}:${CLICKHOUSE_PORT}}"
+: "${HIGH_SCALE_CURSOR_SECRET:=fla_local_dev_cursor_secret}"
+: "${SESSION_TOKEN_SECRET:=fla_local_dev_session_secret}"
+export POSTGRES_PASSWORD METADATA_DSN CLICKHOUSE_ENABLED CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_USER CLICKHOUSE_PASSWORD CLICKHOUSE_DATABASE CLICKHOUSE_SECURE CLICKHOUSE_URL HIGH_SCALE_CURSOR_SECRET SESSION_TOKEN_SECRET
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -49,8 +54,6 @@ while [ $# -gt 0 ]; do
         --no-reload) NO_RELOAD=true ;;
         --kill) KILL_EXISTING=true ;;
         --stop) STOP_ONLY=true; KILL_EXISTING=true ;;
-        --refresh) FORCE_REFRESH=true ;;
-        --no-refresh) SKIP_REFRESH=true ;;
         --frontend-port) FRONTEND_PORT="$2"; FRONTEND_PORT_EXPLICIT=true; shift ;;
         --backend-port) BACKEND_PORT="$2"; BACKEND_PORT_EXPLICIT=true; shift ;;
     esac
@@ -137,13 +140,12 @@ if [ "$DEV_MODE" = true ]; then
     fi
     # Local dev runs against the same FOS bucket as prod — any
     # background ingestion would race the prod cron and double-write
-    # rows into the shared DuckLake snapshot. The kill switch in
+    # rows into the shared ClickHouse analytical store. The kill switch in
     # backend/cron/scheduler/runner.py reads this env var and refuses to
     # register OR execute any scheduled cron job (including the
     # ingest-class jobs that gap_heal / manual /admin/ingest-logs
-    # would otherwise trigger). HTTP API calls remain functional
-    # so /api/admin/rebuild-local-view (metadata refresh from cloud)
-    # still works. Override with FLA_DEV_NO_CRONS=0 if you need to
+    # would otherwise trigger). HTTP API calls remain functional.
+    # Override with FLA_DEV_NO_CRONS=0 if you need to
     # exercise the cron path locally (rare).
     : "${FLA_DEV_NO_CRONS:=1}"
     export FLA_DEV_NO_CRONS
@@ -162,13 +164,11 @@ if [ "$DEV_MODE" = true ] && [ "$NO_RELOAD" = false ]; then
     # In dev mode with reload, we explicitly exclude large directories to
     # prevent the watcher from hanging or causing reload loops.
     uv run uvicorn backend.main:app --host 127.0.0.1 --port $BACKEND_PORT --reload \
-        --reload-exclude "cache" \
         --reload-exclude "data" \
         --reload-exclude "frontend" \
         --reload-exclude "node_modules" \
         --reload-exclude ".venv" \
         --reload-exclude ".git" \
-        --reload-exclude "*.duckdb*" \
         --reload-exclude "*.db-wal" \
         --reload-exclude "*.db-shm" \
         --reload-exclude "*.sqlite*" \
@@ -181,8 +181,8 @@ if [ "$DEV_MODE" = true ] && [ "$NO_RELOAD" = false ]; then
         --reload-exclude "__pycache__" &
 else
     # --no-reload (or non-dev) skips uvicorn's --reload flag entirely. Avoids
-    # the watchfiles thrashing seen when sqlite WAL pulses or other
-    # frequently-touched files leak past the reload-exclude patterns.
+    # watchfiles thrashing when runtime cache or state files leak past the
+    # reload-exclude patterns.
     uv run uvicorn backend.main:app --host 127.0.0.1 --port $BACKEND_PORT &
 fi
 BACKEND_PID=$!
@@ -193,7 +193,6 @@ echo -n "Waiting for Backend to initialize."
 MAX_ATTEMPTS=60
 ATTEMPT=1
 while [ $ATTEMPT -le $MAX_ATTEMPTS ]; do
-    # Check if backend is still running
     if ! kill -0 $BACKEND_PID 2>/dev/null; then
         echo -e "\n[!] Error: Backend process died early. Check logs above."
         exit 1
@@ -225,7 +224,7 @@ echo "=================================================="
 cd frontend || { echo "Failed to enter frontend directory!"; exit 1; }
 
 echo "Syncing frontend dependencies..."
-npm install
+npm ci
 
 echo "Syncing API types..."
 if ! npm run gen:types; then
@@ -262,7 +261,6 @@ FRONTEND_CAPTURE=$(python3 "$PROCESS_HELPER" capture --checkout "$SCRIPT_DIR" --
 set +m
 cd ..
 
-# Wait a brief moment to see if frontend crashes immediately
 sleep 3
 if ! kill -0 $FRONTEND_PID 2>/dev/null; then
     echo -e "\n[!] Error: Frontend process died early. Check logs above."

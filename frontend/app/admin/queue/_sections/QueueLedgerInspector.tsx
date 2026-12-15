@@ -1,14 +1,10 @@
 'use client'
 
 import React from 'react'
-import { AlertTriangle, CheckCircle2, RotateCcw, Trash2 } from 'lucide-react'
+import { AlertTriangle, CheckCircle2 } from 'lucide-react'
 import { formatBytes, formatLocalDateTime } from '@/lib/utils'
-import {
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-  type ColumnDef,
-} from '@tanstack/react-table'
+import { flexRender, useTable } from '@tanstack/react-table'
+import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import {
   Table,
   TableBody,
@@ -27,18 +23,11 @@ import {
   VALID_LEDGER_STATUSES,
 } from './QueueOverviewPanels'
 
-export function LedgerEntriesTable({
-  items,
-  actionBusyKey,
-  onRetry,
-  onPurge,
-}: {
-  items: LedgerEntry[]
-  actionBusyKey: string | null
-  onRetry: (entry: LedgerEntry) => Promise<void>
-  onPurge: (entry: LedgerEntry) => Promise<void>
-}) {
-  const columns = React.useMemo<ColumnDef<LedgerEntry>[]>(
+const leaseExpired = (item: LedgerEntry) =>
+  item.status === 'claimed' && item.lease_until != null && item.lease_until * 1000 < Date.now()
+
+export function LedgerEntriesTable({ items }: { items: LedgerEntry[] }) {
+  const columns = React.useMemo<BasicColumnDef<LedgerEntry>[]>(
     () => [
       {
         id: 'status',
@@ -47,16 +36,16 @@ export function LedgerEntriesTable({
           const item = row.original
           return (
             <Badge
-              variant={item.status === 'dead_letter' ? 'destructive' : 'outline'}
+              variant={item.status === 'source_missing' ? 'destructive' : 'outline'}
               className={
-                item.status === 'quarantined'
+                item.last_error || leaseExpired(item)
                   ? 'border-amber-500/40 text-amber-600 dark:text-amber-400'
-                  : item.status === 'committed'
+                  : item.status === 'archived' || item.status === 'acknowledged'
                     ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
                     : undefined
               }
             >
-              {item.status}
+              {leaseExpired(item) ? 'lease expired' : item.status}
             </Badge>
           )
         },
@@ -89,16 +78,9 @@ export function LedgerEntriesTable({
               <div className="font-mono text-xs break-all text-foreground">
                 {item.object_key}
               </div>
-              {item.error_kind || item.last_error ? (
-                <div className="mt-1 flex flex-wrap items-baseline gap-1.5 text-[11px] text-red-600 dark:text-red-400">
-                  {item.error_kind ? (
-                    <span className="rounded bg-red-500/10 px-1.5 py-0.5 font-mono font-medium">
-                      {item.error_kind}
-                    </span>
-                  ) : null}
-                  {item.last_error ? (
-                    <span className="font-mono break-all">{item.last_error}</span>
-                  ) : null}
+              {item.last_error ? (
+                <div className="mt-1 text-[11px] text-red-600 dark:text-red-400">
+                  <span className="font-mono break-all">{item.last_error}</span>
                 </div>
               ) : null}
               {sizeLabel ? (
@@ -111,19 +93,17 @@ export function LedgerEntriesTable({
         },
       },
       {
-        id: 'attempts',
-        header: 'Attempts / Task',
+        id: 'worker',
+        header: 'Worker / Lease',
         cell: ({ row }) => {
           const item = row.original
+          if (!item.owner) return <span className="text-muted-foreground">—</span>
           return (
             <>
-              <div className="tabular-nums font-medium">
-                {item.attempts ?? 0} attempt{(item.attempts ?? 0) === 1 ? '' : 's'}
-              </div>
-              {item.originating_task ? (
-                <div className="font-mono text-[11px] text-muted-foreground">
-                  {item.originating_task}
-                  {item.originating_run_id ? ` #${item.originating_run_id}` : ''}
+              <div className="font-mono text-[11px]">{item.owner}</div>
+              {item.lease_until != null ? (
+                <div className="text-[11px] text-muted-foreground">
+                  lease until {formatLocalDateTime(item.lease_until * 1000)}
                 </div>
               ) : null}
             </>
@@ -135,64 +115,19 @@ export function LedgerEntriesTable({
         header: 'Last Activity',
         cell: ({ row }) => {
           const item = row.original
-          const tsSec =
-            item.claimed_at ?? item.discovered_at ?? item.committed_at ?? null
+          const tsSec = item.updated_at ?? item.discovered_at ?? null
           return tsSec ? formatLocalDateTime(tsSec * 1000) : '—'
         },
       },
-      {
-        id: 'actions',
-        header: 'Actions',
-        cell: ({ row }) => {
-          const item = row.original
-          const isProblemRow =
-            item.status === 'dead_letter' || item.status === 'quarantined'
-          const rowBusyRetry =
-            actionBusyKey === `retry:${item.service_id}:${item.object_key}`
-          if (!isProblemRow) {
-            return <span className="text-muted-foreground">—</span>
-          }
-          return (
-            <div className="inline-flex items-center gap-1.5">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 px-2 text-xs gap-1"
-                disabled={actionBusyKey !== null}
-                data-testid="admin-queue-ledger-retry-row"
-                onClick={() => void onRetry(item)}
-              >
-                <RotateCcw
-                  className={`h-3 w-3 ${rowBusyRetry ? 'animate-spin' : ''}`}
-                />
-                Retry
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-7 px-2 text-xs gap-1 text-red-600 dark:text-red-400 hover:text-red-700"
-                disabled={actionBusyKey !== null}
-                data-testid="admin-queue-ledger-purge-row"
-                onClick={() => void onPurge(item)}
-              >
-                <Trash2 className="h-3 w-3" />
-                Dismiss
-              </Button>
-            </div>
-          )
-        },
-      },
     ],
-    [actionBusyKey, onPurge, onRetry],
+    [],
   )
 
-  const table = useReactTable({
+  const table = useTable({
+    features: basicTableFeatures,
     data: items,
     columns,
     getRowId: (row) => `${row.service_id}:${row.object_key}`,
-    getCoreRowModel: getCoreRowModel(),
   })
 
   return (
@@ -207,11 +142,7 @@ export function LedgerEntriesTable({
               {headerGroup.headers.map((header) => (
                 <TableHead
                   key={header.id}
-                  className={
-                    header.column.id === 'actions'
-                      ? 'text-right font-medium px-3 py-2 whitespace-nowrap'
-                      : 'text-left font-medium px-3 py-2 whitespace-nowrap'
-                  }
+                  className="text-left font-medium px-3 py-2 whitespace-nowrap"
                 >
                   {header.isPlaceholder
                     ? null
@@ -239,9 +170,7 @@ export function LedgerEntriesTable({
                       ? 'px-3 py-2.5 min-w-[280px]'
                       : cell.column.id === 'last_activity'
                         ? 'px-3 py-2.5 whitespace-nowrap text-muted-foreground'
-                        : cell.column.id === 'actions'
-                          ? 'px-3 py-2.5 whitespace-nowrap text-right'
-                          : 'px-3 py-2.5 whitespace-nowrap'
+                        : 'px-3 py-2.5 whitespace-nowrap'
                   }
                 >
                   {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -259,49 +188,30 @@ export function IngestLedgerSection({
   isLoading,
   isStatusRefetching,
   error,
-  deploymentMode,
   ledger,
   ledgerFilter,
   setLedgerFilter,
-  actionNotice,
-  setActionNotice,
   shouldInspectLedger,
   problemCount,
-  deadLetterCount,
-  quarantinedCount,
-  actionBusyKey,
-  handleBulkRetry,
-  handleBulkPurge,
+  missingCount,
   ledgerError,
   ledgerLoading,
   ledgerItems,
-  handleRetryItem,
-  handlePurgeItem,
 }: {
   isLoading: boolean
   isStatusRefetching: boolean
   error: unknown
-  deploymentMode?: string | null
   ledger?: Record<string, number> | null
   ledgerFilter: LedgerStatusFilter
   setLedgerFilter: React.Dispatch<React.SetStateAction<LedgerStatusFilter>>
-  actionNotice: { kind: 'success' | 'error'; message: string } | null
-  setActionNotice: React.Dispatch<
-    React.SetStateAction<{ kind: 'success' | 'error'; message: string } | null>
-  >
   shouldInspectLedger: boolean
   problemCount: number
-  deadLetterCount: number
-  quarantinedCount: number
-  actionBusyKey: string | null
-  handleBulkRetry: () => Promise<void>
-  handleBulkPurge: () => Promise<void>
+  missingCount: number
   ledgerError: unknown
   ledgerLoading: boolean
   ledgerItems?: LedgerEntry[]
-  handleRetryItem: (entry: LedgerEntry) => Promise<void>
-  handlePurgeItem: (entry: LedgerEntry) => Promise<void>
 }) {
+  const statusCounts = Object.entries(ledger ?? {}).filter(([status]) => status !== 'problem')
   return (
     <div
       data-testid="admin-queue-ledger-reservation"
@@ -318,41 +228,45 @@ export function IngestLedgerSection({
         helpContent={
           <div className="space-y-4 text-sm">
             <p>
-              Shows the global sum of tracked file ingestion states across all services in
-              the PostgreSQL ingest_ledger table.
+              Counts every log file the High-Scale workers track, across all services, by
+              ingest state.
             </p>
             <ul className="list-disc pl-5 space-y-2">
               <li>
-                <strong>DISCOVERED:</strong> Found in FOS, waiting to be claimed by a
-                worker.
+                <strong>DISCOVERED:</strong> Found in Object Storage, waiting for a worker.
               </li>
               <li>
-                <strong>CLAIMED:</strong> Currently being downloaded, transformed, or
-                queued for commit.
+                <strong>CLAIMED:</strong> A worker holds a lease on it and is ingesting it.
               </li>
               <li>
-                <strong>COMMITTED:</strong> Fully ingested into the long-term{' '}
-                {deploymentMode === 'high_scale' ? 'ClickHouse' : 'DuckLake'} table.
+                <strong>APPENDED:</strong> Rows are in ClickHouse; the archive copy is pending.
               </li>
               <li>
-                <strong>QUARANTINED:</strong> Skipped due to corruption or parsing errors.
+                <strong>ARCHIVED / ACKNOWLEDGED:</strong> Fully ingested and archived.
               </li>
               <li>
-                <strong>DEAD_LETTER:</strong> Failed all retries and needs operator
-                attention.
+                <strong>SOURCE_DELETED:</strong> Ingested, then removed from Object Storage.
+              </li>
+              <li>
+                <strong>SOURCE_MISSING:</strong> Gone from Object Storage before it was
+                ingested.
               </li>
             </ul>
+            <p>
+              <strong>Needs attention</strong> lists files whose last attempt failed, whose
+              worker lease expired, or that went missing. Workers retry failed files on
+              their own; there is nothing to requeue by hand.
+            </p>
           </div>
         }
       >
-        {!ledger || Object.keys(ledger).length === 0 ? (
+        {statusCounts.length === 0 ? (
           <p className="text-sm text-muted-foreground">Ledger is empty.</p>
         ) : (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-4" data-testid="admin-queue-ledger-cards">
-              {Object.entries(ledger).map(([status, count]) => {
-                const isDeadLetter = status === 'dead_letter' && count > 0
-                const isQuarantined = status === 'quarantined' && count > 0
+              {statusCounts.map(([status, count]) => {
+                const isMissing = status === 'source_missing' && count > 0
                 const isSelected = ledgerFilter === status
                 const validFilterStatus = (
                   VALID_LEDGER_STATUSES as readonly string[]
@@ -371,11 +285,7 @@ export function IngestLedgerSection({
                     }}
                     className={[
                       'flex flex-col items-center justify-center p-4 border rounded-lg bg-card min-w-[120px] transition-colors text-left cursor-pointer hover:border-foreground/30',
-                      isDeadLetter
-                        ? 'border-red-500/40 bg-red-500/5 text-red-600 dark:text-red-400'
-                        : isQuarantined
-                          ? 'border-amber-500/40 bg-amber-500/5 text-amber-600 dark:text-amber-400'
-                          : '',
+                      isMissing ? 'border-red-500/40 bg-red-500/5 text-red-600 dark:text-red-400' : '',
                       isSelected ? 'ring-2 ring-primary/40 border-primary/50' : '',
                     ]
                       .filter(Boolean)
@@ -390,34 +300,12 @@ export function IngestLedgerSection({
               })}
             </div>
 
-            {actionNotice ? (
-              <div
-                role="status"
-                data-testid="admin-queue-ledger-notice"
-                className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
-                  actionNotice.kind === 'error'
-                    ? 'border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400'
-                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                <span>{actionNotice.message}</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 px-2 text-xs"
-                  onClick={() => setActionNotice(null)}
-                >
-                  Dismiss
-                </Button>
-              </div>
-            ) : null}
-
             {!shouldInspectLedger ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
                 <span className="flex items-center gap-1.5">
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                  No dead-letter or quarantined files requiring operator attention. Click
-                  any status card above to inspect ledger rows.
+                  No failed, stalled or missing files. Click any status card above to
+                  inspect its files.
                 </span>
                 <Button
                   variant="outline"
@@ -445,8 +333,7 @@ export function IngestLedgerSection({
                     {(
                       [
                         ['problem', `Needs Attention (${problemCount})`],
-                        ['dead_letter', `Dead Letter (${deadLetterCount})`],
-                        ['quarantined', `Quarantined (${quarantinedCount})`],
+                        ['source_missing', `Missing (${missingCount})`],
                         ['all', 'All Recent'],
                       ] as const
                     ).map(([filterKey, label]) => (
@@ -464,35 +351,6 @@ export function IngestLedgerSection({
                     ))}
                   </div>
 
-                  {problemCount > 0 &&
-                  (ledgerFilter === 'problem' ||
-                    ledgerFilter === 'dead_letter' ||
-                    ledgerFilter === 'quarantined') ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 gap-1 text-xs"
-                        disabled={actionBusyKey !== null}
-                        data-testid="admin-queue-ledger-retry-all"
-                        onClick={() => void handleBulkRetry()}
-                      >
-                        <RotateCcw className="h-3 w-3" /> Retry All
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 gap-1 text-xs text-red-600 dark:text-red-400 hover:text-red-700"
-                        disabled={actionBusyKey !== null}
-                        data-testid="admin-queue-ledger-purge-all"
-                        onClick={() => void handleBulkPurge()}
-                      >
-                        <Trash2 className="h-3 w-3" /> Dismiss All
-                      </Button>
-                    </div>
-                  ) : null}
                 </div>
 
                 {ledgerError ? (
@@ -506,16 +364,11 @@ export function IngestLedgerSection({
                   </div>
                 ) : !ledgerItems || ledgerItems.length === 0 ? (
                   <p className="text-xs text-muted-foreground py-2">
-                    No ingest ledger entries match filter{' '}
+                    No source files match filter{' '}
                     <span className="font-mono">{ledgerFilter}</span>.
                   </p>
                 ) : (
-                  <LedgerEntriesTable
-                    items={ledgerItems}
-                    actionBusyKey={actionBusyKey}
-                    onRetry={handleRetryItem}
-                    onPurge={handlePurgeItem}
-                  />
+                  <LedgerEntriesTable items={ledgerItems} />
                 )}
               </div>
             )}

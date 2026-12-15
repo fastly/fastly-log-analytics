@@ -1,55 +1,21 @@
-"""Admin health snapshot, metric history, compaction stats, tree/POP/quarantine, sync status, and log accounting models."""
+"""Admin health snapshot, metric history, tree/POP/quarantine, sync status, and log accounting models."""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, Field
 
 from backend.models.common.base import BaseResponse, LogExtentsMixin, WireSafeModel
+from catalog_data.bot_sources_generated import (
+    BotSourceCategory,
+    BotSourceId,
+    BotSourceName,
+    BotSourceType,
+    BotSourceUrl,
+)
 
 MAX_PAGE_SIZE = 500
-
-# ── Metric snapshots history ───────────────────────────────────────────────
-
-
-class MetricHistoryPoint(BaseModel):
-    """One sample from the metric_snapshots time-series."""
-
-    ts: str
-    value: float
-
-
-class MetricHistoryBatchResponse(BaseModel):
-    """Every series newer than ``since``, returned by ``GET /api/admin/metric-history/batch``.
-
-    Key shape: ``"{metric}"`` for global metrics, ``"{metric}|{service_id}"``
-    for per-service, ``"{metric}|{service_id}|{task}"`` for per-task.
-    """
-
-    series: dict[str, list[MetricHistoryPoint]] = Field(default_factory=dict)
-
-
-# ── Compaction stats ───────────────────────────────────────────────────────
-
-
-class CompactionStatsResponse(BaseModel):
-    """File-count distribution across local cache partitions.
-
-    Returned by ``GET /api/admin/compaction-stats`` and consumed by the
-    admin System Health card.
-    """
-
-    total_files: int = 0
-    partitions: int = 0
-    partitions_above_3: int = 0
-    partitions_above_10: int = 0
-    daily_files: int = 0
-    weekly_files: int = 0
-    avg_files_per_partition: float = 0.0
-
-
-# ── Health snapshot ──────────────────────────────────────────────────────
 
 
 class HealthLoadAverages(BaseModel):
@@ -81,8 +47,8 @@ class HealthInFlightRun(BaseModel):
 class HealthCronFailure(BaseModel):
     """One service+task whose most recent terminal cron run ended in error.
 
-    Powers the SRE-03 ``recent_cron_failures`` glance surface: a non-``sync``
-    per-service cron (commit / optimize / rollup_compact / …)
+    Powers the ``recent_cron_failures`` glance surface: a non-``sync``
+    per-service cron (alerts / rum_sync / ngwaf_sync / metadata_cleanup / …)
     erroring every tick is otherwise visible only by opening that service's
     Cron History. The aggregate keeps the standing System Health card honest.
     """
@@ -95,7 +61,7 @@ class HealthCronFailure(BaseModel):
 
 
 class HealthObservability(BaseModel):
-    """Effective logging/telemetry mode (SRE-20).
+    """Effective logging/telemetry mode.
 
     Tells an incident responder what their ``jq``/``grep`` over ``docker logs``
     will actually match: prod leaves ``STRUCTLOG_FORMAT`` unset → ConsoleRenderer
@@ -108,11 +74,10 @@ class HealthObservability(BaseModel):
 
 
 class HealthConfigBackup(BaseModel):
-    """Freshness of the off-VM service-config backup (SRE-11 / ADR-13 §2.1).
+    """Freshness of the service-config backup marker (ADR-13 §2.4).
 
-    Read from a VM-local marker the backup writes on success. ``None`` fields
-    mean no backup has ever been recorded — the honest answer when the only
-    unrecoverable VM state has never been captured.
+    Read from the local marker written when a config backup succeeds. ``None``
+    fields mean no backup marker has been recorded yet.
     """
 
     last_backup_at: str | None = None
@@ -121,17 +86,11 @@ class HealthConfigBackup(BaseModel):
 
 
 class HealthFosProbe(BaseModel):
-    """Per-service FOS reachability result (SRE-13), populated only when the
+    """Per-service FOS reachability result, populated only when the
     snapshot is requested with ``?probe_fos=1``."""
 
     reachable: bool
     error: str | None = None
-
-
-class HealthCeleryStats(BaseModel):
-    queue_depth: int
-    active_workers: int
-    broker_reachable: bool
 
 
 class HealthHighScaleDisk(BaseModel):
@@ -158,21 +117,28 @@ class HealthHighScaleTopology(BaseModel):
 
 
 class HealthHighScale(BaseModel):
-    """High-scale-only health block; absent from the payload in standard mode."""
+    """High-scale health block (disk guard and topology profile)."""
 
     disk: HealthHighScaleDisk | None = None
     topology: HealthHighScaleTopology | None = None
+
+
+class HealthSchedulerLiveness(BaseModel):
+    """Scheduler liveness derived from recent cron/job runs and active in-flight runs."""
+
+    last_run_at: str | None = None
+    age_s: float | None = None
+    running_count: int = 0
 
 
 class HealthSnapshotResponse(BaseModel):
     """One-shot health snapshot served by ``GET /api/admin/health-snapshot``.
 
     The endpoint synthesises independent sub-system probes (load / memory /
-    per-mount disk / in-flight runs / per-service compaction / DuckDB pool
-    waits / scheduler-liveness / recent cron failures). Any individual probe
-    that fails returns the null sentinel of its slot rather than failing the
-    whole response, so the UI can render partial data when one subsystem is
-    sick.
+    per-mount disk / in-flight runs / scheduler-liveness / recent cron
+    failures). Any individual probe that fails returns the null sentinel of its
+    slot rather than failing the whole response, so the UI can render partial
+    data when one subsystem is sick.
     """
 
     load: HealthLoadAverages | None = None
@@ -181,35 +147,18 @@ class HealthSnapshotResponse(BaseModel):
     data_mount: HealthDiskStats | None = None
     root_disk: HealthDiskStats | None = None
     in_flight_runs: list[HealthInFlightRun] = Field(default_factory=list)
-    compaction: dict[str, CompactionStatsResponse | None] = Field(default_factory=dict)
-    pool_wait: list[dict[str, Any]] = Field(default_factory=list)
-    # SRE-06: age of the newest metric_snapshots row. The 60s sampler is a
-    # global scheduler job, so a large/None value witnesses a dead scheduler
-    # (vs. a healthy-idle one). None = no samples yet (fresh boot).
-    scheduler_last_tick_age_s: float | None = None
-    # SRE-03: services+tasks whose latest terminal cron run errored — the
+    # Services+tasks whose latest terminal cron run errored — the
     # cross-service glance the ADR-09 §2.3 runbook assumes exists.
     recent_cron_failures: list[HealthCronFailure] = Field(default_factory=list)
     # True once this process ran a config write without the cross-process flock (read-only FS / no fcntl).
     config_lock_degraded: bool = False
-    # SRE-20: effective log/exporter mode so an incident grep is informed.
+    # Effective log/exporter mode so an incident grep is informed.
     observability: HealthObservability | None = None
-    # SRE-11: freshness of the off-VM service-config backup (None = no marker).
     config_backup: HealthConfigBackup | None = None
-    # SRE-13: per-service FOS reachability — only populated when probe_fos=1.
+    # Per-service FOS reachability — only populated when probe_fos=1.
     fos: dict[str, HealthFosProbe] | None = None
-    # Scaling Phase 10: Celery metrics (queue depth and worker count)
-    celery: HealthCeleryStats | None = None
-    # High-scale topology only (serving-volume disk guard). Omitted entirely in
-    # standard mode so that mode's payload is unchanged.
     high_scale: HealthHighScale | None = None
-
-    @model_serializer(mode="wrap")
-    def _omit_inactive_high_scale(self, handler):  # type: ignore[no-untyped-def]
-        data = handler(self)
-        if isinstance(data, dict) and data.get("high_scale") is None:
-            data.pop("high_scale", None)
-        return data
+    scheduler: HealthSchedulerLiveness | None = None
 
 
 class TreeNode(BaseModel):
@@ -238,6 +187,10 @@ class PopLocation(BaseModel):
 
 class PopLocationsResponse(BaseResponse):
     pops: list[PopLocation]
+    source: str = "bundled_fastly_pop_coordinates"
+    version: str = "2026-11"
+    refresh_supported: bool = True
+    read_only: bool = False
 
 
 class IngestedFile(BaseModel):
@@ -298,8 +251,6 @@ class SyncStatus(ShareHeaderBadgeResponse, LogExtentsMixin):
     storage_mode: str | None = None
     latest_ingested_file_at: str | None = None
     latest_available_file_at: str | None = None
-    duckdb_size_bytes: int | None = None
-    duckdb_exists: bool | None = None
     active_run: dict[str, Any] | None = None
     ngwaf_workspace_id: str | None = None
 
@@ -314,18 +265,21 @@ class LogExtentsResponse(BaseResponse, LogExtentsMixin):
     Sibling of ``SyncStatusResponse`` but strips every field that the
     middleware blocks ``/api/sync-status`` for an analyst over: no
     ``ngwaf_workspace_id``, no ``active_run``, no cron task state, no
-    DuckDB size, no storage mode. Just the two timestamps the
-    FilterBar needs to snap its range, plus a ``configured`` flag so
-    the frontend can short-circuit when a service has no source.
+    storage mode. Just the two timestamps the FilterBar needs to snap
+    its range, plus a ``configured`` flag so the frontend can
+    short-circuit when a service has no source.
     """
 
     configured: bool = True
 
 
 class BotSourceMeta(BaseModel):
-    id: str
-    name: str
-    url: str | None = None
+    id: BotSourceId
+    name: BotSourceName
+    url: BotSourceUrl | None = None
+    enabled: bool = True
+    type: BotSourceType
+    category: BotSourceCategory | None = None
     last_updated: str | None = None
     entry_count: int | None = None
 
@@ -353,22 +307,6 @@ class SystemJobStatus(BaseModel):
 
 class SystemJobsResponse(BaseResponse):
     jobs: list[SystemJobStatus]
-
-
-class StorageTableInfo(BaseModel):
-    table_name: str
-    table_location: str | None = None
-    snapshots: int
-    data_files: int
-    size_bytes: int
-    latest_snapshot_at: str | None = None
-    buffer_files: int = 0
-    buffer_size_bytes: int = 0
-    region: str | None = None
-
-
-class StorageTableInfoResponse(BaseResponse, StorageTableInfo):
-    pass
 
 
 class UsageLogEntry(BaseModel):

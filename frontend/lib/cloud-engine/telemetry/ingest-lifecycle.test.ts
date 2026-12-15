@@ -1,0 +1,614 @@
+// @vitest-environment node
+import { describe, expect, it, beforeEach } from "vitest";
+import { parquetWriteBuffer } from "hyparquet-writer";
+import {
+  clearOpsDecodedCache,
+  OPS_FETCH_CONCURRENCY,
+  readIngestLifecycle,
+  readLogs,
+  type OpsSource,
+} from "./engine";
+import {
+  deserializeIngestLifecycleFold,
+  finalizeIngestLifecycle,
+  serializeIngestLifecycleFold,
+  type IngestLifecycleFold,
+} from "./ingest-lifecycle";
+import { calculateStorageBilling } from "../usage/storageBilling";
+import type { ManifestFile } from "../dashboard/manifest";
+import { fetchIngestDeletedIntervals } from "../usage/summary";
+
+const DAY_MS = 86_400_000;
+const BASE_DAY = Date.UTC(2026, 10, 10, 0, 0, 0);
+
+interface RawIngestRow {
+  timestamp: number;
+  event_id: string;
+  raw_key?: string | null;
+  raw_size?: number | null;
+  status?: string | null;
+  state_version?: number | null;
+  output_keys_json?: string | null;
+  raw_deleted?: boolean | null;
+  raw_deleted_at?: number | null;
+}
+
+function makeIngestParquet(rows: RawIngestRow[]): ArrayBuffer {
+  return parquetWriteBuffer({
+    columnData: [
+      {
+        name: "timestamp",
+        type: "TIMESTAMP",
+        data: rows.map((r) => new Date(r.timestamp)),
+      },
+      { name: "event_id", type: "STRING", data: rows.map((r) => r.event_id) },
+      { name: "raw_key", type: "STRING", data: rows.map((r) => r.raw_key ?? null) },
+      { name: "raw_size", type: "DOUBLE", data: rows.map((r) => r.raw_size ?? null) },
+      { name: "status", type: "STRING", data: rows.map((r) => r.status ?? null) },
+      {
+        name: "state_version",
+        type: "INT32",
+        data: rows.map((r) => r.state_version ?? null),
+      },
+      {
+        name: "output_keys_json",
+        type: "STRING",
+        data: rows.map((r) => r.output_keys_json ?? null),
+      },
+      {
+        name: "raw_deleted",
+        type: "BOOLEAN",
+        data: rows.map((r) => r.raw_deleted ?? null),
+      },
+      {
+        name: "raw_deleted_at",
+        type: "DOUBLE",
+        data: rows.map((r) => r.raw_deleted_at ?? null),
+      },
+    ],
+    codec: "SNAPPY",
+  });
+}
+
+function makeSource(opts: {
+  files: Record<string, ArrayBuffer>;
+  manifestFiles: ManifestFile[];
+  liveRows?: RawIngestRow[];
+  cacheScope?: string;
+  onFetchFile?: (key: string) => Promise<void> | void;
+}) {
+  const fetchCalls: string[] = [];
+  const src: OpsSource = {
+    cacheScope: opts.cacheScope,
+    async fetchJson(url) {
+      if (url.includes("/live")) {
+        return {
+          rows: opts.liveRows ?? [],
+          next_cursor: null,
+          status: null,
+        };
+      }
+      return {
+        files: opts.manifestFiles,
+        next_cursor: null,
+        complete: true,
+      };
+    },
+    async fetchFile(key) {
+      fetchCalls.push(key);
+      await opts.onFetchFile?.(key);
+      const bytes = opts.files[key];
+      if (!bytes) throw new Error(`Missing test file: ${key}`);
+      return { bytes, cached: false, cdn: "HIT" };
+    },
+    async cachedKeys() {
+      return [];
+    },
+    async evict() {},
+  };
+  return { src, fetchCalls };
+}
+
+describe("readIngestLifecycle", () => {
+  beforeEach(() => {
+    clearOpsDecodedCache();
+  });
+
+  it("matches row-based fetchIngestDeletedIntervals across compacts, fallback windows, live rows, and duplicate output_keys_json", async () => {
+    const day10 = BASE_DAY;
+    const day11 = BASE_DAY + DAY_MS;
+    const sharedOutputJson = JSON.stringify([
+      { key: "processed/logs/year=2026/month=11/day=10/part-a.parquet", bytes: 4096 },
+      { key: "processed/logs/year=2026/month=11/day=10/part-b.parquet", bytes: 2048 },
+    ]);
+    const deletedJson = JSON.stringify([
+      { key: "processed/logs/year=2026/month=11/day=10/part-b.parquet" },
+    ]);
+
+    const compactKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=10/compact=29900000-29900060-c1-n4.parquet";
+    const badCompactKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=11/compact=29901440-29901500-c1-n99.parquet";
+    const fallbackWinKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=11/hour=00/window=29901440-29901444-ab12-n2.parquet";
+
+    const compactRows: RawIngestRow[] = [
+      {
+        timestamp: day10 + 1000,
+        event_id: "e1",
+        raw_key: "raw/a.gz",
+        raw_size: 1000,
+        status: "converted",
+        state_version: 1,
+        output_keys_json: sharedOutputJson,
+        raw_deleted: false,
+      },
+      {
+        timestamp: day10 + 2000,
+        event_id: "e2",
+        raw_key: "raw/b.gz",
+        raw_size: 2000,
+        status: "converted",
+        state_version: 1,
+        output_keys_json: sharedOutputJson,
+        raw_deleted: false,
+      },
+      {
+        timestamp: day10 + 3000,
+        event_id: "e3",
+        raw_key: "raw/a.gz",
+        raw_size: 1000,
+        status: "raw_deleted",
+        state_version: 2,
+        raw_deleted: true,
+        raw_deleted_at: day10 + 3600_000,
+      },
+      {
+        timestamp: day10 + 4000,
+        event_id: "e4",
+        status: "parquet_deleted",
+        output_keys_json: deletedJson,
+      },
+    ];
+
+    const fallbackRows: RawIngestRow[] = [
+      {
+        timestamp: day11 + 1000,
+        event_id: "e5",
+        raw_key: "raw/b.gz",
+        raw_size: 2000,
+        status: "raw_deleted",
+        state_version: 2,
+        raw_deleted: true,
+        raw_deleted_at: day11 + 5000,
+      },
+      {
+        timestamp: day11 + 2000,
+        event_id: "e6",
+        raw_key: "raw/only-deleted.gz",
+        raw_size: 500,
+        status: "raw_deleted",
+        state_version: 1,
+        raw_deleted: true,
+        raw_deleted_at: day11 + 2000,
+      },
+    ];
+
+    const liveRows: RawIngestRow[] = [
+      {
+        timestamp: day11 + 10_000,
+        event_id: "e7",
+        raw_key: "raw/c.gz",
+        raw_size: 3000,
+        status: "converted",
+        state_version: 1,
+        output_keys_json: JSON.stringify([
+          { key: "processed/logs/year=2026/month=11/day=11/part-c.parquet", bytes: 8192 },
+        ]),
+        raw_deleted: false,
+      },
+      {
+        timestamp: day11 + 12_000,
+        event_id: "e8",
+        raw_key: "raw/c.gz",
+        raw_size: 3000,
+        status: "raw_deleted",
+        state_version: 2,
+        raw_deleted: true,
+        raw_deleted_at: day11 + 12_000,
+      },
+    ];
+
+    const files = {
+      [compactKey]: makeIngestParquet(compactRows),
+      [badCompactKey]: makeIngestParquet([fallbackRows[0]]),
+      [fallbackWinKey]: makeIngestParquet(fallbackRows),
+    };
+    const manifestFiles: ManifestFile[] = [
+      { key: compactKey, start: "", end: "", size: 100, rows: 4 },
+      { key: badCompactKey, start: "", end: "", size: 100, rows: 99 },
+      { key: fallbackWinKey, start: "", end: "", size: 100, rows: 2 },
+    ];
+
+    const fromIso = new Date(day10).toISOString();
+    const toIso = new Date(day11 + DAY_MS).toISOString();
+
+    const { src: srcColumnar } = makeSource({
+      files,
+      manifestFiles,
+      liveRows,
+      cacheScope: "parity-scope",
+    });
+    const columnar = await readIngestLifecycle(srcColumnar, {
+      from: fromIso,
+      to: toIso,
+      minimumBilledDays: 30,
+    });
+
+    const { src: srcRow } = makeSource({
+      files,
+      manifestFiles,
+      liveRows,
+    });
+    const rowBased = await fetchIngestDeletedIntervals(
+      { from: day10, to: day11 + DAY_MS },
+      { user: "alice", role: "admin" },
+      async (kind, range, options) =>
+        readLogs(srcRow, {
+          kind,
+          from: range.from,
+          to: range.to,
+          columns: options?.columns,
+          dedupe: options?.dedupe,
+          sort: options?.sort,
+        }),
+      { minimumBilledDays: 30 },
+    );
+
+    const byId = <T extends { id: string }>(arr: T[]) =>
+      [...arr].sort((a, b) => a.id.localeCompare(b.id));
+    const byKey = <T extends { key: string }>(arr: T[]) =>
+      [...arr].sort((a, b) => a.key.localeCompare(b.key));
+
+    expect(byId(columnar.intervals)).toEqual(byId(rowBased.intervals));
+    expect(byKey(columnar.outputs)).toEqual(byKey(rowBased.outputs));
+    expect([...columnar.deletedParquetKeys].sort()).toEqual(
+      [...(rowBased.deletedParquetKeys ?? [])].sort(),
+    );
+    expect(columnar.bytes).toBe(rowBased.bytes);
+    expect(columnar.complete).toBe(rowBased.complete);
+    expect(columnar.provenance).toBe(rowBased.provenance);
+    expect(columnar.stats?.ignoredCompact).toBe(1);
+  });
+
+  it("caches per-file folds for interior files while re-filtering boundary files", async () => {
+    const day10 = BASE_DAY;
+    const day11 = BASE_DAY + DAY_MS;
+    const day12 = BASE_DAY + 2 * DAY_MS;
+
+    const interiorKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=11/compact=29901440-29901500-c1-n2.parquet";
+    const boundaryKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=10/compact=29900000-29900060-c1-n2.parquet";
+
+    const files = {
+      [interiorKey]: makeIngestParquet([
+        {
+          timestamp: day11 + 1000,
+          event_id: "i1",
+          raw_key: "raw/interior.gz",
+          raw_size: 500,
+          status: "converted",
+          state_version: 1,
+          raw_deleted: false,
+        },
+        {
+          timestamp: day11 + 2000,
+          event_id: "i2",
+          raw_key: "raw/interior.gz",
+          raw_size: 500,
+          status: "raw_deleted",
+          state_version: 2,
+          raw_deleted: true,
+          raw_deleted_at: day11 + 2000,
+        },
+      ]),
+      [boundaryKey]: makeIngestParquet([
+        {
+          timestamp: day10 + 1000,
+          event_id: "b1",
+          raw_key: "raw/early.gz",
+          raw_size: 700,
+          status: "raw_deleted",
+          state_version: 1,
+          raw_deleted: true,
+          raw_deleted_at: day10 + 1000,
+        },
+        {
+          timestamp: day10 + 12 * 3_600_000,
+          event_id: "b2",
+          raw_key: "raw/late.gz",
+          raw_size: 800,
+          status: "raw_deleted",
+          state_version: 1,
+          raw_deleted: true,
+          raw_deleted_at: day10 + 12 * 3_600_000,
+        },
+      ]),
+    };
+    const manifestFiles: ManifestFile[] = [
+      { key: interiorKey, start: "", end: "", size: 100, rows: 2 },
+      { key: boundaryKey, start: "", end: "", size: 100, rows: 2 },
+    ];
+
+    const { src, fetchCalls } = makeSource({
+      files,
+      manifestFiles,
+      cacheScope: "fold-cache-scope",
+    });
+
+    // First query: [day10 + 6h, day12) -> day11 is interior, day10 is boundary
+    const first = await readIngestLifecycle(src, {
+      from: new Date(day10 + 6 * 3_600_000).toISOString(),
+      to: new Date(day12).toISOString(),
+    });
+    expect(fetchCalls).toEqual([interiorKey, boundaryKey]);
+    expect(first.intervals.map((i) => i.id).sort()).toEqual([
+      "raw_request:raw/interior.gz",
+      "raw_request:raw/late.gz",
+    ]);
+
+    const second = await readIngestLifecycle(src, {
+      from: new Date(day10 + 18 * 3_600_000).toISOString(),
+      to: new Date(day12).toISOString(),
+    });
+    expect(fetchCalls).toEqual([interiorKey, boundaryKey, boundaryKey]);
+    expect(second.intervals.map((i) => i.id)).toEqual([
+      "raw_request:raw/interior.gz",
+    ]);
+  });
+
+  it("persists interior file folds via writeIngestFold and serves post-clear loads from readIngestFold without fetching Parquet", async () => {
+    const day10 = BASE_DAY;
+    const day11 = BASE_DAY + DAY_MS;
+    const day12 = BASE_DAY + 2 * DAY_MS;
+    const interiorKey =
+      "processed/ops/ingest_files/year=2026/month=11/day=11/compact=29901440-29901500-c1-n2.parquet";
+    const files = {
+      [interiorKey]: makeIngestParquet([
+        {
+          timestamp: day11 + 1000,
+          event_id: "p1",
+          raw_key: "raw/persisted.gz",
+          raw_size: 1234,
+          status: "converted",
+          state_version: 1,
+          output_keys_json: JSON.stringify([{ key: "processed/request/out.parquet", bytes: 456 }]),
+          raw_deleted: false,
+        },
+        {
+          timestamp: day11 + 2000,
+          event_id: "p2",
+          raw_key: "raw/persisted.gz",
+          raw_size: 1234,
+          status: "raw_deleted",
+          state_version: 2,
+          raw_deleted: true,
+          raw_deleted_at: day11 + 2000,
+        },
+      ]),
+    };
+    const manifestFiles: ManifestFile[] = [
+      { key: interiorKey, start: "", end: "", size: 100, rows: 2 },
+    ];
+    const persistedStore = new Map<string, ArrayBuffer>();
+    const { src, fetchCalls } = makeSource({
+      files,
+      manifestFiles,
+      cacheScope: "persisted-fold-scope",
+    });
+    const persistentSrc: OpsSource = {
+      ...src,
+      async readIngestFold(key) {
+        const raw = persistedStore.get(key);
+        return raw ? deserializeIngestLifecycleFold(raw) : null;
+      },
+      async writeIngestFold(key, fold: IngestLifecycleFold) {
+        persistedStore.set(key, serializeIngestLifecycleFold(fold));
+      },
+    };
+
+    const first = await readIngestLifecycle(persistentSrc, {
+      from: new Date(day10).toISOString(),
+      to: new Date(day12).toISOString(),
+    });
+    expect(fetchCalls).toEqual([interiorKey]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(persistedStore.has(interiorKey)).toBe(true);
+
+    // Clear in-memory decoded cache (simulating fresh worker on warm navigation).
+    clearOpsDecodedCache();
+    fetchCalls.length = 0;
+
+    const second = await readIngestLifecycle(persistentSrc, {
+      from: new Date(day10).toISOString(),
+      to: new Date(day12).toISOString(),
+    });
+    expect(fetchCalls).toEqual([]);
+    expect(second.intervals).toEqual(first.intervals);
+    expect(second.outputs).toEqual(first.outputs);
+    expect(second.deletedParquetKeys).toEqual(first.deletedParquetKeys);
+    expect(second.bytes).toBe(first.bytes);
+  });
+
+  it("fetches ops files up to OPS_FETCH_CONCURRENCY (32) in parallel", async () => {
+    expect(OPS_FETCH_CONCURRENCY).toBe(32);
+    const totalFiles = 40;
+    const files: Record<string, ArrayBuffer> = {};
+    const manifestFiles: ManifestFile[] = [];
+    const sampleBuf = makeIngestParquet([
+      {
+        timestamp: BASE_DAY + 1000,
+        event_id: "c1",
+        raw_key: "raw/k.gz",
+        raw_size: 10,
+        status: "converted",
+        state_version: 1,
+        raw_deleted: false,
+      },
+    ]);
+    for (let i = 0; i < totalFiles; i++) {
+      const key = `processed/ops/ingest_files/year=2026/month=11/day=10/hour=00/window=${29900000 + i * 5}-${29900004 + i * 5}-ab${String(i).padStart(2, "0")}-n1.parquet`;
+      files[key] = sampleBuf;
+      manifestFiles.push({ key, start: "", end: "", size: 100, rows: 1 });
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { src } = makeSource({
+      files,
+      manifestFiles,
+      async onFetchFile() {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+      },
+    });
+
+    await readIngestLifecycle(src, {
+      from: new Date(BASE_DAY).toISOString(),
+      to: new Date(BASE_DAY + DAY_MS).toISOString(),
+    });
+    expect(maxInFlight).toBe(32);
+  });
+
+  it("collects convertedFiles (raw_size, raw_bytes, rows) in IngestLifecycleFold and preserves them across serialize/deserialize", async () => {
+    const key = "processed/ops/ingest_files/year=2026/month=11/day=10/compact=29900000-29900060-c1-n2.parquet";
+    const buf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(BASE_DAY + 1000), new Date(BASE_DAY + 2000)] },
+        { name: "event_id", type: "STRING", data: ["c1", "c2"] },
+        { name: "raw_key", type: "STRING", data: ["raw/1.zst", "raw/2.zst"] },
+        { name: "raw_size", type: "INT64", data: [BigInt(1200), BigInt(800)] },
+        { name: "raw_bytes", type: "INT64", data: [BigInt(6000), BigInt(4000)] },
+        { name: "rows", type: "INT64", data: [BigInt(50), BigInt(30)] },
+        { name: "status", type: "STRING", data: ["converted", "raw_deleted"] },
+        { name: "state_version", type: "INT32", data: [1, 2] },
+        { name: "output_keys_json", type: "STRING", data: [null, null] },
+        { name: "raw_deleted", type: "BOOLEAN", data: [false, true] },
+        { name: "raw_deleted_at", type: "DOUBLE", data: [null, BASE_DAY + 2000] },
+      ],
+      codec: "SNAPPY",
+    });
+    const persisted = new Map<string, ArrayBuffer>();
+    const { src, fetchCalls } = makeSource({
+      files: { [key]: buf },
+      manifestFiles: [{ key, start: "", end: "", size: buf.byteLength, rows: 2 }],
+      cacheScope: "converted-fold-scope",
+    });
+    const persistentSrc: OpsSource = {
+      ...src,
+      async readIngestFold(k) {
+        const raw = persisted.get(k);
+        return raw ? deserializeIngestLifecycleFold(raw) : null;
+      },
+      async writeIngestFold(k, fold) {
+        persisted.set(k, serializeIngestLifecycleFold(fold));
+      },
+    };
+    const first = await readIngestLifecycle(persistentSrc, {
+      from: new Date(BASE_DAY).toISOString(),
+      to: new Date(BASE_DAY + DAY_MS).toISOString(),
+    });
+    expect((first as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: BASE_DAY + 1000, status: "converted", raw_size: 1200, raw_bytes: 6000, rows: 50 },
+    ]);
+    await new Promise((r) => setTimeout(r, 10));
+    clearOpsDecodedCache();
+    fetchCalls.length = 0;
+    const second = await readIngestLifecycle(persistentSrc, {
+      from: new Date(BASE_DAY).toISOString(),
+      to: new Date(BASE_DAY + DAY_MS).toISOString(),
+    });
+    expect(fetchCalls).toEqual([]);
+    expect((second as { convertedFiles?: unknown[] }).convertedFiles).toEqual([
+      { timestamp: BASE_DAY + 1000, status: "converted", raw_size: 1200, raw_bytes: 6000, rows: 50 },
+    ]);
+  });
+
+  it("rejects malformed tuple entries in deserializeIngestLifecycleFold without throwing", () => {
+    const encoder = new TextEncoder();
+    const badSamples = [
+      { v: 2, r: 1, min: 0, max: 1, l: [["bad-tuple"]], o: [], d: [], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [[123, 1, 2]], d: [], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [42], c: [] },
+      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [], c: ["not-a-tuple"] },
+    ];
+    for (const bad of badSamples) {
+      expect(deserializeIngestLifecycleFold(encoder.encode(JSON.stringify(bad)).buffer)).toBeNull();
+    }
+  });
+
+  it("omitIntervals computes exact billingSummary, intervalCount, and filtered outputs without transferring full intervals", async () => {
+    const oldDeletedAt = BASE_DAY + 2 * 3_600_000;
+    const recentDeletedAt = BASE_DAY + 20 * 3_600_000;
+    const snapshotObservedAt = BASE_DAY + 19 * 3_600_000;
+    const fold = serializeIngestLifecycleFold({
+      rowCount: 3,
+      minTs: BASE_DAY,
+      maxTs: BASE_DAY + DAY_MS,
+      lifecycles: new Map([
+        [
+          "raw/old.gz",
+          {
+            earliestTs: BASE_DAY + 1000,
+            sawNonDeleted: true,
+            knownSize: 100_000_000,
+            latest: { deleted: true, deletedAt: oldDeletedAt, rowAt: oldDeletedAt, version: 2 },
+          },
+        ],
+        [
+          "raw/recent.gz",
+          {
+            earliestTs: recentDeletedAt - 60_000,
+            sawNonDeleted: true,
+            knownSize: 50_000_000,
+            latest: { deleted: true, deletedAt: recentDeletedAt, rowAt: recentDeletedAt, version: 2 },
+          },
+        ],
+      ]),
+      outputs: new Map([
+        ["processed/old.parquet", { key: "processed/old.parquet", bytes: 1024, createdAt: BASE_DAY + 1000 }],
+        ["processed/new.parquet", { key: "processed/new.parquet", bytes: 2048, createdAt: recentDeletedAt }],
+      ]),
+      deletedParquetKeys: new Set(),
+      seenOutputJson: new Set(),
+      seenDeletedJson: new Set(),
+      convertedFiles: [],
+    });
+    const decoded = deserializeIngestLifecycleFold(fold)!;
+    const billingWindow = { fromMs: BASE_DAY, toMs: BASE_DAY + DAY_MS };
+    const full = finalizeIngestLifecycle(decoded, { minimumBilledDays: 30 });
+    const expectedSummary = calculateStorageBilling(full.intervals, billingWindow.fromMs, billingWindow.toMs);
+    const omitted = finalizeIngestLifecycle(decoded, {
+      minimumBilledDays: 30,
+      omitIntervals: true,
+      billingWindow,
+      outputsFromMs: snapshotObservedAt,
+    } as never) as unknown as {
+      intervals: unknown[];
+      intervalCount?: number;
+      recentDeletedIds?: string[];
+      billingSummary?: unknown;
+      outputs: { key: string }[];
+      bytes: number;
+    };
+    expect(omitted.intervals).toEqual([]);
+    expect(omitted.intervalCount).toBe(2);
+    expect(omitted.bytes).toBe(full.bytes);
+    expect(omitted.recentDeletedIds).toEqual(["raw_request:raw/recent.gz"]);
+    expect(omitted.outputs.map((o) => o.key)).toEqual(["processed/new.parquet"]);
+    expect(omitted.billingSummary).toEqual(expectedSummary);
+  });
+});

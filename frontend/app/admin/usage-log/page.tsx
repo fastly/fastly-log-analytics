@@ -1,11 +1,12 @@
-export {
-  default,
-  UsageLogClient,
-  usageLogUrlParsers,
-  LogAccountingPanel,
-  DATE_PRESETS,
-  fmtCost,
-  buildUsageLogColumns,
-  UsageLogFilters,
-  type UsageLogEntry,
-} from './_sections/UsageLogClient'
+import { Suspense } from 'react'
+
+import Loading from './loading'
+import { UsageLogClient } from './_sections/UsageLogClient'
+
+export default function UsageLogPage() {
+  return (
+    <Suspense fallback={<Loading />}>
+      <UsageLogClient />
+    </Suspense>
+  )
+}

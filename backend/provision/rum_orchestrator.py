@@ -14,9 +14,11 @@ from backend.core.fastly.client import (
     _assert_faro_version_safe,
     generate_rum_asset_fetch_vcl,
     generate_rum_vcl,
+    purge_surrogate_key_quietly,
 )
 from backend.provision.cli import BOLD, _c, fail, info, ok, warn
 from backend.provision.declarative.reconciler import reconcile_vcl_state
+from backend.provision.feature_fields import claim_feature_fields, release_feature_fields
 from backend.provision.rum_assets import (
     cleanup_old_faro_versions,
     download_and_upload_faro,
@@ -25,214 +27,8 @@ from backend.provision.rum_assets import (
 
 logger = logging.getLogger(__name__)
 
-# RUM custom-field definitions the orchestrator adds/removes when enabling/disabling.
-# Kept as a single source of truth so disable_rum can find them by name to undo cleanly.
-_RUM_CUSTOM_FIELDS: list[dict[str, Any]] = [
-    {
-        "name": "service_id",
-        "label": "Service ID",
-        "description": "Fastly Service ID handling the request.",
-        "vcl_log_expression": "req.service_id",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 22,
-        "enabled": True,
-    },
-    {
-        "name": "rum_cid",
-        "label": "RUM Session ID",
-        "description": "Derived from session scoring sid; per-session correlation key for joining with edge_sid.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_cid",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 12,
-        "enabled": True,
-    },
-    {
-        "name": "fastly_req_id",
-        "label": "RUM Request ID",
-        "description": "Per-request correlation key (minted at edge) for joining client-reported TTFB with server-side metrics.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:fastly_req_id",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 12,
-        "enabled": True,
-    },
-    {
-        "name": "rum_metric_name",
-        "label": "RUM Metric Name",
-        "description": "Web Vital name (LCP, INP, CLS, FCP, TTFB) or event type (navigation, error, console).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_metric_name",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 12,
-        "enabled": True,
-    },
-    {
-        "name": "rum_metric_value",
-        "label": "RUM Metric Value",
-        "description": "Numeric value of the metric (milliseconds for timing, unitless for rating).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_metric_value",
-        "collection_stage": "beacon",
-        "duckdb_type": "DOUBLE",
-        "value_type": "numeric",
-        "bytes_estimate": 8,
-        "enabled": True,
-    },
-    {
-        "name": "rum_metric_rating",
-        "label": "RUM Metric Rating",
-        "description": "Web Vital rating: good, needs-improvement, poor.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_metric_rating",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 18,
-        "enabled": True,
-    },
-    {
-        "name": "rum_error_message",
-        "label": "RUM Error Message",
-        "description": "JavaScript error message (PII scrubbed, byte-capped).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_error_message",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 200,
-        "byte_limit": 500,
-        "enabled": True,
-    },
-    {
-        "name": "rum_error_stack",
-        "label": "RUM Error Stack",
-        "description": "JavaScript stack trace (PII scrubbed, byte-capped).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_error_stack",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 400,
-        "byte_limit": 2000,
-        "enabled": True,
-    },
-    {
-        "name": "rum_trace_id",
-        "label": "RUM Trace ID",
-        "description": "OpenTelemetry trace_id from Faro Web Tracing (32 hex chars).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_trace_id",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 32,
-        "byte_limit": 40,
-        "enabled": True,
-    },
-    {
-        "name": "rum_span_id",
-        "label": "RUM Span ID",
-        "description": "OpenTelemetry span_id from Faro Web Tracing (16 hex chars).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_span_id",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 16,
-        "byte_limit": 24,
-        "enabled": True,
-    },
-    {
-        "name": "rum_pathname",
-        "label": "RUM Page Pathname",
-        "description": "Client-reported window.location.pathname.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_pathname",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 256,
-        "enabled": True,
-    },
-    {
-        "name": "rum_connection_speed",
-        "label": "RUM Connection Speed",
-        "description": "navigator.connection.effectiveType (4g, 3g, 2g, slow-2g, unknown).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_connection_speed",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 10,
-        "enabled": True,
-    },
-    {
-        "name": "rum_dns_ms",
-        "label": "RUM DNS Time (ms)",
-        "description": "Navigation timing: domainLookupEnd - domainLookupStart.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_dns_ms",
-        "collection_stage": "beacon",
-        "duckdb_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "rum_tcp_ms",
-        "label": "RUM TCP Time (ms)",
-        "description": "Navigation timing: connectEnd - connectStart.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_tcp_ms",
-        "collection_stage": "beacon",
-        "duckdb_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "rum_tls_ms",
-        "label": "RUM TLS Time (ms)",
-        "description": "Navigation timing: requestStart - secureConnectionStart.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_tls_ms",
-        "collection_stage": "beacon",
-        "duckdb_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "rum_ttfb_ms",
-        "label": "RUM TTFB (ms)",
-        "description": "Navigation timing: responseStart - requestStart.",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_ttfb_ms",
-        "collection_stage": "beacon",
-        "duckdb_type": "INTEGER",
-        "value_type": "numeric",
-        "bytes_estimate": 5,
-        "enabled": True,
-    },
-    {
-        "name": "rum_raw_query",
-        "label": "RUM Raw Query String",
-        "description": "Complete raw querystring from beacon (event_N_* params encoded as one opaque string).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_raw_query",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 800,
-        "byte_limit": 8192,
-        "enabled": True,
-    },
-    {
-        "name": "rum_body",
-        "label": "RUM Request Body",
-        "description": "Raw JSON POST body from Faro Web SDK beacon (capped at 8KB).",
-        "vcl_log_expression": "req.http.x-fos-edge-data:rum_body",
-        "collection_stage": "beacon",
-        "duckdb_type": "VARCHAR",
-        "value_type": "string",
-        "bytes_estimate": 1024,
-        "byte_limit": 8192,
-        "enabled": True,
-    },
-]
+from backend.core.system_custom_fields import _RUM_CUSTOM_FIELDS
+
 _RUM_FIELD_NAMES = {cf["name"] for cf in _RUM_CUSTOM_FIELDS}
 
 
@@ -244,13 +40,12 @@ def rum_vcl_fingerprint(logging_service_id: str, cfg: dict[str, Any] | None = No
     Covers BOTH the Phase 1 snippets (recv beacon + deliver cookie) and the
     Phase 3 Faro asset-fetch snippets (asset routing, SigV4 object-path
     rewrite, fetch-cache policy) — the latter is where a pinned
-    ``faro_version`` actually surfaces in generated VCL. Before this fix
-    (F-4 audit finding) this function called ``generate_rum_vcl()`` alone,
-    whose Phase 1 output never varies with ``faro_version`` at all — the
-    fingerprint was structurally incapable of detecting drift in the faro
-    snippets, e.g. a service whose VCL was generated with
-    ``faro_version=None`` (never reconciled after a version was pinned)
-    would report no drift.
+    ``faro_version`` actually surfaces in generated VCL. Previously this
+    function called ``generate_rum_vcl()`` alone, whose Phase 1 output never
+    varies with ``faro_version`` — the fingerprint was structurally incapable
+    of detecting drift in the faro snippets, e.g. a service whose VCL was
+    generated with ``faro_version=None`` (never reconciled after a version was
+    pinned) would report no drift.
 
     Args:
         logging_service_id: Fastly service ID.
@@ -267,17 +62,25 @@ def rum_vcl_fingerprint(logging_service_id: str, cfg: dict[str, Any] | None = No
     rum_raw = cfg.get("rum")
     rum_cfg = rum_raw if isinstance(rum_raw, dict) else {}
     faro_version = rum_cfg.get("faro_version")
+    prov_raw = cfg.get("provisioning")
+    prov_cfg = prov_raw if isinstance(prov_raw, dict) else {}
+    fos_proxy_raw = cfg.get("fos_proxy")
+    fos_proxy_cfg = fos_proxy_raw if isinstance(fos_proxy_raw, dict) else {}
 
-    shield_pop = cfg.get("cdn_shield") or SHIELD_MAP.get(cfg.get("fos_region", "us-east-1"), "iad-va-us")
+    shield_pop = (
+        cfg.get("cdn_shield")
+        or prov_cfg.get("cdn_shield")
+        or fos_proxy_cfg.get("shield")
+        or SHIELD_MAP.get(cfg.get("fos_region", "us-east-1"), "iad-va-us")
+    )
     snippets = {
-        **generate_rum_vcl(logging_service_id, faro_version),
+        **generate_rum_vcl(logging_service_id, faro_version, timing_allow_origins=rum_cfg.get("timing_allow_origins")),
         **generate_rum_asset_fetch_vcl(shield_pop, faro_version),
     }
     return hashlib.sha256(json.dumps(snippets, sort_keys=True).encode()).hexdigest()
 
 
 def _set_faro_version(cfg: dict[str, Any], version: str | None) -> None:
-    """Set (or clear) ``cfg["rum"]["faro_version"]`` in place, preserving other keys."""
     rum_cfg = dict(cfg.get("rum") or {})
     if version is None:
         rum_cfg.pop("faro_version", None)
@@ -287,6 +90,12 @@ def _set_faro_version(cfg: dict[str, Any], version: str | None) -> None:
 
 
 _FARO_PIN_KEYS = ("faro_version", "faro_content_hash", "faro_fos_etag_md5")
+
+
+def _is_terraform_managed(cfg: dict[str, Any] | None) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    return cfg.get("storage_mode") == "terraform" or (cfg.get("provisioning") or {}).get("storage_mode") == "terraform"
 
 
 def _restore_faro_pin(cfg: dict[str, Any], previous_rum_cfg: dict[str, Any]) -> None:
@@ -305,35 +114,7 @@ def _restore_faro_pin(cfg: dict[str, Any], previous_rum_cfg: dict[str, Any]) -> 
 
 
 def _purge_faro_surrogate_key(logging_service_id: str, token: str) -> None:
-    """Fire-and-forget surrogate-key purge on the logging service after a Faro bundle upload.
-
-    Purges on ``logging_service_id`` — NOT the CDN service fronting FOS for
-    log downloads (F-1 audit finding). ``Surrogate-Key: rum-faro-sdk`` is
-    set only in the RUM fetch-cache snippet
-    (``backend.core.fastly.rum_provisioning._generate_faro_fetch_vcl``),
-    which is deployed to the instrumented *logging* service by
-    ``reconcile_vcl_state(logging_service_id, ...)`` — it never exists on
-    the CDN service, so a purge targeting the CDN service can never match
-    anything.
-
-    Deliberately duplicated (not imported) from
-    ``backend.cron.jobs.rum_sync._faro_purge_surrogate_key`` — provision code
-    must not import from cron modules (see task-6 report). Keep both in sync
-    if the purge shape ever changes, including this never-raise contract: a
-    missing service id/token or a purge failure must never surface here —
-    the upload/reconcile this purge follows has already succeeded, and a
-    stale cache is a warning, not a failed upgrade. Callers may still wrap
-    this in their own try/except for status_cb reporting; that's belt and
-    suspenders, not a requirement.
-    """
-    if not logging_service_id or not token:
-        return
-    try:
-        from backend.core.fastly.client import fastly
-
-        fastly("POST", f"/service/{logging_service_id}/purge/rum-faro-sdk", token=token, expect_empty=True)
-    except Exception:
-        logger.warning("Faro surrogate-key purge failed for %s (non-fatal)", logging_service_id, exc_info=True)
+    purge_surrogate_key_quietly(logging_service_id, token, logger)
 
 
 def enable_rum(
@@ -410,11 +191,11 @@ def enable_rum(
 
     # Step 1: Idempotency check — see the "already enabled" Note above:
     # faro_version is deliberately not consulted here.
-    if cfg.get("rum_enabled", False):
+    if svcconfig.is_rum_enabled(cfg):
         ok("RUM already enabled")
         return {
             "logging_service_active_version": cfg.get("last_activated_version", 1),
-            "enabled_at": cfg.get("rum_enabled_at", ""),
+            "enabled_at": cfg.get("rum_enabled_at") or (cfg.get("rum") or {}).get("enabled_at", ""),
             "activated": False,
         }
 
@@ -440,40 +221,35 @@ def enable_rum(
     if status_cb:
         status_cb(f"✅ Using FOS bucket '{bucket_name}'.")
 
-    # Step 3: Update config to enable RUM (+ pin faro_version if given)
+    # Snapshot the prior pin for rollback; persist enablement only after the asset exists.
     previous_rum_cfg = dict(cfg.get("rum") or {})
     enabled_at = _dt.datetime.now(_dt.UTC).isoformat()
 
-    # Persist the pinned version BEFORE reconciling so the generator (which
-    # reads cfg["rum"]["faro_version"]) sees it. If anything below fails, the
-    # rollback below restores previous_rum_cfg so config never claims a
-    # version that isn't actually deployed. Always pinned now — there is no
-    # more "enabled but unpinned" state, since the tracker's unconditional
-    # /js/faro-sdk.js load requires a bundle to always be behind that path.
+    # The upload pins the asset version; this mutation enables the VCL only
+    # after the object has been written successfully.
     def _apply_enable(target: dict[str, Any]) -> None:
-        target["rum_enabled"] = True
+        svcconfig.set_rum_enabled(target, True)
         target["rum_enabled_at"] = enabled_at
+        # Client timings are matched to request logs by `rid`, so RUM turns that field on.
+        claim_feature_fields(target, "rum")
         _set_faro_version(target, resolved_faro_version)
         # Computed AFTER faro_version is set above: rum_vcl_fingerprint's hash
-        # depends on the pinned version (F-4 fix), so it must be derived from
+        # depends on the pinned version, so it must be derived from
         # the state about to be deployed, not a read from before the version was set.
         target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
-
-    # Only the keys this flow owns are written, on a fresh read under the config lock.
-    if svcconfig.mutate_config(logging_service_id, _apply_enable) is None:
-        raise RuntimeError(f"No config found for logging service {logging_service_id}")
-    ok("Config updated: rum_enabled=True, rum_vcl_sha saved")
 
     def _rollback_config() -> None:
         # Undo only what _apply_enable wrote. A step between the save above and here
         # (download_and_upload_faro) or a concurrent writer may have changed other
         # keys, which a whole-config restore would erase.
         def _undo(target: dict[str, Any]) -> None:
-            target["rum_enabled"] = False
+            svcconfig.set_rum_enabled(target, False)
             target.pop("rum_vcl_sha", None)
+            release_feature_fields(target, "rum")
             _restore_faro_pin(target, previous_rum_cfg)
 
-        svcconfig.mutate_config(logging_service_id, _undo)
+        if svcconfig.mutate_config(logging_service_id, _undo) is None:
+            raise RuntimeError(f"No config found while rolling back RUM enable for {logging_service_id}")
 
     # Step 4: Upload the pinned Faro Web SDK bundle to FOS (blocks RUM enable
     # if it fails) so the VCL the reconciler is about to deploy routes
@@ -488,14 +264,43 @@ def enable_rum(
         asyncio.run(download_and_upload_faro(logging_service_id, resolved_faro_version, token, status_cb=status_cb))
         ok(f"Faro Web SDK v{resolved_faro_version} uploaded")
     except Exception as e:
-        _rollback_config()
         fail(f"Faro Web SDK upload failed: {e}")
         raise
+
+    if svcconfig.mutate_config(logging_service_id, _apply_enable) is None:
+        raise RuntimeError(f"No config found for logging service {logging_service_id}")
+    ok("Config updated: rum_enabled=True, rum_vcl_sha saved")
+
+    if _is_terraform_managed(cfg):
+        msg = "⏭️  Skipping customer Fastly VCL changes (managed by Terraform — export updated Terraform configuration to apply RUM VCL)."
+        info(msg)
+        if status_cb:
+            status_cb(msg)
+        if activate:
+            if svcconfig.snapshot_config(logging_service_id) is not None:
+                svcconfig.record_deployed_config(logging_service_id, cfg.get("last_activated_version"))
+            try:
+                if status_cb:
+                    status_cb("⏳ Uploading RUM tracker JS...")
+                upload_rum_tracker_js(logging_service_id, token, status_cb=status_cb)
+                ok("RUM tracker JS uploaded")
+            except Exception as e:
+                logger.warning(
+                    f"RUM tracker JS upload failed after Terraform-mode RUM enable for {logging_service_id}: {e}"
+                )
+                if status_cb:
+                    status_cb(f"⚠️  RUM tracker JS upload warning: {e}")
+        else:
+            _rollback_config()
+        return {
+            "logging_service_active_version": cfg.get("last_activated_version"),
+            "enabled_at": enabled_at,
+            "activated": bool(activate),
+        }
 
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 5: Reconcile desired state with Fastly
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
@@ -503,27 +308,10 @@ def enable_rum(
         fail(f"Reconciliation failed: {e}")
         raise
 
-    # Step 6: Upload RUM tracker JS to FOS now that the VCL is actually live
-    # and serving /js/faro-sdk.js — deliberately AFTER a successful
-    # reconcile, never before. Publishing the tracker earlier (the pre-fix
-    # ordering) would point browsers at a route that doesn't exist yet.
-    # The asset-fetch VCL snippet (backend/core/fastly/client.py)
-    # routes client requests from GET /js/rum.js to /rum/rum-tracker.js on
-    # FOS. This path MUST match the upload path (rum_assets.py:
-    # "rum/rum-tracker.js").
-    #
-    # Skipped when nothing was actually activated (activate=False): the
-    # draft was compiled/validated but never went live, so the route the
-    # tracker depends on isn't live yet either.
-    #
-    # Non-blocking (log a warning, don't fail the enable or roll back
-    # config): the Fastly reconcile already succeeded and is already live,
-    # so rolling back local config here would desync it from reality. The
-    # reconciler's own idempotent no-change path retries this on the next
-    # reconcile, and reconcile_vcl_state's internal upload (also
-    # post-activation) already covers most cases — this call exists so
-    # enable_rum doesn't depend on that internal behavior alone.
+    # ADR-026: Upload rum/rum-tracker.js only after VCL activation succeeds, and warn rather than rollback config on upload failure
     if result.activated_version is not None:
+        if svcconfig.snapshot_config(logging_service_id) is not None:
+            svcconfig.record_deployed_config(logging_service_id, result.activated_version)
         try:
             if status_cb:
                 status_cb("⏳ Uploading RUM tracker JS...")
@@ -562,8 +350,8 @@ def upgrade_faro_version(
     config, then reconciles VCL state so the deployed routing matches. On
     upload or reconcile failure, config is rolled back to the previous
     ``faro_version`` so it never claims a version that isn't actually
-    deployed (Task 3's cron and the status endpoint both trust this
-    invariant). A best-effort surrogate-key purge and old-version cleanup
+    deployed (both the sync cron and status endpoint trust this invariant). A
+    best-effort surrogate-key purge and old-version cleanup
     follow a successful reconcile; neither failure fails the upgrade.
 
     Deliberately does NOT call ``upload_rum_tracker_js``: the tracker body
@@ -597,7 +385,7 @@ def upgrade_faro_version(
     if not cfg:
         raise RuntimeError(f"No config found for logging service {logging_service_id}")
 
-    if not cfg.get("rum_enabled", False):
+    if not svcconfig.is_rum_enabled(cfg):
         raise RuntimeError(f"RUM is not enabled for {logging_service_id}; enable RUM before upgrading Faro version")
 
     previous_rum_cfg = dict(cfg.get("rum") or {})
@@ -619,10 +407,36 @@ def upgrade_faro_version(
         fail(f"Faro Web SDK upload failed: {e}")
         raise
 
+    if _is_terraform_managed(cfg):
+        msg = "⏭️  Skipping customer Fastly VCL changes (managed by Terraform — export updated Terraform configuration to apply Faro SDK version)."
+        info(msg)
+        if status_cb:
+            status_cb(msg)
+        if activate:
+
+            def _refresh_sha(target: dict[str, Any]) -> None:
+                target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
+
+            if svcconfig.mutate_config(logging_service_id, _refresh_sha) is None:
+                raise RuntimeError(f"No config found while persisting RUM fingerprint for {logging_service_id}")
+            if svcconfig.snapshot_config(logging_service_id) is not None:
+                svcconfig.record_deployed_config(logging_service_id, cfg.get("last_activated_version"))
+        else:
+            if (
+                svcconfig.mutate_config(logging_service_id, lambda target: _restore_faro_pin(target, previous_rum_cfg))
+                is None
+            ):
+                raise RuntimeError(f"No config found while rolling back RUM upgrade for {logging_service_id}")
+        return {
+            "previous_version": previous_version,
+            "version": version,
+            "logging_service_active_version": cfg.get("last_activated_version"),
+            "activated": bool(activate),
+        }
+
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 2: Reconcile so the deployed VCL routes to the new version.
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
@@ -630,7 +444,11 @@ def upgrade_faro_version(
         # config must not claim a version whose VCL isn't actually deployed.
         # Restore the whole previous rum block (not just faro_version) so a
         # stale faro_content_hash from the failed upgrade can't linger either.
-        svcconfig.mutate_config(logging_service_id, lambda target: _restore_faro_pin(target, previous_rum_cfg))
+        if (
+            svcconfig.mutate_config(logging_service_id, lambda target: _restore_faro_pin(target, previous_rum_cfg))
+            is None
+        ):
+            raise RuntimeError(f"No config found while rolling back RUM upgrade for {logging_service_id}") from e
         fail(f"Reconciliation failed: {e}")
         raise
 
@@ -641,21 +459,16 @@ def upgrade_faro_version(
     else:
         ok("Faro Web SDK already in desired state (no changes needed)")
 
-    # Step 2.5: Refresh the stored VCL fingerprint once the new version is
-    # actually live. Without this, /rum/status's vcl_drift would read
-    # "drifted" forever after every upgrade — rum_vcl_fingerprint's hash
-    # depends on faro_version (F-4 fix), so the fingerprint stored at the
-    # last enable/upgrade (the OLD version) would never again match the
-    # generator's current output (the NEW version) even though the VCL is
-    # correctly reconciled. Gated on activation for the same reason as the
-    # cleanup below (F-6): with activate=False the live VCL still serves the
-    # old version, so the stored fingerprint must keep reflecting that.
+    # ADR-026: Refresh stored rum_vcl_fingerprint post-activation so faro_version upgrades do not report false VCL drift
     if result.activated_version is not None:
 
         def _refresh_sha(target: dict[str, Any]) -> None:
             target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
 
-        svcconfig.mutate_config(logging_service_id, _refresh_sha)
+        if svcconfig.mutate_config(logging_service_id, _refresh_sha) is None:
+            raise RuntimeError(f"No config found while persisting RUM fingerprint for {logging_service_id}")
+        if svcconfig.snapshot_config(logging_service_id) is not None:
+            svcconfig.record_deployed_config(logging_service_id, result.activated_version)
 
     # Step 3: Best-effort purge of the cached bundle so the edge stops
     # serving the old version. A purge failure is a warning, never an
@@ -671,11 +484,10 @@ def upgrade_faro_version(
             status_cb(f"⚠️  Purge failed (non-blocking): {e}")
 
     # Step 4: Best-effort cleanup of now-stale bundle versions in FOS — only
-    # once the new version is actually live (F-6 audit finding). With
-    # activate=False the draft was validated but never activated, so the
-    # OLD bundle is still what the live VCL serves; deleting it here would
-    # take down production while config already claims the new,
-    # not-yet-live pin.
+    # once the new version is actually live. With activate=False the draft was
+    # validated but never activated, so the OLD bundle is still what the live
+    # VCL serves; deleting it here would take down production while config
+    # already claims the new, not-yet-live pin.
     if result.activated_version is not None:
         asyncio.run(cleanup_old_faro_versions(logging_service_id, keep_current=True))
 
@@ -725,52 +537,93 @@ def disable_rum(
     if status_cb:
         status_cb(f"⏳ Disabling RUM for {logging_service_id}...")
 
-    # Step 1: Check if already disabled
-    if not cfg.get("rum_enabled", False):
+    if not svcconfig.is_rum_enabled(cfg):
         ok("RUM already disabled")
         return {
             "logging_service_active_version": cfg.get("last_activated_version", 1),
             "deactivated": False,
         }
 
-    # Step 2: Update config to disable RUM
     def _apply_disable(target: dict[str, Any]) -> None:
-        target["rum_enabled"] = False
+        svcconfig.set_rum_enabled(target, False)
         target.pop("rum_vcl_sha", None)
+        # Only fields RUM itself turned on, and only if no other enabled feature needs them.
+        release_feature_fields(target, "rum")
 
-    svcconfig.mutate_config(logging_service_id, _apply_disable)
+    if svcconfig.mutate_config(logging_service_id, _apply_disable) is None:
+        raise RuntimeError(f"No config found for logging service {logging_service_id}")
     ok("Config updated: rum_enabled=False, rum_vcl_sha cleared")
 
-    # Step 3: Delete JS from FOS (NON-BLOCKING)
-    if status_cb:
-        status_cb("⏳ Deleting RUM tracker JS…")
-
-    from backend.provision.rum_assets import delete_rum_tracker_js
-
-    try:
-        delete_rum_tracker_js(logging_service_id, token, status_cb=status_cb)
-    except Exception as e:
-        # Non-blocking: log warning and continue with reconciliation
-        logger.warning(f"Failed to delete RUM tracker JS: {e}")
+    if _is_terraform_managed(cfg):
+        msg = "⏭️  Skipping customer Fastly VCL changes (managed by Terraform — export updated Terraform configuration to remove RUM VCL)."
+        info(msg)
         if status_cb:
-            status_cb(f"⚠️  JS deletion failed (non-blocking): {e}")
+            status_cb(msg)
+        if not activate:
+
+            def _restore_live_tf_state(target: dict[str, Any]) -> None:
+                svcconfig.set_rum_enabled(target, True)
+                claim_feature_fields(target, "rum")
+                if cfg.get("rum_vcl_sha") is not None:
+                    target["rum_vcl_sha"] = cfg["rum_vcl_sha"]
+                else:
+                    target.pop("rum_vcl_sha", None)
+
+            if svcconfig.mutate_config(logging_service_id, _restore_live_tf_state) is None:
+                raise RuntimeError(f"No config found while restoring live RUM state for {logging_service_id}")
+        else:
+            if svcconfig.snapshot_config(logging_service_id) is not None:
+                svcconfig.record_deployed_config(logging_service_id, cfg.get("last_activated_version"))
+        return {
+            "logging_service_active_version": cfg.get("last_activated_version"),
+            "deactivated": bool(activate),
+        }
 
     if status_cb:
         status_cb("⏳ Reconciling VCL state...")
 
-    # Step 4: Reconcile desired state with Fastly
-    # Old RUM snippets and endpoints are automatically cleaned up by the reconciler
     try:
         result = reconcile_vcl_state(logging_service_id, token, dry_run=False, status_cb=status_cb, activate=activate)
     except Exception as e:
-        # Rollback only the keys _apply_disable wrote
+
         def _undo_disable(target: dict[str, Any]) -> None:
-            target["rum_enabled"] = True
+            svcconfig.set_rum_enabled(target, True)
+            claim_feature_fields(target, "rum")
             target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
 
-        svcconfig.mutate_config(logging_service_id, _undo_disable)
+        if svcconfig.mutate_config(logging_service_id, _undo_disable) is None:
+            raise RuntimeError(f"No config found while rolling back RUM disable for {logging_service_id}") from e
         fail(f"Reconciliation failed: {e}")
         raise
+
+    activated = result.activated_version is not None
+    if not activated:
+
+        def _restore_live_state(target: dict[str, Any]) -> None:
+            svcconfig.set_rum_enabled(target, True)
+            claim_feature_fields(target, "rum")
+            if cfg.get("rum_vcl_sha") is not None:
+                target["rum_vcl_sha"] = cfg["rum_vcl_sha"]
+            else:
+                target.pop("rum_vcl_sha", None)
+
+        if svcconfig.mutate_config(logging_service_id, _restore_live_state) is None:
+            raise RuntimeError(f"No config found while restoring live RUM state for {logging_service_id}")
+
+    # Remove the object only after the active VCL no longer references it.
+    if activated:
+        if svcconfig.snapshot_config(logging_service_id) is not None:
+            svcconfig.record_deployed_config(logging_service_id, result.activated_version)
+        if status_cb:
+            status_cb("⏳ Deleting RUM tracker JS…")
+        from backend.provision.rum_assets import delete_rum_tracker_js
+
+        try:
+            delete_rum_tracker_js(logging_service_id, token, status_cb=status_cb)
+        except Exception as e:
+            logger.warning(f"Failed to delete RUM tracker JS: {e}")
+            if status_cb:
+                status_cb(f"⚠️  JS deletion failed (non-blocking): {e}")
 
     if result.activated_version:
         ok(f"RUM disabled: version {result.activated_version} activated")
@@ -779,13 +632,12 @@ def disable_rum(
     else:
         ok("RUM already in desired state (no changes needed)")
 
-    # Optional cloud file/bucket deletions
     fos_bucket = cfg.get("fos_bucket", "")
     fos_region = cfg.get("fos_region", "us-east-1")
     fos_access_key = cfg.get("fos_access_key_id", "")
     fos_secret_key = cfg.get("fos_secret_access_key", "")
 
-    if remove_cloud_files and fos_bucket and fos_access_key and fos_secret_key:
+    if activated and remove_cloud_files and fos_bucket and fos_access_key and fos_secret_key:
         try:
             from backend.provision.fos_setup import delete_fos_prefix
 
@@ -807,8 +659,8 @@ def disable_rum(
             if status_cb:
                 status_cb(f"⚠️ Warning: Failed to delete RUM cloud files: {e}")
 
-    if remove_bucket and fos_bucket and fos_access_key and fos_secret_key:
-        if cfg.get("logging_enabled", False):
+    if activated and remove_bucket and fos_bucket and fos_access_key and fos_secret_key:
+        if svcconfig.is_logging_enabled(cfg):
             warn("Cannot delete FOS bucket while request logging is still enabled (bucket is shared)")
             if status_cb:
                 status_cb("⚠️ Cannot delete bucket: request logging is still active")

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import Field
+
 from backend.models.analytics._common import (
     ReaderCoverage,
     _aliased_optional_field,
@@ -9,6 +11,7 @@ from backend.models.analytics._common import (
 from backend.models.common import (
     BaseResponse,
     RangeKeyedRequest,
+    Seconds14400,
     WireSafeModel,
 )
 
@@ -71,6 +74,13 @@ class TlsFingerprintRow(WireSafeModel):
     request_count: int | None = None
     count: int | None = None
     ips: int | None = None
+
+
+class TlsCipherRow(WireSafeModel):
+    cipher: str | None = None
+    ip_count: int | None = None
+    request_count: int | None = None
+    share_pct: float | None = None
 
 
 class BucketCountRow(WireSafeModel):
@@ -139,6 +149,7 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     suspicious_isps: list[SuspiciousIspRow] = []
     active_clients: list[ActiveClientItem] = []
     tls_fingerprints: list[TlsFingerprintRow] = []
+    tls_ciphers: list[TlsCipherRow] = []
     fingerprint_coverage: dict[str, float] = {}
     req_size_dist: list[BucketCountRow] = []
     top_ips_header: list[TopIpHeaderRow] = []
@@ -151,6 +162,9 @@ class SecurityAggregatesResponse(_SecurityBotsPairMixin):
     ngwaf_verified_bots_ts: list[NgwafVerifiedBotsTsRow] = []
     wellknown_bots: list[WellknownBotRow] = []
     bot_efficiency: list[BotEfficiencyRow] = []
+    rdns_verification_available: bool = True
+    approx: bool | None = Field(default=None, alias="_approx", exclude_if=lambda value: value is None)
+    approx_note: str | None = Field(default=None, alias="_approx_note", exclude_if=lambda value: value is None)
 
 
 class SecurityTopBotsResponse(_SecurityBotsPairMixin):
@@ -164,6 +178,7 @@ SecuritySectionName = Literal[
     "wellknown_bots",
     "bot_efficiency",
     "tls_fingerprints",
+    "tls_ciphers",
     "fingerprint_coverage",
     "req_size_dist",
     "top_ips_header",
@@ -176,7 +191,7 @@ SecuritySectionName = Literal[
 
 
 class SecurityAggregatesRequest(RangeKeyedRequest):
-    bucket_seconds: int = 300
+    bucket_seconds: Seconds14400 = 300
     sections: list[SecuritySectionName] | None = None
 
 
@@ -184,7 +199,7 @@ class ThreatIntelItem(WireSafeModel):
     tls_fingerprint: str
     requests: int
     top_country: str
-    matched_waf_rules_count: int
+    matched_waf_rules_count: int | None
     bot_percentage: float
     is_anonymized_proxy: bool
 

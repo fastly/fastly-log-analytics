@@ -17,14 +17,15 @@ import { Badge } from '@/components/ui/badge'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
-import { client, unwrapClient } from '@/lib/api'
+import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { CHART_COLORS, cn, formatPctValue } from '@/lib/utils'
 import type { components } from '@/types/api'
-import { PerReasonAucHelp, RocPrCurvesHelp } from './help-content'
+import { L2EnforcementHelp, PerReasonAucHelp, RocPrCurvesHelp } from './help-content'
 import {
   scoringAnalyticsCompositeKey,
   scoringConfigCompositeKey,
   useScoringQuery,
+  useScoringStatus,
 } from '@/components/SessionScoring/ScoringAdminPanels'
 
 type CurvePoint = NonNullable<components['schemas']['ScoringCurvePoint']>
@@ -41,20 +42,20 @@ const fmtDaysFixed = (n: number | null | undefined) => (n == null ? '—' : n.to
 export function L2EnforcementCard({ serviceId, sinceHours = 24 }: L2EnforcementCardProps) {
   const queryClient = useQueryClient()
   const [pendingEnable, setPendingEnable] = React.useState<boolean | null>(null)
-  const cachedStatus = queryClient.getQueryData<{ enabled?: boolean }>(['scoring-status', serviceId])
-  const scoringExplicitlyDisabled = cachedStatus?.enabled === false
+  const { data: scoringStatus } = useScoringStatus(serviceId)
+  const scoringExplicitlyDisabled = scoringStatus?.enabled === false
 
   const { data, isLoading, isError, error, refetch } = useScoringQuery(
-    ['scoring-l2-enforce', serviceId],
+    queryKeys.scoring.l2Enforce(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/l2-enforce', {
         params: { path: { service_id: serviceId } },
       }),
-    { staleTime: 30_000, enabled: !scoringExplicitlyDisabled },
+    { staleTime: 30_000, enabled: scoringStatus?.enabled === true },
   )
 
   const { data: health } = useScoringQuery(
-    ['scoring-health', serviceId, sinceHours],
+    queryKeys.scoring.health(serviceId, sinceHours),
     () =>
       client.GET('/api/services/{service_id}/scoring/health', {
         params: { path: { service_id: serviceId }, query: { since_hours: sinceHours } },
@@ -71,7 +72,7 @@ export function L2EnforcementCard({ serviceId, sinceHours = 24 }: L2EnforcementC
         }),
       ),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['scoring-l2-enforce', serviceId] })
+      queryClient.invalidateQueries({ queryKey: queryKeys.scoring.l2Enforce(serviceId) })
       queryClient.invalidateQueries({ queryKey: scoringAnalyticsCompositeKey(serviceId) })
       queryClient.invalidateQueries({ queryKey: scoringConfigCompositeKey(serviceId) })
     },
@@ -86,12 +87,17 @@ export function L2EnforcementCard({ serviceId, sinceHours = 24 }: L2EnforcementC
         ? 'Enable session scoring for this service to manage L2 enforcement.'
         : raw
     return (
-      <AnalyticsCard title="L2 enforcement" description={L2_DESCRIPTION}>
+      <AnalyticsCard
+        title="L2 enforcement"
+        description={L2_DESCRIPTION}
+        helpContent={<L2EnforcementHelp />}
+        helpTitle="About L2 Enforcement"
+      >
         <CardErrorState
           icon={<ShieldAlert className="h-4 w-4" />}
           title="L2 enforcement unavailable"
           message={friendly}
-          onRetry={() => refetch()}
+          onRetry={scoringExplicitlyDisabled ? undefined : () => refetch()}
         />
       </AnalyticsCard>
     )
@@ -99,7 +105,12 @@ export function L2EnforcementCard({ serviceId, sinceHours = 24 }: L2EnforcementC
 
   if (isLoading || !data) {
     return (
-      <AnalyticsCard title="L2 enforcement" description={L2_DESCRIPTION}>
+      <AnalyticsCard
+        title="L2 enforcement"
+        description={L2_DESCRIPTION}
+        helpContent={<L2EnforcementHelp />}
+        helpTitle="About L2 Enforcement"
+      >
         <div className="space-y-3" aria-busy="true">
           <Skeleton className="h-16 w-full" />
           <Skeleton className="h-12 w-full" />
@@ -156,6 +167,8 @@ export function L2EnforcementCard({ serviceId, sinceHours = 24 }: L2EnforcementC
       title="L2 enforcement"
       description={L2_DESCRIPTION}
       icon={<ShieldAlert className="h-4 w-4" />}
+      helpContent={<L2EnforcementHelp />}
+      helpTitle="About L2 Enforcement"
     >
       <div className="space-y-4">
         <Alert
@@ -283,7 +296,7 @@ const makeCurveTrace = (
 
 export function RocPrCurves({ serviceId }: RocPrCurvesProps) {
   const { data, isLoading, isError, error, refetch } = useScoringQuery(
-    ['scoring-curves', serviceId],
+    queryKeys.scoring.curves(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/curves', {
         params: { path: { service_id: serviceId } },
@@ -409,7 +422,7 @@ function CurveChart({
 
 export function PerReasonAucCard({ serviceId }: { serviceId: string }) {
   const { data, isLoading, isError, error, refetch } = useScoringQuery(
-    ['scoring-evaluation-per-reason', serviceId],
+    queryKeys.scoring.evaluationPerReason(serviceId),
     () =>
       client.GET('/api/services/{service_id}/scoring/evaluation/per-reason', {
         params: { path: { service_id: serviceId } },
@@ -488,22 +501,6 @@ function BucketRow({ bucket }: { bucket: components['schemas']['ScoringPerReason
           n={bucket.n_good}g / {bucket.n_bad}b
         </span>
       </div>
-    </div>
-  )
-}
-
-export function ScoringEvaluationPanel({
-  serviceId,
-  sinceHours = 24,
-}: {
-  serviceId: string
-  sinceHours?: number
-}) {
-  return (
-    <div className="space-y-6">
-      <L2EnforcementCard serviceId={serviceId} sinceHours={sinceHours} />
-      <RocPrCurves serviceId={serviceId} sinceHours={sinceHours} />
-      <PerReasonAucCard serviceId={serviceId} />
     </div>
   )
 }

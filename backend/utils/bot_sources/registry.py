@@ -15,53 +15,14 @@ from typing import Any
 
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from catalog_data.bot_sources_generated import BOT_SOURCES as _CANONICAL_BOT_SOURCES
 
 logger = logging.getLogger(__name__)
 
 _BotBoundedTTLCache = BoundedTTLCache
 
 
-BOT_SOURCES: list[dict] = [
-    {
-        "id": "well-known-bots",
-        "name": "Well-Known Bots (arcjet)",
-        "url": "https://raw.githubusercontent.com/arcjet/well-known-bots/main/well-known-bots.json",
-        "enabled": True,
-        "type": "ua",
-    },
-    {
-        "id": "tor-exit-nodes",
-        "name": "Tor Exit Nodes (Official)",
-        "url": "https://check.torproject.org/torbulkexitlist",
-        "enabled": True,
-        "type": "ip",
-        "category": "anonymizer",
-    },
-    {
-        "id": "ipsum-blocklist",
-        "name": "IPsum Malicious IP List",
-        "url": "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
-        "enabled": True,
-        "type": "ip",
-        "category": "malicious_ip",
-    },
-    {
-        "id": "aws-ip-ranges",
-        "name": "AWS IP Ranges",
-        "url": "https://ip-ranges.amazonaws.com/ip-ranges.json",
-        "enabled": True,
-        "type": "ip",
-        "category": "cloud_infra",
-    },
-    {
-        "id": "gcp-ip-ranges",
-        "name": "GCP IP Ranges",
-        "url": "https://www.gstatic.com/ipranges/cloud.json",
-        "enabled": True,
-        "type": "ip",
-        "category": "cloud_infra",
-    },
-]
+BOT_SOURCES: list[dict] = [dict(source) for source in _CANONICAL_BOT_SOURCES]
 
 CATEGORY_LABELS: dict[str, str] = {
     "search_engine": "Search Engine",
@@ -81,8 +42,6 @@ CATEGORY_LABELS: dict[str, str] = {
 
 _CACHE_DIR = Path("data/cache/bot_sources")
 
-# ── Matcher cache ─────────────────────────────────────────────────────────────
-# Rebuilt lazily when cache files change on disk.
 _matcher_lock = threading.Lock()
 _matcher_cache: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=86400.0)  # keys: "fn", "mtime"
 
@@ -93,7 +52,6 @@ _matcher_cache: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=86400.
 _source_cache: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=86400.0)
 _source_cache_lock = threading.Lock()
 
-# Pre-compiled IP network feeds for high-performance IP-based bot matching.
 _compiled_ip_feeds: BoundedTTLCache = BoundedTTLCache(maxsize=32, ttl_seconds=86400.0)
 _compiled_ip_feeds_lock = threading.Lock()
 
@@ -103,7 +61,6 @@ def _cache_path(source_id: str) -> Path:
 
 
 def _cache_mtime() -> float:
-    """Return the latest mtime across all source cache files."""
     ts = 0.0
     for src in BOT_SOURCES:
         p = _cache_path(src["id"])
@@ -120,22 +77,13 @@ _version_cache_lock = threading.Lock()
 
 
 def get_pattern_set_version() -> str:
-    """Return a version string keyed to the bot pattern set CONTENT.
+    """Return a SHA-256 version string keyed to the bot pattern set CONTENT.
 
-    A SHA of the source JSON bytes — NOT the file mtime. The wellknown_bots
-    rollup reader requires a single version across the request window; an
-    mtime-based version bumped on every (typically no-op) daily re-fetch made
-    every multi-day window mixed-version → the rollup never served and the
-    request path stayed on the live regex + its all-rows temp. Hashing the
-    content keeps the version stable across identical re-fetches while still
-    changing when the patterns ACTUALLY change (so a real pattern update still
-    invalidates stale rollups → reader falls back to live for those hours).
+    Hashes the source JSON bytes rather than file mtimes so daily no-op
+    refreshes produce the exact same version string and only genuine pattern
+    changes rotate the hash. Returns ``""`` when no source cache files exist.
 
-    Used by the wellknown_bots rollup to stamp each materialised row.
-    Empty string means no source files exist yet (writer should skip).
-
-    Cached against the latest source mtime so the hot path is a stat, not a
-    multi-MB re-hash; identical content re-hashes to the same value on refresh.
+    Memoized against the latest source mtime so the hot path is a cheap stat.
     """
     ts = _cache_mtime()
     if ts == 0.0:
@@ -197,6 +145,8 @@ def get_all_sources_meta() -> list[dict]:
             "name": src["name"],
             "url": src["url"],
             "enabled": src["enabled"],
+            "type": src["type"],
+            "category": src.get("category"),
             "last_updated": None,
             "entry_count": None,
         }
@@ -221,8 +171,6 @@ def get_bot_by_id(bot_id: str) -> dict | None:
                 return entry
     return None
 
-
-# ── Pattern utilities ─────────────────────────────────────────────────────────
 
 _LITERAL_ESCAPES = frozenset(r"\/.,-_+:; ")
 
@@ -255,7 +203,6 @@ def extract_literal_substring(pattern: str) -> str | None:
                 _commit()  # \d, \w etc. break a literal run
             i += 2
         elif c == "[":
-            # Skip entire character class [...]
             _commit()
             depth = 1
             i += 1
@@ -428,9 +375,6 @@ def _build_indexed_ua_matcher(entries: list[dict]) -> tuple[Callable[[str], tupl
     return _match_ua, entry_count
 
 
-# ── Matcher ───────────────────────────────────────────────────────────────────
-
-
 def build_matcher() -> Callable[[str], tuple[dict, ...]]:
     """Return a cached UA matcher. Rebuilds when source cache files change.
 
@@ -478,18 +422,15 @@ def get_ilike_prefilter_literals() -> list[str]:
 def get_bot_regex_pattern(limit: int = 500) -> str | None:
     """Return a case-insensitive regex pattern matching known bot literals.
 
-    Used for high-performance DuckDB filtering via regexp_matches().
+    Used for high-performance SQL regex filtering.
     Alternation in RE2 is significantly faster than long OR chains of ILIKE.
     """
     literals = get_ilike_prefilter_literals()
     if not literals:
         return None
 
-    # Sort by length descending for better matching behavior
     literals = sorted(literals, key=len, reverse=True)[:limit]
 
-    # Escape each literal for regex use and combine into a single alternation pattern
-    # (?i) makes the RE2 engine perform case-insensitive matching
     return "(?i)" + "|".join(re.escape(lit) for lit in literals)
 
 
@@ -501,7 +442,6 @@ def enrich_bot_metadata(df: Any) -> None:
     if df.empty:
         return
 
-    # 1. Arcjet/Well-Known Bot Matching & IP feed matching
     if "ua" in df.columns and "ip" in df.columns:
         match_ua = build_matcher()
         # Deduplicate (ua, ip) pairs across the DataFrame so 50k rows with a few hundred
@@ -522,7 +462,6 @@ def enrich_bot_metadata(df: Any) -> None:
                 candidate_ips_set.add(ip_str)
         hostnames = get_hostnames(list(candidate_ips_set))
 
-        # Pre-compiled IP ranges + pytricia tries for O(1) radix-tree lookup
         ip_feeds = _get_compiled_ip_feeds()
         feed_tries = _get_feed_tries(ip_feeds)
         feed_name_by_id = {s["id"]: s["name"] for s in BOT_SOURCES}
@@ -586,7 +525,6 @@ def enrich_bot_metadata(df: Any) -> None:
             bot_names.append(label)
         df["_bot_name"] = bot_names
 
-    # 2. NG-WAF Verified Bot Enrichment
     if "waf_req_id" in df.columns:
         from backend.core.metadata import base as pg_connection
 
@@ -627,7 +565,10 @@ _DOMAIN_STEM_RE = re.compile(r"^(?:https?://)?(?:www\.)?([^/.:;\s]+)", re.IGNORE
 _SEED_PATH = Path(__file__).resolve().parent.parent / "well_known_bots_seed.json"
 _seed_entries_cache: list[dict] | None = None
 _seed_matcher_fn: Callable[[str], tuple[dict, ...]] | None = None
-_bot_display_index: tuple[int, dict[str, str], list[tuple[str, str]]] | None = None
+_bot_display_index: (
+    tuple[int, dict[str, str], list[tuple[str, str]], dict[str, dict[str, Any]], list[tuple[str, dict[str, Any]]]]
+    | None
+) = None
 _seed_lock = threading.RLock()
 
 
@@ -667,14 +608,18 @@ def build_well_known_bots_matcher() -> Callable[[str], tuple[dict, ...]]:
         return _seed_matcher_fn
 
 
-def _get_bot_display_index(catalog: list[dict]) -> tuple[dict[str, str], list[tuple[str, str]]]:
+def _get_bot_display_index(
+    catalog: list[dict],
+) -> tuple[dict[str, str], list[tuple[str, str]], dict[str, dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
     global _bot_display_index
     cat_id = id(catalog)
     cached = _bot_display_index
-    if cached is not None and cached[0] == cat_id:
-        return cached[1], cached[2]
+    if cached is not None and cached[0] == cat_id and len(cached) == 5:
+        return cached[1], cached[2], cached[3], cached[4]
     exact_map: dict[str, str] = {}
     substring_pairs: list[tuple[str, str]] = []
+    exact_entries: dict[str, dict[str, Any]] = {}
+    substring_entries: list[tuple[str, dict[str, Any]]] = []
     for entry in catalog:
         bot_id = entry.get("id", "")
         if not bot_id:
@@ -683,14 +628,45 @@ def _get_bot_display_index(catalog: list[dict]) -> tuple[dict[str, str], list[tu
         bid_low = bot_id.lower()
         if bid_low not in exact_map:
             exact_map[bid_low] = title
+            exact_entries[bid_low] = entry
         for alias in entry.get("aliases") or []:
             a_low = alias.lower()
             if a_low not in exact_map:
                 exact_map[a_low] = title
+                exact_entries[a_low] = entry
         for pat in (entry.get("pattern") or {}).get("accepted") or []:
-            substring_pairs.append((pat.lower(), title))
-    _bot_display_index = (cat_id, exact_map, substring_pairs)
-    return exact_map, substring_pairs
+            p_low = pat.lower()
+            substring_pairs.append((p_low, title))
+            substring_entries.append((p_low, entry))
+    _bot_display_index = (cat_id, exact_map, substring_pairs, exact_entries, substring_entries)
+    return exact_map, substring_pairs, exact_entries, substring_entries
+
+
+def resolve_bot_catalog_entry(token_or_ua: str | None) -> dict[str, Any] | None:
+    """Resolve an extracted bot UA token to a catalog entry when unambiguous."""
+    raw = (token_or_ua or "").strip()
+    if not raw:
+        return None
+    matcher = build_well_known_bots_matcher()
+    matches = (
+        matcher(raw)
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/2.0)")
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/1.0)")
+        or matcher(f"Mozilla/5.0 (compatible; {raw}/0.1)")
+        or matcher(f"{raw}/1.0")
+    )
+    if matches and isinstance(matches[0], dict):
+        return matches[0]
+    raw_low = raw.lower().strip("/._- ")
+    if raw_low:
+        _, _, exact_entries, substring_entries = _get_bot_display_index(load_well_known_bots_catalog())
+        if raw_low in exact_entries:
+            return exact_entries[raw_low]
+        if len(raw_low) >= 10 and "-" in raw_low:
+            for pat_low, entry in substring_entries:
+                if raw_low in pat_low:
+                    return entry
+    return None
 
 
 def resolve_bot_display_name(token_or_ua: str | None, default: str = "Other Bot") -> str:
@@ -717,7 +693,7 @@ def resolve_bot_display_name(token_or_ua: str | None, default: str = "Other Bot"
             return bot_id.replace("-", " ").title()
     raw_low = raw.lower().strip("/._- ")
     if raw_low:
-        exact_map, substring_pairs = _get_bot_display_index(load_well_known_bots_catalog())
+        exact_map, substring_pairs, _, _ = _get_bot_display_index(load_well_known_bots_catalog())
         if raw_low in exact_map:
             return exact_map[raw_low]
         for pat_low, title in substring_pairs:
@@ -783,7 +759,7 @@ def extract_entry_referral_stems(entry: dict[str, Any]) -> set[str]:
     return stems
 
 
-# R-1: drain the matcher + source caches between tests. Both are
+# Drain the matcher + source caches between tests. Both are
 # mtime-revalidated in prod but tests use a sandboxed FS that doesn't
 # share inodes across runs — leaks would surface as cross-test
 # matcher state.

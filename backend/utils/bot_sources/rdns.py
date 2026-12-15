@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import socket
 import sys
@@ -21,11 +22,9 @@ logger = logging.getLogger(__name__)
 _write_lock = threading.Lock()
 _last_enrichment_at: str | None = None
 
-# Phase 1.4a — concurrency knobs for the async resolver. 50 in-flight PTR
-# lookups keeps c-ares well under typical FD limits (1024) and avoids
-# saturating upstream resolvers; 2.0s timeout matches the design spec —
-# slow PTRs are common for unmaintained IPs and 2s catches real answers
-# without blocking the loop.
+# Concurrency knobs for the async resolver: 50 in-flight PTR lookups keeps
+# c-ares well under typical FD limits (1024) and avoids saturating upstream
+# resolvers; 2.0s timeout catches real answers on slow PTRs without blocking.
 _CONCURRENCY_LIMIT = 50
 _RESOLVER_TIMEOUT = 2.0
 
@@ -35,15 +34,12 @@ _RESOLVER_TIMEOUT = 2.0
 # a client rotating through many source IPs (a botnet is the natural
 # vector; the bot-classification enqueue path at repositories/security.py
 # additionally keys off a spoofable User-Agent) can grow the pending
-# backlog and the on-disk table without bound. Audit finding 008.
+# backlog and the on-disk table without bound.
 _MAX_PENDING_BACKLOG = 50_000
 _MAX_TOTAL_ROWS = 250_000
 _STALE_ROW_RETENTION_DAYS = 30
 _REAP_INTERVAL_S = 24 * 3600
 _last_reap_monotonic: float | None = None
-
-
-# ── Init ──────────────────────────────────────────────────────────────────────
 
 
 def _write_con():
@@ -56,9 +52,6 @@ def _read_con():
     from backend.core.metadata.base import get_pg_readonly_connection
 
     return get_pg_readonly_connection()
-
-
-# ── Public API ────────────────────────────────────────────────────────────────
 
 
 def get_hostnames(ips: list[str]) -> dict[str, tuple[str | None, str, bool]]:
@@ -80,11 +73,9 @@ def get_hostnames(ips: list[str]) -> dict[str, tuple[str | None, str, bool]]:
         return {}
     try:
         out: dict[str, tuple[str | None, str, bool]] = {}
-        # SQLite's default SQLITE_LIMIT_VARIABLE_NUMBER is 999 — chunk to stay
-        # well under it even with the few extra bind-spots we pass below.
-        chunk_size = 900
-        for i in range(0, len(unique), chunk_size):
-            chunk = unique[i : i + chunk_size]
+        in_clause_batch_size = 900
+        for i in range(0, len(unique), in_clause_batch_size):
+            chunk = unique[i : i + in_clause_batch_size]
             placeholders = ",".join("?" for _ in chunk)
             cur = con.execute(
                 f"SELECT ip, hostname, status, fcrdns_verified FROM rdns WHERE ip IN ({placeholders})",
@@ -99,6 +90,11 @@ def get_hostnames(ips: list[str]) -> dict[str, tuple[str | None, str, bool]]:
     if missing:
         enqueue(missing)
     return out
+
+
+def _write_tx(con):
+    tx = getattr(con, "transaction", None)
+    return tx() if callable(tx) else contextlib.nullcontext()
 
 
 def enqueue(ips: list[str]) -> int:
@@ -126,22 +122,20 @@ def enqueue(ips: list[str]) -> int:
                 return 0
             inserted = 0
             chunk_size = 500
-            for i in range(0, len(unique_ips), chunk_size):
-                chunk = unique_ips[i : i + chunk_size]
-                values_sql = ",".join("(?, 'pending', 0)" for _ in chunk)
-                cur = con.execute(
-                    f"INSERT OR IGNORE INTO rdns (ip, status, fcrdns_verified) VALUES {values_sql}",
-                    chunk,
-                )
-                if cur.rowcount and cur.rowcount > 0:
-                    inserted += cur.rowcount
-            con.commit()
+            with _write_tx(con):
+                for i in range(0, len(unique_ips), chunk_size):
+                    chunk = unique_ips[i : i + chunk_size]
+                    values_sql = ",".join("(?, 'pending', 0)" for _ in chunk)
+                    cur = con.execute(
+                        f"INSERT OR IGNORE INTO rdns (ip, status, fcrdns_verified) VALUES {values_sql}",
+                        chunk,
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        inserted += cur.rowcount
+                con.commit()
             return inserted
         finally:
             con.close()
-
-
-# ── Sync lookup (kept for test compatibility) ─────────────────────────────────
 
 
 def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
@@ -158,7 +152,6 @@ def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
     except Exception:
         return None, "error", False
 
-    # FCrDNS: forward-lookup the hostname and check if original IP is in result
     try:
         forward_ips = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
         fcrdns_verified = ip in forward_ips
@@ -169,9 +162,6 @@ def _do_lookup(ip: str) -> tuple[str | None, str, bool]:
 
 
 _DEFAULT_DO_LOOKUP = _do_lookup
-
-
-# ── Async resolver (Phase 1.4a hot path) ──────────────────────────────────────
 
 
 async def _do_lookup_async(
@@ -249,24 +239,28 @@ async def _resolve_batch_async(ips: list[str]) -> dict[str, tuple[str | None, st
     return out
 
 
-def _bulk_update_sync(records: list[tuple[str | None, str, int, str, str]]) -> None:
-    if not records:
-        return
+def _write_records(con, records: list[tuple[str | None, str, int, str, str]]) -> None:
     sql = "UPDATE rdns SET hostname=?, status=?, fcrdns_verified=?, looked_up_at=? WHERE ip=?"
-    con = _write_con()
-    try:
+    with _write_tx(con):
         if hasattr(con, "executemany"):
             con.executemany(sql, records)
         else:
             for rec in records:
                 con.execute(sql, rec)
         con.commit()
+
+
+def _bulk_update_sync(records: list[tuple[str | None, str, int, str, str]]) -> None:
+    if not records:
+        return
+    con = _write_con()
+    try:
+        _write_records(con, records)
     finally:
         con.close()
 
 
 async def _bulk_update_async(records: list[tuple[str | None, str, int, str, str]]) -> None:
-    """Bulk UPDATE rdns rows with new lookup results."""
     if not records:
         return
     await asyncio.to_thread(_bulk_update_sync, records)
@@ -317,20 +311,13 @@ def _run_async_resolve(ips: list[str]) -> dict[str, int]:
                     raise
                 con = _write_con()
                 try:
-                    con.executemany(
-                        "UPDATE rdns SET hostname=?, status=?, fcrdns_verified=?, looked_up_at=? WHERE ip=?",
-                        records,
-                    )
-                    con.commit()
+                    _write_records(con, records)
                 finally:
                     con.close()
 
     resolved = sum(1 for _, status, _ in results.values() if status == "resolved")
     errors = len(results) - resolved
     return {"resolved": resolved, "errors": errors}
-
-
-# ── Enrichment loop ───────────────────────────────────────────────────────────
 
 
 def _reap_stale_rows() -> dict:
@@ -410,7 +397,7 @@ def _get_pending_count() -> int:
 
 def enrich_batch(limit: int | None = None) -> dict:
     """Resolve pending IPs with FCrDNS validation, then discover new IPs from
-    DuckDB sources.
+    ClickHouse sources.
 
     If limit is None, dynamically scales the batch size based on the pending
     queue depth:
@@ -489,7 +476,17 @@ def get_stats() -> dict:
     }
 
 
-# ── Verification logic (pure, no DB) ─────────────────────────────────────────
+def export_rows() -> list[tuple]:
+    """Return every rDNS cache row as (ip, hostname, status, fcrdns_verified, looked_up_at)."""
+    con = _read_con()
+    if con is None:
+        return []
+    try:
+        return list(
+            con.execute("SELECT ip, hostname, status, fcrdns_verified, looked_up_at FROM rdns ORDER BY ip").fetchall()
+        )
+    finally:
+        con.close()
 
 
 def classify(
@@ -504,11 +501,9 @@ def classify(
 
     Tries CIDR match first (instant trust), then falls back to FCrDNS validation.
     """
-    # 1. CIDR match is authoritative if provided
     if verification_cidrs and _is_ip_in_cidrs(ip, verification_cidrs):
         return "verified"
 
-    # 2. Fallback to FCrDNS
     if not verification_domains:
         return "unverified"
 
@@ -524,11 +519,7 @@ def classify(
     return "impersonator"
 
 
-# ── Internal helpers ──────────────────────────────────────────────────────────
-
-
 def _select_ips_with_status(status: str, *, limit: int) -> list[tuple[str]]:
-    """Read IPs with the given status."""
     with _write_lock:
         con = _write_con()
         try:
@@ -557,18 +548,23 @@ def _select_stale_ips(*, limit: int) -> list[tuple[str]]:
 
 
 def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
-    """Query all DuckDB sources for IPs not yet in the rDNS cache.
+    """Query all ClickHouse sources for IPs not yet in the rDNS cache.
     Yields progress events.
     """
     try:
         from backend import config as svcconfig
-        from backend.core.duckdb import get_connection, get_source_for_service
+        from backend.core.clickhouse import get_clickhouse_client
+        from backend.core.fos_client import get_source_for_service
     except ImportError:
         yield {"type": "count", "count": 0}
         return
 
+    client = get_clickhouse_client()
+    if client is None:
+        yield {"type": "count", "count": 0}
+        return
+
     try:
-        # Load fully hydrated source dictionaries (including credentials)
         sources = []
         for cfg in svcconfig.list_configs():
             service_id = cfg.get("service_id")
@@ -581,54 +577,30 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
         yield {"type": "count", "count": 0}
         return
 
-    # Collect IPs not already in cache across all sources
     new_ips: set[str] = set()
     remaining = max_new
 
     for src in sources:
         if remaining <= 0:
             break
-        yield {"type": "status", "message": f"Scanning {src.get('name')}..."}
+        svc_id = str(src.get("name") or src.get("service_id") or "")
+        if not svc_id:
+            continue
+        yield {"type": "status", "message": f"Scanning {svc_id}..."}
         try:
-            # read_only: SELECT DISTINCT against the view, no writes.
-            con = get_connection(src, read_only=True)
-            try:
-                from backend.core.duckdb import _safe_table_name
-                from backend.core.storage import execute_with_stale_view_retry
-
-                # Check if this source has an ip column
-                table_name = _safe_table_name(src["name"])
-                cols = [
-                    r[0]
-                    for r in con.execute(
-                        f"SELECT column_name FROM information_schema.columns WHERE table_name = '{table_name}'"
-                    ).fetchall()
-                ]
-                if "ip" not in cols:
-                    continue
-
-                # Wrap the DISTINCT scan in the stale-view self-heal so
-                # a buffer parquet that's been swept since this connection
-                # was opened gets recovered (clear caches + force rebind +
-                # retry once), matching QueryRunner.execute_with_retry.
-                # Pre-fix: every commit cycle that swept a buffer left the
-                # rdns discovery scan failing for 5 minutes (until next
-                # tick), spamming ERROR logs on a 100% failure pattern
-                # for hours — witnessed 2026-06-10.
-                def _scan_ips(c):
-                    return c.execute(
-                        f"""SELECT DISTINCT ip FROM "{table_name}"
-                            WHERE ip IS NOT NULL
-                              AND timestamp >= now() - INTERVAL '{days} days'
-                            LIMIT {remaining * 2}"""
-                    ).fetchall()
-
-                rows = execute_with_stale_view_retry(con, src, _scan_ips)
-            finally:
-                con.close()
-
-            # Filter to IPs not already cached
-            candidate_ips = [r[0] for r in rows if r[0]]
+            rows = client.execute(
+                f"SELECT DISTINCT client_ip FROM request_facts "
+                f"WHERE service_id = {{service_id:String}} "
+                f"AND client_ip != '' "
+                f"AND event_timestamp >= now() - INTERVAL {int(days)} DAY "
+                f"LIMIT {int(remaining * 2)}",
+                {"service_id": svc_id},
+            )
+            candidate_ips: list[str] = [
+                str(r.get("client_ip") if isinstance(r, dict) else r[0])
+                for r in rows
+                if (r.get("client_ip") if isinstance(r, dict) else (r[0] if r else None))
+            ]
             if not candidate_ips:
                 continue
 
@@ -655,11 +627,11 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
                     if remaining <= 0:
                         break
             if found_this_src > 0:
-                yield {"type": "log", "message": f"Found {found_this_src} new IPs in {src.get('name')}"}
+                yield {"type": "log", "message": f"Found {found_this_src} new IPs in {svc_id}"}
 
         except Exception as e:
-            logger.error("[rdns_cache] Discovery error for source %s: %s", src.get("name"), e)
-            yield {"type": "log", "message": f"Error scanning {src.get('name')}: {e}"}
+            logger.error("[rdns_cache] Discovery error for source %s: %s", svc_id, e)
+            yield {"type": "log", "message": f"Error scanning {svc_id}: {e}"}
 
     if new_ips:
         enqueue(list(new_ips))
@@ -669,10 +641,6 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
 
 
 def _discover_new_ips(max_new: int = 500, days: int = 30) -> int:
-    """Query all DuckDB sources for IPs not yet in the rDNS cache.
-
-    Returns count of newly enqueued IPs.
-    """
     count = 0
     for event in _discover_new_ips_gen(max_new, days):
         if event["type"] == "count":

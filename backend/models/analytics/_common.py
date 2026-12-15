@@ -2,9 +2,42 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from backend.models.common import WireSafeModel
+
+
+class RollupMeta(BaseModel):
+    """Cloud summary coverage: whole raw windows from ``data_from`` through ``data_through``.
+
+    ``approximate`` names fields estimated from histograms and ``lower_bound`` names fields that count only
+    a summary's top K. High-Scale never sets it.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    data_from: str
+    data_through: str
+    approximate: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    lower_bound: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class AnalyticsCompletenessMixin(BaseModel):
+    """Shared completeness metadata and approximation markers on analytics responses."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    rollup: RollupMeta | None = Field(default=None, exclude_if=lambda value: value is None)
+    approx: bool | None = Field(
+        default=None,
+        alias="_approx",
+        exclude_if=lambda value: value is None,
+    )
+    approx_note: str | None = Field(
+        default=None,
+        alias="_approx_note",
+        exclude_if=lambda value: value is None,
+    )
 
 
 def _aliased_optional_field(name: str) -> Any:

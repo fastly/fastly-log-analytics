@@ -7,25 +7,20 @@ import { type ProvisionWizardProps, type WizardState } from './types'
 import { useWizardState } from './useWizardState'
 import { ResumeBanner, WizardFooter, WizardHeader } from './WizardChrome'
 import { StorageStep } from './steps/StorageStep'
-import { ConnectStep } from './steps/ConnectStep'
-import {
-  ExecuteStep,
-  FeaturesStep,
-  FieldsStep,
-  ModeStep,
-  NgwafStep,
-  ServiceStep,
-  TerraformStep,
-  TokenStep,
-} from './steps/AdminSteps'
+import { ModeStep, ServiceStep, TokenStep } from './steps/CredentialsStep'
+import { FeaturesStep, NgwafStep } from './steps/DomainStep'
+import { FieldsStep } from './steps/FieldsStep'
+import { ExecuteStep, TerraformStep } from './steps/ReviewStep'
 
 export * from './types'
 export * from './wizardActions'
 export * from './useWizardState'
 export * from './WizardChrome'
 export * from './steps/StorageStep'
-export * from './steps/ConnectStep'
-export * from './steps/AdminSteps'
+export * from './steps/CredentialsStep'
+export * from './steps/DomainStep'
+export * from './steps/FieldsStep'
+export * from './steps/ReviewStep'
 
 const STEP_COMPONENTS: Record<WizardState["step"], React.ComponentType<{ s: WizardState }>> = {
   mode: ModeStep,
@@ -33,7 +28,6 @@ const STEP_COMPONENTS: Record<WizardState["step"], React.ComponentType<{ s: Wiza
   service: ServiceStep,
   storage: StorageStep,
   features: FeaturesStep,
-  connect: ConnectStep,
   ngwaf: NgwafStep,
   fields: FieldsStep,
   execute: ExecuteStep,
@@ -47,7 +41,7 @@ export function ProvisionWizard({ open, onOpenChange }: ProvisionWizardProps) {
     <Dialog open={open} onOpenChange={s.handleModalClose}>
       <DialogContent
         className={cn("sm:max-w-5xl h-[85vh]", panelDialogContent)}
-        showCloseButton={s.status !== "streaming" && s.setupPhase !== "done"}
+        showCloseButton={s.status !== "streaming"}
       >
         {s.pendingDraft && s.mode === null && (
           <ResumeBanner

@@ -75,10 +75,32 @@ export const alertFormSchema = z
     webhookUrl: z.string(),
     zscoreThreshold: z.string(),
     baselinePeriodDays: z.string(),
+    alertType: z.string().optional(),
+    sloObjective: z.string().optional(),
+    sloMinRequests: z.string().optional(),
   })
   .superRefine((v, ctx) => {
     if (v.name.trim() === '') {
       ctx.addIssue({ code: 'custom', path: ['name'], message: 'Name is required.' })
+    }
+    if (v.alertType === 'slo_burn') {
+      const obj = parseFloat(v.sloObjective ?? '')
+      if (isNaN(obj) || obj <= 0 || obj >= 1) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['sloObjective'],
+          message: 'SLO Objective must be between 0 and 1.',
+        })
+      }
+      const minReq = parseInt(v.sloMinRequests ?? '', 10)
+      if (isNaN(minReq) || minReq < 1) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['sloMinRequests'],
+          message: 'Min Requests must be at least 1.',
+        })
+      }
+      return
     }
     const thresholdField = v.evalType === 'anomaly_zscore' ? 'zscoreThreshold' : 'threshold'
     if (v[thresholdField].trim() === '') {

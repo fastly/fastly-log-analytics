@@ -8,6 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatBytes, formatCount, formatPercent } from '@/lib/utils'
 import type { FiltersPayload } from '@/types/api'
+import { cacheOutcome, type CacheOutcome } from '@/lib/cloud-engine/cache-state'
 import type { AssetsAggregates } from './AssetsTables'
 
 export type AssetTypeBreakdownRow = NonNullable<AssetsAggregates['asset_type_breakdown']>[number]
@@ -21,19 +22,19 @@ export interface AssetHelpContent {
   action: string
 }
 
-export const CACHE_STATUS_COLORS: Record<string, string> = {
-  HIT: 'bg-emerald-600',
-  'HIT-SYNTHETIC': 'bg-emerald-400',
-  'HIT-CLUSTER': 'bg-teal-500',
-  'HIT-STALE': 'bg-yellow-500',
-  'HIT-STALE-CLUSTER': 'bg-yellow-400',
-  MISS: 'bg-amber-500',
-  'MISS-CLUSTER': 'bg-orange-500',
-  PASS: 'bg-rose-600',
-  'PASS-WAIT': 'bg-rose-400',
-  BYPASS: 'bg-slate-400',
-  ERROR: 'bg-red-600',
-  'ERROR-WAIT': 'bg-zinc-600',
+export const CACHE_OUTCOME_LEGEND: { outcome: CacheOutcome; label: string; color: string }[] = [
+  { outcome: 'hit', label: 'Hit', color: 'bg-emerald-600' },
+  { outcome: 'miss', label: 'Miss', color: 'bg-amber-500' },
+  { outcome: 'pass', label: 'Pass', color: 'bg-rose-600' },
+  { outcome: 'synthetic', label: 'Synthetic', color: 'bg-sky-500' },
+  { outcome: 'error', label: 'Error', color: 'bg-red-800' },
+  { outcome: 'other', label: 'Other', color: 'bg-slate-400' },
+]
+
+const CACHE_OUTCOME_COLORS = Object.fromEntries(CACHE_OUTCOME_LEGEND.map((o) => [o.outcome, o.color])) as Record<CacheOutcome, string>
+
+export function cacheStateColor(state: string | null | undefined): string {
+  return CACHE_OUTCOME_COLORS[cacheOutcome(state)]
 }
 
 export const COMPRESSION_COLORS: Record<string, string> = {
@@ -88,7 +89,7 @@ export function MissingAssetFieldsBanner({
       <div className="space-y-1">
         <div className="font-semibold">Optional Log Fields Missing</div>
         <p className="text-xs text-amber-700 dark:text-amber-300">
-          Advanced asset analytics works best when all static asset headers are captured. The following optional fields are currently not present in your service log format: <span className="font-mono font-bold">{missingFields.join(', ')}</span>.
+          These fields are off or weren’t captured throughout the selected range: <span className="font-mono font-bold">{missingFields.join(', ')}</span>.
         </p>
         <Link
           href={`/admin?service=${activeServiceId}`}
@@ -119,7 +120,7 @@ export function AssetsOverviewGrid({
   return (
     <div
       data-testid="assets-overview-grid"
-      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 min-h-[160px] lg:min-h-[304px] [contain-intrinsic-size:160px] [content-visibility:auto]"
+      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 min-h-[160px] lg:min-h-[304px]"
     >
       {isLoading ? (
         ['Images', 'Documents', 'JavaScript/CSS', 'Fonts', 'Video', 'API/Dynamic'].map((type) => (
@@ -188,6 +189,7 @@ export function AssetsOverviewGrid({
                 </h4>
                 <Link
                   href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(row.asset_type)}`}
+                  prefetch={false}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="text-xs font-medium text-muted-foreground px-2.5 py-1 bg-muted hover:bg-primary hover:text-primary-foreground hover:shadow-sm cursor-pointer transition-all rounded-full"
@@ -200,15 +202,15 @@ export function AssetsOverviewGrid({
               <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border">
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Egress</div>
-                  <div className="text-sm font-bold truncate">{formatBytes(row.egress_bytes ?? 0)}</div>
+                  <div className="text-sm font-bold truncate">{row.egress_bytes != null ? formatBytes(row.egress_bytes) : '—'}</div>
                 </div>
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Cache Hit</div>
-                  <div className="text-sm font-bold text-emerald-500">{formatPercent(row.cache_hit_ratio ?? 0)}</div>
+                  <div className="text-sm font-bold text-emerald-500">{row.cache_hit_ratio != null ? formatPercent(row.cache_hit_ratio) : '—'}</div>
                 </div>
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-0.5">Compression</div>
-                  <div className="text-sm font-bold text-indigo-500">{formatPercent(row.compression_rate ?? 0)}</div>
+                  <div className="text-sm font-bold text-indigo-500">{row.compression_rate != null ? formatPercent(row.compression_rate) : '—'}</div>
                 </div>
               </div>
             </div>
@@ -240,10 +242,9 @@ export function AssetsEfficiencySection({
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Cache Efficiency stacked horizontal bars */}
       <div
         data-testid="assets-cache-efficiency-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[380px] [contain-intrinsic-size:420px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
       >
         <h3 className="font-bold text-lg mb-6 flex items-center gap-2">
           <Zap className="h-5 w-5 text-primary" />
@@ -251,9 +252,9 @@ export function AssetsEfficiencySection({
           <button
             onClick={() => onSelectHelp({
               title: 'Cache Efficiency Breakdown',
-              calculated: 'Calculated using the Fastly cache state field logged for each request (HIT, MISS, PASS, BYPASS, HIT-SYNTHETIC), grouped per asset category.',
-              means: 'Shows exactly how much asset request volume is absorbed by the CDN cache vs. how much goes back to origin. HIT represents local delivery, HIT-SYNTHETIC is a local custom/redirect, MISS is a first-time fetch, and PASS/BYPASS mean cache-bypass occurred.',
-              action: 'Maintain a HIT rate > 90% on static assets. If PASS or BYPASS ratios are high, review your Fastly VCL settings to ensure cache-bypass rules are restricted strictly to user-dynamic endpoints.',
+              calculated: 'Each request is classified from its logged Fastly cache state (fastly.info.state, e.g. HIT, MISS-CLUSTER, PASS, HIT-SYNTH) into hit, miss, pass, synthetic, error or other, grouped per asset category. The cache hit ratio is hits ÷ (hits + misses); PASS, synthetic and error responses are excluded.',
+              means: 'Shows how much asset request volume is served from cache vs. fetched from origin. A hit is served from cache, a miss is fetched from origin and may be cached, a pass always goes to origin without caching, and synthetic responses are generated at the edge (redirects, custom errors).',
+              action: 'Maintain a hit ratio above 90% on static assets. If the pass share is high, review your Fastly VCL so cache-bypass rules are restricted to user-dynamic endpoints.',
             })}
             className="text-muted-foreground hover:text-primary transition-colors focus:outline-none p-0.5 rounded hover:bg-muted"
             title="Click for calculation details"
@@ -285,6 +286,7 @@ export function AssetsEfficiencySection({
                         <span className="font-semibold">{type}</span>
                         <Link
                           href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(type)}`}
+                          prefetch={false}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-muted-foreground text-xs hover:text-primary hover:underline transition-colors cursor-pointer font-medium"
@@ -303,7 +305,7 @@ export function AssetsEfficiencySection({
                                 render={
                                   <div
                                     style={{ width: `${pct}%` }}
-                                    className={`${CACHE_STATUS_COLORS[statusRow.cache_status] || 'bg-slate-500'} h-full transition-all relative group flex items-center justify-center text-[10px] font-bold text-white truncate px-1 cursor-help`}
+                                    className={`${cacheStateColor(statusRow.cache_status)} h-full transition-all relative group flex items-center justify-center text-[10px] font-bold text-white truncate px-1 cursor-help`}
                                   >
                                     {pct > 12 && statusRow.cache_status}
                                   </div>
@@ -321,12 +323,11 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            {/* Legend */}
-            <div className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
-              {Object.keys(CACHE_STATUS_COLORS).map((status) => (
-                <div key={status} className="flex items-center gap-1.5">
-                  <div className={`h-3 w-3 rounded-full ${CACHE_STATUS_COLORS[status]}`} />
-                  <span className="font-medium text-muted-foreground">{status}</span>
+            <div data-testid="assets-cache-outcome-legend" className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
+              {CACHE_OUTCOME_LEGEND.map(({ outcome, label, color }) => (
+                <div key={outcome} className="flex items-center gap-1.5">
+                  <div className={`h-3 w-3 rounded-full ${color}`} />
+                  <span className="font-medium text-muted-foreground">{label}</span>
                 </div>
               ))}
             </div>
@@ -334,10 +335,9 @@ export function AssetsEfficiencySection({
         )}
       </div>
 
-      {/* Compression Efficiency stacked horizontal bars */}
       <div
         data-testid="assets-compression-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[380px] [contain-intrinsic-size:420px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
       >
         <h3 className="font-bold text-lg mb-6 flex items-center gap-2">
           <Archive className="h-5 w-5 text-primary" />
@@ -379,6 +379,7 @@ export function AssetsEfficiencySection({
                         <span className="font-semibold">{type}</span>
                         <Link
                           href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(type)}`}
+                          prefetch={false}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-muted-foreground text-xs hover:text-primary hover:underline transition-colors cursor-pointer font-medium"
@@ -415,7 +416,6 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            {/* Legend */}
             <div className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
               {Object.keys(COMPRESSION_COLORS).map((enc) => (
                 <div key={enc} className="flex items-center gap-1.5">
@@ -450,9 +450,7 @@ export function AssetsHelpModal({
     >
       {activeHelp && (
         <div className="space-y-6">
-          {/* Information Rows */}
           <div className="space-y-4 text-left">
-            {/* How it is calculated */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
@@ -463,7 +461,6 @@ export function AssetsHelpModal({
               </p>
             </div>
 
-            {/* What it means */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -474,7 +471,6 @@ export function AssetsHelpModal({
               </p>
             </div>
 
-            {/* What to do with it */}
             <div className="space-y-1.5">
               <h4 className="text-xs uppercase tracking-wider text-muted-foreground font-semibold flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
@@ -486,7 +482,6 @@ export function AssetsHelpModal({
             </div>
           </div>
 
-          {/* Action Footer */}
           <div className="flex justify-end pt-2 border-t border-border">
             <button
               onClick={onClose}

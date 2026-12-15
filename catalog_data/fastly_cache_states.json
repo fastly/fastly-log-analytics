@@ -1,0 +1,82 @@
+{
+  "source": "https://www.fastly.com/documentation/reference/vcl/variables/miscellaneous/fastly-info-state/",
+  "normalize": "Trim ASCII whitespace (space, \\t, \\n, \\v, \\f, \\r) from both ends, then uppercase ASCII letters a-z only. Non-ASCII characters are never case-folded or trimmed. A null or empty value is unknown_state.",
+  "suffixes": {
+    "CLUSTER": "clustered",
+    "WAIT": "collapsed",
+    "REFRESH": "refreshed"
+  },
+  "suffix_rule": "Strip trailing -CLUSTER, -WAIT and -REFRESH repeatedly, in any order, setting the named flag for each. The remainder is the base state.",
+  "outcomes": ["hit", "miss", "pass", "synthetic", "error", "other"],
+  "origin_values": {
+    "none": "No origin request was made for this request on any node.",
+    "fetched": "An origin request was made for this request, possibly on another node (clustered), so this row may not carry origin timing.",
+    "unknown": "The state does not say whether an origin request was made."
+  },
+  "base_states": {
+    "HIT": { "outcome": "hit", "origin": "none" },
+    "HIT-STALE": { "outcome": "hit", "origin": "none" },
+    "HIT-SYNTH": { "outcome": "synthetic", "origin": "none" },
+    "MISS": { "outcome": "miss", "origin": "fetched" },
+    "PASS": { "outcome": "pass", "origin": "fetched" },
+    "HITPASS": { "outcome": "pass", "origin": "fetched" },
+    "UPGRADE": { "outcome": "pass", "origin": "fetched" },
+    "ERROR": { "outcome": "error", "origin": "unknown" },
+    "NONE": { "outcome": "other", "origin": "unknown" }
+  },
+  "base_prefixes": {
+    "ERROR-": { "outcome": "error", "origin": "unknown" },
+    "BG-ERROR-": { "outcome": "error", "origin": "unknown" }
+  },
+  "unknown_state": { "outcome": "other", "origin": "unknown" },
+  "ratios": {
+    "hit_ratio": {
+      "numerator": ["hit"],
+      "denominator": ["hit", "miss"],
+      "description": "Fastly's hit_ratio: cache hits to cache misses, between 0 and 1. PASS, synthetic, error and other requests are not cacheable outcomes and are excluded. Null when the denominator is 0."
+    }
+  },
+  "refreshed_rule": "When refreshed is set and the base origin is none, origin becomes fetched: the cached object was revalidated against origin (304).",
+  "cases": [
+    { "state": "HIT", "outcome": "hit", "origin": "none", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "hit", "outcome": "hit", "origin": "none", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": " HIT-CLUSTER ", "outcome": "hit", "origin": "none", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "HIT-STALE", "outcome": "hit", "origin": "none", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "HIT-STALE-CLUSTER", "outcome": "hit", "origin": "none", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "HIT-WAIT-CLUSTER", "outcome": "hit", "origin": "none", "clustered": true, "collapsed": true, "refreshed": false },
+    { "state": "HIT-REFRESH", "outcome": "hit", "origin": "fetched", "clustered": false, "collapsed": false, "refreshed": true },
+    { "state": "HIT-REFRESH-CLUSTER", "outcome": "hit", "origin": "fetched", "clustered": true, "collapsed": false, "refreshed": true },
+    { "state": "HIT-SYNTH", "outcome": "synthetic", "origin": "none", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "HIT-SYNTH-CLUSTER", "outcome": "synthetic", "origin": "none", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "MISS", "outcome": "miss", "origin": "fetched", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "MISS-CLUSTER", "outcome": "miss", "origin": "fetched", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "MISS-WAIT", "outcome": "miss", "origin": "fetched", "clustered": false, "collapsed": true, "refreshed": false },
+    { "state": "MISS-WAIT-CLUSTER", "outcome": "miss", "origin": "fetched", "clustered": true, "collapsed": true, "refreshed": false },
+    { "state": "PASS", "outcome": "pass", "origin": "fetched", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "PASS-WAIT", "outcome": "pass", "origin": "fetched", "clustered": false, "collapsed": true, "refreshed": false },
+    { "state": "PASS-CLUSTER", "outcome": "pass", "origin": "fetched", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "HITPASS", "outcome": "pass", "origin": "fetched", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "HITPASS-CLUSTER", "outcome": "pass", "origin": "fetched", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "UPGRADE", "outcome": "pass", "origin": "fetched", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "ERROR", "outcome": "error", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "ERROR-LOSTHDR", "outcome": "error", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "ERROR-DISCONNECT", "outcome": "error", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "BG-ERROR-PASS", "outcome": "error", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "BG-ERROR-RECV", "outcome": "error", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "NONE", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": null, "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "HITX", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "SYNTH", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "CLUSTER", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "FOO-CLUSTER", "outcome": "other", "origin": "unknown", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "SYNTH-WAIT", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": true, "refreshed": false },
+    { "state": "-CLUSTER", "outcome": "other", "origin": "unknown", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "BG-ERROR-CLUSTER", "outcome": "other", "origin": "unknown", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "hit-cluster\t", "outcome": "hit", "origin": "none", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "ıt-cluster", "outcome": "other", "origin": "unknown", "clustered": true, "collapsed": false, "refreshed": false },
+    { "state": "hıt", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": " HIT", "outcome": "other", "origin": "unknown", "clustered": false, "collapsed": false, "refreshed": false },
+    { "state": "\u000bHIT\f", "outcome": "hit", "origin": "none", "clustered": false, "collapsed": false, "refreshed": false }
+  ]
+}

@@ -29,25 +29,14 @@ CREATE TABLE IF NOT EXISTS origin_minute_summary
     origin_bytes_sk_v Array(Float64),
     origin_bytes_sk_w Array(UInt32),
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    capture_v1 UInt32 DEFAULT 0,
+    semantic_version UInt8 DEFAULT 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
 TTL bucket_start + INTERVAL 30 DAY;
-
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS status_count UInt64 AFTER origin_5xx;
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS ttlb_count UInt64 AFTER latency_count;
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS overhead_count UInt64 AFTER ttlb_count;
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS origin_bytes_count UInt64 AFTER overhead_count;
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS latency_sk_v Array(Float64);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS latency_sk_w Array(UInt32);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS ttlb_sk_v Array(Float64);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS ttlb_sk_w Array(UInt32);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS overhead_sk_v Array(Float64);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS overhead_sk_w Array(UInt32);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS origin_bytes_sk_v Array(Float64);
-ALTER TABLE origin_minute_summary ADD COLUMN IF NOT EXISTS origin_bytes_sk_w Array(UInt32);
 
 CREATE TABLE IF NOT EXISTS origin_minute_dimensions
 (
@@ -65,12 +54,11 @@ CREATE TABLE IF NOT EXISTS origin_minute_dimensions
     latency_sk_v Array(Float64),
     latency_sk_w Array(UInt32),
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    capture_v1 UInt32 DEFAULT 0,
+    semantic_version UInt8 DEFAULT 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY;
-
-ALTER TABLE origin_minute_dimensions ADD COLUMN IF NOT EXISTS latency_sk_v Array(Float64);
-ALTER TABLE origin_minute_dimensions ADD COLUMN IF NOT EXISTS latency_sk_w Array(UInt32);

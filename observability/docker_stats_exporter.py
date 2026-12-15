@@ -162,7 +162,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args: object) -> None:  # silence per-request access log
+    def log_message(self, *args: object) -> None:
         pass
 
 

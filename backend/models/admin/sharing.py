@@ -6,9 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.core.product_role import ProductRole
 from backend.models.common.base import OkResponse, PassthroughModel, WireSafeModel
-
-# ── Share-Admin Models (folded from share_admin.py) ───────────────────────────
 
 
 class TosDocument(BaseModel):
@@ -42,6 +41,7 @@ class ShareLoginResponse(OkResponse):
     # frontend never reads it — auth rides entirely on the cookie.
     name: str
     email: str
+    role: ProductRole
     tos_pending: bool
     tos: TosDocument | None = None
     service_ids: list[str] = []
@@ -79,7 +79,7 @@ class ShareLoginPayload(BaseModel):
 class TosAckPayload(BaseModel):
     """Body for ``POST /api/share/acknowledge`` — the TOS version the analyst
     is acknowledging. Server compares against the latest stored version and
-    rejects on mismatch (audit finding 021)."""
+    rejects on mismatch."""
 
     version: str
 
@@ -117,6 +117,7 @@ class InvitePayload(BaseModel):
     duration_hours: int | None = Field(default=24)
     ip_whitelist: str | None = None
     service_ids: list[str] = Field(default_factory=list)
+    role: str | None = None
     pii_policy: PiiPolicyPayload | None = None
     query_window_hours: int | None = None
     query_start_time: str | None = None
@@ -201,12 +202,13 @@ class InviteRecord(PassthroughModel):
     email: str | None = None
     expires_at: str | None = None
     ip_whitelist: str | None = None
+    role: ProductRole | None = None
     pii_policy: PiiPolicyPayload | None = None
     query_window_hours: int | None = None
     query_start_time: str | None = None
     query_end_time: str | None = None
     created_at: str | None = None
-    # Wire value is the SQLite INTEGER flag, 0 (active) or 1 (revoked), never a JSON
+    # Wire value is an integer flag, 0 (active) or 1 (revoked), never a JSON
     # boolean; the literal keeps the bytes unchanged while staying truthiness-compatible.
     revoked: Literal[0, 1] | None = None
     tos_accepted_at: str | None = None
@@ -244,6 +246,7 @@ class ShareSessionRecord(PassthroughModel):
     query_end_time: str | None
     login_time: str
     last_active_time: str
+    role: ProductRole
     last_activity: str | None
     tos_pending: bool
     service_ids: list[str]
@@ -370,12 +373,6 @@ class ShareInvitesResponse(PassthroughModel):
     invites: list[InviteRecord] | None = None
 
 
-class PasscodeRegenerateResponse(PassthroughModel):
-    ok: bool | None = None
-    invite_id: str | None = None
-    passcode: str | None = None
-
-
 class ShareTosPayload(BaseModel):
     """Body for ``POST /api/admin/share/tos`` — publish a new Terms of Service version."""
 
@@ -406,6 +403,9 @@ class SharingDeployResponse(BaseModel):
     version: int
     domain_name: str
     origin_host: str
+    origin_tls: bool
+    origin_port: int
+    origin_tls_detail: str
 
 
 class SharingTeardownRequest(BaseModel):

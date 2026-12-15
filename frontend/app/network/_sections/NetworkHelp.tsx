@@ -9,6 +9,7 @@ import {
   Activity,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
+import { HelpBullets, type HelpItem } from '@/components/ui/confirm-dialog'
 import { cn } from '@/lib/utils'
 
 function HelpSection({
@@ -16,19 +17,16 @@ function HelpSection({
   items,
 }: {
   intro: React.ReactNode
-  items: Array<{ icon: React.ComponentType<{ className?: string }>; color: string; label: string; body: React.ReactNode }>
+  items: HelpItem[]
 }) {
   return (
     <div className="space-y-4 text-sm text-muted-foreground">
       <p>{intro}</p>
-      <ul className="space-y-3 list-none pl-0">
-        {items.map(({ icon: Icon, color, label, body }) => (
-          <li key={label} className="flex gap-3">
-            <Icon className={cn('h-5 w-5 shrink-0 mt-0.5', color)} />
-            <span><strong>{label}:</strong> {body}</span>
-          </li>
-        ))}
-      </ul>
+      <HelpBullets
+        listClassName="space-y-3 list-none pl-0"
+        iconOffset
+        items={items.map(({ icon, color, label, body }) => ({ icon, color, content: <><strong>{label}:</strong> {body}</> }))}
+      />
     </div>
   )
 }
@@ -157,3 +155,23 @@ export function HealthBadge({ score }: { score: number | null }) {
   const color = score >= 80 ? 'text-green-600 dark:text-green-400' : score >= 50 ? 'text-yellow-600 dark:text-yellow-400' : ''
   return <Badge variant={variant} className={cn('text-[10px]', color)}>{score.toFixed(0)}/100</Badge>
 }
+
+export const NetworkMapHelp = () => (
+  <HelpSection
+    intro={<>Interactive topology map plotting <strong>Fastly Edge PoPs</strong>, <strong>Shield PoPs</strong>, and traffic routes between client metros and edge nodes over time buckets.</>}
+    items={[
+      { icon: Globe, color: 'text-blue-500', label: 'How to Read Routes & Colors', body: 'Arc width scales with request volume. Dashed red arcs flag routes whose latency exceeds 3x the speed-of-light floor plus 20ms with at least 30 requests.' },
+      { icon: Activity, color: 'text-emerald-500', label: 'Playback & Filtering', body: 'Use the bottom controls to switch metrics (requests, error rate, RTT), scrub time buckets, or isolate an individual ASN to trace peering shifts.' },
+    ]}
+  />
+)
+
+export const PopHealthHeatmapHelp = () => (
+  <HelpSection
+    intro={<>Live health grid across every active <strong>Fastly Edge PoP</strong> serving your domain, color-coded by error rate and time-to-first-byte thresholds.</>}
+    items={[
+      { icon: Zap, color: 'text-emerald-500', label: 'Status Thresholds', body: 'Green = healthy (<2% errors and <400ms TTFB), Amber = degraded (2–5% errors or 400–800ms TTFB), Red = critical (>=5% errors or >=800ms TTFB).' },
+      { icon: AlertCircle, color: 'text-yellow-500', label: 'How to Act', body: 'Click any PoP tile to inspect detailed cache hit rate, bandwidth, RTT, and error breakdown, or cross-reference degraded PoPs against the Metro Leaderboard.' },
+    ]}
+  />
+)

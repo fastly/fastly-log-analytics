@@ -1,0 +1,1326 @@
+import { abortError } from "./abort";
+import { joinSharedWork, type SharedWork } from "./shared-work";
+import { parquetMetadata } from "hyparquet";
+import { fetchLanes } from "./fetch-lanes";
+import type { FileSource } from "./dashboard/engine";
+import { MissingCloudFileError } from "./dashboard/file-errors";
+import { Hll } from "./dashboard/hll";
+import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
+import { bucketMs, planSummaryFirstRollup } from "./dashboard/rollup-query";
+import { SUMMARY_VERSION } from "./dashboard/summaries";
+import {
+  defineSummarySpec,
+  readSummaryColumns,
+  readSummaryProjection,
+  summaryProjectionLimits,
+  type SummaryProjectionSource,
+  type SummarySpec,
+} from "./dashboard/summary-projection";
+import { parseEpochMs, roundTo } from "./network";
+import type { NetworkRollupMeta } from "./network-rollup";
+import {
+  BOT_UA_CLASSIFY_LIMIT,
+  classifyUserAgentCountsSync,
+  loadWellKnownBots,
+  matchWellKnownBots,
+  type WellKnownBot,
+} from "./bots/classify";
+import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/summarize";
+import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
+import { loadAsnNames } from "./asn-names";
+import { clearSecurityResidualCache, readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
+import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
+import { dimensionBreakdownFromRollup, type CloudDimensionBreakdownSpec } from "./breakdowns";
+import {
+  bucketOf,
+  decodeProxyType,
+  expandSecuritySections,
+  maskIpValue,
+  SECURITY_CONN_REUSE_BUCKETS,
+  SECURITY_CONN_REUSE_LAST,
+  SECURITY_DIMENSION_BREAKDOWNS,
+  SECURITY_REQ_HEADER_BUCKETS,
+  SECURITY_REQ_HEADER_LAST,
+  type SecurityAggregatesResponse,
+  type SecurityBucketItem,
+  type SecuritySectionName,
+  shapeSecurityProxiesFromRawRows,
+  shapeSecurityThreatIntelRows,
+  type ThreatIntelListResponse,
+} from "./security";
+
+export type SecurityRollupBody = {
+  start_time?: string | number | null;
+  end_time?: string | number | null;
+  filters?: unknown;
+  bucket_seconds?: unknown;
+  sections?: readonly string[] | null;
+  mask_ips?: unknown;
+};
+
+type Source = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
+
+const FIVE_MINUTES_MS = 300_000;
+const HOUR_MS = 3_600_000;
+const BREAKDOWN_SPECS = Object.values(SECURITY_DIMENSION_BREAKDOWNS);
+const TLS = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.field;
+const REF_STEM = "_ref_stem";
+/** The `all_fields` values the sections read; others are skipped while decoding. */
+const FIELDS = new Set([
+  ...BREAKDOWN_SPECS.map((spec) => spec.field),
+  "conn_requests",
+  "p_type",
+  "is_ipv6",
+  "ua",
+  REF_STEM,
+]);
+const SKETCH_FIELDS = new Set([
+  ...GENERATED_CLOUD_IP_SKETCH_FIELDS,
+  ...BREAKDOWN_SPECS.filter((spec) => spec.includeUniqIp).map((spec) => spec.field),
+  REF_STEM,
+]);
+const WELLKNOWN_UA_CANDIDATES = 5000;
+const WELLKNOWN_UA_MATCHES = 500;
+const BOT_EFFICIENCY_UA_LIMIT = 2000;
+const PROXY_ROW_LIMIT = 5000;
+const THREAT_INTEL_LIMIT = 50;
+const IPV6_TRUE = new Set(["1", "true", "t", "yes"]);
+const IPV6_FALSE = new Set(["0", "false", "f", "no"]);
+
+const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
+const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
+const ONLY: Record<string, readonly string[]> = {
+  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua"],
+  requests: ["overview", "time_series", "bins", "bot_ua", "dim_totals"],
+  ip_sketch: ["all_fields_ip"],
+  value_max: ["header_ip"],
+  resp_bytes_sum: ["bot_ua"],
+  total_bandwidth_bytes: ["overview"],
+  ip: ["proxy"],
+  asn: ["proxy"],
+  rtt_min: ["proxy"],
+  tcp_rtt: ["proxy"],
+  lat_sum: ["proxy"],
+  lon_sum: ["proxy"],
+  pop: ["proxy"],
+};
+
+function onlyFor(groups: ReadonlySet<string>, columns: ReadonlySet<string>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [column, allowed] of Object.entries(ONLY)) {
+    if (!columns.has(column)) continue;
+    const filtered = allowed.filter((group) => groups.has(group));
+    if (filtered.length > 0) out[column] = filtered;
+  }
+  return out;
+}
+
+/** The summary groups and columns /security reads without the TLS fingerprints or the row sections. */
+export const SECURITY_SUMMARY_SPEC = defineSummarySpec({
+  groups: GROUPS,
+  columns: ["count", "requests"],
+  only: {
+    count: ["all_fields", "field_totals"],
+    requests: ["overview", "time_series", "bins"],
+  },
+});
+/** And with the TLS fingerprints and breakdowns, whose IP counts merge the `all_fields_ip` sketches. */
+export const SECURITY_TLS_SUMMARY_SPEC = defineSummarySpec({
+  groups: [...GROUPS, "all_fields_ip", "field_ip_totals"],
+  columns: ["count", "requests", "ip_sketch"],
+  only: {
+    count: ["all_fields", "field_totals", "field_ip_totals"],
+    requests: ["overview", "time_series", "bins"],
+    ip_sketch: ["all_fields_ip"],
+  },
+});
+
+type SectionReadDef = {
+  groups: readonly string[];
+  columns: readonly string[];
+  allFields?: readonly string[];
+  allFieldsIp?: readonly string[];
+};
+
+const BREAKDOWN_SECTION_READS = Object.fromEntries(
+  BREAKDOWN_SPECS.map((spec): [(typeof BREAKDOWN_SPECS)[number]["section"], SectionReadDef] => [
+    spec.section,
+    spec.includeUniqIp
+      ? {
+          groups: ["all_fields", "all_fields_ip", "field_totals", "field_ip_totals"],
+          columns: ["count", "ip_sketch"],
+          allFields: [spec.field],
+          allFieldsIp: [spec.field],
+        }
+      : { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: [spec.field] },
+  ]),
+) as Record<(typeof BREAKDOWN_SPECS)[number]["section"], SectionReadDef>;
+
+const SECTION_READS: Record<SecuritySectionName, SectionReadDef> = {
+  ...BREAKDOWN_SECTION_READS,
+  fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: [TLS] },
+  req_size_dist: { groups: ["bins", "dim_totals"], columns: ["requests"] },
+  conn_reuse_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["conn_requests"] },
+  ipv6_adoption: { groups: ["overview", "time_series", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: ["is_ipv6"] },
+  proxy_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["p_type"] },
+  verified_bots_ts: { groups: ["bins", "dim_totals"], columns: ["requests"] },
+  ngwaf_verified_bots: { groups: ["dim_totals"], columns: [] },
+  ngwaf_verified_bots_ts: { groups: ["dim_totals"], columns: [] },
+  top_ips_header: { groups: ["header_ip", "dim_totals", "field_totals"], columns: ["value_max", "count"] },
+  wellknown_bots: { groups: ["bot_ua", "dim_totals", "field_totals"], columns: ["requests", "count"] },
+  bot_efficiency: {
+    groups: ["overview", "bot_ua", "all_fields_ip", "dim_totals", "field_totals"],
+    columns: ["requests", "count", "resp_bytes_sum", "total_bandwidth_bytes", "ip_sketch"],
+    allFieldsIp: [REF_STEM],
+  },
+  top_bots: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["ua"] },
+  proxies: { groups: ["proxy", "dim_totals", "field_totals"], columns: [...PROXY_COLUMNS, "requests"] },
+};
+
+/** The summary groups and columns an aggregates read of `sections` uses. */
+export function securitySummarySpec(sections: readonly string[] | null | undefined): SummarySpec {
+  const groups = new Set<string>();
+  const columns = new Set<string>();
+  const allFields = new Set<string>();
+  const allFieldsIp = new Set<string>();
+  let fieldsComplete = true;
+  const expanded = expandSecuritySections(sections);
+  if (expanded.size === 0) fieldsComplete = false;
+  for (const section of expanded) {
+    const reads = SECTION_READS[section];
+    if (!reads) {
+      fieldsComplete = false;
+      continue;
+    }
+    reads.groups.forEach((group) => groups.add(group));
+    reads.columns.forEach((column) => columns.add(column));
+    reads.allFields?.forEach((field) => allFields.add(field));
+    reads.allFieldsIp?.forEach((field) => allFieldsIp.add(field));
+  }
+  const fields: Record<string, string[]> = {};
+  if (fieldsComplete) {
+    if (groups.has("all_fields")) fields.all_fields = [...allFields];
+    if (groups.has("all_fields_ip")) fields.all_fields_ip = [...allFieldsIp];
+  }
+  return defineSummarySpec({
+    groups: [...groups],
+    columns: [...columns],
+    only: onlyFor(groups, columns),
+    ...(fieldsComplete ? { fields } : {}),
+  });
+}
+
+/** The summary groups and columns a threat-intel read uses: `field_totals` names the WAF and bot columns it can't answer. */
+export const SECURITY_THREAT_INTEL_SUMMARY_SPEC = defineSummarySpec({
+  groups: ["tls_fp", "dim_totals", "field_totals"],
+  columns: ["count", "requests"],
+  only: {
+    count: ["tls_fp", "field_totals"],
+    requests: ["tls_fp"],
+  },
+});
+
+/** The security rows of one v3 window summary or bundle. */
+export type SecuritySummary = {
+  /** `overview` requests: rows with a timestamp. */
+  requests: number;
+  /** `time_series` minute buckets (ms) holding at least one request. */
+  minutes: number[];
+  bins: Map<string, Map<string, Map<number, number>>>;
+  binsCut: Set<string>;
+  fields: Map<string, Map<string, number>>;
+  /** `field_totals`: non-null rows per field (every field present, custom ones included). */
+  totals: Map<string, { count: number; truncated: boolean }>;
+  /** Distinct-IP HLL sketches keyed by summary field name -> field value. */
+  ipSketches: Map<string, Map<string, Hll>>;
+  /** True when the summary carries `field_ip_totals` provenance rows. */
+  hasFieldIpTotals: boolean;
+  /** `field_ip_totals`: IP-attributed row count per sketched field. */
+  ipTotals: Map<string, number>;
+  /** Explicitly complete per-value IP coverage, independent of missing-IP rows. */
+  ipCoverage: Map<string, boolean>;
+  /** `${group}/${field}` of every `dim_totals` row, and of those cut to their top K. */
+  groups: Set<string>;
+  groupsCut: Set<string>;
+  /** `overview` response bytes. */
+  bandwidth: number;
+  /** `header_ip`: the largest request header per IP. */
+  headerIp: Map<string, number>;
+  /** `bot_ua`: bytes, requests and requests with an IP per user agent. */
+  botUa: Map<string, { bytes: number; requests: number; withIp: number }>;
+  /** `tls_fp` `fp`: requests and proxied requests per fingerprint. */
+  fp: Map<string, { requests: number; proxied: number }>;
+  /** `tls_fp` `fp_country`: requests per JSON `[fp, country]`. */
+  fpCountry: Map<string, number>;
+  /** `proxy` `sample`: rows by sample key, shaped as `buildSecurityProxiesSql` reads them. */
+  proxy: Map<string, Record<string, unknown>>;
+  /** Total RTT-bearing rows represented by `proxy` before sample truncation. */
+  proxyTotalRows?: number;
+};
+
+const num = (value: unknown) =>
+  typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : 0;
+
+/**
+ * Decodes the rows /security reads from a v3 summary (whole, or the parts of
+ * a projection; with `spec`, only its groups and columns), or null for another
+ * format version.
+ */
+export async function decodeSecuritySummary(
+  data: ArrayBuffer | readonly ArrayBuffer[],
+  spec?: SummarySpec,
+): Promise<SecuritySummary | null> {
+  const parts: readonly ArrayBuffer[] = Array.isArray(data) ? data : [data as ArrayBuffer];
+  const version = parquetMetadata(parts[0]).key_value_metadata?.find((kv) => kv.key === "flp_summary")?.value;
+  if (version !== SUMMARY_VERSION) return null;
+  const reads = (column: string) => !spec || spec.columns.has(column);
+  const [{ rows, columns }, sketchResult] = await Promise.all([
+    readSummaryColumns(parts, [
+      "bundle", "bucket", "field", "value", "truncated", "count", "requests", "value_max", "resp_bytes_sum",
+      "total_bandwidth_bytes", "ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop",
+    ].filter(reads)),
+    reads("ip_sketch") ? readSummaryColumns(parts, ["ip_sketch"], false) : Promise.resolve(null),
+  ]);
+  const sketches = sketchResult?.columns.get("ip_sketch") ?? [];
+  const col = (name: string) => columns.get(name) ?? [];
+  const [group, bucket, field, value, truncated, count, requests] =
+    ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
+  const out: SecuritySummary = {
+    requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
+    ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), ipCoverage: new Map(), groups: new Set(), groupsCut: new Set(),
+    bandwidth: 0, headerIp: new Map(), botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
+  };
+  const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
+  for (let i = 0; i < rows; i++) {
+    if (spec && !spec.groups.has(group[i] as string)) continue;
+    const name = String(field[i] ?? "");
+    switch (group[i]) {
+      case "overview":
+        out.requests += num(requests[i]);
+        out.bandwidth += num(col("total_bandwidth_bytes")[i]);
+        break;
+      case "header_ip": {
+        const key = String(value[i] ?? "");
+        out.headerIp.set(key, Math.max(out.headerIp.get(key) ?? -Infinity, num(col("value_max")[i])));
+        break;
+      }
+      case "bot_ua": {
+        const key = String(value[i] ?? "");
+        const into = out.botUa.get(key) ?? { bytes: 0, requests: 0, withIp: 0 };
+        into.bytes += num(col("resp_bytes_sum")[i]);
+        into.requests += num(requests[i]);
+        into.withIp += num(count[i]);
+        out.botUa.set(key, into);
+        break;
+      }
+      case "tls_fp": {
+        const key = String(value[i] ?? "");
+        if (name === "fp") {
+          const into = out.fp.get(key) ?? { requests: 0, proxied: 0 };
+          into.requests += num(requests[i]);
+          into.proxied += num(count[i]);
+          out.fp.set(key, into);
+        } else if (name === "fp_country") {
+          out.fpCountry.set(key, (out.fpCountry.get(key) ?? 0) + num(requests[i]));
+        }
+        break;
+      }
+      case "proxy":
+        if (name === "sample") {
+          out.proxy.set(String(value[i] ?? ""), {
+            ip: opt(col("ip"), i),
+            asn: opt(col("asn"), i),
+            rtt_min: opt(col("rtt_min"), i),
+            tcp_rtt: opt(col("tcp_rtt"), i),
+            lat: opt(col("lat_sum"), i),
+            lon: opt(col("lon_sum"), i),
+            pop: opt(col("pop"), i),
+          });
+        }
+        break;
+      case "time_series": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        if (num(requests[i]) > 0) out.minutes.push(t);
+        break;
+      }
+      case "bins": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        const values = out.bins.get(name) ?? new Map<string, Map<number, number>>();
+        out.bins.set(name, values);
+        const key = String(value[i] ?? "");
+        const byBucket = values.get(key) ?? new Map<number, number>();
+        values.set(key, byBucket);
+        byBucket.set(t, (byBucket.get(t) ?? 0) + num(requests[i]));
+        break;
+      }
+      case "dim_totals":
+        if (value[i] === "bins" && truncated[i] === true) out.binsCut.add(name);
+        out.groups.add(`${value[i]}/${name}`);
+        if (truncated[i] === true) out.groupsCut.add(`${value[i]}/${name}`);
+        if (value[i] === "proxy" && name === "sample") {
+          out.proxyTotalRows = (out.proxyTotalRows ?? 0) + num(requests[i]);
+        }
+        break;
+      case "field_totals": {
+        const total = out.totals.get(name) ?? { count: 0, truncated: false };
+        total.count += num(count[i]);
+        total.truncated ||= truncated[i] === true;
+        out.totals.set(name, total);
+        break;
+      }
+      case "field_ip_totals":
+        out.hasFieldIpTotals = true;
+        out.ipTotals.set(name, (out.ipTotals.get(name) ?? 0) + num(count[i]));
+        out.ipCoverage.set(name, (out.ipCoverage.get(name) ?? true) && truncated[i] === false);
+        break;
+      case "all_fields": {
+        if (!FIELDS.has(name)) break;
+        const values = out.fields.get(name) ?? new Map<string, number>();
+        out.fields.set(name, values);
+        const key = String(value[i] ?? "");
+        values.set(key, (values.get(key) ?? 0) + num(count[i]));
+        break;
+      }
+      case "all_fields_ip": {
+        const blob = sketches[i];
+        if (!SKETCH_FIELDS.has(name) || !(blob instanceof Uint8Array)) break;
+        const hll = Hll.fromBytes(blob);
+        if (!hll) return null;
+        const key = String(value[i] ?? "");
+        let into = out.ipSketches.get(name);
+        if (!into) {
+          into = new Map<string, Hll>();
+          out.ipSketches.set(name, into);
+        }
+        const held = into.get(key);
+        if (held) held.merge(hll);
+        else into.set(key, hll);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+const DECODED_LIMIT = 256;
+let securityRollupEpoch = 0;
+const activeSecurityRollupControllers = new Set<AbortController>();
+const decoded = new Map<string, SecuritySummary | null>();
+const rawSummaryFiles = new Map<string, ArrayBuffer>();
+
+type SecurityManifestResult = Awaited<ReturnType<typeof fetchManifestWithSummaries>>;
+type InflightSecurityQuery = SharedWork<SecurityRollup | null> & {
+  callEpoch: number;
+  spec: SummarySpec | null;
+};
+type PendingSecurityBatch = {
+  callEpoch: number;
+  source: Source;
+  fromMs: number;
+  toMs: number;
+  hourly: boolean;
+  waiters: Array<{
+    spec: SummarySpec | null;
+    cancelled: boolean;
+    signal?: AbortSignal;
+    resolve: (value: SecurityRollup | null) => void;
+    reject: (error: unknown) => void;
+    cleanupAbort?: () => void;
+  }>;
+};
+const inflightSecurityManifests = new Map<string, SharedWork<SecurityManifestResult>>();
+const inflightRawSummaryFiles = new Map<string, SharedWork<ArrayBuffer>>();
+const inflightDecoded = new Map<string, SharedWork<SecuritySummary | null>>();
+const pendingSecurityBatches = new Map<string, PendingSecurityBatch>();
+const inflightSecurityQueries = new Map<string, InflightSecurityQuery[]>();
+
+function mergeSummarySpecs(specs: readonly (SummarySpec | null | undefined)[]): SummarySpec | null {
+  if (specs.some((spec) => !spec)) return null;
+  const present = specs as SummarySpec[];
+  if (present.length === 1 || present.every((spec) => spec.id === present[0].id)) return present[0];
+  const groups = new Set<string>();
+  const columns = new Set<string>();
+  const allFieldsMap = new Map<string, Set<string>>();
+  let hasAllFields = present.every((spec) => spec.fields !== undefined);
+  let wholeBelowBytes: number | undefined;
+  for (const spec of present) {
+    spec.groups.forEach((group) => groups.add(group));
+    spec.columns.forEach((column) => columns.add(column));
+    if (spec.wholeBelowBytes !== undefined) {
+      wholeBelowBytes = wholeBelowBytes === undefined ? spec.wholeBelowBytes : Math.min(wholeBelowBytes, spec.wholeBelowBytes);
+    }
+    if (hasAllFields && spec.fields) {
+      for (const [group, names] of spec.fields) {
+        const into = allFieldsMap.get(group) ?? new Set<string>();
+        names.forEach((name) => into.add(name));
+        allFieldsMap.set(group, into);
+      }
+    } else if (hasAllFields && (spec.groups.has("all_fields") || spec.groups.has("all_fields_ip"))) {
+      hasAllFields = false;
+    }
+  }
+  const only: Record<string, string[]> = {};
+  for (const column of columns) {
+    let unrestricted = false;
+    const allowed = new Set<string>();
+    for (const spec of present) {
+      if (!spec.columns.has(column)) continue;
+      const specOnly = spec.only.get(column);
+      if (!specOnly) {
+        unrestricted = true;
+        break;
+      }
+      specOnly.forEach((group) => allowed.add(group));
+    }
+    if (!unrestricted && allowed.size > 0) {
+      only[column] = [...allowed];
+    }
+  }
+  const fields = hasAllFields
+    ? Object.fromEntries([...allFieldsMap].map(([group, names]) => [group, [...names]]))
+    : undefined;
+  return defineSummarySpec({
+    groups: [...groups],
+    columns: [...columns],
+    only,
+    ...(fields ? { fields } : {}),
+    ...(wholeBelowBytes !== undefined ? { wholeBelowBytes } : {}),
+  });
+}
+
+function specCovers(superset: SummarySpec | null, subset: SummarySpec | null): boolean {
+  if (superset === null) return true;
+  if (subset === null) return false;
+  if (superset.id === subset.id) return true;
+  for (const group of subset.groups) {
+    if (!superset.groups.has(group)) return false;
+  }
+  for (const column of subset.columns) {
+    if (!superset.columns.has(column)) return false;
+    const superOnly = superset.only.get(column);
+    if (superOnly) {
+      const subOnly = subset.only.get(column) ?? subset.groups;
+      for (const group of subOnly) {
+        if (!superOnly.has(group)) return false;
+      }
+    }
+  }
+  if (superset.fields) {
+    for (const group of ["all_fields", "all_fields_ip"] as const) {
+      if (!subset.groups.has(group)) continue;
+      const subFields = subset.fields?.get(group);
+      if (!subFields) return false;
+      const superFields = superset.fields.get(group);
+      for (const name of subFields) {
+        if (!superFields?.has(name)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function clearSecurityRollupCache(): void {
+  securityRollupEpoch += 1;
+  for (const controller of activeSecurityRollupControllers) {
+    controller.abort(abortError());
+  }
+  activeSecurityRollupControllers.clear();
+  for (const shared of inflightSecurityManifests.values()) {
+    shared.controller.abort(abortError());
+  }
+  inflightSecurityManifests.clear();
+  for (const shared of inflightRawSummaryFiles.values()) {
+    shared.controller.abort(abortError());
+  }
+  inflightRawSummaryFiles.clear();
+  for (const shared of inflightDecoded.values()) {
+    shared.controller.abort(abortError());
+  }
+  inflightDecoded.clear();
+  for (const batch of pendingSecurityBatches.values()) {
+    for (const waiter of batch.waiters) {
+      if (!waiter.cancelled) {
+        waiter.cancelled = true;
+        waiter.cleanupAbort?.();
+        waiter.reject(abortError());
+      }
+    }
+  }
+  pendingSecurityBatches.clear();
+  for (const list of inflightSecurityQueries.values()) {
+    for (const entry of list) {
+      entry.controller.abort(abortError());
+    }
+  }
+  inflightSecurityQueries.clear();
+  decoded.clear();
+  rawSummaryFiles.clear();
+  clearSecurityResidualCache();
+}
+
+export function getOrLaunchSharedWork<T>(
+  inflightMap: Map<string, SharedWork<T>>,
+  key: string,
+  signal: AbortSignal,
+  start: (sharedSignal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  let shared = inflightMap.get(key);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const created: SharedWork<T> = {
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<T>,
+    };
+    created.promise = start(controller.signal).finally(() => {
+      created.settled = true;
+      if (inflightMap.get(key) === created) {
+        inflightMap.delete(key);
+      }
+    });
+    inflightMap.set(key, created);
+    shared = created;
+  }
+  return joinSharedWork(shared, signal);
+}
+
+function setLruEntry<T>(cache: Map<string, T>, key: string, value: T): void {
+  cache.set(key, value);
+  while (cache.size > DECODED_LIMIT) cache.delete(cache.keys().next().value!);
+}
+
+function fetchSecurityManifestShared(
+  source: Source,
+  from: string,
+  to: string,
+  signal: AbortSignal,
+  callEpoch: number,
+): Promise<SecurityManifestResult> {
+  signal.throwIfAborted();
+  if (callEpoch !== securityRollupEpoch) {
+    return Promise.reject(abortError());
+  }
+  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${from}\0${to}`;
+  return getOrLaunchSharedWork(inflightSecurityManifests, key, signal, (sharedSignal) =>
+    fetchManifestWithSummaries(source.fetchJson, from, to, sharedSignal),
+  );
+}
+
+function fetchWholeSummaryBytes(
+  source: Source,
+  file: ManifestFile,
+  signal: AbortSignal,
+  callEpoch: number,
+): Promise<ArrayBuffer> {
+  signal.throwIfAborted();
+  if (callEpoch !== securityRollupEpoch) {
+    return Promise.reject(abortError());
+  }
+  const rawKey = `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}`;
+  const hit = rawSummaryFiles.get(rawKey);
+  if (hit) {
+    rawSummaryFiles.delete(rawKey);
+    rawSummaryFiles.set(rawKey, hit);
+    return Promise.resolve(hit);
+  }
+  return getOrLaunchSharedWork(inflightRawSummaryFiles, rawKey, signal, (sharedSignal) =>
+    fetchLanes
+      .run("summary", () => source.fetchFile(file.key, sharedSignal, { priority: "high" }), sharedSignal)
+      .then(({ bytes }) => {
+        sharedSignal.throwIfAborted();
+        if (callEpoch !== securityRollupEpoch) throw abortError();
+        setLruEntry(rawSummaryFiles, rawKey, bytes);
+        return bytes;
+      }),
+  );
+}
+
+function decodeCached(
+  source: Source,
+  file: ManifestFile,
+  spec: SummarySpec | null,
+  signal: AbortSignal,
+  callEpoch: number,
+): Promise<SecuritySummary | null> {
+  signal.throwIfAborted();
+  if (callEpoch !== securityRollupEpoch) {
+    return Promise.reject(abortError());
+  }
+  const wholeThreshold =
+    spec?.wholeBelowBytes !== undefined
+      ? Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
+      : summaryProjectionLimits.wholeBelowBytes;
+  const canProject =
+    Boolean(spec) &&
+    Boolean(source.fetchRange) &&
+    Boolean(source.readDerivedFile) &&
+    Boolean(source.writeDerivedFile) &&
+    file.size > wholeThreshold;
+  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}|${spec?.id ?? "whole"}`;
+  if (decoded.has(key)) {
+    const hit = decoded.get(key)!;
+    decoded.delete(key);
+    decoded.set(key, hit);
+    return Promise.resolve(hit);
+  }
+  return getOrLaunchSharedWork(inflightDecoded, key, signal, (sharedSignal) =>
+    (canProject && spec
+      ? readSummaryProjection(source, file, spec, sharedSignal).then(({ parts }) => {
+          sharedSignal.throwIfAborted();
+          if (callEpoch !== securityRollupEpoch) throw abortError();
+          return decodeSecuritySummary(parts, spec);
+        })
+      : fetchWholeSummaryBytes(source, file, sharedSignal, callEpoch).then((bytes) => {
+          sharedSignal.throwIfAborted();
+          if (callEpoch !== securityRollupEpoch) throw abortError();
+          return decodeSecuritySummary(bytes, spec ?? undefined);
+        })
+    ).then((summary) => {
+      sharedSignal.throwIfAborted();
+      if (callEpoch !== securityRollupEpoch) throw abortError();
+      setLruEntry(decoded, key, summary);
+      return summary;
+    }),
+  );
+}
+
+export type SecurityRollup = {
+  files: { key: string; summary: SecuritySummary }[];
+  dataFromMs: number;
+  dataThroughMs: number;
+};
+
+const isDayBundle = (key: string) => key.includes("/day_bundle=");
+
+/**
+ * The v3 summaries that answer [fromMs, toMs) (see `planRollup`), decoded for
+ * /security, or null when raw Parquet must answer. `hourly` plans without day
+ * bundles, whose `all_fields` can't split a day by hour.
+ */
+async function executeSecurityRollupQuery(
+  source: Source,
+  fromMs: number,
+  toMs: number,
+  hourly: boolean,
+  spec: SummarySpec | null,
+  controller: AbortController,
+  callEpoch: number,
+): Promise<SecurityRollup | null> {
+  activeSecurityRollupControllers.add(controller);
+  try {
+    const from = new Date(fromMs).toISOString();
+    const to = new Date(toMs).toISOString();
+    const { raw, summaries } = await fetchSecurityManifestShared(
+      source,
+      from,
+      to,
+      controller.signal,
+      callEpoch,
+    );
+    controller.signal.throwIfAborted();
+    if (callEpoch !== securityRollupEpoch) throw abortError();
+    if (!raw.complete || !summaries.complete) return null;
+    const assertActive = () => {
+      controller.signal.throwIfAborted();
+      if (callEpoch !== securityRollupEpoch) throw abortError();
+    };
+    const missing = new Set<string>();
+    for (;;) {
+      const usable = summaries.files.filter((file) => !(hourly && isDayBundle(file.key)) && !missing.has(file.key));
+      const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
+      if (!plan || plan.files.length === 0) return null;
+      const unbundledCount = plan.files.filter(
+        (use) => !use.file.key.includes("/day_bundle=") && !use.file.key.includes("/hour_bundle="),
+      ).length;
+      const effectiveSpec =
+        spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
+          ? { ...spec, wholeBelowBytes: 256 * 1024 }
+          : spec;
+      let parts: (SecuritySummary | null)[];
+      let residualParts: { key: string; summary: SecuritySummary }[];
+      try {
+        [parts, residualParts] = await Promise.all([
+          Promise.all(
+            plan.files.map((use) => decodeCached(source, use.file, effectiveSpec, controller.signal, callEpoch)),
+          ),
+          readSecurityResidual(
+            source,
+            plan.residual ?? [],
+            fromMs,
+            toMs,
+            spec,
+            controller.signal,
+            assertActive,
+            plan.residualWindows,
+          ),
+        ]);
+      } catch (error) {
+        assertActive();
+        if (!(error instanceof MissingCloudFileError) || missing.has(error.key)
+          || !plan.files.some((use) => use.file.key === error.key)) throw error;
+        console.warn(`flp: summary ${error.key} is listed but missing; planning without it`);
+        missing.add(error.key);
+        continue;
+      }
+      assertActive();
+      if (parts.some((part) => part === null)) return null;
+      return {
+        files: [
+          ...plan.files.map((use, i) => ({ key: use.file.key, summary: parts[i]! })),
+          ...residualParts,
+        ],
+        dataFromMs: plan.dataFromMs,
+        dataThroughMs: plan.dataThroughMs,
+      };
+    }
+  } finally {
+    activeSecurityRollupControllers.delete(controller);
+  }
+}
+
+function findInflightQuery(key: string, callEpoch: number, spec: SummarySpec | null): InflightSecurityQuery | undefined {
+  const list = inflightSecurityQueries.get(key);
+  if (!list) return undefined;
+  return list.find(
+    (entry) => entry.callEpoch === callEpoch && !entry.settled && !entry.controller.signal.aborted && specCovers(entry.spec, spec),
+  );
+}
+
+function launchSharedQuery(
+  key: string,
+  source: Source,
+  fromMs: number,
+  toMs: number,
+  hourly: boolean,
+  spec: SummarySpec | null,
+  callEpoch: number,
+): InflightSecurityQuery {
+  const controller = new AbortController();
+  const created: InflightSecurityQuery = {
+    callEpoch,
+    spec,
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<SecurityRollup | null>,
+  };
+  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, hourly, spec, controller, callEpoch).finally(() => {
+    created.settled = true;
+    const list = inflightSecurityQueries.get(key);
+    if (!list) return;
+    const next = list.filter((entry) => entry !== created);
+    if (next.length === 0) inflightSecurityQueries.delete(key);
+    else inflightSecurityQueries.set(key, next);
+  });
+  const list = inflightSecurityQueries.get(key) ?? [];
+  list.push(created);
+  inflightSecurityQueries.set(key, list);
+  return created;
+}
+
+function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): void {
+  if (pendingSecurityBatches.get(key) !== batch) return;
+  pendingSecurityBatches.delete(key);
+  const active = batch.waiters.filter((waiter) => {
+    waiter.cleanupAbort?.();
+    return !waiter.cancelled && !waiter.signal?.aborted;
+  });
+  if (active.length === 0) return;
+  if (batch.callEpoch !== securityRollupEpoch) {
+    const err = abortError();
+    active.forEach((waiter) => waiter.reject(err));
+    return;
+  }
+  const mergedSpec = mergeSummarySpecs(active.map((waiter) => waiter.spec));
+  const shared =
+    findInflightQuery(key, batch.callEpoch, mergedSpec) ??
+    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, batch.hourly, mergedSpec, batch.callEpoch);
+  for (const waiter of active) {
+    joinSharedWork(shared, waiter.signal).then(waiter.resolve, waiter.reject);
+  }
+}
+
+export async function querySecurityRollup(
+  source: Source,
+  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null },
+): Promise<SecurityRollup | null> {
+  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS) } = range;
+  signal?.throwIfAborted();
+  const callEpoch = securityRollupEpoch;
+  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}\0${hourly ? 1 : 0}`;
+  const existing = findInflightQuery(key, callEpoch, spec);
+  if (existing) {
+    return joinSharedWork(existing, signal);
+  }
+  let batch = pendingSecurityBatches.get(key);
+  if (!batch) {
+    batch = { callEpoch, source, fromMs, toMs, hourly, waiters: [] };
+    pendingSecurityBatches.set(key, batch);
+    queueMicrotask(() => flushPendingSecurityBatch(key, batch!));
+  }
+  return new Promise((resolve, reject) => {
+    const waiter: PendingSecurityBatch["waiters"][number] = {
+      spec,
+      cancelled: false,
+      signal,
+      resolve,
+      reject,
+    };
+    if (signal) {
+      const onAbort = () => {
+        if (waiter.cancelled) return;
+        waiter.cancelled = true;
+        reject(signal.reason ?? abortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      waiter.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+    }
+    batch!.waiters.push(waiter);
+  });
+}
+
+const byCountThenValue = ([a, x]: [string, number], [b, y]: [string, number]) =>
+  y - x || (a < b ? -1 : a > b ? 1 : 0);
+
+function sumFields(rollup: SecurityRollup, field: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const { summary } of rollup.files) {
+    for (const [value, count] of summary.fields.get(field) ?? []) out.set(value, (out.get(value) ?? 0) + count);
+  }
+  return out;
+}
+
+const fieldCut = (rollup: SecurityRollup, field: string) =>
+  rollup.files.some(({ summary }) => summary.totals.get(field)?.truncated === true);
+
+/** Buckets in the raw `ORDER BY MIN(value)` order, keeping the non-empty ones. */
+function orderedBuckets(
+  totals: Map<string, number>,
+  bounds: ReadonlyArray<readonly [number, string]>,
+  last: string,
+): SecurityBucketItem[] {
+  return [...bounds.map(([, label]) => label), last]
+    .filter((label) => totals.has(label))
+    .map((label) => ({ bucket: label, count: totals.get(label)! }));
+}
+
+function binTotals(rollup: SecurityRollup, field: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const { summary } of rollup.files) {
+    for (const [value, byBucket] of summary.bins.get(field) ?? []) {
+      for (const n of byBucket.values()) out.set(value, (out.get(value) ?? 0) + n);
+    }
+  }
+  return out;
+}
+
+/**
+ * `buildSecurityConnReuseDistSql` over the `all_fields` connection counts:
+ * `TRY_CAST(... AS BIGINT) > 0`. Null for a value other than a plain integer
+ * or '', whose cast (rounding, whitespace, overflow) is left to DuckDB.
+ */
+function connReuseDist(rollup: SecurityRollup): SecurityBucketItem[] | null {
+  const totals = new Map<string, number>();
+  for (const [value, count] of sumFields(rollup, "conn_requests")) {
+    if (value === "") continue;
+    if (!/^-?\d{1,15}$/.test(value)) return null;
+    const c = Number(value);
+    if (c <= 0) continue;
+    const label = bucketOf(c, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
+    totals.set(label, (totals.get(label) ?? 0) + count);
+  }
+  return orderedBuckets(totals, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
+}
+
+/**
+ * `buildSecurityIpv6AdoptionSql` per UTC hour, or null when a summary's
+ * requests span more than one hour (a day bundle, or rows routed to a window of
+ * another hour), since its `all_fields` can't be split.
+ */
+function ipv6Adoption(rollup: SecurityRollup): { time: string; pct: number }[] | null {
+  const hours = new Map<number, { v6: number; total: number }>();
+  for (const { summary } of rollup.files) {
+    if (summary.requests === 0) continue;
+    if (summary.totals.get("is_ipv6")?.truncated) return null;
+    const hour = summary.minutes.length ? Math.floor(summary.minutes[0] / HOUR_MS) * HOUR_MS : null;
+    if (hour === null || summary.minutes.some((m) => Math.floor(m / HOUR_MS) * HOUR_MS !== hour)) return null;
+    const into = hours.get(hour) ?? { v6: 0, total: 0 };
+    for (const [value, count] of summary.fields.get("is_ipv6") ?? []) {
+      const flag = value.toLowerCase();
+      if (IPV6_TRUE.has(flag)) into.v6 += count;
+      else if (!IPV6_FALSE.has(flag)) continue;
+      into.total += count;
+    }
+    if (into.total > 0) hours.set(hour, into);
+  }
+  return [...hours]
+    .sort(([a], [b]) => a - b)
+    .map(([hour, { v6, total }]) => ({ time: new Date(hour).toISOString(), pct: roundTo((v6 * 100) / total, 2) }));
+}
+
+/**
+ * `buildSecurityVerifiedBotsTsSql` from the `verified_bot` bins, or null when
+ * the bucket isn't a whole number of the summaries' steps or doesn't tile a
+ * day (DuckDB's `time_bucket` counts from 2000-01-03, a day boundary).
+ */
+function verifiedBotsTs(rollup: SecurityRollup, bucketSeconds: unknown) {
+  const requested = bucketSeconds == null ? 300 : Number(bucketSeconds);
+  const seconds = Math.max(60, Math.trunc(Number.isFinite(requested) ? requested : 300));
+  const stepMs = rollup.files.some(({ key }) => isDayBundle(key)) ? HOUR_MS : FIVE_MINUTES_MS;
+  const width = seconds * 1000;
+  if (width % stepMs !== 0 || 86_400 % seconds !== 0) return null;
+  const counts = new Map<string, number>();
+  for (const { summary } of rollup.files) {
+    for (const [bot, byBucket] of summary.bins.get("verified_bot") ?? []) {
+      for (const [t, n] of byBucket) {
+        const key = JSON.stringify([Math.floor(t / width) * width, bot]);
+        counts.set(key, (counts.get(key) ?? 0) + n);
+      }
+    }
+  }
+  return [...counts]
+    .map(([key, count]) => {
+      const [t, bot] = JSON.parse(key) as [number, string];
+      return { t, bot_type: bot, count };
+    })
+    .sort((a, b) => a.t - b.t || (a.bot_type < b.bot_type ? -1 : a.bot_type > b.bot_type ? 1 : 0))
+    .map(({ t, bot_type, count }) => ({ time: new Date(t).toISOString(), bot_type, count }));
+}
+
+const byValue = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const everyGroup = (rollup: SecurityRollup, group: string) =>
+  rollup.files.every(({ summary }) => summary.groups.has(group));
+const groupCut = (rollup: SecurityRollup, group: string) =>
+  rollup.files.some(({ summary }) => summary.groupsCut.has(group));
+
+function mergedBotUa(rollup: SecurityRollup) {
+  const out = new Map<string, { bytes: number; requests: number; withIp: number }>();
+  for (const { summary } of rollup.files) {
+    for (const [ua, t] of summary.botUa) {
+      const into = out.get(ua) ?? { bytes: 0, requests: 0, withIp: 0 };
+      into.bytes += t.bytes;
+      into.requests += t.requests;
+      into.withIp += t.withIp;
+      out.set(ua, into);
+    }
+  }
+  return out;
+}
+
+function topIpsHeader(rollup: SecurityRollup, maskIps: boolean) {
+  const max = new Map<string, number>();
+  for (const { summary } of rollup.files) {
+    for (const [ip, h] of summary.headerIp) max.set(ip, Math.max(max.get(ip) ?? -Infinity, h));
+  }
+  return [...max]
+    .sort(([a, x], [b, y]) => y - x || byValue(a, b))
+    .slice(0, 10)
+    .map(([ip, max_header]) => ({ ip: maskIpValue(ip, maskIps), max_header }));
+}
+
+// DEBT(P4-1): Cloud summary wellknown_bots leaves rDNS verified and impersonator counts at 0 without a browser rDNS cache.
+async function wellknownBots(botUa: ReturnType<typeof mergedBotUa>, preloadedBots?: readonly WellKnownBot[]) {
+  const all = preloadedBots ?? (await loadWellKnownBots());
+  const matched = [...botUa]
+    .sort(([a, x], [b, y]) => y.requests - x.requests || byValue(a, b))
+    .slice(0, WELLKNOWN_UA_CANDIDATES)
+    .filter(([ua]) => matchWellKnownBots(all, ua).length > 0)
+    .slice(0, WELLKNOWN_UA_MATCHES);
+  return summarizeWellKnownBotRows(
+    matched.filter(([, t]) => t.withIp > 0).map(([ua, t]) => [ua, "ip", t.withIp] as const),
+    all,
+  );
+}
+
+/**
+ * `buildSecurityBotEfficiencySql`: the top user agents by bytes with the site's
+ * bytes, and each referral stem's distinct referring IPs from the merged
+ * `_ref_stem` sketches (stems kept without one are left out).
+ */
+function botEfficiency(
+  rollup: SecurityRollup,
+  botUa: ReturnType<typeof mergedBotUa>,
+  preloadedBots?: readonly WellKnownBot[],
+) {
+  const tagged: [string, string, number, number][] = [];
+  const uas = [...botUa]
+    .sort(([a, x], [b, y]) => y.bytes - x.bytes || y.requests - x.requests || byValue(a, b))
+    .slice(0, BOT_EFFICIENCY_UA_LIMIT);
+  if (uas.length) {
+    const site = rollup.files.reduce(
+      (acc, { summary }) => [acc[0] + summary.requests, acc[1] + summary.bandwidth],
+      [0, 0],
+    );
+    tagged.push(["site", "", site[0], site[1]]);
+  }
+  for (const [ua, t] of uas) tagged.push(["ua", ua, t.requests, t.bytes]);
+  const stems = new Map<string, Hll>();
+  for (const { summary } of rollup.files) {
+    for (const [stem, sketch] of summary.ipSketches.get(REF_STEM) ?? []) {
+      if (stem === "") continue;
+      const into = stems.get(stem) ?? new Hll();
+      into.merge(sketch);
+      stems.set(stem, into);
+    }
+  }
+  const refs = [...stems].map(([stem, sketch]) => [stem, sketch.count()] as const).filter(([, n]) => n > 0);
+  refs.sort(([a, x], [b, y]) => y - x || byValue(a, b));
+  for (const [stem, n] of refs) tagged.push(["ref", stem, n, 0]);
+  return summarizeBotEfficiencyRows(tagged, preloadedBots);
+}
+
+/** The union of the files' `proxy` samples in sample-key order, and whether it holds every RTT row. */
+function proxySample(rollup: SecurityRollup) {
+  const rows = new Map<string, Record<string, unknown>>();
+  for (const { summary } of rollup.files) for (const [key, row] of summary.proxy) rows.set(key, row);
+  const keys = [...rows.keys()].sort(byValue);
+  const exact = !groupCut(rollup, "proxy/sample") && keys.length <= PROXY_ROW_LIMIT;
+  return { rows: keys.slice(0, PROXY_ROW_LIMIT).map((key) => rows.get(key)!), exact };
+}
+
+/**
+ * The requested /security sections from decoded summaries, shaped like
+ * `executeSecurityAggregates`, or null when one can't be answered exactly
+ * (see each section). Counts are exact unless the summaries cut the field to
+ * its top K (`lower_bound`); fingerprint IP counts merge HLL sketches
+ * (`approximate`).
+ */
+export async function securityAggregatesFromRollup(
+  rollup: SecurityRollup,
+  body: SecurityRollupBody,
+): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta }) | null> {
+  const sections = expandSecuritySections(body.sections);
+  const out: SecurityAggregatesResponse = {
+    rdns_verification_available: false,
+  };
+  const approximate: string[] = [];
+  const lowerBound: string[] = [];
+  // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
+  const present = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
+  const requests = rollup.files.reduce((n, { summary }) => n + summary.requests, 0);
+  const maskIps = Boolean(body.mask_ips);
+  const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
+  if (rowSections.some((section) => sections.has(section)) && present("client_ip")) return null;
+
+  const breakdownHelpers = {
+    hasCustomField: present,
+    sumField: (field: string) => sumFields(rollup, field),
+    fieldCut: (field: string) => fieldCut(rollup, field),
+    approximate,
+    lowerBound,
+  };
+
+  const breakdownOut = out as Record<string, unknown>;
+  for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS)) {
+    if (!sections.has(spec.section)) continue;
+    const rows = dimensionBreakdownFromRollup(
+      spec as CloudDimensionBreakdownSpec<SecuritySectionName, unknown>,
+      rollup.files,
+      breakdownHelpers,
+    );
+    if (rows === null) return null;
+    breakdownOut[spec.section] = rows;
+  }
+
+  if (sections.has("fingerprint_coverage")) {
+    let populated = 0;
+    for (const { summary } of rollup.files) {
+      const total = summary.totals.get(TLS);
+      if (!total) continue;
+      const empty = summary.fields.get(TLS)?.get("");
+      // A cut field may have dropped '' with the other rare values.
+      if (empty === undefined && total.truncated) return null;
+      populated += total.count - (empty ?? 0);
+    }
+    out.fingerprint_coverage = { tls_ciphers_sha: requests > 0 ? populated / requests : 0.0 };
+  }
+
+  if (sections.has("req_size_dist")) {
+    out.req_size_dist = orderedBuckets(binTotals(rollup, "req_header_size"), SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST);
+    if (rollup.files.some(({ summary }) => summary.binsCut.has("req_header_size"))) lowerBound.push("req_size_dist");
+  }
+
+  if (sections.has("conn_reuse_dist")) {
+    const dist = connReuseDist(rollup);
+    if (!dist) return null;
+    out.conn_reuse_dist = dist;
+    if (fieldCut(rollup, "conn_requests")) lowerBound.push("conn_reuse_dist");
+  }
+
+  if (sections.has("ipv6_adoption")) {
+    const points = ipv6Adoption(rollup);
+    if (!points) return null;
+    out.ipv6_adoption = points;
+  }
+
+  if (sections.has("proxy_dist")) {
+    if (present("proxy_type")) return null;
+    const merged = new Map<string, number>();
+    for (const [rawType, count] of sumFields(rollup, "p_type")) {
+      if (rawType === "") continue;
+      const decoded = decodeProxyType(rawType);
+      merged.set(decoded, (merged.get(decoded) ?? 0) + count);
+    }
+    out.proxy_dist = [...merged.entries()]
+      .sort(byCountThenValue)
+      .map(([type, count]) => ({ type, count }));
+    if (fieldCut(rollup, "p_type")) lowerBound.push("proxy_dist");
+  }
+
+  if (sections.has("verified_bots_ts")) {
+    const points = verifiedBotsTs(rollup, body.bucket_seconds);
+    if (!points) return null;
+    out.verified_bots_ts = points;
+    if (rollup.files.some(({ summary }) => summary.binsCut.has("verified_bot"))) lowerBound.push("verified_bots_ts");
+  }
+
+  // The top 10 are exact even when a file kept only its top IPs: an IP in the
+  // overall top 10 is in the top of the file holding its largest header.
+  if (sections.has("top_ips_header")) {
+    if (!everyGroup(rollup, "header_ip/ip")) return null;
+    out.top_ips_header = topIpsHeader(rollup, maskIps);
+  }
+
+  const needsUa = sections.has("wellknown_bots") || sections.has("bot_efficiency");
+  if (needsUa && !everyGroup(rollup, "bot_ua/ua")) return null;
+  const botUa = needsUa ? mergedBotUa(rollup) : new Map();
+  const uaCut = groupCut(rollup, "bot_ua/ua");
+  let botsPromise: Promise<WellKnownBot[]> | undefined;
+  const getBots = () => (botsPromise ??= loadWellKnownBots());
+
+  if (sections.has("wellknown_bots")) {
+    out.wellknown_bots = await wellknownBots(botUa, await getBots());
+    if (uaCut) lowerBound.push("wellknown_bots");
+  }
+
+  if (sections.has("bot_efficiency")) {
+    if (!rollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) return null;
+    out.bot_efficiency = await botEfficiency(rollup, botUa, await getBots());
+    approximate.push("bot_efficiency.referrals");
+    if (uaCut) lowerBound.push("bot_efficiency");
+  }
+
+  if (sections.has("top_bots")) {
+    const top = [...sumFields(rollup, "ua")].filter(([ua]) => ua !== "").sort(byCountThenValue)
+      .slice(0, BOT_UA_CLASSIFY_LIMIT);
+    out.bots = classifyUserAgentCountsSync(top, 10, await getBots()).top;
+    out.ngwaf_bots = [];
+    if (fieldCut(rollup, "ua")) lowerBound.push("top_bots");
+  }
+
+  if (sections.has("proxies")) {
+    if (!everyGroup(rollup, "proxy/sample")) return null;
+    const { rows, exact } = proxySample(rollup);
+    if (!exact) return null;
+    Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
+  }
+
+  return {
+    ...out,
+    rollup: {
+      data_from: new Date(parseEpochMs(body.start_time ?? undefined) ?? rollup.dataFromMs).toISOString(),
+      data_through: new Date(parseEpochMs(body.end_time ?? undefined) ?? rollup.dataThroughMs).toISOString(),
+      approximate,
+      lower_bound: lowerBound,
+    },
+  };
+}
+
+/**
+ * `executeSecurityThreatIntel` from the `tls_fp` rows: requests, proxied
+ * requests and the busiest country per fingerprint, top 50. Null when the
+ * summaries lack the rows or the data has WAF rule or `is_bot` columns, whose
+ * counts they don't keep. Requests are lower bounds when a file cut its
+ * fingerprints, and the country a guess when it cut its countries.
+ */
+export function threatIntelFromRollup(
+  rollup: SecurityRollup,
+): (ThreatIntelListResponse & { rollup: NetworkRollupMeta }) | null {
+  if (!everyGroup(rollup, "tls_fp/fp") || !everyGroup(rollup, "tls_fp/fp_country")) return null;
+  const custom = ["waf_logged_rules", "waf_blocked_rules", "is_bot"];
+  if (rollup.files.some(({ summary }) => custom.some((field) => summary.totals.has(field)))) return null;
+  const fps = new Map<string, { requests: number; proxied: number }>();
+  for (const { summary } of rollup.files) {
+    for (const [fp, t] of summary.fp) {
+      const into = fps.get(fp) ?? { requests: 0, proxied: 0 };
+      into.requests += t.requests;
+      into.proxied += t.proxied;
+      fps.set(fp, into);
+    }
+  }
+  const countries = new Map<string, number>();
+  for (const { summary } of rollup.files) {
+    for (const [key, n] of summary.fpCountry) countries.set(key, (countries.get(key) ?? 0) + n);
+  }
+  const top = new Map<string, [country: string, requests: number]>();
+  for (const [key, n] of countries) {
+    const [fp, country] = JSON.parse(key) as [string, string];
+    const best = top.get(fp);
+    if (!best || n > best[1] || (n === best[1] && country < best[0])) top.set(fp, [country, n]);
+  }
+  const rows = [...fps]
+    .sort(([a, x], [b, y]) => y.requests - x.requests || byValue(a, b))
+    .slice(0, THREAT_INTEL_LIMIT)
+    .map(([fp, t]) => ({
+      tls_fingerprint: fp,
+      requests: t.requests,
+      top_country: top.get(fp)?.[0] ?? null,
+      matched_waf_rules_count: null,
+      bot_percentage: 0,
+      is_anonymized_proxy: t.proxied > 0,
+    }));
+  return {
+    ...shapeSecurityThreatIntelRows(rows),
+    rollup: {
+      data_from: new Date(rollup.dataFromMs).toISOString(),
+      data_through: new Date(rollup.dataThroughMs).toISOString(),
+      approximate: groupCut(rollup, "tls_fp/fp_country") ? ["threat_intel.top_country"] : [],
+      lower_bound: groupCut(rollup, "tls_fp/fp") ? ["threat_intel.requests"] : [],
+    },
+  };
+}
+
+const THREAT_INTEL_PATH = /^\/api\/security\/threat-intel\/*$/;
+
+/** Whether summaries may answer this /security read at all, before any range or listing is resolved. */
+export function securityRollupEligible(path: string, body: SecurityRollupBody): boolean {
+  if (hasFilterValues(body.filters)) return false;
+  if (THREAT_INTEL_PATH.test(path)) return true;
+  if (!/^\/api\/security\/(?:aggregates|bundle)\/*$/.test(path)) return false;
+  const servable = new Set<string>(SECURITY_ROLLUP_SECTIONS);
+  return Array.isArray(body.sections) && body.sections.length > 0 &&
+    body.sections.every((section) => servable.has(section));
+}
+
+/**
+ * Answers an unfiltered Cloud /security aggregates or threat-intel read from
+ * summaries, or returns null when the raw scan must: a filter, an unknown
+ * section, a range the summaries don't cover, summaries without a section's
+ * rows, or a section they can't answer (see each section). Reads only the
+ * summary columns and groups the read uses (`spec`; null reads whole files).
+ */
+export async function securityFromRollup(
+  path: string,
+  body: SecurityRollupBody,
+  source: Source,
+  signal?: AbortSignal,
+  spec: SummarySpec | null = THREAT_INTEL_PATH.test(path)
+    ? SECURITY_THREAT_INTEL_SUMMARY_SPEC : securitySummarySpec(body.sections),
+) {
+  if (!securityRollupEligible(path, body)) return null;
+  const fromMs = parseEpochMs(body.start_time ?? undefined);
+  const toMs = parseEpochMs(body.end_time ?? undefined);
+  if (fromMs === null || toMs === null || fromMs >= toMs) return null;
+  const threatIntel = THREAT_INTEL_PATH.test(path);
+  const expanded = threatIntel ? null : expandSecuritySections(body.sections);
+  const hourly = Boolean(expanded?.has("ipv6_adoption"));
+  const [rollup] = await Promise.all([
+    querySecurityRollup(source, { fromMs, toMs, hourly, signal, spec }),
+    expanded?.has("proxies") ? loadAsnNames() : Promise.resolve(null),
+  ]);
+  if (!rollup) return null;
+  return threatIntel ? threatIntelFromRollup(rollup) : securityAggregatesFromRollup(rollup, body);
+}

@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
+from fastapi import HTTPException
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter
 
 from backend.core.metadata.pg_pool import get_con, get_con_readonly
@@ -18,18 +19,15 @@ logger = logging.getLogger(__name__)
 
 
 def _get_fos_client(source: dict[str, Any] | None = None) -> Any:
-    from backend.core.duckdb import _get_fos_client as _impl
+    from backend.core.fos_client import _get_fos_client as _impl
 
     return _impl(source or {})
 
 
 def get_source_for_service(service_id: str | None = None) -> dict[str, Any] | None:
-    from backend.core.duckdb import get_source_for_service as _impl
+    from backend.core.fos_client import get_source_for_service as _impl
 
     return _impl(service_id or "")
-
-
-# ── Pydantic v2 validation & serialization models (Round 30) ──────────────────
 
 
 _JSON_DICT_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
@@ -77,9 +75,6 @@ class _AuditLogRow(BaseModel):
     details: Any = None
     actor: Any = None
 
-    def as_insert_tuple(self) -> tuple[Any, ...]:
-        return tuple(self.model_dump().values())
-
     def as_list_dict(self) -> dict[str, Any]:
         return {**self.model_dump(), "timestamp": str(self.timestamp) if self.timestamp is not None else ""}
 
@@ -108,9 +103,6 @@ class _ViewRow(BaseModel):
     page: Any = None
     created_at: Any = None
 
-    def as_insert_tuple(self) -> tuple[Any, ...]:
-        return tuple(self.model_dump().values())
-
     def as_list_dict(self) -> dict[str, Any]:
         return {**self.model_dump(), "created_at": str(self.created_at) if self.created_at is not None else ""}
 
@@ -130,9 +122,6 @@ class _ScoringMatrixVersionEntry(BaseModel):
     key: str
     size_bytes: int = 0
     last_modified: str | None = None
-
-
-# ── audit_logs ────────────────────────────────────────────────────────────────
 
 
 def record_audit(service_id: str, event_type: str, details: dict, actor: str = "ui") -> None:
@@ -200,9 +189,6 @@ def export_audit(service_id: str, limit: int = 200) -> list[dict]:
     return list_audit(service_id, limit=limit)
 
 
-# ── asn_names cache ──────────────────────────────────────────────────────────
-
-
 def lookup_asn_names(service_id: str, asns: list[int], max_age_days: int = 30) -> dict[int, str]:
     """Return cached {asn: name} for the requested ASNs that are still fresh."""
     if not asns:
@@ -234,7 +220,7 @@ def asn_ints_for_search(service_id: str, name_ilike: str) -> list[int]:
     """Return ASN integers whose cached name matches the given LIKE pattern.
 
     Used by the dashboard ASN search to pre-fetch matching ASNs and inline them
-    into a DuckDB IN clause (avoids cross-engine JOINs).
+    into a ClickHouse IN clause (avoids cross-engine JOINs).
     """
     with contextlib.closing(get_con_readonly(service_id)) as con:
         rows = con.execute(
@@ -242,9 +228,6 @@ def asn_ints_for_search(service_id: str, name_ilike: str) -> list[int]:
             (name_ilike,),
         ).fetchall()
     return [int(r["asn"]) for r in rows]
-
-
-# ── Saved-dashboard-view CRUD ────────────────────────────────────────────────
 
 
 def list_views(service_id: str) -> list[dict]:
@@ -260,6 +243,12 @@ def list_views(service_id: str) -> list[dict]:
 def save_view(service_id: str, view) -> dict:
     con = get_con(service_id)
     view_id = view.id or str(uuid.uuid4())
+    existing = con.execute("SELECT service_id FROM views WHERE id = ?", (view_id,)).fetchone()
+    if existing is not None and str(existing["service_id"]) != str(service_id):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "conflict", "message": "Saved view ID belongs to another service."},
+        )
     con.execute(
         "INSERT OR REPLACE INTO views (id, service_id, name, filters_json, time_range_type, start_time, end_time, page) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

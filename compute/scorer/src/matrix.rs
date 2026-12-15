@@ -22,8 +22,8 @@
 //!
 //! Wire format (little-endian) — MUST stay byte-for-byte in lockstep with the
 //! Python encoder `serialize_kv`. The cross-language fixture
-//! (`tests::parse_fsm1_cross_lang_fixture` here ↔ `test_serialize_kv_byte_exact`
-//! in `tests/scoring/test_scorer_parity_and_vectors.py`) pins the exact bytes.
+//! (`tests::parse_fsm1_cross_lang_fixture` here ↔ `test_serialize_kv_format_and_compaction`
+//! in `tests/scoring/test_scorer_and_matrix.py`) pins the exact bytes.
 //!
 //! ```text
 //!   magic[4]="FSM1" | fmt_ver u8=1 | vocab_size u32 | n_routes u32 |
@@ -157,19 +157,7 @@ impl<'a> Reader<'a> {
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn uvarint(&mut self) -> Option<u64> {
-        let mut result: u64 = 0;
-        let mut shift: u32 = 0;
-        loop {
-            if shift >= 64 {
-                return None; // malformed: more bytes than a u64 can hold
-            }
-            let byte = self.u8()?;
-            result |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(result);
-            }
-            shift += 7;
-        }
+        compute_common::varint::get(self.buf, &mut self.pos, false)
     }
 }
 
@@ -189,8 +177,12 @@ fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
     let ver_len = r.u16()? as usize;
     let version = std::str::from_utf8(r.take(ver_len)?).ok()?.to_string();
 
-    let mut str_off = Vec::with_capacity(n_routes + 1);
-    for _ in 0..=n_routes {
+    let off_count = n_routes.checked_add(1)?;
+    if off_count.checked_mul(4)? > r.buf.len() - r.pos {
+        return None;
+    }
+    let mut str_off = Vec::with_capacity(off_count);
+    for _ in 0..off_count {
         str_off.push(r.u32()?);
     }
     // Offsets must be monotonic and bounded so route_bytes slicing is panic-free.
@@ -200,13 +192,19 @@ fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
     let blob_len = *str_off.last()? as usize;
     let str_blob = r.take(blob_len)?.to_vec();
 
+    if n_routes > r.buf.len() - r.pos {
+        return None;
+    }
     let mut row_total = Vec::with_capacity(n_routes);
     for _ in 0..n_routes {
         row_total.push(r.uvarint()?);
     }
 
-    let mut row_off = Vec::with_capacity(n_routes + 1);
-    for _ in 0..=n_routes {
+    if off_count > r.buf.len() - r.pos {
+        return None;
+    }
+    let mut row_off = Vec::with_capacity(off_count);
+    for _ in 0..off_count {
         row_off.push(u32::try_from(r.uvarint()?).ok()?);
     }
     if row_off.windows(2).any(|w| w[0] > w[1]) {
@@ -214,6 +212,9 @@ fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
     }
     let total_pairs = *row_off.last()? as usize;
 
+    if total_pairs.checked_mul(2)? > r.buf.len() - r.pos {
+        return None;
+    }
     let mut col_ids = Vec::with_capacity(total_pairs);
     let mut counts = Vec::with_capacity(total_pairs);
     for _ in 0..total_pairs {
@@ -242,17 +243,28 @@ fn fetch_matrix_bytes() -> Vec<u8> {
         Ok(Some(store)) => match store.lookup(MATRIX_KEY) {
             Ok(mut resp) => return resp.take_body_bytes(),
             Err(KVStoreError::ItemNotFound) => {
-                eprintln!("[scoring/dbg] [ERROR] Matrix item not found in KVStore under key '{}'", MATRIX_KEY);
+                eprintln!(
+                    "[scoring/dbg] [ERROR] Matrix item not found in KVStore under key '{}'",
+                    MATRIX_KEY
+                );
             }
             Err(e) => {
-                eprintln!("[scoring/dbg] [ERROR] KVStore lookup error for key '{}': {:?}", MATRIX_KEY, e);
+                eprintln!(
+                    "[scoring/dbg] [ERROR] KVStore lookup error for key '{}': {:?}",
+                    MATRIX_KEY, e
+                );
             }
         },
         Ok(None) => {
-            eprintln!("[scoring/dbg] [ERROR] KVStore matrix_store is None (unlinked or unavailable)");
+            eprintln!(
+                "[scoring/dbg] [ERROR] KVStore matrix_store is None (unlinked or unavailable)"
+            );
         }
         Err(e) => {
-            eprintln!("[scoring/dbg] [ERROR] Failed to open KVStore '{}': {:?}", MATRIX_STORE, e);
+            eprintln!(
+                "[scoring/dbg] [ERROR] Failed to open KVStore '{}': {:?}",
+                MATRIX_STORE, e
+            );
         }
     }
     Vec::new()
@@ -315,7 +327,12 @@ mod test_support {
             }
         }
         let sorted: Vec<Vec<u8>> = routes.into_keys().collect();
-        let rid = |s: &str| sorted.iter().position(|r| r.as_slice() == s.as_bytes()).unwrap() as u32;
+        let rid = |s: &str| {
+            sorted
+                .iter()
+                .position(|r| r.as_slice() == s.as_bytes())
+                .unwrap() as u32
+        };
         let n = sorted.len();
 
         let mut out = Vec::new();
@@ -392,9 +409,77 @@ impl TransitionMatrix {
 mod tests {
     use super::*;
 
+    const VARINT_TABLE: [(u64, &[u8]); 5] = [
+        (0, &[0x00]),
+        (127, &[0x7f]),
+        (128, &[0x80, 0x01]),
+        (
+            1 << 63,
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        ),
+        (
+            u64::MAX,
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+        ),
+    ];
+
+    /// `(bytes, lenient value, canonical value, bytes consumed)`.
+    type Malformed = (Vec<u8>, Option<u64>, Option<u64>, usize);
+
+    fn varint_malformed() -> Vec<Malformed> {
+        let mut eleven = vec![0x80; 10];
+        eleven.push(0x00);
+        let mut top = vec![0xff; 9];
+        top.push(0x7f);
+        vec![
+            (vec![], None, None, 0),
+            (vec![0x80], None, None, 1),
+            (vec![0xff, 0xff], None, None, 2),
+            (eleven, None, None, 10),
+            (vec![0x80, 0x00], Some(0), None, 2),
+            (vec![0xff, 0x00], Some(127), None, 2),
+            (top, Some(u64::MAX), None, 10),
+        ]
+    }
+
+    #[test]
+    fn varint_decodes_the_wire_table() {
+        for (value, bytes) in VARINT_TABLE {
+            let at;
+            assert_eq!(
+                {
+                    let mut r = Reader { buf: bytes, pos: 0 };
+                    let v = r.uvarint();
+                    at = r.pos;
+                    v
+                },
+                Some(value)
+            );
+            assert_eq!(at, bytes.len());
+        }
+        for (bytes, lenient, canonical, consumed) in varint_malformed() {
+            let at;
+            assert_eq!(
+                {
+                    let mut r = Reader {
+                        buf: &bytes,
+                        pos: 0,
+                    };
+                    let v = r.uvarint();
+                    at = r.pos;
+                    v
+                },
+                lenient,
+                "{bytes:?}"
+            );
+            assert_eq!(at, consumed, "{bytes:?}");
+            let _ = canonical;
+        }
+    }
+
     /// CROSS-LANGUAGE CONTRACT: byte-identical to `SMALL_MATRIX_FSM1_HEX` in
-    /// `tests/scoring/test_matrix.py::test_serialize_kv_byte_exact`. If the FSM1
-    /// wire format changes, both fixtures update together — or a build breaks.
+    /// `tests/scoring/test_scorer_and_matrix.py::test_serialize_kv_format_and_compaction`.
+    /// If the FSM1 wire format changes, both fixtures must update together.
     const CROSS_LANG_FIXTURE_HEX: &str = "46534d310103000000030000000b00746573742d66736d312d6100000000050000000a000000130000002f636172742f686f6d652f70726f6475637473001402000002030005020f0002";
 
     #[test]
@@ -412,12 +497,12 @@ mod tests {
 
         assert_eq!(m.row_total(home), 20);
         assert_eq!(m.row_total(products), 2);
-        assert_eq!(m.row_total(cart), 0); // /cart is curr-only
+        assert_eq!(m.row_total(cart), 0);
 
         assert_eq!(m.transition_count(home, products), 15);
         assert_eq!(m.transition_count(home, cart), 5);
         assert_eq!(m.transition_count(products, cart), 2);
-        assert_eq!(m.transition_count(home, home), 0); // pair never seen
+        assert_eq!(m.transition_count(home, home), 0);
         assert_eq!(m.route_id("/nope"), None);
         assert!(m.has_rows());
     }
@@ -432,7 +517,7 @@ mod tests {
         let home = m.route_id("/home").unwrap();
         let products = m.route_id("/products").unwrap();
         assert_eq!(m.vocab_size(), 10);
-        assert_eq!(m.row_total(home), 20); // sum of the row
+        assert_eq!(m.row_total(home), 20);
         assert_eq!(m.transition_count(home, products), 15);
 
         m.set_row_total("/home", 9999);
@@ -460,5 +545,82 @@ mod tests {
             // Any prefix-truncation parses to None or a value, never panics.
             let _ = parse_fsm1(&bytes[..cut]);
         }
+    }
+
+    #[test]
+    fn adversarial_header_counts_return_none_without_oom() {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ALLOC_CAP: Cell<usize> = const { Cell::new(usize::MAX) };
+        }
+
+        struct CappedAlloc;
+
+        // SAFETY: Delegates directly to `std::alloc::System` with unmodified `layout`/`ptr`
+        // arguments when within the thread-local test cap, or returns `null_mut()` per the
+        // `GlobalAlloc` contract when a single allocation exceeds the Wasm memory ceiling.
+        unsafe impl GlobalAlloc for CappedAlloc {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                if ALLOC_CAP.with(|cap| layout.size() > cap.get()) {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions (`layout.size() > 0`).
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                if ALLOC_CAP.with(|cap| layout.size() > cap.get()) {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions.
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                if ALLOC_CAP.with(|cap| new_size > cap.get()) {
+                    return std::ptr::null_mut();
+                }
+                // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions.
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions.
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static TEST_ALLOC: CappedAlloc = CappedAlloc;
+
+        struct CapGuard;
+        impl Drop for CapGuard {
+            fn drop(&mut self) {
+                ALLOC_CAP.with(|cap| cap.set(usize::MAX));
+            }
+        }
+        ALLOC_CAP.with(|cap| cap.set(64 * 1024 * 1024));
+        let _guard = CapGuard;
+
+        // n_routes = u32::MAX (overflows n_routes + 1 on 32-bit wasm32, 16 GiB alloc on 64-bit)
+        let n_routes_u32_max = b"FSM1\x01\x01\x00\x00\x00\xff\xff\xff\xff\x00\x00";
+        assert!(parse_fsm1(n_routes_u32_max).is_none());
+
+        // n_routes = 0x2000_0000 (> isize::MAX bytes on 32-bit wasm32, 2 GiB alloc on 64-bit)
+        let n_routes_half_gib = b"FSM1\x01\x01\x00\x00\x00\x00\x00\x00\x20\x00\x00";
+        assert!(parse_fsm1(n_routes_half_gib).is_none());
+
+        // n_routes = 1, str_off = [0, 0], row_total = [1], row_off = [0, u32::MAX]
+        // (total_pairs = u32::MAX -> 48 GiB col_ids + counts preallocation without bounds check)
+        let mut total_pairs_u32_max = Vec::new();
+        total_pairs_u32_max.extend_from_slice(b"FSM1\x01");
+        total_pairs_u32_max.extend_from_slice(&1u32.to_le_bytes()); // vocab_size = 1
+        total_pairs_u32_max.extend_from_slice(&1u32.to_le_bytes()); // n_routes = 1
+        total_pairs_u32_max.extend_from_slice(&0u16.to_le_bytes()); // ver_len = 0
+        total_pairs_u32_max.extend_from_slice(&0u32.to_le_bytes()); // str_off[0] = 0
+        total_pairs_u32_max.extend_from_slice(&0u32.to_le_bytes()); // str_off[1] = 0
+        total_pairs_u32_max.push(1);
+        total_pairs_u32_max.push(0); // row_off[0] = 0
+        total_pairs_u32_max.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // row_off[1] = u32::MAX
+        assert!(parse_fsm1(&total_pairs_u32_max).is_none());
     }
 }

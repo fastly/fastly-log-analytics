@@ -1,5 +1,3 @@
-"""Unit tests for cross-engine response shaping helpers in ``backend.repositories.utils.response_shaping``."""
-
 from __future__ import annotations
 
 import importlib
@@ -10,8 +8,6 @@ from typing import Any
 import pytest
 
 from backend.repositories.utils import response_shaping as rs
-
-# ── 1. ASN Label Enrichment ──────────────────────────────────────────────────
 
 
 def test_parse_asn_int_handles_valid_and_invalid_inputs() -> None:
@@ -26,7 +22,7 @@ def test_parse_asn_int_handles_valid_and_invalid_inputs() -> None:
 
 
 def test_resolve_and_format_asn_labels(monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend.core import duckdb as db_mod
+    from backend.core import fos_client as db_mod
 
     monkeypatch.setattr(
         db_mod,
@@ -51,7 +47,7 @@ def test_resolve_and_format_asn_labels(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_enrich_asn_rows_and_performance_asn_rows(monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend.core import duckdb as db_mod
+    from backend.core import fos_client as db_mod
 
     monkeypatch.setattr(
         db_mod,
@@ -107,7 +103,7 @@ def test_enrich_asn_rows_and_performance_asn_rows(monkeypatch: pytest.MonkeyPatc
 
 
 def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend.core import duckdb as db_mod
+    from backend.core import fos_client as db_mod
 
     monkeypatch.setattr(db_mod, "get_asn_names", lambda svc, asns: {15169: "Google LLC"})
     monkeypatch.setattr(db_mod, "_get_dma_map", lambda: {"807": "San Francisco-Oakland-San Jose"})
@@ -127,8 +123,8 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
         {"label": "Direct Connection", "value": 80.0},
         {"label": "Active Tunnel / Proxy", "value": 20.0},
     ]
-    assert payload["suspicious_isps"] == [{"isp": "Google LLC", "asn": 15169, "count": 4}]
-    assert payload["active_clients"][0]["asn_name"] == "Google LLC"
+    assert payload["suspicious_isps"] == [{"isp": "Google LLC (15169)", "asn": 15169, "count": 4}]
+    assert payload["active_clients"][0]["asn_name"] == "Google LLC (15169)"
     assert "asn" not in payload["active_clients"][0]
     assert payload["active_clients"][0]["ip"] != "203.0.113.42"
 
@@ -136,9 +132,6 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
     assert ctx["asn_names"] == {15169: "Google LLC"}
     assert ctx["dma_map"] == {"807": "San Francisco-Oakland-San Jose"}
     assert rs.build_insight_asn_context("svc-1", [(1,)], "error_spikes") == {}
-
-
-# ── 2. Time-Bucket Alignment & Zero-Filling ──────────────────────────────────
 
 
 def test_chart_interval_normalization_and_bucket_alignment() -> None:
@@ -178,19 +171,36 @@ def test_chart_interval_normalization_and_bucket_alignment() -> None:
     assert rs.select_insight_bucket_interval(900.0, clickhouse=True) == "INTERVAL 1 DAY"
 
 
-# ── 3. Latency & Percentile Normalization ────────────────────────────────────
-
-
 def test_latency_and_percentile_normalization() -> None:
     assert rs.opt_float("12.3456", 2) == 12.35
+    assert rs.opt_float(None) is None
+    assert rs.opt_float("not-a-number") is None
     assert rs.opt_float(float("nan"), reject_non_finite=True) is None
+    assert rs.opt_float(float("-inf"), reject_non_finite=True) is None
     assert rs.float_or_zero(None) == 0.0
     assert rs.float_or_zero(float("inf")) == 0.0
+    assert rs.float_or_zero(float("-inf"), 2) == 0.0
+    assert rs.float_or_zero(float("nan"), 2) == 0.0
+    assert rs.float_or_zero("3.456", 2) == 3.46
     assert rs.us_to_ms(12500, 2) == 12.5
+    assert rs.us_to_ms("2500", 1) == 2.5
+    assert rs.us_to_ms(float("nan")) is None
     assert rs.us_to_ms(None) is None
 
     pct = rs.shape_latency_percentiles(10.123, 8.0, 20.0, 35.0, p75=14.0, include_p75=True, ndigits=1)
     assert pct == {"avg": 10.1, "p50": 8.0, "p75": 14.0, "p95": 20.0, "p99": 35.0}
+    assert rs.shape_latency_percentiles(None, None, None, None, default_zero=True) == {
+        "avg": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+    }
+    assert rs.shape_latency_percentiles(
+        {"req_count": 42, "avg_ms": 1.234, "p50_ms": None, "p95_ms": 9.876, "p99_ms": float("nan")},
+        ndigits=2,
+    ) == {"requests": 42, "avg": 1.23, "p50": 0.0, "p95": 9.88, "p99": 0.0}
+    assert rs.compute_share_pct(1, 3, ndigits=2) == 33.33
+    assert rs.compute_share_pct(5, 0) == 0.0
 
     pop_res = rs.shape_pop_latency_rows(
         [("SJC", 100, 5.0, 10.0), ("IAD", 80, 6.0, 12.0), ("NRT", 20, 30.0, 50.0)],
@@ -205,18 +215,33 @@ def test_latency_and_percentile_normalization() -> None:
     assert wf == {
         "avg": {
             "edge_processing": 1.5,
-            "origin_wait": 0.0,
+            "origin_wait": None,
             "origin_download": 3.25,
             "client_download": 0.0,
         }
     }
+    assert rs.shape_waterfall_avg(None, None, None, None) == {"avg": None}
+    assert rs.shape_waterfall_avg(
+        {"edge_processing": None, "origin_wait": None, "origin_download": None, "client_download": None}
+    ) == {"avg": None}
+
+    summary = rs.compute_summary_from_dims(
+        [
+            ("JavaScript/CSS", "HIT-STALE-CLUSTER", "zstd", 1, 1, 6, 600),
+            ("JavaScript/CSS", "MISS-WAIT", "zstd", 1, 1, 2, 200),
+            ("JavaScript/CSS", "ERROR", "uncompressed", 0, 1, 4, 400),
+            ("JavaScript/CSS", "HIT-SYNTH", "uncompressed", 0, 1, 3, 300),
+            ("Images", "PASS", "uncompressed", 0, 0, 5, 500),
+        ]
+    )
+    by_type = {row["asset_type"]: row for row in summary["asset_type_breakdown"]}
+    assert by_type["JavaScript/CSS"]["cache_hit_ratio"] == pytest.approx(0.75)
+    assert by_type["JavaScript/CSS"]["compression_rate"] == pytest.approx(8 / 15)
+    assert by_type["Images"]["cache_hit_ratio"] == 0.0
 
     score = rs.compute_network_health_score(100_000_000, 10_000, 0.0, 5_000, 0.0)
     assert 90.0 <= score <= 100.0
     assert math.isclose(rs.haversine_km(37.7749, -122.4194, 37.7749, -122.4194), 0.0, abs_tol=1e-6)
-
-
-# ── 4. Empty-Response Scaffolding ────────────────────────────────────────────
 
 
 def test_empty_response_scaffolding_builders() -> None:
@@ -270,9 +295,7 @@ def test_empty_response_scaffolding_builders() -> None:
     assert query_env["explain_plan"] == "SCAN"
 
 
-# ── 5. Top-N Row Formatting & Domain Breakdown Shaping ───────────────────────
-
-
+@pytest.mark.no_postgres
 def test_top_n_and_breakdown_shaping() -> None:
     keyed = rs.shape_keyed_rows([("/index.html", 10)], ("url", "requests"))
     assert keyed == {"has_data": True, "rows": [{"url": "/index.html", "requests": 10}]}
@@ -316,24 +339,38 @@ def test_top_n_and_breakdown_shaping() -> None:
     assert point == {
         "bucket": "2026-07-01T00:00:00Z",
         "expected_hits": 72.0,
+        "expected_hits_defined": None,
         "real_hits": 60,
         "misses": 20,
         "total_requests": 100,
         "hit_rate": 0.75,
+        "hit_rate_defined": True,
     }
+    assert (
+        rs.shape_cache_collapse_timeline_point("b", 1, 0, 1, 0.0, baseline_hit_rate_defined=True)[
+            "expected_hits_defined"
+        ]
+        is True
+    )
+    assert (
+        rs.shape_cache_collapse_timeline_point("b", 1, 0, 1, 0.0, baseline_hit_rate_defined=False)[
+            "expected_hits_defined"
+        ]
+        is False
+    )
 
 
 @pytest.mark.parametrize(
     ("repo_mod_name", "hs_mod_name"),
     [
-        ("backend.repositories.origin", "backend.high_scale.origin"),
-        ("backend.repositories.performance", "backend.high_scale.performance"),
-        ("backend.repositories.cmcd", "backend.high_scale.cmcd"),
-        ("backend.repositories.network", "backend.high_scale.network"),
-        ("backend.repositories.security", "backend.high_scale.security"),
-        ("backend.repositories.sessions", "backend.high_scale.sessions"),
-        ("backend.repositories.dashboard", "backend.high_scale.dashboard"),
-        ("backend.repositories.insights.repository", "backend.high_scale.insights"),
+        ("backend.repositories.utils.response_shaping", "backend.high_scale.origin"),
+        ("backend.repositories.utils.filters", "backend.high_scale.performance"),
+        ("backend.repositories.utils.response_cache", "backend.high_scale.cmcd"),
+        ("backend.repositories.value", "backend.high_scale.network"),
+        ("backend.repositories.security.watchdog", "backend.high_scale.security"),
+        ("backend.repositories.assets", "backend.high_scale.sessions"),
+        ("backend.repositories.insights", "backend.high_scale.dashboard"),
+        ("backend.repositories.insights.shaping", "backend.high_scale.insights"),
         ("backend.repositories.query", "backend.high_scale.query"),
     ],
 )
@@ -342,3 +379,19 @@ def test_cross_engine_modules_import_cleanly(repo_mod_name: str, hs_mod_name: st
     hs_mod: Any = importlib.import_module(hs_mod_name)
     assert repo_mod is not None
     assert hs_mod is not None
+
+
+def test_scatter_rounds_two_decimals_and_normalizes_asn_handles() -> None:
+    from backend.core import fos_client as db_mod
+
+    row = rs.shape_perf_scatter_row(0.8919999999999999, 12.3456, "HIT", coerce_float=True)
+    assert row == {"origin": 0.89, "edge": 12.35, "cache": "HIT"}
+
+    assert db_mod.format_asn_label(43350, "NFORCE NForce Entertainment B.V., NL") == (
+        "NForce Entertainment B.V., NL (43350)"
+    )
+    assert db_mod.format_asn_label(6805, "TDDE-ASN1 Telefonica Germany GmbH & Co.OHG, DE") == (
+        "Telefonica Germany GmbH & Co.OHG, DE (6805)"
+    )
+    assert db_mod.format_asn_label(4181, "TDS TELECOM, US") == "TDS TELECOM, US (4181)"
+    assert db_mod.format_asn_label(29802, "HIVELOCITY, Inc., US") == "HIVELOCITY, Inc., US (29802)"

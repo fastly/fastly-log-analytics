@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict
 
@@ -20,12 +21,32 @@ from backend.core.metadata.pg_pool import (
 from backend.core.metadata.pg_pool import (
     get_con_readonly as open_readonly,
 )
-from backend.utils.date_utils import iso_z, iso_z_now, parse_iso_utc
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.date_utils import ensure_utc, iso_z, iso_z_now, parse_hour_key, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
+_USAGE_AGG_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
+CacheRegistry.register("metadata.fos_usage._USAGE_AGG_CACHE", _USAGE_AGG_CACHE)
 
-# ── Schema ────────────────────────────────────────────────────────────────────
+
+def _invalidate_usage_agg_cache(service_id: str) -> None:
+    for key in _USAGE_AGG_CACHE.keys():
+        if isinstance(key, tuple) and key and key[0] == service_id:
+            _USAGE_AGG_CACHE.pop(key, None)
+
+
+def _is_hour_start(ts: str, hour_prefix: str) -> bool:
+    if not hour_prefix or len(hour_prefix) != 13:
+        return False
+    return ts in (
+        f"{hour_prefix}:00:00Z",
+        f"{hour_prefix}:00:00.000Z",
+        f"{hour_prefix}:00:00.000000Z",
+        f"{hour_prefix}:00:00+00:00",
+    )
+
+
 # SQLite-dialect table / index / trigger definitions; ``pg_schema`` rewrites them to
 # Postgres DDL (see the module docstring).
 
@@ -49,6 +70,7 @@ _SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_usage_reconcile ON usage_log(service_id, operation_class, timestamp, function_name, count)",
     "CREATE INDEX IF NOT EXISTS idx_usage_process_context_ts ON usage_log(process_context, timestamp)",
     "CREATE INDEX IF NOT EXISTS idx_usage_service_ts ON usage_log(service_id, timestamp, operation_class, count, bytes)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_service_ts_agg ON usage_log(service_id, timestamp, operation_class, operation_type, count, bytes)",
     """CREATE TABLE IF NOT EXISTS usage_log_hourly_summary (
         service_id TEXT NOT NULL,
         hour TEXT NOT NULL,
@@ -81,7 +103,7 @@ _SCHEMA = [
     )""",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_sections_page ON telemetry_sections (page_load_id)",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_sections_ts ON telemetry_sections (timestamp)",
-    # Bytes the Standard-mode cloud copy deleted from FOS (compaction, retention). FOS bills a deleted object for 30
+    # Bytes the cloud copy deleted from FOS (compaction, retention). FOS bills a deleted object for 30
     # days, so the Usage page needs them; rows older than the billing window are pruned on insert.
     """CREATE TABLE IF NOT EXISTS cloud_copy_deletions (
         service_id TEXT NOT NULL,
@@ -94,11 +116,7 @@ _SCHEMA = [
 
 
 def _ul(service_id: str) -> pg_connection.PgConnectionWrapper:
-    """Thread-local RW connection to the per-service usage_log database."""
     return get_con(service_id)
-
-
-# ── sources ───────────────────────────────────────────────────────────────────
 
 
 def register_source(service_id: str, name: str, config_json: str, table_name: str) -> None:
@@ -111,9 +129,6 @@ def register_source(service_id: str, name: str, config_json: str, table_name: st
     con.commit()
 
 
-# ── usage_log ─────────────────────────────────────────────────────────────────
-
-
 def _upsert_hourly_summary(
     con: pg_connection.PgConnectionWrapper,
     summary_map: dict[tuple[str, str, str, str], list[int]],
@@ -121,8 +136,9 @@ def _upsert_hourly_summary(
 ) -> None:
     if not summary_map:
         return
+    # Every writer locks the shared rows in key order, so concurrent flushes queue instead of deadlocking.
     summary_rows = [
-        (sid, hr, oc, ot, counts[0], counts[1], now_iso) for (sid, hr, oc, ot), counts in summary_map.items()
+        (sid, hr, oc, ot, counts[0], counts[1], now_iso) for (sid, hr, oc, ot), counts in sorted(summary_map.items())
     ]
     con.executemany(
         "INSERT INTO usage_log_hourly_summary "
@@ -148,38 +164,26 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         details = c.get("details") or ""
         svc = c.get("service", "FOS")
 
-        # FOS classification:
-        #   Class A: PUT/POST/COPY/LIST family (mutating writes, multi-object delete via POST ?delete).
-        #     Canonical S3 op names land here; so do raw HTTP verbs PUT/POST/COPY,
-        #     which is what the telemetry proxy emits via request.method.
-        #   Class B: GET/HEAD/single-object DELETE (the default).
-        # Note: single-object DELETE (`DELETE /key`) is Class B in Fastly billing;
-        # the DeleteObjects batch endpoint arrives as POST and is therefore A.
-        op_class = "B"
+        # Fastly Object Storage S3 API billing classification:
+        # https://www.fastly.com/documentation/guides/platform/object-storage/working-with-object-storage/#using-the-s3-compatible-api
+        #   Class B: GetObject and HeadObject ONLY (raw HTTP GET/HEAD).
+        #   Class A: all other FOS operations, including PutObject, CopyObject,
+        #     DeleteObject, DeleteObjects, ListObjectsV1/V2, multipart, and bucket ops.
         normalized_op = op_type.replace("_", "")
-        if svc == "FOS" and (
-            normalized_op
-            in (
-                "PUTOBJECT",
-                "POSTOBJECT",
-                "COPYOBJECT",
-                "LISTOBJECTSV2",
-                "DELETEOBJECTS",
-                "PUT",
-                "POST",
-                "COPY",
-            )
-        ):
-            op_class = "A"
-        elif svc == "CDN":
+        if svc == "CDN":
             op_class = "CDN"
+        elif svc == "FOS":
+            op_class = (
+                "B" if normalized_op in ("GET", "HEAD", "GETOBJECT", "HEADOBJECT") and "Class A" not in details else "A"
+            )
         elif "Class A" in details:
             op_class = "A"
+        else:
+            op_class = "B"
 
-        # Apply shield egress multiplier for CDN operations
         op_bytes = c.get("bytes")
         if op_class == "CDN" and op_bytes is not None:
-            # X-Cache values are stored at the beginning of details: "HIT, MISS · duckdb httpfs"
+            # X-Cache values are stored at the beginning of details: "HIT, MISS · boto3"
             # Fastly X-Cache order is: Shield POP first, Edge POP second.
             # If there's a comma (multiple POPs) AND the Edge POP (the last value)
             # is MISS or PASS, the Edge fetched the payload from the Shield.
@@ -215,13 +219,19 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
     try:
         tx_ctx = con.transaction() if hasattr(con, "transaction") else con
         with tx_ctx:
-            con.executemany(
-                "INSERT INTO usage_log "
-                "(timestamp, service_id, operation_class, operation_type, url, status, "
-                " duration_ms, function_name, process_context, bytes) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                rows,
-            )
+            chunk_size = 90
+            row_placeholders = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i : i + chunk_size]
+                placeholders = ", ".join([row_placeholders] * len(chunk))
+                flat_params = tuple(val for row in chunk for val in row)
+                con.execute(
+                    "INSERT INTO usage_log "
+                    "(timestamp, service_id, operation_class, operation_type, url, status, "
+                    " duration_ms, function_name, process_context, bytes) "
+                    f"VALUES {placeholders}",
+                    flat_params,
+                )
             _upsert_hourly_summary(con, summary_map, now)
         con.commit()
     except Exception as e:
@@ -317,7 +327,7 @@ def reconcile_fastly_stats(
     hourly_records: list[dict],
 ) -> int:
     """Upsert per-hour reconciliation rows to align local usage_log with Fastly's
-    authoritative /stats/aggregate counts.
+    authoritative account-level Platform Metrics counts.
 
     Each record in ``hourly_records`` is a dict with::
 
@@ -342,7 +352,6 @@ def reconcile_fastly_stats(
         return 0
     con = _ul(service_id)
 
-    # Normalise the incoming records into {hour_start_iso: {"A": int, "B": int}}.
     by_hour: dict[str, dict[str, int]] = {}
     earliest: datetime | None = None
     latest: datetime | None = None
@@ -369,12 +378,6 @@ def reconcile_fastly_stats(
     window_start = iso_z(earliest)
     window_end = iso_z(latest + timedelta(hours=1))
 
-    # Single scan covering both classes — substr() truncates the ISO
-    # timestamp to its hour prefix; SQLite groups by string equality,
-    # which works because we write all rows in the same "%Y-%m-%dT%H:%M:%SZ"
-    # format. The supporting index is idx_usage_reconcile (service_id,
-    # operation_class, timestamp, function_name, count), which functions as a
-    # fully covering index for sub-millisecond query evaluation.
     local_sums: dict[tuple[str, str], int] = {}
     for r in con.execute(
         """
@@ -389,7 +392,6 @@ def reconcile_fastly_stats(
     ):
         local_sums[(r[0], r[1])] = int(r[2] or 0)
 
-    # Find previous reconciliation rows before deleting to adjust the hourly summary
     cur = con.execute(
         """
         SELECT substring(timestamp, 1, 13) AS hour, operation_class, operation_type,
@@ -459,7 +461,7 @@ def reconcile_fastly_stats(
                             service_id,
                             op_class,
                             f"RECONCILE_{op_class}",
-                            f"fastly://stats/aggregate/{hour_start}",
+                            f"fastly://metrics/v2/platform/aggregate/hourly/{hour_start}",
                             "OK",
                             0.0,
                             "fastly.reconciliation",
@@ -507,6 +509,7 @@ def purge_usage_log(service_id: str, retention_days: int) -> None:
     con.execute("DELETE FROM telemetry_queries WHERE timestamp < ?", (cutoff,))
     con.execute("DELETE FROM telemetry_sections WHERE timestamp < ?", (cutoff,))
     con.commit()
+    _invalidate_usage_agg_cache(service_id)
 
 
 _FOS_MIN_BILLING_DAYS = 30
@@ -540,12 +543,59 @@ def cloud_copy_deleted_bytes_in_billing_window(service_id: str) -> int:
     return int(row[0]) if row and row[0] is not None else 0
 
 
+def cloud_copy_deletion_records_in_window(
+    service_id: str,
+    start: datetime,
+    end: datetime,
+    minimum_days: int = _FOS_MIN_BILLING_DAYS,
+) -> list[dict[str, Any]]:
+    """Return conservative minimum-billing intervals for local cloud-copy deletions overlapping [start, end)."""
+    start_utc = ensure_utc(start)
+    end_utc = ensure_utc(end)
+    min_days = max(0, int(minimum_days))
+    min_window_ms = min_days * 86_400_000
+    cutoff = iso_z(start_utc - timedelta(days=min_days))
+    upper = iso_z(end_utc)
+    con = _ul(service_id)
+    rows = con.execute(
+        "SELECT deleted_at, bytes, objects FROM cloud_copy_deletions "
+        "WHERE service_id = ? AND deleted_at >= ? AND deleted_at < ? ORDER BY deleted_at",
+        (service_id, cutoff, upper),
+    ).fetchall()
+    intervals: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        deleted_at_str = row[0]
+        deleted_bytes = int(row[1] or 0)
+        if deleted_bytes <= 0:
+            continue
+        dt = parse_iso_utc(str(deleted_at_str))
+        if dt is None:
+            continue
+        deleted_ms = int(dt.timestamp() * 1000)
+        intervals.append(
+            {
+                "id": f"high-scale:cloud-copy:{deleted_at_str}:{idx}",
+                "dataset": "cloud_copy",
+                "kind": "minimum_billed",
+                "bytes": deleted_bytes,
+                "created_at": None,
+                "deleted_at": deleted_ms,
+                "billed_from": deleted_ms,
+                "billed_until": deleted_ms + min_window_ms,
+                "complete": False,
+                "provenance": "high-scale:cloud_copy_deletions",
+            }
+        )
+    return intervals
+
+
 def clear_usage_log(service_id: str) -> None:
     con = _ul(service_id)
     con.execute("DELETE FROM usage_log WHERE service_id = ?", (service_id,))
     con.execute("DELETE FROM usage_log_hourly_summary WHERE service_id = ?", (service_id,))
     con.execute("DELETE FROM cloud_copy_deletions WHERE service_id = ?", (service_id,))
     con.commit()
+    _invalidate_usage_agg_cache(service_id)
 
 
 def _usage_class_predicate(usage_type: str) -> tuple[str, list]:
@@ -583,9 +633,15 @@ def _query_usage_log_aggregate_rollup(
 
     The rollup PK lookup is sub-millisecond; the boundary raw scans cover at
     most 2 hours of data (~80 k rows in a busy service) and ride the
-    idx_usage_service_ts index. Combined cost is typically ~1-2 ms vs the
-    600 ms full-window GROUP BY this replaces.
+    idx_usage_service_ts_agg covering index.
     """
+    use_cache = "PYTEST_CURRENT_TEST" not in os.environ
+    cache_key = (service_id, start, end, usage_type)
+    if use_cache:
+        cached = _USAGE_AGG_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
     # Hour bucket prefix is "YYYY-MM-DDTHH" (13 chars). Timestamps in
     # usage_log are stored as ISO strings, so prefix comparison is correct.
     start_hour = (start or "")[:13]
@@ -608,20 +664,30 @@ def _query_usage_log_aggregate_rollup(
             """,
             [service_id, start, end] + class_params,
         ).fetchall()
-        return rows
+        result = [
+            {
+                "operation_class": r["operation_class"],
+                "operation_type": r["operation_type"],
+                "c": r["c"],
+                "b": r["b"],
+            }
+            for r in rows
+        ]
+        if use_cache:
+            _USAGE_AGG_CACHE[cache_key] = result
+        return result
 
     # Boundary range comparisons keyed on timestamp directly (not
-    # `substr(timestamp, 1, 13)`) so SQLite can ride idx_usage_service_ts
-    # as a pure range scan — substr() forces per-row evaluation, ~5x slower
-    # on the end-of-day boundary (18k rows: 90ms with substr vs ~15ms with
-    # pure range). The hour boundary is the start of the FOLLOWING hour, so
-    # we strip any " " or "T" between date/time and use the ISO Z form to
-    # match what writers store.
+    # `substr(timestamp, 1, 13)`) so Postgres can ride
+    # idx_usage_service_ts_agg as an index-only range scan.
     def _next_hour_start(hour_prefix: str) -> str:
         # "2026-06-04T23" → "2026-06-05T00:00:00.000Z"
-        try:
-            dt = datetime.strptime(hour_prefix, "%Y-%m-%dT%H").replace(tzinfo=UTC)
-        except ValueError:
+        dt = (
+            parse_hour_key(f"{hour_prefix[:10]}-{hour_prefix[11:]}")
+            if len(hour_prefix) == 13 and hour_prefix[10] == "T"
+            else None
+        )
+        if dt is None:
             return hour_prefix + ":59:59.999Z"
         nxt = dt + timedelta(hours=1)
         return nxt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -631,41 +697,275 @@ def _query_usage_log_aggregate_rollup(
 
     start_hour_end = _next_hour_start(start_hour)
     end_hour_start = _hour_start(end_hour)
-
-    # Three-part UNION ALL: interior hours from rollup, boundary hours from
-    # raw usage_log. SUM(SUM(...)) collapses the two sources into a single
-    # (op_class, op_type) tuple per group.
     rollup_class_filter = class_filter  # same syntax works against the rollup
-    rows = con.execute(
-        f"""
-        SELECT operation_class, operation_type,
-               SUM(c) AS c, SUM(b) AS b
-        FROM (
-            SELECT operation_class, operation_type, count AS c, bytes AS b
-            FROM usage_log_hourly_summary
-            WHERE service_id = ? AND hour > ? AND hour < ? {rollup_class_filter}
-            UNION ALL
-            SELECT operation_class, operation_type, count AS c, COALESCE(bytes, 0) AS b
-            FROM usage_log
-            WHERE service_id = ? AND timestamp >= ? AND timestamp < ? {class_filter}
-            UNION ALL
-            SELECT operation_class, operation_type, count AS c, COALESCE(bytes, 0) AS b
-            FROM usage_log
-            WHERE service_id = ? AND timestamp >= ? AND timestamp <= ? {class_filter}
-        ) AS combined
-        GROUP BY operation_class, operation_type
-        """,
-        # Interior rollup params
-        [service_id, start_hour, end_hour]
-        + class_params
-        # Start-boundary raw params: [start, next_hour_after_start_hour)
-        + [service_id, start, start_hour_end]
-        + class_params
-        # End-boundary raw params: [start_of_end_hour, end]
-        + [service_id, end_hour_start, end]
-        + class_params,
-    ).fetchall()
-    return rows
+
+    if _is_hour_start(start, start_hour):
+        rows = con.execute(
+            f"""
+            SELECT operation_class, operation_type,
+                   SUM(c) AS c, SUM(b) AS b
+            FROM (
+                SELECT operation_class, operation_type, count AS c, bytes AS b
+                FROM usage_log_hourly_summary
+                WHERE service_id = ? AND hour >= ? AND hour < ? {rollup_class_filter}
+                UNION ALL
+                SELECT operation_class, operation_type, count AS c, COALESCE(bytes, 0) AS b
+                FROM usage_log
+                WHERE service_id = ? AND timestamp >= ? AND timestamp <= ? {class_filter}
+            ) AS combined
+            GROUP BY operation_class, operation_type
+            """,
+            [service_id, start_hour, end_hour] + class_params + [service_id, end_hour_start, end] + class_params,
+        ).fetchall()
+    else:
+        # Three-part UNION ALL: interior hours from rollup, boundary hours from
+        # raw usage_log. SUM(SUM(...)) collapses the two sources into a single
+        # (op_class, op_type) tuple per group.
+        rows = con.execute(
+            f"""
+            SELECT operation_class, operation_type,
+                   SUM(c) AS c, SUM(b) AS b
+            FROM (
+                SELECT operation_class, operation_type, count AS c, bytes AS b
+                FROM usage_log_hourly_summary
+                WHERE service_id = ? AND hour > ? AND hour < ? {rollup_class_filter}
+                UNION ALL
+                SELECT operation_class, operation_type, count AS c, COALESCE(bytes, 0) AS b
+                FROM usage_log
+                WHERE service_id = ? AND timestamp >= ? AND timestamp < ? {class_filter}
+                UNION ALL
+                SELECT operation_class, operation_type, count AS c, COALESCE(bytes, 0) AS b
+                FROM usage_log
+                WHERE service_id = ? AND timestamp >= ? AND timestamp <= ? {class_filter}
+            ) AS combined
+            GROUP BY operation_class, operation_type
+            """,
+            [service_id, start_hour, end_hour]
+            + class_params
+            + [service_id, start, start_hour_end]
+            + class_params
+            + [service_id, end_hour_start, end]
+            + class_params,
+        ).fetchall()
+    result = [
+        {
+            "operation_class": r["operation_class"],
+            "operation_type": r["operation_type"],
+            "c": r["c"],
+            "b": r["b"],
+        }
+        for r in rows
+    ]
+    if use_cache:
+        _USAGE_AGG_CACHE[cache_key] = result
+    return result
+
+
+def get_usage_operation_buckets(
+    service_id: str,
+    start: str,
+    end: str,
+    by: Literal["hour", "day"],
+) -> dict[str, Any]:
+    """Aggregate Class A/B FOS operation counts into UTC hour or day buckets from the local usage ledger.
+
+    Uses ``usage_log_hourly_summary`` for fully contained interior hours and raw ``usage_log``
+    for the start and end boundary hours, falling back to ``usage_log_hourly_summary`` when
+    boundary hours fall before raw ``usage_log`` retention.
+    """
+    if by not in ("hour", "day"):
+        raise ValueError(f"unsupported bucket granularity: {by}")
+
+    start_bound = start[:-1] + ".000Z" if start.endswith("Z") and "." not in start else start
+    end_bound = end[:-1] + ".000Z" if end.endswith("Z") and "." not in end else end
+    start_hour = (start_bound or "")[:13]
+    end_hour = (end or "")[:13]
+    bucket_len = 13 if by == "hour" else 10
+    raw_exclude = "AND substr(COALESCE(operation_type, ''), 1, 10) <> 'RECONCILE_'"
+    summary_exclude = "AND substr(operation_type, 1, 10) <> 'RECONCILE_'"
+
+    def _next_hour_start(hour_prefix: str) -> str:
+        dt = (
+            parse_hour_key(f"{hour_prefix[:10]}-{hour_prefix[11:]}")
+            if len(hour_prefix) == 13 and hour_prefix[10] == "T"
+            else None
+        )
+        if dt is None:
+            return hour_prefix + ":59:59.999Z"
+        return (dt + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def _hour_start(hour_prefix: str) -> str:
+        return hour_prefix + ":00:00.000Z"
+
+    fallback_rows: list[Any] = []
+    con = open_readonly(service_id)
+    try:
+        if start_hour == end_hour:
+            rows = con.execute(
+                f"""
+                SELECT substr(timestamp, 1, {bucket_len}) AS bucket,
+                       operation_class,
+                       SUM(count) AS c
+                FROM usage_log
+                WHERE service_id = ? AND timestamp >= ? AND timestamp <= ?
+                  AND operation_class IN ('A', 'B') {raw_exclude}
+                GROUP BY bucket, operation_class
+                ORDER BY bucket
+                """,
+                [service_id, start_bound, end],
+            ).fetchall()
+            candidate_hours = [start_hour] if start_hour else []
+        elif _is_hour_start(start_bound, start_hour):
+            end_hour_start = _hour_start(end_hour)
+            rows = con.execute(
+                f"""
+                SELECT bucket, operation_class, SUM(c) AS c
+                FROM (
+                    SELECT substr(hour, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           count AS c
+                    FROM usage_log_hourly_summary
+                    WHERE service_id = ? AND hour >= ? AND hour < ?
+                      AND operation_class IN ('A', 'B') {summary_exclude}
+                    UNION ALL
+                    SELECT substr(timestamp, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           count AS c
+                    FROM usage_log
+                    WHERE service_id = ? AND timestamp >= ? AND timestamp <= ?
+                      AND operation_class IN ('A', 'B') {raw_exclude}
+                ) AS combined
+                GROUP BY bucket, operation_class
+                ORDER BY bucket
+                """,
+                [
+                    service_id,
+                    start_hour,
+                    end_hour,
+                    service_id,
+                    end_hour_start,
+                    end,
+                ],
+            ).fetchall()
+            candidate_hours = [end_hour] if end_hour and not _is_hour_start(end_bound, end_hour) else []
+        else:
+            start_hour_end = _next_hour_start(start_hour)
+            end_hour_start = _hour_start(end_hour)
+            rows = con.execute(
+                f"""
+                SELECT bucket, operation_class, SUM(c) AS c
+                FROM (
+                    SELECT substr(hour, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           count AS c
+                    FROM usage_log_hourly_summary
+                    WHERE service_id = ? AND hour > ? AND hour < ?
+                      AND operation_class IN ('A', 'B') {summary_exclude}
+                    UNION ALL
+                    SELECT substr(timestamp, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           count AS c
+                    FROM usage_log
+                    WHERE service_id = ? AND timestamp >= ? AND timestamp < ?
+                      AND operation_class IN ('A', 'B') {raw_exclude}
+                    UNION ALL
+                    SELECT substr(timestamp, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           count AS c
+                    FROM usage_log
+                    WHERE service_id = ? AND timestamp >= ? AND timestamp <= ?
+                      AND operation_class IN ('A', 'B') {raw_exclude}
+                ) AS combined
+                GROUP BY bucket, operation_class
+                ORDER BY bucket
+                """,
+                [
+                    service_id,
+                    start_hour,
+                    end_hour,
+                    service_id,
+                    start_bound,
+                    start_hour_end,
+                    service_id,
+                    end_hour_start,
+                    end,
+                ],
+            ).fetchall()
+            candidate_hours = [
+                h for h in (start_hour, end_hour if not _is_hour_start(end_bound, end_hour) else "") if h
+            ]
+
+        if candidate_hours:
+            unique_candidates = list(dict.fromkeys(candidate_hours))
+            max_candidate_end = max(_next_hour_start(h) for h in unique_candidates)
+            min_rows = con.execute(
+                f"""
+                SELECT timestamp
+                FROM usage_log
+                WHERE service_id = ? AND timestamp < ?
+                  AND operation_class IN ('A', 'B') {raw_exclude}
+                ORDER BY timestamp ASC
+                LIMIT 1
+                """,
+                [service_id, max_candidate_end],
+            ).fetchall()
+            min_ts = min_rows[0][0] if min_rows and min_rows[0] and min_rows[0][0] is not None else None
+            fallback_hours = [h for h in unique_candidates if min_ts is None or _next_hour_start(h) <= str(min_ts)]
+            if fallback_hours:
+                hour_preds = " OR ".join("hour = ?" for _ in fallback_hours)
+                fallback_rows = con.execute(
+                    f"""
+                    SELECT substr(hour, 1, {bucket_len}) AS bucket,
+                           operation_class,
+                           SUM(count) AS c
+                    FROM usage_log_hourly_summary
+                    WHERE service_id = ? AND ({hour_preds})
+                      AND operation_class IN ('A', 'B') {summary_exclude}
+                    GROUP BY bucket, operation_class
+                    ORDER BY bucket
+                    """,
+                    [service_id, *fallback_hours],
+                ).fetchall()
+    finally:
+        try:
+            con.close()
+        except Exception:
+            logger.debug("usage_log: failed to close readonly connection", exc_info=True)
+
+    agg: dict[str, dict[str, int]] = {}
+    for bucket_raw, op_class, count_val in [*rows, *fallback_rows]:
+        bucket_str = str(bucket_raw)
+        label = f"{bucket_str}:00" if by == "hour" else bucket_str
+        entry = agg.setdefault(label, {"class_a": 0, "class_b": 0})
+        cnt = int(count_val or 0)
+        if op_class == "A":
+            entry["class_a"] += cnt
+        elif op_class == "B":
+            entry["class_b"] += cnt
+
+    start_dt = parse_iso_utc(start)
+    end_dt = parse_iso_utc(end)
+    if start_dt is not None and end_dt is not None and start_dt <= end_dt:
+        if by == "hour":
+            cur = start_dt.replace(minute=0, second=0, microsecond=0)
+            end_bucket = end_dt.replace(minute=0, second=0, microsecond=0)
+            step = timedelta(hours=1)
+            fmt = "%Y-%m-%dT%H:00"
+        else:
+            cur = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            end_bucket = end_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+            step = timedelta(days=1)
+            fmt = "%Y-%m-%d"
+        while cur <= end_bucket:
+            agg.setdefault(cur.strftime(fmt), {"class_a": 0, "class_b": 0})
+            cur += step
+
+    points = [{"date": d, **v} for d, v in sorted(agg.items())]
+    return {
+        "data": points,
+        "total_class_a": sum(v["class_a"] for v in agg.values()),
+        "total_class_b": sum(v["class_b"] for v in agg.values()),
+    }
 
 
 def _build_usage_log_where(
@@ -708,14 +1008,11 @@ def get_usage_logs(
     """Paginated usage log query with aggregates. Used by the Usage Log page."""
     where, params = _build_usage_log_where(service_id, start, end, usage_type, process_context, operation_type)
 
-    # Open a short-lived RO connection so a slow paginated SELECT can't
-    # queue behind the cron writer's WAL commit.
     rollup_eligible = not process_context and not operation_type
 
     try:
         con = open_readonly(service_id)
     except Exception:
-        # File doesn't exist yet (first run before any log_usage_calls).
         return (
             [],
             0,
@@ -843,7 +1140,6 @@ def iter_usage_logs_chunks(
     try:
         con = open_readonly(service_id)
     except Exception:
-        # File doesn't exist (first run before any log_usage_calls).
         return
 
     try:
@@ -871,7 +1167,6 @@ def iter_usage_logs_chunks(
             last_ts = chunk[-1]["timestamp"]
             last_id = chunk[-1]["id"]
             if len(chunk) < limit:
-                # Short chunk == no more rows in the window.
                 return
     finally:
         try:
@@ -880,24 +1175,10 @@ def iter_usage_logs_chunks(
             logger.debug("iter_usage_logs_chunks: con.close failed (ignored)", exc_info=True)
 
 
-# ── Metadata retention / cleanup constants ────────────────────────────────────
-# usage_log and ingested_files are append-only and unbounded by default.
-# On a long-running deploy they grow without limit (witnessed: 5.7 GB
-# metadata.db with 8.25M usage_log rows + 2.35M ingested_files rows). The
-# UI doesn't need that history beyond a short window — Usage & Cost pages
-# query a configurable window; Data Management shows recent files; cron_runs
-# is a short audit trail. Trim by age; keep VACUUM gated to actual deletions
-# because a no-op VACUUM still rewrites the whole file.
-
 # Per-table retention windows (days). Override via cfg["metadata_retention"]
-# per service. 0 (or negative) disables cleanup for that table / artefact.
-#
-# rollups_days is not a SQLite table but a per-hour parquet tree under
-# ``<cache>/rollups/hour/field=X/hour=Y/``. The cleanup helper deletes
-# hour-dirs older than this window. Default 90d gives broad dashboard
-# query coverage while bounding disk; set to 0 to keep all history.
+# per service. 0 (or negative) disables cleanup for that table.
 DEFAULT_METADATA_RETENTION = {
-    "usage_log_days": 1,
+    "usage_log_days": 2,
     "ingested_files_days": 1,
     "cron_runs_days": 7,
     "rollups_days": 90,
@@ -1030,48 +1311,3 @@ def log_telemetry_section(
         service_id,
         (iso_z_now(), page_load_id, request_id, section_name, duration_ms),
     )
-
-
-def get_page_telemetry(service_id: str, page_load_id: str) -> dict:
-    flush_telemetry_buffer(only_service=service_id)
-    con = _ul(service_id)
-
-    # 1. Fetch queries
-    cur = con.execute(
-        "SELECT engine, sql_query, duration_ms FROM telemetry_queries WHERE page_load_id = ? ORDER BY timestamp ASC",
-        (page_load_id,),
-    )
-    queries = [dict(r) for r in cur.fetchall()]
-
-    # 2. Fetch sections
-    cur = con.execute(
-        "SELECT section_name, duration_ms FROM telemetry_sections WHERE page_load_id = ? ORDER BY timestamp ASC",
-        (page_load_id,),
-    )
-    sections = [dict(r) for r in cur.fetchall()]
-
-    # 3. Fetch proxy FOS/CDN network calls (mapped from usage_log process_context containing '#page_load_id')
-    cur = con.execute(
-        "SELECT operation_type, url, status, duration_ms, function_name, bytes, operation_class "
-        "FROM usage_log "
-        "WHERE process_context LIKE ? ORDER BY timestamp ASC",
-        (f"%#{page_load_id}",),
-    )
-    calls = [
-        {
-            "service": "CDN" if r["operation_class"] == "CDN" else "FOS",
-            "method": r["operation_type"],
-            "path": r["url"],
-            "status": r["status"],
-            "time_ms": r["duration_ms"],
-            "caller": r["function_name"],
-            "bytes": r["bytes"],
-        }
-        for r in cur.fetchall()
-    ]
-
-    return {
-        "queries": queries,
-        "sections": sections,
-        "calls": calls,
-    }

@@ -5,6 +5,7 @@ import dynamic from 'next/dynamic'
 import { useTheme } from 'next-themes'
 import type { Map as MapLibreMap } from 'maplibre-gl'
 
+import { findScrollContainer } from '@/components/AnalyticsCard'
 import { keyByOccurrence } from '@/lib/utils'
 import type {
   PlotlyConfig,
@@ -14,8 +15,6 @@ import type {
   PlotlyRelayoutEvent,
   PlotlyTrace,
 } from '@/types/api'
-
-// ─── tracesToTable ──────────────────────────────────────────────────────────
 
 export interface TableShape {
   /** Optional caption text. Falls back to "Chart data". */
@@ -34,10 +33,8 @@ export interface TableShape {
   truncatedFrom?: number
 }
 
-// Backstop cap on the screen-reader companion table. A flat table beyond
-// this many rows is effectively unnavigable by assistive tech and just
-// bloats the (hidden) DOM; ordinary time-series charts sit far below it.
-// Dense 2-D traces (heatmaps) are skipped entirely before this applies.
+// Backstop row cap on the screen-reader companion table (applied to line/bar/scatter,
+// pie, and supported 2-D heatmaps up to 60 x-columns; wider heatmaps and 3-D traces return empty).
 const MAX_A11Y_ROWS = 500
 
 function capRows(rows: (string | number)[][]): {
@@ -51,19 +48,13 @@ function capRows(rows: (string | number)[][]): {
 }
 
 /**
- * Convert Plotly traces to a flat table.
+ * Convert Plotly traces to a flat table for screen-reader navigation.
  *
  * Supported shapes:
- *   - line / bar / scatter: each trace has `{x, y, name?}`. Output is
- *     a wide table — first column is the shared x value, one column
- *     per trace named after `trace.name`.
- *   - pie / donut: single trace has `{labels, values}`. Output is
- *     two columns: label + value.
- *   - heatmap / surface / 3d: not supported — returns empty.
- *
- * If multiple traces are line/bar/scatter but have DIFFERENT x arrays
- * (e.g., x-ranges don't line up), we union the x values and put nulls
- * where a trace didn't have a point.
+ *   - line / bar / scatter: `{x, y, name?}` traces unioned by x value.
+ *   - pie / donut: single trace `{labels, values}` -> label + value columns.
+ *   - 2-D heatmap: single trace `{x, y, z}` with <= 60 x-columns (row-capped).
+ *   - wide heatmaps (> 60 x-columns) / surface / 3-D: returns empty.
  */
 export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): TableShape {
   if (!Array.isArray(data) || data.length === 0) {
@@ -72,7 +63,46 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
 
   const traces = data as PlotlyTrace[]
 
-  // ── Heatmap / surface / contour / any z-matrix trace ───────────
+  if (
+    traces.length === 1 &&
+    traces[0].type === 'heatmap' &&
+    Array.isArray(traces[0].x) &&
+    Array.isArray(traces[0].y) &&
+    Array.isArray(traces[0].z)
+  ) {
+    const xCols = (traces[0].x as Array<string | number>).slice(0, 60)
+    const yLabels = traces[0].y as Array<string | number>
+    const zMatrix = traces[0].z as Array<Array<string | number | null | undefined>>
+    const rows: (string | number)[][] = []
+    let hasValue = false
+    const n = Math.min(yLabels.length, zMatrix.length)
+    for (let r = 0; r < n; r++) {
+      const zRow = Array.isArray(zMatrix[r]) ? zMatrix[r] : []
+      const cells: (string | number)[] = [yLabels[r]]
+      for (let c = 0; c < xCols.length; c++) {
+        const v = zRow[c]
+        if (v !== null && v !== undefined && v !== '') {
+          hasValue = true
+          cells.push(v)
+        } else {
+          cells.push('')
+        }
+      }
+      rows.push(cells)
+    }
+    if (!hasValue || xCols.length === 0) {
+      return { title: fallbackTitle, columns: [], rows: [], empty: true }
+    }
+    const capped = capRows(rows)
+    return {
+      title: traces[0].name || fallbackTitle,
+      columns: ['Series', ...xCols.map((c) => String(c))],
+      rows: capped.rows,
+      empty: false,
+      truncatedFrom: capped.truncatedFrom,
+    }
+  }
+
   if (
     traces.some(
       (t) =>
@@ -85,7 +115,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     return { title: fallbackTitle, columns: [], rows: [], empty: true }
   }
 
-  // ── Pie / donut ────────────────────────────────────────────────
   if (
     traces.length === 1 &&
     (traces[0].type === 'pie' || traces[0].type === 'donut') &&
@@ -109,7 +138,6 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     }
   }
 
-  // ── Line / bar / scatter (the common case) ─────────────────────
   const xyTraces = traces.filter(
     (t) => Array.isArray(t.x) && Array.isArray(t.y),
   )
@@ -117,18 +145,19 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     return { title: fallbackTitle, columns: [], rows: [], empty: true }
   }
 
-  // Union of all x values, preserving first-seen order.
-  const xKeys: (string | number)[] = []
+  const allXKeys: (string | number)[] = []
   const xSeen = new Set<string>()
   for (const trace of xyTraces) {
     for (const xv of trace.x as Array<string | number>) {
       const k = String(xv)
       if (!xSeen.has(k)) {
         xSeen.add(k)
-        xKeys.push(xv)
+        allXKeys.push(xv)
       }
     }
   }
+  const truncatedFrom = allXKeys.length > MAX_A11Y_ROWS ? allXKeys.length : undefined
+  const xKeys = truncatedFrom !== undefined ? allXKeys.slice(0, MAX_A11Y_ROWS) : allXKeys
 
   const columns: string[] = ['x']
   for (let i = 0; i < xyTraces.length; i++) {
@@ -155,17 +184,14 @@ export function tracesToTable(data: unknown, fallbackTitle = 'Chart data'): Tabl
     rows.push(row)
   }
 
-  const capped = capRows(rows)
   return {
     title: fallbackTitle,
     columns,
-    rows: capped.rows,
+    rows,
     empty: rows.length === 0,
-    truncatedFrom: capped.truncatedFrom,
+    truncatedFrom,
   }
 }
-
-// ─── ChartA11yTable ─────────────────────────────────────────────────────────
 
 interface ChartA11yTableProps {
   shape: TableShape
@@ -209,8 +235,6 @@ export const ChartA11yTable = React.memo(function ChartA11yTable({ shape }: Char
   )
 })
 
-// ─── PlotlyChart ────────────────────────────────────────────────────────────
-
 // Use the cartesian-only Plotly distribution via react-plotly.js's factory
 // API. The default `import 'react-plotly.js'` pulls full plotly.js (~4.7 MB
 // minified) — we only render scatter / line / bar / pie / heatmap (see the
@@ -219,17 +243,38 @@ export const ChartA11yTable = React.memo(function ChartA11yTable({ shape }: Char
 // difference: full-Plotly chunk fetch + parse on every fresh dashboard
 // hit was visibly delaying the time-series chart's first paint behind the
 // rest of the page. The factory pattern lets us load the leaner Plotly
+let plotlyModulesPromise: Promise<{
+  createPlotlyComponent: (typeof import('react-plotly.js/factory'))['default']
+  plotlyModule: typeof import('plotly.js-cartesian-dist-min')
+}> | null = null
+
+function loadPlotlyModules() {
+  if (plotlyModulesPromise) return plotlyModulesPromise
+  plotlyModulesPromise = Promise.all([
+    import('react-plotly.js/factory'),
+    // No types ship with the cartesian-dist-min package (see
+    // types/plotly-cartesian.d.ts) — the runtime shape (`{Plot, plot, react, ...}`
+    // plus trace-type registrations) matches the full plotly.js for everything
+    // the factory needs.
+    import('plotly.js-cartesian-dist-min'),
+  ])
+    .then(([factoryMod, plotlyModule]) => ({
+      createPlotlyComponent: factoryMod.default,
+      plotlyModule,
+    }))
+    .catch((err) => {
+      plotlyModulesPromise = null
+      throw err
+    })
+  return plotlyModulesPromise
+}
+
+// Lazy-load Plotly (~1.4 MB, client-only) inside a single dynamic wrapper so
+// every chart stays off the critical bundle and falls back while loading
 // without touching every PlotlyChart caller.
 const Plot = dynamic(
   async () => {
-    const [{ default: createPlotlyComponent }, plotlyModule] = await Promise.all([
-      import('react-plotly.js/factory'),
-      // No types ship with the cartesian-dist-min package (see
-      // types/plotly-cartesian.d.ts) — the runtime shape (`{Plot, plot, react, ...}`
-      // plus trace-type registrations) matches the full plotly.js for everything
-      // the factory needs.
-      import('plotly.js-cartesian-dist-min'),
-    ])
+    const { createPlotlyComponent, plotlyModule } = await loadPlotlyModules()
     return createPlotlyComponent(plotlyModule.default || plotlyModule)
   },
   { ssr: false },
@@ -239,19 +284,9 @@ const Plot = dynamic(
 // a mount effect so the 1.4MB cartesian-dist chunk starts downloading in
 // parallel with React's render of the invisible prewarm chart, rather
 // than after the prewarm's inner IntersectionObserver gate flips. Safe
-// to call multiple times — the dynamic import cache de-dupes.
-let plotlyPreloadPromise: Promise<unknown> | null = null
+// to call multiple times — loadPlotlyModules de-dupes the dynamic imports.
 export function preloadPlotlyChunk(): Promise<unknown> {
-  if (plotlyPreloadPromise) return plotlyPreloadPromise
-  plotlyPreloadPromise = Promise.all([
-    import('react-plotly.js/factory'),
-    import('plotly.js-cartesian-dist-min'),
-  ])
-  return plotlyPreloadPromise
-}
-
-export function resetPrewarmState(): void {
-  plotlyPreloadPromise = null
+  return loadPlotlyModules()
 }
 
 interface PlotlyChartProps {
@@ -271,18 +306,6 @@ interface PlotlyChartProps {
   a11yTitle?: string
 }
 
-function findScrollContainer(node: HTMLElement): HTMLElement | null {
-  let parent = node.parentElement
-  while (parent) {
-    const style = window.getComputedStyle(parent)
-    if (/(auto|scroll|overlay)/.test(`${style.overflow}${style.overflowX}${style.overflowY}`)) {
-      return parent
-    }
-    parent = parent.parentElement
-  }
-  return null
-}
-
 const subscribeToObserverAvailability = () => () => {}
 const getObserverAvailabilitySnapshot = () => typeof IntersectionObserver !== 'undefined'
 const getObserverAvailabilityServerSnapshot = () => true
@@ -299,13 +322,11 @@ export const PlotlyChart = React.memo(function PlotlyChart({
 }: PlotlyChartProps) {
   const { theme } = useTheme()
   const isDark = theme === 'dark'
-  // Keep refs to the latest callbacks so the initialized handler is always current
   const onRelayoutRef = useRef(onRelayout)
   useEffect(() => {
     onRelayoutRef.current = onRelayout
   }, [onRelayout])
 
-  // Store the graphDiv so we can re-attach listeners if needed
   const graphDivRef = useRef<PlotlyGraphDiv | null>(null)
 
   const handleInitialized = React.useCallback((_figure: PlotlyFigure, element: HTMLElement) => {
@@ -434,8 +455,6 @@ export const PlotlyChart = React.memo(function PlotlyChart({
   )
 })
 
-// ─── PlotlyPrewarm ───────────────────────────────────────────────────────────
-
 // One invisible point; module-level so the chart's props keep a stable identity across renders.
 const PREWARM_DATA: PlotlyTrace[] = [
   {
@@ -446,7 +465,6 @@ const PREWARM_DATA: PlotlyTrace[] = [
   },
 ]
 
-// Layout/config trivial — we only care about forcing init.
 const PREWARM_LAYOUT: PlotlyLayout = {
   margin: { l: 0, r: 0, t: 0, b: 0 },
   showlegend: false,
@@ -456,10 +474,63 @@ const PREWARM_LAYOUT: PlotlyLayout = {
   yaxis: { visible: false },
 }
 
-function PlotlyPrewarmImpl() {
+function useIdleAfterFirstPaint(): boolean {
+  const [idleReady, setIdleReady] = React.useState(false)
+
   React.useEffect(() => {
-    void preloadPlotlyChunk()
+    let rafId: number | null = null
+    let idleId: number | null = null
+    let timeoutId: number | null = null
+    let cancelled = false
+
+    const scheduleIdle = () => {
+      if (cancelled) return
+      if (typeof window.requestIdleCallback === 'function') {
+        idleId = window.requestIdleCallback(
+          () => {
+            if (!cancelled) setIdleReady(true)
+          },
+          { timeout: 1500 },
+        )
+      } else {
+        timeoutId = window.setTimeout(() => {
+          if (!cancelled) setIdleReady(true)
+        }, 250)
+      }
+    }
+
+    if (typeof window.requestAnimationFrame === 'function') {
+      rafId = window.requestAnimationFrame(scheduleIdle)
+    } else {
+      scheduleIdle()
+    }
+
+    return () => {
+      cancelled = true
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+      }
+      if (idleId !== null && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId)
+      }
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId)
+      }
+    }
   }, [])
+
+  return idleReady
+}
+
+function PlotlyPrewarmImpl() {
+  const idleReady = useIdleAfterFirstPaint()
+
+  React.useEffect(() => {
+    if (!idleReady) return
+    void preloadPlotlyChunk()
+  }, [idleReady])
+
+  if (!idleReady) return null
 
   return (
     <div
@@ -478,8 +549,6 @@ function PlotlyPrewarmImpl() {
 }
 
 export const PlotlyPrewarm = React.memo(PlotlyPrewarmImpl)
-
-// ─── MapPrewarm ──────────────────────────────────────────────────────────────
 
 const PrewarmMap = dynamic(
   async () => {
@@ -517,6 +586,9 @@ const PrewarmMap = dynamic(
 )
 
 function MapPrewarmImpl() {
+  const idleReady = useIdleAfterFirstPaint()
+  if (!idleReady) return null
+
   return (
     <div
       aria-hidden="true"

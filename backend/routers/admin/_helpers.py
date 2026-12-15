@@ -4,21 +4,77 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from typing import Any
 
+from backend.core.fos_client import validate_cdn_url
 from backend.utils.sse import (  # noqa: F401
     ClientDisconnected,
-    _AbortableQueue,
     _stream_from_worker,
 )
+from backend.utils.webhook_url import build_public_https_opener
 
 logger = logging.getLogger(__name__)
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP redirects on CDN fetches to prevent SSRF and header leakage."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.URLError(f"HTTP redirects are not allowed for CDN fetches (status={code})")
+
+
+def _open_safe_cdn(req: urllib.request.Request, *, timeout: float = 30.0) -> Any:
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return build_public_https_opener(SafeRedirectHandler()).open(req, timeout=timeout)
+
+
+def _sanitize_download_filename(name: str, fallback: str = "download") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", (name or "").strip()).strip("._")
+    return cleaned[:128] if cleaned else fallback
+
+
+def _validate_storage_rel_path(raw: str, *, allow_empty: bool = False) -> str:
+    if raw is None:
+        if allow_empty:
+            return ""
+        raise ValueError("missing path")
+    if any(ch in raw for ch in ("\x00", "\\", "\r", "\n")):
+        raise ValueError("invalid characters in path")
+    trimmed = raw.strip("/")
+    if not trimmed:
+        if allow_empty:
+            return ""
+        raise ValueError("empty path")
+    segments = trimmed.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError("path traversal segment not allowed")
+    return "/".join(segments)
+
+
+def _validated_admin_cdn_url(cdn_url: str | None) -> str | None:
+    """``validate_cdn_url`` as ``None`` instead of ``ValueError``, for admin download fallbacks."""
+    try:
+        return validate_cdn_url(cdn_url)
+    except ValueError:
+        return None
 
 
 class _QueueFile:
-    """File-like wrapper around a queue.Queue for streaming ZIP generation."""
-
     def __init__(self, q: queue.Queue[bytes | None]) -> None:
         self.q = q
         self.offset = 0
@@ -82,15 +138,15 @@ def _fetch_file_to_zip(
     zf: zipfile.ZipFile,
     caller: str,
 ) -> bool:
-    """Fetch a single S3 key into the zip via CDN with fallback to direct FOS."""
     import time as _t
     import urllib.parse
     import urllib.request
 
     from backend.utils.telemetry import record_cdn_call as _rcdn
 
-    if cdn:
-        url = f"{cdn}/{urllib.parse.quote(key)}"
+    safe_cdn = _validated_admin_cdn_url(cdn) if cdn else None
+    if safe_cdn:
+        url = f"{safe_cdn}/{urllib.parse.quote(key)}"
         try:
             req = urllib.request.Request(url)
             if source.get("cdn_secret"):
@@ -98,7 +154,7 @@ def _fetch_file_to_zip(
             t0 = _t.time()
             bytes_read = 0
             cdn_headers = None
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with _open_safe_cdn(req, timeout=30) as response:
                 cdn_headers = response.headers
                 with zf.open(arcname, "w", force_zip64=True) as dest:
                     while True:
@@ -123,13 +179,16 @@ def _fetch_file_to_zip(
 
     try:
         resp = fos_client.get_object(Bucket=source["bucket"], Key=key)
-        with zf.open(arcname, "w", force_zip64=True) as dest:
-            body = resp["Body"]
-            while True:
-                chunk = body.read(65536)
-                if not chunk:
-                    break
-                dest.write(chunk)
+        body = resp["Body"]
+        try:
+            with zf.open(arcname, "w", force_zip64=True) as dest:
+                while True:
+                    chunk = body.read(65536)
+                    if not chunk:
+                        break
+                    dest.write(chunk)
+        finally:
+            body.close()
         return True
     except ClientDisconnected:
         raise

@@ -1,15 +1,14 @@
 # Custom Caddy build that includes the caddy-ratelimit plugin.
 # Used by docker-compose.prod.yml.
 
-# caddy:2.11.7-builder (Go 1.27.3)
 FROM caddy:2.11.9-builder@sha256:3fddbec729442a56b942d4c9eaef1df80893dbf2cf5b86701bfae6aad1408eeb AS builder
 RUN apk add --no-cache --upgrade 'ca-certificates>=20261020-r0' 'ca-certificates-bundle>=20261020-r0'
-RUN xcaddy build v2.11.7 --with github.com/mholt/caddy-ratelimit
+RUN xcaddy build v2.11.9 --with github.com/mholt/caddy-ratelimit@v0.1.0
 
-# caddy:2.11.7-alpine
 FROM caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
 RUN apk add --no-cache --upgrade 'ca-certificates>=20261020-r0' 'ca-certificates-bundle>=20261020-r0'
 COPY --from=builder /usr/bin/caddy /usr/bin/caddy
+RUN caddy version | grep -F v2.11.9
 
 # Drop privileges: Caddy is the only externally-facing socket, so a
 # foothold here is the highest-blast-radius container compromise.
@@ -23,9 +22,10 @@ COPY --from=builder /usr/bin/caddy /usr/bin/caddy
 #      wipes that filecap. Re-apply it with setcap.
 #   3. Every privileged step below (addgroup/adduser/setcap) must run
 #      as root. The base image IS root by default — but only as long as
-#      `FROM caddy:2-alpine` resolves to the OFFICIAL base. The built
-#      image is therefore tagged distinctly (caddy-ratelimit:2-alpine in
-#      docker-compose.prod.yml); if it reused the `caddy:2-alpine` tag it
+#      `FROM caddy:2.11.9-alpine` resolves to the OFFICIAL base.
+#      The built image is therefore tagged distinctly
+#      (caddy-ratelimit:2.11.9-alpine in
+#      docker-compose.prod.yml); if it reused the `caddy:2.11.9-alpine` tag it
 #      would overwrite this FROM with our own image, whose last line is
 #      `USER caddy`, so the next rebuild would run these steps as non-root
 #      and fail ("permission denied (are you root?)" / apk "Unable to open

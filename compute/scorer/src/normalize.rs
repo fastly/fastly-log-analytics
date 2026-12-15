@@ -1,26 +1,18 @@
-//! URL → canonical (route, category) pair.
+//! URL -> canonical `(route, category)` pair.
 //!
-//! Mirrors `backend/scoring/__init__.py`. Same patterns, same category map,
-//! same lowercase-then-collapse order. Anything that normalizes differently
-//! between Python and Rust would corrupt matrix lookups at runtime (the matrix
-//! is TRAINED with the Python normalizer and SCORED with this one). The
-//! cross-language parity contract is pinned by the `cross_lang_parity_*` tests
-//! below ↔ `tests/scoring/test_scorer_parity_and_vectors.py`; known intentional
-//! divergences (encoded `%2F`) are pinned by the parity test
-//! (`tests/scoring/test_scorer_parity_and_vectors.py`).
+//! Mirrors `backend/scoring/__init__.py` (same patterns, category map, `%2F`-as-data
+//! iterative percent-decoding, and lowercase-then-collapse order) so matrix keys trained
+//! in Python match edge lookups in Rust. Cross-language parity is pinned by
+//! `cross_lang_parity_*` below and `tests/scoring/test_scorer_and_matrix.py`.
 //!
-//! **ASCII-only normalization contract (EC-02).** Path keys are normalized as
-//! ASCII: lowercasing is `to_ascii_lowercase` and the numeric-id collapse uses
-//! ASCII digits only. Python's `str.lower()` / `\d` (full Unicode) therefore
-//! diverge from this side on NON-ASCII input — a deliberate, documented limit,
-//! not a bug. A non-ASCII route is keyed by its raw bytes here, so the worst
-//! case is the edge treating an i18n path as a novel route (an accuracy loss in
-//! L2's coarse signal, never a category-evasion bypass). These divergence
-//! classes are pinned by `tests/scoring/test_scorer_parity_and_vectors.py`; if
-//! the site needs true Unicode parity, port Unicode case/digit folding into
-//! BOTH normalizers together (it would pull unicode crates into the Wasm).
-//! Raw C0 control chars (`\t \n \r`) are NOT a divergence: both sides strip
-//! them (Python via `urlsplit`, this side in `normalize` below).
+//! **ASCII-only normalization contract (EC-02).** Path keys normalize ASCII case and
+//! digits (`to_ascii_lowercase` / `is_ascii_digit`), whereas Python's `str.lower()` / `\d`
+//! fold full Unicode — a deliberate Wasm binary-size trade-off pinned in
+//! `tests/scoring/test_scorer_and_matrix.py` (at worst treating non-ASCII paths as novel
+//! routes, never a category-evasion bypass). Raw C0 control chars (`\t`, `\n`, `\r`) are
+//! stripped on both sides.
+
+use std::borrow::Cow;
 
 /// Coarse first-segment → category map. Mirrors the Python `_CATEGORY_MAP`
 /// dict exactly; both must be edited in lockstep when adding new buckets.
@@ -79,8 +71,6 @@ fn strip_query(url: &str) -> &str {
     let path = url.split('?').next().unwrap_or(url);
     let path = path.split('#').next().unwrap_or(path);
 
-    // Drop scheme://host if present (urlsplit-equivalent: only keep the path
-    // component).
     if let Some(idx) = path.find("://") {
         let scheme = &path[..idx];
         let is_valid_scheme = scheme
@@ -91,7 +81,6 @@ fn strip_query(url: &str) -> &str {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
         if is_valid_scheme {
-            // Look for the FIRST '/' after the scheme separator.
             let rest = &path[idx + 3..];
             if let Some(slash) = rest.find('/') {
                 return &rest[slash..];
@@ -102,51 +91,50 @@ fn strip_query(url: &str) -> &str {
     path
 }
 
-fn looks_like_id(segment: &str) -> bool {
-    if segment.is_empty() {
-        return false;
-    }
+fn is_numeric_id(segment: &str) -> bool {
+    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
+}
 
-    // Numeric only.
-    if segment.chars().all(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    // UUID v4 (8-4-4-4-12 hex chars).
-    if segment.len() == 36
+fn is_uuid_v4(segment: &str) -> bool {
+    segment.len() == 36
         && segment.chars().enumerate().all(|(i, c)| match i {
             8 | 13 | 18 | 23 => c == '-',
             _ => c.is_ascii_hexdigit(),
         })
-    {
-        return true;
-    }
-    // 24+ hex chars (content hash / Mongo ObjectId).
-    if segment.len() >= 24 && segment.chars().all(|c| c.is_ascii_hexdigit()) {
-        return true;
-    }
-    // Prefixed id: 2-5 uppercase letters, separator (- or _), then alphanumeric.
-    if let Some(idx) = segment.find(['-', '_']) {
-        let prefix = &segment[..idx];
-        if (2..=5).contains(&prefix.len()) && prefix.chars().all(|c| c.is_ascii_uppercase()) {
-            let suffix = &segment[idx + 1..];
-            if !suffix.is_empty()
-                && suffix
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return true;
-            }
-        }
-    }
-    // Long opaque alphanumeric (>= 20 chars).
-    if segment.len() >= 20
+}
+
+fn is_hex_object_id(segment: &str) -> bool {
+    segment.len() >= 24 && segment.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_prefixed_id(segment: &str) -> bool {
+    let Some(idx) = segment.find(['-', '_']) else {
+        return false;
+    };
+    let prefix = &segment[..idx];
+    let suffix = &segment[idx + 1..];
+    (2..=5).contains(&prefix.len())
+        && prefix.chars().all(|c| c.is_ascii_uppercase())
+        && !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_long_opaque_token(segment: &str) -> bool {
+    segment.len() >= 20
         && segment
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return true;
-    }
-    false
+}
+
+fn looks_like_id(segment: &str) -> bool {
+    !segment.is_empty()
+        && (is_numeric_id(segment)
+            || is_uuid_v4(segment)
+            || is_hex_object_id(segment)
+            || is_prefixed_id(segment)
+            || is_long_opaque_token(segment))
 }
 
 fn category_for(first_segment: &str) -> &'static str {
@@ -163,8 +151,11 @@ fn category_for(first_segment: &str) -> &'static str {
 /// characters that appear in real-world paths. Required so the Rust
 /// scorer's category matching keeps parity with the Python normalizer —
 /// without this, an attacker can submit `/%61dmin` and bypass the
-/// `admin` category match downstream. See audit finding 013.
-fn percent_decode(s: &str) -> String {
+/// `admin` category match downstream.
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let mut bytes = Vec::with_capacity(s.len());
     let mut i = s.bytes();
     while let Some(b) = i.next() {
@@ -181,14 +172,14 @@ fn percent_decode(s: &str) -> String {
         }
         bytes.push(b);
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Decode percent-encoded sequences EXCEPT encoded slashes (`%2f`/`%2F`),
 /// which are preserved verbatim. Mirrors Python's `unquote_except_slash`:
 /// encoded traversal dots (`%2e%2e`) decode so they can be resolved by the
 /// structural collapse, but an encoded slash never becomes a path separator
-/// (audit finding 014 — anti category-evasion).
+/// (preventing category evasion).
 fn unquote_except_slash(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -202,7 +193,6 @@ fn unquote_except_slash(s: &str) -> String {
             ) {
                 let decoded = ((n1 << 4) | n2) as u8;
                 if decoded == b'/' {
-                    // Preserve the encoded slash as data, not a separator.
                     out.push(b'%');
                     out.push(bytes[i + 1]);
                     out.push(bytes[i + 2]);
@@ -219,55 +209,37 @@ fn unquote_except_slash(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Iteratively run [`unquote_except_slash`] until the string stops changing.
-///
-/// Finding 011 (2026-06-15): a single decode pass only peels one
-/// encoding layer, so a doubly-encoded traversal like
-/// `/admin/%252e%252e/items` would decode to `/admin/%2e%2e/items` and
-/// the segment-split + traversal-resolution loop wouldn't see `..`
-/// segments. Iterating until fixed-point unwinds multi-level encoding
-/// so attacker payloads converge to the real characters before
-/// segments are evaluated. Encoded slashes are preserved on every pass.
-/// `max_iter` is a paranoid cap on pathological inputs (well-formed input
-/// always converges in a handful of passes).
-fn unquote_except_slash_until_stable(s: &str, max_iter: usize) -> String {
+// ADR-025: Decode percent-escapes to fixed point while keeping `%2F` encoded so multi-encoded `..` resolves without slash-injection bypasses.
+fn unquote_except_slash_until_stable(s: &str, max_iter: usize) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(s);
+    }
     let mut current = s.to_string();
     for _ in 0..max_iter {
         let next = unquote_except_slash(&current);
         if next == current {
-            return next;
+            return Cow::Owned(next);
         }
         current = next;
     }
-    current
+    Cow::Owned(current)
 }
 
 /// Normalize a URL to its (canonical route, category) pair.
 pub fn normalize(url: &str) -> Route {
-    // EC-02: mirror Python's `urlsplit`, which strips ASCII tab/newline/CR from
-    // the URL before parsing (CPython bpo-43882 / WHATWG URL). Without this the
-    // raw byte survives into a path segment, misses CATEGORY_MAP, and flips the
-    // category — e.g. `/adm\tin` keyed as `other` here while the trainer keyed
-    // `admin`, a silent train/score key mismatch. (The percent-encoded form
-    // `%09` is ordinary data on both sides and is unaffected.) Allocate only
-    // when a control char is actually present — never on the hot path of real
-    // requests.
+    // ADR-025: Strip raw ASCII `\t`, `\n`, `\r` before segment parsing (matching Python `urlsplit`) so `/adm\tin` cannot evade `CATEGORY_MAP`.
     let stripped: String;
     let url = if url.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
-        stripped = url.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+        stripped = url
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
         stripped.as_str()
     } else {
         url
     };
     let raw_path = strip_query(url);
-    // 011/013/014: iteratively decode everything EXCEPT encoded slashes so
-    //   - encoded traversals (`%2e%2e`) and multi-level variants (`%252e…`)
-    //     resolve to `..` before the structural collapse below, and
-    //   - encoded slashes (`%2F`) survive as data and cannot act as path
-    //     separators (finding 014, anti category-evasion). Porting this
-    //     "%2F-as-data" model here makes the edge scorer enforce 014 too,
-    //     instead of leaving it to the Python trainer alone — and keeps the
-    //     train key == score key for encoded-slash URLs.
+    // ADR-025: Resolve `..` after fixed-point non-slash decoding so `%2F` stays intra-segment data and matches Python training keys.
     let decoded = unquote_except_slash_until_stable(raw_path, 4);
     if decoded.is_empty() || decoded == "/" {
         return Route {
@@ -298,19 +270,29 @@ pub fn normalize(url: &str) -> Route {
     // 014: fully decode each segment AFTER the structural split, so an encoded
     // slash becomes a literal `/` *inside* a segment (data) without ever having
     // acted as a separator. Mirrors Python's per-segment `unquote`.
-    let raw_segments: Vec<String> = norm_segments.iter().map(|s| percent_decode(s)).collect();
-    let normalized: Vec<String> = raw_segments
-        .iter()
-        .map(|s| {
-            if looks_like_id(s) {
-                "*".to_string()
+    let mut canonical = String::with_capacity(decoded.len() + 1);
+    let mut first_raw_category: Option<&str> = None;
+    for raw in &norm_segments {
+        let seg = percent_decode(raw);
+        if first_raw_category.is_none() {
+            let cat = category_for(&seg);
+            canonical.push('/');
+            if looks_like_id(&seg) {
+                canonical.push('*');
             } else {
-                s.to_ascii_lowercase()
+                canonical.push_str(&seg.to_ascii_lowercase());
             }
-        })
-        .collect();
-    let canonical = format!("/{}", normalized.join("/"));
-    let category = category_for(&raw_segments[0]);
+            first_raw_category = Some(cat);
+        } else {
+            canonical.push('/');
+            if looks_like_id(&seg) {
+                canonical.push('*');
+            } else {
+                canonical.push_str(&seg.to_ascii_lowercase());
+            }
+        }
+    }
+    let category = first_raw_category.unwrap_or("other");
     Route {
         path: canonical,
         category,
@@ -321,21 +303,11 @@ pub fn normalize(url: &str) -> Route {
 mod tests {
     use super::*;
 
-    // ── Cross-language parity contract ──────────────────────────────────────
-    //
-    // Pins THIS (Rust) normalizer's output for a golden URL set shared
-    // byte-for-byte with `tests/scoring/test_normalize_parity.py`. The matrix is
-    // trained with the Python normalizer and scored with this one, so a flip on
-    // either side is a silent train/score key mismatch.
-    //
-    // Every row produces the SAME (path, category) in both languages. The
-    // encoded-`%2F` rows used to diverge (this side decoded `%2F` and popped
-    // `..`); porting Python's "%2F-as-data" model here closed that gap, so
-    // finding 014 (anti category-evasion) is now enforced at the edge too. If
-    // you change either normalizer and a row flips, update BOTH this test and
-    // the Python counterpart AND the doc — never re-baseline one side alone.
+    // Cross-language parity contract: `PARITY_GOLDEN` is parsed directly by
+    // `tests/scoring/test_scorer_and_matrix.py::test_rust_static_tables_match_python`.
+    // Every row produces the same `(path, category)` in Python and Rust; update both
+    // sides together if normalization rules intentionally change.
 
-    // (url, rust_path, rust_category) — the Rust side of the GOLDEN table.
     const PARITY_GOLDEN: &[(&str, &str, &str)] = &[
         ("/", "/", "home"),
         ("/items/10243", "/items/*", "product"),
@@ -348,10 +320,14 @@ mod tests {
         ("/static/../admin", "/admin", "admin"),
         ("/admin/%2e%2e/items/foo", "/items/foo", "product"),
         ("/search?q=red+shoes&page=2", "/search", "browse"),
-        // Encoded `%2F` stays data (finding 014): the slash never separates, so
+        // Encoded `%2F` stays data: the slash never separates, so
         // the literal `..` survives inside the segment and the FIRST real
         // segment drives the category — no auth→product evasion.
-        ("/auth/login%2F..%2F..%2Fproduct", "/auth/login/../../product", "auth"),
+        (
+            "/auth/login%2F..%2F..%2Fproduct",
+            "/auth/login/../../product",
+            "auth",
+        ),
         ("/items/%2e%2e%2fsecret", "/items/../secret", "product"),
         ("/a/b/%2e%2e%2f%2e%2e%2fc", "/a/b/../../c", "other"),
     ];
@@ -365,12 +341,8 @@ mod tests {
         }
     }
 
-    // One representative URL per category bucket — pins that EVERY value in
-    // CATEGORY_MAP (including the otherwise-uncovered "asset") stays reachable
-    // and is mirrored identically by the Python _CATEGORY_MAP. Without this a
-    // one-sided edit to a less-tested bucket would ship silently. Keep
-    // byte-identical with CATEGORY_GOLDEN in
-    // tests/scoring/test_normalize_parity.py. Asserts category only.
+    // One representative URL per category bucket, parsed and asserted byte-identical
+    // against `CATEGORY_GOLDEN` in `tests/scoring/test_scorer_and_matrix.py`.
     const CATEGORY_GOLDEN: &[(&str, &str)] = &[
         ("/", "home"),
         ("/api/status", "api"),
@@ -389,15 +361,17 @@ mod tests {
     #[test]
     fn cross_lang_category_golden_rust_side() {
         for (url, want_cat) in CATEGORY_GOLDEN {
-            assert_eq!(&normalize(url).category, want_cat, "{url:?}: category drifted");
+            assert_eq!(
+                &normalize(url).category,
+                want_cat,
+                "{url:?}: category drifted"
+            );
         }
     }
 
     #[test]
     fn doc_explicit_examples() {
-        // /items/10243 → /items/*
         assert_eq!(normalize("/items/10243").path, "/items/*");
-        // /api/v2/orders/<uuid> → /api/v2/orders/*
         assert_eq!(
             normalize("/api/v2/orders/00000abc-1234-5678-9abc-deadbeef0000").path,
             "/api/v2/orders/*"
@@ -440,10 +414,7 @@ mod tests {
 
     #[test]
     fn hex_hash_collapse() {
-        assert_eq!(
-            normalize("/jobs/64bc89ff1a2b3c4d5e6f7081").path,
-            "/jobs/*"
-        );
+        assert_eq!(normalize("/jobs/64bc89ff1a2b3c4d5e6f7081").path, "/jobs/*");
     }
 
     #[test]
@@ -509,7 +480,7 @@ mod tests {
 
     #[test]
     fn percent_decoding_matches_python_normalizer() {
-        // Audit finding 013: ensure encoded characters in the path are
+        // Ensure encoded characters in the path are
         // decoded before category matching + segment collapse so the
         // scorer can't be evaded with `/%61dmin` / `/%2e%2e/`.
         assert_eq!(normalize("/%61dmin").category, "admin");
@@ -518,15 +489,20 @@ mod tests {
 
     #[test]
     fn embedded_scheme_separator_does_not_truncate_path() {
-        // Regression for audit finding 023: an unanchored "://" search
+        // Regression guard: an unanchored "://" search
         // in strip_query treated ANY occurrence of "://" as a scheme/host
         // separator, letting an attacker bypass route-specific rules by
         // crafting paths like /admin/delete/http://x/. Now we only strip
         // the prefix when what precedes "://" looks like a valid RFC 3986
         // scheme (starts ascii-alpha, then ascii-alnum/+/-/.).
-        assert_eq!(normalize("/admin/delete/http://x/").path, "/admin/delete/http:/x");
-        assert_eq!(normalize("/api/v2/orders/file://x/").path, "/api/v2/orders/file:/x");
-        // Real absolute URLs still strip correctly.
+        assert_eq!(
+            normalize("/admin/delete/http://x/").path,
+            "/admin/delete/http:/x"
+        );
+        assert_eq!(
+            normalize("/api/v2/orders/file://x/").path,
+            "/api/v2/orders/file:/x"
+        );
         assert_eq!(
             normalize("https://www.example.com/api/v1/users/777").path,
             "/api/v1/users/*"
@@ -536,10 +512,9 @@ mod tests {
 
     #[test]
     fn known_limitation_word_like_user_id() {
-        // Documents the deliberate v1 limitation that /users/drew/profile
-        // doesn't auto-collapse without per-site route-template config.
-        let r = normalize("/users/drew/profile");
-        assert_eq!(r.path, "/users/drew/profile");
+        // DEBT(FLA-DEBT-004): Word-like dynamic path segments (`/users/<handle>/profile`) do not collapse until per-service route templates exist.
+        let r = normalize("/users/alex/profile");
+        assert_eq!(r.path, "/users/alex/profile");
         assert_eq!(r.category, "account");
     }
 
@@ -577,9 +552,28 @@ mod tests {
         assert_eq!(r2.path, "/items/../secret");
         assert_eq!(r2.category, "product");
 
-        // A bare encoded slash is data, not a separator.
         let r3 = normalize("/a%2Fb");
         assert_eq!(r3.path, "/a/b");
         assert_eq!(r3.category, "other");
+
+        let r_utf8 = normalize("/products/caf%C3%A9");
+        assert_eq!(r_utf8.path, "/products/caf\u{00e9}");
+    }
+
+    #[test]
+    fn fast_path_borrows_percent_free_segments() {
+        assert!(matches!(
+            unquote_except_slash_until_stable("/items/abc", 4),
+            Cow::Borrowed("/items/abc")
+        ));
+        assert!(matches!(
+            unquote_except_slash_until_stable("/admin/%69tems", 4),
+            Cow::Owned(ref s) if s == "/admin/items"
+        ));
+        assert!(matches!(percent_decode("abc"), Cow::Borrowed("abc")));
+        assert!(matches!(
+            percent_decode("a%2Fb"),
+            Cow::Owned(ref s) if s == "a/b"
+        ));
     }
 }

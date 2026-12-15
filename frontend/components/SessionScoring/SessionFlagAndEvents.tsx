@@ -3,7 +3,8 @@
 import React from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { Activity, ChevronRight, Flag, Loader2 } from 'lucide-react'
-import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
+import { flexRender, useTable } from '@tanstack/react-table'
+import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,11 +20,10 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { SkeletonGrid } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
-import { formatLocalDateTime, keyByOccurrence } from '@/lib/utils'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
+import { formatLocalDateTime, keyByOccurrence, normalizeCookieCompliance } from '@/lib/utils'
 import type { components } from '@/types/api'
-import type { LabelValue } from './LabelsTab'
-import { useScoringQuery } from './ScoringAdminPanels'
+import { useScoringQuery, type LabelValue } from './scoringHooks'
 
 export interface FlagSessionPopoverProps {
   serviceId: string
@@ -35,8 +35,6 @@ export interface FlagSessionPopoverProps {
   sampleIp?: string | null
   sampleUa?: string | null
   sampleUrl?: string | null
-  // Currently-applied label (from the labels API). Undefined means we
-  // don't know / haven't checked.
   currentLabel?: LabelValue | null
   // Id of the currently-applied label row, required to issue the DELETE
   // that un-flags the session. Optional — when absent the "Clear Label"
@@ -53,15 +51,12 @@ const LABEL_STYLES: Record<LabelValue, string> = {
 }
 
 /**
- * Reusable popover for labeling a session as good / bad / neutral. Used
- * from both the SessionScoring admin page's TopFlaggedTable and from the
- * dashboard raw-logs table's Flag column.
+ * Reusable popover for labeling a session as good / bad / neutral in
+ * the SessionScoring admin page's `TopFlaggedTable`.
  *
- * Always posts to /api/services/{serviceId}/scoring/labels, which upserts
- * on (service_id, sid), so re-flagging the same session overwrites
- * cleanly. The `currentLabel` prop is purely cosmetic (visual hint of
- * existing state) — the upsert semantics on the backend mean we never
- * need to choose between POST and PATCH from the client.
+ * Posts to `/api/services/{serviceId}/scoring/labels`, which upserts on
+ * `(service_id, sid)` so re-flagging overwrites cleanly without separate
+ * POST vs PATCH branching; `currentLabel` is purely visual.
  */
 export function FlagSessionPopover({
   serviceId,
@@ -130,11 +125,11 @@ export function FlagSessionPopover({
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open && !disabled} onOpenChange={(value) => !disabled && setOpen(value)}>
       <PopoverTrigger
         render={(props: React.ComponentPropsWithRef<'button'>) =>
           trigger ? (
-            <button {...props}>{trigger}</button>
+            <button {...props} disabled={disabled}>{trigger}</button>
           ) : (
             <Button
               {...props}
@@ -223,7 +218,7 @@ type SessionEventRow = {
   prev: SessionEvent | null
 }
 
-const EVENT_COLUMNS: ColumnDef<SessionEventRow>[] = [
+const EVENT_COLUMNS: BasicColumnDef<SessionEventRow>[] = [
   {
     id: 'index',
     cell: ({ row }) => <span className="text-muted-foreground font-mono">{row.original.index + 1}.</span>,
@@ -247,7 +242,7 @@ const EVENT_COLUMNS: ColumnDef<SessionEventRow>[] = [
           <div className="flex items-center gap-3 text-[10px] text-muted-foreground">
             <span>{ts}</span>
             {event.status != null && <span>HTTP {event.status}</span>}
-            {event.edge_cookie_compliance && <span>cookie:{event.edge_cookie_compliance}</span>}
+            {event.edge_cookie_compliance && <span>cookie:{normalizeCookieCompliance(event.edge_cookie_compliance)}</span>}
             {event.edge_score_reason && (
               <span className="text-amber-600">{event.edge_score_reason}</span>
             )}
@@ -278,7 +273,7 @@ export interface SessionEventsDialogProps {
 export function SessionEventsDialog({ serviceId, sid, label, trigger }: SessionEventsDialogProps) {
   const [open, setOpen] = React.useState(false)
   const { data, isLoading, isError, error } = useScoringQuery(
-    ['scoring-session-events', serviceId, sid],
+    queryKeys.scoring.sessionEvents(serviceId, sid),
     () =>
       client.GET('/api/services/{service_id}/scoring/sessions/{sid}/events', {
         params: { path: { service_id: serviceId, sid }, query: { since_days: 30 } },
@@ -297,10 +292,10 @@ export function SessionEventsDialog({ serviceId, sid, label, trigger }: SessionE
       ),
     [data?.events],
   )
-  const eventsTable = useReactTable({
+  const eventsTable = useTable({
+    features: basicTableFeatures,
     data: eventRows,
     columns: EVENT_COLUMNS,
-    getCoreRowModel: getCoreRowModel(),
   })
   const tableRows = eventsTable.getRowModel().rows
   const scrollParentRef = React.useRef<HTMLDivElement>(null)

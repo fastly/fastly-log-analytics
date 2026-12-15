@@ -3,6 +3,7 @@
 import React from 'react'
 import { Button } from '@/components/ui/button'
 import { CollapsibleGroup, CmcdConfigSection } from '@/components/LogSettingsModal/LogSettingsModal'
+import { NON_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { FileJson, Loader2, Shield } from 'lucide-react'
 import { cn, formatBytes } from '@/lib/utils'
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
@@ -44,7 +45,8 @@ export function FieldsStep({ s }: { s: WizardState }) {
                 <div className="flex flex-wrap gap-2 pt-2 items-center">
                   {Object.entries(catalog.presets).map(([key, preset]) => {
                     const isMinimal = key === "minimal"
-                    const active = isMinimal || s.isPresetActive(preset.groups)
+                    const presetOverrides = (preset as { field_overrides?: Record<string, boolean> | null }).field_overrides
+                    const active = isMinimal || s.isPresetActive(preset.groups, presetOverrides)
                     return (
                       <Button
                         key={key}
@@ -56,7 +58,7 @@ export function FieldsStep({ s }: { s: WizardState }) {
                           isMinimal && "opacity-80",
                         )}
                         title={preset.description}
-                        onClick={() => !isMinimal && s.togglePreset(preset.groups || [])}
+                        onClick={() => !isMinimal && s.togglePreset(preset.groups || [], presetOverrides)}
                         disabled={isMinimal}
                       >
                         {preset.label || key}
@@ -93,7 +95,7 @@ export function FieldsStep({ s }: { s: WizardState }) {
             <div className="grid grid-cols-1 gap-3 pb-8">
               {catalog &&
                 (catalog.groups ?? [])
-                  .filter((g) => config.ngwaf_workspace_id || g.id !== "J")
+                  .filter((g) => !NON_LOGGABLE_GROUPS.has(g.id ?? "") && (config.ngwaf_workspace_id || !g.ngwaf_only))
                   .map((g) => (
                     <CollapsibleGroup
                       key={g.id}

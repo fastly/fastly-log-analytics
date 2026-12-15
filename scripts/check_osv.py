@@ -116,7 +116,6 @@ def severity_for_vuln(vuln: dict) -> str:
 def main():
     print("Running osv-scanner once and parsing results...")
 
-    # 1. Run osv-scanner once capturing the JSON output
     json_result = subprocess.run(
         ["osv-scanner", "scan", "-r", ".", "--format", "json"], capture_output=True, text=True, check=False
     )
@@ -176,7 +175,6 @@ def main():
                 if severity == "CRITICAL":
                     critical_count += 1
 
-    # Print a beautiful, clean summary of found vulnerabilities
     if vulnerabilities:
         print("\n⚠️  Vulnerabilities detected by osv-scanner:")
         print(f"{'Severity':<10} | {'Package':<35} | {'ID':<15} | {'Summary'}")

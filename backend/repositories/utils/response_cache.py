@@ -5,18 +5,18 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from backend.repositories.utils.filters import filter_spec_attr
+from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.telemetry import get_queries, get_tracked_calls
 
 if TYPE_CHECKING:
     from backend.models.common import FiltersDict
-    from backend.repositories._base import QueryRunner
 
 _CLIENT_TOKEN_COUNTER = itertools.count(1)
 _MEMO_COUNTER = itertools.count(1)
@@ -59,18 +59,6 @@ def coalesce[T](key: str, build: Callable[[], T]) -> tuple[T, bool]:
             if _registry.get(key) is slot:
                 del _registry[key]
         slot.event.set()
-
-
-class SingleFlightGroup:
-    def coalesce[T](self, key: str, build: Callable[[], T]) -> tuple[T, bool]:
-        return coalesce(key, build)
-
-
-_analytics_compute_group = SingleFlightGroup()
-
-
-def get_analytics_compute_group() -> SingleFlightGroup:
-    return _analytics_compute_group
 
 
 def client_cache_token(client: Any) -> int:
@@ -130,17 +118,29 @@ def coalesced_cache_result(
     return cache_result(payload, state=state, ttl_seconds=ttl_seconds, prewarmer=prewarmer, single_flight_role="leader")
 
 
-def serialize_filters_for_key(filters: FiltersDict | None) -> dict[str, tuple[Any, list[str]]]:
-    return {
-        k: (filter_spec_attr(v, "mode"), sorted(str(x) for x in (filter_spec_attr(v, "values") or [])))
-        for k, v in sorted((filters or {}).items())
-    }
+def serialize_filters_for_key(
+    filters: FiltersDict | None,
+) -> dict[str, tuple[Any, list[str]] | list[tuple[Any, list[str]]]]:
+    out: dict[str, tuple[Any, list[str]] | list[tuple[Any, list[str]]]] = {}
+    for k, v in sorted((filters or {}).items()):
+        if isinstance(v, (list, tuple)):
+            out[k] = [
+                (filter_spec_attr(s, "mode"), sorted(str(x) for x in (filter_spec_attr(s, "values") or [])))
+                for s in iter_filter_specs(v)
+            ]
+        else:
+            out[k] = (filter_spec_attr(v, "mode"), sorted(str(x) for x in (filter_spec_attr(v, "values") or [])))
+    return out
 
 
 def digest_cache_key(payload: dict, src: dict) -> str:
     body = json.dumps(payload, separators=(",", ":"), default=str)
     svc = src.get("name") or src.get("service_id") or ""
     return hashlib.sha256(f"{body}:{svc}".encode()).hexdigest()
+
+
+def service_digest_key(service_id: str, payload: dict) -> str:
+    return f"{service_id}:{digest_cache_key(payload, {'service_id': service_id})}"
 
 
 def bucket_time_to_minute(ts: str | None) -> str | None:
@@ -157,18 +157,59 @@ def cache_put(cache: BoundedTTLCache, key: str, value: dict, *, strip: tuple[str
     cache[key] = {k: v for k, v in value.items() if k not in drop}
 
 
+_RESPONSE_MEMOS: list[ResponseMemo] = []
+_SERVICE_CACHE_INVALIDATORS: list[tuple[Callable[[str], int], bool]] = []
+
+
+def register_service_cache_invalidator(fn: Callable[[str], int], *, on_ingest: bool = True) -> None:
+    """Register a callback invoked by ``invalidate_service_cache(service_id)``.
+
+    Pass ``on_ingest=False`` for long-horizon rolling SWR caches (e.g. 30-day storage billing)
+    that should only be cleared on explicit mutations/manual triggers, not routine ingest ticks.
+    """
+    for idx, (existing, _) in enumerate(_SERVICE_CACHE_INVALIDATORS):
+        if existing is fn:
+            _SERVICE_CACHE_INVALIDATORS[idx] = (fn, on_ingest)
+            return
+    _SERVICE_CACHE_INVALIDATORS.append((fn, on_ingest))
+
+
 class ResponseMemo:
-    def __init__(self, *, ttl: float = 30.0, maxsize: int = 256, prewarmer: bool | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ttl: float = 30.0,
+        maxsize: int = 256,
+        prewarmer: bool | None = None,
+        invalidate_on_ingest: bool = True,
+    ) -> None:
         self.cache: BoundedTTLCache = BoundedTTLCache(maxsize=maxsize, ttl_seconds=ttl)
         self._telemetry_cache: BoundedTTLCache = BoundedTTLCache(maxsize=maxsize, ttl_seconds=ttl)
-        CacheRegistry.register(f"response_memo.telemetry.{next(_MEMO_COUNTER)}", self._telemetry_cache)
+        memo_id = next(_MEMO_COUNTER)
+        CacheRegistry.register(f"response_memo.cache.{memo_id}", self.cache)
+        CacheRegistry.register(f"response_memo.telemetry.{memo_id}", self._telemetry_cache)
+        _RESPONSE_MEMOS.append(self)
         self.prewarmer = prewarmer
+        self.invalidate_on_ingest = invalidate_on_ingest
 
     def get(self, key: str) -> dict | None:
         return cache_get(self.cache, key, prewarmer=self.prewarmer)
 
     def coalesce(self, key: str, build: Callable[[], dict]) -> dict:
         return coalesced_cache_result(key, build, ttl_seconds=self.cache.ttl, prewarmer=self.prewarmer)
+
+    def get_or_build(self, key: str, flight: str, build: Callable[[], dict], *, strip: tuple[str, ...] = ()) -> dict:
+        if (hit := self.get_with_telemetry(key)) is not None:
+            return hit
+
+        def _leader() -> dict:
+            if (inner := self.get_with_telemetry(key)) is not None:
+                return inner
+            payload = build()
+            self.put(key, payload, strip=strip)
+            return payload
+
+        return self.coalesce(f"{flight}:{key}", _leader)
 
     def result(self, payload: dict, *, state: Literal["miss", "bypass"]) -> dict:
         return cache_result(
@@ -195,10 +236,40 @@ class ResponseMemo:
         else:
             self._telemetry_cache.pop(key, None)
 
-    def check(self, key: str, runner: QueryRunner) -> dict | None:
-        cached = self.get(key)
-        return None if cached is None else {**cached, **runner.telemetry(), "is_cached": True}
 
-    def store(self, key: str, payload: dict, runner: QueryRunner) -> dict:
-        self.put(key, payload)
-        return self.result({**payload, **runner.telemetry()}, state="miss")
+def invalidate_service_cache(service_id: str | dict = "", *, scope: Literal["all", "ingest"] = "all") -> int:
+    """Invalidate cached analytical responses across registered ResponseMemos.
+
+    ``scope="all"`` (default) clears every memo and registered invalidator (used by explicit
+    delete/config mutations and manual sync triggers). ``scope="ingest"`` is used by routine
+    periodic discovery ticks and skips long-horizon caches opted out via
+    ``invalidate_on_ingest=False`` / ``on_ingest=False``.
+    """
+    svc = (
+        str(service_id.get("name") or service_id.get("service_id") or "")
+        if isinstance(service_id, dict)
+        else str(service_id or "")
+    )
+    is_ingest = scope == "ingest"
+    cleared = 0
+    for memo in _RESPONSE_MEMOS:
+        if is_ingest and not memo.invalidate_on_ingest:
+            continue
+        if not svc:
+            cleared += len(memo.cache)
+            memo.cache.clear()
+            memo._telemetry_cache.clear()
+        else:
+            keys = [k for k in list(memo.cache.keys()) if svc in str(k)]
+            for k in keys:
+                memo.cache.pop(k, None)
+                memo._telemetry_cache.pop(k, None)
+            cleared += len(keys)
+    for invalidator, run_on_ingest in list(_SERVICE_CACHE_INVALIDATORS):
+        if is_ingest and not run_on_ingest:
+            continue
+        try:
+            cleared += int(invalidator(svc) or 0)
+        except Exception:
+            logging.getLogger(__name__).debug("response_cache: service invalidator failed", exc_info=True)
+    return cleared

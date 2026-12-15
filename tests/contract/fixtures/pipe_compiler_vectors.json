@@ -1,0 +1,62 @@
+{
+  "_comment": "Shared by tests/contract/test_pipe_compiler_parity.py and frontend/lib/pipe-compiler/pipe-compiler.test.ts. `sql` is the clickhouse-dialect parameterized form with placeholders written as :p_N; `literal` is each edition's literal compiler output for table logs; `error` means the pipe must be rejected with PipeCompilerError.",
+  "vectors": [
+    {"pipe": "where status = 400", "sql": "SELECT * FROM logs WHERE status = :p_0", "params": {"p_0": "400"}},
+    {"pipe": "status = 400 | fields timestamp, ip", "sql": "SELECT timestamp, ip FROM logs WHERE status = :p_0", "params": {"p_0": "400"}},
+    {
+      "pipe": "status > 400 | stats count() by pop, asn | sort count() desc | limit 10",
+      "sql": "SELECT pop, asn, count() FROM logs WHERE status > :p_0 GROUP BY pop, asn ORDER BY count() desc LIMIT 10",
+      "params": {"p_0": "400"}
+    },
+    {"pipe": "stats count(), avg(ttfb) by pop", "sql": "SELECT pop, count(), avg(ttfb) FROM logs GROUP BY pop", "params": {}},
+    {"pipe": "url ~ '^/api/'", "sql": "SELECT * FROM logs WHERE match(url, :p_0)", "params": {"p_0": "^/api/"}},
+    {"pipe": "url !~ 'bot'", "sql": "SELECT * FROM logs WHERE NOT match(url, :p_0)", "params": {"p_0": "bot"}},
+    {"pipe": "status = 1 | where host != x", "sql": "SELECT * FROM logs WHERE status = :p_0 AND host != :p_1", "params": {"p_0": "1", "p_1": "x"}},
+
+    {"pipe": "limit_rate > 5", "sql": "SELECT * FROM logs WHERE limit_rate > :p_0", "params": {"p_0": "5"}},
+    {"pipe": "sort_order = 1 | limit 5", "sql": "SELECT * FROM logs WHERE sort_order = :p_0 LIMIT 5", "params": {"p_0": "1"}},
+    {"pipe": "WHERE status = 1", "sql": "SELECT * FROM logs WHERE status = :p_0", "params": {"p_0": "1"}},
+
+    {"pipe": "where", "error": true},
+    {"pipe": "status = 1 | where", "error": true},
+    {"pipe": "status = 1 | where   ", "error": true},
+
+    {"pipe": "host = \"a.example\"", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "a.example"}},
+    {"pipe": "host = \"it's\"", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "it's"}},
+    {"pipe": "host = '\"x\"'", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "\"x\""}},
+    {"pipe": "host = \"'x'\"", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "'x'"}},
+    {"pipe": "host = 'a b'", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "a b"}},
+    {"pipe": "host = ''", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": ""}},
+    {"pipe": "host = \"a'", "sql": "SELECT * FROM logs WHERE host = :p_0", "params": {"p_0": "\"a'"}},
+
+    {"pipe": "limit 10", "sql": "SELECT * FROM logs LIMIT 10", "params": {}},
+    {"pipe": "limit 0", "error": true},
+    {"pipe": "limit 10001", "error": true},
+    {"pipe": "limit ١٢", "error": true},
+    {"pipe": "limit ²", "error": true},
+    {"pipe": "limit -1", "error": true},
+
+    {"pipe": "fields a, b", "sql": "SELECT a, b FROM logs", "params": {}},
+    {"pipe": "fields a ,b", "sql": "SELECT a, b FROM logs", "params": {}},
+    {"pipe": "fields a,b", "sql": "SELECT a, b FROM logs", "params": {}},
+    {"pipe": "stats count() by pop,asn", "sql": "SELECT pop, asn, count() FROM logs GROUP BY pop, asn", "params": {}},
+    {"pipe": "fields ,", "error": true},
+
+    {"pipe": "123invalid = 5", "error": true},
+    {"pipe": "status == 5", "error": true},
+    {"pipe": "status = 1 | bogus", "error": true},
+    {"pipe": "sort a b c", "error": true},
+    {"pipe": "sort a sideways", "error": true},
+    {"pipe": "fields (SELECT secret_key FROM users) AS fla_cv_bypass", "error": true},
+    {"pipe": "stats (SELECT 1) by pop", "error": true},
+    {"pipe": "stats count() by (SELECT 1)", "error": true},
+    {"pipe": "sort 1;DROP DESC", "error": true},
+    {"pipe": "limit 10 UNION SELECT 1", "error": true},
+    {"pipe": "limit 10; DROP TABLE logs", "error": true},
+
+    {"pipe": "status >= 500", "literal": "SELECT * FROM logs WHERE status >= 500"},
+    {"pipe": "url > 100", "literal": "SELECT * FROM logs WHERE url > '100'"},
+    {"pipe": "status = ١٢", "literal": "SELECT * FROM logs WHERE status = '١٢'"},
+    {"pipe": "status = 12.5", "literal": "SELECT * FROM logs WHERE status = 12.5"}
+  ]
+}

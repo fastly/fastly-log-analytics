@@ -1,6 +1,6 @@
 'use client'
 /**
- * Live Query Monitor — real-time view of every executing Postgres/DuckDB
+ * Live Query Monitor — real-time view of every executing ClickHouse/Postgres
  * statement, with attribution, caller frame, pool slot, and a kind-aware
  * kill button, plus shared TanStack ColumnDef builders for ActiveTable and CompletedTable.
  */
@@ -18,6 +18,7 @@ import { ConfirmDialog, PageHeader } from '@/components/ui/confirm-dialog'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useCopyToClipboard } from '@/hooks/useSSE'
 import { adminJson, adminJsonResult, extractApiError, queryKeys } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   type ActiveRow,
   type AnyRow,
@@ -99,13 +100,15 @@ export function QueryMonitorPage() {
         '/api/admin/app-config/query-monitor',
         { signal },
       ),
+    enabled: !isCloudMode(),
     staleTime: 60_000,
   })
-  const enabled = cfg?.enabled !== false
+  const enabled = !isCloudMode() && cfg?.enabled !== false
   const includeCompleted = viewMode !== 'live'
   const lastSeqRef = React.useRef(0)
   const completedRef = React.useRef<Map<number, CompletedRow>>(new Map())
   const resetPendingRef = React.useRef(false)
+  const lastIncludeCompletedRef = React.useRef(includeCompleted)
 
   const invalidateSnapshots = React.useCallback(
     () => queryClient.invalidateQueries({ queryKey: queryKeys.admin.queryMonitorSnapshotAll() }),
@@ -115,8 +118,9 @@ export function QueryMonitorPage() {
   const snapshotQuery = useQuery<SnapshotResponse>({
     queryKey: queryKeys.admin.queryMonitorSnapshot(includeCompleted),
     queryFn: async ({ signal }) => {
-      if (resetPendingRef.current) {
+      if (resetPendingRef.current || lastIncludeCompletedRef.current !== includeCompleted) {
         resetPendingRef.current = false
+        lastIncludeCompletedRef.current = includeCompleted
         lastSeqRef.current = 0
         completedRef.current = new Map()
       }
@@ -150,11 +154,6 @@ export function QueryMonitorPage() {
       (query.state.data as SnapshotResponse | undefined)?.active?.length ? 300 : 1500,
     refetchIntervalInBackground: false,
   })
-
-  React.useEffect(() => {
-    resetPendingRef.current = true
-    void invalidateSnapshots()
-  }, [viewMode, invalidateSnapshots])
 
   const wasVisibleRef = React.useRef(visible)
   React.useEffect(() => {
@@ -312,7 +311,7 @@ export function QueryMonitorPage() {
     <div className="space-y-6" data-testid="admin-queries-root">
       <PageHeader
         title="Live Query Monitor"
-        description="Real-time view of every executing DuckDB and Postgres query. Click a row to see the full SQL."
+        description="Real-time view of every executing ClickHouse and Postgres query. Click a row to see the full SQL."
       >
         <BackToAdminLink variant="secondary" prefetch={false} />
       </PageHeader>

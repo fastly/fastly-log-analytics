@@ -1,50 +1,38 @@
 import { Suspense } from 'react'
 import { HydrationBoundary } from '@tanstack/react-query'
 
-import { fetchAssetsServerSide, resolvePageServiceId, seedDehydratedState } from '@/lib/ssr/upstream'
+import {
+  fetchAssetsServerSide,
+  seedReportPage,
+  type ReportSearchParams,
+} from '@/lib/ssr/upstream'
 import AssetsClient from './_sections/AssetsClient'
 import AssetsLoading from './loading'
 
 export const dynamic = 'force-dynamic'
 
-export default async function AssetsShieldPage({
+export default function AssetsShieldPage({
   searchParams,
 }: {
-  searchParams: Promise<{
-    service?: string | string[]
-    start_time?: string | string[]
-    end_time?: string | string[]
-    range?: string | string[]
-    filters?: string | string[]
-  }>
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const params = await searchParams
-  const serviceId = await resolvePageServiceId(params)
-  const isDefaultView =
-    !params.start_time && !params.end_time && !params.range && !params.filters
-
   return (
     <Suspense fallback={<AssetsLoading />}>
-      <AssetsHydratedSection serviceId={serviceId} isDefaultView={isDefaultView} />
+      <AssetsHydratedSection searchParams={searchParams} />
     </Suspense>
   )
 }
 
 async function AssetsHydratedSection({
-  serviceId,
-  isDefaultView,
+  searchParams,
 }: {
-  serviceId: string | undefined
-  isDefaultView: boolean
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const now = new Date()
-  const seed = isDefaultView ? await fetchAssetsServerSide(serviceId, now) : null
-  const dehydratedState = seed
-    ? seedDehydratedState(
-        ['assets', 'aggregates', serviceId, seed.rangeToken, seed.anchor, {}],
-        seed.data,
-      )
-    : null
+  const { now, dehydratedState } = await seedReportPage({
+    searchParams,
+    fetchSeed: fetchAssetsServerSide,
+    namespace: ['assets', 'aggregates'],
+  })
 
   return (
     <HydrationBoundary state={dehydratedState}>

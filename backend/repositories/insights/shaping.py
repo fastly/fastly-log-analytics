@@ -1,7 +1,6 @@
-"""Cross-engine insight post-processing, severity scoring, evidence formatting, and card assembly.
+"""Insight post-processing, severity scoring, evidence formatting, and card assembly.
 
-Shared between the DuckDB insights repository (``backend/repositories/insights/repository.py``)
-and the High-Scale ClickHouse insights service (``backend/high_scale/insights/``).
+Used by the ClickHouse insights service (``backend/high_scale/insights/``).
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from backend.core.cache_state import ratio
 from backend.repositories.utils.response_shaping import (
     build_cache_collapse_breakdown,
     build_insight_asn_context,
@@ -22,7 +22,6 @@ from backend.utils.date_utils import parse_iso_utc
 
 TOP_K_INSIGHT_ITEMS = 15
 
-# ── 1. Shared Token & Regex Constants ────────────────────────────────────────
 
 NEW_PROBES: list[str] = [
     "admin",
@@ -109,9 +108,6 @@ def fingerprint_column(present: Collection[str]) -> str | None:
     return None
 
 
-# ── 2. Time Window Clamping, History Hours & Cache Key Construction ──────────
-
-
 def clamp_insight_window(
     window_hours: float,
     baseline_hours: float,
@@ -192,21 +188,18 @@ def build_insights_cache_key(
     key_clamp = resolve_clamp_cache_key(clamp_start, clamp_end, clamp_cache_key)
     filter_key_part = ""
     if filters:
-        from backend.repositories.utils.filters import filter_spec_attr
+        from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs
 
         f_items = []
         for k in sorted(filters.keys()):
-            spec = filters[k]
-            mode = filter_spec_attr(spec, "mode") or "include"
-            vals = filter_spec_attr(spec, "values") or []
-            if vals:
-                f_items.append(f"{k}:{mode}:{','.join(str(v) for v in vals)}")
+            for spec in iter_filter_specs(filters[k]):
+                mode = filter_spec_attr(spec, "mode") or "include"
+                vals = filter_spec_attr(spec, "values") or []
+                if vals:
+                    f_items.append(f"{k}:{mode}:{','.join(str(v) for v in vals)}")
         if f_items:
             filter_key_part = ":" + "|".join(f_items)
     return f"{source_name}:{window_hours}:{baseline_hours}:{key_clamp}:{int(mask_ips)}{filter_key_part}"
-
-
-# ── 3. Investigate URL, Severity, Summary & Card Assembly ────────────────────
 
 
 def iso_or_str(val: Any) -> str:
@@ -404,9 +397,6 @@ def shape_insight_card_from_rows(
     )
 
 
-# ── 4. Cache-Collapse Detail Shaping ─────────────────────────────────────────
-
-
 def compute_cache_collapse_rates(
     w_hits: int,
     w_miss: int,
@@ -418,9 +408,8 @@ def compute_cache_collapse_rates(
     b_total: int,
 ) -> tuple[float, float, float, float]:
     """Return ``(w_hit_rate, b_hit_rate, w_pass_rate, b_pass_rate)`` in ``[0.0, 1.0]``."""
-    w_cacheable, b_cacheable = w_hits + w_miss, b_hits + b_miss
-    w_rate = (w_hits / w_cacheable) if w_cacheable else 0.0
-    b_rate = (b_hits / b_cacheable) if b_cacheable else 0.0
+    w_rate = ratio("hit_ratio", {"hit": w_hits, "miss": w_miss}) or 0.0
+    b_rate = ratio("hit_ratio", {"hit": b_hits, "miss": b_miss}) or 0.0
     w_pass_rate = (w_pass / w_total) if w_total else 0.0
     b_pass_rate = (b_pass / b_total) if b_total else 0.0
     return w_rate, b_rate, w_pass_rate, b_pass_rate
@@ -469,7 +458,7 @@ def shape_cache_collapse_detail(
     iso_formatter: Callable[[Any], str] | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Assemble the complete cache-collapse drill-down payload across DuckDB and ClickHouse."""
+    """Assemble the complete cache-collapse drill-down payload."""
     fmt = iso_formatter or iso_or_str
     w_hits, w_miss, w_pass, w_total, b_hits, b_miss, b_pass, b_total = rates
     w_rate, b_rate, w_pass_rate, b_pass_rate = compute_cache_collapse_rates(
@@ -482,6 +471,7 @@ def shape_cache_collapse_detail(
             r["real_hits"] if isinstance(r, Mapping) else r[2],
             r["misses"] if isinstance(r, Mapping) else r[3],
             b_rate,
+            baseline_hit_rate_defined=b_hits + b_miss > 0,
         )
         for r in timeline_rows
     ]
@@ -492,6 +482,7 @@ def shape_cache_collapse_detail(
         "recent_misses": recent_misses,
         "breakdown": build_cache_collapse_breakdown(w_hits, w_miss, w_pass, w_total),
         "baseline_hit_rate": float(b_rate) * 100,
+        "baseline_hit_rate_defined": b_hits + b_miss > 0,
         "window_hit_rate": float(w_rate) * 100,
         "baseline_pass_rate": float(b_pass_rate) * 100,
         "window_pass_rate": float(w_pass_rate) * 100,
@@ -500,9 +491,6 @@ def shape_cache_collapse_detail(
     if include_has_data:
         payload["has_data"] = bool(w_total + b_total)
     return payload
-
-
-# ── 5. Anomaly Threshold & Top-K Helpers ─────────────────────────────────────
 
 
 def share_exceeded(

@@ -2,8 +2,10 @@
 
 import React from 'react'
 import { Globe, MapPin, Server } from 'lucide-react'
-import type { ColumnDef, VisibilityState } from '@tanstack/react-table'
+import type { ColumnVisibilityState, RowData, SortingState } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import {
   columnHeader,
@@ -13,6 +15,7 @@ import {
   msCell,
   PopLabel,
 } from '@/components/DataTable'
+import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
 import { cn, formatBytes, formatCount } from '@/lib/utils'
 import {
   ApproxBadge,
@@ -28,17 +31,19 @@ import {
 
 type LatencyRow = { p50_ms?: number | null; p95_ms?: number | null; requests: number }
 
-const requestsCol = <TRow extends LatencyRow>(): ColumnDef<TRow> => ({
+const markedMs = (mark: string, value: number | null | undefined) => mark ? <span>{`${mark}${value?.toFixed(1) ?? ''}ms`}</span> : msCell(value)
+
+const requestsCol = <TRow extends LatencyRow>(mark = ''): ColumnDef<TRow> => ({
   accessorKey: 'requests', id: 'requests', meta: { label: 'Requests' }, header: columnHeader('Reqs'),
-  cell: ({ row }) => formatCount(row.original.requests),
+  cell: ({ row }) => `${mark}${formatCount(row.original.requests)}`,
 })
-const p50Col = <TRow extends LatencyRow>(): ColumnDef<TRow> => ({
+const p50Col = <TRow extends LatencyRow>(mark = ''): ColumnDef<TRow> => ({
   accessorKey: 'p50_ms', id: 'p50_ms', meta: { label: 'Median (P50)' }, header: columnHeader('P50'),
-  cell: ({ row }) => msCell(row.original.p50_ms),
+  cell: ({ row }) => markedMs(mark, row.original.p50_ms),
 })
-const p95Col = <TRow extends LatencyRow>(): ColumnDef<TRow> => ({
+const p95Col = <TRow extends LatencyRow>(mark = ''): ColumnDef<TRow> => ({
   accessorKey: 'p95_ms', id: 'p95_ms', meta: { label: 'P95 Latency' }, header: columnHeader('P95'),
-  cell: ({ row }) => msCell(row.original.p95_ms),
+  cell: ({ row }) => markedMs(mark, row.original.p95_ms),
 })
 
 const URL_COLUMNS: ColumnDef<OriginSlowUrlRow>[] = [
@@ -65,17 +70,25 @@ const POP_COLUMNS: ColumnDef<OriginPopLatencyRow>[] = [
   },
 ]
 
-const IP_COLUMNS: ColumnDef<OriginIpHealthRow>[] = [
+const ipColumns = (rollup?: NetworkRollupMeta): ColumnDef<OriginIpHealthRow>[] => [
   {
     accessorKey: 'oip', id: 'oip', meta: { label: 'Origin IP' }, header: columnHeader('Origin IP'),
     cell: ({ row }) => <FilterValueCell filters={[{ column: 'oip', value: row.original.oip }]} className="font-mono text-xs" />,
   },
-  requestsCol(),
-  p50Col(),
-  p95Col(),
+  requestsCol(boundMark(rollup, 'ip_health.requests')),
+  p50Col(approxMark(rollup, 'ip_health.p50_ms')),
+  p95Col(approxMark(rollup, 'ip_health.p95_ms')),
   {
     accessorKey: 'error_pct', id: 'error_pct', meta: { label: '5xx Errors %' }, header: columnHeader('5xx %'),
-    cell: ({ row }) => <span className={cn((row.original.error_pct ?? 0) > 1 ? 'text-destructive font-bold' : '')}>{row.original.error_pct}%</span>,
+    cell: ({ row }) => {
+      const val = row.original.error_pct
+      if (val == null) return '—'
+      return (
+        <span className={cn(val > 1 ? 'text-destructive font-bold' : '')}>
+          {`${approxMark(rollup, 'ip_health.error_pct')}${val}%`}
+        </span>
+      )
+    },
   },
 ]
 
@@ -89,28 +102,32 @@ export interface LatencyHeatmapProps {
   slowUrls: SectionQuery<OriginSlowUrls>
   popLatency: SectionQuery<OriginPopLatency>
   ipHealth: SectionQuery<OriginIpHealth>
+  /** Present when Cloud answered IP health from summaries; drives the ≈ and ≥ marks. */
+  ipRollup?: NetworkRollupMeta
   summary: SectionQuery<OriginSummary>
-  urlVisibility: VisibilityState
-  setUrlVisibility: (visibility: VisibilityState) => void
+  urlVisibility: ColumnVisibilityState
+  setUrlVisibility: (visibility: ColumnVisibilityState) => void
   onUrlVisChange: (id: string, visible: boolean) => void
-  popVisibility: VisibilityState
-  setPopVisibility: (visibility: VisibilityState) => void
+  popVisibility: ColumnVisibilityState
+  setPopVisibility: (visibility: ColumnVisibilityState) => void
   onPopVisChange: (id: string, visible: boolean) => void
-  ipVisibility: VisibilityState
-  setIpVisibility: (visibility: VisibilityState) => void
+  ipVisibility: ColumnVisibilityState
+  setIpVisibility: (visibility: ColumnVisibilityState) => void
   onIpVisChange: (id: string, visible: boolean) => void
 }
 
 export function LatencyHeatmap({
-  slowUrls, popLatency, ipHealth, summary,
+  slowUrls, popLatency, ipHealth, ipRollup, summary,
   urlVisibility, setUrlVisibility, onUrlVisChange,
   popVisibility, setPopVisibility, onPopVisChange,
   ipVisibility, setIpVisibility, onIpVisChange,
 }: LatencyHeatmapProps) {
   const { isFieldActive } = useActiveLogFields()
+  const ipCols = React.useMemo(() => ipColumns(ipRollup), [ipRollup])
 
-  const renderTableCard = <TRow,>(cfg: {
+  const renderTableCard = <TRow extends RowData>(cfg: {
     title: string
+    description?: string
     icon: React.ReactNode
     query: {
       data?: { rows?: TRow[]; _approx?: boolean | null; _approx_note?: string | null }
@@ -122,20 +139,22 @@ export function LatencyHeatmap({
     help: string
     defaultApproxNote: string
     columnIds: string[]
-    visibility: VisibilityState
-    setVisibility: (v: VisibilityState) => void
+    visibility: ColumnVisibilityState
+    setVisibility: (v: ColumnVisibilityState) => void
     onVisChange: (id: string, visible: boolean) => void
     columns: ColumnDef<TRow>[]
+    initialSorting?: SortingState
     emptyMessage: string
   }) => (
     <AnalyticsCard
       title={cfg.title}
+      description={cfg.description}
       icon={cfg.icon}
       isLoading={cfg.query.isLoading}
       isFetching={cfg.query.isFetching}
       loadingMessage={cfg.loadingMessage}
       error={cfg.query.error as AnalyticsCardError | null}
-      className="min-h-[480px] [contain-intrinsic-size:480px] [content-visibility:auto]"
+      className="min-h-[480px]"
       contentClassName="p-0"
       helpContent={<p>{cfg.help}</p>}
       headerAction={
@@ -152,6 +171,7 @@ export function LatencyHeatmap({
         data={cfg.query.data?.rows || []}
         emptyMessage={cfg.query.isLoading ? '' : cfg.emptyMessage}
         hideToolbar
+        initialSorting={cfg.initialSorting}
         columnVisibility={cfg.visibility}
         onColumnVisibilityChange={cfg.setVisibility}
       />
@@ -163,6 +183,7 @@ export function LatencyHeatmap({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
         {renderTableCard({
           title: 'Slowest URLs at Origin',
+          description: 'Includes URLs with ≥ 50 requests in the selected window',
           icon: <Server className="h-4 w-4" />,
           query: slowUrls,
           loadingMessage: 'Loading slowest URLs at origin...',
@@ -173,7 +194,10 @@ export function LatencyHeatmap({
           setVisibility: setUrlVisibility,
           onVisChange: onUrlVisChange,
           columns: URL_COLUMNS,
-          emptyMessage: isFieldActive('ottfb') ? 'No slow URLs in this time range.' : 'Requires Origin Metrics (Group L) fields to be enabled.',
+          initialSorting: [{ id: 'p50_ms', desc: true }],
+          emptyMessage: areCatalogRequirementsMet('origin_slow_urls', isFieldActive)
+            ? 'No slow URLs in this time range.'
+            : (GENERATED_WIDGET_PREREQS.origin_slow_urls.prereq_message ?? ''),
         })}
         {renderTableCard({
           title: 'Origin Performance by POP',
@@ -187,15 +211,16 @@ export function LatencyHeatmap({
           setVisibility: setPopVisibility,
           onVisChange: onPopVisChange,
           columns: POP_COLUMNS,
-          emptyMessage: isFieldActive('ottfb') && isFieldActive('pop')
+          emptyMessage: areCatalogRequirementsMet('origin_pop_latency', isFieldActive)
             ? 'No POP latency data in this time range.'
-            : 'Requires Origin Metrics (Group L) and Infrastructure (Group C) fields to be enabled.',
+            : (GENERATED_WIDGET_PREREQS.origin_pop_latency.prereq_message ?? ''),
         })}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {renderTableCard({
           title: 'Origin IP Health',
+          description: 'Includes origin IPs with ≥ 10 requests in the selected window',
           icon: <Globe className="h-4 w-4" />,
           query: ipHealth,
           loadingMessage: 'Loading origin IP health...',
@@ -205,8 +230,10 @@ export function LatencyHeatmap({
           visibility: ipVisibility,
           setVisibility: setIpVisibility,
           onVisChange: onIpVisChange,
-          columns: IP_COLUMNS,
-          emptyMessage: isFieldActive('oip') ? 'No origin IP data in this time range.' : 'Requires Origin Metrics (Group L) fields to be enabled.',
+          columns: ipCols,
+          emptyMessage: areCatalogRequirementsMet('origin_ip_health', isFieldActive)
+            ? 'No origin IP data in this time range.'
+            : (GENERATED_WIDGET_PREREQS.origin_ip_health.prereq_message ?? ''),
         })}
 
         <AnalyticsCard
@@ -216,7 +243,7 @@ export function LatencyHeatmap({
           isFetching={summary.isFetching}
           loadingMessage="Loading origin payload size..."
           error={summary.error as AnalyticsCardError | null}
-          className="min-h-[220px] [contain-intrinsic-size:220px] [content-visibility:auto]"
+          className="min-h-[220px]"
           helpContent={<p>The median size of the response body transferred from the origin to Fastly.</p>}
         >
           <div className="flex flex-col items-center justify-center py-4 text-center">
@@ -225,14 +252,16 @@ export function LatencyHeatmap({
             </div>
             <div className="text-xs text-muted-foreground">Median Response Size (obytes)</div>
             <div className="w-full h-2 bg-muted rounded-full mt-4 overflow-hidden flex">
-              <div
-                className="bg-primary h-full transition-all"
-                style={{ width: `${Math.min(100, ((summary.data?.ottfb_p50_ms || 0) / (summary.data?.ottlb_p50_ms || 1)) * 100)}%` }}
-              />
+              {summary.data?.ottfb_p50_ms != null && summary.data?.ottlb_p50_ms != null && summary.data.ottlb_p50_ms > 0 && (
+                <div
+                  className="bg-primary h-full transition-all"
+                  style={{ width: `${Math.min(100, (summary.data.ottfb_p50_ms / summary.data.ottlb_p50_ms) * 100)}%` }}
+                />
+              )}
             </div>
             <div className="flex justify-between w-full mt-1 text-[10px] uppercase font-bold text-muted-foreground">
-              <span>TTFB</span>
-              <span>TTLB</span>
+              <span>TTFB{summary.data?.ottfb_p50_ms != null ? ` (${summary.data.ottfb_p50_ms.toFixed(1)}ms)` : ''}</span>
+              <span>TTLB{summary.data?.ottlb_p50_ms != null ? ` (${summary.data.ottlb_p50_ms.toFixed(1)}ms)` : ''}</span>
             </div>
           </div>
         </AnalyticsCard>

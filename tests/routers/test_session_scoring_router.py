@@ -1,5 +1,3 @@
-"""Tests for backend.routers.session_scoring — enable/disable/status/admin/analytics endpoints."""
-
 from __future__ import annotations
 
 import json
@@ -10,30 +8,26 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import duckdb
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 import backend.routers.session_scoring as _admin
 import backend.routers.session_scoring as _ssa
 import backend.scoring as _labels
 from backend import config as svcconfig
-from backend.core.duckdb import _clear_schema_cache
 from backend.core.request_context import build_request_context
 from backend.core.share_db import apply_pii_policy
 from backend.main import app
 from backend.models.analytics import ScoringL2EnforceBody
-from backend.repositories._base import _safe_table
-from backend.repositories.sessions import _SCORING_COLUMN_TYPES
 from backend.routers import session_scoring as _ss
 from backend.routers.session_scoring import _build_l2_enforce_block
 from backend.routers.session_scoring import router as scoring_router
+from backend.routers.session_scoring.scoring_analytics import _SCORING_COLUMNS
 from backend.scoring import EvaluationResult, MatrixStats, TransitionMatrix
 from backend.utils.date_utils import parse_iso_utc
 from backend.utils.remote_access import _is_blocked_path
 from tests._helpers.config_fakes import mutate_via_save
-from tests._helpers.duckdb_fixtures import generate_mock_logs, insert_mock_logs
 from tests.conftest import MOCK_SERVICE_ID, override_request_context
 
 LOG_SVC = "TestScoringRouterSvc"
@@ -47,10 +41,22 @@ _ADMIN_ONLY_COMPOSITE_KEYS = {"evaluation", "evaluation_per_reason"}
 @pytest.fixture
 def _clear_analytics_cache_between_tests(monkeypatch):
     monkeypatch.setattr("backend.provision.fastly_api.service_has_scoring_pragmas", lambda *a, **kw: True)
-    for cache in (_ss._analytics_cache, _ss._inflight, _ss._scoring_svc_version_cache, _ss._scoring_pragma_cache):
+    for cache in (
+        _ss._analytics_cache,
+        _ss._inflight,
+        _ss._scoring_svc_version_cache,
+        _ss._scoring_pragma_cache,
+        _ss._scoring_pragma_missing_cache,
+    ):
         cache.clear()
     yield
-    for cache in (_ss._analytics_cache, _ss._inflight, _ss._scoring_svc_version_cache, _ss._scoring_pragma_cache):
+    for cache in (
+        _ss._analytics_cache,
+        _ss._inflight,
+        _ss._scoring_svc_version_cache,
+        _ss._scoring_pragma_cache,
+        _ss._scoring_pragma_missing_cache,
+    ):
         cache.clear()
 
 
@@ -148,7 +154,7 @@ def _capture_cfg_save(monkeypatch) -> dict:
 
 
 def _patch_query_logs(rows: list[dict]):
-    return patch("backend.repositories.sessions.query_logs", return_value=rows)
+    return patch("backend.routers.session_scoring.scoring_analytics.query_logs", return_value=rows)
 
 
 def _fake_request(analyst_session):
@@ -161,9 +167,6 @@ def _assert_analyst_projected(row: dict, *, check_safe: bool = False) -> None:
     if check_safe:
         for k in _LABEL_SAFE_KEYS:
             assert k in row, f"analyst response should include {k!r}"
-
-
-# ── /scoring/status & edge drift ─────────────────────────────────────────────
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -207,8 +210,11 @@ def test_status_surfaces_preflight_pragmas_ready_when_disabled_and_token_present
         r1 = client.get(f"/api/services/{LOG_SVC}/scoring/status")
         assert r1.status_code == 200 and r1.json()["enabled"] is False
         assert r1.json()["preflight_pragmas_ready"] is False
+        r1b = client.get(f"/api/services/{LOG_SVC}/scoring/config")
+        assert r1b.json()["status"]["preflight_pragmas_ready"] is False
         assert mock_probe.call_count == 1
 
+    _ss._scoring_pragma_missing_cache.clear()
     with patch("backend.provision.fastly_api.service_has_scoring_pragmas", return_value=True) as mock_probe2:
         r2 = client.get(f"/api/services/{LOG_SVC}/scoring/status")
         r3 = client.get(f"/api/services/{LOG_SVC}/scoring/status")
@@ -306,9 +312,6 @@ def test_status_and_admin_service_id_validation(client, with_config):
         assert client.get(f"/api/services/{bad_svc}/scoring/threshold").status_code == 422
 
 
-# ── /scoring/enable & /scoring/disable ───────────────────────────────────────
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_enable_token_resolution(client, with_config):
     with_config[LOG_SVC] = {"service_id": LOG_SVC, "fastly_api_key": ""}
@@ -379,9 +382,6 @@ def test_enable_blocked_when_preflight_pragmas_missing(client, with_config, monk
         assert internal not in msg
 
 
-# ── /scoring/labels CRUD & analyst PII projection ────────────────────────────
-
-
 def _post_label(client, **payload):
     return client.post(f"/api/services/{LOG_SVC}/scoring/labels", json=payload)
 
@@ -403,7 +403,6 @@ def test_labels_crud_and_validation(client):
     assert _post_label(client, sid="abc", label="ugly").status_code == 400
     assert _post_label(client, sid="uncertain1", label="neutral").json()["label"] == "neutral"
 
-    # Upsert on same sid
     r1 = _post_label(client, sid="samesid01", label="bad")
     r2 = _post_label(client, sid="samesid01", label="good", notes="actually fine")
     assert r1.json()["id"] == r2.json()["id"] and r2.json()["label"] == "good"
@@ -414,13 +413,11 @@ def test_labels_crud_and_validation(client):
     ]
     assert len(matches) == 1
 
-    # Patch notes & invalid label
     created = _post_label(client, sid="patchme", label="bad", notes="initial").json()
     rp = _patch_label(client, created["id"], notes="revised")
     assert rp.status_code == 200 and rp.json()["notes"] == "revised" and rp.json()["label"] == "bad"
     assert _patch_label(client, created["id"], label="ugly").status_code == 400
 
-    # Idempotent delete
     del_id = _post_label(client, sid="deleteme", label="bad").json()["id"]
     assert client.delete(f"/api/services/{LOG_SVC}/scoring/labels/{del_id}").status_code == 200
     assert client.delete(f"/api/services/{LOG_SVC}/scoring/labels/{del_id}").status_code == 200
@@ -443,7 +440,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     }
     _assert_analyst_projected(_ss._project_label_for_analyst(full), check_safe=True)
 
-    # Admin gets full PII
     created = _post_label(
         client,
         sid="admin-pii-test",
@@ -461,7 +457,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     for k in _LABEL_PII_KEYS:
         assert k in admin_row
 
-    # Analyst GET/POST/PATCH responses omit PII, and write paths strip PII / protect notes
     monkeypatch.setattr(_ss, "_is_analyst_request", lambda req: True)
     analyst_row = next(
         r
@@ -491,9 +486,6 @@ def test_labels_analyst_pii_projection_and_write_protection(client, monkeypatch)
     _assert_analyst_projected(r_patch.json())
     stored_patched = next(row for row in _labels.list_labels(LOG_SVC) if row["sid"] == "admin-pii-test")
     assert stored_patched["notes"] == "admin-original" and stored_patched["label"] == "good"
-
-
-# ── /scoring/analytics composite & read endpoints ────────────────────────────
 
 
 def _patch_composite_subcalls(monkeypatch, *, eval_raises=False):
@@ -588,15 +580,16 @@ def test_latency_timeseries_buckets_by_minute_for_1h_window(client, monkeypatch)
     captured: dict[str, str] = {}
 
     def _fake_query_logs(*args, **kwargs):
-        captured["sql"] = next((a for a in [*args, *kwargs.values()] if isinstance(a, str) and "date_trunc" in a), "")
+        captured["sql"] = next((a for a in [*args, *kwargs.values()] if isinstance(a, str) and "toStartOf" in a), "")
         return [{"hour": "2026-06-17 10:00:00", "scored_count": 1, "fail_open_count": 0}]
 
-    with patch("backend.repositories.sessions.query_logs", side_effect=_fake_query_logs):
+    with patch("backend.routers.session_scoring.scoring_analytics.query_logs", side_effect=_fake_query_logs):
         for hours, gran in ((1, "minute"), (24, "hour")):
             _ss._analytics_cache.clear()
             r = client.get(f"/api/services/{LOG_SVC}/scoring/latency-timeseries?since_hours={hours}")
             assert r.status_code == 200 and r.json()["granularity"] == gran
-            assert f"date_trunc('{gran}'" in captured["sql"]
+            fn_name = "toStartOfMinute(" if gran == "minute" else "toStartOfHour("
+            assert fn_name in captured["sql"]
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -618,9 +611,6 @@ def test_analytics_cache_bust_and_inflight_cleanup():
     produced = {"flag": False}
     _ss._cached(key, lambda: produced.__setitem__("flag", True) or {"foo": 999})
     assert produced["flag"] is False and key not in _ss._inflight
-
-
-# ── /scoring/evaluation, /curves, /threshold-preview, /retrain, /sessions, /health, /dashboard ──
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -657,7 +647,10 @@ def test_evaluation_and_curves_when_min_samples_met(client, with_config):
     with (
         _patch_labels(fake_labels, fake_counts),
         patch("backend.routers.session_scoring._load_matrix", return_value={"transitions": {}}),
-        patch("backend.repositories.sessions.reconstruct_labeled_sessions", return_value=reconstructed),
+        patch(
+            "backend.routers.session_scoring.scoring_analytics._reconstruct_labeled_sessions",
+            return_value=reconstructed,
+        ),
         patch("backend.scoring.evaluate_from_persisted_scores", return_value=fake_result),
     ):
         r_eval = client.get(f"/api/services/{LOG_SVC}/scoring/evaluation")
@@ -668,7 +661,6 @@ def test_evaluation_and_curves_when_min_samples_met(client, with_config):
     assert c_body["has_min_samples"] is True and c_body["auc"] == 1.0
     assert len(c_body["roc"]) == 101 and len(c_body["pr"]) == 101
 
-    # Missing matrix graceful error
     _ss._analytics_cache.clear()
     with (
         _patch_labels(fake_labels, fake_counts),
@@ -706,8 +698,7 @@ def test_threshold_preview_bucketing_and_extremes(client, with_config):
     assert body["passed"]["good"] == 1 and body["passed"]["bad"] == 1
     assert abs(body["precision"] - 2 / 3) < 0.01 and abs(body["recall"] - 2 / 3) < 0.01
 
-    # Extreme thresholds (0 vs 100)
-    _provisioned_cols = [{"column_name": c} for c in ("edge", *tuple(_SCORING_COLUMN_TYPES))]
+    _provisioned_cols = [{"column_name": c} for c in ("edge", *tuple(_SCORING_COLUMNS))]
     call_count = {"n": 0}
 
     def _route_query(_service_id, sql, *_args, **_kwargs):
@@ -721,7 +712,7 @@ def test_threshold_preview_bucketing_and_extremes(client, with_config):
         )
 
     with (
-        patch("backend.repositories.sessions.query_logs", side_effect=_route_query),
+        patch("backend.routers.session_scoring.scoring_analytics.query_logs", side_effect=_route_query),
         _patch_labels([], {"good": 0, "bad": 0, "neutral": 0}),
     ):
         _ss._analytics_cache.clear()
@@ -751,11 +742,14 @@ def test_retrain_smoke(client, with_config, tmp_path):
         transitions=12,
         routes_seen=2,
     )
+    fake_hs = SimpleNamespace(client=SimpleNamespace(execute=lambda *a, **kw: []))
 
     with (
-        patch("backend.core.duckdb.get_source_for_service", return_value={"name": LOG_SVC}),
-        patch("backend.core.duckdb.get_connection") as mock_get_con,
-        patch("backend.scoring.extract_traces", return_value=iter([])),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": LOG_SVC}),
+        patch(
+            "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+            return_value=SimpleNamespace(resolve=lambda _sid: fake_hs),
+        ),
         patch("backend.scoring.build_matrix", return_value=(fake_matrix, fake_stats)),
         _patch_labels([], {"good": 0, "bad": 0, "neutral": 0}),
         patch("backend.provision.session_scoring_orchestrator._MATRIX_PATH", tmp_path / "matrix.json"),
@@ -763,7 +757,6 @@ def test_retrain_smoke(client, with_config, tmp_path):
         patch("backend.routers.session_scoring.resolve_fastly_token", return_value="tok"),
         patch("backend.core.fastly.client.fastly_raw") as mock_raw,
     ):
-        mock_get_con.return_value.close = lambda: None
         r = client.post(f"/api/services/{LOG_SVC}/scoring/retrain?since_days=7")
     assert r.status_code == 200
     body = r.json()
@@ -830,38 +823,6 @@ def test_scoring_health_wire_shape_and_fail_open_breakdown(client, with_config):
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
-def test_scoring_dashboard_returns_all_subobjects(client, with_config):
-    with_config[LOG_SVC] = {"service_id": LOG_SVC, "scoring": {"enabled": True, "scoring_service_id": "scorer-x"}}
-    with _patch_labels([], {"good": 0, "bad": 0, "neutral": 0}), _patch_query_logs([]):
-        r = client.get(f"/api/services/{LOG_SVC}/scoring/dashboard?since_hours=24&threshold=75")
-    assert r.status_code == 200
-    body = r.json()
-    for key in (
-        "since_hours",
-        "threshold",
-        "status",
-        "evaluation",
-        "evaluation_per_reason",
-        "health",
-        "top_flagged",
-        "score_distribution",
-        "compliance_breakdown",
-        "curves",
-        "threshold_preview",
-        "config_threshold",
-        "exclude_regex",
-        "enforce_status_code",
-    ):
-        assert key in body
-    assert "threshold" in body["config_threshold"] and "enforced" in body["config_threshold"]
-    assert "current" in body["exclude_regex"] and "default" in body["exclude_regex"]
-    assert "current" in body["enforce_status_code"] and "effective" in body["enforce_status_code"]
-
-
-# ── /scoring/threshold, /matrix-versions, /audit ────────────────────────────
-
-
-@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_scoring_threshold_get_and_put(client, with_config, monkeypatch):
     with_config[LOG_SVC] = {"service_id": LOG_SVC, "scoring": {"enabled": True}}
     r_get = client.get(f"/api/services/{LOG_SVC}/scoring/threshold")
@@ -907,7 +868,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
         r_list = client.get(f"/api/services/{LOG_SVC}/scoring/matrix-versions").json()
     assert len(r_list["versions"]) == 3 and r_list["current_version"] == "2026-06-03-c"
 
-    # Restore validation gates
     with patch("backend.core.metadata.base.restore_scoring_matrix_version") as mock_restore:
         assert client.post(f"/api/services/{LOG_SVC}/scoring/matrix-versions/2026-06-01-a/restore").status_code == 400
         assert client.post(
@@ -923,7 +883,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
         )
         mock_restore.assert_not_called()
 
-    # Restore 404 when missing in FOS
     with patch("backend.core.metadata.base.restore_scoring_matrix_version", return_value=None):
         assert (
             client.post(
@@ -932,7 +891,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
             == 404
         )
 
-    # Restore 500 when state_sync raises
     no_reraise_client = TestClient(app, raise_server_exceptions=False)
     with patch("backend.core.metadata.base.restore_scoring_matrix_version", side_effect=RuntimeError("S3 reset")):
         assert (
@@ -942,7 +900,6 @@ def test_matrix_versions_list_and_restore(client, with_config, monkeypatch, tmp_
             == 500
         )
 
-    # Restore happy path
     saved = _capture_cfg_save(monkeypatch)
     fake_shared_path = tmp_path / "matrix.json"
     fake_matrix_path = tmp_path / f"matrix_{LOG_SVC}.json"
@@ -998,9 +955,6 @@ def test_audit_readout_and_params(client, with_config):
     with patch("backend.core.metadata.list_scoring_audit", return_value=[]):
         assert client.get(f"/api/services/{LOG_SVC}/scoring/audit?limit=1000").status_code == 200
         assert client.get(f"/api/services/{LOG_SVC}/scoring/audit?limit=1001").status_code == 422
-
-
-# ── /scoring/enforce-threshold, /l2-enforce, /enforce-status-code ───────────
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
@@ -1112,7 +1066,6 @@ def test_l2_enforce_get_and_put(client, with_config):
 
     assert client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce", json={"enabled": True}).status_code == 400
 
-    # Enable from off writes flag + anchor
     with _capture_fastly_and_audit(
         get_handler=lambda _: (_ for _ in ()).throw(RuntimeError("Fastly API 404: not found"))
     ) as (writes, audits):
@@ -1121,15 +1074,22 @@ def test_l2_enforce_get_and_put(client, with_config):
     assert any((p or {}).get("item_value") == "1" for _, _, p in writes)
     assert audits[0][1] == "l2_enforce_enabled"
 
-    # Re-enable when already on preserves anchor
     with _capture_fastly_and_audit(get_handler=_get_l2_saturated) as (writes_on, _):
         r_on = client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce?confirm=true", json={"enabled": True}).json()
-    assert r_on["l2_enabled_at"] == 1700000000
+    assert r_on["l2_enabled_at"] == r_en["l2_enabled_at"]
     assert not any(
         path.endswith("/item/l2_enabled_at") or (p or {}).get("item_key") == "l2_enabled_at" for _, path, p in writes_on
     )
 
-    # Disable writes "0"
+    with_config[LOG_SVC] = _enforce_cfg()
+    with _capture_fastly_and_audit(get_handler=_get_l2_saturated) as (writes_legacy, _):
+        r_legacy = client.put(f"/api/services/{LOG_SVC}/scoring/l2-enforce?confirm=true", json={"enabled": True}).json()
+    assert r_legacy["l2_enabled_at"] == 1700000000
+    assert not any(
+        path.endswith("/item/l2_enabled_at") or (p or {}).get("item_key") == "l2_enabled_at"
+        for _, path, p in writes_legacy
+    )
+
     with _capture_fastly_and_audit(
         get_handler=lambda _: (_ for _ in ()).throw(RuntimeError("Fastly API 404: not found"))
     ) as (writes_off, audits_off):
@@ -1196,9 +1156,6 @@ def test_enforce_status_code_get_and_put(client, with_config):
     assert audit_calls[0][1] == "scoring_enforce_status_code_changed"
 
 
-# ── H3: analyst time-window clamp & _scoring_source degradation ──────────────
-
-
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_scoring_time_window_and_endpoint_clamping(monkeypatch):
     pred_admin, disc_admin = _ss._scoring_time_window(_fake_request(None), 24)
@@ -1209,19 +1166,19 @@ def test_scoring_time_window_and_endpoint_clamping(monkeypatch):
     )
     pred, disc = _ss._scoring_time_window(_fake_request(session), 168)
     assert "INTERVAL" not in pred and disc is not None
-    lits = re.findall(r"TIMESTAMPTZ '([^']+)'", pred)
+    lits = re.findall(r"parseDateTime64BestEffort\('([^']+)'", pred)
     span_h = (parse_iso_utc(lits[1]) - parse_iso_utc(lits[0])).total_seconds() / 3600
     assert 0.9 <= span_h <= 1.1
 
     captured: dict = {}
     monkeypatch.setattr(
-        "backend.repositories.sessions.query_logs",
+        "backend.routers.session_scoring.scoring_analytics.query_logs",
         lambda sid, sql, params=(): (
             captured.__setitem__("sql", sql) or [{"ip": "1.2.3.4", "ua": "Mozilla", "url": "/secret", "edge_score": 91}]
         ),
     )
     out_analyst = _ss.scoring_top_flagged(request=_fake_request(session), service_id="svc", since_hours=168, limit=50)
-    assert "TIMESTAMPTZ" in captured["sql"] and out_analyst["rows"][0]["url"] == "/secret"
+    assert "parseDateTime64BestEffort" in captured["sql"] and out_analyst["rows"][0]["url"] == "/secret"
 
     out_admin = _ss.scoring_top_flagged(request=_fake_request(None), service_id="svc", since_hours=24, limit=50)
     assert "INTERVAL 24 HOUR" in captured["sql"] and out_admin["rows"][0]["url"] == "/secret"
@@ -1234,56 +1191,43 @@ def test_scoring_time_window_and_endpoint_clamping(monkeypatch):
             or {sids[0]: [{"ts": "t", "url": "/secret", "status": 200, "ip": "1.2.3.4", "ua": "Mozilla"}]}
         ),
     )
-    _admin.scoring_session_events(request=_fake_request(session), service_id="svc", sid="abc", since_days=90)
-    assert captured["ts_predicate"] is not None and "TIMESTAMPTZ" in captured["ts_predicate"]
+    with pytest.raises(HTTPException) as exc_info:
+        _admin.scoring_session_events(request=_fake_request(session), service_id="svc", sid="abc", since_days=90)
+    assert exc_info.value.status_code == 403 and exc_info.value.detail["error"] == "pii_policy_violation"
+    unmasked_session = SimpleNamespace(
+        query_window_hours=1, query_start_time=None, query_end_time=None, pii_policy={"mask_ips": False}
+    )
+    _admin.scoring_session_events(request=_fake_request(unmasked_session), service_id="svc", sid="abc", since_days=90)
+    assert captured["ts_predicate"] is not None and "parseDateTime64BestEffort" in captured["ts_predicate"]
     _admin.scoring_session_events(request=_fake_request(None), service_id="svc", sid="abc", since_days=90)
     assert captured["ts_predicate"] is None
 
 
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_scoring_source_and_pre_enablement_degradation(monkeypatch):
-    assert _ss._scoring_source("logs_x", set(_SCORING_COLUMN_TYPES) | {"edge", "timestamp"}) == "logs_x"
-    assert _ss._scoring_source("logs_x", set()) == "logs_x"
     src = _ss._scoring_source("logs_x", {"edge", "timestamp", "ip"})
-    assert src.startswith("(SELECT *, ") and src.endswith(" FROM logs_x)")
-    for col, typ in _SCORING_COLUMN_TYPES.items():
-        assert f"CAST(NULL AS {typ}) AS {col}" in src
-    assert "edge_score_rtt_us" not in src
+    assert src.startswith("(SELECT ") and src.endswith(")")
+    assert "FROM request_facts" in src and "publication_state = 'visible'" in src
+    for col in _SCORING_COLUMNS:
+        assert f"AS {col}" in src
 
-    con = duckdb.connect(":memory:")
-    try:
-        con.execute(
-            "CREATE TABLE logs_noscore (timestamp TIMESTAMP, edge BOOLEAN, ip VARCHAR, ua VARCHAR, url VARCHAR, status INTEGER, country VARCHAR)"
-        )
-        con.execute("INSERT INTO logs_noscore VALUES (now()::TIMESTAMP, true, '1.2.3.4', 'UA', '/', 200, 'US')")
-
-        def fake_query_logs(service_id, sql, params=()):
-            cur = con.execute(sql, params) if params else con.execute(sql)
-            rows = cur.fetchall()
-            cnames = [d[0] for d in cur.description] if cur.description else []
-            return [dict(zip(cnames, r)) for r in rows]
-
-        monkeypatch.setattr("backend.repositories.sessions.query_logs", fake_query_logs)
-        req = _fake_request(None)
-        assert _ss.scoring_top_flagged(request=req, service_id="noscore", since_hours=24, limit=50)["rows"] == []
-        assert _ss.scoring_score_distribution(request=req, service_id="noscore", since_hours=24)["rows"] == []
-        assert _ss.scoring_compliance_breakdown(request=req, service_id="noscore", since_hours=24)["rows"] == []
-        assert _ss.scoring_latency_timeseries(request=req, service_id="noscore", since_hours=24)["has_latency"] is False
-        assert (
-            _ss.scoring_threshold_preview(request=req, service_id="noscore", threshold=75, since_hours=24)[
-                "total_scored_sessions"
-            ]
-            == 0
-        )
-        health = _ss.scoring_health(request=req, service_id="noscore", since_hours=24)
-        assert health["scored_rows"] == 0 and health["fire_rate_pct"] == 0.0 and health["top_reasons"] == []
-    finally:
-        con.close()
+    monkeypatch.setattr("backend.routers.session_scoring.scoring_analytics.query_logs", lambda sid, sql, params=(): [])
+    monkeypatch.setattr(_ss, "_table_columns", lambda sid: set())
+    req = _fake_request(None)
+    assert _ss.scoring_top_flagged(request=req, service_id="noscore", since_hours=24, limit=50)["rows"] == []
+    assert _ss.scoring_score_distribution(request=req, service_id="noscore", since_hours=24)["rows"] == []
+    assert _ss.scoring_compliance_breakdown(request=req, service_id="noscore", since_hours=24)["rows"] == []
+    assert _ss.scoring_latency_timeseries(request=req, service_id="noscore", since_hours=24)["has_latency"] is False
+    assert (
+        _ss.scoring_threshold_preview(request=req, service_id="noscore", threshold=75, since_hours=24)[
+            "total_scored_sessions"
+        ]
+        == 0
+    )
+    health = _ss.scoring_health(request=req, service_id="noscore", since_hours=24)
+    assert health["scored_rows"] == 0 and health["fire_rate_pct"] == 0.0 and health["top_reasons"] == []
 
 
-# ── Merged from tests/routers/test_session_scoring_admin.py ──
-
-# ── Merged from tests/routers/test_session_scoring_admin.py ──
 SVC = "TestScoringAdminSvc"
 
 
@@ -1341,8 +1285,6 @@ def _admin_enabled_cfg(**scoring_overrides: Any) -> dict[str, Any]:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringStatusAndComposites:
-    """Status, config composite, and dashboard composite contract tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_status_returns_enabled_state_and_strips_secrets(self, prefix: str):
         cfg = _admin_enabled_cfg()
@@ -1393,34 +1335,9 @@ class TestSessionScoringStatusAndComposites:
         assert body["enforce_status_code"]["effective"] == 429
         assert body["exclude_regex"]["is_default"] is True
 
-    @pytest.mark.parametrize("prefix", ["scoring"])
-    def test_dashboard_composite_returns_disabled_fast_path(self, prefix: str):
-        cfg = {"service_id": SVC, "scoring": {"enabled": False}}
-        client = TestClient(_make_app(analyst=False))
-        with (
-            patch("backend.config.load_config", return_value=cfg),
-            patch("backend.scoring.list_labels", return_value=[]),
-            patch("backend.scoring.counts_by_label", return_value={"good": 0, "bad": 0, "neutral": 0}),
-            patch("backend.repositories.sessions.query_logs", return_value=[]),
-        ):
-            res = client.get(f"/api/services/{SVC}/{prefix}/dashboard?since_hours=24&threshold=75")
-
-        assert res.status_code == 200
-        body = res.json()
-        assert body["since_hours"] == 24
-        assert body["threshold"] == 75
-        assert body["status"]["enabled"] is False
-        assert body["health"]["scored_rows"] == 0
-        assert body["top_flagged"]["rows"] == []
-        assert body["score_distribution"]["rows"] == []
-        assert body["compliance_breakdown"]["rows"] == []
-        assert body["threshold_preview"]["threshold"] == 75
-
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringThresholdAndEnforcement:
-    """Operator threshold, enforce-threshold, L2 enforcement, exclude-regex, and enforce-status-code tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_operator_threshold_get_and_put(self, prefix: str):
         cfg = _admin_enabled_cfg(operator_threshold=70)
@@ -1450,11 +1367,9 @@ class TestSessionScoringThresholdAndEnforcement:
             patch("backend.core.fastly.client.fastly", return_value={"item_value": "80"}) as mock_fastly,
             patch("backend.core.metadata.record_scoring_audit") as mock_audit,
         ):
-            # Missing ?confirm=true -> 400
             unconfirmed = client.put(f"/api/services/{SVC}/{prefix}/enforce-threshold", json={"threshold": 80})
             assert unconfirmed.status_code == 400
 
-            # With ?confirm=true -> 200
             confirmed = client.put(
                 f"/api/services/{SVC}/{prefix}/enforce-threshold?confirm=true",
                 json={"threshold": 80},
@@ -1567,8 +1482,6 @@ class TestSessionScoringThresholdAndEnforcement:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringMatrixAuditAndOperations:
-    """Matrix versions, restore, rotate-key, audit log, and labels tests."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     def test_matrix_versions_list_and_restore(self, prefix: str):
         cfg = _admin_enabled_cfg()
@@ -1647,15 +1560,12 @@ class TestSessionScoringMatrixAuditAndOperations:
 
 @pytest.mark.usefixtures("_reset_scoring_caches")
 class TestSessionScoringAdminRbacEnforcement:
-    """Analyst Path B sessions must receive 403 {"error": "admin_only"} on all session-scoring admin/mutation endpoints."""
-
     @pytest.mark.parametrize("prefix", ["scoring"])
     @pytest.mark.parametrize(
         ("method", "suffix", "payload"),
         [
             ("GET", "status", None),
             ("GET", "config", None),
-            ("GET", "dashboard", None),
             ("GET", "threshold", None),
             ("PUT", "threshold", {"threshold": 75}),
             ("GET", "enforce-threshold", None),
@@ -1685,10 +1595,8 @@ class TestSessionScoringAdminRbacEnforcement:
         payload: dict[str, Any] | None,
     ):
         path = f"/api/services/{SVC}/{prefix}/{suffix}"
-        # 1. Middleware path gate blocks the path
         assert _is_blocked_path(path) is True
 
-        # 2. Route-level require_admin dependency also blocks with 403 admin_only
         client = TestClient(_make_app(analyst=True))
         if method == "GET":
             res = client.get(path)
@@ -1701,7 +1609,6 @@ class TestSessionScoringAdminRbacEnforcement:
         assert res.json()["detail"]["error"] == "admin_only"
 
 
-# ── Merged from tests/routers/test_scoring_exclude_regex.py ──
 _SERVICE_ID = "svc-exclude-regex-test"
 
 
@@ -1745,7 +1652,7 @@ def test_get_returns_default_when_no_override(seeded_service):
     body = r.json()
     assert body["is_default"] is True
     assert body["current"] == ""
-    assert body["default"]  # non-empty
+    assert body["default"]
     assert body["effective"] == body["default"]
 
 
@@ -1819,8 +1726,6 @@ def test_validate_returns_error_for_disallowed_quote(seeded_service):
 
 
 def test_validate_does_not_persist_to_cfg(seeded_service):
-    """The whole point of the validate endpoint is that it's read-only —
-    a successful dry-run must NOT mutate cfg.scoring.exclude_url_regex."""
     cfg_before = svcconfig.load_config(_SERVICE_ID)
     stored_before = (cfg_before.get("scoring") or {}).get("exclude_url_regex")
 
@@ -2020,8 +1925,6 @@ def test_put_happy_path_with_stubbed_orchestrator(seeded_service):
 
 
 def test_put_reset_to_default(seeded_service):
-    """Empty regex resets to default; orchestrator gets called with ""
-    (which it maps to "use default" internally)."""
     cfg = svcconfig.load_config(_SERVICE_ID)
     cfg["scoring"]["exclude_url_regex"] = r"\.(prior|custom)$"
     svcconfig.save_config(_SERVICE_ID, cfg)
@@ -2052,20 +1955,16 @@ def test_put_reset_to_default(seeded_service):
 
 
 def test_scoring_vcl_excludes_query_params():
-    """Assert that the default asset exclusion regex does not match
-    excluded extensions in the query string parameter, but does match them in the path."""
     import re
 
     from backend.provision.session_scoring_orchestrator import DEFAULT_ASSET_EXT_REGEX
 
     pattern = re.compile(DEFAULT_ASSET_EXT_REGEX, re.IGNORECASE)
 
-    # Valid asset paths (should match and bypass scoring)
     assert pattern.search("/static/logo.png")
     assert pattern.search("/assets/styles.css")
     assert pattern.search("/js/app.js?v=1.2")
 
-    # Dynamic paths with query params containing asset extensions (should NOT match, so they are scored)
     assert not pattern.search("/api/v1/login?file=.png")
     assert not pattern.search("/api/v1/user?bypass=.css")
     assert not pattern.search("/index.html?extension=.js")
@@ -2099,8 +1998,6 @@ def test_validate_rejects_vcl_control_chars(seeded_service):
 
 @pytest.mark.security_regression
 def test_put_rejects_vcl_control_char_injection(seeded_service):
-    """PUT rejects regex with embedded control chars — a complementary
-    vector to the double-quote test."""
     with (
         TestClient(app) as c,
         patch.dict("os.environ", {"SCORING_REQUIRE_FALCO": "0"}),
@@ -2116,13 +2013,7 @@ def test_put_rejects_vcl_control_char_injection(seeded_service):
 
 @pytest.mark.security_regression
 def test_validate_rejects_catastrophic_backtracking_vector(seeded_service):
-    """Classic ReDoS patterns like ``(a+)+$`` compile fine under Python's
-    ``re`` module and pass the disallowed-char check. Currently the only
-    backstop is falco's 10 s timeout at lint time. This test documents
-    the gap: without falco, the regex passes validation.
-
-    When a dedicated ReDoS checker is added, this test should flip to
-    asserting ``ok=False`` with a ``redos`` reason."""
+    """Classic ReDoS patterns like ``(a+)+$`` must be rejected offline even when falco is absent."""
     with (
         TestClient(app) as c,
         patch.dict("os.environ", {"SCORING_REQUIRE_FALCO": "0"}),
@@ -2133,15 +2024,11 @@ def test_validate_rejects_catastrophic_backtracking_vector(seeded_service):
         )
     assert r.status_code == 200
     body = r.json()
-    # Documents current behavior: the ReDoS vector passes input validation
-    # when falco is not available. When a dedicated checker is added,
-    # update this assertion to: assert body["ok"] is False
-    assert body["ok"] is True
+    assert body["ok"] is False
+    assert body["reason"] == "redos"
 
 
 def test_rotate_key_happy_path(seeded_service):
-    """Stub the crypto layer and verify the router returns the expected
-    shape: ``ok``, ``rotated_at``, ``previous_key_grace``, ``message``."""
     fake_result = {
         "rotated_at": "2026-07-08T12:00:00Z",
         "previous_key_hex": "deadbeef",
@@ -2170,7 +2057,6 @@ def test_rotate_key_happy_path(seeded_service):
 
 
 def test_rotate_key_when_scoring_disabled(seeded_service):
-    """rotate-key requires scoring to be enabled — 400 when disabled."""
     cfg = svcconfig.load_config(_SERVICE_ID)
     cfg["scoring"]["enabled"] = False
     svcconfig.save_config(_SERVICE_ID, cfg)
@@ -2184,39 +2070,103 @@ def test_rotate_key_when_scoring_disabled(seeded_service):
     assert "not enabled" in r.json()["detail"]["error"]
 
 
-# ── Merged from tests/routers/test_sessions_token.py ──
 _HDR = {"x-fastly-service-id": MOCK_SERVICE_ID}
 
 
-def _seed(in_memory_duckdb, source, ip="10.0.0.1", n=10):
-    # Mock logs store naive TIMESTAMP holding UTC wall-clock. Production clamps
-    # to tz-aware bounds (parse_iso_utc → CAST AS TIMESTAMPTZ), so pin the
-    # session TZ to UTC (as prod does) — otherwise the naive↔tz-aware compare
-    # uses the host's local TZ and the window misses every row.
-    in_memory_duckdb.execute("SET TimeZone='UTC'")
-    logs = generate_mock_logs(source, num_logs=n, hours_ago=1)
-    for log in logs:
-        log["ip"] = ip
-    insert_mock_logs(in_memory_duckdb, _safe_table(source["name"]), logs)
-    # The schema cache is keyed by table name, not connection — clear it so
-    # get_sessions reads THIS fresh in-memory connection's columns rather than
-    # a stale (possibly empty) entry left by another test on "test_service".
-    _clear_schema_cache()
+def _install_sessions_high_scale(monkeypatch, source, *, ip: str, n: int, start_dt: datetime, end_dt: datetime):
+    from backend.utils.bounded_cache import CacheRegistry
+
+    CacheRegistry.clear_all()
+    start_ts = start_dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    end_ts = end_dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+    def _execute(sql, params=None):
+        p = params or {}
+        if "/* sessions:page */" in sql:
+            return [
+                {
+                    "ip": ip,
+                    "ja4": "",
+                    "session_start": start_ts,
+                    "session_end": end_ts,
+                    "req_count": n,
+                    "unique_urls": 1,
+                    "reqs_4xx": 0,
+                    "reqs_5xx": 0,
+                    "total_bytes": 1000,
+                    "edge_count": n,
+                    "shield_count": 0,
+                    "flagged": False,
+                    "is_streaming": False,
+                    "total_sessions": 1,
+                }
+            ]
+        if "/* sessions:detail */" in sql:
+            q_start = p.get("start_time")
+            q_end = p.get("end_time")
+            if (
+                p.get("ip") == ip
+                and isinstance(q_start, datetime)
+                and isinstance(q_end, datetime)
+                and q_start <= start_dt <= q_end
+            ):
+                return [
+                    {
+                        "ip": ip,
+                        "ja4": "",
+                        "timestamp": start_ts,
+                        "country": "US",
+                        "url": "/",
+                        "status": 200,
+                        "method": "GET",
+                        "protocol": "HTTP/2",
+                        "resp_bytes": 200,
+                        "tcp_rtt": 10.0,
+                        "edge": "1",
+                        "edge_sid": "sid1",
+                        "ua": "Mozilla",
+                        "asn": 15169,
+                    }
+                ]
+            return []
+        return []
+
+    svc = SimpleNamespace(
+        service_id=source["service_id"],
+        client=SimpleNamespace(execute=_execute),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda sid: svc if sid == source["service_id"] else None),
+    )
+    return start_ts
 
 
-def _seed_zero_width(in_memory_duckdb, source, ip="10.0.0.9", n=5):
+def _seed(monkeypatch, source, ip="10.0.0.1", n=10):
+    now = datetime.now(UTC).replace(microsecond=0)
+    _install_sessions_high_scale(
+        monkeypatch,
+        source,
+        ip=ip,
+        n=n,
+        start_dt=now - timedelta(minutes=40),
+        end_dt=now - timedelta(minutes=30),
+    )
+
+
+def _seed_zero_width(monkeypatch, source, ip="10.0.0.9", n=5):
     """Seed a single-request session: every log shares ONE timestamp so the
     aggregated session has session_start == session_end (a zero-width window).
     Returns the pinned timestamp."""
-    in_memory_duckdb.execute("SET TimeZone='UTC'")
-    ts = (datetime.now(UTC) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    logs = generate_mock_logs(source, num_logs=n, hours_ago=1)
-    for log in logs:
-        log["ip"] = ip
-        log["timestamp"] = ts
-    insert_mock_logs(in_memory_duckdb, _safe_table(source["name"]), logs)
-    _clear_schema_cache()
-    return ts
+    pinned_dt = (datetime.now(UTC) - timedelta(minutes=30)).replace(microsecond=0)
+    return _install_sessions_high_scale(
+        monkeypatch,
+        source,
+        ip=ip,
+        n=n,
+        start_dt=pinned_dt,
+        end_dt=pinned_dt,
+    )
 
 
 def _window():
@@ -2224,19 +2174,15 @@ def _window():
     return (now - timedelta(hours=2)).isoformat(), now.isoformat()
 
 
-def _use_analyst(in_memory_duckdb, source, *, mask_ips: bool):
+def _use_analyst(source, *, mask_ips: bool):
     """Re-point build_request_context to inject an analyst session into ctx.
     (The local TestClient socket path classifies as admin in the middleware, so
     we exercise the router's analyst branch via the injected ctx.analyst_session.)"""
     session = SimpleNamespace(service_ids=[source["service_id"]], pii_policy={"mask_ips": mask_ips})
-    app.dependency_overrides[build_request_context] = override_request_context(
-        source=source, _con_override=in_memory_duckdb, session=session
-    )
+    app.dependency_overrides[build_request_context] = override_request_context(source=source, session=session)
 
 
-def _list_first_token(client, in_memory_duckdb, source):
-    # Omit start/end → default range (raw session path). An explicit >1h window
-    # routes get_sessions to the rollup path, which has no parquet in tests.
+def _list_first_token(client):
     r = client.post("/api/sessions", headers=_HDR, json={})
     assert r.status_code == 200, r.text
     sessions = r.json()["sessions"]
@@ -2244,52 +2190,46 @@ def _list_first_token(client, in_memory_duckdb, source):
     return sessions[0]
 
 
-def test_list_attaches_session_token(client, in_memory_duckdb, test_service_source):
-    """Every session row carries a non-empty opaque token."""
-    _seed(in_memory_duckdb, test_service_source)
-    row = _list_first_token(client, in_memory_duckdb, test_service_source)
+def test_list_attaches_session_token(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source)
+    row = _list_first_token(client)
     assert row.get("session_token"), "session_token missing/empty on list row"
-    # opaque — must not embed the raw ip
     assert "10.0.0.1" not in row["session_token"]
 
 
-def test_token_resolves_detail(client, in_memory_duckdb, test_service_source):
-    """A token taken from the list resolves a non-empty detail result."""
-    _seed(in_memory_duckdb, test_service_source)
-    row = _list_first_token(client, in_memory_duckdb, test_service_source)
+def test_token_resolves_detail(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source)
+    row = _list_first_token(client)
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": row["session_token"]})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["data"], "token-keyed detail returned no rows"
 
 
-def test_invalid_token_returns_400(client, in_memory_duckdb, test_service_source):
-    """A malformed/stale token surfaces a clear 400, not a silent empty grid."""
-    _seed(in_memory_duckdb, test_service_source)
+def test_invalid_token_returns_400(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source)
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": "garbage.token"})
     assert r.status_code == 400, r.text
     assert r.json()["detail"]["error"] == "session_token_invalid"
 
 
-def test_zero_width_session_detail_via_token(client, in_memory_duckdb, test_service_source):
+def test_zero_width_session_detail_via_token(client, monkeypatch, test_service_source):
     """A single-request session (session_start == session_end) must still
     resolve detail rows. Previously the time clamp rejected the zero-width
-    window with 400 'time_range_empty' and the modal showed 'No results' —
-    for ~28% of real sessions, all roles. The detail handler now widens a
-    zero-width window by 1s/side before clamping."""
-    _seed_zero_width(in_memory_duckdb, test_service_source)
-    row = _list_first_token(client, in_memory_duckdb, test_service_source)
+    window with 400 'time_range_empty' and the modal showed 'No results'.
+    The detail handler clamps a narrow window before restoring the exact instant."""
+    _seed_zero_width(monkeypatch, test_service_source)
+    row = _list_first_token(client)
     assert row["session_start"] == row["session_end"], "fixture should produce a zero-width session"
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": row["session_token"]})
     assert r.status_code == 200, r.text
     assert r.json()["data"], "zero-width session detail returned no rows"
 
 
-def test_zero_width_session_detail_via_raw_ip(client, in_memory_duckdb, test_service_source):
-    """The same zero-width widening helps the legacy raw-ip path (admin /
-    non-masking analyst), not only the token path — the widen is shared."""
-    _seed_zero_width(in_memory_duckdb, test_service_source)
-    row = _list_first_token(client, in_memory_duckdb, test_service_source)
+def test_zero_width_session_detail_via_raw_ip(client, monkeypatch, test_service_source):
+    """Zero-width details also work with raw IPs, not just tokens."""
+    _seed_zero_width(monkeypatch, test_service_source)
+    row = _list_first_token(client)
     r = client.post(
         "/api/sessions/detail",
         headers=_HDR,
@@ -2301,12 +2241,12 @@ def test_zero_width_session_detail_via_raw_ip(client, in_memory_duckdb, test_ser
 
 @pytest.mark.security_regression
 @pytest.mark.parametrize("raw_ip", ["10.0.0.1", "10.0.0.xxx"])
-def test_masking_analyst_raw_ip_rejected(client, in_memory_duckdb, test_service_source, raw_ip):
+def test_masking_analyst_raw_ip_rejected(client, monkeypatch, test_service_source, raw_ip):
     """A masking analyst supplying a raw OR masked top-level ip (no token) is
     rejected with 403 — accepting it would be a presence oracle (the masked
     value can never match; a raw value would probe for a guessed real IP)."""
-    _seed(in_memory_duckdb, test_service_source)
-    _use_analyst(in_memory_duckdb, test_service_source, mask_ips=True)
+    _seed(monkeypatch, test_service_source)
+    _use_analyst(test_service_source, mask_ips=True)
     start, end = _window()
     r = client.post(
         "/api/sessions/detail",
@@ -2318,23 +2258,19 @@ def test_masking_analyst_raw_ip_rejected(client, in_memory_duckdb, test_service_
 
 
 @pytest.mark.security_regression
-def test_masking_analyst_token_returns_rows(client, in_memory_duckdb, test_service_source):
-    """The fix itself: a masking analyst drills in via the opaque token and gets
-    rows — without ever holding the real IP."""
-    _seed(in_memory_duckdb, test_service_source)
-    _use_analyst(in_memory_duckdb, test_service_source, mask_ips=True)
-    row = _list_first_token(client, in_memory_duckdb, test_service_source)
+def test_masking_analyst_token_returns_rows(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source)
+    _use_analyst(test_service_source, mask_ips=True)
+    row = _list_first_token(client)
     r = client.post("/api/sessions/detail", headers=_HDR, json={"session_token": row["session_token"]})
     assert r.status_code == 200, r.text
     assert r.json()["data"], "masking analyst token-keyed detail returned no rows"
 
 
 @pytest.mark.security_regression
-def test_non_masking_analyst_raw_ip_allowed(client, in_memory_duckdb, test_service_source):
-    """A NON-masking analyst still uses the legacy raw-ip path (the lock is
-    gated on pii_policy.mask_ips, not on analyst-hood)."""
-    _seed(in_memory_duckdb, test_service_source)
-    _use_analyst(in_memory_duckdb, test_service_source, mask_ips=False)
+def test_non_masking_analyst_raw_ip_allowed(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source)
+    _use_analyst(test_service_source, mask_ips=False)
     start, end = _window()
     r = client.post(
         "/api/sessions/detail",
@@ -2360,7 +2296,6 @@ def test_detail_body_ip_column_is_masked_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     assert [r["ip"] for r in masked["data"]] == ["203.0.113.xxx", "198.51.100.xxx"]
-    # non-PII columns stay verbatim
     assert [r["url"] for r in masked["data"]] == ["/a", "/b"]
 
 
@@ -2379,10 +2314,8 @@ def test_detail_body_cookie_session_is_redacted_by_policy():
         ],
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
-    # Non-empty session hash → redacted; empty stays empty; raw hash never leaks.
     assert [r["cookie_session"] for r in masked["data"]] == ["[redacted]", ""]
     assert all("deadbeef" not in str(r.get("cookie_session")) for r in masked["data"])
-    # IP still masked, url still verbatim.
     assert [r["ip"] for r in masked["data"]] == ["203.0.113.xxx", "198.51.100.xxx"]
     assert [r["url"] for r in masked["data"]] == ["/a", "/b"]
 
@@ -2407,9 +2340,8 @@ def test_aggregates_topn_cookie_session_value_is_redacted_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     cs_top = masked["data"]["cookie_session"]["top"]
-    assert [c["value"] for c in cs_top] == ["[redacted]", ""]  # empty preserved
+    assert [c["value"] for c in cs_top] == ["[redacted]", ""]
     assert "deadbeef" not in str(masked["data"]["cookie_session"])
-    # IP top-N still value-shape masked; url panel untouched.
     assert masked["data"]["ip"]["top"][0]["value"] == "203.0.113.xxx"
     assert masked["data"]["url"]["top"][0]["value"] == "/login"
 
@@ -2429,9 +2361,9 @@ def test_field_values_cookie_session_is_redacted_by_policy():
         ],
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
-    assert [v["value"] for v in masked["values"]] == ["[redacted]", ""]  # empty preserved
+    assert [v["value"] for v in masked["values"]] == ["[redacted]", ""]
     assert "deadbeef" not in str(masked)
-    assert masked["field"] == "cookie_session"  # the field NAME is fine to show
+    assert masked["field"] == "cookie_session"
 
 
 @pytest.mark.security_regression
@@ -2450,14 +2382,12 @@ def test_field_values_ip_is_masked_by_policy():
     }
     masked = apply_pii_policy(body, {"mask_ips": True})
     assert [v["value"] for v in masked["values"]] == ["203.0.113.xxx", "198.51.100.xxx"]
-    # A non-IP dimension (url) must stay verbatim — even an IP-shaped url value.
     url_body = {"field": "url", "values": [{"value": "/a"}, {"value": "1.2.3.4"}]}
     assert [v["value"] for v in apply_pii_policy(url_body, {"mask_ips": True})["values"]] == ["/a", "1.2.3.4"]
 
 
-def test_sessions_with_range_token(client, in_memory_duckdb, test_service_source):
-    """Verify range_token is recognized and resolved server-side on POST /api/sessions."""
-    _seed(in_memory_duckdb, test_service_source, ip="10.0.0.42", n=5)
+def test_sessions_with_range_token(client, monkeypatch, test_service_source):
+    _seed(monkeypatch, test_service_source, ip="10.0.0.42", n=5)
     r = client.post(
         "/api/sessions",
         headers=_HDR,
@@ -2469,10 +2399,9 @@ def test_sessions_with_range_token(client, in_memory_duckdb, test_service_source
     assert any(s["ip"] == "10.0.0.42" for s in data["sessions"])
 
 
-def test_sessions_telemetry_attribution(client, in_memory_duckdb, test_service_source, monkeypatch):
-    """Verify process_context is captured for sessions:list and sessions:detail."""
+def test_sessions_telemetry_attribution(client, test_service_source, monkeypatch):
     captured_contexts = []
-    import backend.routers.session_scoring as sess_mod
+    import backend.routers.session_scoring.scoring_analytics as sess_mod
 
     orig_scope = sess_mod.process_context_scope
 
@@ -2481,7 +2410,7 @@ def test_sessions_telemetry_attribution(client, in_memory_duckdb, test_service_s
         return orig_scope(ctx_name)
 
     monkeypatch.setattr(sess_mod, "process_context_scope", mock_scope)
-    _seed(in_memory_duckdb, test_service_source, ip="10.0.0.55", n=5)
+    _seed(monkeypatch, test_service_source, ip="10.0.0.55", n=5)
 
     r = client.post("/api/sessions", headers=_HDR, json={"range_token": "1h"})
     assert r.status_code == 200
@@ -2494,19 +2423,379 @@ def test_sessions_telemetry_attribution(client, in_memory_duckdb, test_service_s
     assert "sessions:detail" in captured_contexts
 
 
-def test_sessions_stale_view_retry_wrapped(client, in_memory_duckdb, test_service_source, monkeypatch):
-    """Verify execute_with_stale_view_retry wraps get_sessions in sessions_endpoint."""
-    import backend.routers.session_scoring as sess_mod
+def test_sessions_stale_view_retry_wrapped(client, test_service_source, monkeypatch):
+    import backend.high_scale.sessions as hs_sess_mod
 
     called = []
-    orig_retry = sess_mod.execute_with_stale_view_retry
+    orig_sessions = hs_sess_mod.sessions_endpoint
 
-    def mock_retry(con, src, fn):
+    def mock_hs_sessions(service, req, start_time, end_time):
         called.append(True)
-        return orig_retry(con, src, fn)
+        return orig_sessions(service, req, start_time, end_time)
 
-    monkeypatch.setattr(sess_mod, "execute_with_stale_view_retry", mock_retry)
-    _seed(in_memory_duckdb, test_service_source, ip="10.0.0.99", n=2)
+    monkeypatch.setattr(hs_sess_mod, "sessions_endpoint", mock_hs_sessions)
+    _seed(monkeypatch, test_service_source, ip="10.0.0.99", n=2)
     r = client.post("/api/sessions", headers=_HDR, json={})
     assert r.status_code == 200
-    assert called, "execute_with_stale_view_retry should be called by sessions_endpoint"
+    assert called, "backend.high_scale.sessions.sessions_endpoint should be called by sessions_endpoint"
+
+
+def test_scoring_health_cache_does_not_leak_l2_enforce_across_roles(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.routers.session_scoring import router as scoring_router
+
+    app = FastAPI()
+    app.include_router(scoring_router)
+
+    current_analyst = {"session": None}
+
+    @app.middleware("http")
+    async def _inject_role(request, call_next):
+        request.state.analyst_session = current_analyst["session"]
+        return await call_next(request)
+
+    sample_row = {
+        "total_edge_rows": 100,
+        "scored_rows": 80,
+        "distinct_sids": 20,
+        "avg_score": 15.0,
+        "p50_score": 10.0,
+        "p95_score": 40.0,
+        "max_score": 80,
+        "scorer_errors": 0,
+        "l2_evaluated": 50,
+        "l2_high_count": 5,
+        "top_reasons": [],
+        "fail_open_breakdown": [],
+    }
+    l2_stub = {
+        "available": True,
+        "enabled": True,
+        "l2_enabled_at": 1700000000,
+        "days_since_optin": 5.0,
+        "ramp_progress": 1.0,
+        "fully_ramped": True,
+        "warmup_days_remaining": 0.0,
+        "scoring_enabled_at": 1699000000,
+        "deployment_age_days": 15.0,
+        "ready": True,
+        "ramp_days": 3.0,
+        "readiness_days": 7.0,
+    }
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics._enforce_scoring_service_scope",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr("backend.routers.session_scoring.scoring_analytics._table_columns", lambda _sid: set())
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics.query_logs",
+        lambda _sid, _sql, *_a, **_kw: [sample_row],
+    )
+    monkeypatch.setattr(
+        "backend.routers.session_scoring.scoring_analytics.l2_enforce_readiness_block",
+        lambda _sid: l2_stub,
+    )
+
+    with TestClient(app) as c:
+        r_admin = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 1, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_admin.status_code == 200
+        assert r_admin.json()["l2_enforce"] == l2_stub
+
+        analyst_stub = SimpleNamespace(
+            role="analyst",
+            service_ids=["svc1"],
+            query_start_time=None,
+            query_end_time=None,
+            query_window_hours=None,
+        )
+        current_analyst["session"] = analyst_stub
+        r_analyst = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 1, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_analyst.status_code == 200
+        assert r_analyst.json()["l2_enforce"] is None
+
+        # Also verify the reverse direction (analyst first, then admin).
+        current_analyst["session"] = analyst_stub
+        r_analyst2 = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 2, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_analyst2.status_code == 200 and r_analyst2.json()["l2_enforce"] is None
+
+        current_analyst["session"] = None
+        r_admin2 = c.get(
+            "/api/services/svc1/scoring/health", params={"since_hours": 2, "end_time": "2026-12-08T12:00:00Z"}
+        )
+        assert r_admin2.status_code == 200 and r_admin2.json()["l2_enforce"] == l2_stub
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_health_runs_snapshot_reasons_and_l2_enforce_concurrently(monkeypatch):
+    import threading
+
+    _ss._analytics_cache.clear()
+    barrier = threading.Barrier(3, timeout=2.0)
+
+    def _fake_query_logs(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            barrier.wait()
+            return [{"reason": "cookie-missing", "count": 5}]
+        barrier.wait()
+        return [
+            {
+                "total_edge_rows": 100,
+                "scored_rows": 40,
+                "distinct_sids": 10,
+                "avg_score": 30.0,
+                "p50_score": 25.0,
+                "p95_score": 80.0,
+                "max_score": 95,
+                "scorer_errors": 0,
+                "l2_evaluated": 20,
+                "l2_high_count": 2,
+            }
+        ]
+
+    def _fake_l2(_sid: str):
+        barrier.wait()
+        return {"available": True, "enabled": False}
+
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", _fake_l2)
+
+    out = _ss.scoring_health(request=_fake_request(None), service_id="svc-par-health", since_hours=24)
+    assert out["scored_rows"] == 40
+    assert out["top_reasons"] == [{"reason": "cookie-missing", "count": 5}]
+    assert out["l2_enforce"] == {"available": True, "enabled": False}
+
+    _ss._analytics_cache.clear()
+
+    def _failing_reason_query(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            raise RuntimeError("reason query failed")
+        return [
+            {
+                "total_edge_rows": 10,
+                "scored_rows": 5,
+                "distinct_sids": 2,
+                "avg_score": 10.0,
+                "p50_score": 10.0,
+                "p95_score": 10.0,
+                "max_score": 10,
+                "scorer_errors": 0,
+                "l2_evaluated": 0,
+                "l2_high_count": 0,
+            }
+        ]
+
+    monkeypatch.setattr(_sa, "query_logs", _failing_reason_query)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    with pytest.raises(RuntimeError, match="reason query failed"):
+        _ss.scoring_health(request=_fake_request(None), service_id="svc-par-health", since_hours=24)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(monkeypatch):
+    import threading
+
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+    sql_calls: list[str] = []
+    session_event_calls = 0
+    barrier = threading.Barrier(4, timeout=2.0)
+
+    def _fake_query_logs(_sid: str, sql: str, _params=()):
+        nonlocal session_event_calls
+        sql_calls.append(sql)
+        if "GROUPING SETS" in sql:
+            barrier.wait()
+            return [
+                {
+                    "g_dist": 0,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": "75-100",
+                    "compliance": None,
+                    "dist_count": 12,
+                    "comp_count": 0,
+                    "scored_count": 0,
+                    "fail_open_count": 0,
+                    "total_count": 0,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 0,
+                    "g_lat": 1,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": None,
+                    "compliance": "ok",
+                    "dist_count": 0,
+                    "comp_count": 15,
+                    "scored_count": 0,
+                    "fail_open_count": 0,
+                    "total_count": 0,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 0,
+                    "hour": "2026-12-11 10:00:00",
+                    "bucket": None,
+                    "compliance": None,
+                    "dist_count": 0,
+                    "comp_count": 0,
+                    "scored_count": 12,
+                    "fail_open_count": 1,
+                    "total_count": 20,
+                },
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "hour": None,
+                    "bucket": None,
+                    "compliance": None,
+                    "total_edge_rows": 20,
+                    "scored_rows": 12,
+                    "distinct_sids": 4,
+                    "avg_score": 55.0,
+                    "p50_score": 50.0,
+                    "p95_score": 90.0,
+                    "max_score": 95,
+                    "scorer_errors": 1,
+                    "l2_evaluated": 10,
+                    "l2_high_count": 2,
+                },
+            ]
+        if "ORDER BY edge_score DESC" in sql:
+            barrier.wait()
+            return [{"timestamp": "2026-12-11 10:00:00", "edge_sid": "s1", "edge_score": 95}]
+        if "ARRAY JOIN" in sql:
+            barrier.wait()
+            return [{"reason": "cookie-missing", "count": 4}]
+        if "WHERE edge_sid IN" in sql:
+            session_event_calls += 1
+            barrier.wait()
+            return [
+                {
+                    "edge_sid": f"{lbl}{i}",
+                    "ts": "2026-12-11 10:00:00",
+                    "url": "/",
+                    "status": 200,
+                    "ip": "198.51.100.1",
+                    "ua": "Mozilla/5.0",
+                    "edge_score": 10 if lbl == "good" else 90,
+                    "edge_cookie_compliance": "ok",
+                    "edge_score_reason": "cookie-missing",
+                }
+                for lbl in ("good", "bad")
+                for i in range(3)
+            ]
+        raise AssertionError(f"Unexpected SQL call: {sql}")
+
+    fake_labels = [{"id": i, "sid": f"good{i}", "label": "good"} for i in range(3)] + [
+        {"id": 10 + i, "sid": f"bad{i}", "label": "bad"} for i in range(3)
+    ]
+
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    monkeypatch.setattr(_sa, "_load_matrix", lambda _sid: {"version": "v-test", "transitions": {}})
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"scoring": {"matrix_version": "v-test"}})
+
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        result = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+
+    assert len(sql_calls) == 4
+    assert session_event_calls == 1
+    assert result["top_flagged"]["rows"][0]["edge_sid"] == "s1"
+    assert result["score_distribution"]["rows"] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
+    assert result["compliance_breakdown"]["rows"] == [{"hour": "2026-12-11 10:00:00", "compliance": "ok", "count": 15}]
+    assert result["latency_timeseries"]["rows"][0]["fail_open_count"] == 1
+    assert result["health"]["scored_rows"] == 12
+    assert result["health"]["top_reasons"] == [{"reason": "cookie-missing", "count": 4}]
+    assert result["evaluation"]["has_min_samples"] is True
+
+    # Individual endpoints must hit the populated analytics cache without issuing extra CH queries.
+    sql_calls.clear()
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        assert _ss.scoring_score_distribution(request=_fake_request(None), service_id="svc-comp", since_hours=24)[
+            "rows"
+        ] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
+        assert (
+            _ss.scoring_health(request=_fake_request(None), service_id="svc-comp", since_hours=24)["scored_rows"] == 12
+        )
+    assert sql_calls == []
+
+    # Worker exception must propagate cleanly.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+
+    def _boom(_sid: str, sql: str, _params=()):
+        if "GROUPING SETS" in sql:
+            raise RuntimeError("composite ch failed")
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _boom)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        with pytest.raises(RuntimeError, match="composite ch failed"):
+            _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+
+    # Guard fail_open_count with edge_cond in composite SQL.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+    sql_calls.clear()
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    grouping_sqls = [s for s in sql_calls if "GROUPING SETS" in s]
+    assert grouping_sqls
+    assert "((edge = 1 OR edge_score IS NOT NULL) AND positionCaseInsensitive" in grouping_sqls[0]
+
+    # Drop dist/comp/lat cache entries while keeping scoring-health cached: reasons query must be skipped.
+    for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
+        for k in [k for k in list(_ss._analytics_cache.keys()) if k and k[0] == prefix]:
+            del _ss._analytics_cache[k]
+    warm_sql_calls: list[str] = []
+
+    def _warm_health_query_logs(_sid: str, sql: str, _params=()):
+        warm_sql_calls.append(sql)
+        if "GROUPING SETS" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 12, "scored_rows": 12}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _warm_health_query_logs)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    assert any("GROUPING SETS" in s for s in warm_sql_calls)
+    assert not any("ARRAY JOIN" in s for s in warm_sql_calls)
+
+    # Even with scored_rows == 0, an error in reasons query must propagate.
+    _ss._analytics_cache.clear()
+    _ss._reconstruct_labeled_sessions_cache.clear()
+
+    def _reasons_boom(_sid: str, sql: str, _params=()):
+        if "ARRAY JOIN" in sql:
+            raise RuntimeError("reasons ch failed")
+        if "GROUPING SETS" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 0, "scored_rows": 0}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _reasons_boom)
+    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
+        with pytest.raises(RuntimeError, match="reasons ch failed"):
+            _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)

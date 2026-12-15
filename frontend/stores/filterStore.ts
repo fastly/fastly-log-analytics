@@ -3,7 +3,71 @@ import { persist } from 'zustand/middleware'
 import { subDays, formatISO } from 'date-fns'
 import type { FilterPill, FilterMode } from '@/types/api'
 import type { PopGeo } from '@/components/DataTable'
+import { setLatestBootstrapActiveServiceId } from '@/lib/cloud-engine/bootstrap-scope'
 import { setActiveServiceCookie } from '@/lib/utils'
+import type { ServerTimingEntry } from '@/lib/call-timeline'
+import type { ProductRole } from '@/types/product-role'
+
+type ComparePreset =
+  | 'previous'
+  | '1w'
+  | '4w'
+  | '1y'
+  | 'custom'
+  | 'off'
+  | 'prev_period'
+  | 'prev_day'
+  | 'prev_week'
+
+interface DashboardBounds {
+  earliest: string | null
+  latest: string
+  anchorMs: number
+}
+
+function computeCompareRange(
+  startTime: string,
+  endTime: string,
+  preset: ComparePreset,
+): { start: string; end: string } | null {
+  try {
+    const startMs = Date.parse(startTime)
+    const endMs = Date.parse(endTime)
+    if (Number.isNaN(startMs) || Number.isNaN(endMs)) return null
+    const duration = endMs - startMs
+    if (duration <= 0) return null
+
+    let offsetMs: number
+    switch (preset) {
+      case 'previous':
+      case 'prev_period':
+        offsetMs = duration
+        break
+      case 'prev_day':
+        offsetMs = 24 * 60 * 60 * 1000
+        break
+      case '1w':
+      case 'prev_week':
+        offsetMs = 7 * 24 * 60 * 60 * 1000
+        break
+      case '4w':
+        offsetMs = 28 * 24 * 60 * 60 * 1000
+        break
+      case '1y':
+        offsetMs = 365 * 24 * 60 * 60 * 1000
+        break
+      default:
+        return null
+    }
+
+    return {
+      start: new Date(startMs - offsetMs).toISOString(),
+      end: new Date(endMs - offsetMs).toISOString(),
+    }
+  } catch {
+    return null
+  }
+}
 
 interface FilterState {
   startTime: string
@@ -20,6 +84,13 @@ interface FilterState {
   compareMode: boolean
   compareStartTime: string | null
   compareEndTime: string | null
+  comparePreset: ComparePreset
+  dashboardBounds: DashboardBounds | null
+  dashboardAvailability: Partial<Record<string, boolean>> | null
+  lastFetchVcpuMs: number | null
+  lastFetchEngine: string | null
+  lastFetchCachedFiles: number
+  lastFetchFetchedFiles: number
   setRange: (start: string, end: string) => void
   setRelativeRange: (range: string, start: string, end: string) => void
   addFilter: (column: string, value: string, mode: FilterMode) => void
@@ -27,23 +98,40 @@ interface FilterState {
   toggleFilterMode: (id: string) => void
   toggleCompareMode: () => void
   setCompareRange: (start: string | null, end: string | null) => void
+  setComparePreset: (preset: ComparePreset) => void
+  setDashboardContext: (ctx: {
+    bounds: DashboardBounds | null
+    availability: Partial<Record<string, boolean>> | null
+  }) => void
+  setLastFetchMeta: (meta: {
+    vcpuMs?: number | null
+    engine?: string | null
+    cachedFiles?: number
+    fetchedFiles?: number
+  }) => void
   toggleEdgeOnly: () => void
   clearFilters: () => void
   resetAll: () => void
   resetRange: () => void
 }
 
-export const useFilterStore = create<FilterState>((set) => ({
-  // Default to last 24h.
+export const useFilterStore = create<FilterState>((set, get) => ({
   startTime: formatISO(subDays(new Date(), 1)),
   endTime: formatISO(new Date()),
   filters: [],
   edgeOnly: false,
-  isAutoRange: true, // Start with auto-range enabled for first data discovery
+  isAutoRange: true,
   relativeRange: null,
   compareMode: false,
   compareStartTime: null,
   compareEndTime: null,
+  comparePreset: 'previous',
+  dashboardBounds: null,
+  dashboardAvailability: null,
+  lastFetchVcpuMs: null,
+  lastFetchEngine: null,
+  lastFetchCachedFiles: 0,
+  lastFetchFetchedFiles: 0,
 
   // Explicit absolute-range selection (custom datetime, chart zoom, saved
   // view). Clears relativeRange — this range no longer corresponds to a
@@ -92,23 +180,39 @@ export const useFilterStore = create<FilterState>((set) => ({
 
   setCompareRange: (startTime, endTime) => set({ compareStartTime: startTime, compareEndTime: endTime }),
 
-  addFilter: (column, value, mode) => set((state) => {
-    // Reject column names matching /_\d+$/. buildFiltersPayload uses
-    // `_<n>` as a dedup suffix when the same column needs both include
-    // and exclude buckets, and hydrateFilterStoreFromUrl (lib/urlFilterHydration.ts) strips that suffix on
-    // URL hydration. A column literally ending in `_<digit>` (e.g.
-    // `response_1`) would be silently corrupted on round-trip. The
-    // field catalog (source schema) is the source of truth for column
-    // names; any future field naming convention must avoid the collision.
-    if (/_\d+$/.test(column)) {
-      console.warn(
-        `[filterStore] addFilter: dropping column "${column}" — column names ending in _<digit> ` +
-        `collide with the buildFiltersPayload dedup suffix scheme.`
-      )
-      return state
+  setComparePreset: (preset) => {
+    const state = get()
+    if (preset !== 'custom' && preset !== 'off' && state.startTime && state.endTime) {
+      const comp = computeCompareRange(state.startTime, state.endTime, preset)
+      if (comp) {
+        set({
+          comparePreset: preset,
+          compareMode: true,
+          compareStartTime: comp.start,
+          compareEndTime: comp.end,
+        })
+        return
+      }
     }
+    if (preset === 'off') {
+      set({ comparePreset: preset, compareMode: false, compareStartTime: null, compareEndTime: null })
+      return
+    }
+    set({ comparePreset: preset })
+  },
 
-    // If exact filter already exists, don't duplicate
+  setDashboardContext: ({ bounds, availability }) =>
+    set({ dashboardBounds: bounds, dashboardAvailability: availability }),
+
+  setLastFetchMeta: (meta) =>
+    set((state) => ({
+      lastFetchVcpuMs: meta.vcpuMs !== undefined ? meta.vcpuMs : state.lastFetchVcpuMs,
+      lastFetchEngine: meta.engine !== undefined ? meta.engine : state.lastFetchEngine,
+      lastFetchCachedFiles: meta.cachedFiles !== undefined ? meta.cachedFiles : state.lastFetchCachedFiles,
+      lastFetchFetchedFiles: meta.fetchedFiles !== undefined ? meta.fetchedFiles : state.lastFetchFetchedFiles,
+    })),
+
+  addFilter: (column, value, mode) => set((state) => {
     const exists = state.filters.find(f => f.column === column && f.value === value)
     if (exists) return state
 
@@ -151,13 +255,13 @@ export const useFilterStore = create<FilterState>((set) => ({
       compareMode: false,
       compareStartTime: null,
       compareEndTime: null,
+      comparePreset: 'previous',
       startTime: formatISO(subDays(now, 1)),
       endTime: formatISO(now),
     })
   },
 }))
 
-// ── PoP Geo Store ────────────────────────────────────────────────────────────
 // Module-singleton store for the PoP -> {city,region,country} map. Populated
 // once from the bootstrap response (see useBootstrap), read by <PopLabel> via
 // usePopGeoMap. A store (not the React Query cache) so PopLabel never needs a
@@ -177,12 +281,48 @@ export const usePopGeoStore = create<PopGeoState>((set) => ({
   setLocations: (locations) => set({ locations }),
 }))
 
-// ── Debug Store ──────────────────────────────────────────────────────────────
+export interface ApiCallEntry {
+  id?: string | number
+  source: string
+  method: string
+  path: string
+  endpoint?: string
+  page_load_id?: string
+  status: number | string | null
+  duration_ms: number
+  vcpu_ms?: number | null
+  cache?: 'network' | 'cdn' | 'memory' | 'cache-storage' | 'hit' | 'miss' | 'browser' | null
+  details?: string
+  timestamp?: string
+  /** Epoch milliseconds, comparable across the page and its workers. */
+  start_ms?: number
+  server_timing?: ServerTimingEntry[]
+}
+
+interface QueryTelemetryEntry {
+  id?: string | number
+  engine: string
+  sql: string
+  duration_ms: number
+  vcpu_ms?: number | null
+  rows_scanned?: number
+  bytes_scanned?: number
+  endpoint?: string
+  is_cached?: boolean
+  timestamp?: string
+}
+
 interface DebugState {
   enabled: boolean
   setEnabled: (val: boolean) => void
   apiCallsEnabled: boolean
   setApiCallsEnabled: (val: boolean) => void
+  apiCalls: ApiCallEntry[]
+  addApiCall: (entry: ApiCallEntry) => void
+  clearApiCalls: () => void
+  queries: QueryTelemetryEntry[]
+  addQueries: (entries: QueryTelemetryEntry[]) => void
+  clearQueries: () => void
 }
 
 export const useDebugStore = create<DebugState>()(
@@ -192,9 +332,25 @@ export const useDebugStore = create<DebugState>()(
       setEnabled: (val) => set({ enabled: val }),
       apiCallsEnabled: false,
       setApiCallsEnabled: (val) => set({ apiCallsEnabled: val }),
+      apiCalls: [],
+      addApiCall: (entry) =>
+        set((state) => ({
+          apiCalls: [...state.apiCalls.slice(-249), entry],
+        })),
+      clearApiCalls: () => set({ apiCalls: [] }),
+      queries: [],
+      addQueries: (entries) =>
+        set((state) => ({
+          queries: [...state.queries, ...entries].slice(-250),
+        })),
+      clearQueries: () => set({ queries: [] }),
     }),
     {
       name: 'fastly-debug-settings',
+      partialize: (state) => ({
+        enabled: state.enabled,
+        apiCallsEnabled: state.apiCallsEnabled,
+      }),
       // SSR safety — see serviceStore. Rehydrated post-mount by
       // <StoreHydrator> so the first client render matches the server's
       // `enabled: false` default instead of a persisted `true`.
@@ -203,22 +359,21 @@ export const useDebugStore = create<DebugState>()(
   )
 )
 
-// ── Session Role Store ───────────────────────────────────────────────────────
-// Mirrors the caller's role as the backend reports it in /api/bootstrap's
-// settings.is_remote_analyst. Set by useBootstrap on every bootstrap resolve
-// (queryFn for the pure-CSR fast path AND the useEffect for the SSR-hydrated
-// path).
+// Mirrors the caller's canonical role as reported by /api/bootstrap. The
+// fail-closed initial value prevents client state from granting privileges
+// before the server claim resolves.
 interface SessionRoleState {
-  isRemoteAnalyst: boolean
-  setIsRemoteAnalyst: (value: boolean) => void
+  role: ProductRole
+  setRole: (role: ProductRole) => void
 }
 
 export const useSessionRoleStore = create<SessionRoleState>((set) => ({
-  isRemoteAnalyst: false,
-  setIsRemoteAnalyst: (isRemoteAnalyst) => set({ isRemoteAnalyst }),
+  role: 'analyst_masked',
+  setRole: (role) => set({ role }),
 }))
 
-// ── Timezone Store ───────────────────────────────────────────────────────────
+export const selectIsRemoteAnalyst = (state: SessionRoleState): boolean => state.role !== 'admin'
+
 interface TimezoneState {
   mode: 'system' | 'manual'
   timezone: string
@@ -259,13 +414,11 @@ export const useTimezoneStore = create<TimezoneState>()(
   )
 )
 
-// ── Service Store ────────────────────────────────────────────────────────────
 export interface Service {
   id: string
   name: string
   cmcdEnabled?: boolean
   rum_enabled?: boolean
-  is_high_scale?: boolean
 }
 
 interface ServiceState {
@@ -284,10 +437,14 @@ export const useServiceStore = create<ServiceState>()(
       services: [],
       isInitialized: false,
       setActiveServiceId: (id) => {
+        setLatestBootstrapActiveServiceId(id)
         set({ activeServiceId: id })
         setActiveServiceCookie(id)
       },
-      setServices: (services) => set({ services }),
+      setServices: (services) => {
+        if (services.length === 0) setLatestBootstrapActiveServiceId(null)
+        set({ services })
+      },
       setInitialized: (initialized) => set({ isInitialized: initialized }),
     }),
     {

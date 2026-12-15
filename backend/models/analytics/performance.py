@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.models.analytics._common import (
+    AnalyticsCompletenessMixin,
     _move_fields,
     _UrlRequestsWireBase,
 )
@@ -18,7 +19,7 @@ PerformanceSectionName = Literal["waterfall", "top_urls", "top_asns", "ttl_dist"
 
 
 class PerformanceRequest(RangeKeyedRequest):
-    sort_by: Literal["avg", "p50", "p95", "p99"] = "p99"
+    sort_by: Literal["avg", "p50", "p95", "p99"] = "p50"
     sections: list[PerformanceSectionName] | None = None
 
 
@@ -56,17 +57,20 @@ class PerformanceScatterPoint(WireSafeModel):
 
 
 class PerformanceWaterfallAvg(WireSafeModel):
-    edge_processing: float
-    origin_wait: float
-    origin_download: float
-    client_download: float
+    edge_processing: float | None
+    origin_wait: float | None
+    origin_download: float | None
+    client_download: float | None
 
 
 class PerformanceWaterfall(WireSafeModel):
     avg: PerformanceWaterfallAvg | None = None
+    total_requests: int | None = None
+    first_byte_requests: int | None = None
+    last_byte_requests: int | None = None
 
 
-class PerformanceAggregatesResponse(BaseResponse):
+class PerformanceAggregatesResponse(AnalyticsCompletenessMixin, BaseResponse):
     model_config = ConfigDict(populate_by_name=True)
 
     top_urls: list[PerformanceUrlRow] = []
@@ -82,7 +86,7 @@ class AssetTypeBreakdownRow(BaseModel):
     requests: int
     egress_bytes: int
     cache_hit_ratio: float
-    compression_rate: float
+    compression_rate: float | None
 
 
 class CachePerformanceRow(BaseModel):
@@ -105,6 +109,9 @@ class _UrlRequestsBase(BaseModel):
 
 
 class LargeUncompressedAssetRow(_UrlRequestsBase):
+    asset_type: str | None = None
+    content_encoding: str | None = None
+    avg_size_bytes: float | None = None
     avg_bytes: float
     total_bytes: int
     status: int
@@ -112,10 +119,13 @@ class LargeUncompressedAssetRow(_UrlRequestsBase):
 
 class LowTtlAssetRow(_UrlRequestsBase):
     avg_ttl: float
+    avg_ttl_seconds: float | None = None
     asset_type: str
+    cache_status: str = "MISS"
+    hit_ratio_pct: float = 0.0
 
 
-class AssetsAggregatesResponse(BaseResponse):
+class AssetsAggregatesResponse(AnalyticsCompletenessMixin, BaseResponse):
     asset_type_breakdown: list[AssetTypeBreakdownRow] = []
     cache_performance: list[CachePerformanceRow] = []
     compression_performance: list[CompressionPerformanceRow] = []
@@ -125,4 +135,4 @@ class AssetsAggregatesResponse(BaseResponse):
 
 
 class AssetsRequest(RangeKeyedRequest):
-    pass
+    sections: list[str] | None = None

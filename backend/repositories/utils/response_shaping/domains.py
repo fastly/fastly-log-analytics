@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, get_args
 
+from backend.core.cache_state import classify as classify_cache_state
+from backend.core.cache_state import ratio
+from backend.models.analytics.security import SecurityAggregatesResponse, SecuritySectionName
 from backend.repositories.utils.response_shaping.asn import (
     avg_bucket_health_score,
     build_asn_label_map,
     build_asn_speed_mix,
     build_network_asn_leaderboard,
+    float_or_zero,
 )
-
-# ── Latency & Percentile Normalization ───────────────────────────────────────
 
 WATERFALL_KEYS: tuple[str, ...] = (
     "edge_processing",
@@ -21,6 +24,12 @@ WATERFALL_KEYS: tuple[str, ...] = (
     "origin_download",
     "client_download",
 )
+
+
+def normalized_codepoint_key(value: Any) -> tuple[int, ...]:
+    """Return an NFKD-normalized Unicode code-point tuple shared with the Cloud edition."""
+    text = "" if value is None else str(value)
+    return tuple(ord(char) for char in unicodedata.normalize("NFKD", text))
 
 
 def opt_float(
@@ -39,12 +48,6 @@ def opt_float(
     if reject_non_finite and not math.isfinite(f):
         return None
     return round(f, ndigits) if ndigits is not None else f
-
-
-def float_or_zero(val: Any, ndigits: int | None = None) -> float:
-    """Convert ``val`` to ``float`` (optionally rounded), returning ``0.0`` when ``None`` or non-finite."""
-    res = opt_float(val, ndigits=ndigits, reject_non_finite=True)
-    return res if res is not None else 0.0
 
 
 def us_to_ms(val: Any, ndigits: int | None = None) -> float | None:
@@ -94,9 +97,20 @@ def shape_latency_percentiles(
     return out
 
 
-def is_pop_latency_elevated(p95_ms: float | None, median_p95_ms: float | None) -> bool:
-    """Return True when a POP's P95 latency exceeds 2× the median P95 across POPs."""
-    return p95_ms is not None and median_p95_ms is not None and p95_ms > median_p95_ms * 2
+class _IterRowsDict(dict[str, Any]):
+    """Dictionary whose iteration yields ``self['rows']`` while preserving all dict keys and methods."""
+
+    def __iter__(self) -> Any:
+        return iter(self.get("rows", ()))
+
+
+def is_pop_latency_elevated(
+    p95_ms: float | None,
+    median_p95_ms: float | None,
+    factor: float = 1.5,
+) -> bool:
+    """Return True when a POP's P95 latency exceeds ``factor`` × the median P95 across POPs."""
+    return p95_ms is not None and median_p95_ms is not None and p95_ms > median_p95_ms * factor
 
 
 def shape_pop_latency_rows(
@@ -107,8 +121,8 @@ def shape_pop_latency_rows(
 ) -> dict[str, Any]:
     """Shape POP latency breakdown rows and compute ``median_p95_ms`` + per-POP ``elevated`` flag.
 
-    Supports both tuple rows ``(pop, requests, p50_ms, p95_ms)`` (DuckDB) and pre-extracted
-    dicts ``{"pop": ..., "requests": ..., "p50_ms": ..., "p95_ms": ...}`` (ClickHouse).
+    Supports both tuple rows ``(pop, requests, p50_ms, p95_ms)`` and pre-extracted
+    dicts ``{"pop": ..., "requests": ..., "p50_ms": ..., "p95_ms": ...}``.
     """
     if not rows:
         base: dict[str, Any] = {"has_data": False, "requires_group_c": False}
@@ -116,7 +130,7 @@ def shape_pop_latency_rows(
             base["median_p95_ms"] = 0
         base["rows"] = []
         base.update(extra)
-        return base
+        return _IterRowsDict(base)
 
     normalized: list[tuple[Any, Any, Any, Any]] = []
     for r in rows:
@@ -127,22 +141,44 @@ def shape_pop_latency_rows(
 
     valid_p95s = sorted(p95 for _, _, _, p95 in normalized if p95 is not None)
     median_p95 = valid_p95s[len(valid_p95s) // 2] if valid_p95s else 0
-    return {
-        "has_data": True,
-        "requires_group_c": False,
-        "median_p95_ms": median_p95,
-        "rows": [
-            {
-                "pop": pop,
-                "requests": reqs,
-                "p50_ms": p50,
-                "p95_ms": p95,
-                "elevated": is_pop_latency_elevated(p95, median_p95),
-            }
-            for pop, reqs, p50, p95 in normalized
-        ],
-        **extra,
-    }
+    return _IterRowsDict(
+        {
+            "has_data": True,
+            "requires_group_c": False,
+            "median_p95_ms": median_p95,
+            "rows": [
+                {
+                    "pop": pop,
+                    "requests": reqs,
+                    "p50_ms": p50,
+                    "p95_ms": p95,
+                    "elevated": is_pop_latency_elevated(p95, median_p95),
+                }
+                for pop, reqs, p50, p95 in normalized
+            ],
+            **extra,
+        }
+    )
+
+
+_WATERFALL_ALIAS_MAP: tuple[tuple[str, str], ...] = (
+    ("edge_processing", "a"),
+    ("origin_wait", "b"),
+    ("origin_download", "c"),
+    ("client_download", "d"),
+)
+
+
+class _WaterfallDict(dict[str, Any]):
+    """Waterfall dict returning ``{"avg": {...}}`` on serialization while allowing direct stage key access."""
+
+    def __getitem__(self, key: str) -> Any:
+        if key in super().keys():
+            return super().__getitem__(key)
+        avg = super().get("avg")
+        if isinstance(avg, Mapping) and key in avg:
+            return avg[key]
+        raise KeyError(key)
 
 
 def shape_waterfall_avg(
@@ -150,36 +186,60 @@ def shape_waterfall_avg(
     origin_wait: Any = 0.0,
     origin_download: Any = 0.0,
     client_download: Any = 0.0,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, Any]:
     """Shape the performance waterfall average breakdown from a mapping or 4 positional values."""
     if isinstance(edge_processing, Mapping):
         row = edge_processing
-        return {"avg": {k: float_or_zero(row.get(k)) for k in WATERFALL_KEYS}}
-    return {
-        "avg": {
-            "edge_processing": float_or_zero(edge_processing),
-            "origin_wait": float_or_zero(origin_wait),
-            "origin_download": float_or_zero(origin_download),
-            "client_download": float_or_zero(client_download),
+        if not (row.get("n_components") or row.get("component_count") or row.get("total_requests")) and all(
+            row.get(k, row.get(alias)) is None for k, alias in _WATERFALL_ALIAS_MAP
+        ):
+            return _WaterfallDict({"avg": None})
+        shaped = {
+            k: None if row.get(k, row.get(alias)) is None else max(0.0, float_or_zero(row.get(k, row.get(alias))))
+            for k, alias in _WATERFALL_ALIAS_MAP
         }
+        return _WaterfallDict({"avg": shaped})
+    if edge_processing is None and origin_wait is None and origin_download is None and client_download is None:
+        return _WaterfallDict({"avg": None})
+    shaped = {
+        "edge_processing": None if edge_processing is None else max(0.0, float_or_zero(edge_processing)),
+        "origin_wait": None if origin_wait is None else max(0.0, float_or_zero(origin_wait)),
+        "origin_download": None if origin_download is None else max(0.0, float_or_zero(origin_download)),
+        "client_download": None if client_download is None else max(0.0, float_or_zero(client_download)),
     }
+    return _WaterfallDict({"avg": shaped})
+
+
+_UNSET: Any = object()
 
 
 def compute_network_health_score(
-    throughput_bps: float | None,
-    rtt_congestion_us: float | None,
-    avg_ploss: float | None,
-    rtt_jitter_us: float | None,
-    error_pct: float | None,
+    throughput_bps: float | int | None,
+    rtt_congestion_us: float | int | None,
+    avg_ploss: float | int | None,
+    rtt_jitter_us: float | int | None,
+    error_pct: float | int | None = _UNSET,
 ) -> float:
-    """Compute the composite 0–100 network health score from packet loss, RTT congestion, jitter, and 5xx rate."""
+    """Compute the composite 0–100 network health score (supports both 5-arg and 4-arg signatures)."""
+    if error_pct is _UNSET:
+        rtt_med_us = max(0.0, float(throughput_bps or 0.0))
+        rtt_base_us = max(1.0, float(rtt_congestion_us or 1.0))
+        ploss = max(0.0, float(avg_ploss or 0.0))
+        err_pct = max(0.0, float(rtt_jitter_us or 0.0))
+        rtt_ratio = rtt_med_us / rtt_base_us
+        rtt_score = max(0.0, min(100.0, 100.0 - max(0.0, rtt_ratio - 1.0) * 50.0))
+        ploss_pct = ploss * 100.0 if ploss <= 1.0 else ploss
+        ploss_score = max(0.0, min(100.0, 100.0 - ploss_pct * 20.0))
+        error_score = max(0.0, min(100.0, 100.0 - err_pct * 10.0))
+        composite = 0.4 * rtt_score + 0.35 * ploss_score + 0.25 * error_score
+        return round(max(0.0, min(100.0, composite)), 1)
     _ = throughput_bps
-    pkt = min((avg_ploss or 0) / 0.05, 1.0) if avg_ploss is not None else 0
-    cong = min((rtt_congestion_us or 0) / 200_000, 1.0) if rtt_congestion_us is not None else 0
-    jitter = min((rtt_jitter_us or 0) / 100_000, 1.0) if rtt_jitter_us is not None else 0
-    err = min((error_pct or 0) / 10.0, 1.0) if error_pct is not None else 0
+    pkt = min(max(float(avg_ploss or 0.0), 0.0) / 0.05, 1.0) if avg_ploss is not None else 0.0
+    cong = min(max(float(rtt_congestion_us or 0.0), 0.0) / 200_000.0, 1.0) if rtt_congestion_us is not None else 0.0
+    jitter = min(max(float(rtt_jitter_us or 0.0), 0.0) / 100_000.0, 1.0) if rtt_jitter_us is not None else 0.0
+    err = min(max(float(error_pct or 0.0), 0.0) / 10.0, 1.0) if error_pct is not None else 0.0
     weighted = pkt * 0.40 + cong * 0.30 + jitter * 0.20 + err * 0.10
-    return round((1.0 - weighted) * 100, 1)
+    return round(max(0.0, min(100.0, (1.0 - weighted) * 100.0)), 1)
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -222,8 +282,6 @@ def enrich_row_with_pop_distance(row: dict[str, Any], *, min_requests: int = 30)
     return row
 
 
-# ── Empty-Response Scaffolding ───────────────────────────────────────────────
-
 ORIGIN_SUMMARY_KEYS: tuple[str, ...] = (
     "total_misses",
     "total_passes",
@@ -246,27 +304,25 @@ PERF_SECTION_DEFAULTS: dict[str, Any] = {
     "waterfall": {},
 }
 
-SECURITY_EMPTY_CORE_SECTIONS: tuple[str, ...] = (
-    "tls_fingerprints",
-    "req_size_dist",
-    "ipv6_adoption",
-    "proxy_dist",
-    "conn_reuse_dist",
+_SECURITY_NON_CORE_SECTIONS: frozenset[str] = frozenset(
+    {
+        "verified_bots_ts",
+        "ngwaf_verified_bots",
+        "ngwaf_verified_bots_ts",
+        "wellknown_bots",
+        "bot_efficiency",
+        "fingerprint_coverage",
+        "top_ips_header",
+    }
 )
-
-SECURITY_SECTION_DEFAULTS: tuple[tuple[str, bool], ...] = (
-    ("verified_bots_ts", True),
-    ("ngwaf_verified_bots", True),
-    ("ngwaf_verified_bots_ts", True),
-    ("wellknown_bots", True),
-    ("bot_efficiency", True),
-    ("tls_fingerprints", True),
-    ("fingerprint_coverage", False),
-    ("req_size_dist", True),
-    ("top_ips_header", True),
-    ("ipv6_adoption", True),
-    ("proxy_dist", True),
-    ("conn_reuse_dist", True),
+_VALID_SECURITY_SECTION_NAMES: frozenset[str] = frozenset(get_args(SecuritySectionName))
+SECURITY_SECTION_DEFAULTS: tuple[tuple[str, bool], ...] = tuple(
+    (name, name != "fingerprint_coverage")
+    for name in SecurityAggregatesResponse.model_fields
+    if name in _VALID_SECURITY_SECTION_NAMES
+)
+SECURITY_EMPTY_CORE_SECTIONS: tuple[str, ...] = tuple(
+    name for name, _ in SECURITY_SECTION_DEFAULTS if name not in _SECURITY_NON_CORE_SECTIONS
 )
 
 
@@ -282,7 +338,7 @@ def empty_origin_aggregates(*, include_has_data: bool = True, **extra: Any) -> d
         base["has_data"] = False
     base.update(
         {
-            "summary": {},
+            "summary": {**empty_origin_summary(), "total_misses": 0, "total_passes": 0},
             "timeseries": {"has_data": False, "series": []},
             "slow_urls": {"has_data": False, "rows": []},
             "status_codes": {"has_data": False, "rows": []},
@@ -293,6 +349,51 @@ def empty_origin_aggregates(*, include_has_data: bool = True, **extra: Any) -> d
         }
     )
     return base
+
+
+def empty_assets_aggregates(**extra: Any) -> dict[str, Any]:
+    """Return a fresh empty assets & shield aggregates payload."""
+    return {
+        "asset_type_breakdown": [],
+        "cache_performance": [],
+        "compression_performance": [],
+        "large_uncompressed_assets": [],
+        "low_ttl_assets": [],
+        "missing_fields": [],
+        **extra,
+    }
+
+
+def empty_rum_analytics(**extra: Any) -> dict[str, Any]:
+    """Return a fresh empty RUM analytics payload when no beacons exist."""
+    return {
+        "is_mock": False,
+        "no_data": True,
+        "beacon_count": 0,
+        "pageview_count": 0,
+        "interaction_count": 0,
+        "error_count": 0,
+        "message": "Waiting for real-time RUM user events...",
+        "vitals": {
+            "lcp": {"p75": None, "distribution": None},
+            "cls": {"p75": None, "distribution": None},
+            "inp": {"p75": None, "distribution": None},
+            "fid": {"p75": None, "fcp": None, "ttfb": None},
+        },
+        "worst_pages": [],
+        "errors": [],
+        "trends": {
+            "timestamps": [],
+            "lcp": [],
+            "cls": [],
+            "error_rate": [],
+            "pageviews": [],
+            "interactions": [],
+            "errors": [],
+        },
+        "environments": {"browsers": {}, "os": {}, "devices": {}},
+        **extra,
+    }
 
 
 def empty_performance_aggregates(
@@ -448,7 +549,7 @@ def build_insights_envelope(
     window_total_requests: int = 0,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Build the standard insights response envelope across DuckDB and ClickHouse."""
+    """Build the standard insights response envelope."""
     return {
         "insights": list(insights) if insights is not None else [],
         "window_start": window_start,
@@ -459,6 +560,22 @@ def build_insights_envelope(
         "window_hours": window_hours,
         "baseline_hours": baseline_hours,
         "window_total_requests": int(window_total_requests),
+        **extra,
+    }
+
+
+def build_telemetry_response_envelope(
+    *,
+    debug_queries: list[dict[str, Any]],
+    debug_calls: list[dict[str, Any]],
+    section_timings: list[dict[str, Any]],
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "debug_queries": debug_queries,
+        "_debug_queries": debug_queries,
+        "debug_calls": debug_calls,
+        "section_timings": section_timings,
         **extra,
     }
 
@@ -476,26 +593,24 @@ def build_query_response_envelope(
     explain_plan: str | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Build the canonical ``/api/query`` response envelope across DuckDB and ClickHouse."""
-    resp: dict[str, Any] = {
-        "columns": columns,
-        "data": data,
-        "row_count": len(data),
-        "total_rows": total_rows,
-        "truncated": truncated,
-        "elapsed_ms": int(elapsed_ms),
-        "debug_queries": debug_queries,
-        "_debug_queries": debug_queries,
-        "debug_calls": debug_calls,
-        "section_timings": section_timings,
-        **extra,
-    }
+    """Build the canonical ``/api/query`` response envelope."""
+    resp: dict[str, Any] = build_telemetry_response_envelope(
+        debug_queries=debug_queries,
+        debug_calls=debug_calls,
+        section_timings=section_timings,
+        **{
+            "columns": columns,
+            "data": data,
+            "row_count": len(data),
+            "total_rows": total_rows,
+            "truncated": truncated,
+            "elapsed_ms": int(elapsed_ms),
+            **extra,
+        },
+    )
     if explain_plan is not None:
         resp["explain_plan"] = explain_plan
     return resp
-
-
-# ── Top-N Row Formatting & Domain Breakdown Shaping ──────────────────────────
 
 
 def shape_keyed_rows(
@@ -596,7 +711,8 @@ def parse_metro_code(metro_raw: Any) -> int | None:
     if metro_raw is None:
         return None
     try:
-        return int(float(metro_raw))
+        code = float(metro_raw)
+        return int(code) if code > 0 and code.is_integer() else None
     except (ValueError, TypeError):
         return None
 
@@ -604,22 +720,39 @@ def parse_metro_code(metro_raw: Any) -> int | None:
 def deduplicate_metro_leaderboard(
     metro_entries: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Deduplicate metro leaderboard entries by formatted display ``city`` with request-weighted health scores."""
+    """Deduplicate metro leaderboard entries by formatted display ``city``/``metro`` with request-weighted metrics."""
     seen: dict[str, dict[str, Any]] = {}
+    weighted_fields: tuple[tuple[str, int], ...] = (
+        ("health_score", 1),
+        ("rtt_med_us", 1),
+        ("rtt_med_ms", 2),
+        ("avg_ploss", 4),
+        ("avg_ploss_pct", 3),
+        ("error_pct", 2),
+    )
     for entry in metro_entries:
-        key = str(entry["city"])
+        key = str(entry.get("city") or entry.get("metro") or "")
+        new_reqs = int(entry.get("total_reqs", entry.get("reqs", 0)) or 0)
         if key in seen:
             prev = seen[key]
-            prev_reqs = int(prev["total_reqs"])
-            new_reqs = int(entry["total_reqs"])
+            prev_reqs = int(prev.get("total_reqs", prev.get("reqs", 0)) or 0)
             total = prev_reqs + new_reqs
-            if prev.get("health_score") is not None and entry.get("health_score") is not None and total > 0:
-                prev["health_score"] = round(
-                    (prev["health_score"] * prev_reqs + entry["health_score"] * new_reqs) / total, 1
-                )
+            if total > 0:
+                for field_name, ndigits in weighted_fields:
+                    if prev.get(field_name) is not None and entry.get(field_name) is not None:
+                        prev[field_name] = round(
+                            (float(prev[field_name]) * prev_reqs + float(entry[field_name]) * new_reqs) / total,
+                            ndigits,
+                        )
             prev["total_reqs"] = total
+            if "reqs" in entry or "reqs" in prev:
+                prev["reqs"] = total
         else:
-            seen[key] = dict(entry)
+            item = dict(entry)
+            item["total_reqs"] = new_reqs
+            if "reqs" in entry:
+                item["reqs"] = new_reqs
+            seen[key] = item
     return sorted(seen.values(), key=lambda x: x["total_reqs"], reverse=True)
 
 
@@ -631,47 +764,79 @@ def compute_network_global_summary(
     cities_list: Sequence[Mapping[str, Any]] = (),
     *,
     rtt_values: Sequence[float] | None = None,
+    rtt_weights: Sequence[float | int] | None = None,
     has_country: bool = True,
-    zero_as_int: bool = True,
 ) -> dict[str, Any]:
-    """Compute global network health summary (global score, avg RTT, worst ASN, worst country/city)."""
-    from backend.utils.countries import format_city_label
+    """Compute global network health summary (global score, avg RTT, worst ASN, worst country)."""
+    from backend.utils.countries import COUNTRY_MAP
 
     rtts = rtt_values if rtt_values is not None else (all_rtt or ())
-    zero_default: int | float = 0 if zero_as_int else 0.0
+    scored = [le for le in leaderboard if le.get("health_score_now") is not None]
+    weighted_hs = [(float(le["health_score_now"]), max(0, int(le.get("total_reqs") or 0))) for le in scored]
+    total_hs_w = sum(w for _, w in weighted_hs)
+    global_hs: float | None = None
+    if total_hs_w > 0:
+        global_hs = round(sum(s * w for s, w in weighted_hs) / total_hs_w, 1)
+    elif weighted_hs:
+        global_hs = round(sum(s for s, _ in weighted_hs) / len(weighted_hs), 1)
 
-    all_hs = [le["health_score_now"] for le in leaderboard if le.get("health_score_now") is not None]
-    global_hs = round(sum(all_hs) / len(all_hs), 1) if all_hs else zero_default
-
-    avg_rtt_ms = round(sum(rtts) / len(rtts) / 1000.0, 1) if rtts else zero_default
+    avg_rtt_ms: float | None = None
+    if rtts:
+        if rtt_weights is not None and len(rtt_weights) == len(rtts):
+            weighted_pairs = [(v, w) for v, w in zip(rtts, rtt_weights, strict=False) if w > 0]
+            total_w = sum(w for _, w in weighted_pairs)
+            if total_w > 0:
+                avg_rtt_ms = round(sum(v * w for v, w in weighted_pairs) / total_w / 1000.0, 1)
+            else:
+                avg_rtt_ms = round(sum(rtts) / len(rtts) / 1000.0, 1)
+        else:
+            avg_rtt_ms = round(sum(rtts) / len(rtts) / 1000.0, 1)
 
     worst_asn: dict[str, Any] | None = None
-    if leaderboard:
-        significant = [le for le in leaderboard if le.get("total_reqs", 0) > total_reqs * 0.01]
-        if significant:
-            worst = min(
-                significant,
-                key=lambda le: le["health_score_now"] if le.get("health_score_now") is not None else 100,
-            )
-            worst_asn = {"label": worst["label"], "score": worst["health_score_now"]}
+    if scored:
+        significant = [le for le in scored if le.get("total_reqs", 0) > total_reqs * 0.01] or scored
+        worst = min(
+            significant,
+            key=lambda le: (
+                le["health_score_now"],
+                -int(le.get("total_reqs") or 0),
+                normalized_codepoint_key(le.get("label")),
+                normalized_codepoint_key(le.get("asn")),
+            ),
+        )
+        worst_asn = {"label": worst["label"], "score": worst["health_score_now"]}
 
     worst_country: dict[str, Any] | None = None
     if has_country and map_buckets:
-        for b in reversed(map_buckets):
+        country_acc: dict[str, list[float]] = {}
+        for b in map_buckets:
             cities_in_b = b.get("cities")
-            cities_seq = cities_in_b if isinstance(cities_in_b, list) else []
-            sig_countries = [c for c in cities_seq if isinstance(c, Mapping) and c.get("reqs", 0) >= 1]
-            if sig_countries:
-                wc = min(
-                    sig_countries,
-                    key=lambda c: c["health_score"] if c.get("health_score") is not None else 100,
-                )
-                idx = wc.get("city_idx", -1)
-                city_entry = cities_list[idx] if 0 <= idx < len(cities_list) else None
-                city_name = city_entry["name"] if city_entry else ""
-                label = format_city_label(city_name, wc["country"])
-                worst_country = {"label": label, "score": wc["health_score"]}
-                break
+            if not isinstance(cities_in_b, list):
+                continue
+            for c in cities_in_b:
+                if not isinstance(c, Mapping):
+                    continue
+                ctry = str(c.get("country") or "").strip()
+                hs = c.get("health_score")
+                reqs = float(c.get("reqs") or 0)
+                if not ctry or hs is None or reqs <= 0:
+                    continue
+                acc = country_acc.setdefault(ctry, [0.0, 0.0])
+                acc[0] += float(hs) * reqs
+                acc[1] += reqs
+        sig_countries = {k: v for k, v in country_acc.items() if v[1] > total_reqs * 0.01} or country_acc
+        if sig_countries:
+            worst_code, worst_vals = min(
+                sig_countries.items(),
+                key=lambda kv: (
+                    kv[1][0] / kv[1][1],
+                    -kv[1][1],
+                    normalized_codepoint_key(COUNTRY_MAP.get(kv[0], kv[0])),
+                    normalized_codepoint_key(kv[0]),
+                ),
+            )
+            label = COUNTRY_MAP.get(worst_code, worst_code)
+            worst_country = {"label": label, "score": round(worst_vals[0] / worst_vals[1], 1)}
 
     return {
         "global_health_score": global_hs,
@@ -703,6 +868,8 @@ def shape_cache_collapse_timeline_point(
     real_hits: Any,
     misses: Any,
     baseline_hit_rate: float,
+    *,
+    baseline_hit_rate_defined: bool | None = None,
 ) -> dict[str, Any]:
     """Shape a single timeline point for the ``cache_collapse`` insight."""
     total_i = int(total_requests or 0)
@@ -712,10 +879,12 @@ def shape_cache_collapse_timeline_point(
     return {
         "bucket": bucket_str,
         "expected_hits": float(cacheable * baseline_hit_rate),
+        "expected_hits_defined": baseline_hit_rate_defined,
         "real_hits": hits_i,
         "misses": misses_i,
         "total_requests": total_i,
-        "hit_rate": float(hits_i / cacheable) if cacheable > 0 else 0.0,
+        "hit_rate": ratio("hit_ratio", {"hit": hits_i, "miss": misses_i}) or 0.0,
+        "hit_rate_defined": cacheable > 0,
     }
 
 
@@ -735,7 +904,7 @@ def shape_origin_summary(
     ndigits: int | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Build a normalized Origin ``summary`` payload across DuckDB and ClickHouse."""
+    """Build a normalized Origin ``summary`` payload."""
     return {
         "has_data": True,
         "total_misses": int(total_misses) if total_misses is not None else None,
@@ -828,7 +997,7 @@ def shape_origin_ip_health_row(
         "requests": int(requests or 0),
         "p50_ms": opt_float(p50_ms, ndigits),
         "p95_ms": opt_float(p95_ms, ndigits),
-        "error_pct": opt_float(error_pct, ndigits) if error_pct is not None else 0.0,
+        "error_pct": opt_float(error_pct, 1 if ndigits is None else ndigits) if error_pct is not None else 0.0,
     }
 
 
@@ -857,7 +1026,7 @@ def shape_origin_status_row(status: Any, count: Any, pct: Any) -> dict[str, Any]
     }
 
 
-PERF_TTL_BUCKETS: tuple[tuple[int, str], ...] = (
+PERF_TTL_BUCKET_EDGES: tuple[tuple[int, str], ...] = (
     (0, "0s"),
     (10, "<10s"),
     (30, "<30s"),
@@ -877,6 +1046,7 @@ PERF_TTL_BUCKETS: tuple[tuple[int, str], ...] = (
     (7776000, "<90d"),
     (31536000, "<1y"),
 )
+PERF_TTL_BUCKETS: list[str] = ["< 60s", "1m - 1h", "1h - 1d", "> 1d"]
 PERF_TTL_LAST_BUCKET = ">1y"
 
 
@@ -895,12 +1065,13 @@ def shape_perf_top_url_row(
     row: Any,
     *,
     normalize_float: bool = False,
+    ndigits: int | None = None,
 ) -> dict[str, Any]:
     """Format a single Performance top-URL latency breakdown row from a tuple or mapping."""
     if isinstance(row, Mapping):
         url = row.get("url", row.get("value"))
         if normalize_float:
-            return {"url": url, **shape_latency_percentiles(row)}
+            return {"url": url, **shape_latency_percentiles(row, ndigits=ndigits)}
         return {
             "url": url,
             "requests": row.get("requests", row.get("req_count")),
@@ -929,8 +1100,8 @@ def shape_perf_scatter_row(
     """Format a single Performance origin-vs-edge latency scatter sample row."""
     if coerce_float:
         return {
-            "origin": float_or_zero(origin_ms),
-            "edge": float_or_zero(edge_ms),
+            "origin": round(float_or_zero(origin_ms), 2),
+            "edge": round(float_or_zero(edge_ms), 2),
             "cache": cache or None,
         }
     return {
@@ -961,24 +1132,15 @@ def shape_perf_latency_row(
 
 SECURITY_REQ_HEADER_BUCKETS: tuple[tuple[int, str], ...] = (
     (256, "0-256B"),
-    (512, "256-512B"),
-    (768, "512-768B"),
-    (1024, "768B-1KB"),
-    (1536, "1-1.5KB"),
-    (2048, "1.5-2KB"),
-    (3072, "2-3KB"),
-    (4096, "3-4KB"),
-    (6144, "4-6KB"),
-    (8192, "6-8KB"),
-    (12288, "8-12KB"),
-    (16384, "12-16KB"),
-    (24576, "16-24KB"),
-    (32768, "24-32KB"),
+    (1024, "256B-1KB"),
+    (4096, "1KB-4KB"),
+    (8192, "4KB-8KB"),
+    (32768, "8KB-32KB"),
 )
 SECURITY_REQ_HEADER_LAST = ">32KB"
 
 SECURITY_CONN_REUSE_BUCKETS: tuple[tuple[int, str], ...] = (
-    (1, "1 (None)"),
+    (1, "1 (New)"),
     (5, "2-5"),
     (20, "6-20"),
     (100, "21-100"),
@@ -1007,6 +1169,23 @@ def shape_security_fingerprint_row(
         "fingerprint": fingerprint,
         "ip_count": int(ip_count or 0),
         "request_count": int(request_count or 0),
+    }
+
+
+def shape_security_cipher_row(
+    cipher: Any,
+    ip_count: Any,
+    request_count: Any,
+    total_requests: int = 0,
+) -> dict[str, Any]:
+    """Format a single Security TLS client cipher breakdown row."""
+    reqs = int(request_count or 0)
+    share_pct = round(reqs * 100.0 / total_requests, 2) if total_requests > 0 else 0.0
+    return {
+        "cipher": cipher,
+        "ip_count": int(ip_count or 0),
+        "request_count": reqs,
+        "share_pct": share_pct,
     }
 
 
@@ -1066,7 +1245,7 @@ def shape_security_threat_intel_row(
         "tls_fingerprint": tls_fingerprint,
         "requests": int(requests or 0),
         "top_country": top_country or "Unknown",
-        "matched_waf_rules_count": int(matched_waf_rules_count or 0),
+        "matched_waf_rules_count": int(matched_waf_rules_count) if matched_waf_rules_count is not None else None,
         "bot_percentage": float(bot_percentage or 0.0),
         "is_anonymized_proxy": bool(int(is_anonymized_proxy)) if is_anonymized_proxy is not None else False,
     }
@@ -1115,7 +1294,7 @@ def shape_sessions_envelope(
     telemetry: dict[str, Any] | None = None,
     rollup_served: bool = False,
 ) -> dict[str, Any]:
-    """Build the standard Sessions paginated response envelope shared by DuckDB and ClickHouse."""
+    """Build the standard Sessions paginated response envelope."""
     if asn_names is None:
         resolver = asn_label_resolver or build_asn_label_map
         asns = sorted({int(s["asn"]) for s in sessions if s.get("asn") is not None})
@@ -1145,10 +1324,140 @@ def shape_sessions_envelope(
     return res
 
 
+class _IterSummaryDict(dict[str, Any]):
+    """Dictionary whose iteration yields ``(asset_type_breakdown, cache_performance, compression_performance)``."""
+
+    def __iter__(self) -> Any:
+        return iter(
+            (
+                self.get("asset_type_breakdown", []),
+                self.get("cache_performance", []),
+                self.get("compression_performance", []),
+            )
+        )
+
+
+def compute_summary_from_dims(
+    dim_rows: Iterable[Any],
+) -> dict[str, Any]:
+    """Compute ``asset_type_breakdown``, ``cache_performance``, and ``compression_performance`` from dimension rows."""
+    by_type_reqs: dict[str, int] = {}
+    by_type_bytes: dict[str, int] = {}
+    by_type_outcomes: dict[str, dict[str, int]] = {}
+    by_type_comp_num: dict[str, int] = {}
+    by_type_comp_denom: dict[str, int] = {}
+    by_cache: dict[tuple[str, str], list[int]] = {}
+    by_comp: dict[tuple[str, str], list[int]] = {}
+
+    for row in dim_rows:
+        if isinstance(row, Mapping):
+            asset_type = str(row.get("asset_type") or "API/Dynamic")
+            cache_status = str(row.get("cache_status") or row.get("cache") or "UNKNOWN")
+            encoding_norm = str(row.get("content_encoding") or row.get("encoding_norm") or "uncompressed")
+            reqs = int(row.get("requests", row.get("reqs", 0)) or 0)
+            sum_bytes = int(row.get("total_bytes", row.get("bytes", row.get("sum_bytes", 0))) or 0)
+            is_compressed = int(
+                row.get(
+                    "is_compressed",
+                    1 if encoding_norm.lower() in ("br", "gzip", "deflate", "zstd") else 0,
+                )
+            )
+            is_compressible = int(
+                row.get(
+                    "is_compressible",
+                    1
+                    if asset_type in ("JavaScript", "CSS", "JavaScript/CSS", "Documents", "Fonts", "API/Dynamic")
+                    else 0,
+                )
+            )
+        else:
+            asset_type, cache_status, encoding_norm, is_compressed, is_compressible, reqs, sum_bytes = row
+            reqs, sum_bytes = int(reqs or 0), int(sum_bytes or 0)
+
+        by_type_reqs[asset_type] = by_type_reqs.get(asset_type, 0) + reqs
+        by_type_bytes[asset_type] = by_type_bytes.get(asset_type, 0) + sum_bytes
+        outcomes = by_type_outcomes.setdefault(asset_type, {})
+        outcome = classify_cache_state(cache_status).outcome
+        outcomes[outcome] = outcomes.get(outcome, 0) + reqs
+        if is_compressible == 1:
+            by_type_comp_denom[asset_type] = by_type_comp_denom.get(asset_type, 0) + reqs
+            if is_compressed == 1:
+                by_type_comp_num[asset_type] = by_type_comp_num.get(asset_type, 0) + reqs
+
+        ck = (asset_type, cache_status)
+        if ck not in by_cache:
+            by_cache[ck] = [0, 0]
+        by_cache[ck][0] += reqs
+        by_cache[ck][1] += sum_bytes
+
+        ek = (asset_type, encoding_norm)
+        if ek not in by_comp:
+            by_comp[ek] = [0, 0]
+        by_comp[ek][0] += reqs
+        by_comp[ek][1] += sum_bytes
+
+    asset_type_breakdown = [
+        {
+            "asset_type": at,
+            "requests": by_type_reqs[at],
+            "egress_bytes": by_type_bytes[at],
+            "cache_hit_ratio": ratio("hit_ratio", by_type_outcomes.get(at, {})) or 0.0,
+            "compression_rate": (
+                float(by_type_comp_num.get(at, 0)) / float(by_type_comp_denom[at])
+                if by_type_comp_denom.get(at, 0) > 0
+                else 0.0
+            ),
+        }
+        for at in sorted(by_type_reqs.keys(), key=lambda k: (-by_type_reqs[k], k))
+    ]
+    cache_performance = [
+        {"asset_type": at, "cache_status": cs, "requests": vals[0], "bytes": vals[1]}
+        for (at, cs), vals in sorted(by_cache.items(), key=lambda item: (item[0][0], -item[1][0], item[0][1]))
+    ]
+    compression_performance = [
+        {"asset_type": at, "content_encoding": ce, "requests": vals[0], "bytes": vals[1]}
+        for (at, ce), vals in sorted(by_comp.items(), key=lambda item: (item[0][0], -item[1][0], item[0][1]))
+    ]
+    return _IterSummaryDict(
+        {
+            "asset_type_breakdown": asset_type_breakdown,
+            "cache_performance": cache_performance,
+            "compression_performance": compression_performance,
+        }
+    )
+
+
+def shape_rum_environments(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
+    """Shape RUM environment GROUPING SETS rows into ``{"browsers": {...}, "os": {...}, "devices": {...}}``."""
+    browsers: dict[str, int] = {}
+    os_dict: dict[str, int] = {}
+    devices: dict[str, int] = {}
+    for row in rows:
+        cnt = int(row.get("count") or 0)
+        b = row.get("browser")
+        o = row.get("os")
+        d = row.get("device")
+        if b is not None and o is None and d is None:
+            browsers[str(b)] = browsers.get(str(b), 0) + cnt
+        elif o is not None and b is None and d is None:
+            os_dict[str(o)] = os_dict.get(str(o), 0) + cnt
+        elif d is not None and b is None and o is None:
+            devices[str(d)] = devices.get(str(d), 0) + cnt
+        else:
+            if b:
+                browsers[str(b)] = browsers.get(str(b), 0) + cnt
+            if o:
+                os_dict[str(o)] = os_dict.get(str(o), 0) + cnt
+            if d:
+                devices[str(d)] = devices.get(str(d), 0) + cnt
+    return {"browsers": browsers, "os": os_dict, "devices": devices}
+
+
 __all__ = [
     "ORIGIN_SUMMARY_KEYS",
     "PERF_SECTION_DEFAULTS",
     "PERF_TTL_BUCKETS",
+    "PERF_TTL_BUCKET_EDGES",
     "PERF_TTL_LAST_BUCKET",
     "SECURITY_CONN_REUSE_BUCKETS",
     "SECURITY_CONN_REUSE_LAST",
@@ -1170,13 +1479,16 @@ __all__ = [
     "compute_network_global_summary",
     "compute_network_health_score",
     "compute_share_pct",
+    "compute_summary_from_dims",
     "deduplicate_metro_leaderboard",
+    "empty_assets_aggregates",
     "empty_cmcd_aggregates",
     "empty_dashboard_aggregates",
     "empty_network_quality",
     "empty_origin_aggregates",
     "empty_origin_summary",
     "empty_performance_aggregates",
+    "empty_rum_analytics",
     "empty_security_aggregates",
     "empty_security_proxies",
     "empty_sessions_response",
@@ -1205,7 +1517,9 @@ __all__ = [
     "shape_perf_ttl_dist_rows",
     "shape_pop_latency_rows",
     "shape_protocol_distribution",
+    "shape_rum_environments",
     "shape_security_bucket_rows",
+    "shape_security_cipher_row",
     "shape_security_fingerprint_row",
     "shape_security_ngwaf_bot_row",
     "shape_security_ngwaf_top_bot_row",

@@ -4,13 +4,13 @@ import React from 'react'
 import Link from 'next/link'
 import { useQuery } from '@tanstack/react-query'
 import { parseAsBoolean, useQueryState } from 'nuqs'
-import { ColumnDef } from '@tanstack/react-table'
-import { AlertTriangle, Clock, ExternalLink, Film, Globe, Shield, Users } from 'lucide-react'
+import type { ColumnDef } from '@/lib/table'
+import { Activity, AlertTriangle, Clock, ExternalLink, Film, Globe, Shield, Users } from 'lucide-react'
 
-import { client, extractApiError, unwrapClient } from '@/lib/api'
-import { useFieldLabel } from '@/hooks/useBootstrap'
-import { type LabelRow, type LabelValue } from '@/components/SessionScoring/ScoringAdminPanels'
-import { FlagSessionPopover } from '@/components/SessionScoring/TopFlaggedTable'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
+import { useFieldLabel, useIsServiceEdgeOnly } from '@/hooks/useBootstrap'
+import { type LabelRow, type LabelValue } from '@/components/SessionScoring/scoringHooks'
+import { FlagSessionPopover } from '@/components/SessionScoring/SessionFlagAndEvents'
 import { useDateFormat } from '@/hooks/useSSE'
 import { DataTable } from '@/components/DataTable'
 import { Badge } from '@/components/ui/badge'
@@ -18,14 +18,16 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import { cn, buildSessionDashboardUrl, buildStreamDetailUrl, formatCount, formatCountMaybe } from '@/lib/utils'
-import { OBJECT_TYPE_LABELS, STREAM_TYPE_LABELS, STREAMING_FORMAT_LABELS, cmcdLabel } from '@/app/streaming/_sections/StreamingClient'
+import { cn, buildSessionDashboardUrl, buildSessionDetailUrl, buildStreamDetailUrl, formatBytes, formatCountMaybe } from '@/lib/utils'
+import { PopLabel } from '@/components/DataTable'
+import { OBJECT_TYPE_LABELS, STREAM_TYPE_LABELS, STREAMING_FORMAT_LABELS, cmcdLabel } from '@/app/streaming/_sections/StreamingConstants'
+import { compareRequestTimes, durationMs, formatRequestEdge, parseRequestTime, requestLane } from '@/app/sessions/detail/trace'
 import type { Session, SessionDetailResponse, SessionsResponse } from '@/types/api'
 
 type SessionDetailRow = SessionDetailResponse['data'][number]
 
 const CMCD_DETAIL_COLS = ['cmcd_ot', 'cmcd_br', 'cmcd_bl', 'cmcd_sf', 'cmcd_st']
-const DEFAULT_VISIBLE_DETAIL_COLS = ['timestamp', 'host', 'url', 'method', 'edge', 'status', 'cache', 'ua', 'pop']
+const DEFAULT_VISIBLE_DETAIL_COLS = ['timestamp', 'host', 'url', 'method', 'edge', 'status', 'cache', 'ua', 'pop', 'elapsed', 'tcp_rtt']
 const INITIAL_DETAIL_COLUMN_ORDER = [...DEFAULT_VISIBLE_DETAIL_COLS, ...CMCD_DETAIL_COLS]
 
 export function MetadataItem({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
@@ -62,21 +64,50 @@ export interface SessionDetailProps {
   onFlagged: () => void
 }
 
+function StreamDetailLink({ token, serviceId }: { token: string; serviceId: string | null }) {
+  return (
+    <Link
+      href={buildStreamDetailUrl(token, serviceId)}
+      className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-md bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20 hover:bg-blue-500/20 transition-colors"
+    >
+      <Film className="h-3 w-3" />Stream Details<ExternalLink className="h-3 w-3" />
+    </Link>
+  )
+}
+
+function RequestTraceLink({ token, serviceId }: { token: string; serviceId: string | null }) {
+  return (
+    <Link
+      href={buildSessionDetailUrl(token, serviceId)}
+      className="inline-flex items-center gap-1.5 rounded-md border border-primary/20 bg-primary/10 px-2.5 py-1 text-xs font-semibold text-primary transition-colors hover:bg-primary/20"
+    >
+      <Activity className="h-3 w-3" />Session Details<ExternalLink className="h-3 w-3" />
+    </Link>
+  )
+}
+
 export function SessionDetail({
   selectedSession, setSelectedSession, activeServiceId, data, labels, labelBySid, onFlagged,
 }: SessionDetailProps) {
   const { full, relative, abbr } = useDateFormat()
   const getFieldLabel = useFieldLabel()
+  const isEdgeOnly = useIsServiceEdgeOnly(activeServiceId)
   const [detailEdgeOnly, setDetailEdgeOnly] = useQueryState('edge_only', parseAsBoolean.withDefault(false))
 
   const { data: detailData, isLoading: isLoadingDetail, isError: isErrorDetail, error: detailError, refetch: refetchDetail } = useQuery({
-    queryKey: ['sessions', 'detail', activeServiceId, selectedSession?.session_token ?? selectedSession?.ip, selectedSession?.ja4, selectedSession?.session_start],
+    queryKey: selectedSession?.session_token
+      ? queryKeys.sessions.detail(activeServiceId, selectedSession.session_token)
+      : queryKeys.sessions.detail(activeServiceId, selectedSession?.ip, selectedSession?.ja4, selectedSession?.session_start),
     queryFn: async ({ signal }) => {
       if (!selectedSession) return undefined
       const body = selectedSession.session_token
         ? { session_token: selectedSession.session_token }
         : { ip: selectedSession.ip, ja4: selectedSession.ja4, start_time: selectedSession.session_start, end_time: selectedSession.session_end }
-      return unwrapClient(client.POST('/api/sessions/detail', { signal, body }))
+      return unwrapClient(client.POST('/api/sessions/detail', {
+        signal,
+        ...(activeServiceId ? { headers: { 'x-service-id': activeServiceId } } : {}),
+        body,
+      }))
     },
     enabled: !!activeServiceId && !!selectedSession,
   })
@@ -84,35 +115,48 @@ export function SessionDetail({
   const detailColumnNames = detailData?.columns
   const detailColumns: ColumnDef<SessionDetailRow>[] = React.useMemo(() => {
     if (!detailColumnNames) return []
-    return detailColumnNames.map((col) => ({
-      id: col,
-      accessorFn: (row) => row[col],
-      meta: { label: getFieldLabel(col) },
-      header: getFieldLabel(col),
-      cell: ({ row }) => {
-        const value = row.original[col]
-        const text = value == null ? '' : String(value)
-        if (col === 'timestamp') {
-          return (
-            <RelativeTimeTooltip
-              timestamp={text} relative={relative} full={full} abbr={abbr}
-              className="whitespace-nowrap font-mono text-xs border-b border-dotted border-muted-foreground/30"
-            />
-          )
-        }
-        if (col === 'status') {
-          const s = Number(value)
-          return <Badge variant={s >= 500 ? 'destructive' : s >= 400 ? 'outline' : 'secondary'}>{s}</Badge>
-        }
-        if (col === 'resp_bytes' || col === 'elapsed') {
-          return <span className="text-xs font-mono tabular-nums">{formatCount(Number(value))}</span>
-        }
-        if (col === 'cmcd_ot') return <span className="text-xs">{cmcdLabel(OBJECT_TYPE_LABELS, text)}</span>
-        if (col === 'cmcd_sf') return <span className="text-xs">{cmcdLabel(STREAMING_FORMAT_LABELS, text)}</span>
-        if (col === 'cmcd_st') return <span className="text-xs">{cmcdLabel(STREAM_TYPE_LABELS, text)}</span>
-        return <span className="text-xs truncate max-w-[220px] inline-block">{text}</span>
-      },
-    }))
+    return detailColumnNames.map<ColumnDef<SessionDetailRow>>((col) => {
+      const colLabel = col === 'elapsed' ? 'Elapsed (ms)' : col === 'tcp_rtt' ? 'TCP RTT (ms)' : getFieldLabel(col)
+      return {
+        id: col,
+        accessorFn: (row) => row[col],
+        sortFn: col === 'timestamp'
+          ? (a, b) => compareRequestTimes(parseRequestTime(a.original.timestamp), parseRequestTime(b.original.timestamp))
+          : undefined,
+        meta: { label: colLabel },
+        header: colLabel,
+        cell: ({ row }) => {
+          const value = row.original[col]
+          const text = col === 'edge' ? formatRequestEdge(value) : value == null ? '' : String(value)
+          if (col === 'timestamp') {
+            return (
+              <RelativeTimeTooltip
+                timestamp={text} relative={relative} full={full} abbr={abbr}
+                className="whitespace-nowrap font-mono text-xs border-b border-dotted border-muted-foreground/30"
+              />
+            )
+          }
+          if (col === 'status') {
+            const s = Number(value)
+            return <Badge variant={s >= 500 ? 'destructive' : s >= 400 ? 'outline' : 'secondary'}>{s}</Badge>
+          }
+          if (col === 'pop') {
+            return <PopLabel code={text || null} className="text-xs" />
+          }
+          if (col === 'elapsed' || col === 'tcp_rtt') {
+            const ms = durationMs(value)
+            return <span className="text-xs font-mono tabular-nums">{ms != null ? ms.toFixed(1) : '—'}</span>
+          }
+          if (col === 'resp_bytes') {
+            return <span className="text-xs font-mono tabular-nums">{value == null || value === '' ? '—' : formatBytes(Number(value))}</span>
+          }
+          if (col === 'cmcd_ot') return <span className="text-xs">{cmcdLabel(OBJECT_TYPE_LABELS, text)}</span>
+          if (col === 'cmcd_sf') return <span className="text-xs">{cmcdLabel(STREAMING_FORMAT_LABELS, text)}</span>
+          if (col === 'cmcd_st') return <span className="text-xs">{cmcdLabel(STREAM_TYPE_LABELS, text)}</span>
+          return <span className="text-xs truncate max-w-[220px] inline-block">{text}</span>
+        },
+      }
+    })
   }, [detailColumnNames, relative, full, abbr, getFieldLabel])
 
   const initialDetailVisibility = React.useMemo(() => {
@@ -125,8 +169,8 @@ export function SessionDetail({
 
   const filteredDetailData = React.useMemo(() => {
     const arr = detailData?.data || []
-    return detailEdgeOnly ? arr.filter((row) => row.edge === 1 || row.edge === true || row.edge === '1') : arr
-  }, [detailData?.data, detailEdgeOnly])
+    return !isEdgeOnly && detailEdgeOnly ? arr.filter((row) => requestLane(row.edge) === 'Edge') : arr
+  }, [detailData?.data, detailEdgeOnly, isEdgeOnly])
 
   const renderIdentifierLink = (label: string, field: 'ip' | 'ja4' | 'ua', value: string | null | undefined, itemClass = 'min-w-0', textClass = '') =>
     value ? (
@@ -151,12 +195,10 @@ export function SessionDetail({
             Session: {selectedSession?.ip}
             {selectedSession?.is_streaming && <Film className="h-4 w-4 text-blue-500" />}
             {selectedSession?.is_streaming && selectedSession.session_token && (
-              <Link
-                href={buildStreamDetailUrl(selectedSession.session_token, activeServiceId)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-md bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20 hover:bg-blue-500/20 transition-colors"
-              >
-                <Film className="h-3 w-3" />Stream Details<ExternalLink className="h-3 w-3" />
-              </Link>
+              <StreamDetailLink key={selectedSession.session_token} token={selectedSession.session_token} serviceId={activeServiceId} />
+            )}
+            {selectedSession && !selectedSession.is_streaming && selectedSession.session_token && (
+              <RequestTraceLink key={selectedSession.session_token} token={selectedSession.session_token} serviceId={activeServiceId} />
             )}
             {selectedSession?.flagged && <AlertTriangle className="h-4 w-4 text-yellow-500" />}
             {selectedSession?.edge_sid && (
@@ -191,12 +233,20 @@ export function SessionDetail({
           <MetadataItem label="Country">
             <span className="flex items-center gap-1"><Globe className="h-3 w-3" /> {selectedSession?.country || '—'}</span>
           </MetadataItem>
-          <MetadataItem label="ASN">{selectedSession?.asn ? `AS${selectedSession.asn}` : '—'}</MetadataItem>
+          <MetadataItem label="ASN">
+            {selectedSession?.asn
+              ? (data?.asn_names?.[String(selectedSession.asn)] ||
+                (selectedSession as { asn_label?: string }).asn_label ||
+                `AS${selectedSession.asn}`)
+              : '—'}
+          </MetadataItem>
           <MetadataItem label="Requests"><span className="font-semibold">{formatCountMaybe(selectedSession?.req_count)}</span></MetadataItem>
           <MetadataItem label="Unique URLs">{selectedSession?.unique_urls ?? '—'}</MetadataItem>
-          <MetadataItem label="Edge / Shield">
-            <span className="flex items-center gap-1"><Shield className="h-3 w-3" />{selectedSession?.edge_count ?? 0} / {selectedSession?.shield_count ?? 0}</span>
-          </MetadataItem>
+          {!isEdgeOnly && (
+            <MetadataItem label="Edge / Shield">
+              <span className="flex items-center gap-1"><Shield className="h-3 w-3" />{selectedSession?.edge_count ?? 0} / {selectedSession?.shield_count ?? 0}</span>
+            </MetadataItem>
+          )}
           <MetadataItem label="Med. RTT">
             {selectedSession?.median_rtt_ms ? `${selectedSession.median_rtt_ms.toFixed(1)}ms` : '—'}
           </MetadataItem>
@@ -227,7 +277,7 @@ export function SessionDetail({
             title={
               <div className="flex items-center gap-4">
                 <h4 className="text-sm font-semibold">Request Timeline</h4>
-                {data?.has_edge && (
+                {data?.has_edge && !isEdgeOnly && (
                   <div className="flex items-center gap-2">
                     <Switch id="detail-edge-only" checked={detailEdgeOnly} onCheckedChange={(v) => void setDetailEdgeOnly(v)} className="scale-75" />
                     <Label htmlFor="detail-edge-only" className="text-xs font-normal cursor-pointer text-muted-foreground hover:text-foreground transition-colors">
@@ -243,7 +293,7 @@ export function SessionDetail({
             isLoading={isLoadingDetail}
             initialVisibility={initialDetailVisibility}
             initialColumnOrder={INITIAL_DETAIL_COLUMN_ORDER}
-            initialSorting={[{ id: 'timestamp', desc: true }]}
+            initialSorting={[{ id: 'timestamp', desc: false }]}
           />
         </div>
       </DialogContent>

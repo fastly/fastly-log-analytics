@@ -1,5 +1,7 @@
 # Background Job Specification: `share_audit_purge`
 
+> **Edition Availability:** **High-Scale only.** High-Scale remote analyst invites/sessions/audit logs live in PostgreSQL (`share_db`). Cloud Serverless uses WebAuthn Passkeys stored in Fastly KV and writes `admin_audit` operational Parquet retained via [`retention_sweep`](../../cloud/crons/retention-sweep.md).
+
 ## 1. Overview & Objectives
 - **Job Identifier:** `share_audit_purge`
 - **Category:** Live-Share Security, Compliance & Audit Retention
@@ -11,9 +13,10 @@
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Cron trigger (`cron`)
 - **Default Schedule:** Daily at 03:45 UTC (`hour=3, minute=45`).
-- **Timing Rationale:** Runs after `full_sync` (03:30 UTC) and before `optimize` (04:00 UTC) during the quiet daily maintenance window.
+- **Timing Rationale:** Runs after `full_sync` (03:30 UTC) during the quiet daily maintenance window.
 - **Scope:** Process-global singleton job.
-- **Configurable Overrides:** `share_settings.share_audit_retention_days` (default: 90 days), `max_idle_session_days` (default: 30 days).
+- **Scheduled retention:** `share_settings.share_audit_retention_days` controls audit-log retention (default: 90 days). The scheduled job always passes a fixed 30-day idle-session threshold.
+- **Manual override:** `POST /api/admin/share/purge` accepts `max_idle_session_days` for that manual request; it does not change the scheduled job's 30-day threshold.
 - **Executor Pool:** Routed explicitly to `maintenance` threadpool executor in `backend/cron/scheduler/runner.py` to preserve streaming ingest capacity.
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=3600s`.
@@ -21,10 +24,9 @@
 ---
 
 ## 3. Architecture Execution Matrix
-| Architecture / Mode | Execution Engine | Data Path | Concurrency & Locks |
+| Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Standard Mode (`DEPLOYMENT_MODE=standard`)** | APScheduler (In-Process) | Connects to PostgreSQL 16 via `backend.core.share_db` / `get_global_share_con()`, executes SQL deletes across share tables. Routed to `maintenance` executor pool. | Thread-local connection pool (`backend/core/metadata/pg_pool.py`). Skips execution cleanly when `FLA_DEV_NO_CRONS=1` returning `("skipped", "skipped (dev_mode_no_crons)")`. |
-| **High-Scale Mode (`DEPLOYMENT_MODE=high_scale`)** | Pod APScheduler (Web Serving Pod Only) | Prunes remote share database on web serving pod via PostgreSQL 16; never scheduled to Celery workers. Routed to `maintenance` executor pool. | PostgreSQL transaction isolation / row-level locks. |
+| **Unified ClickHouse Architecture** | APScheduler (Backend Pod) | Connects to PostgreSQL 16 via `backend.core.share_db` / `get_global_share_con()`, executes SQL deletes across share tables. Routed to `maintenance` executor pool. | Thread-local connection pool (`backend/core/metadata/pg_pool.py`). Skips execution cleanly when `FLA_DEV_NO_CRONS=1` returning `("skipped", "skipped (dev_mode_no_crons)")`. |
 
 ---
 
@@ -47,22 +49,21 @@
    - Deletes invitation records where `expires_at IS NOT NULL AND expires_at < iso_z_now()` from `remote_invites`.
    - Foreign key CASCADE automatically prunes associated `invite_services`, claim tokens, and sessions.
 5. **Stale Session Invalidation:**
-   - Deletes sessions where `last_active_time < NOW() - max_idle_session_days` (default: 30 days) from `remote_sessions`.
+   - Deletes sessions where `last_active_time` is older than 30 days. This threshold is fixed in `_run_share_audit_purge`.
 6. **Audit Trail Purge:**
    - Calculates audit cutoff: `NOW() - share_audit_retention_days`.
    - Executes: `DELETE FROM remote_share_audit_logs WHERE timestamp < ?`.
 7. **Telemetry & Log Recording:**
-   - Records status and detail in `cron_runs` and `system_jobs` via `@global_job` decorator returning `("success", detail)`. Emits deleted record counts in stdout logs.
+   - Decorated with `@global_job("share_audit_purge")`, recording status and detail strictly in in-memory `lifecycle._status` (`/api/admin/system-jobs`, not PostgreSQL `cron_runs`) and returning `("success", detail)`. Emits deleted record counts in stdout logs.
 
 ---
 
 ## 6. Telemetry, Timing & Query Audit Contract
-- **100% Query & Resource Capture:**
+- **Instrumentation to verify:**
   - **Zero FOS Calls:** Strictly relational database operations; zero cloud storage API calls.
   - **PostgreSQL Operations:** All queries execute via `backend.core.share_db` / `backend.core.metadata.pg_pool` and record profiling metrics.
-  - **Duration Budget:** Execution completes in < 200ms.
-- **Timing & Resource Budgets:**
-  - Database purge queries: < 50ms.
+- **Verification targets:**
+  - Measure purge-query and total duration in the target deployment; no fixed wall-clock limit is enforced.
 - **Audit Checklist:**
   - Confirm active, non-expired sessions are NEVER deleted.
   - Verify `remote_share_audit_logs` correctly retains records within the retention window.

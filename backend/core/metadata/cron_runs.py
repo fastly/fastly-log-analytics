@@ -15,8 +15,11 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter,
 from backend.core.metadata.pg_pool import (
     get_con,
     get_con_readonly,
+    is_postgres,
 )
+from backend.core.retry import retry_call
 from backend.utils.date_utils import iso_z, iso_z_now, parse_iso_utc
+from backend.utils.pii_masking import redact_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -132,8 +135,7 @@ def start_cron_run(service_id: str, task: str) -> int:
     def _write() -> int:
         # Reap orphans based on heartbeat.
         # Any cron_runs row that is 'running' but has no active lease is an
-        # orphan. Idempotent under concurrent callers (SQLite same-thread;
-        # Postgres multi-pod): a second UPDATE hitting the same rows after
+        # orphan. Idempotent under concurrent callers (safe across concurrent Postgres pods): a second UPDATE hitting the same rows after
         # the first already flipped them just matches zero rows.
         con.execute(
             """UPDATE cron_runs SET status = 'error',
@@ -162,15 +164,7 @@ def start_cron_run(service_id: str, task: str) -> int:
             (service_id, task, now),
         )
 
-        # Acquire the lease atomically. idx_job_runs_running_lease (a unique
-        # index on (service_id, job_name) WHERE status='running') is the
-        # conflict target — ON CONFLICT DO NOTHING means at most one of any
-        # number of concurrent callers gets rowcount=1; everyone else gets
-        # rowcount=0 and must back off. This replaces a check-then-insert
-        # (SELECT count, then INSERT) that only stayed race-free because a
-        # single SQLite writer connection serializes both statements inside
-        # one transaction — a guarantee autocommit-mode Postgres does NOT
-        # give multiple pods racing the same (service_id, task).
+        # ADR-024: Acquire cron lease atomically via partial unique index ON CONFLICT DO NOTHING across autocommit pods
         lease_ttl_s = 60
         lease_cur = con.execute(
             "INSERT INTO job_runs (service_id, job_name, started_at, heartbeat_at, lease_ttl_s, status) "
@@ -182,9 +176,26 @@ def start_cron_run(service_id: str, task: str) -> int:
             con.commit()
             raise CronLeaseHeldError(f"Task '{task}' is already running for this service.")
 
-        con.execute(
-            "DELETE FROM job_runs WHERE service_id = ? AND status != 'running' AND started_at < ?",
-            (service_id, now - _JOB_RUNS_RETENTION_S),
+        def _prune_expired_job_runs() -> None:
+            subquery = (
+                "SELECT id FROM job_runs WHERE service_id = ? AND status != 'running' AND started_at < ? "
+                "ORDER BY started_at, id LIMIT 500 FOR UPDATE SKIP LOCKED"
+            )
+            sql = (
+                f"DELETE FROM job_runs WHERE id = ANY(ARRAY({subquery}))"
+                if is_postgres()
+                else f"DELETE FROM job_runs WHERE id IN ({subquery})"
+            )
+            con.execute(sql, (service_id, now - _JOB_RUNS_RETENTION_S))
+
+        retry_call(
+            _prune_expired_job_runs,
+            retry_on=lambda exc: isinstance(
+                exc, (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure)
+            ),
+            attempts=3,
+            base_delay=0.01,
+            jitter=0.02,
         )
 
         cur = con.execute(
@@ -230,7 +241,6 @@ def log_cron_run(
     rows_ingested: int = 0,
     corrupt_rows: int = 0,
     parquet_files_created: int = 0,
-    parquet_files_optimized: int = 0,
     parquet_keys: list | None = None,
     outcome_counters: dict[str, int] | None = None,
     summary: str | None = None,
@@ -248,6 +258,8 @@ def log_cron_run(
     keys_json = json.dumps(parquet_keys or [])
     outcome_counters = _normalize_outcome_counters(outcome_counters) if outcome_counters is not None else None
     final_status = status
+    safe_error_message = redact_error_text(error_message) if error_message is not None else None
+    safe_summary = redact_error_text(summary) if summary is not None else None
     row_started_at = started_at
 
     def _write() -> None:
@@ -301,22 +313,21 @@ def log_cron_run(
                     """UPDATE cron_runs SET
                         duration_s = ?, status = ?, error_message = COALESCE(error_message, ?),
                         files_downloaded = ?, files_deleted_fos = ?, rows_ingested = ?, corrupt_rows = ?,
-                        parquet_files_created = ?, parquet_files_optimized = ?,
+                        parquet_files_created = ?,
                         parquet_keys = ?, outcome_counters = ?, summary = ?, log_output = ?
                        WHERE id = ? AND service_id = ?""",
                     (
                         duration_s,
                         final_status,
-                        error_message,
+                        safe_error_message,
                         files_downloaded,
                         files_deleted_fos,
                         final_rows_ingested,
                         final_corrupt_rows,
                         parquet_files_created,
-                        parquet_files_optimized,
                         keys_json,
                         json.dumps(persisted_counters or {}),
-                        summary,
+                        safe_summary,
                         log_output,
                         run_id,
                         service_id,
@@ -326,24 +337,23 @@ def log_cron_run(
                 con.execute(
                     """INSERT INTO cron_runs (service_id, task, started_at, duration_s, status, error_message,
                         files_downloaded, files_deleted_fos, rows_ingested, corrupt_rows,
-                        parquet_files_created, parquet_files_optimized, parquet_keys, outcome_counters, summary, log_output)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        parquet_files_created, parquet_keys, outcome_counters, summary, log_output)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         service_id,
                         task,
                         started_at,
                         duration_s,
                         status,
-                        error_message,
+                        safe_error_message,
                         files_downloaded,
                         files_deleted_fos,
                         final_rows_ingested,
                         final_corrupt_rows,
                         parquet_files_created,
-                        parquet_files_optimized,
                         keys_json,
                         json.dumps(outcome_counters or {}),
-                        summary,
+                        safe_summary,
                         log_output,
                     ),
                 )
@@ -371,205 +381,6 @@ def log_cron_run(
             started_at=row_started_at,
             duration_s=duration_s,
         )
-
-
-def _apply_cron_run_outcome_deltas(
-    con: Any,
-    service_id: str,
-    run_id: int,
-    expected_task: str | None,
-    deltas: dict[str, int],
-) -> tuple[str | None, str | None]:
-    """Lock ``cron_runs`` row ``run_id``, apply ``deltas`` to ``outcome_counters``,
-    and return ``(prev_run_status, new_run_status)``.
-    """
-    _lock_cron_run(con, service_id, run_id)
-    run_row = con.execute(
-        "SELECT task, status, outcome_counters FROM cron_runs WHERE id = ? AND service_id = ? FOR UPDATE",
-        (run_id, service_id),
-    ).fetchone()
-    if run_row is None:
-        raise RuntimeError(f"originating cron run {run_id} is missing for ledger object")
-    if expected_task != run_row["task"]:
-        raise RuntimeError(f"ledger origin task does not match cron run {run_id}")
-    prev_run_status = str(run_row["status"]) if run_row["status"] is not None else None
-
-    totals = _decode_outcome_counters(run_row["outcome_counters"])
-    for key in OUTCOME_COUNTER_KEYS:
-        totals[key] += deltas[key]
-        if totals[key] < 0:
-            raise RuntimeError(f"outcome counter {key!r} would become negative")
-    has_failure = any(
-        totals[key]
-        for key in (
-            "malformed_records",
-            "corrupt_containers",
-            "quarantine_capture_failures",
-            "source_delete_failures",
-            "objects_partial",
-            "objects_failed",
-        )
-    )
-    new_run_status = "error" if has_failure or run_row["status"] == "error" else run_row["status"]
-    con.execute(
-        "UPDATE cron_runs SET outcome_counters = ?, status = ?, "
-        "rows_ingested = ?, corrupt_rows = ?, "
-        "error_message = CASE WHEN ? = 'error' "
-        "THEN COALESCE(error_message, 'One or more ingestion objects had failures') "
-        "ELSE error_message END WHERE id = ? AND service_id = ?",
-        (
-            json.dumps(totals),
-            new_run_status,
-            totals["valid_records"],
-            totals["malformed_records"] + totals["corrupt_containers"],
-            new_run_status,
-            run_id,
-            service_id,
-        ),
-    )
-    return prev_run_status, new_run_status
-
-
-def _record_ingest_object_outcome_inner(
-    service_id: str,
-    object_key: str,
-    outcome_counters: dict[str, int],
-) -> tuple[bool, tuple[int, str, str] | None]:
-    """Commit one ledger object's outcome and return ``(updated, publish_info)``."""
-
-    new_counters = _normalize_outcome_counters(outcome_counters)
-    con = get_con(service_id)
-    _begin_metadata_write(con)
-    try:
-        ledger_row = con.execute(
-            "SELECT originating_task, originating_run_id, outcome_counters "
-            "FROM ingest_ledger WHERE service_id = ? AND object_key = ? FOR UPDATE",
-            (service_id, object_key),
-        ).fetchone()
-        if ledger_row is None:
-            con.execute("ROLLBACK")
-            return False, None
-
-        task = ledger_row["originating_task"]
-        run_id = ledger_row["originating_run_id"]
-        previous = _decode_outcome_counters(ledger_row["outcome_counters"])
-        prev_run_status: str | None = None
-        new_run_status: str | None = None
-        if run_id is not None:
-            run_id = int(run_id)
-            deltas = {key: new_counters[key] - previous[key] for key in OUTCOME_COUNTER_KEYS}
-            prev_run_status, new_run_status = _apply_cron_run_outcome_deltas(con, service_id, run_id, task, deltas)
-
-        con.execute(
-            "UPDATE ingest_ledger SET outcome_counters = ? WHERE service_id = ? AND object_key = ?",
-            (json.dumps(new_counters), service_id, object_key),
-        )
-        con.execute("COMMIT")
-    except Exception:
-        con.execute("ROLLBACK")
-        raise
-
-    if run_id is not None and task is not None and new_run_status is not None and new_run_status != prev_run_status:
-        return True, (run_id, task, new_run_status)
-    return True, None
-
-
-def record_ingest_object_outcome(
-    service_id: str,
-    object_key: str,
-    outcome_counters: dict[str, int],
-    *,
-    publish: bool = True,
-) -> bool:
-    """Replace one ledger object's contribution in its originating cron run.
-
-    The ledger snapshot and aggregated cron counters commit together, so task
-    retries and later source-deletion outcomes cannot double-count an object.
-    """
-    updated, pub_info = _record_ingest_object_outcome_inner(service_id, object_key, outcome_counters)
-    if publish and pub_info is not None:
-        run_id, task, new_run_status = pub_info
-        _publish_cron_run_change(service_id, run_id, task, new_run_status)
-    return updated
-
-
-def record_ingest_batch_outcomes(
-    service_id: str,
-    outcomes_by_key: dict[str, dict[str, int]],
-) -> int:
-    """Record ledger object outcomes for a batch of objects in a single
-    transaction, coalescing SSE ``cron_run_changed`` publications to at most
-    one per originating cron run.
-
-    Without batch-level coalescing, a 50-file ``convert_batch_objects`` call
-    emits 50 back-to-back ``cron_run_changed`` events ~25ms apart for the same
-    ``log_discovery`` run, driving a refetch + ``net::ERR_ABORTED`` storm on
-    connected browsers.
-    """
-    if not outcomes_by_key:
-        return 0
-    normalized_by_key: dict[str, dict[str, int]] = {}
-    for object_key, counters in outcomes_by_key.items():
-        if not object_key:
-            raise ValueError("object_key is required")
-        normalized_by_key[object_key] = _normalize_outcome_counters(counters)
-
-    con = get_con(service_id)
-    _begin_metadata_write(con)
-    pending_publishes: dict[tuple[int, str], str] = {}
-    try:
-        keys = list(normalized_by_key.keys())
-        placeholders = ",".join("?" for _ in keys)
-        ledger_rows = con.execute(
-            f"SELECT object_key, originating_task, originating_run_id, outcome_counters "
-            f"FROM ingest_ledger WHERE service_id = ? AND object_key IN ({placeholders}) "
-            f"ORDER BY object_key FOR UPDATE",
-            (service_id, *keys),
-        ).fetchall()
-        if not ledger_rows:
-            con.execute("ROLLBACK")
-            return 0
-
-        deltas_by_run: dict[int, tuple[str | None, dict[str, int]]] = {}
-        ledger_updates: list[tuple[str, str, str]] = []
-        for ledger_row in ledger_rows:
-            obj_key = ledger_row["object_key"]
-            new_counters = normalized_by_key[obj_key]
-            task = ledger_row["originating_task"]
-            run_id = ledger_row["originating_run_id"]
-            previous = _decode_outcome_counters(ledger_row["outcome_counters"])
-            if run_id is not None:
-                run_id_int = int(run_id)
-                existing_entry = deltas_by_run.get(run_id_int)
-                if existing_entry is None:
-                    deltas = {k: 0 for k in OUTCOME_COUNTER_KEYS}
-                    deltas_by_run[run_id_int] = (task, deltas)
-                else:
-                    if existing_entry[0] != task:
-                        raise RuntimeError(f"ledger origin task does not match cron run {run_id_int}")
-                    deltas = existing_entry[1]
-                for key in OUTCOME_COUNTER_KEYS:
-                    deltas[key] += new_counters[key] - previous[key]
-            ledger_updates.append((json.dumps(new_counters), service_id, obj_key))
-
-        for run_id_int in sorted(deltas_by_run):
-            task, deltas = deltas_by_run[run_id_int]
-            prev_run_status, new_run_status = _apply_cron_run_outcome_deltas(con, service_id, run_id_int, task, deltas)
-            if task is not None and new_run_status is not None and new_run_status != prev_run_status:
-                pending_publishes[(run_id_int, task)] = new_run_status
-
-        con.executemany(
-            "UPDATE ingest_ledger SET outcome_counters = ? WHERE service_id = ? AND object_key = ?",
-            ledger_updates,
-        )
-        con.execute("COMMIT")
-    except Exception:
-        con.execute("ROLLBACK")
-        raise
-
-    for (run_id_int, task), new_run_status in pending_publishes.items():
-        _publish_cron_run_change(service_id, run_id_int, task, new_run_status)
-    return len(ledger_updates)
 
 
 def finalize_cron_run_if_running(
@@ -602,6 +413,9 @@ def finalize_cron_run_if_running(
         return False
     con = get_con(service_id)
 
+    safe_error_message = redact_error_text(error_message) if error_message is not None else None
+    safe_summary = redact_error_text(summary) if summary is not None else None
+
     def _write() -> bool:
         import time
 
@@ -614,7 +428,7 @@ def finalize_cron_run_if_running(
             "UPDATE cron_runs SET status = 'error', duration_s = ?, "
             "error_message = COALESCE(error_message, ?), summary = COALESCE(summary, ?) "
             "WHERE id = ? AND service_id = ? AND status = 'running'",
-            (max(duration_s, 0.0), error_message, summary, run_id, service_id),
+            (max(duration_s, 0.0), safe_error_message, safe_summary, run_id, service_id),
         )
         if cur.rowcount:
             con.execute(
@@ -840,7 +654,7 @@ def get_cron_runs(
     since_id: int | None = None,
     with_total: bool = True,
 ) -> tuple[int, list[dict]]:
-    """Paginated cron run history. Used by repositories/cron.py.
+    """Paginated cron run history. Used by repositories/assets.py and routers/bootstrap.py.
 
     ``since_id`` enables delta polling: when provided, rows are returned only
     if ``id > since_id`` OR ``status = 'running'``. The ``status = 'running'``
@@ -885,7 +699,7 @@ def get_cron_runs(
         total_row = con.execute(f"SELECT count(*) AS n FROM cron_runs {where_sql}", params).fetchone()
         total = int(total_row["n"]) if total_row else 0
     else:
-        total = None  # filled in after rows are fetched
+        total = None
 
     valid_sort_cols = {"started_at", "duration_s", "task", "status"}
     sort_col_safe = sort_col if sort_col in valid_sort_cols else "started_at"
@@ -895,7 +709,7 @@ def get_cron_runs(
     rows = con.execute(
         f"""SELECT id, task, started_at, duration_s, status, error_message,
                    files_downloaded, files_deleted_fos, rows_ingested, corrupt_rows,
-                   parquet_files_created, parquet_files_optimized, parquet_keys, summary
+                   parquet_files_created, parquet_keys, summary
             FROM cron_runs {where_sql}
             ORDER BY {sort_col_safe} {sort_dir_safe}
             LIMIT ? OFFSET ?""",
@@ -927,7 +741,7 @@ def latest_cron_per_task(service_id: str, exclude_error_messages: tuple[str, ...
     boot-reap sentinel ``"Process interrupted by server restart"`` here, so a
     cron the deploy restarted mid-run isn't reported as an environment fault —
     matching the identical exclusion the deep-health degraded check already
-    applies in ``backend/main.py`` (see its comment on boot-reap rows being
+    applies in ``backend/routers/root_system.py`` (see its comment on boot-reap rows being
     lifecycle artifacts, not failing crons). Default callers are unaffected.
     """
     con = get_con(service_id)
@@ -981,18 +795,18 @@ def adaptive_stale_minutes(
     safety_multiplier: float = 2.0,
     max_minutes: int = 1440,
 ) -> int:
-    """SRE-22: widen (never narrow) ``default_minutes`` to this service's own
+    """Widen (never narrow) ``default_minutes`` to this service's own
     p95 gap between non-empty ingests, so a low-traffic service's organic
     quiet periods don't trip ``/api/health``'s staleness probe. See
-    ``backend.main.health_check``.
+    ``backend.routers.root_system.health_check``.
 
     Takes an already-open connection (rather than self-fetching via
     ``get_con(service_id)`` like most of this module) because its only
     caller, ``health_check``, already has one open for the same service —
     and reusing it, rather than a second ``get_con`` call, is what lets a
-    test double the caller injects (e.g. an in-memory sqlite fixture) also
-    cover this query, instead of silently falling through to the real
-    per-service DB.
+    test double the caller injects also
+    cover this query, instead of silently falling through to the shared
+    Postgres metadata pool.
 
     Computed from the gaps between consecutive successful ``sync`` runs with
     ``files_downloaded > 0 OR rows_ingested > 0`` in ``cron_runs``. Falls

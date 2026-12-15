@@ -1,16 +1,14 @@
-"""Tests for metadata_db lease acquisition, audit, concurrency, reaping, schema, Postgres routing, usage log summaries, and quarantine evidence."""
-
 from __future__ import annotations
 
 import datetime as _dt
-import inspect
 import json
+import re
 import sqlite3
 import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +20,6 @@ import backend.core.metadata.base as pg_connection
 import backend.core.metadata.base as pg_schema
 import backend.core.metadata.ingest_log as quarantine
 import backend.core.metadata.usage_log as usage_log_db
-from backend import celery_app, config, main
 from backend.core import share_db as share_db_connection
 from backend.core.metadata import base, ingest_log, usage_log
 from backend.core.metadata.base import InvalidServiceIdError, get_con
@@ -35,6 +32,7 @@ from backend.core.metadata.ingest_log import (
 )
 from backend.core.metadata.usage_log import start_cron_run
 from backend.utils.date_utils import iso_z_now
+from tests._helpers.pg_pool_fakes import install_fake_pg_pool
 
 
 def test_start_cron_run_leases():
@@ -63,6 +61,19 @@ def test_lease_index_exists_and_is_unique_partial():
     assert "UNIQUE" in indexdef and "STATUS" in indexdef and "RUNNING" in indexdef
 
 
+def test_job_runs_prune_index_exists():
+    row = (
+        get_con("svc-prune-index-check")
+        .execute(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_job_runs_prune'"
+        )
+        .fetchone()
+    )
+    assert row is not None, "idx_job_runs_prune is missing"
+    indexdef = (row["indexdef"] if hasattr(row, "keys") else row[0]).upper()
+    assert "SERVICE_ID" in indexdef and "STARTED_AT" in indexdef and "RUNNING" in indexdef
+
+
 def test_fresh_schema_has_expected_columns_indexes_and_bigint_usage_counters():
     con = get_con("svc-schema-check")
 
@@ -77,33 +88,11 @@ def test_fresh_schema_has_expected_columns_indexes_and_bigint_usage_counters():
             for r in rows
         }
 
-    assert {
-        "lease_generation",
-        "published_at",
-        "error_kind",
-        "next_attempt_at",
-        "originating_task",
-        "originating_run_id",
-        "outcome_counters",
-        "raw_delete_claim_token",
-        "raw_delete_claimed_at",
-    } <= set(_cols("ingest_ledger"))
     assert "reason_counts" in _cols("quarantined_files")
     assert "outcome_counters" in _cols("cron_runs")
     for table in ("usage_log", "usage_log_hourly_summary"):
         cols = _cols(table)
         assert cols["bytes"] == "bigint" and cols["count"] == "bigint"
-
-    idx = {
-        (r["indexname"] if hasattr(r, "keys") else r[0])
-        for r in con.execute("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()").fetchall()
-    }
-    assert {
-        "idx_ingest_ledger_claimed_scan",
-        "idx_ingest_ledger_commit_scan",
-        "idx_ingest_ledger_raw_delete_scan",
-        "idx_ingest_ledger_retry_scan",
-    } <= idx
 
 
 def test_start_cron_run_exactly_one_of_two_concurrent_callers_wins():
@@ -423,10 +412,10 @@ def _reapply_schema() -> None:
 
 
 _EXPECTED_TABLES = set(
-    "sources ingested_files ingested_files_summary ingest_in_flight cron_runs asn_names audit_logs views alerts scoring_labels".split()
+    "sources ingested_files ingested_files_summary cron_runs asn_names audit_logs views alerts scoring_labels".split()
 )
 _EXPECTED_INDEXES = set(
-    "idx_ingested_files_source_ingested_at idx_in_flight_source idx_cron_task_started idx_cron_started "
+    "idx_ingested_files_source_ingested_at idx_cron_task_started idx_cron_started "
     "idx_audit_source idx_scoring_labels_svc_sid idx_scoring_labels_svc_label".split()
 )
 
@@ -482,6 +471,28 @@ def test_log_usage_calls_accepts_bytes_over_int4_max():
     assert row is not None and row[0] == big
     hourly = con.execute("SELECT max(bytes) FROM usage_log_hourly_summary WHERE service_id = ?", (sid,)).fetchone()
     assert hourly is not None and hourly[0] == big
+
+
+_SUMMARY_COUNTERS = ("file_count", "total_rows", "total_bytes", "count_with_bytes")
+
+
+def test_ingested_files_summary_counters_are_bigint_in_ddl():
+    ddl = next(s for s in pg_schema.pg_schema_statements() if "CREATE TABLE IF NOT EXISTS ingested_files_summary" in s)
+    for col in _SUMMARY_COUNTERS:
+        assert re.search(rf"\b{col}\s+BIGINT\b", ddl), f"{col} must be BIGINT: cumulative counters pass 2^31 in hours"
+
+
+def test_summary_counters_are_bigint_and_accept_totals_over_int4_max():
+    sid = "svc-summary-overflow"
+    con = metadata_db.get_con(sid)
+    assert all(_column_type(con, "ingested_files_summary", c) == "bigint" for c in _SUMMARY_COUNTERS)
+
+    # Two ~2 GB files: the running total (4e9) exceeds the int4 max (2_147_483_647) that stalled ingest at 35k RPS.
+    metadata_db.insert_ingested_files(sid, [("big-a.gz", 1_000, 2_000_000_000), ("big-b.gz", 1_000, 2_000_000_000)])
+    total_bytes, total_rows, files = con.execute(
+        "SELECT total_bytes, total_rows, file_count FROM ingested_files_summary WHERE source_name = ?", (sid,)
+    ).fetchone()
+    assert (total_bytes, total_rows, files) == (4_000_000_000, 2_000, 2)
 
 
 def test_init_schema_idempotency_and_survival():
@@ -557,18 +568,21 @@ def test_connection_openers_raise_without_dsn(no_dsn, opener):
     assert isinstance(exc, RuntimeError) and "METADATA_DSN is not set" in str(exc)
 
 
-def test_deployment_validation_and_usage_log_ddl(monkeypatch):
-    monkeypatch.setattr(config, "DEPLOYMENT_MODE", "standard")
-    monkeypatch.setattr(config, "DUCKLAKE_CATALOG", "postgresql://u:p@h/db")
-    monkeypatch.setenv("METADATA_DSN", "sqlite:///tmp/x.db")
-    with pytest.raises(RuntimeError, match="requires METADATA_DSN to be a Postgres DSN"):
-        config.validate_deployment_mode()
-
+def test_usage_log_ddl():
     statements = pg_schema.pg_schema_statements()
     joined = "\n".join(statements)
     assert "CREATE TABLE IF NOT EXISTS usage_log (" in joined
     assert "CREATE TABLE IF NOT EXISTS usage_log_hourly_summary (" in joined
     assert not any(s.strip().startswith("CREATE TRIGGER") for s in statements) and "AUTOINCREMENT" not in joined
+
+
+@pytest.mark.no_postgres
+def test_pg_schema_configures_usage_log_insert_autovacuum():
+    statements = pg_schema.pg_schema_statements()
+    joined = "\n".join(statements)
+    assert "ALTER TABLE usage_log SET (" in joined
+    assert "autovacuum_vacuum_insert_scale_factor = 0.0" in joined
+    assert "autovacuum_vacuum_insert_threshold = 5000" in joined
 
 
 def test_postgres_routing_and_aggregates(monkeypatch):
@@ -724,6 +738,19 @@ def test_log_usage_calls_and_synthetic_updates_hourly_summary():
     ]
 
 
+def test_hourly_summary_upserts_rows_in_key_order_so_concurrent_flushes_cannot_deadlock():
+    con = MagicMock()
+    summary_map = {
+        ("svc", "2026-05-01T10", "CDN", "download"): [1, 10],
+        ("svc", "2026-05-01T10", "B", "GET"): [2, 20],
+        ("svc", "2026-05-01T09", "A", "PUT"): [3, 30],
+        ("svc", "2026-05-01T10", "A", "PUT"): [4, 40],
+    }
+    usage_log._upsert_hourly_summary(con, summary_map, "now")
+    rows = con.executemany.call_args.args[1]
+    assert [r[:4] for r in rows] == sorted(summary_map)
+
+
 def test_reconcile_purge_and_clear_usage_log():
     sid = "svc_test_summary_3"
     usage_log.clear_usage_log(sid)
@@ -797,12 +824,21 @@ def _pg_error(sqlstate: str, message: str) -> Exception:
 def test_pg_schema_dialect_and_apply():
     statements = pg_schema.pg_schema_statements()
     blob = "\n".join(statements)
-    for tbl in "cron_runs slow_queries ingest_ledger metric_snapshots high_scale_ownership high_scale_source_objects high_scale_publication_manifests".split():
+    for tbl in (
+        "cron_runs slow_queries high_scale_ownership high_scale_source_objects high_scale_publication_manifests".split()
+    ):
         assert tbl in blob
+    assert "ingest_ledger" not in blob
     assert "AUTOINCREMENT" not in blob and "datetime('now')" not in blob
     assert not any(s.strip().startswith("CREATE TRIGGER") for s in statements)
     assert all(
-        "IF NOT EXISTS" in s or "DROP INDEX" in s or "ON CONFLICT" in s or "ALTER TABLE" in s for s in statements
+        "IF NOT EXISTS" in s
+        or "DROP INDEX" in s
+        or "DROP TABLE IF EXISTS" in s
+        or "ON CONFLICT" in s
+        or "ALTER TABLE" in s
+        or s.strip() == "SELECT high_scale_sync_migration_membership()"
+        for s in statements
     )
 
     cur = _FakeCursor()
@@ -845,10 +881,6 @@ def test_ensure_pg_schema_lifecycle_and_boot_wiring(monkeypatch, caplog):
     monkeypatch.setattr(pg_connection, "get_pg_pool", lambda: _FakePool(_FakeCursor()))
     assert pg_schema.ensure_pg_schema() is True
     pg_schema.reset_ensure_flag_for_tests()
-
-    assert "_application_lifespan(app)" in inspect.getsource(main.lifespan)
-    assert "ensure_pg_schema" in inspect.getsource(main._application_lifespan)
-    assert "ensure_pg_schema" in inspect.getsource(celery_app._worker_process_init)
 
 
 def test_quarantine_defaults_and_advisory_lock(monkeypatch):
@@ -1100,9 +1132,6 @@ def test_evidence_path_validation_and_idempotent_deletes(monkeypatch):
     assert list_quarantine_evidence("empty-delete-service") == []
 
 
-# ── Merged from tests/utils/test_state_sync.py ──
-
-
 def _make_s3_mock():
     s3 = MagicMock()
     s3.put_object = MagicMock()
@@ -1110,7 +1139,6 @@ def _make_s3_mock():
 
 
 def test_export_does_not_include_alerts():
-    """export_admin_state must not include _alerts in the uploaded JSON."""
     source = {
         "name": "svc1",
         "bucket": "bkt",
@@ -1135,8 +1163,6 @@ def test_export_does_not_include_alerts():
         patch("backend.core.metadata.base.get_source_for_service", return_value=source),
         patch("backend.core.metadata.base._get_fos_client", return_value=s3_mock),
         patch("backend.core.metadata.base.svcconfig.load_config", return_value=cfg_mock),
-        # The metadata_db autouse fixture isolates per-service SQLite to tmp_path,
-        # so list_views / export_audit all hit a fresh empty file.
     ):
         from backend.core.metadata.base import export_admin_state
 
@@ -1146,9 +1172,6 @@ def test_export_does_not_include_alerts():
     assert "_views" in captured_body
     assert "_audit_logs" in captured_body
     assert "custom_fields" in captured_body
-
-
-# ── get_admin_state_key: key construction ────────────────────────────────────
 
 
 def test_admin_state_key_with_empty_prefix():
@@ -1161,16 +1184,10 @@ def test_admin_state_key_with_empty_prefix():
 
 
 def test_admin_state_key_with_prefix_strips_slashes():
-    """``/customer1/`` → ``customer1/meta/...`` (slashes stripped
-    from both ends). Prevents double-slash keys when admins paste a
-    prefix with trailing slashes."""
     from backend.core.metadata.base import get_admin_state_key
 
     key = get_admin_state_key({"prefix": "/customer1/"})
     assert key == "customer1/meta/admin_state.json"
-
-
-# ── export_admin_state: early-return branches ────────────────────────────────
 
 
 def _src(**overrides) -> dict:
@@ -1188,8 +1205,6 @@ def _src(**overrides) -> dict:
 
 
 def test_export_skips_when_source_not_found():
-    """Unknown service id → no-op. The frontend may call sync for a
-    service that was just torn down; we must not raise."""
     s3 = MagicMock()
     with (
         patch("backend.core.metadata.base.get_source_for_service", return_value=None),
@@ -1212,7 +1227,6 @@ def test_export_swallows_unexpected_exceptions():
     ):
         from backend.core.metadata.base import export_admin_state
 
-        # Must not raise
         export_admin_state("svc1")
 
 
@@ -1239,13 +1253,14 @@ def test_export_omits_custom_fields_when_config_missing():
 
     s3.put_object.assert_called_once()
     assert "custom_fields" not in captured
-    assert "_views" in captured  # but the other state IS exported
+    assert "_views" in captured
 
 
-# ── _cdn_get: URL construction + telemetry ───────────────────────────────────
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
+    import urllib.request
 
-
-def test_cdn_get_builds_url_with_secret_query_param():
     src = _src(cdn_url="https://cdn-test.fastly.net/", cdn_secret="topsecret")
 
     fake_resp = MagicMock()
@@ -1255,8 +1270,11 @@ def test_cdn_get_builds_url_with_secret_query_param():
     cm.__enter__.return_value = fake_resp
     cm.__exit__.return_value = False
 
+    fake_opener = MagicMock()
+    fake_opener.open.return_value = cm
+
     with (
-        patch("urllib.request.urlopen", return_value=cm) as mock_open,
+        patch("urllib.request.build_opener", return_value=fake_opener) as mock_build,
         patch("backend.utils.telemetry.record_cdn_call"),
     ):
         from backend.core.metadata.base import _cdn_get
@@ -1264,13 +1282,56 @@ def test_cdn_get_builds_url_with_secret_query_param():
         body = _cdn_get(src, "meta/admin_state.json")
 
     assert body == b"payload"
-    req = mock_open.call_args[0][0]
-    assert req.full_url == "https://cdn-test.fastly.net/meta/admin_state.json?key=topsecret"
+    req = fake_opener.open.call_args[0][0]
+    assert req.full_url == "https://cdn-test.fastly.net/meta/admin_state.json"
+    assert "?key=" not in req.full_url and "topsecret" not in req.full_url
+    assert req.get_header("X-fastly-key") == "topsecret"
+
+    import urllib.error
+
+    redirect_handler = next(
+        h() if isinstance(h, type) else h
+        for h in mock_build.call_args[0]
+        if (isinstance(h, type) and issubclass(h, urllib.request.HTTPRedirectHandler))
+        or isinstance(h, urllib.request.HTTPRedirectHandler)
+    )
+    orig_req = urllib.request.Request(
+        "https://cdn-a.global.ssl.fastly.net/meta/admin_state.json",
+        headers={"x-fastly-key": "topsecret"},
+    )
+    for bad_redirect_target in (
+        "https://cdn-b.global.ssl.fastly.net/meta/admin_state.json",
+        "//cdn-b.global.ssl.fastly.net/meta/admin_state.json",
+        "http://cdn-a.global.ssl.fastly.net/meta/admin_state.json",
+    ):
+        with pytest.raises(urllib.error.URLError):
+            redirect_handler.redirect_request(
+                orig_req,
+                None,
+                302,
+                "Found",
+                {},
+                bad_redirect_target,
+            )
+
+    for ok_redirect_target in (
+        "https://cdn-a.global.ssl.fastly.net/v2/meta/admin_state.json",
+        "/v2/meta/admin_state.json",
+    ):
+        redirected_same = redirect_handler.redirect_request(
+            orig_req,
+            None,
+            307,
+            "Temporary Redirect",
+            {},
+            ok_redirect_target,
+        )
+        assert redirected_same is not None
+        assert redirected_same.get_header("X-fastly-key") == "topsecret"
 
 
+@pytest.mark.no_postgres
 def test_cdn_get_records_telemetry_with_byte_count():
-    """Every CDN hit must record a `record_cdn_call` entry so the usage
-    page attributes the bytes — drift here under-reports egress."""
     src = _src(cdn_url="https://cdn-test.fastly.net")
     payload = b"x" * 4096
 
@@ -1282,7 +1343,7 @@ def test_cdn_get_records_telemetry_with_byte_count():
     cm.__exit__.return_value = False
 
     with (
-        patch("urllib.request.urlopen", return_value=cm),
+        patch("urllib.request.OpenerDirector.open", return_value=cm),
         patch("backend.utils.telemetry.record_cdn_call") as mock_record,
     ):
         from backend.core.metadata.base import _cdn_get
@@ -1294,8 +1355,38 @@ def test_cdn_get_records_telemetry_with_byte_count():
     assert mock_record.call_args.kwargs["caller"] == "state_sync._cdn_get"
 
 
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_cdn_get_blocks_cross_host_redirect_when_urlopen_is_mocked():
+    import email.message
+    import io
+    import urllib.error
+    import urllib.response
+
+    src = _src(cdn_url="https://cdn-test.fastly.net")
+
+    def redirecting_https_open(self, req):
+        headers = email.message.Message()
+        headers["Location"] = "https://cdn-other.fastly.net/some/key.json"
+        resp = urllib.response.addinfourl(io.BytesIO(b""), headers, req.full_url, 302)
+        resp.msg = "Found"
+        return resp
+
+    with (
+        patch("urllib.request.HTTPSHandler.https_open", new=redirecting_https_open),
+        patch("urllib.request.urlopen", return_value=MagicMock()) as mock_urlopen,
+        patch("backend.utils.telemetry.record_cdn_call") as mock_record,
+    ):
+        from backend.core.metadata.base import _cdn_get
+
+        with pytest.raises(urllib.error.URLError):
+            _cdn_get(src, "some/key.json")
+
+    mock_urlopen.assert_not_called()
+    mock_record.assert_not_called()
+
+
 def test_get_scoring_matrix_key_construction():
-    """scoring_matrix.json lives next to admin_state.json under meta/."""
     from backend.core.metadata.base import get_scoring_matrix_key
 
     assert get_scoring_matrix_key({"prefix": ""}) == "meta/scoring_matrix.json"
@@ -1325,9 +1416,6 @@ def test_publish_matrix_uploads_to_meta():
 
 
 def test_fetch_matrix_returns_none_on_no_such_key():
-    """First-time call: matrix hasn't been published yet → NoSuchKey
-    → return None (not raise) so _load_matrix's fallback chain can move
-    on to the default-empty bundled matrix."""
     s3 = MagicMock()
 
     class _NoSuchKey(Exception):
@@ -1345,12 +1433,7 @@ def test_fetch_matrix_returns_none_on_no_such_key():
         assert fetch_matrix_from_fos("svc1") is None
 
 
-# ── Matrix history: key construction, listing, restore, snapshot-before-overwrite
-
-
 def test_get_scoring_matrix_history_key_with_empty_prefix():
-    """Historical matrices live next to scoring_matrix.json under a
-    scoring_matrix_history/ subdir keyed by version string."""
     from backend.core.metadata.base import get_scoring_matrix_history_key
 
     key = get_scoring_matrix_history_key({"prefix": ""}, "2026-06-03-a")
@@ -1358,9 +1441,6 @@ def test_get_scoring_matrix_history_key_with_empty_prefix():
 
 
 def test_get_scoring_matrix_history_key_strips_prefix_slashes():
-    """Mirrors get_admin_state_key/get_scoring_matrix_key: slashes are
-    stripped from both ends of the customer prefix to prevent double-slash
-    keys when an admin pastes ``/customer1/`` in the source config."""
     from backend.core.metadata.base import get_scoring_matrix_history_key
 
     key = get_scoring_matrix_history_key({"prefix": "/customer1/"}, "v7")
@@ -1368,8 +1448,6 @@ def test_get_scoring_matrix_history_key_strips_prefix_slashes():
 
 
 def test_list_scoring_matrix_versions_returns_empty_when_source_missing():
-    """Same shape as the other matrix helpers: unknown service id → []
-    (not None, not raise) so the routes layer can render an empty table."""
     with patch("backend.core.metadata.base.get_source_for_service", return_value=None):
         from backend.core.metadata.base import list_scoring_matrix_versions
 
@@ -1420,13 +1498,10 @@ def test_list_scoring_matrix_versions_sorts_descending_by_last_modified():
 
         rows = list_scoring_matrix_versions("svc1")
 
-    # The paginator must be invoked against the bucket + the history prefix.
     paginator.paginate.assert_called_once_with(Bucket="bkt", Prefix="meta/scoring_matrix_history/")
     assert [r["version"] for r in rows] == ["v4", "v3", "v2", "v1"], (
         "list_scoring_matrix_versions must sort by last_modified DESC"
     )
-    # Spot-check the shape of one row so a future refactor that drops a field
-    # (e.g. size_bytes) is caught here too.
     assert rows[0]["key"] == "meta/scoring_matrix_history/v4.json"
     assert rows[0]["size_bytes"] == 1024
     assert rows[0]["last_modified"] == "2026-06-04T10:00:00+00:00"
@@ -1449,10 +1524,6 @@ def test_list_scoring_matrix_versions_swallows_s3_errors():
 
 
 def test_restore_scoring_matrix_version_returns_none_when_version_missing():
-    """Operator picked a version that no longer exists (manually deleted,
-    or stale UI). head_object raises → return None so the route layer
-    can 404 cleanly instead of attempting a copy_object that would
-    create an empty 'restored' matrix."""
     s3 = MagicMock()
     s3.head_object.side_effect = Exception("NoSuchKey")
 
@@ -1467,10 +1538,7 @@ def test_restore_scoring_matrix_version_returns_none_when_version_missing():
 
 
 def test_restore_scoring_matrix_version_happy_path():
-    """Version exists → copy_object lands on the current scoring_matrix.json
-    key and we return {"version": ..., "restored_at": ...}."""
     s3 = MagicMock()
-    # head_object returns OK (no exception) → version exists.
     s3.head_object.return_value = {"ContentLength": 2048}
 
     with (
@@ -1485,8 +1553,6 @@ def test_restore_scoring_matrix_version_happy_path():
     assert result["version"] == "v7"
     assert "restored_at" in result
 
-    # The last copy_object call must target the current matrix key, with
-    # the historical version as the CopySource.
     final_copy = s3.copy_object.call_args_list[-1]
     assert final_copy.kwargs["Key"] == "meta/scoring_matrix.json"
     assert final_copy.kwargs["CopySource"] == {
@@ -1516,42 +1582,25 @@ def test_publish_matrix_snapshots_prior_before_overwriting():
 
         publish_matrix_to_fos("svc1", {"version": "new-v2", "counts": {}})
 
-    # Two put_object calls in order: (1) history snapshot, (2) new live matrix.
     put_calls = s3.put_object.call_args_list
     assert len(put_calls) == 2, f"expected 2 put_object calls (history + current), got {len(put_calls)}"
 
-    # First put writes the PRIOR bytes to the history slot, keyed by the
-    # prior matrix's version string.
     history_call = put_calls[0]
     assert history_call.kwargs["Key"] == "meta/scoring_matrix_history/old-v1.json"
     assert history_call.kwargs["Body"] == prior_bytes
 
-    # Second put writes the NEW matrix to the live key.
     current_call = put_calls[1]
     assert current_call.kwargs["Key"] == "meta/scoring_matrix.json"
     assert json.loads(current_call.kwargs["Body"].decode("utf-8"))["version"] == "new-v2"
 
 
 def test_restore_scoring_matrix_version_snapshots_live_before_restore():
-    """SNAPSHOT-BEFORE-OVERWRITE (restore variant): if the operator picks
-    the wrong historical version, the only way to recover is if the
-    pre-restore live matrix was archived first. This pins that
-    restore_scoring_matrix_version calls copy_object TWICE in order:
-    (1) current → pre-restore-{epoch_ms} snapshot, then
-    (2) historical → current.
-
-    If the order were reversed, the pre-restore snapshot would capture
-    the JUST-RESTORED matrix (i.e. the historical version itself),
-    silently losing the prior-live matrix forever.
-    """
     s3 = MagicMock()
-    s3.head_object.return_value = {"ContentLength": 1024}  # historical version exists
+    s3.head_object.return_value = {"ContentLength": 1024}
 
     with (
         patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
         patch("backend.core.metadata.base._get_fos_client", return_value=s3),
-        # Pin time.time() so the snapshot key is deterministic and the
-        # ordering assertion below can reference an exact key string.
         patch("backend.core.metadata.base.time.time", return_value=1717420800.0),
     ):
         from backend.core.metadata.base import restore_scoring_matrix_version
@@ -1563,7 +1612,6 @@ def test_restore_scoring_matrix_version_snapshots_live_before_restore():
     copy_calls = s3.copy_object.call_args_list
     assert len(copy_calls) == 2, f"expected 2 copy_object calls (snapshot + restore), got {len(copy_calls)}"
 
-    # FIRST copy_object: snapshot current matrix to pre-restore-{epoch_ms}.
     snapshot_call = copy_calls[0]
     expected_snapshot_key = f"meta/scoring_matrix_history/pre-restore-{int(1717420800.0 * 1000)}.json"
     assert snapshot_call.kwargs["Key"] == expected_snapshot_key, (
@@ -1574,7 +1622,6 @@ def test_restore_scoring_matrix_version_snapshots_live_before_restore():
         "Key": "meta/scoring_matrix.json",
     }
 
-    # SECOND copy_object: historical version → current key.
     restore_call = copy_calls[1]
     assert restore_call.kwargs["Key"] == "meta/scoring_matrix.json"
     assert restore_call.kwargs["CopySource"] == {
@@ -1592,7 +1639,6 @@ def test_restore_scoring_matrix_version_proceeds_when_snapshot_fails():
     s3 = MagicMock()
     s3.head_object.return_value = {"ContentLength": 1024}
 
-    # First copy_object (snapshot) raises; second (actual restore) succeeds.
     s3.copy_object.side_effect = [
         Exception("NoSuchKey: nothing to snapshot"),
         None,
@@ -1612,8 +1658,6 @@ def test_restore_scoring_matrix_version_proceeds_when_snapshot_fails():
 
 
 def test_cdn_get_blocks_invalid_redirects():
-    """Verify that SafeRedirectHandler allows redirects to safe cdn URLs
-    but blocks any redirects to forbidden URLs with URLError."""
     import urllib.request
     from unittest.mock import MagicMock, patch
 
@@ -1636,10 +1680,8 @@ def test_cdn_get_blocks_invalid_redirects():
         mock_opener.open.return_value.__enter__.return_value.headers = {}
         return mock_opener
 
-    # Ensure hasattr(urlopen, "assert_called") is False during this call so the opener code path is taken
     with (
         patch("urllib.request.build_opener", side_effect=fake_build_opener),
-        patch("urllib.request.urlopen", new=lambda *a, **kw: None),
         patch("backend.utils.telemetry.record_cdn_call"),
     ):
         _cdn_get(src, "some/key.json")
@@ -1647,19 +1689,21 @@ def test_cdn_get_blocks_invalid_redirects():
     assert captured_handler is not None
     handler_inst = captured_handler() if isinstance(captured_handler, type) else captured_handler
 
-    # 1. Test redirect to safe URL
     req_mock = MagicMock()
-    # It delegates to super().redirect_request, so let's mock the super class call or verify it doesn't raise
+    req_mock.full_url = "https://cdn-test.fastly.net/some/key.json"
     with patch("urllib.request.HTTPRedirectHandler.redirect_request") as mock_super_redirect:
-        handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "https://cdn-another.fastly.net/safe")
+        handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "https://cdn-test.fastly.net/safe")
         mock_super_redirect.assert_called_once_with(
-            req_mock, None, 302, "Found", {}, "https://cdn-another.fastly.net/safe"
+            req_mock, None, 302, "Found", {}, "https://cdn-test.fastly.net/safe"
         )
 
-    # 2. Test redirect to unsafe URL (e.g. localhost, cloud metadata, or anything not ending in .fastly.net/.fastlystorage.app)
+    with pytest.raises(urllib.error.URLError) as excinfo:
+        handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "https://cdn-another.fastly.net/safe")
+    assert "Cross-host or non-HTTPS CDN redirect blocked" in str(excinfo.value)
+
     with pytest.raises(urllib.error.URLError) as excinfo:
         handler_inst.redirect_request(req_mock, None, 302, "Found", {}, "http://169.254.169.254/")
-    assert "Redirected to an invalid URL" in str(excinfo.value)
+    assert "Cross-host or non-HTTPS CDN redirect blocked" in str(excinfo.value)
 
 
 def test_cloud_copy_deletions_bill_for_thirty_days_and_old_rows_are_pruned():
@@ -1683,7 +1727,6 @@ def test_cloud_copy_deletions_bill_for_thirty_days_and_old_rows_are_pruned():
         (svc, old, svc, inside),
     )
     con.commit()
-    # 40-day-old deletions are past the FOS minimum and no longer bill; recent ones still do.
     assert cloud_copy_deleted_bytes_in_billing_window(svc) == 300
     record_cloud_copy_deletion(svc, 1000, 4)
     record_cloud_copy_deletion(svc, 0, 0)
@@ -1716,6 +1759,51 @@ def test_get_pg_pool_passes_open_true_explicitly():
             assert captured_kwargs.get("open") is True
     finally:
         setattr(pg_pool_mod, "_pool", orig_pool)
+
+
+@pytest.mark.no_postgres
+def test_get_pg_pool_enables_libpq_tcp_keepalives(monkeypatch):
+    import backend.core.metadata.pg_pool as pg_pool_mod
+
+    orig_pool = pg_pool_mod._pool
+    captured_kwargs: dict = {}
+
+    class _FakePool:
+        def __init__(self, **kwargs):
+            captured_kwargs.update(kwargs)
+
+        def close(self, timeout=1.0):
+            pass
+
+    try:
+        monkeypatch.setenv("METADATA_DSN", "postgresql://user:pass@localhost:5432/db")
+        setattr(pg_pool_mod, "_pool", None)
+        with patch.object(pg_pool_mod, "ConnectionPool", _FakePool):
+            pg_pool_mod.get_pg_pool()
+        pool_kwargs = captured_kwargs.get("kwargs") or {}
+        assert pool_kwargs.get("keepalives") == 1
+        assert pool_kwargs.get("keepalives_idle") == 30
+        assert pool_kwargs.get("keepalives_interval") == 10
+        assert pool_kwargs.get("keepalives_count") == 3
+    finally:
+        setattr(pg_pool_mod, "_pool", orig_pool)
+
+
+def test_close_pg_pool_returns_this_threads_connection_and_the_next_use_opens_a_fresh_pool(monkeypatch):
+    import weakref
+
+    import backend.core.metadata.pg_pool as pg_pool_mod
+
+    opened = install_fake_pg_pool(monkeypatch)
+    monkeypatch.setattr(pg_pool_mod, "_thread_local", threading.local())
+    monkeypatch.setattr(pg_pool_mod, "_checked_out", weakref.WeakSet())
+    first = pg_pool_mod.get_pg_thread_connection()
+
+    pg_pool_mod.close_pg_pool()
+
+    assert opened[0].closed and opened[0].returned == [first._conn]
+    second = pg_pool_mod.get_pg_thread_connection()
+    assert len(opened) == 2 and second._pool is opened[1] and second is not first
 
 
 def test_job_runs_terminal_pruning_preserves_active_leases():
@@ -1783,6 +1871,102 @@ def test_fos_usage_atomic_rollback_on_summary_failure():
     assert raw_cnt == 0
 
 
+def test_log_usage_calls_multi_row_execute_chunks_large_batches():
+    from backend.core.metadata import fos_usage
+
+    sid = "svc-fos-usage-multirow"
+    con = get_con(sid)
+    con.execute("DELETE FROM usage_log WHERE service_id = ?", (sid,))
+    con.execute("DELETE FROM usage_log_hourly_summary WHERE service_id = ?", (sid,))
+
+    seen_inserts: list[str] = []
+    orig_execute = con.execute
+
+    def _recording_execute(sql: str, params=()):
+        if sql.lstrip().startswith("INSERT INTO usage_log "):
+            seen_inserts.append(sql)
+        return orig_execute(sql, params)
+
+    calls = [{"service": "FOS", "method": "GetObject", "path": f"/k/{i}", "bytes": 10} for i in range(120)]
+    with (
+        patch.object(fos_usage, "_ul", return_value=con),
+        patch.object(con, "execute", side_effect=_recording_execute),
+    ):
+        fos_usage.log_usage_calls(sid, calls, process_context="worker:ingest:request")
+
+    assert len(seen_inserts) == 2
+    assert con.execute("SELECT COUNT(*) FROM usage_log WHERE service_id = ?", (sid,)).fetchone()[0] == 120
+    assert (
+        con.execute(
+            "SELECT COALESCE(SUM(count), 0) FROM usage_log_hourly_summary WHERE service_id = ?", (sid,)
+        ).fetchone()[0]
+        == 120
+    )
+
+
+@pytest.mark.no_postgres
+def test_pg_schema_statements_and_usage_log_chunking_without_postgres():
+    from backend.core.metadata import fos_usage, pg_schema
+    from backend.core.metadata.cron_runs import start_cron_run
+
+    stmts = pg_schema.pg_schema_statements()
+    assert any("idx_job_runs_prune" in s and "DO $$" in s for s in stmts)
+    assert not any(s.strip().startswith("CREATE INDEX IF NOT EXISTS idx_job_runs_prune") for s in stmts), (
+        "idx_job_runs_prune must only be emitted inside the catalog-guarded DO block for Postgres"
+    )
+
+    recorded_sql: list[tuple[str, int]] = []
+
+    class _FakeCur:
+        rowcount = 1
+        lastrowid = 1
+
+    class _FakeCon:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            recorded_sql.append((sql, len(params) if isinstance(params, tuple | list) else 0))
+            return _FakeCur()
+
+        def executemany(self, sql, seq):
+            if "INSERT INTO usage_log " in sql:
+                raise AssertionError("usage_log insert should use multi-row execute chunks, not executemany")
+            recorded_sql.append((sql, len(seq)))
+            return _FakeCur()
+
+        def commit(self):
+            return None
+
+    fake_con = _FakeCon()
+    calls = [{"service": "FOS", "method": "GetObject", "path": f"/k/{i}", "bytes": 10} for i in range(120)]
+    with patch.object(fos_usage, "_ul", return_value=fake_con):
+        fos_usage.log_usage_calls("svc-unit", calls, process_context="worker:ingest:request")
+
+    insert_batches = [(sql, n) for sql, n in recorded_sql if sql.lstrip().startswith("INSERT INTO usage_log ")]
+    assert len(insert_batches) == 2
+    assert insert_batches[0][1] == 90 * 10
+    assert insert_batches[1][1] == 30 * 10
+
+    recorded_sql.clear()
+    with (
+        patch("backend.core.metadata.cron_runs.get_con", return_value=fake_con),
+        patch("backend.core.metadata.cron_runs.is_postgres", return_value=False),
+    ):
+        start_cron_run("svc-unit", "log_discovery")
+    prune_sql = [sql for sql, _ in recorded_sql if "DELETE FROM job_runs WHERE id IN" in sql]
+    assert len(prune_sql) == 1 and "ORDER BY started_at, id LIMIT 500" in prune_sql[0]
+
+    recorded_sql.clear()
+    with (
+        patch("backend.core.metadata.cron_runs.get_con", return_value=fake_con),
+        patch("backend.core.metadata.cron_runs.is_postgres", return_value=True),
+    ):
+        start_cron_run("svc-unit", "log_discovery")
+    pg_prune_sql = [sql for sql, _ in recorded_sql if "DELETE FROM job_runs WHERE id = ANY(ARRAY(" in sql]
+    assert len(pg_prune_sql) == 1 and "ORDER BY started_at, id LIMIT 500" in pg_prune_sql[0]
+
+
 def test_ingest_log_atomic_rollback_and_rum_summary_isolation():
     sid = "svc-ingest-atomic-rum"
     con = get_con(sid)
@@ -1803,13 +1987,10 @@ def test_ingest_log_atomic_rollback_and_rum_summary_isolation():
     ):
         ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-01T00:00:00.000-a.gz", 10, 100)], table_name="logs")
 
-    # Transaction rolled back: ingested_files must not retain the orphaned row
     cnt = orig_execute("SELECT COUNT(*) FROM ingested_files WHERE source_name = ?", (sid,)).fetchone()[0]
     assert cnt == 0
 
-    # Retry succeeds and records full delta in summary
     ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-01T00:00:00.000-a.gz", 10, 100)], table_name="logs")
-    # RUM writes must not pollute the request-log summary
     ingest_log.insert_ingested_files(sid, [("s3://b/2026-01-02T00:00:00.000-rum.gz", 999, 5000)], table_name="rum")
 
     summary = ingest_log.get_ingested_files_status_summary(sid)
@@ -1818,8 +1999,392 @@ def test_ingest_log_atomic_rollback_and_rum_summary_isolation():
     assert summary["total_bytes"] == 100
     assert summary["latest_file_name"] == "s3://b/2026-01-01T00:00:00.000-a.gz"
 
-    recomputed = ingest_log.recompute_ingested_files_summary(con, sid)
-    assert recomputed["file_count"] == 1
-    assert recomputed["total_rows"] == 10
-    assert recomputed["total_bytes"] == 100
-    assert recomputed["latest_file_name"] == "s3://b/2026-01-01T00:00:00.000-a.gz"
+
+def test_start_cron_run_retries_on_deadlock_and_rolls_back():
+    import psycopg
+
+    sid = "svc-cron-deadlock-retry"
+    con = get_con(sid)
+    orig_execute = con.execute
+    delete_attempts = 0
+
+    def _deadlock_once(sql: str, params=None):
+        nonlocal delete_attempts
+        if "DELETE FROM job_runs WHERE id =" in sql:
+            assert "FOR UPDATE SKIP LOCKED" in sql
+            delete_attempts += 1
+            if delete_attempts == 1:
+                raise psycopg.errors.DeadlockDetected("simulated deadlock on job_runs prune")
+        return orig_execute(sql, params)
+
+    with (
+        patch("backend.core.metadata.cron_runs.get_con", return_value=con),
+        patch.object(con, "execute", side_effect=_deadlock_once),
+    ):
+        run_id = start_cron_run(sid, "rum_discovery")
+
+    assert run_id > 0
+    assert delete_attempts == 2
+
+
+@pytest.mark.no_postgres
+def test_dr_state_key_construction():
+    from backend.core.metadata.base import get_dr_state_key
+
+    assert get_dr_state_key({"prefix": ""}) == "meta/dr_state.json"
+    assert get_dr_state_key({"prefix": "/customer1/"}) == "customer1/meta/dr_state.json"
+
+
+@pytest.mark.no_postgres
+def test_strip_secrets_recursive_and_non_mutating():
+    from backend.core.metadata.base import strip_secrets
+
+    original = {
+        "service_id": "svc1",
+        "fos_bucket": "my-bucket",
+        "fos_access_key_id": "AK_SECRET",
+        "fos_secret_access_key": "SK_SECRET",
+        "fastly_api_key": "FASTLY_SECRET",
+        "cdn_secret": "CDN_SECRET",
+        "rum": {"enabled": True, "cid_salt": "keep-salt-123"},
+        "scoring": {
+            "enabled": True,
+            "scoring_keys_store_id": "store-id-keep",
+            "request_secret": "REQ_SECRET",
+        },
+        "nested_list": [
+            {"name": "ok", "auth_token": "TOK_SECRET", "userPassword": "PW_SECRET"},
+        ],
+    }
+    snapshot = json.loads(json.dumps(original))
+    cleaned = strip_secrets(original)
+
+    assert original == snapshot
+    assert cleaned["service_id"] == "svc1"
+    assert cleaned["fos_bucket"] == "my-bucket"
+    assert cleaned["rum"]["cid_salt"] == "keep-salt-123"
+    assert cleaned["scoring"]["scoring_keys_store_id"] == "store-id-keep"
+    assert cleaned["nested_list"] == [{"name": "ok"}]
+    for forbidden in ("fos_access_key_id", "fos_secret_access_key", "fastly_api_key", "cdn_secret"):
+        assert forbidden not in cleaned
+    assert "request_secret" not in cleaned["scoring"]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.security_regression
+def test_export_dr_state_sentinel_secrets_never_leak():
+    from backend.core.metadata.base import DR_STATE_SCHEMA_VERSION, export_dr_state
+
+    sentinels = [
+        "SENTINEL_FOS_ACCESS_KEY",
+        "SENTINEL_FOS_ACCESS_KEY_ID",
+        "SENTINEL_FOS_SECRET_ACCESS_KEY",
+        "SENTINEL_FOS_SECRET_KEY",
+        "SENTINEL_FASTLY_API_KEY",
+        "SENTINEL_CDN_SECRET",
+        "SENTINEL_ADMIN_TOKEN",
+        "SENTINEL_REQUEST_SECRET",
+        "SENTINEL_SCORING_REQUEST_SECRET",
+        "SENTINEL_AES_KEY_HEX",
+        "SENTINEL_TEMP_ADMIN_ACCESS",
+        "SENTINEL_TEMP_ADMIN_SECRET",
+        "SENTINEL_NESTED_PASSWORD",
+        "SENTINEL_NESTED_PASSCODE",
+        "SENTINEL_NESTED_API_KEY",
+        "SENTINEL_NESTED_PRIVATE_KEY",
+        "SENTINEL_NESTED_CREDENTIAL",
+        "SENTINEL_LIST_TOKEN",
+        "SENTINEL_CHANNEL_SECRET",
+    ]
+    fake_cfg = {
+        "service_id": "svc-sec",
+        "name": "Secure Site",
+        "fos_bucket": "dr-bucket",
+        "fos_region": "us-east-1",
+        "fos_access_key": sentinels[0],
+        "fos_access_key_id": sentinels[1],
+        "fos_secret_access_key": sentinels[2],
+        "fos_secret_key": sentinels[3],
+        "fastly_api_key": sentinels[4],
+        "cdn_secret": sentinels[5],
+        "admin_token": sentinels[6],
+        "scoring_request_secret": sentinels[8],
+        "aes_key_hex": sentinels[9],
+        "provisioning": {
+            "cron_sync": {"enabled": True, "snapshot_interval_minutes": 30},
+            "temp_admin_access_key": sentinels[10],
+            "temp_admin_secret_key": sentinels[11],
+        },
+        "scoring": {
+            "enabled": True,
+            "request_secret": sentinels[7],
+            "scoring_keys_store_id": "ks_123",
+        },
+        "nested": {
+            "db_password": sentinels[12],
+            "login_passcode": sentinels[13],
+            "vendor_api_key": sentinels[14],
+            "tls_private_key": sentinels[15],
+            "oauth_credential": sentinels[16],
+            "items": [{"bearer_token": sentinels[17], "keep": "yes"}],
+        },
+    }
+    fake_alerts = [
+        {
+            "id": 1,
+            "service_id": "svc-sec",
+            "name": "High 5xx",
+            "webhook_url": "https://hooks.example.com/alert",
+            "channels": [
+                {"type": "slack", "url": "https://hooks.slack.com/x", "config": {"signing_secret": sentinels[18]}}
+            ],
+        }
+    ]
+    fake_views = [{"id": 1, "service_id": "svc-sec", "name": "Prod Errors", "filters_json": "{}"}]
+    fake_labels = [{"id": 1, "service_id": "svc-sec", "sid": "sess1", "label": "bot"}]
+    fake_audit = [
+        {"timestamp": "2026-11-20T00:00:00Z", "source_name": "svc-sec", "event_type": "provision", "details": {}}
+    ]
+
+    s3 = MagicMock()
+    captured: dict = {}
+
+    def _put(**kwargs):
+        captured["bucket"] = kwargs["Bucket"]
+        captured["key"] = kwargs["Key"]
+        captured["body_bytes"] = kwargs["Body"]
+
+    s3.put_object.side_effect = _put
+
+    with (
+        patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
+        patch("backend.core.metadata.base._get_fos_client", return_value=s3),
+        patch("backend.core.metadata.base.svcconfig.load_config", return_value=fake_cfg),
+        patch("backend.core.metadata.list_views", return_value=fake_views),
+        patch("backend.core.metadata.list_alerts", return_value=fake_alerts) as mock_list_alerts,
+        patch("backend.scoring.list_labels", return_value=fake_labels),
+        patch("backend.core.metadata.export_audit", return_value=fake_audit),
+    ):
+        result = export_dr_state("svc-sec")
+
+    assert result is not None
+    mock_list_alerts.assert_called_once_with("svc-sec", filter_service_id="svc-sec")
+    assert captured["key"] == "meta/dr_state.json"
+    raw_text = captured["body_bytes"].decode("utf-8")
+    for sentinel in sentinels:
+        assert sentinel not in raw_text, f"SECRET LEAKED INTO meta/dr_state.json: {sentinel}"
+
+    parsed = json.loads(raw_text)
+    assert parsed["schema_version"] == DR_STATE_SCHEMA_VERSION
+    assert parsed["service_id"] == "svc-sec"
+    assert "exported_at" in parsed
+    assert parsed["service_config"]["fos_bucket"] == "dr-bucket"
+    assert parsed["service_config"]["provisioning"]["cron_sync"]["snapshot_interval_minutes"] == 30
+    assert parsed["views"] == fake_views
+    assert len(parsed["alerts"]) == 1 and parsed["alerts"][0]["name"] == "High 5xx"
+    assert parsed["scoring_labels"] == fake_labels
+    assert parsed["audit_logs"] == fake_audit
+
+
+@pytest.mark.no_postgres
+def test_export_dr_state_serializes_datetime_and_uuid_and_swallows_errors():
+    import uuid
+    from datetime import UTC, datetime
+
+    from backend.core.metadata.base import export_dr_state
+
+    s3 = MagicMock()
+    captured: list[bytes] = []
+    s3.put_object.side_effect = lambda **kw: captured.append(kw["Body"])
+
+    with (
+        patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
+        patch("backend.core.metadata.base._get_fos_client", return_value=s3),
+        patch("backend.core.metadata.base.svcconfig.load_config", return_value={"service_id": "svc-dt"}),
+        patch("backend.core.metadata.list_views", return_value=[]),
+        patch(
+            "backend.core.metadata.list_alerts",
+            return_value=[{"id": uuid.uuid4(), "created_at": datetime(2026, 11, 20, 12, 0, tzinfo=UTC)}],
+        ),
+        patch("backend.scoring.list_labels", return_value=[]),
+        patch("backend.core.metadata.export_audit", return_value=[]),
+    ):
+        res = export_dr_state("svc-dt")
+    assert res is not None and len(captured) == 1
+    parsed = json.loads(captured[0].decode("utf-8"))
+    assert parsed["alerts"][0]["created_at"].startswith("2026-11-20T12:00:00")
+
+    with patch("backend.core.metadata.base.get_source_for_service", return_value=None):
+        assert export_dr_state("svc-missing") is None
+
+    s3.put_object.side_effect = RuntimeError("fos down")
+    with (
+        patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
+        patch("backend.core.metadata.base._get_fos_client", return_value=s3),
+        patch("backend.core.metadata.base.svcconfig.load_config", return_value={"service_id": "svc-err"}),
+        patch("backend.core.metadata.list_views", return_value=[]),
+        patch("backend.core.metadata.list_alerts", return_value=[]),
+        patch("backend.scoring.list_labels", return_value=[]),
+        patch("backend.core.metadata.export_audit", return_value=[]),
+    ):
+        assert export_dr_state("svc-err") is None
+
+
+@pytest.mark.no_postgres
+def test_read_dr_state_direct_s3_and_missing_key():
+    from backend.core.metadata.base import read_dr_state
+
+    s3 = MagicMock()
+    payload = {"schema_version": 1, "service_id": "svc1", "views": []}
+    body = MagicMock()
+    body.read.return_value = json.dumps(payload).encode("utf-8")
+    s3.get_object.return_value = {"Body": body}
+
+    src = {"bucket": "my-bkt", "prefix": "pfx"}
+    assert read_dr_state(src, s3_client=s3) == payload
+    s3.get_object.assert_called_once_with(Bucket="my-bkt", Key="pfx/meta/dr_state.json")
+
+    class _NoSuchKey(Exception):
+        pass
+
+    s3.exceptions.NoSuchKey = _NoSuchKey
+    s3.get_object.side_effect = _NoSuchKey("gone")
+    assert read_dr_state(src, s3_client=s3) is None
+
+
+@pytest.mark.no_postgres
+def test_cdn_vcl_bypasses_cache_for_dr_state_json():
+    from backend.core.fastly.client import load_vcl
+
+    vcl = load_vcl()
+    assert "/meta/(admin_state|dr_state)\\.json$" in vcl
+
+
+@pytest.mark.no_postgres
+def test_scheduler_registers_dr_state_sync_on_snapshot_interval():
+    from backend.cron.scheduler.runner import TASK_MAP, Scheduler
+
+    assert TASK_MAP["dr_state_sync"] == "dr_state_sync"
+    sched = Scheduler()
+    cfg = {
+        "service_id": "svc-sched",
+        "name": "Sched Svc",
+        "fos_bucket": "bkt",
+        "fos_region": "us-east-1",
+        "fos_access_key_id": "ak",
+        "fos_secret_access_key": "sk",
+        "provisioning": {"cron_sync": {"enabled": True, "snapshot_interval_minutes": 30}},
+    }
+    with (
+        patch("backend.config.list_configs", return_value=[cfg]),
+        patch("backend.config.get_ngwaf_workspace_id", return_value=None),
+        patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc-sched", "bucket": "bkt"}),
+        patch("backend.core.fos_client.is_configured", return_value=True),
+        patch("backend.cron.scheduler.runner.dev_mode_no_crons", return_value=False),
+    ):
+        sched._sync_jobs()
+    job = sched.get_job("dr_state_sync_svc-sched")
+    assert job is not None
+    assert job.trigger.interval.total_seconds() == 30 * 60
+
+
+@pytest.mark.no_postgres
+def test_strip_secrets_handles_http_headers_and_camelcase_without_false_positives():
+    import copy
+
+    from backend.core.metadata.state_sync import strip_secrets
+
+    secret_keys = [
+        "X-Api-Key",
+        "x-fastly-key",
+        "Set-Cookie",
+        "Proxy-Authorization",
+        "Authorization",
+        "Cookie",
+        "apiKey",
+        "accessKey",
+        "privateKey",
+        "secretKey",
+        "fastlyApiKey",
+        "APIKey",
+        "HMACKey",
+        "AESKeyHex",
+        "session_cookie",
+        "bearer_header",
+        "hmac_key_v2",
+        "signing_key_pem",
+    ]
+    sentinels = {k: f"SENTINEL_VAL_{i}" for i, k in enumerate(secret_keys)}
+
+    payload = {
+        "webhook_url": "https://hooks.example.com/alert",
+        "scoring_keys_store_id": "store-123",
+        "fos_key_id": "key-id-meta",
+        "temp_admin_key_id": "temp-id-meta",
+        "rum": {"cid_salt": "salt-ok"},
+        "bucket": "my-bucket",
+        "region": "us-east-1",
+        "prefix": "logs/",
+        "log_fields": {"groups": ["A", "B"]},
+        "object_key": "raw/2026/file.log",
+        "auth_method": "passkey",
+        "channel_config": {
+            "url": "https://notify.example.com",
+            "headers": {
+                "Content-Type": "application/json",
+                "X-Api-Key": sentinels["X-Api-Key"],
+                "x-fastly-key": sentinels["x-fastly-key"],
+                "Set-Cookie": sentinels["Set-Cookie"],
+                "Proxy-Authorization": sentinels["Proxy-Authorization"],
+                "Authorization": sentinels["Authorization"],
+                "Cookie": sentinels["Cookie"],
+            },
+        },
+        "nested": {
+            k: v
+            for k, v in sentinels.items()
+            if k not in {"X-Api-Key", "x-fastly-key", "Set-Cookie", "Proxy-Authorization", "Authorization", "Cookie"}
+        },
+    }
+    original = copy.deepcopy(payload)
+
+    cleaned = strip_secrets(payload)
+    assert payload == original
+
+    dumped = json.dumps(cleaned)
+    for k, sentinel in sentinels.items():
+        assert sentinel not in dumped, f"Secret under {k!r} leaked into stripped output"
+
+    assert cleaned["webhook_url"] == "https://hooks.example.com/alert"
+    assert cleaned["scoring_keys_store_id"] == "store-123"
+    assert cleaned["fos_key_id"] == "key-id-meta"
+    assert cleaned["temp_admin_key_id"] == "temp-id-meta"
+    assert cleaned["rum"] == {"cid_salt": "salt-ok"}
+    assert cleaned["bucket"] == "my-bucket"
+    assert cleaned["region"] == "us-east-1"
+    assert cleaned["prefix"] == "logs/"
+    assert cleaned["log_fields"] == {"groups": ["A", "B"]}
+    assert cleaned["object_key"] == "raw/2026/file.log"
+    assert cleaned["auth_method"] == "passkey"
+    assert cleaned["channel_config"]["headers"] == {"Content-Type": "application/json"}
+
+
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_cdn_get_refuses_a_cdn_host_that_resolves_to_a_private_address(monkeypatch):
+    import socket
+    import urllib.error
+
+    connects: list[tuple] = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.7", port))],
+    )
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **kw: connects.append(a))
+
+    from backend.core.metadata.base import _cdn_get
+
+    with pytest.raises(urllib.error.URLError, match="restricted"):
+        _cdn_get(_src(cdn_url="https://cdn.attacker-example.com", cdn_secret="SENTINEL"), "meta/admin_state.json")
+    assert connects == []

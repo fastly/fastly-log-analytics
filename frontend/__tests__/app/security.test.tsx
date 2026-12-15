@@ -8,12 +8,16 @@ import {
   spyOnConsoleError, stubResizeObserver, stubPointerCaptureAndScroll,
   createUseSSEMock, partial, type ReportLayoutChildArgs, type InteractiveDataTableMockProps,
 } from '../helpers/page-smoke'
-import SecurityClient, {
-  BotsSection,
+import SecurityClient from '@/app/security/_sections/SecurityClient'
+import { BotsSection } from '@/app/security/_sections/BotsSection'
+import {
   HeaderAnomaliesSection,
   NetworkSection,
-  ProxyWatchdogSection,
-} from '@/app/security/_sections/SecurityClient'
+  ThreatIntelPanel,
+} from '@/app/security/_sections/ThreatIntelSection'
+import { ProxyWatchdogSection } from '@/app/security/_sections/ProxyWatchdogSection'
+import { botColumns, cipherColumns, type TlsCipher, type WellknownBot } from '@/app/security/_sections/botsSectionConfig'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import type { PlotlyChart } from '@/components/PlotlyChart'
 import React, { type ComponentProps } from 'react'
 
@@ -33,11 +37,7 @@ vi.mock('@tanstack/react-virtual', async () => (await import('../helpers/page-sm
 vi.mock('next-themes', () => ({ useTheme: vi.fn(() => ({ theme: 'light' })) }))
 
 let mockPathname = '/dashboard'
-vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn(), back: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(window.location.search),
-  usePathname: () => mockPathname,
-}))
+vi.mock('next/navigation', async () => (await import('@/__tests__/helpers/page-smoke')).locationSearchNavigationModuleMock(() => mockPathname))
 
 vi.mock('@uiw/react-codemirror', async () => {
   const R = await import('react')
@@ -120,6 +120,8 @@ vi.mock('@/hooks/useBootstrap', async (importOriginal) => {
           : actual.useActiveLogFields(...args),
     useIsDataReady: (...args: Parameters<typeof actual.useIsDataReady>) =>
       mockIsDataReady !== null ? mockIsDataReady : actual.useIsDataReady(...args),
+    useNgwafCapability: (...args: Parameters<typeof actual.useNgwafCapability>) =>
+      useSecurityActiveFields ? actual.resolveNgwafCapability(args[0], args[1]) : actual.useNgwafCapability(...args),
     useEffectiveServiceId: (...args: Parameters<typeof actual.useEffectiveServiceId>) =>
       useMockHighScaleBootstrap ? 'service-1' : actual.useEffectiveServiceId(...args),
     useBootstrapResolved: (...args: Parameters<typeof actual.useBootstrapResolved>) =>
@@ -236,7 +238,6 @@ vi.mock('@/components/Map/ShieldingMap', () => ({ ShieldingMap: () => <div data-
 const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 0 } })
 let errorSpy: ReturnType<typeof spyOnConsoleError>
 
-
 type SecurityData = components['schemas']['SecurityAggregatesResponse']
 type BotsData = NonNullable<React.ComponentProps<typeof BotsSection>['data']>
 type HeaderData = NonNullable<React.ComponentProps<typeof HeaderAnomaliesSection>['data']>
@@ -283,12 +284,106 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
+  test('unfiltered High-Scale SecurityClient fetches via cacheable GET /api/security/bundle and filtered falls back to POST', async () => {
+    setCloudModeRuntime(false)
+    mockIsDataReady = true
+    mockGet.mockReset().mockResolvedValue({ data: securityData() })
+    mockPost.mockReset().mockResolvedValue({ data: securityData() })
+    reportLayoutChildArgs = {
+      startTime: '2026-11-24T10:00:00Z',
+      endTime: '2026-11-24T11:00:00Z',
+      activeServiceId: 'test-svc',
+      filterPayload: undefined,
+      bucketSeconds: 300,
+      intervalButtons: null,
+      timezone: 'UTC',
+      getFieldLabel: (f: string) => f,
+      relativeRange: '1h',
+      isAutoRange: false,
+      anchor: '2026-11-24T11:00:00Z',
+    } as unknown as ReportLayoutChildArgs
+
+    const firstRender = renderWithQuery(<SecurityClient />, { queryClient })
+
+    await waitFor(() => {
+      expect(mockGet).toHaveBeenCalledWith(
+        '/api/security/bundle',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            query: expect.objectContaining({
+              sections: expect.arrayContaining(['wellknown_bots']),
+            }),
+          }),
+        }),
+      )
+    })
+    const initialSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
+    expect(initialSections).not.toContain('proxies')
+    expect(initialSections).not.toContain('tls_ciphers')
+    expect(screen.queryByText('Client Cipher Breakdown')).not.toBeInTheDocument()
+    expect(mockPost).not.toHaveBeenCalledWith('/api/security/aggregates', expect.anything())
+
+    firstRender.unmount()
+    queryClient.clear()
+    mockGet.mockClear()
+    securityActiveFields.add('tls_cipher')
+    mockGet.mockResolvedValue({
+      data: securityData({
+        tls_ciphers: [
+          { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 },
+          { cipher: 'TLS_CHACHA20_POLY1305_SHA256', ip_count: 3, request_count: 20, share_pct: 20.0 },
+        ],
+      }),
+    })
+    const cipherRender = renderWithQuery(<SecurityClient />, { queryClient })
+    await waitFor(() => {
+      const cipherSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
+      expect(cipherSections).toContain('tls_ciphers')
+    })
+    expect(await screen.findByText('Client Cipher Breakdown')).toBeInTheDocument()
+    await waitFor(() => {
+      const cipherCall = dataTableMock.mock.calls.find((call) =>
+        (call[0].data as Array<{ cipher?: string }> | undefined)?.some((row) => row.cipher === 'TLS_AES_128_GCM_SHA256'),
+      )
+      expect(cipherCall?.[0].data).toEqual([
+        { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 },
+        { cipher: 'TLS_CHACHA20_POLY1305_SHA256', ip_count: 3, request_count: 20, share_pct: 20.0 },
+      ])
+    })
+    const shareCol = cipherColumns().find((c) => 'accessorKey' in c && c.accessorKey === 'share_pct')
+    const shareCell = shareCol!.cell as (ctx: { row: { original: TlsCipher } }) => React.ReactNode
+    expect(shareCell({ row: { original: { cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 14, request_count: 80, share_pct: 80.0 } } })).toBe('80.00%')
+
+    cipherRender.unmount()
+    queryClient.clear()
+    mockGet.mockClear()
+    mockPost.mockClear()
+    reportLayoutChildArgs = {
+      ...reportLayoutChildArgs,
+      filterPayload: [{ field: 'client_ip', value: '1.2.3.4', operator: 'eq' }],
+    } as unknown as ReportLayoutChildArgs
+
+    renderWithQuery(<SecurityClient />, { queryClient })
+
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith(
+        '/api/security/aggregates',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            filters: expect.arrayContaining([expect.objectContaining({ field: 'client_ip', value: '1.2.3.4' })]),
+          }),
+        }),
+      )
+    })
+  })
+
   test('BotsSection renders Bot & Crawler Value vs. Cost table with bandwidth and referral metrics', async () => {
     renderWithQuery(
       <BotsSection
         data={{
           _is_cached: false,
           tls_fingerprints: [],
+          tls_ciphers: [],
           fingerprint_coverage: {},
           req_size_dist: [],
           top_ips_header: [],
@@ -297,6 +392,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
           conn_reuse_dist: [],
           verified_bots_ts: [],
           ngwaf_configured: false,
+          rdns_verification_available: true,
           ngwaf_verified_bots: [],
           ngwaf_verified_bots_ts: [],
           wellknown_bots: [],
@@ -404,6 +500,8 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     })
 
     it('renders empty-state messages when arrays are empty', () => {
+      securityActiveFields.add('waf_sig')
+      securityActiveFields.add('ua')
       render(
         <BotsSection
           {...baseProps({
@@ -419,6 +517,75 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       )
       expect(screen.getAllByText(/no ngwaf bot detections/i).length).toBe(2)
       expect(screen.getAllByTestId('data-table-0').length).toBeGreaterThanOrEqual(3)
+    })
+
+    it.each([false, true])('distinguishes disabled, enabled empty, and populated bot inputs (cloud=%s)', (cloud) => {
+      setCloudModeRuntime(cloud)
+      try {
+        const emptyData = partial<BotsData>({
+          ngwaf_configured: true,
+          ngwaf_verified_bots_ts: [],
+          ngwaf_verified_bots: [],
+          wellknown_bots: [],
+        })
+        const { rerender } = render(<BotsSection {...baseProps({ data: emptyData })} />)
+        expect(screen.getAllByText('Requires NGWAF fields to be enabled in Fastly logging.')).toHaveLength(2)
+        expect(screen.getByText('Requires User-Agent field to be enabled in Fastly logging.')).toBeInTheDocument()
+        expect(screen.queryByText(/no ngwaf bot detections/i)).toBeNull()
+        expect(screen.queryByText(/no known bots detected/i)).toBeNull()
+
+        securityActiveFields.add('ua')
+        for (const field of ['waf_sig', 'ngwaf_action', 'waf_req_id']) {
+          securityActiveFields.add(field)
+          rerender(<BotsSection {...baseProps({ data: emptyData })} />)
+          expect(screen.getAllByText(/no ngwaf bot detections/i)).toHaveLength(2)
+          expect(screen.getByText(/no known bots detected/i)).toBeInTheDocument()
+          securityActiveFields.delete(field)
+        }
+        securityActiveFields.add('waf_req_id')
+
+        const populated = partial<BotsData>({
+          ...emptyData,
+          ngwaf_verified_bots_ts: [{ time: '2026-01-01T00:00:00Z', bot_name: 'OpenAI', count: 12 }],
+          ngwaf_verified_bots: [{ bot_name: 'OpenAI', category: 'search-engine', request_count: 12 }],
+          wellknown_bots: [{ id: 'gb', name: 'Googlebot', category: 'search-engine', request_count: 10, verified_count: 5, impersonator_count: 2, unverified_count: 0, pending_count: 3 }],
+        })
+        rerender(<BotsSection {...baseProps({ data: populated })} />)
+        expect(screen.getByText('OpenAI')).toBeInTheDocument()
+        expect(screen.getByText('Googlebot')).toBeInTheDocument()
+        expect(screen.queryByText(/no ngwaf bot detections/i)).toBeNull()
+      } finally {
+        setCloudModeRuntime(false)
+      }
+    })
+
+    it.each([false, true])('distinguishes missing WAF and proxy data from observed negatives (cloud=%s)', async (cloud) => {
+      setCloudModeRuntime(cloud)
+      useInteractiveDataTableMock = false
+      mockIsDataReady = true
+      mockGet.mockResolvedValue({
+        data: { data: [
+          { tls_fingerprint: 'ja3-a', requests: 2, top_country: 'US', matched_waf_rules_count: null, bot_percentage: 0, is_anonymized_proxy: false },
+          { tls_fingerprint: 'ja3-b', requests: 1, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: 0, is_anonymized_proxy: true },
+        ] },
+      })
+      try {
+        const props = { serviceId: 'test-svc', startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }
+        const { rerender } = renderWithQuery(<ThreatIntelPanel {...props} />, { queryClient })
+        await screen.findByText('ja3-a')
+        expect(screen.getByText('Unavailable')).toBeInTheDocument()
+        expect(screen.getByText('None')).toBeInTheDocument()
+        expect(screen.queryByText('Residential')).toBeNull()
+        expect(screen.getByText('Unknown')).toBeInTheDocument()
+        expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
+
+        securityActiveFields.add('p_type')
+        rerender(<ThreatIntelPanel {...props} />)
+        expect(screen.getByText('Residential')).toBeInTheDocument()
+        expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
+      } finally {
+        setCloudModeRuntime(false)
+      }
     })
 
     it('hides NGWAF cards entirely when ngwaf_configured=false or bootstrap ngwaf_configured=false while loading', () => {
@@ -469,6 +636,43 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(
         screen.queryByText(/Requires Security: TLS Fingerprinting/),
       ).not.toBeInTheDocument()
+    })
+
+    it.each([
+      { rdnsAvailable: true, pending: /Check back soon/, title: 'Pending rDNS lookup' },
+      {
+        rdnsAvailable: false,
+        pending: /Not verified: Cloud can't run reverse-DNS checks in the browser/,
+        title: "Not verified: Cloud can't run reverse-DNS checks in the browser",
+      },
+    ])('describes pending bot verification from rdns_verification_available=$rdnsAvailable without cloud-mode branching', ({ rdnsAvailable, pending, title }) => {
+      render(
+        <BotsSection
+          {...baseProps({
+            data: partial<BotsData & { rdns_verification_available?: boolean }>({
+              rdns_verification_available: rdnsAvailable,
+              wellknown_bots: [
+                { id: 'gb', name: 'Googlebot', category: 'search-engine', request_count: 10, verified_count: 5, impersonator_count: 2, unverified_count: 0, pending_count: 3, verification_coverage: 0.7 },
+              ],
+            }),
+          })}
+        />,
+      )
+      const pendingColumn = botColumns.find((c) => 'accessorKey' in c && c.accessorKey === 'pending_count')!
+      expect(pendingColumn).toBeDefined()
+      const matchedCall = dataTableMock.mock.calls.find((call) =>
+        (call[0].data as Array<{ id?: string }> | undefined)?.some((row) => row.id === 'gb'),
+      )
+      const passedColumns = (matchedCall?.[0] as { columns?: typeof botColumns } | undefined)?.columns
+      const renderedPending = passedColumns?.find((c) => 'accessorKey' in c && c.accessorKey === 'pending_count')
+      const cell = renderedPending!.cell as (ctx: { row: { original: WellknownBot } }) => React.ReactNode
+      render(
+        <>
+          {cell({ row: { original: partial<WellknownBot>({ pending_count: 3 }) } })}
+        </>,
+      )
+      expect(screen.getByTitle(title)).toHaveTextContent('3')
+      expect(pending).toBeTruthy()
     })
 
     it('passes populated rows through to DataTable for each section', () => {
@@ -609,7 +813,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(screen.getByTestId('empty')).toBeInTheDocument()
       expect(
         screen.getByText(
-          'Requires Request Identity (Group A) log fields to be enabled in Fastly logging.',
+          'Requires Request Identity (Group A) fields to be enabled in Fastly logging.',
         ),
       ).toBeInTheDocument()
     })
@@ -679,6 +883,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     return {
       _is_cached: false,
       tls_fingerprints: [],
+      tls_ciphers: [],
       fingerprint_coverage: {},
       req_size_dist: [],
       top_ips_header: [],
@@ -687,6 +892,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       conn_reuse_dist: [],
       verified_bots_ts: [],
       ngwaf_configured: false,
+      rdns_verification_available: true,
       ngwaf_verified_bots: [],
       ngwaf_verified_bots_ts: [],
       wellknown_bots: [],
@@ -739,7 +945,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       )
       expect(screen.getAllByText(/no data available/i).length).toBe(3)
       expect(screen.getAllByText(/Infrastructure \(Group C\) fields/i).length).toBe(2)
-      expect(screen.getByText(/Security: Proxy & Anonymization \(Group I\)/i)).toBeInTheDocument()
+      expect(screen.getByText(/Security: Proxy Detection \(Group I\)/i)).toBeInTheDocument()
       expect(plotlyMock).not.toHaveBeenCalled()
     })
 
@@ -757,6 +963,23 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(screen.getAllByText(/no data in this time range yet/i).length).toBe(3)
       expect(screen.queryByText(/Requires/i)).not.toBeInTheDocument()
       expect(plotlyMock).not.toHaveBeenCalled()
+    })
+
+    it('breaks the IPv6 line at missing hours without treating unknowns as zero', () => {
+      render(<NetworkSection {...networkBaseProps({
+        data: securityData({
+          ipv6_adoption: [
+            { time: '2026-01-01T00:00:00Z', pct: 0 },
+            { time: '2026-01-01T02:00:00Z', pct: 50 },
+            { time: '2026-01-01T03:00:00Z', pct: null },
+            { time: '2026-01-01T04:00:00Z', pct: 100 },
+          ],
+        }),
+      })} />)
+      expect(plotlyMock.mock.calls[0][0].data[0]).toMatchObject({
+        y: [0, null, 50, null, 100],
+        connectgaps: false,
+      })
     })
 
     it('forwards populated data into Plotly traces (IPv6 line, proxy pie, conn-reuse bar)', () => {
@@ -841,6 +1064,24 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:320px\\]').length).toBeGreaterThanOrEqual(2)
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:140px\\]').length).toBeGreaterThanOrEqual(1)
       expect(container.querySelectorAll('.\\[contain-intrinsic-size\\:600px\\]').length).toBeGreaterThanOrEqual(1)
+    })
+
+    it('colours traffic quality bars by connection type', () => {
+      const mockData = securityData({
+        traffic_quality: [
+          { label: 'Direct Connection', value: 50 },
+          { label: 'WiFi / Mobile', value: 33.3 },
+          { label: 'Active Tunnel / Proxy', value: 16.7 },
+        ],
+      })
+      render(<ProxyWatchdogSection data={mockData} isLoading={false} />)
+      const barColour = (label: string) => {
+        const row = screen.getByText(label).closest('.space-y-1')
+        return row?.querySelector('[style*="width"]')?.className.match(/bg-(emerald|amber|rose)-500/)?.[1]
+      }
+      expect(barColour('Direct Connection')).toBe('emerald')
+      expect(barColour('WiFi / Mobile')).toBe('amber')
+      expect(barColour('Active Tunnel / Proxy')).toBe('rose')
     })
   })
 })

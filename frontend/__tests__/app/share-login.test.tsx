@@ -1,6 +1,6 @@
-import { act, cleanup, render, screen, waitFor, fireEvent } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, fireEvent, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import {
   renderWithQuery,
   stubMatchMedia, stubResizeObserver, stubGetAnimations, stubPointerCaptureAndScroll,
@@ -12,7 +12,9 @@ import type { PlotlyLayout, PlotlyTrace, SessionsResponse } from '@/types/api'
 import type { components } from '@/types/api.generated'
 import ShareLoginPage, { ShareLoginForm, safeReturnTarget, AcknowledgeButton, AcknowledgeFallback } from '@/app/share-login/page'
 import ShareLoginLoading from '@/app/share-login/loading'
-import { SessionDetail, SessionsTable, ScoringControls } from '@/app/sessions/page'
+import SessionsPage from '@/app/sessions/page'
+import { SessionsTable, ScoringControls } from '@/app/sessions/_sections/SessionsClient'
+import { SessionDetail } from '@/components/SessionDetailModal'
 import { useServiceStore } from '@/stores/filterStore'
 
 let mockSearchParamsString = 'service=svc-test'
@@ -20,6 +22,7 @@ let mockScoringSubcomponents = false
 let useMockInsightsApi = false
 let useMockReportLayout = false
 let useMockSessionApi = false
+let useMockDataReady = false
 let useMockShareSearchParams = false
 let mockPathname = '/admin'
 let mockSearchParams = new URLSearchParams()
@@ -77,18 +80,23 @@ vi.mock('@/components/PlotlyChart', async () =>
   }),
 )
 
-vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
-  useLogFieldsCatalog: vi.fn(() => ({
-    data: {
-      fields: [
-        { id: 'requests', unit: '', precision: 0 },
-        { id: 'origin_latency_ms', unit: 'ms', precision: 1 },
-      ],
-    },
-  })),
-  useFieldLabel: () => (id: string) => id,
-}))
+vi.mock('@/hooks/useBootstrap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useBootstrap')>()
+  return {
+    ...actual,
+    useIsDataReady: (...args: Parameters<typeof actual.useIsDataReady>) =>
+      useMockDataReady ? true : actual.useIsDataReady(...args),
+    useLogFieldsCatalog: vi.fn(() => ({
+      data: {
+        fields: [
+          { id: 'requests', unit: '', precision: 0 },
+          { id: 'origin_latency_ms', unit: 'ms', precision: 1 },
+        ],
+      },
+    })),
+    useFieldLabel: () => (id: string) => id,
+  }
+})
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
@@ -177,6 +185,14 @@ vi.mock('@/components/SessionScoring/StatusPanel', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/SessionScoring/SessionFlagAndEvents', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/SessionScoring/SessionFlagAndEvents')>()
+  return {
+    ...actual,
+    FlagSessionPopover: (...args: Parameters<typeof actual.FlagSessionPopover>) =>
+      useMockSessionApi ? <span data-testid="flag-popover" /> : actual.FlagSessionPopover(...args),
+  }
+})
 
 vi.mock('@/components/SessionScoring/TopFlaggedTable', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/SessionScoring/TopFlaggedTable')>()
@@ -215,6 +231,7 @@ beforeEach(() => {
   useMockInsightsApi = false
   useMockReportLayout = false
   useMockSessionApi = false
+  useMockDataReady = false
   if (realApiRef.adminFetch) adminFetchSpy.mockImplementation(realApiRef.adminFetch)
   if (realApiRef.adminJson) adminJsonSpy.mockImplementation(realApiRef.adminJson)
   if (realApiRef.adminJsonResult) adminJsonResultSpy.mockImplementation(realApiRef.adminJsonResult)
@@ -223,10 +240,6 @@ beforeEach(() => {
   useServiceStore.setState({ activeServiceId: 'test-svc', isInitialized: true })
 })
 
-
-// ============================================================================
-// Merged from share-login.test.tsx
-// ============================================================================
 describe('ShareLogin & Sessions Pages', () => {
   type SessionRow = components['schemas']['Session']
   const rtlRender = render
@@ -400,7 +413,7 @@ describe('ShareLogin & Sessions Pages', () => {
       expect(inviteError).not.toBeInTheDocument()
       resolveLogin()
       const loginError = await screen.findByText('Invalid email or passcode.')
-      expect(loginError.closest('[role="alert"]')).toHaveFocus()
+      await waitFor(() => expect(loginError.closest('[role="alert"]')).toHaveFocus())
       expect(screen.queryByText(/this invitation link has expired/i)).not.toBeInTheDocument()
     })
 
@@ -707,7 +720,7 @@ describe('ShareLogin & Sessions Pages', () => {
     })
   })
 
-  describe('safeReturnTarget (post-login open-redirect guard, finding 008)', () => {
+  describe('safeReturnTarget (post-login open-redirect guard)', () => {
     it('accepts in-app absolute paths', () => {
       expect(safeReturnTarget('/dashboard')).toBe('/dashboard')
       expect(safeReturnTarget('/sessions?x=1')).toBe('/sessions?x=1')
@@ -719,7 +732,7 @@ describe('ShareLogin & Sessions Pages', () => {
       }
     })
 
-    it('rejects whitespace-smuggled protocol-relative targets (the finding-008 bypass)', () => {
+    it('rejects whitespace-smuggled protocol-relative targets', () => {
       for (const target of ['/\t/evil.com', '/\n/evil.com', '/ /evil.com', '/\t\\evil.com']) {
         expect(safeReturnTarget(target)).toBeNull()
       }
@@ -729,6 +742,42 @@ describe('ShareLogin & Sessions Pages', () => {
       expect(safeReturnTarget(null)).toBeNull()
       expect(safeReturnTarget(undefined)).toBeNull()
       expect(safeReturnTarget('')).toBeNull()
+    })
+
+    it('rejects C0 control-character smuggled redirects, case-varied /share-login, and javascript: schemes', () => {
+      for (const target of [
+        '/\x00/evil.com',
+        '/\x01/evil.com',
+        '/\x1f/evil.com',
+        '/\x7f/evil.com',
+        ' /dashboard',
+        '/dashboard\r\nSet-Cookie: a=b',
+        '/SHARE-LOGIN',
+        '/Share-Login/acknowledge',
+        'javascript:alert(1)',
+        '///evil.com',
+      ]) {
+        expect(safeReturnTarget(target), `expected null for ${JSON.stringify(target)}`).toBeNull()
+      }
+    })
+
+    it('sanitizes server-returned data.redirect on login so external or javascript: URLs fall back to /dashboard', async () => {
+      server.use(
+        http.get('/api/share/auth-config', () => HttpResponse.json({ passcode_enabled: true, providers: [] })),
+        http.post('/api/share/login', () =>
+          HttpResponse.json({ ok: true, tos_pending: false, redirect: 'https://evil.example/phish' }),
+        ),
+      )
+      useMockShareSearchParams = true
+      mockSearchParams = new URLSearchParams()
+      const user = userEvent.setup()
+      renderWithQuery(<ShareLoginForm />)
+      const emailInput = await screen.findByLabelText(/email/i)
+      const passInput = screen.getByLabelText(/^passcode$/i)
+      await user.type(emailInput, 'analyst@example.com')
+      await user.type(passInput, 'secret-passcode')
+      await user.click(screen.getByRole('button', { name: /sign in/i }))
+      await waitFor(() => expect(locationAssignSpy).toHaveBeenCalledWith('/dashboard'))
     })
   })
 
@@ -829,6 +878,31 @@ describe('ShareLogin & Sessions Pages', () => {
       for (const txt of ['/a', '/b', '200', '404']) expect(screen.getByText(txt)).toBeInTheDocument()
     })
 
+    it('shows requests in the same chronological order as the session detail page', async () => {
+      postMock.mockResolvedValue({
+        data: {
+          columns: ['timestamp', 'url'],
+          data: [
+            { timestamp: '2026-06-15T00:00:02.500Z', url: '/last' },
+            { timestamp: '2026-06-15T01:00:00.500+01:00', url: '/first' },
+            { timestamp: '2026-06-15T00:00:01.000Z', url: '/middle' },
+            { timestamp: '2026-06-15T00:00:00.500Z', url: '/same-time' },
+          ],
+        },
+      })
+      renderSessionDetail()
+      await screen.findByText('/last')
+      const rows = [...screen.getByRole('table').querySelectorAll('tbody tr')]
+      expect(rows.map((row) => row.querySelectorAll('td')[1]?.textContent)).toEqual([
+        '/first', '/same-time', '/middle', '/last',
+      ])
+      fireEvent.click(screen.getByRole('button', { name: 'timestamp' }))
+      const sortedRows = [...screen.getByRole('table').querySelectorAll('tbody tr')]
+      expect(sortedRows.map((row) => row.querySelectorAll('td')[1]?.textContent)).toEqual([
+        '/last', '/middle', '/first', '/same-time',
+      ])
+    })
+
     it('shows the Edge-only switch only when data.has_edge=true', () => {
       postMock.mockResolvedValue({ data: { columns: [], data: [], _is_cached: false } })
       const { rerender } = renderSessionDetail({ data: makeResponse([], { has_edge: false }) })
@@ -836,6 +910,24 @@ describe('ShareLogin & Sessions Pages', () => {
 
       rerender(detailElement({ data: makeResponse([], { has_edge: true }) }))
       expect(screen.getByText(/Edge only/i)).toBeInTheDocument()
+    })
+
+    it('renders edge flags consistently across editions', async () => {
+      postMock.mockResolvedValue({
+        data: {
+          columns: ['timestamp', 'edge'],
+          data: [
+            { timestamp: '2026-06-15T00:00:00Z', edge: 'True' },
+            { timestamp: '2026-06-15T00:00:01Z', edge: true },
+            { timestamp: '2026-06-15T00:00:02Z', edge: 'False' },
+          ],
+        },
+      })
+      renderSessionDetail()
+      await waitFor(() => expect(screen.getAllByText('true')).toHaveLength(2))
+      expect(screen.getByText('false')).toBeInTheDocument()
+      expect(screen.queryByText('True')).not.toBeInTheDocument()
+      expect(screen.queryByText('False')).not.toBeInTheDocument()
     })
 
     it('renders the FlagSessionPopover in the header when edge_sid is present', () => {
@@ -853,12 +945,48 @@ describe('ShareLogin & Sessions Pages', () => {
       )
       expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument()
     }, 15000)
+
+    it('formats elapsed/tcp_rtt in ms, resp_bytes cleanly, renders cache + pop, and shows ASN name when available', async () => {
+      postMock.mockResolvedValue({
+        data: {
+          _is_cached: false,
+          columns: ['timestamp', 'host', 'url', 'method', 'edge', 'status', 'cache', 'ua', 'pop', 'elapsed', 'tcp_rtt', 'resp_bytes'],
+          data: [
+            {
+              timestamp: '2026-06-15T00:00:00Z',
+              host: 'example.com',
+              url: '/checkout',
+              method: 'GET',
+              edge: 'edge',
+              status: 200,
+              cache: 'HIT',
+              ua: 'Mozilla/5.0',
+              pop: 'IAD',
+              elapsed: 45_200,
+              tcp_rtt: 12_300,
+              resp_bytes: 2048,
+            },
+          ],
+        },
+      })
+      renderSessionDetail({
+        data: { ...makeResponse([]), asn_names: { '7922': 'AS7922 Comcast Cable' } },
+      })
+      expect(screen.getByText('AS7922 Comcast Cable')).toBeInTheDocument()
+      await waitFor(() => expect(screen.getByText('/checkout')).toBeInTheDocument())
+      expect(screen.getByText('HIT')).toBeInTheDocument()
+      expect(screen.getByText(/IAD/)).toBeInTheDocument()
+      expect(screen.getByText('45.2')).toBeInTheDocument()
+      expect(screen.getByText('12.3')).toBeInTheDocument()
+      expect(screen.getByText('Elapsed (ms)')).toBeInTheDocument()
+      expect(screen.getByText('TCP RTT (ms)')).toBeInTheDocument()
+    })
   })
 
   function baseProps(overrides: Partial<React.ComponentProps<typeof SessionsTable>> = {}): React.ComponentProps<typeof SessionsTable> {
     return {
       data: makeResponse([makeRow()]), activeServiceId: 'svc-1', isLoadingInitial: false, isFetching: false,
-      labels: [], labelBySid: new Map(), idBySid: new Map(), onFlagged: vi.fn(), onRowClick: vi.fn(),
+      labelBySid: new Map(), idBySid: new Map(), onFlagged: vi.fn(), onRowClick: vi.fn(),
       ...overrides,
     }
   }
@@ -878,6 +1006,19 @@ describe('ShareLogin & Sessions Pages', () => {
       const rows = [makeRow({ ip: '10.0.0.1' }), makeRow({ ip: '10.0.0.2', country: 'CA' }), makeRow({ ip: '10.0.0.3', country: 'GB' })]
       rtlRender(<SessionsTable {...baseProps({ data: makeResponse(rows) })} />)
       for (const ip of ['10.0.0.1', '10.0.0.2', '10.0.0.3']) expect(screen.getByText(ip)).toBeInTheDocument()
+    })
+
+    it('distinguishes unknown 4xx coverage from a known zero rate', () => {
+      const rows = [
+        makeRow({ ip: '10.0.0.1', reqs_4xx: 0 }),
+        makeRow({ ip: '10.0.0.2', reqs_4xx: null, flagged: null }),
+      ]
+      rtlRender(<SessionsTable {...baseProps({ data: makeResponse(rows) })} />)
+      const known = screen.getByText('10.0.0.1').closest('tr')!
+      const unknown = screen.getByText('10.0.0.2').closest('tr')!
+      expect(within(known).getByText('0.0%')).toBeInTheDocument()
+      expect(within(unknown).getAllByRole('cell')[6]).toHaveTextContent('—')
+      expect(within(unknown).getByTitle('Flag status unavailable')).toBeInTheDocument()
     })
 
     it('clicking the row-level Details button opens the detail panel via onRowClick', () => {
@@ -1033,6 +1174,49 @@ describe('ShareLogin & Sessions Pages', () => {
     it('does not render the streaming sessions switch when cmcdEnabled is false', () => {
       rtlRender(<ScoringControls {...controlsBaseProps({ cmcdEnabled: false })} />)
       expect(screen.queryByText(/streaming sessions/i)).toBeNull()
+    })
+  })
+
+  describe('SessionsPage pagination', () => {
+    beforeEach(() => {
+      useMockReportLayout = true
+      useMockSessionApi = true
+      useMockDataReady = true
+      postMock.mockReset()
+      server.use(
+        http.get('/api/services/test-svc/scoring/labels', () => HttpResponse.json({ labels: [] })),
+      )
+      useServiceStore.setState({
+        services: [{ id: 'test-svc', name: 'Test', active: true, capabilities: {} }] as never,
+        activeServiceId: 'test-svc',
+        isInitialized: true,
+      })
+    })
+    afterEach(() => {
+      useMockReportLayout = false
+      useMockSessionApi = false
+      useMockDataReady = false
+      cleanup()
+      postMock.mockReset()
+    })
+
+    it('renders server-side pagination controls when total exceeds page limit and requests page 2 on Next', async () => {
+      const { NuqsTestingAdapter } = await import('nuqs/adapters/testing')
+      postMock.mockResolvedValue({
+        data: { ...makeResponse([makeRow({ ip: '10.0.0.1' })]), total: 250, page: 1, limit: 100 },
+      })
+      renderPage(<NuqsTestingAdapter><SessionsPage /></NuqsTestingAdapter>)
+      expect(await screen.findByText(/Showing 1–100 of 250 sessions \(Page 1 of 3\)/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /previous/i })).toBeDisabled()
+      const nextBtn = screen.getByRole('button', { name: /next/i })
+      expect(nextBtn).toBeEnabled()
+      fireEvent.click(nextBtn)
+      await waitFor(() =>
+        expect(postMock).toHaveBeenCalledWith(
+          '/api/sessions',
+          expect.objectContaining({ body: expect.objectContaining({ page: 2, limit: 100 }) }),
+        ),
+      )
     })
   })
 })

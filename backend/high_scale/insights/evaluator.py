@@ -3,29 +3,46 @@
 from __future__ import annotations
 
 import contextvars
-from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any
+import inspect
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as _wait_futures
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
+from backend.core.cache_state import ch_outcome_in
 from backend.core.clickhouse import ClickHouseError
+from backend.core.clickhouse.client import batch_delete_generation
+from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
+    REQUEST_TIMESTAMP_SQL,
     build_clickhouse_filters,
+    is_real_clickhouse_client,
+    normalize_cache_bound,
     visible_fact_clauses,
 )
 from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
+from backend.high_scale.capture import covers
 from backend.models.analytics import CacheCollapseDetailResponse, InsightsResponse
 from backend.repositories.insights import InsightDefinition, registry  # noqa: F401  (registers the detections)
-from backend.repositories.insights.shaping import (
-    AUTH_PATHS as _AUTH_PATHS,  # noqa: F401
-)
 from backend.repositories.insights.shaping import (
     AUTH_REGEX,
     BOT_UA_REGEX,
     COMPRESSIBLE_REGEX,
     PROBE_REGEX,
     build_error_insight_card,
+    build_insight_card,
     build_insufficient_baseline_card,
     compute_available_history_hours,
     evaluate_insight_severity,
@@ -34,26 +51,15 @@ from backend.repositories.insights.shaping import (
     shape_insight_card_from_rows,
 )
 from backend.repositories.insights.shaping import (
-    BOT_UA_TOKENS as _BOT_UA_TOKENS,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
-    COMPRESSIBLE_EXTENSIONS as _COMPRESSIBLE_EXTENSIONS,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
-    build_insight_card as _card,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
     clamp_insight_window as _window,
 )
 from backend.repositories.insights.shaping import (
     fingerprint_column as _fingerprint_column,
 )
 from backend.repositories.insights.shaping import (
-    format_insight_summary as _summary,  # noqa: F401
-)
-from backend.repositories.insights.shaping import (
     make_investigate_url_builder as _make_investigate_url,
 )
+from backend.repositories.utils.response_cache import client_cache_token, register_service_cache_invalidator
 from backend.repositories.utils.response_shaping import (
     build_insight_asn_context,
     build_insights_envelope,
@@ -62,22 +68,109 @@ from backend.repositories.utils.response_shaping import (
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 
-from .sql_queries import Detection, _base_sql, _detection_for
+from .batches import DetectionBatch, plan_execution
+from .rollup import ROLLUP_DETECTIONS, baseline_hours_span, coverage_sql, covered_span, hour_totals, rollup_base_sql
+from .sql_queries import (
+    COMPRESSION_SCAN_MAX_ROWS,
+    Detection,
+    _base_sql,
+    _detection_for,
+    compression_snapshot_sql,
+    rewrite_materialized_cf,
+)
 
-_MAX_WORKERS = 12
+logger = logging.getLogger(__name__)
+
+_MAX_WORKERS = 2
+_BACKGROUND_MAX_WORKERS = 2
+_BACKGROUND_QUERY_MAX_THREADS = str(max(1, int(os.getenv("INSIGHTS_BG_MAX_THREADS", "3") or "3")))
+_INSIGHT_MARKER_RE = re.compile(r"^\s*/\*\s*insight:\w+\s*\*/\s*")
+_MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = ()
 _FIELD_SAMPLE_ROWS = 1000
 _BASE_FIELDS = frozenset({"timestamp", "url", "country", "ip"})
+_CAPTURE_GATED = frozenset(
+    {"origin_latency_spike", "timeout_split", "region_latency", "network_asn_health", "crawler_disparity"}
+)
 _ASN_INSIGHT_MARKERS = ("asn", "metro")
 _INSIGHTS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=300)
+_INSIGHTS_TELEMETRY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=300)
+# Results with error cards are kept briefly so retries and prewarms reuse the cards that did succeed.
+_INSIGHTS_PARTIAL_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=60)
+_INSIGHTS_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60)
+_INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=3600)
+_INSIGHTS_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=900)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_CACHE", _INSIGHTS_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_TELEMETRY_CACHE", _INSIGHTS_TELEMETRY_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_PARTIAL_CACHE", _INSIGHTS_PARTIAL_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_HISTORY_CACHE", _INSIGHTS_HISTORY_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_HISTORY_CACHE", _INSIGHTS_HOUR_HISTORY_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_COVERAGE_CACHE", _INSIGHTS_COVERAGE_CACHE)
+
+
+def _invalidate_history(service_id: str) -> int:
+    cleared = 0
+    for cache in (_INSIGHTS_HISTORY_CACHE, _INSIGHTS_HOUR_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE):
+        for key in cache.keys():
+            if not service_id or key[0] == service_id:
+                cleared += int(cache.delete(key))
+    return cleared
+
+
+register_service_cache_invalidator(_invalidate_history)
+# One evaluation scans the whole baseline once per detection (minutes on a busy service), so page requests
+# never run it themselves: they get the last result at once while a single background evaluation per
+# request shape refreshes it, and a cold shape answers with pending cards after a short wait.
+_STALE_MAX_SECONDS = 24 * 3600
+_COLD_WAIT_SECONDS = 1.3
+_META_WAIT_SECONDS = 0.4
+# A failed scan is raised to the next page request only while it is this recent; after that, retry.
+_FAILURE_REPLAY_SECONDS = 60.0
+_INSIGHTS_LAST_RESULT: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
+_INSIGHTS_REFRESH_FAILURES: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_LAST_RESULT", _INSIGHTS_LAST_RESULT)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_REFRESH_FAILURES", _INSIGHTS_REFRESH_FAILURES)
+# Shapes with no result yet (a page is waiting) get their own pool, so prewarms and stale refreshes
+# queued in _REFRESH_POOL never hold them back.
+_COLD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-cold")
+_REFRESH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-refresh")
+_JOBS_LOCK = threading.Lock()
+
+
+@dataclass
+class _Job:
+    context: contextvars.Context
+    run: Callable[[], None] = lambda: None
+    started: float | None = None
+    promoted: bool = False
+    future: Future = field(default_factory=Future)
+    meta_ready: threading.Event = field(default_factory=threading.Event)
+    preview: dict[str, Any] | None = None
+
+
+_INSIGHTS_JOBS: dict[tuple[Any, ...], _Job] = {}
 
 
 def _severity(items: list[dict[str, Any]]) -> str:
     return evaluate_insight_severity(None, items)
 
 
+def _use_materialized_cf(client: Any) -> bool:
+    """Return True only when the ClickHouse client confirms materialized ``_cf_*`` columns are ready."""
+    checker = getattr(client, "_has_materialized_cf_columns", None)
+    if callable(checker):
+        return bool(checker())
+    return bool(getattr(client, "_enable_cf_rewrite_in_tests", False))
+
+
 def _failure_message(exc: Exception) -> str:
     return str(exc) if isinstance(exc, ClickHouseError) else type(exc).__name__
+
+
+def _is_row_limit_overflow(exc: Exception) -> bool:
+    if getattr(exc, "code", None) == 158 or getattr(exc, "ch_code", None) == 158:
+        return True
+    msg = str(exc).lower()
+    return "too_many_rows" in msg or "max_rows_to_read" in msg or "code: 158" in msg
 
 
 def _asn_context(service_id: str, rows: list[tuple[Any, ...]], insight_id: str) -> dict[str, Any]:
@@ -86,37 +179,69 @@ def _asn_context(service_id: str, rows: list[tuple[Any, ...]], insight_id: str) 
     return build_insight_asn_context(service_id, rows, insight_id, include_dma="metro" in insight_id)
 
 
-def insights_endpoint(
+def _rollup_spans(
+    history: dict[str, Any], coverage: list[dict[str, Any]], baseline_start: datetime, window_start: datetime
+) -> dict[str, tuple[datetime, datetime]]:
+    """Per rollup shape, the baseline hours its rows can replace (absent when none match the raw facts)."""
+    hours = history.get("hours")
+    if not hours or not coverage:
+        return {}
+    raw = hour_totals(zip(hours, history.get("hour_rows") or [], history.get("hour_checksums") or [], strict=True))
+    by_shape: dict[str, list[tuple[object, object, object]]] = {}
+    for row in coverage:
+        count = row["covered_rows"] if "covered_rows" in row else row["row_count"]
+        by_shape.setdefault(str(row["shape"]), []).append((row["hour"], count, row["batch_checksum"]))
+    spans: dict[str, tuple[datetime, datetime]] = {}
+    for shape, rows in by_shape.items():
+        if span := covered_span(baseline_start, window_start, raw, hour_totals(rows)):
+            spans[shape] = span
+    return spans
+
+
+def _evaluate(
     service: HighScaleService,
-    req: Any,
+    window_hours: float,
+    baseline_hours: float,
     clamp_start: str | None,
     clamp_end: str | None,
-    mask_ips: bool = False,
-    clamp_cache_key: str | None = None,
-    force_refresh: bool = False,
-) -> InsightsResponse:
-    window_hours = float(req.window_size_hrs)
-    baseline_hours = float(req.baseline_hours)
-    req_filters = getattr(req, "filters", None)
-    filter_clause, filter_params = build_clickhouse_filters(req_filters) if req_filters else ("", {})
-    key_clamp = resolve_clamp_cache_key(clamp_start, clamp_end, clamp_cache_key)
-    cache_key = (
-        service.service_id,
-        id(service.client),
-        window_hours,
-        baseline_hours,
-        key_clamp,
-        int(mask_ips),
-        filter_clause,
-        tuple(sorted((k, str(v)) for k, v in filter_params.items())),
-    )
-    from backend.high_scale.ingest_controller import HighScaleService
+    mask_ips: bool,
+    filter_clause: str,
+    filter_params: dict[str, Any],
+    enabled_fields: frozenset[str],
+    on_meta: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    max_workers: int = _MAX_WORKERS,
+    query_settings: Mapping[str, str] | None = None,
+    bypass_history_cache: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Run every detection once; returns the envelope and whether any card is an error card.
 
-    use_cache = isinstance(service, HighScaleService)
-    if use_cache and not force_refresh:
-        cached = _INSIGHTS_CACHE.get(cache_key)
-        if cached is not None:
-            return InsightsResponse.with_telemetry(**cached, is_cached=True, cache_age_seconds=0)
+    The log field settings (``enabled_fields``) decide which insights run; the sampled ``present``
+    columns only shape each detection's SQL, so rows logged before a field was enabled can't break it.
+    """
+    trace = HighScaleSections(service.service_id, "insights")
+    accepts_settings = "settings" in inspect.signature(service.client.execute).parameters
+
+    def _exec(sql: str, q_params: dict[str, Any], settings: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+        merged_settings = {**(query_settings or {}), **(settings or {})}
+        if accepts_settings and merged_settings:
+            return service.client.execute(sql, q_params, settings=merged_settings)
+        return service.client.execute(sql, q_params)
+
+    from backend import config as svcconfig
+
+    try:
+        _svc_cfg = svcconfig.load_config(service.service_id)
+    except RuntimeError:
+        _svc_cfg = None
+
+    use_cf = _use_materialized_cf(service.client)
+    is_real_ch = is_real_clickhouse_client(service.client)
+    skip_shield_path = svcconfig.is_edge_only(_svc_cfg)
+    if not skip_shield_path and is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
+        from backend.high_scale.network import _SHIELD_ACTIVE_CACHE
+
+        skip_shield_path = _SHIELD_ACTIVE_CACHE.get((service.service_id, client_cache_token(service.client))) is False
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
     scope = " AND ".join(visible_fact_clauses("request"))
     if filter_clause:
@@ -134,37 +259,785 @@ def insights_endpoint(
         "bot_ua_regex": BOT_UA_REGEX,
         **filter_params,
     }
-    in_range = "event_timestamp >= {baseline_start:DateTime64(3)} AND event_timestamp <= {window_end:DateTime64(3)}"
-    history_sql = (
-        "/* insight:history */ SELECT min(event_timestamp) AS earliest, "
-        "countIf(event_timestamp >= {window_start:DateTime64(3)}) AS window_total "
-        f"FROM request_facts WHERE {scope} AND {in_range}"
+    in_range = "event_timestamp >= {baseline_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)}"
+    sample_prob = (
+        "if(isFinite(toFloat64OrNull(custom_fields['sample_prob'])) "
+        "AND toFloat64OrNull(custom_fields['sample_prob']) > 0 "
+        "AND toFloat64OrNull(custom_fields['sample_prob']) <= 1, "
+        "toFloat64OrNull(custom_fields['sample_prob']), 1.0)"
     )
-    sample_sql = (
+    # The rollup has no per-request columns, so a filtered evaluation always reads raw facts.
+    use_rollup = not filter_clause
+    del_gen = batch_delete_generation()
+    client_tok = client_cache_token(service.client)
+    b_ts = int(baseline_start.timestamp())
+    w_ts = int(window_start.timestamp())
+    e_ts = int(now.timestamp())
+    cutoff_ts = min(e_ts, int((now - timedelta(hours=2)).timestamp()))
+    first_full_h = ((b_ts + 3599 + bool(baseline_start.microsecond)) // 3600) * 3600
+    last_full_h_end = (cutoff_ts // 3600) * 3600
+    w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 or window_start.microsecond else None
+    cached_hour_entries: dict[int, dict[str, Any]] = {}
+    missing_completed_hours: set[int] = set()
+    if use_rollup and first_full_h < last_full_h_end:
+        for h in range(first_full_h, last_full_h_end, 3600):
+            if h == w_split_h:
+                continue
+            cached_h = (
+                None
+                if bypass_history_cache
+                else _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
+            )
+            if cached_h is not None:
+                cached_hour_entries[h] = cached_h
+            else:
+                missing_completed_hours.add(h)
+
+    if use_rollup and cached_hour_entries:
+        uncached_spans: list[tuple[int, int]] = []
+        cursor = b_ts
+        for h in sorted(cached_hour_entries):
+            if h > cursor:
+                uncached_spans.append((cursor, h))
+            cursor = max(cursor, h + 3600)
+        if cursor < e_ts:
+            uncached_spans.append((cursor, e_ts))
+        if uncached_spans:
+            clauses = []
+            for lo_ts, hi_ts in uncached_spans:
+                lo_expr = "{baseline_start:DateTime64(3)}" if lo_ts == b_ts else f"toDateTime({lo_ts}, 'UTC')"
+                hi_expr = "{window_end:DateTime64(3)}" if hi_ts == e_ts else f"toDateTime({hi_ts}, 'UTC')"
+                clauses.append(f"(event_timestamp >= {lo_expr} AND event_timestamp < {hi_expr})")
+            in_range_expr = f"({' OR '.join(clauses)})" if len(clauses) > 1 else clauses[0]
+        else:
+            in_range_expr = in_range
+    else:
+        in_range_expr = in_range
+
+    if use_rollup:
+        # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
+        history_sql = (
+            "/* insight:history */ SELECT min(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
+            "min(h_min_prob) AS min_sample_prob, "
+            "groupBitAnd(h_captured) AS captured, groupArray(h_captured) AS hour_captured, "
+            "sum(h_win_invalid_status) AS window_invalid_status, "
+            "sum(h_invalid_status - h_win_invalid_status) AS baseline_invalid_status, "
+            "groupArray(hour) AS hours, groupArray(h_rows) AS hour_rows, "
+            "groupArray(h_checksum) AS hour_checksums, "
+            "groupArray(h_earliest) AS hour_earliest, "
+            "groupArray(h_total) AS hour_totals, "
+            "groupArray(h_min_prob) AS hour_min_probs, "
+            "groupArray(h_invalid_status) AS hour_invalid_status FROM ("
+            "SELECT toUInt32(toUnixTimestamp(hour_bucket)) AS hour, "
+            "h_earliest, h_total, h_win_total, h_min_prob, h_rows, h_checksum, "
+            "h_invalid_status, h_win_invalid_status, h_captured FROM ("
+            "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
+            "min(event_timestamp) AS h_earliest, "
+            f"sum(1.0 / ({sample_prob})) AS h_total, "
+            f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_total, "
+            f"min({sample_prob}) AS h_min_prob, "
+            "groupBitAnd(capture_v1) AS h_captured, "
+            "countIf(isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) AS h_invalid_status, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp >= {window_start:DateTime64(3)}) AS h_win_invalid_status, "
+            "count() AS h_rows, sum(cityHash64(batch_id)) AS h_checksum "
+            f"FROM request_facts PREWHERE {scope} AND {in_range_expr} GROUP BY hour_bucket))"
+        )
+    else:
+        history_sql = (
+            "/* insight:history */ SELECT min(event_timestamp) AS earliest, "
+            f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
+            f"min({sample_prob}) AS min_sample_prob, "
+            "groupBitAnd(capture_v1) AS captured, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp >= {window_start:DateTime64(3)}) AS window_invalid_status, "
+            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) "
+            "AND event_timestamp < {window_start:DateTime64(3)}) AS baseline_invalid_status "
+            f"FROM request_facts PREWHERE {scope} AND {in_range}"
+        )
+    history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf)
+    hist_settings: Mapping[str, str] | None = (
+        {**(query_settings or {}), "max_threads": "4", "optimize_aggregation_in_order": "1"}
+        if (
+            is_real_ch
+            and not os.getenv("PYTEST_CURRENT_TEST")
+            and "settings" in inspect.signature(service.client.execute).parameters
+        )
+        else None
+    )
+
+    def _run_history_query() -> list[dict[str, Any]]:
+        if hist_settings is not None:
+            return service.client.execute(history_sql, params, settings=hist_settings)
+        return _exec(history_sql, params)
+
+    def _parse_dt(val: Any) -> datetime | None:
+        if isinstance(val, datetime):
+            return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
+        if isinstance(val, str) and val.strip():
+            try:
+                dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+                return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+            except ValueError:
+                return None
+        return None
+
+    def _merge_hour_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not use_rollup or not rows:
+            return rows
+        row = rows[0]
+        if "hour_totals" not in row:
+            return rows
+        raw_hours = row.get("hours") or []
+        raw_rows = row.get("hour_rows") or []
+        raw_checksums = row.get("hour_checksums") or []
+        raw_earliest = row.get("hour_earliest") or []
+        raw_totals = row.get("hour_totals") or []
+        raw_probs = row.get("hour_min_probs") or []
+        raw_invalid = row.get("hour_invalid_status") or []
+        raw_captured = row.get("hour_captured") or []
+        returned_by_h: dict[int, dict[str, Any]] = {}
+        for idx, h_val in enumerate(raw_hours):
+            h_int = int(h_val)
+            returned_by_h[h_int] = {
+                "empty": False,
+                "row_count": int(raw_rows[idx]) if idx < len(raw_rows) else 0,
+                "batch_checksum": raw_checksums[idx] if idx < len(raw_checksums) else "0",
+                "earliest": raw_earliest[idx] if idx < len(raw_earliest) else None,
+                "hour_total": float(raw_totals[idx]) if idx < len(raw_totals) else 0.0,
+                "min_sample_prob": float(raw_probs[idx])
+                if idx < len(raw_probs) and raw_probs[idx] is not None
+                else 1.0,
+                "invalid_status": int(raw_invalid[idx]) if idx < len(raw_invalid) else None,
+                "captured": int(raw_captured[idx] or 0) if idx < len(raw_captured) else 0,
+            }
+        for h in missing_completed_hours:
+            entry = returned_by_h.get(h, {"empty": True})
+            _INSIGHTS_HOUR_HISTORY_CACHE[(service.service_id, client_tok, del_gen, h)] = entry
+        if not cached_hour_entries:
+            return rows
+        combined_hours: dict[int, tuple[int, Any]] = {
+            h_int: (int(info["row_count"]), info["batch_checksum"]) for h_int, info in returned_by_h.items()
+        }
+        earliest_val = row.get("earliest")
+        earliest_dt = _parse_dt(earliest_val)
+        window_total_val = float(row.get("window_total") or 0.0)
+        min_prob_val = float(row.get("min_sample_prob") or 1.0)
+        window_invalid = row.get("window_invalid_status")
+        baseline_invalid = row.get("baseline_invalid_status")
+        captured = int(row.get("captured") or 0)
+        for h, cached_h in cached_hour_entries.items():
+            if cached_h.get("empty"):
+                continue
+            captured &= int(cached_h.get("captured") or 0)
+            combined_hours[h] = (int(cached_h["row_count"]), cached_h["batch_checksum"])
+            cand_dt = _parse_dt(cached_h.get("earliest"))
+            if cand_dt is not None and (earliest_dt is None or cand_dt < earliest_dt):
+                earliest_dt = cand_dt
+                earliest_val = cached_h.get("earliest")
+            if h >= w_ts:
+                window_total_val += float(cached_h.get("hour_total") or 0.0)
+                window_invalid = (
+                    int(window_invalid) + int(cached_h["invalid_status"])
+                    if window_invalid is not None and cached_h.get("invalid_status") is not None
+                    else None
+                )
+            else:
+                baseline_invalid = (
+                    int(baseline_invalid) + int(cached_h["invalid_status"])
+                    if baseline_invalid is not None and cached_h.get("invalid_status") is not None
+                    else None
+                )
+            prob_c = float(cached_h.get("min_sample_prob") or 1.0)
+            if prob_c < min_prob_val:
+                min_prob_val = prob_c
+        sorted_hs = sorted(combined_hours)
+        return [
+            {
+                "earliest": earliest_val,
+                "window_total": window_total_val,
+                "min_sample_prob": min_prob_val,
+                "window_invalid_status": window_invalid,
+                "baseline_invalid_status": baseline_invalid,
+                "captured": captured,
+                "hours": sorted_hs,
+                "hour_rows": [combined_hours[h][0] for h in sorted_hs],
+                "hour_checksums": [combined_hours[h][1] for h in sorted_hs],
+            }
+        ]
+
+    coverage_start, coverage_end = baseline_hours_span(baseline_start, window_start)
+    coverage_params = {**params, "coverage_start": coverage_start, "coverage_end": coverage_end}
+
+    cov_settings: Mapping[str, str] | None = (
+        {**(query_settings or {}), "max_threads": "6", "optimize_aggregation_in_order": "1"}
+        if (
+            (accepts_settings or (is_real_ch and not os.getenv("PYTEST_CURRENT_TEST")))
+            and "settings" in inspect.signature(service.client.execute).parameters
+        )
+        else None
+    )
+
+    def read_coverage(cache_key: tuple[Any, ...]) -> list[dict[str, Any]]:
+        try:
+            rows = (
+                service.client.execute(coverage_sql(), coverage_params, settings=cov_settings)
+                if cov_settings is not None
+                else _exec(coverage_sql(), coverage_params)
+            )
+        except Exception as exc:
+            logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
+            return []
+        _INSIGHTS_COVERAGE_CACHE[cache_key] = rows
+        return rows
+
+    sample_sql = rewrite_materialized_cf(
         "/* insight:fields */ SELECT groupUniqArrayArray(mapKeys(custom_fields)) AS fields FROM ("
-        f"SELECT custom_fields FROM request_facts WHERE {scope} AND {in_range} "
-        f"ORDER BY event_timestamp DESC LIMIT {_FIELD_SAMPLE_ROWS})"
+        f"SELECT custom_fields FROM request_facts PREWHERE {scope} AND {in_range} "
+        f"ORDER BY event_timestamp DESC LIMIT {_FIELD_SAMPLE_ROWS})",
+        params,
+        use_cf=use_cf,
     )
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-insights-meta") as meta_pool:
-        fut_history = meta_pool.submit(
-            contextvars.copy_context().run, lambda: service.client.execute(history_sql, params)
+    # Pending cards need only history and fields; the coverage read finishes behind them.
+    history_cache_key = (
+        service.service_id,
+        client_tok,
+        del_gen,
+        use_rollup,
+        filter_clause,
+        tuple(sorted((k, str(v)) for k, v in filter_params.items())),
+        baseline_start,
+        window_start,
+        now,
+    )
+    cached_history = None if bypass_history_cache else _INSIGHTS_HISTORY_CACHE.get(history_cache_key)
+    meta_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-insights-meta")
+    fut_coverage = None
+    cached_coverage: list[dict[str, Any]] | None = None
+    try:
+        fut_history = (
+            trace.submit(meta_pool, "history", _run_history_query, source="fact") if cached_history is None else None
         )
-        fut_sample = meta_pool.submit(
-            contextvars.copy_context().run, lambda: service.client.execute(sample_sql, params)
-        )
-        history = fut_history.result()
+        fut_sample = trace.submit(meta_pool, "fields", lambda: _exec(sample_sql, params), source="fact")
+        if fut_history is not None:
+            history = _merge_hour_history(fut_history.result())
+            _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
+        else:
+            history = cached_history or []
         sample = fut_sample.result()
-    earliest = history[0].get("earliest") if history else None
-    window_total = int(history[0].get("window_total") or 0) if history else 0
-    history_hours = compute_available_history_hours(now, earliest)
+        earliest = history[0].get("earliest") if history else None
+        window_total = round(float(history[0].get("window_total") or 0)) if history else 0
+        min_sample_prob = float(history[0].get("min_sample_prob") or 1.0) if history else 1.0
+        sampling_meta = (
+            {
+                "_approx": True,
+                "_approx_note": "Request counts are inverse-probability estimates from sample_prob.",
+                "sampling": {"weighted": True, "min_sample_prob": min_sample_prob},
+            }
+            if min_sample_prob < 1.0
+            else {}
+        )
+        history_hours = compute_available_history_hours(now, earliest)
+        if use_rollup and coverage_start < coverage_end and history_hours >= baseline_hours and history[0].get("hours"):
+            cov_start_ts = int(coverage_start.timestamp())
+            cov_end_ts = int(coverage_end.timestamp())
+            cov_pairs = tuple(
+                sorted(
+                    (int(h), str(cs))
+                    for h, cs in zip(
+                        history[0].get("hours") or [],
+                        history[0].get("hour_checksums") or [],
+                        strict=False,
+                    )
+                    if cov_start_ts <= int(h) < cov_end_ts
+                )
+            )
+            coverage_cache_key = (
+                service.service_id,
+                client_tok,
+                del_gen,
+                cov_start_ts,
+                cov_end_ts,
+                cov_pairs,
+            )
+            cached_coverage = None if bypass_history_cache else _INSIGHTS_COVERAGE_CACHE.get(coverage_cache_key)
+            if cached_coverage is None:
+                fut_coverage = trace.submit(
+                    meta_pool,
+                    "rollup_coverage",
+                    lambda: read_coverage(coverage_cache_key),
+                    source="projection",
+                )
+    finally:
+        meta_pool.shutdown(wait=False)
     present = set(_BASE_FIELDS)
     present.update(sample[0].get("fields") or [] if sample else [])
-    fingerprint = _fingerprint_column(present) or "ja3"
+    captured = int(history[0].get("captured") or 0) if history else 0
+    enabled_set = set(enabled_fields)
+    fingerprint = _fingerprint_column(enabled_set) or "ja3"
     make_investigate_url = _make_investigate_url(service.service_id, window_start, now)
 
-    def run(definition: InsightDefinition, detection: Detection) -> dict[str, Any]:
-        if detection.needs_baseline and history_hours < baseline_hours:
-            return build_insufficient_baseline_card(
+    def _shape(definition: InsightDefinition, rows: list[tuple[Any, ...]]) -> dict[str, Any]:
+        if definition.id == "region_latency" and not covers(captured, "ottfb"):
+            rows = [(*row[:5], None) for row in rows]
+        return shape_insight_card_from_rows(
+            definition,
+            rows,
+            service_id=service.service_id,
+            window_hours=window_hours,
+            baseline_hours=baseline_hours,
+            fp_col=fingerprint,
+            actual_cols=sorted(enabled_set),
+            mask_ips=mask_ips,
+            investigate_url_builder=make_investigate_url,
+        )
+
+    @dataclass
+    class _QueryUnit:
+        key: str
+        sql: str
+        query_params: dict[str, Any]
+        source: Literal["fact", "mixed"]
+        finish: Callable[[list[dict[str, Any]]], list[tuple[str, dict[str, Any]]]]
+        on_error: Callable[[Exception], list[tuple[str, dict[str, Any]]]]
+        run_fn: Callable[[], list[tuple[str, dict[str, Any]]]] | None = None
+        finish_with_meta: (
+            Callable[[list[dict[str, Any]]], tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]] | None
+        ) = None
+        settings: Mapping[str, str] | None = None
+
+    def _error_card(definition: InsightDefinition, msg: str) -> tuple[str, dict[str, Any]]:
+        return (
+            definition.id,
+            build_error_insight_card(
+                definition.id,
+                definition.title,
+                str(definition.category),
+                msg,
+                description=definition.description,
+            ),
+        )
+
+    def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
+        if definition.id == "payload_compression_regression":
+
+            def _compression_not_evaluated(
+                summary: str, reason: str = "source_coverage"
+            ) -> list[tuple[str, dict[str, Any]]]:
+                card = build_insight_card(
+                    definition.id,
+                    definition.title,
+                    definition.description,
+                    str(definition.category),
+                    "info",
+                    summary,
+                    [],
+                ) | {"not_evaluated": {"reason": reason}}
+                return [(definition.id, card)]
+
+            def _finish_compression(
+                raw_rows: list[dict[str, Any]],
+            ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+                proof = next((row for row in raw_rows if row.get("proof") == 1), None)
+                reason = "source_coverage"
+                if proof is None or int(proof["scanned"]) > COMPRESSION_SCAN_MAX_ROWS:
+                    summary = "Not evaluated: complete compression coverage exceeds the bounded fact-scan budget."
+                elif int(proof["missing_encoding"]):
+                    summary = (
+                        "Not evaluated: response Content-Encoding capture is missing or not verifiable for this range."
+                    )
+                elif int(proof["invalid_values"]):
+                    summary = "Not evaluated: response status or size values are missing, invalid, or not verifiable."
+                    reason = "value_coverage"
+                elif proof["invalid_sampling"]:
+                    summary = "Not evaluated: sampling weights or weighted totals are not finite for this range."
+                    reason = "sampling"
+                else:
+                    minimum = float(proof.get("min_sample_prob") or 1.0)
+                    unit_sampling: dict[str, Any] | None = None
+                    if minimum < 1:
+                        unit_sampling = {
+                            "_approx": True,
+                            "_approx_note": "Request counts are inverse-probability estimates from sample_prob.",
+                            "sampling": {"weighted": True, "min_sample_prob": minimum},
+                        }
+                    rows = [
+                        (row["url"], row["w_rate"], row["b_rate"], row["w_total"], row["b_total"])
+                        for row in raw_rows
+                        if row.get("proof") == 0
+                    ]
+                    return [(definition.id, _shape(definition, rows))], unit_sampling
+                return _compression_not_evaluated(summary, reason), None
+
+            def _on_compression_error(exc: Exception) -> list[tuple[str, dict[str, Any]]]:
+                if _is_row_limit_overflow(exc):
+                    return _compression_not_evaluated(
+                        "Not evaluated: complete compression coverage exceeds the bounded fact-scan budget."
+                    )
+                return [_error_card(definition, _failure_message(exc))]
+
+            read_limit = int((query_settings or {}).get("max_rows_to_read", "0"))
+            if read_limit <= 0:
+                read_limit = COMPRESSION_SCAN_MAX_ROWS * 2
+            return _QueryUnit(
+                key="compression_snapshot",
+                sql=rewrite_materialized_cf(compression_snapshot_sql(scope), params, use_cf=use_cf),
+                query_params=params,
+                source="fact",
+                finish=lambda raw_rows: _finish_compression(raw_rows)[0],
+                finish_with_meta=_finish_compression,
+                on_error=_on_compression_error,
+                settings={
+                    "max_rows_to_read": str(min(read_limit, COMPRESSION_SCAN_MAX_ROWS * 2)),
+                    "read_overflow_mode": "throw",
+                    "result_overflow_mode": "throw",
+                },
+            )
+        shape = ROLLUP_DETECTIONS.get(definition.id)
+        span = rollup_spans.get(shape) if shape else None
+        query_params = params
+        source: Literal["fact", "mixed"] = "fact"
+        if shape and span:
+            sql = rollup_base_sql(detection, definition.id, shape)
+            query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
+            source = "mixed"
+        else:
+            unsampled_real_ch = (
+                is_real_ch and not os.getenv("PYTEST_CURRENT_TEST") and bool(history) and not sampling_meta
+            )
+            sql = _base_sql(
+                detection,
+                definition.id,
+                baseline_hours=baseline_hours,
+                window_hours=window_hours,
+                baseline_start=baseline_start,
+                window_start=window_start,
+                window_end=now,
+                weight_counts=(not unsampled_real_ch),
+                constant_sample_weight=unsampled_real_ch,
+            )
+        if filter_clause:
+            sql = sql.replace(
+                "AND event_timestamp < {window_end:DateTime64(3)}",
+                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
+            )
+        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf)
+
+        def _finish(raw_rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+            try:
+                return [(definition.id, _shape(definition, [tuple(row.values()) for row in raw_rows]))]
+            except Exception as exc:
+                return [_error_card(definition, _failure_message(exc))]
+
+        return _QueryUnit(
+            key=definition.id,
+            sql=sql,
+            query_params=query_params,
+            source=source,
+            finish=_finish,
+            on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+        )
+
+    def _prepare_batch(batch: DetectionBatch, members: list[tuple[InsightDefinition, Detection]]) -> _QueryUnit:
+        active_ids = {definition.id for definition, _ in members}
+        span = rollup_spans.get(batch.rollup_shape) if batch.rollup_shape else None
+        build_kwargs: dict[str, Any] = {"present": enabled_set, "rollup_span": span, "filter_clause": filter_clause}
+        build_params = inspect.signature(batch.build_sql).parameters
+        for kw_name, kw_val in (
+            ("baseline_hours", baseline_hours),
+            ("window_hours", window_hours),
+            ("baseline_start", baseline_start),
+            ("window_start", window_start),
+            ("window_end", now),
+        ):
+            if kw_name in build_params:
+                build_kwargs[kw_name] = kw_val
+        query_params = (
+            {**params, "rollup_start": span[0], "rollup_end": span[1]} if (batch.rollup_shape and span) else params
+        )
+
+        def _on_error(exc: Exception) -> list[tuple[str, dict[str, Any]]]:
+            msg = _failure_message(exc)
+            return [_error_card(definition, msg) for definition, _ in members]
+
+        def _finish(raw_rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+            try:
+                per_detector = batch.extract_rows(
+                    raw_rows, active_ids, window_hours=window_hours, baseline_hours=baseline_hours
+                )
+            except Exception as exc:
+                return _on_error(exc)
+            out: list[tuple[str, dict[str, Any]]] = []
+            for definition, _ in members:
+                try:
+                    out.append((definition.id, _shape(definition, per_detector.get(definition.id, []))))
+                except Exception as exc:
+                    out.append(_error_card(definition, _failure_message(exc)))
+            return out
+
+        if batch.build_candidates_sql is not None:
+            cand_kwargs: dict[str, Any] = {
+                "present": enabled_set,
+                "rollup_span": span,
+                "filter_clause": filter_clause,
+            }
+            cand_params_sig = inspect.signature(batch.build_candidates_sql).parameters
+            for kw_name, kw_val in (
+                ("window_hours", window_hours),
+                ("window_start", window_start),
+                ("window_end", now),
+            ):
+                if kw_name in cand_params_sig:
+                    cand_kwargs[kw_name] = kw_val
+            cand_sql = rewrite_materialized_cf(
+                batch.build_candidates_sql(active_ids, **cand_kwargs),
+                params,
+                use_cf=use_cf,
+            )
+
+            def _run_with_candidates() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    cand_rows = trace.run(
+                        f"batch_{batch.name}_candidates",
+                        lambda: _exec(cand_sql, params),
+                        source="fact",
+                    )
+                    parsed = batch.parse_candidates(active_ids, cand_rows) if batch.parse_candidates else None
+                    if parsed is None:
+                        return _finish([])
+                    cand_params: dict[str, Any] = {}
+                    built_sql, built_source = batch.build_sql(
+                        active_ids,
+                        **build_kwargs,
+                        candidates=parsed,
+                        candidate_params=cand_params,
+                    )
+                    merged_params = {**query_params, **cand_params}
+                    built_sql = rewrite_materialized_cf(built_sql, merged_params, use_cf=use_cf)
+                    raw_rows = trace.run(
+                        f"batch_{batch.name}", lambda: _exec(built_sql, merged_params), source=built_source
+                    )
+                    if (
+                        raw_rows
+                        and batch.name == "ip_abuse"
+                        and any(int(r.get("od_w_legacy_rows") or 0) > 0 for r in raw_rows)
+                    ):
+                        from .batches import _build_ip_abuse_legacy_referer
+
+                        leg_w_spec = _build_ip_abuse_legacy_referer(raw_rows, filter_clause=filter_clause)
+                        if leg_w_spec is not None:
+                            leg_w_sql, leg_w_params = leg_w_spec
+                            leg_w_merged = {**query_params, **leg_w_params}
+                            leg_w_sql = rewrite_materialized_cf(leg_w_sql, leg_w_merged, use_cf=use_cf)
+                            leg_w_rows = trace.run(
+                                "batch_ip_abuse_legacy_referer",
+                                lambda: _exec(leg_w_sql, leg_w_merged),
+                                source="fact",
+                            )
+                            by_ip_leg_w = {str(r.get("ip") or ""): r for r in (leg_w_rows or [])}
+                            raw_rows = [
+                                {
+                                    **w,
+                                    "od_w_reqs": int(by_ip_leg_w[str(w.get("ip") or "")].get("od_w_reqs") or 0),
+                                    "od_w_distinct": int(by_ip_leg_w[str(w.get("ip") or "")].get("od_w_distinct") or 0),
+                                    "od_w_legacy_rows": 0,
+                                }
+                                if int(w.get("od_w_legacy_rows") or 0) > 0 and str(w.get("ip") or "") in by_ip_leg_w
+                                else {**w, "od_w_legacy_rows": 0}
+                                if int(w.get("od_w_legacy_rows") or 0) > 0
+                                else w
+                                for w in raw_rows
+                            ]
+                    if (
+                        raw_rows
+                        and batch.build_baseline_sql is not None
+                        and bool(parsed.get("ip"))
+                        and window_start is not None
+                    ):
+                        base_spec = batch.build_baseline_sql(
+                            active_ids,
+                            raw_rows,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                        )
+                        if base_spec is not None:
+                            base_sql, base_cand_params = base_spec
+                            base_merged = {**query_params, **base_cand_params}
+                            base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf)
+                            base_rows = trace.run(
+                                f"batch_{batch.name}_baseline",
+                                lambda: _exec(base_sql, base_merged),
+                                source="fact",
+                            )
+                            if base_rows:
+                                by_ip = {str(r.get("ip") or ""): r for r in base_rows}
+                                raw_rows = [{**w, **by_ip.get(str(w.get("ip") or ""), {})} for w in raw_rows]
+                    if (
+                        raw_rows
+                        and batch.name == "ip_abuse"
+                        and any(int(r.get("od_b_legacy_rows") or 0) > 0 for r in raw_rows)
+                    ):
+                        from .batches import _build_ip_abuse_baseline_legacy_referer
+
+                        leg_b_spec = _build_ip_abuse_baseline_legacy_referer(
+                            raw_rows,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                        )
+                        if leg_b_spec is not None:
+                            leg_b_sql, leg_b_params = leg_b_spec
+                            leg_b_merged = {**query_params, **leg_b_params}
+                            leg_b_sql = rewrite_materialized_cf(leg_b_sql, leg_b_merged, use_cf=use_cf)
+                            leg_b_rows = trace.run(
+                                "batch_ip_abuse_baseline_legacy_referer",
+                                lambda: _exec(leg_b_sql, leg_b_merged),
+                                source="fact",
+                            )
+                            by_ip_leg_b = {
+                                str(r.get("ip") or ""): int(r.get("od_b_legacy_confirmed") or 0)
+                                for r in (leg_b_rows or [])
+                            }
+                            raw_rows = [
+                                {
+                                    **w,
+                                    "od_b_reqs": int(w.get("od_b_reqs") or 0)
+                                    + by_ip_leg_b.get(str(w.get("ip") or ""), 0),
+                                    "od_b_legacy_rows": 0,
+                                }
+                                if int(w.get("od_b_legacy_rows") or 0) > 0
+                                else w
+                                for w in raw_rows
+                            ]
+                except Exception as exc:
+                    return _on_error(exc)
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=f"batch_{batch.name}",
+                sql="",
+                query_params=query_params,
+                source="fact",
+                finish=_finish,
+                on_error=_on_error,
+                run_fn=_run_with_candidates,
+            )
+
+        sql, source = batch.build_sql(active_ids, **build_kwargs)
+        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf)
+        return _QueryUnit(
+            key=f"batch_{batch.name}",
+            sql=sql,
+            query_params=query_params,
+            source=source,
+            finish=_finish,
+            on_error=_on_error,
+        )
+
+    def _merge_sampling_meta(unit_sampling: dict[str, Any] | None) -> None:
+        if not unit_sampling:
+            return
+        minimum = float((unit_sampling.get("sampling") or {}).get("min_sample_prob") or 1.0)
+        existing_sampling = sampling_meta.get("sampling")
+        existing_min = (
+            float(existing_sampling.get("min_sample_prob") or 1.0) if isinstance(existing_sampling, Mapping) else 1.0
+        )
+        sampling_meta.update(
+            _approx=True,
+            _approx_note="Request counts are inverse-probability estimates from sample_prob.",
+            sampling={"weighted": True, "min_sample_prob": min(minimum, existing_min)},
+        )
+
+    def _finish_unit(
+        unit: _QueryUnit, raw_rows: list[dict[str, Any]]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        if unit.finish_with_meta is not None:
+            return unit.finish_with_meta(raw_rows)
+        return unit.finish(raw_rows), None
+
+    def _run_unit(unit: _QueryUnit) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        if unit.run_fn is not None:
+            return unit.run_fn(), None
+        try:
+            raw_rows = trace.run(
+                unit.key, lambda: _exec(unit.sql, unit.query_params, unit.settings), source=unit.source
+            )
+        except Exception as exc:
+            return unit.on_error(exc), None
+        return _finish_unit(unit, raw_rows)
+
+    def _run_group(
+        group_name: str, group_units: list[_QueryUnit]
+    ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        if len(group_units) == 1:
+            return _run_unit(group_units[0])
+        if any(unit.settings for unit in group_units) or (
+            group_name.startswith("group_rollup_") and not all(unit.source == "mixed" for unit in group_units)
+        ):
+            out_individual: list[tuple[str, dict[str, Any]]] = []
+            group_sampling: dict[str, Any] | None = None
+            for unit in group_units:
+                unit_cards, unit_sampling = _run_unit(unit)
+                out_individual.extend(unit_cards)
+                if unit_sampling is not None:
+                    group_sampling = unit_sampling
+            return out_individual, group_sampling
+        combined_params = dict(params)
+        branches: list[str] = []
+        for idx, unit in enumerate(group_units):
+            branch_sql = _INSIGHT_MARKER_RE.sub("", unit.sql, count=1).strip()
+            for pname in ("rollup_start", "rollup_end"):
+                if pname in unit.query_params:
+                    aliased = f"{pname}_{idx}"
+                    branch_sql = branch_sql.replace(f"{{{pname}:", f"{{{aliased}:")
+                    combined_params[aliased] = unit.query_params[pname]
+            branches.append(f"SELECT '{unit.key}' AS _q, formatRow('JSONEachRow', *) AS _r FROM ({branch_sql})")
+        combined_sql = f"/* insight:{group_name} */ " + " UNION ALL ".join(branches)
+        group_source: Literal["fact", "mixed"] = (
+            "mixed" if any(unit.source == "mixed" for unit in group_units) else "fact"
+        )
+        try:
+            raw_rows = trace.run(group_name, lambda: _exec(combined_sql, combined_params), source=group_source)
+            by_key: dict[str, list[dict[str, Any]]] = {}
+            for row in raw_rows:
+                tag = str(row.get("_q") or "")
+                raw_json = row.get("_r")
+                decoded = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                if isinstance(decoded, dict):
+                    by_key.setdefault(tag, []).append(decoded)
+        except Exception:
+            out: list[tuple[str, dict[str, Any]]] = []
+            group_sampling = None
+            for unit in group_units:
+                unit_cards, unit_sampling = _run_unit(unit)
+                out.extend(unit_cards)
+                if unit_sampling is not None:
+                    group_sampling = unit_sampling
+            return out, group_sampling
+        out = []
+        group_sampling = None
+        for unit in group_units:
+            unit_cards, unit_sampling = _finish_unit(unit, by_key.get(unit.key, []))
+            out.extend(unit_cards)
+            if unit_sampling is not None:
+                group_sampling = unit_sampling
+        return out, group_sampling
+
+    candidates: list[tuple[InsightDefinition, Detection]] = []
+    for definition in registry.get_all():
+        detection = _detection_for(definition.id, enabled_fields)
+        if detection is not None and all(column in enabled_fields for column in definition.required_fields):
+            candidates.append((definition, detection))
+    if on_meta is not None:
+        pending_cards = [
+            build_insufficient_baseline_card(
                 definition.id,
                 definition.title,
                 definition.description,
@@ -172,42 +1045,148 @@ def insights_endpoint(
                 baseline_hours,
                 history_hours,
             )
-        try:
-            sql = _base_sql(detection, definition.id)
-            if filter_clause:
-                sql = sql.replace(
-                    "AND event_timestamp <= {window_end:DateTime64(3)}",
-                    f"AND event_timestamp <= {{window_end:DateTime64(3)}} AND ({filter_clause})",
-                )
-            rows = [tuple(row.values()) for row in service.client.execute(sql, params)]
-            return shape_insight_card_from_rows(
-                definition,
-                rows,
-                service_id=service.service_id,
+            if detection.needs_baseline and history_hours < baseline_hours
+            else build_insight_card(
+                insight_id=definition.id,
+                title=definition.title,
+                description=definition.description,
+                category=str(definition.category),
+                severity="info",
+                summary="Evaluating in the background; results appear when the scan finishes.",
+                items=[],
+            )
+            | {"placeholder": True}
+            for definition, detection in candidates
+        ]
+        on_meta(
+            build_insights_envelope(
+                pending_cards,
+                window_start=window_start.isoformat(),
+                window_end=now.isoformat(),
+                baseline_start=baseline_start.isoformat(),
+                baseline_end=window_start.isoformat(),
+                computed_at="",
                 window_hours=window_hours,
                 baseline_hours=baseline_hours,
-                fp_col=fingerprint,
-                actual_cols=sorted(present),
-                mask_ips=mask_ips,
-                investigate_url_builder=make_investigate_url,
+                window_total_requests=window_total,
+                pending=True,
+                estimates={"approximate": [definition.id for definition, _ in candidates]} if sampling_meta else None,
+                **sampling_meta,
             )
-        except Exception as exc:
-            return build_error_insight_card(
+        )
+    cards_by_id: dict[str, dict[str, Any]] = {}
+    eligible: list[tuple[InsightDefinition, Detection]] = []
+
+    def _status_complete(period: str) -> bool:
+        value = history[0].get(f"{period}_invalid_status") if history else None
+        return value is not None and int(value) == 0
+
+    for definition, detection in candidates:
+        if detection.needs_baseline and history_hours < baseline_hours:
+            cards_by_id[definition.id] = build_insufficient_baseline_card(
                 definition.id,
                 definition.title,
+                definition.description,
                 str(definition.category),
-                _failure_message(exc),
-                description=definition.description,
+                baseline_hours,
+                history_hours,
             )
+        elif skip_shield_path and definition.id == "shield_path_degradation":
+            cards_by_id[definition.id] = _shape(definition, [])
+        elif definition.id in _CAPTURE_GATED and not covers(
+            captured, *(name for name in definition.required_fields if name != "timestamp")
+        ):
+            cards_by_id[definition.id] = build_insight_card(
+                definition.id,
+                definition.title,
+                definition.description,
+                str(definition.category),
+                "info",
+                "Not evaluated: required fields were not verifiably captured throughout the window and baseline.",
+                [],
+            ) | {"not_evaluated": {"reason": "source_coverage"}}
+        elif (
+            definition.id != "payload_compression_regression"
+            and "status" in definition.required_fields
+            and (not _status_complete("window") or (not detection.window_only and not _status_complete("baseline")))
+        ):
+            cards_by_id[definition.id] = build_insight_card(
+                definition.id,
+                definition.title,
+                definition.description,
+                str(definition.category),
+                "info",
+                "Not evaluated: response status values are missing, invalid, or not verifiable for this range.",
+                [],
+            ) | {"not_evaluated": {"reason": "value_coverage"}}
+        else:
+            eligible.append((definition, detection))
+    batches, standalone = plan_execution(eligible, enabled_set)
 
-    candidates: list[tuple[InsightDefinition, Detection]] = []
-    for definition in registry.get_all():
-        detection = _detection_for(definition.id, present)
-        if detection is not None and all(column in present for column in definition.required_fields):
-            candidates.append((definition, detection))
-    with ThreadPoolExecutor(max_workers=_MAX_WORKERS, thread_name_prefix="hs-insights") as pool:
-        futures = [pool.submit(contextvars.copy_context().run, lambda pair=pair: run(*pair)) for pair in candidates]
-        cards = [future.result() for future in futures]
+    def _group_name_for(unit_key: str) -> str:
+        for name, members in _MULTIPLEX_GROUPS:
+            if unit_key in members:
+                return name
+        return unit_key
+
+    rollup_dependent_groups: set[str] = set()
+    for batch, _ in batches:
+        if batch.rollup_shape is not None:
+            rollup_dependent_groups.add(_group_name_for(f"batch_{batch.name}"))
+    for definition, _ in standalone:
+        if definition.id in ROLLUP_DETECTIONS:
+            rollup_dependent_groups.add(_group_name_for(definition.id))
+
+    rollup_spans: dict[str, tuple[datetime, datetime]] = {}
+    early_grouped: dict[str, list[_QueryUnit]] = {}
+    deferred_batches: list[tuple[DetectionBatch, list[tuple[InsightDefinition, Detection]]]] = []
+    deferred_standalone: list[tuple[InsightDefinition, Detection]] = []
+    for batch, members in batches:
+        gname = _group_name_for(f"batch_{batch.name}")
+        if gname in rollup_dependent_groups:
+            deferred_batches.append((batch, members))
+        else:
+            early_grouped.setdefault(gname, []).append(_prepare_batch(batch, members))
+    for definition, detection in standalone:
+        gname = _group_name_for(definition.id)
+        if gname in rollup_dependent_groups:
+            deferred_standalone.append((definition, detection))
+        else:
+            early_grouped.setdefault(gname, []).append(_prepare_standalone(definition, detection))
+
+    with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="hs-insights") as pool:
+        early_futures = [
+            pool.submit(contextvars.copy_context().run, partial(_run_group, g, u)) for g, u in early_grouped.items()
+        ]
+        coverage = fut_coverage.result() if fut_coverage is not None else (cached_coverage or [])
+        rollup_spans = _rollup_spans(history[0] if history else {}, coverage, baseline_start, window_start)
+        for future in early_futures:
+            group_cards, group_sampling = future.result()
+            for insight_id, card in group_cards:
+                cards_by_id[insight_id] = card
+            _merge_sampling_meta(group_sampling)
+
+        deferred_grouped: dict[str, list[_QueryUnit]] = {}
+        for batch, members in deferred_batches:
+            gname = _group_name_for(f"batch_{batch.name}")
+            deferred_grouped.setdefault(gname, []).append(_prepare_batch(batch, members))
+        for definition, detection in deferred_standalone:
+            gname = _group_name_for(definition.id)
+            deferred_grouped.setdefault(gname, []).append(_prepare_standalone(definition, detection))
+        deferred_futures = []
+        for g, u in deferred_grouped.items():
+            if g.startswith("group_rollup_") and not all(unit.source == "mixed" for unit in u):
+                for unit in u:
+                    deferred_futures.append(pool.submit(contextvars.copy_context().run, partial(_run_unit, unit)))
+            else:
+                deferred_futures.append(pool.submit(contextvars.copy_context().run, partial(_run_group, g, u)))
+
+        for future in deferred_futures:
+            group_cards, group_sampling = future.result()
+            for insight_id, card in group_cards:
+                cards_by_id[insight_id] = card
+            _merge_sampling_meta(group_sampling)
+    cards = [cards_by_id[definition.id] for definition, _ in candidates]
     computed_at = now.isoformat()
     payload = build_insights_envelope(
         cards,
@@ -219,10 +1198,220 @@ def insights_endpoint(
         window_hours=window_hours,
         baseline_hours=baseline_hours,
         window_total_requests=window_total,
+        estimates={"approximate": [definition.id for definition, _ in eligible]} if sampling_meta else None,
+        **sampling_meta,
     )
-    if use_cache and not any(c.get("severity") == "error" for c in cards):
+    return payload, any(c.get("severity") == "error" for c in cards)
+
+
+def _store(cache_key: tuple[Any, ...], payload: dict[str, Any], partial: bool, queries: list[Any]) -> None:
+    cached_queries = [{**q, "is_cached": True} if isinstance(q, dict) else q for q in queries]
+    if partial:
+        _INSIGHTS_PARTIAL_CACHE[cache_key] = (payload, cached_queries)
+    else:
         _INSIGHTS_CACHE[cache_key] = payload
-    return InsightsResponse.with_telemetry(**payload)
+        _INSIGHTS_TELEMETRY_CACHE[cache_key] = cached_queries
+        _INSIGHTS_PARTIAL_CACHE.pop(cache_key, None)
+    _INSIGHTS_LAST_RESULT[cache_key] = (payload, cached_queries, time.monotonic())
+    _INSIGHTS_REFRESH_FAILURES.pop(cache_key, None)
+
+
+def _start_or_join(
+    cache_key: tuple[Any, ...], evaluate: Callable[..., tuple[dict[str, Any], bool]], *, interactive: bool
+) -> _Job:
+    """Return the evaluation for ``cache_key``, starting one in the background if none runs.
+
+    ``interactive`` (a page waiting on a shape with no result) queues it on the cold pool; a job still
+    queued on the refresh pool is also queued there, and whichever thread picks it up first runs it.
+    """
+    from backend.utils.telemetry import clear_queries, get_queries
+
+    job = _Job(context=contextvars.copy_context())
+
+    def publish(preview: dict[str, Any]) -> None:
+        job.preview = preview
+        job.meta_ready.set()
+
+    def refresh() -> None:
+        with _JOBS_LOCK:
+            if job.started is not None:
+                return
+            job.started = time.monotonic()
+        clear_queries()
+        try:
+            payload, partial = evaluate(on_meta=publish)
+            queries = list(get_queries())
+            _store(cache_key, payload, partial, queries)
+            job.future.set_result((payload, queries))
+        except BaseException as exc:
+            _INSIGHTS_REFRESH_FAILURES[cache_key] = (exc, time.monotonic())
+            job.future.set_exception(exc)
+        finally:
+            job.meta_ready.set()
+            with _JOBS_LOCK:
+                if _INSIGHTS_JOBS.get(cache_key) is job:
+                    del _INSIGHTS_JOBS[cache_key]
+
+    job.run = refresh
+    with _JOBS_LOCK:
+        existing = _INSIGHTS_JOBS.get(cache_key)
+        if existing is None:
+            _INSIGHTS_JOBS[cache_key] = job
+            created = True
+        elif interactive and existing.started is None and not existing.promoted:
+            existing.promoted = True
+            job, created = existing, False
+        else:
+            return existing
+    try:
+        (_COLD_POOL if interactive else _REFRESH_POOL).submit(job.context.copy().run, job.run)
+    except BaseException:
+        if created:
+            with _JOBS_LOCK:
+                _INSIGHTS_JOBS.pop(cache_key, None)
+        raise
+    return job
+
+
+def _job_result(cache_key: tuple[Any, ...], job: _Job) -> InsightsResponse:
+    try:
+        payload, queries = job.future.result()
+    except BaseException:
+        _INSIGHTS_REFRESH_FAILURES.pop(cache_key, None)
+        raise
+    return InsightsResponse.with_telemetry(
+        **payload, debug_queries=[q.copy() if isinstance(q, dict) else q for q in queries]
+    )
+
+
+def insights_endpoint(
+    service: HighScaleService,
+    req: Any,
+    clamp_start: str | None,
+    clamp_end: str | None,
+    mask_ips: bool = False,
+    clamp_cache_key: str | None = None,
+    force_refresh: bool = False,
+) -> InsightsResponse:
+    from backend.utils.telemetry import get_queries
+
+    window_hours = float(req.window_size_hrs)
+    baseline_hours = float(req.baseline_hours)
+    req_filters = getattr(req, "filters", None)
+    filter_clause, filter_params = (
+        build_clickhouse_filters(req_filters, service_id=service.service_id) if req_filters else ("", {})
+    )
+    requested_end = getattr(req, "clamp_end", None) or getattr(req, "end_time", None)
+    # Keep rolling analyst windows shared with prewarmers, but never merge explicit cutoffs.
+    key_clamp = (
+        (clamp_cache_key, normalize_cache_bound(clamp_start), normalize_cache_bound(clamp_end))
+        if requested_end or (clamp_cache_key is None and (clamp_start or clamp_end))
+        else resolve_clamp_cache_key(clamp_start, clamp_end, clamp_cache_key)
+    )
+    from backend import config as svcconfig
+
+    enabled_fields = frozenset(svcconfig.active_log_field_ids(svcconfig.load_config(service.service_id) or {}))
+    cache_key = (
+        service.service_id,
+        id(service.client),
+        window_hours,
+        baseline_hours,
+        key_clamp,
+        int(mask_ips),
+        filter_clause,
+        tuple(sorted((k, str(v)) for k, v in filter_params.items())),
+        tuple(sorted(enabled_fields)),
+    )
+    from backend.high_scale.ingest_controller import HighScaleService
+
+    def evaluate(
+        on_meta: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        max_workers: int = _MAX_WORKERS,
+        query_settings: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        return _evaluate(
+            service,
+            window_hours,
+            baseline_hours,
+            clamp_start,
+            clamp_end,
+            mask_ips,
+            filter_clause,
+            filter_params,
+            enabled_fields,
+            on_meta,
+            max_workers=max_workers,
+            query_settings=query_settings,
+            bypass_history_cache=force_refresh,
+        )
+
+    def evaluate_bg(on_meta: Callable[[dict[str, Any]], None] | None = None) -> tuple[dict[str, Any], bool]:
+        return evaluate(
+            on_meta,
+            max_workers=_BACKGROUND_MAX_WORKERS,
+            query_settings={"max_threads": _BACKGROUND_QUERY_MAX_THREADS},
+        )
+
+    if not isinstance(service, HighScaleService):
+        get_queries()
+        payload, _ = evaluate_bg() if force_refresh else evaluate()
+        return InsightsResponse.with_telemetry(**payload)
+    if force_refresh:
+        return _job_result(cache_key, _start_or_join(cache_key, evaluate_bg, interactive=False))
+
+    cached = _INSIGHTS_CACHE.get(cache_key)
+    cached_telemetry = _INSIGHTS_TELEMETRY_CACHE.get(cache_key)
+    if cached is None and (partial := _INSIGHTS_PARTIAL_CACHE.get(cache_key)) is not None:
+        cached, cached_telemetry = partial
+    if cached is not None:
+        cached_queries = [q.copy() if isinstance(q, dict) else q for q in (cached_telemetry or [])]
+        return InsightsResponse.with_telemetry(
+            **cached, is_cached=True, cache_age_seconds=0, debug_queries=cached_queries
+        )
+    if (last := _INSIGHTS_LAST_RESULT.get(cache_key)) is not None:
+        payload, last_queries, stored_at = last
+        failure, _ = _INSIGHTS_REFRESH_FAILURES.get(cache_key) or (None, 0.0)
+        _start_or_join(cache_key, evaluate_bg, interactive=False)
+        return InsightsResponse.with_telemetry(
+            **payload,
+            is_cached=True,
+            cache_age_seconds=int(time.monotonic() - stored_at),
+            refreshing=True,
+            refresh_error=_failure_message(failure) if isinstance(failure, Exception) else None,
+            debug_queries=[q.copy() if isinstance(q, dict) else q for q in last_queries],
+        )
+    if (failed := _INSIGHTS_REFRESH_FAILURES.pop(cache_key, None)) is not None:
+        failure, failed_at = failed
+        if time.monotonic() - failed_at < _FAILURE_REPLAY_SECONDS:
+            raise failure
+    job = _start_or_join(cache_key, evaluate, interactive=True)
+    # The wait counts from when the scan starts, not from when it was queued.
+    began = job.started if job.started is not None else time.monotonic()
+    _wait_futures([job.future], timeout=max(0.0, began + _COLD_WAIT_SECONDS - time.monotonic()))
+    if job.future.done():
+        return _job_result(cache_key, job)
+    if job.started is not None:
+        job.meta_ready.wait(max(0.0, job.started + _COLD_WAIT_SECONDS + _META_WAIT_SECONDS - time.monotonic()))
+        if job.future.done():
+            return _job_result(cache_key, job)
+    if job.preview is not None:
+        return InsightsResponse.with_telemetry(**job.preview)
+    # Queued, or still reading history and fields: no detections are known yet.
+    baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
+    return InsightsResponse.with_telemetry(
+        **build_insights_envelope(
+            [],
+            window_start=window_start.isoformat(),
+            window_end=now.isoformat(),
+            baseline_start=baseline_start.isoformat(),
+            baseline_end=window_start.isoformat(),
+            computed_at="",
+            window_hours=window_hours,
+            baseline_hours=baseline_hours,
+            pending=True,
+        )
+    )
 
 
 compute_clickhouse_insights = insights_endpoint
@@ -239,51 +1428,66 @@ def cache_collapse_detail_endpoint(
     window_hours = float(req.window_size_hrs)
     baseline_hours = float(req.baseline_hours)
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
-    scope = " AND ".join(
-        [
-            *visible_fact_clauses("request"),
-            "url = {url:String}",
-            "event_timestamp >= {baseline_start:DateTime64(3)}",
-            "event_timestamp <= {window_end:DateTime64(3)}",
-        ]
-    )
+    clauses = [
+        *visible_fact_clauses("request"),
+        "url = {url:String}",
+        "event_timestamp >= {scan_start:DateTime64(3)}",
+        "event_timestamp < {window_end:DateTime64(3)}",
+    ]
+    if baseline_start.microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {{baseline_start:DateTime64(3)}}")
+    if now.microsecond:
+        clauses.append(f"{REQUEST_TIMESTAMP_SQL} < {{window_end:DateTime64(3)}}")
+    scope = " AND ".join(clauses)
     params: dict[str, Any] = {
         "service_id": service.service_id,
         "url": req.url,
         "baseline_start": baseline_start,
+        "scan_start": baseline_start.replace(microsecond=0),
         "window_start": window_start,
         "window_end": now,
     }
+    use_cf = _use_materialized_cf(service.client)
     cache = "custom_fields['cache']"
-    hit, miss, passed = (f"startsWith({cache}, '{kind}')" for kind in ("HIT", "MISS", "PASS"))
-    rates_row = service.client.execute(
+    hit, miss, passed = ch_outcome_in(cache, "hit"), ch_outcome_in(cache, "miss"), ch_outcome_in(cache, "pass")
+    window_timestamp = REQUEST_TIMESTAMP_SQL if window_start.microsecond else "event_timestamp"
+    is_w = f"{window_timestamp} >= {{window_start:DateTime64(3)}}"
+    is_b = f"{window_timestamp} < {{window_start:DateTime64(3)}}"
+    rates_sql = rewrite_materialized_cf(
         "/* insight:cache_collapse_rates */ SELECT "
-        f"countIf(is_w AND {hit}) AS w_hits, countIf(is_w AND {miss}) AS w_miss, "
-        f"countIf(is_w AND {passed}) AS w_pass, countIf(is_w) AS w_total, "
-        f"countIf(is_b AND {hit}) AS b_hits, countIf(is_b AND {miss}) AS b_miss, "
-        f"countIf(is_b AND {passed}) AS b_pass, countIf(is_b) AS b_total "
-        "FROM (SELECT custom_fields, event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
-        "event_timestamp < {window_start:DateTime64(3)} AS is_b "
-        f"FROM request_facts WHERE {scope})",
+        f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
+        f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
+        f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
+        f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
+        f"FROM request_facts PREWHERE {scope}",
         params,
-    )[0]
-    rates = tuple(
-        int(rates_row[key] or 0)
-        for key in ("w_hits", "w_miss", "w_pass", "w_total", "b_hits", "b_miss", "b_pass", "b_total")
+        use_cf=use_cf,
     )
-    timeline_rows = service.client.execute(
+    timeline_sql = rewrite_materialized_cf(
         "/* insight:cache_collapse_timeline */ SELECT "
         f"toStartOfInterval(event_timestamp, {_bucket_interval(window_hours + baseline_hours)}) AS bucket, "
         f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
-        f"FROM (SELECT event_timestamp, custom_fields FROM request_facts WHERE {scope}) "
-        "GROUP BY bucket ORDER BY bucket ASC",
+        f"FROM request_facts PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
         params,
+        use_cf=use_cf,
     )
-    miss_rows = service.client.execute(
-        "/* insight:cache_collapse_misses */ SELECT event_timestamp AS timestamp, "
+    miss_sql = rewrite_materialized_cf(
+        f"/* insight:cache_collapse_misses */ SELECT {REQUEST_TIMESTAMP_SQL} AS timestamp, "
         f"{cache} AS cache, custom_fields['pop'] AS pop, client_ip AS ip, toInt32OrNull(custom_fields['status']) AS status "
-        f"FROM request_facts WHERE {scope} AND {miss} ORDER BY event_timestamp DESC LIMIT 50",
+        f"FROM request_facts PREWHERE {scope} WHERE {miss} ORDER BY timestamp DESC LIMIT 50",
         params,
+        use_cf=use_cf,
+    )
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="hs-cache-collapse") as pool:
+        fut_rates = pool.submit(contextvars.copy_context().run, service.client.execute, rates_sql, params)
+        fut_timeline = pool.submit(contextvars.copy_context().run, service.client.execute, timeline_sql, params)
+        fut_misses = pool.submit(contextvars.copy_context().run, service.client.execute, miss_sql, params)
+        rates_row = fut_rates.result()[0]
+        timeline_rows = fut_timeline.result()
+        miss_rows = fut_misses.result()
+    rates = tuple(
+        int(rates_row[key] or 0)
+        for key in ("w_hits", "w_miss", "w_pass", "w_total", "b_hits", "b_miss", "b_pass", "b_total")
     )
     return CacheCollapseDetailResponse.with_telemetry(
         **shape_cache_collapse_detail(

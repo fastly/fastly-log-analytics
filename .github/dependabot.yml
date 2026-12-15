@@ -34,6 +34,13 @@ updates:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
 
+  - package-ecosystem: "cargo"
+    directory: "/compute"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

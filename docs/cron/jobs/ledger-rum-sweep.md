@@ -1,81 +1,73 @@
 # Background Job Specification: `ledger_rum_sweep_{service_id}`
 
+> **Edition Availability:** **High-Scale only.** Cloud Serverless handles RUM ingest lease takeover and retries directly inside [`rum_ingest`](../../cloud/crons/rum-ingest.md).
+
 ---
 
 ## 1. Overview & Objectives
 - **Job Identifier:** `ledger_rum_sweep_{service_id}`
-- **Category:** Distributed State Machine Crash Recovery & RUM Dead-Letter Sweep
-- **Purpose:** Acts as the automated crash-net for distributed RUM beacon ingestion in `DEPLOYMENT_MODE=high_scale`. It scans PostgreSQL `ingest_ledger` for orphaned `rum` claims, resets timed-out items, re-dispatches worker tasks to Celery `q.ingest` with queue-depth safety, and tracks quarantined/dead-letter items.
-- **Why It Runs:** RUM beacon conversion can fail due to malformed client telemetry, browser extensions corrupting JSON payloads, or Celery worker evictions. This sweeper guarantees that transient worker failures do not drop RUM beacons and that poison-pill beacons are quarantined without blocking the distributed pipeline.
-- **Ownership boundary:** `rum_discovery_{service_id}` owns discovery and initial dispatch; RUM conversion workers own record validation, quarantine capture, durable publication, and source acknowledgement. This sweep only repairs ledger state and redispatches eligible work; it never re-parses payloads or performs a second commit.
+- **Category:** Distributed State Machine Crash Recovery & RUM Source Sweep
+- **Purpose:** Acts as the automated crash-net for RUM beacon ingestion against PostgreSQL `high_scale_source_objects`: reclaims expired `rum_vitals` worker claims, inspects `operational_snapshot` for `source_missing` RUM items, and lists one bounded page from the start of `raw/rum/`.
+- **Why It Runs:** RUM beacon ingestion can encounter malformed client telemetry or worker evictions. The sweep makes expired claims eligible again and provides a recurring bounded check for unrecorded source objects.
+- **Ownership boundary:** `rum_discovery_{service_id}` owns minute discovery; RUM ingest workers (`backend/high_scale/`) own record validation, quarantine capture, durable archive & ClickHouse publication, and source acknowledgement. This sweep only repairs control-plane state and surfaces missed keys.
 
 ---
 
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
 - **Default Schedule:** Every 15 minutes (`minutes=15`).
-- **Registration Gate:** Registered **ONLY** if `rum.enabled == true` AND `DEPLOYMENT_MODE == "high_scale"`.
-- **Worker Routing:** Scheduled on the in-process APScheduler and dispatches conversion tasks to the Celery worker fleet.
+- **Registration Gate:** Registered when `rum.enabled == true` (configurable via `provisioning.cron_ledger_rum_sweep` or alias `provisioning.cron_rum_ledger_sweep`).
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=300s`.
 
 ---
 
 ## 3. Architecture Execution Matrix
-| Architecture / Mode | Execution Engine | Data Path | Concurrency & Locks |
+| Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Standard Mode (`DEPLOYMENT_MODE=standard`)** | Disabled | Not applicable in Standard (synchronous) mode. Cleanly skips if called. | N/A |
-| **High-Scale Mode (`DEPLOYMENT_MODE=high_scale`)** | APScheduler + Celery Worker | Scans PostgreSQL `ingest_ledger` where `object_key LIKE '%raw/rum/%'`. | PostgreSQL row-level locks on `ingest_ledger`. |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Worker / Control Plane | Reclaims and discovers the `rum_vitals` domain in `high_scale_source_objects`, then reads `operational_snapshot`. | PostgreSQL row-level locking in control-plane claim transitions. |
 
 ---
 
 ## 4. Role & Permissions Matrix
 | Role | Job State | Manual API Trigger | Data Visibility |
 |---|---|---|---|
-| **Admin (`read_write`)** | Active | `POST /api/admin/rum/ledger/sweep/{service_id}` | RUM dead-letter visibility in Admin UI. |
+| **Admin (`read_write`)** | Active | `POST /api/admin/rum/ledger/sweep/{service_id}` | RUM missing-source and recovery visibility in Admin UI. |
 | **Analyst (Remote Share)** | N/A | Blocked (403) | Server-side background daemon. |
 
 ---
 
 ## 5. Execution Lifecycle & Step-by-Step Logic
-1. **Prerequisite & Mode Checks:**
+1. **Prerequisite Checks:**
    - Checks `dev_mode_no_crons()`; skips if `FLA_DEV_NO_CRONS=1`.
-   - Confirms `is_high_scale_mode(src)` and active RUM configuration (`rum_enabled`).
-   - Confirms service is `read_write`.
+   - Confirms active RUM configuration (`rum_enabled`) and a configured FOS source.
 2. **Progress Lifecycle Start:**
-   - Calls `start_cron_run(src, "ledger_rum_sweep")` returning `run_id`.
-   - Calls `cleanup_progress_and_reap()` and `start_progress(run_id, service_id=service_id, task="ledger_rum_sweep")`.
-3. **Ledger Recovery & Redispatch (`sweep_rum_ledger_once`):**
-   - **Reclaims Stale Claims:** Resets orphaned `claimed` rows older than `LEDGER_RECLAIM_AFTER_S` back to `discovered`.
-   - **Re-dispatches Stuck Rows:** Gathers stuck `discovered` items, checks Celery `q.ingest` queue depth via `celery_queue_depths()`, and re-dispatches up to batch limits if the queue has capacity.
-   - **Lookback FOS LIST Diff:** Runs `discover_rum_prefix` for a 4-hour lookback window to catch any uncataloged files.
-   - **Counts Dead Letters:** Queries PostgreSQL `ingest_ledger` for `status IN ('quarantined', 'dead_letter')` matching `raw/rum/%`.
-4. **Warning & Status Evaluation:**
-   - If broker probe failed or if dead-letter/quarantined RUM rows > 0: records status `"warning"` with warning details in `summary` and `error_message`.
-   - If clean: records status `"success"` with reclaimed, redispatched, and discovered metrics.
-   - A warning here reports recovery pressure or accumulated poison work. It does not downgrade a conversion worker's data-plane `"error"` outcome when record processing, quarantine capture, or source deletion fails.
-5. **Finalization:**
-   - Guaranteed `finally:` ends progress and calls `finalize_cron_run_if_running`.
+   - Enters `cron_run(service_id, "ledger_rum_sweep", ...)` and emits an initial status event.
+3. **Ledger Recovery & Bounded LIST:**
+   - Calls `PostgresControlPlane.expired_claims(...)` against `high_scale_source_objects` with `domain="rum_vitals"`.
+   - Calls `S3SourceObjectLister` with `cursor=None` and the default 500-object page size on `raw/rum/`. The legacy `lookback_hours` argument is ignored; this sweep does not enforce a four-hour window or persist a LIST cursor.
+   - Reads `operational_snapshot` and counts RUM-domain rows in `source_missing` state.
+4. **Warning & Status Evaluation (`cron_run(..., finalize_running_backstop=True)`):**
+   - If failed / missing-source RUM items exist: records status `"warning"` with summary details; otherwise records `"success"`.
+   - Guaranteed cleanup finalizes active progress and run status via `cron_run`.
 
 ---
 
 ## 6. Telemetry, Timing & Query Audit Contract
-- **100% Query & API Call Capture:**
-  - **PostgreSQL DML:** All ledger updates must be timed and instrumented.
-  - **Queue Probes:** Valkey queue depth checks must be tracked.
-  - **FOS Calls:** S3 LIST diff calls must be logged in PostgreSQL's `usage_log` table.
-- **Timing & Resource Budgets:**
-  - Sweep execution: < 15 seconds.
-  - PostgreSQL transaction duration: < 100ms.
+- **Instrumentation to verify:**
+  - **PostgreSQL DML:** All ledger updates are timed and instrumented.
+  - **FOS Calls:** S3 LIST diff calls are logged in PostgreSQL's `usage_log` table.
+- **Verification targets:**
+  - Measure sweep and transaction latency in the target deployment; no fixed runtime is enforced by this function.
 - **Audit Checklist:**
-  - Confirm lookback LIST does not scan older than 4 hours.
+  - Confirm the sweep requests one page from the start of `raw/rum/`; `lookback_hours` has no effect.
   - Verify that poison-pill RUM beacons transition to `quarantined` without worker crashes.
 
 ---
 
 ## 7. Failure Modes & Recovery Runbooks
 - **Postgres Database Timeout:** Retries on subsequent tick; logs warning.
-- **RUM Quarantine Spike:** If quarantined items accumulate, surfaces as `"warning"` status in `cron_runs` to alert operators.
+- **Missing RUM Sources:** `source_missing` RUM objects surface as `"warning"` status in `cron_runs`.
 
 ---
 
@@ -86,12 +78,10 @@
 ---
 
 ## 9. Verification Checklist
-- 2. Confirm recovery of stale claims, re-dispatching of pending items, and discovery diff with `status='success'`.
-- 3. Confirm Celery broker failure or dead-letter accumulation records `status='warning'` with error details.
-- 4. Confirm the standard-mode guard skips cleanly.
-- 5. Confirm clean progress lifecycle (`start_progress`, `end_progress`) and `finalize_cron_run_if_running`.
-- 6. Confirm manual trigger endpoint `POST /api/admin/rum/ledger/sweep/{service_id}` with re-entrancy 409, standard-mode 400, RUM-disabled 400, and RBAC 403 enforcement.
-- 7. Confirm quarantine inspection with `source_type=rum` filtering and exact item counts across `/api/admin/ledger/quarantine` and `/api/admin/quarantine`.
-- 8. Confirm dynamic scheduler registration, interval override via `cron_ledger_rum_sweep.interval_minutes`, and `enabled: false` clean unregistration.
-- 9. Confirm Celery queue depth safety probe against `q.ingest` before batch redispatch.
-- 10. Confirm duration tracking and telemetry finalization via `finalize_cron_duration`.
+- 1. Confirm recovery of stale claims, re-dispatching of pending items, and discovery diff with `status='success'`.
+- 2. Confirm RUM-domain `source_missing` accumulation records `status='warning'`.
+- 3. Confirm clean progress lifecycle (`start_progress`, `end_progress`) and `finalize_cron_run_if_running`.
+- 4. Confirm manual trigger endpoint `POST /api/admin/rum/ledger/sweep/{service_id}` with re-entrancy 409, RUM-disabled 400, and RBAC 403 enforcement.
+- 5. Confirm quarantine inspection with `source_type=rum` filtering and exact item counts across `/api/admin/ledger/quarantine` and `/api/admin/quarantine`.
+- 6. Confirm dynamic scheduler registration, interval override via `cron_ledger_rum_sweep.interval_minutes`, and `enabled: false` clean unregistration.
+- 7. Confirm duration tracking and telemetry finalization via `finalize_cron_duration`.

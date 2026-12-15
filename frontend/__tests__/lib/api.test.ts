@@ -7,7 +7,7 @@
 import { renderHook, waitFor } from '@testing-library/react'
 import { hashKey, hydrate, QueryClient, useMutation, useQuery, type QueryKey } from '@tanstack/react-query'
 import { createTestQueryClient, makeQueryWrapper, invalidInput, setupNextHeadersMock, withTestHttpServer } from '../helpers/page-smoke'
-import { http, HttpResponse } from 'msw'
+import { http, HttpResponse } from 'msw/http'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 import { server } from '@/__tests__/helpers/msw/handlers'
@@ -17,13 +17,18 @@ import {
   fetchPerformanceServerSide, fetchSecurityServerSide, fetchInsightsServerSide,
   fetchOriginServerSide, fetchTosServerSide, fetchCronRunsServerSide,
   fetchUsageLogServerSide, resolveDefaultSsrRangeKey, resolveInsightsDefault,
+  resolveReportPageParams,
   PERFORMANCE_SSR_DEFAULTS, SECURITY_SSR_DEFAULTS, SECURITY_SSR_SECTIONS,
   ORIGIN_SSR_DEFAULTS, ORIGIN_SSR_SECTIONS,
 } from '@/lib/ssr/upstream'
+import {
+  analyticsReportQueryKey,
+  insightsReportQueryKey,
+} from '@/lib/report-query-key'
 
 const { setHeaders, setCookies } = setupNextHeadersMock({ cookies: 'session=abc123' })
 const inbound = setHeaders
-const PUBLIC_HOST = 'fastly-log-analytics.global.ssl.fastly.net'
+const PUBLIC_HOST = 'analytics.example.com'
 const NOW_ISO = new Date('2026-06-29T12:00:30Z')
 const API_BASE = 'http://127.0.0.1:8000'
 const SVC = 'svc-test'
@@ -55,7 +60,7 @@ vi.mock('@/stores/filterStore', async (importOriginal) => {
 
 import {
   client, extractApiError, customFieldsApi, adminJson, adminJsonResult,
-  queryKeys, throwIfStaleAggregates, isStaleDashboardViewError,
+  queryKeys, seedBootstrapDependentCaches, throwIfStaleAggregates, isStaleDashboardViewError,
   STALE_VIEW_RETRY_OPTIONS, STALE_VIEW_POLL_MS, ssrUpstreamGet,
   type CustomField, type VclLintRequest,
 } from '@/lib/api'
@@ -194,12 +199,6 @@ describe('serviceless service-discovery & global-admin observability exemptions 
       call: () => client.GET('/api/admin/health-snapshot'),
     },
     {
-      label: 'does NOT abort GET /api/admin/metric-history/batch',
-      path: '/api/admin/metric-history/batch',
-      payload: { series: {} },
-      call: () => client.GET('/api/admin/metric-history/batch', { params: { query: { since: '1h' } } }),
-    },
-    {
       label: 'does NOT abort GET /api/admin/bot-sources',
       path: '/api/admin/bot-sources',
       payload: { sources: [], rdns: { total: 0, pending: 0, last_enrichment_at: null } },
@@ -222,13 +221,13 @@ describe('serviceless service-discovery & global-admin observability exemptions 
   it('STILL aborts a service-scoped subpath (/api/services/{id}/…)', async () => {
     let reached = false
     server.use(
-      http.get(`${API_BASE}/api/services/:id/log-field-audit`, () => {
+      http.get(`${API_BASE}/api/services/:id/log-fields`, () => {
         reached = true
         return HttpResponse.json({ ok: true })
       }),
     )
     await expect(
-      client.GET('/api/services/{service_id}/log-field-audit', { params: invalidInput({ path: { service_id: 'svc-123' } }) }),
+      client.GET('/api/services/{service_id}/log-fields', { params: invalidInput({ path: { service_id: 'svc-123' } }) }),
     ).rejects.toMatchObject({ code: 'NO_SERVICE' })
     expect(reached).toBe(false)
   })
@@ -266,7 +265,7 @@ describe('X-User-Active request injection', () => {
 const LINT_BODY: VclLintRequest = { vcl_log_expression: 'req.url', collection_stage: 'edge' }
 const FIELD_BODY: Omit<CustomField, 'created_at' | 'updated_at'> = {
   name: 'new_field', label: 'New field', description: '', vcl_log_expression: 'req.url',
-  collection_stage: 'edge', origin_log_frequency: 'all', duckdb_type: 'VARCHAR',
+  collection_stage: 'edge', origin_log_frequency: 'all', sql_type: 'VARCHAR',
   value_type: 'string', bytes_estimate: 32, nullable: true, enabled: true,
   show_in_dashboard: false, show_in_logs: true, filterable: true,
 }
@@ -356,7 +355,7 @@ describe('customFieldsApi', () => {
 
 describe('adminJson & adminJsonResult', () => {
   it('adminJson returns parsed body on 2xx and throws default or custom status message on non-2xx', async () => {
-    server.use(http.get('*/api/admin/queries/summary', () => HttpResponse.json({ active_total: 2, by_db_type: { duckdb: 2 }, longest_ms: 12 })))
+    server.use(http.get('*/api/admin/queries/summary', () => HttpResponse.json({ active_total: 2, by_db_type: { clickhouse: 2 }, longest_ms: 12 })))
     expect((await adminJson('/api/admin/queries/summary', '/api/admin/queries/summary')).active_total).toBe(2)
 
     server.use(http.get('*/api/admin/queries/summary', () => HttpResponse.json({}, { status: 503 })))
@@ -403,15 +402,28 @@ describe('narrow helpers', () => {
   })
 })
 
+describe('seedBootstrapDependentCaches header keys', () => {
+  it('leaves sync-status and last-sync unseeded when the bootstrap omits them, so the header fetches', () => {
+    const qc = new QueryClient()
+    seedBootstrapDependentCaches(qc, { active_service_id: SVC })
+    expect(qc.getQueryState(queryKeys.syncStatus(SVC))).toBeUndefined()
+    expect(qc.getQueryState(queryKeys.lastSync(SVC))).toBeUndefined()
+
+    const status = { request: { latest_log_at: null, total_rows: 0 }, rum: null }
+    seedBootstrapDependentCaches(qc, { active_service_id: SVC, sync_status: status, last_sync: null })
+    expect(qc.getQueryData(queryKeys.syncStatus(SVC))).toEqual(status)
+    expect(qc.getQueryState(queryKeys.lastSync(SVC))?.status).toBe('success')
+    expect(qc.getQueryData(queryKeys.lastSync(SVC))).toBeNull()
+  })
+})
+
 describe('queryKeys.admin shapes', () => {
   const k = queryKeys.admin
   const cases: [string, readonly unknown[], readonly unknown[]][] = [
     ['shareStatus', k.shareStatus(), ['admin', 'share', 'status']],
     ['shareLive', k.shareLive(), ['admin', 'share', 'live']],
-    ['metricHistoryBatch', k.metricHistoryBatch('1h'), ['admin', 'metric-history-batch', '1h']],
-    ['celeryStatus', k.celeryStatus(), ['admin', 'celery-status']],
-    ['celeryLedger', k.celeryLedger('problem', 's', 0), ['admin', 'celery-ledger', 'problem', 's', 0]],
-    ['celeryLedgerAll', k.celeryLedgerAll(), ['admin', 'celery-ledger']],
+    ['ingestStatus', k.ingestStatus(), ['admin', 'ingest-status']],
+    ['ingestLedger', k.ingestLedger('problem', 's', 0), ['admin', 'ingest-ledger', 'problem', 's', 0]],
     ['healthSnapshot', k.healthSnapshot(), ['admin', 'health-snapshot']],
     ['metadataStorage', k.metadataStorage(), ['admin', 'metadata-storage']],
     ['debugSettings', k.debugSettings(), ['admin', 'debug-settings']],
@@ -420,7 +432,6 @@ describe('queryKeys.admin shapes', () => {
     ['overviewQueriesSummary', k.overviewQueriesSummary(), ['admin', 'overview', 'queries-summary']],
     ['overviewLogAccounting', k.overviewLogAccounting('s'), ['admin', 'overview', 'log-accounting', 's']],
     ['overviewSlowQueriesCount', k.overviewSlowQueriesCount('s'), ['admin', 'overview', 'slow-queries-count', 's']],
-    ['overviewCeleryStatus', k.overviewCeleryStatus(), ['admin', 'overview', 'celery-status']],
     ['queryMonitorConfig', k.queryMonitorConfig(), ['admin', 'query-monitor', 'config']],
     ['queryMonitorSnapshot', k.queryMonitorSnapshot(true), ['admin', 'query-monitor', 'snapshot', true]],
     ['queryMonitorSnapshotAll', k.queryMonitorSnapshotAll(), ['admin', 'query-monitor', 'snapshot']],
@@ -442,8 +453,6 @@ describe('queryKeys.admin shapes', () => {
     ['schemaAll', k.schemaAll(), ['admin', 'schema']],
     ['storage', k.storage('s'), ['admin', 'storage', 's']],
     ['storageAll', k.storageAll(), ['admin', 'storage']],
-    ['storageCalendar', k.storageCalendar('s'), ['admin', 'storage', 'calendar', 's']],
-    ['storageInfo', k.storageInfo('s'), ['admin', 'storage-info', 's']],
     ['storageTree', k.storageTree('s'), ['admin', 'storage-tree', 's']],
     ['rawTree', k.rawTree('s'), ['admin', 'raw-tree', 's']],
     ['fileTree storage', k.fileTree('storage', 's', 'p/'), ['admin', 'storage-tree', 's', 'p/']],
@@ -460,7 +469,7 @@ describe('queryKeys.admin shapes', () => {
     const qc = createTestQueryClient()
     qc.setQueryData(k.cronLogs('s', 'all', 'all'), 1)
     qc.setQueryData(k.cronLogs('other', 'all', 'all'), 2)
-    qc.setQueryData(k.storageCalendar('s'), 3)
+    qc.setQueryData(k.storage('s'), 3)
     qc.setQueryData(k.queryMonitorSnapshot(false), 4)
 
     qc.invalidateQueries({ queryKey: k.cronLogsFor('s') })
@@ -468,7 +477,7 @@ describe('queryKeys.admin shapes', () => {
     expect(qc.getQueryState(k.cronLogs('other', 'all', 'all'))?.isInvalidated).toBe(false)
 
     qc.invalidateQueries({ queryKey: k.storageAll() })
-    expect(qc.getQueryState(k.storageCalendar('s'))?.isInvalidated).toBe(true)
+    expect(qc.getQueryState(k.storage('s'))?.isInvalidated).toBe(true)
 
     qc.invalidateQueries({ queryKey: k.queryMonitorSnapshotAll() })
     expect(qc.getQueryState(k.queryMonitorSnapshot(false))?.isInvalidated).toBe(true)
@@ -478,13 +487,11 @@ describe('queryKeys.admin shapes', () => {
     const qc = createTestQueryClient()
     qc.setQueryData(k.overviewQueriesSummary(), 1)
     qc.setQueryData(k.overviewLogAccounting('s'), 2)
-    qc.setQueryData(k.overviewCeleryStatus(), 3)
     qc.setQueryData(k.healthSnapshot(), 4)
 
     qc.invalidateQueries({ queryKey: k.overviewAll() })
     expect(qc.getQueryState(k.overviewQueriesSummary())?.isInvalidated).toBe(true)
     expect(qc.getQueryState(k.overviewLogAccounting('s'))?.isInvalidated).toBe(true)
-    expect(qc.getQueryState(k.overviewCeleryStatus())?.isInvalidated).toBe(true)
     expect(qc.getQueryState(k.healthSnapshot())?.isInvalidated).toBe(false)
   })
 })
@@ -555,6 +562,11 @@ describe('throwIfStaleAggregates, isStaleDashboardViewError & STALE_VIEW_RETRY_O
     ['non-empty fields', aggregates({ latest_log_at: '2026-06-22T12:00:00.000Z', data: NONEMPTY_FIELDS }), WIDE_WINDOW, false],
     ['non-empty time_series', aggregates({ latest_log_at: '2026-06-22T12:00:00.000Z', time_series: [{ time: '2026-06-22T12:00:00.000Z', value: 5 }] }), WIDE_WINDOW, false],
     ['empty + latest_log_at INSIDE window', aggregates({ earliest_log_at: '2026-06-21T06:00:00.000Z', latest_log_at: '2026-06-22T12:00:00.000Z' }), WIDE_WINDOW, true],
+    ['uncaptured TTFB chart', aggregates({ latest_log_at: '2026-06-22T12:00:00Z', total_rows: 42, metric: 'ttfb_ms', data: {} }), WIDE_WINDOW, false],
+    ['zero requests for TTFB despite visible data', aggregates({ latest_log_at: '2026-06-22T12:00:00Z', total_rows: 0, metric: 'ttfb', data: {} }), WIDE_WINDOW, true],
+    ['empty requests chart', aggregates({ latest_log_at: '2026-06-22T12:00:00Z', metric: 'requests', data: {} }), WIDE_WINDOW, true],
+    ['missing optional series', aggregates({ latest_log_at: '2026-06-22T12:00:00Z', metric: 'req_size', data: {}, time_series: undefined }), WIDE_WINDOW, true],
+    ['empty TTFB with empty breakdowns', aggregates({ latest_log_at: '2026-06-22T12:00:00Z', metric: 'ttfb' }), WIDE_WINDOW, true],
     ['empty + data span BEFORE window', aggregates({ earliest_log_at: '2026-06-18T00:00:00.000Z', latest_log_at: '2026-06-19T00:00:00.000Z' }), { startTime: '2026-06-21T00:00:00.000Z', endTime: '2026-06-22T00:00:00.000Z' }, false],
     ['empty + data span AFTER window', aggregates({ earliest_log_at: '2026-06-22T10:00:00.000Z', latest_log_at: '2026-06-22T12:00:00.000Z' }), { startTime: '2026-06-20T00:00:00.000Z', endTime: '2026-06-21T00:00:00.000Z' }, false],
     ['date-only extents overlapping window', aggregates({ earliest_log_at: '2026-06-22', latest_log_at: '2026-06-22' }), WIDE_WINDOW, true],
@@ -661,6 +673,38 @@ describe('fetchBootstrapServerSide & fetchTosServerSide', () => {
       expect(await fetchTosServerSide()).toBe('unauthenticated')
     }, 401)
   })
+
+  it('never shares an admin SSR bootstrap cache across analyst_session_id identities while sharing across non-analyst cookies', async () => {
+    setCookies('fla.sidebarCollapsed=1')
+    inbound({ host: 'localhost:3001', 'x-service-id': 'svc-cache-identity' })
+    await withTestHttpServer(
+      (req, res) => {
+        const value = String(req.headers.cookie)
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ active_service_id: value }))
+      },
+      async () => {
+        const first = await fetchBootstrapServerSide()
+        expect(first).toMatchObject({ active_service_id: 'fla.sidebarCollapsed=1' })
+
+        setCookies('fla.sidebarCollapsed=0')
+        const shared = await fetchBootstrapServerSide()
+        expect(shared).toMatchObject({ active_service_id: 'fla.sidebarCollapsed=1' })
+
+        setCookies('analyst_session_id=analyst-1', (name) =>
+          name === 'analyst_session_id' ? { value: 'analyst-1' } : undefined,
+        )
+        const analystFirst = await fetchBootstrapServerSide()
+        expect(analystFirst).toMatchObject({ active_service_id: 'analyst_session_id=analyst-1' })
+
+        setCookies('analyst_session_id=analyst-2', (name) =>
+          name === 'analyst_session_id' ? { value: 'analyst-2' } : undefined,
+        )
+        const analystSecond = await fetchBootstrapServerSide()
+        expect(analystSecond).toMatchObject({ active_service_id: 'analyst_session_id=analyst-2' })
+      },
+    )
+  })
 })
 
 describe('Streaming SSR fixture contract', () => {
@@ -673,7 +717,7 @@ describe('Streaming SSR fixture contract', () => {
       host: analyst ? 'logs.example.com' : 'localhost:13004',
       ...(analyst ? { 'x-proxied-by-caddy': '1' } : {}),
     })
-    setCookies('fla_streaming_fixture=test-fixture')
+    setCookies('fla_session=test-session')
     const queryClient = new QueryClient()
     try {
       await withJsonServer(payload, async (srv) => {
@@ -687,7 +731,7 @@ describe('Streaming SSR fixture contract', () => {
         expect(JSON.parse(req.body)).toEqual({
           filters: {}, bucket_seconds: 300, top_n: 30, range_token: '24h', anchor: '2026-10-23T12:00:00Z',
         })
-        expect(req.headers.cookie).toBe('fla_streaming_fixture=test-fixture')
+        expect(req.headers.cookie).toBe('fla_session=test-session')
         expect(req.headers['x-service-id']).toBe('svc-streaming-test')
         expect(req.headers['x-remote-analyst']).toBe(analyst ? '1' : undefined)
 
@@ -722,26 +766,82 @@ describe('resolveDefaultSsrRangeKey & SSR-seed key ↔ client first-paint key by
     expect(a.anchor).toBe('2026-06-29T12:00:00Z')
   })
 
+  it('builds the exact analytics query keys used by SSR seeds and report clients', () => {
+    const { rangeToken, anchor } = resolveDefaultSsrRangeKey(NOW_ISO)
+    expect(analyticsReportQueryKey({
+      namespace: ['performance', 'aggregates'],
+      serviceId: 'svc-1',
+      rangeToken,
+      anchor,
+      filterPayload: {},
+      keyParts: [PERFORMANCE_SSR_DEFAULTS.sortBy],
+    })).toEqual([
+      'performance', 'aggregates', 'svc-1', '24h', anchor, {}, 'p50',
+    ])
+    expect(analyticsReportQueryKey({
+      namespace: ['origin', 'aggregates'],
+      serviceId: 'svc-1',
+      rangeToken,
+      anchor,
+      filterPayload: {},
+      keyParts: [
+        ORIGIN_SSR_DEFAULTS.bucketMinutes,
+        ORIGIN_SSR_DEFAULTS.metric,
+        ORIGIN_SSR_DEFAULTS.percentile,
+        ORIGIN_SSR_SECTIONS,
+      ],
+    })).toEqual([
+      'origin', 'aggregates', 'svc-1', '24h', anchor, {}, 1,
+      'ttfb', 'p95', [...ORIGIN_SSR_SECTIONS],
+    ])
+  })
+
+  it('builds the exact unfiltered insights key used by the SSR seed and client', () => {
+    expect(insightsReportQueryKey({
+      serviceId: 'svc-1',
+      windowHours: '24',
+      baselineHours: '168',
+    })).toEqual(['insights', 'svc-1', '24', '168'])
+  })
+
+  it.each([
+    { metric: 'ttfb' },
+    { percentile: 'p95' },
+    { sort_by: 'p99' },
+    { bucket_seconds: '300' },
+    { top_n: '30' },
+    { window: '24' },
+    { baseline: '168' },
+  ])('does not classify interactive report params as a default view: %o', async (interactive) => {
+    await expect(resolveReportPageParams(Promise.resolve({
+      service: 'svc-1',
+      ...interactive,
+    }))).resolves.toEqual({
+      serviceId: 'svc-1',
+      isDefaultView: false,
+    })
+  })
+
   it.each([
     {
       name: 'Performance',
       buildKeys: (serviceId: string, rangeToken: string, anchor: string) => [
         ['performance', 'aggregates', serviceId, rangeToken, anchor, {}, PERFORMANCE_SSR_DEFAULTS.sortBy],
-        ['performance', 'aggregates', serviceId, rangeToken, anchor, {}, 'p99'],
+        ['performance', 'aggregates', serviceId, rangeToken, anchor, {}, 'p50'],
       ],
     },
     {
       name: 'Security',
       buildKeys: (serviceId: string, rangeToken: string, anchor: string) => [
-        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, SECURITY_SSR_DEFAULTS.bucketSeconds],
-        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, 3600],
+        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, SECURITY_SSR_DEFAULTS.bucketSeconds, false],
+        ['security', 'aggregates', serviceId, rangeToken, anchor, {}, 3600, false],
       ],
     },
     {
       name: 'Origin',
       buildKeys: (serviceId: string, rangeToken: string, anchor: string) => [
         ['origin', 'aggregates', serviceId, rangeToken, anchor, {}, ORIGIN_SSR_DEFAULTS.bucketMinutes, ORIGIN_SSR_DEFAULTS.metric, ORIGIN_SSR_DEFAULTS.percentile, ORIGIN_SSR_SECTIONS],
-        ['origin', 'aggregates', serviceId, rangeToken, anchor, {}, 60, 'ttfb', 'p95', ['summary', 'timeseries', 'slow_urls', 'status_codes', 'path_breakdown', 'pop_latency', 'ip_health']],
+        ['origin', 'aggregates', serviceId, rangeToken, anchor, {}, 1, 'ttfb', 'p95', ['summary', 'timeseries', 'slow_urls', 'status_codes', 'path_breakdown', 'pop_latency', 'ip_health']],
       ],
     },
   ])('$name SSR-seed key === client useServiceQuery key', ({ buildKeys }) => {
@@ -1060,7 +1160,19 @@ describe('ssrUpstreamGet — debug-responses cookie propagation & ECONNRESET ret
     })
   })
 
-  it('disables keep-alive socket reuse (connection: close) and retries once on ECONNRESET', async () => {
+  it.each([
+    { tag: 'camp-p10-s3-pg04-cold', expected: 'camp-p10-s3-pg04-cold' },
+    { tag: 'bad tag;drop', expected: undefined },
+  ])('forwards a valid x-fla-harness tag upstream ($tag)', async ({ tag, expected }) => {
+    setCookies('')
+    inbound({ host: 'localhost:3001', 'x-fla-harness': tag })
+    await withJsonServer({}, async (srv) => {
+      expect(await ssrUpstreamGet({ path: '/api/bootstrap', logPrefix: 'test' })).not.toBeNull()
+      expect(srv.lastRequest?.headers['x-fla-harness']).toBe(expected)
+    })
+  })
+
+  it('uses keep-alive socket reuse (connection: keep-alive) and retries once on ECONNRESET', async () => {
     let attempts = 0
     let secondConnHeader: string | string[] | undefined
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -1080,7 +1192,7 @@ describe('ssrUpstreamGet — debug-responses cookie propagation & ECONNRESET ret
         expect(out?.statusCode).toBe(200)
         expect(out?.body).toBe('{"recovered":true}')
         expect(attempts).toBe(2)
-        expect(secondConnHeader).toBe('close')
+        expect(secondConnHeader).toBe('keep-alive')
         expect(warnSpy).not.toHaveBeenCalled()
       },
     )
@@ -1088,10 +1200,47 @@ describe('ssrUpstreamGet — debug-responses cookie propagation & ECONNRESET ret
 })
 
 describe('Insights page barrel export', () => {
-  it('re-exports InsightsClient directly so client navigation mounts skeletons immediately without blocking on SSR', async () => {
-    const mod = await import('@/app/insights/page')
-    const clientMod = await import('@/app/insights/_sections/InsightsClient')
-    expect(mod.default).toBe(clientMod.default)
-    expect(mod.InsightsClient).toBe(clientMod.InsightsClient)
+  it('seeds SSR data even when start_time/end_time/range are in searchParams, fetches bootstrap once, and skips when filters are set', async () => {
+    const upstream = await import('@/lib/ssr/upstream')
+    const resolveSpy = vi.spyOn(upstream, 'resolvePageServiceId').mockResolvedValue('svc-1')
+    const bootSpy = vi.spyOn(upstream, 'fetchBootstrapServerSide').mockResolvedValue({
+      active_service_id: 'svc-1',
+      log_extents: { earliest_log_at: '2026-11-24T00:00:00Z', _is_cached: false, configured: true },
+    } as Awaited<ReturnType<typeof upstream.fetchBootstrapServerSide>>)
+    const insightsSpy = vi.spyOn(upstream, 'fetchInsightsServerSide').mockResolvedValue({
+      data: { insights: [] },
+      windowHours: '1',
+      baselineHours: '24',
+    })
+    try {
+      const { default: InsightsPage, InsightsPageContent } = await import('@/app/insights/page')
+      expect(InsightsPage({ searchParams: Promise.resolve({}) })).toBeTruthy()
+      await InsightsPageContent({
+        searchParams: Promise.resolve({
+          start_time: '2026-11-25T12:00:00Z',
+          end_time: '2026-11-25T13:00:00Z',
+          range: '1h',
+        }),
+      })
+      expect(insightsSpy).toHaveBeenCalledTimes(1)
+      expect(insightsSpy).toHaveBeenCalledWith('svc-1', expect.anything(), null, null)
+      expect(bootSpy).toHaveBeenCalledTimes(1)
+      expect(resolveSpy).not.toHaveBeenCalled()
+      expect(upstream.INSIGHTS_SSR_TIMEOUT_MS).toBeLessThanOrEqual(1000)
+      expect(upstream.SECURITY_SSR_TIMEOUT_MS).toBeLessThanOrEqual(1000)
+      expect(upstream.ORIGIN_SSR_TIMEOUT_MS).toBeLessThanOrEqual(1000)
+
+      insightsSpy.mockClear()
+      await InsightsPageContent({
+        searchParams: Promise.resolve({
+          filters: JSON.stringify({ status: '500' }),
+        }),
+      })
+      expect(insightsSpy).not.toHaveBeenCalled()
+    } finally {
+      resolveSpy.mockRestore()
+      bootSpy.mockRestore()
+      insightsSpy.mockRestore()
+    }
   })
 })

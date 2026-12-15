@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -20,55 +21,119 @@ from backend.core.catalog import (
     _NUMERIC_FIELD_MAX_LEN,
     FASTLY_LOG_LINE_DELIVER_MAX,
     LOG_FIELD_CATALOG,
+    get_edge_capture_keys,
+    get_edge_http_headers,
+    get_variable_limit_defaults,
+    iter_logged_catalog_entries,
     resolve_enabled_fields,
+)
+from backend.core.catalog import (
+    check_vcl_quotes_and_parens as check_vcl_quotes_and_parens,
+)
+from backend.core.catalog import (
+    validate_vcl_custom_condition as validate_vcl_custom_condition,
+)
+from backend.core.catalog import (
+    validate_vcl_log_expression as validate_vcl_log_expression,
 )
 from backend.core.fastly.client import fastly
 
 logger = structlog.get_logger(__name__)
 
 
+def validate_pii_query_params(rules: object) -> dict[str, str]:
+    if not isinstance(rules, dict):
+        raise VclSafetyError("pii_query_params must be a dict")
+    for name, action in rules.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise VclSafetyError(f"Unsafe query param name in pii_query_params: {name!r}")
+        if not isinstance(action, str) or action not in ("scrub", "hmac"):
+            raise VclSafetyError("pii_query_params actions must be 'scrub' or 'hmac'")
+    return dict(rules)
+
+
 def generate_log_format(log_fields_config: dict) -> str:
     """Build a compact single-line JSON VCL log format string with aggregate-budget clamping (F013)."""
+    pii_rules = validate_pii_query_params(log_fields_config.get("pii_query_params", {}))
     enabled = resolve_enabled_fields(log_fields_config)
     limits = log_fields_config.get("field_limits") or {}
     custom_fields = [cf for cf in log_fields_config.get("custom_fields", []) if cf.get("enabled", True)]
 
+    variable_limits = get_variable_limit_defaults()
+    edge_headers = get_edge_http_headers()
+    capture_keys = get_edge_capture_keys()
     budget = FASTLY_LOG_LINE_DELIVER_MAX - (2 + len(enabled) * 5 + len(custom_fields) * 5)
     for field in LOG_FIELD_CATALOG:
-        if field["id"] in enabled and field["id"] not in ("url", "ua", "referer"):
+        if field["id"] in enabled and field["id"] not in variable_limits:
             budget -= int(field.get("typical_bytes", 0) or 0)
 
     parts = []
-    for field in LOG_FIELD_CATALOG:
-        if field["id"] not in enabled or field["vcl"] is None:
+    for field in iter_logged_catalog_entries():
+        if field["id"] not in enabled:
             continue
         vcl = field["vcl"]
         fid = field["id"]
+        if fid not in variable_limits:
+            parts.append(vcl)
+            continue
+        lim = max(0, min(int(limits.get(fid, variable_limits[fid])), budget))
+        # Presence of a wire key proves capture, even if its actual value was empty.
+        if lim < 6:
+            continue
+        budget -= lim
         if fid == "url":
-            limit = max(0, min(int(limits.get("url", 2000)), budget))
-            budget -= limit
-            vcl = vcl.replace("substr(req.url, 0, 2000)", f"substr(req.url, 0, {limit // 6})")
-        elif fid in ("ua", "referer"):
-            lim = max(0, min(int(limits.get(fid, 1000)), budget))
-            budget -= lim
-            hdr = "User-Agent" if fid == "ua" else "Referer"
+            url_expr = "req.url"
+
+            if pii_rules:
+                scrub_params = [p for p, a in pii_rules.items() if a == "scrub"]
+                if scrub_params:
+                    params_str = " + querystring.filtersep() + ".join(f'"{p}"' for p in scrub_params)
+                    url_expr = f"querystring.filter({url_expr}, {params_str})"
+
+                hmac_params = [p for p, a in pii_rules.items() if a == "hmac"]
+                if hmac_params:
+                    for p in hmac_params:
+                        escaped_p = re.escape(p).replace("\\", "\\\\")
+                        url_expr = f'regsuball({url_expr}, "({escaped_p}=)[^&]+", "\\1REDACTED")'
+
+            vcl = vcl.replace("substr(req.url, 0, 2000)", f"substr({url_expr}, 0, {lim // 6})")
+        elif fid in edge_headers:
+            hdr = edge_headers[fid]
+            cap_key = capture_keys.get(fid, fid)
             vcl = (
-                f'"{fid}":"%{{json.escape(substr(if(req.http.x-fos-edge-data:{fid} != "",'
-                f' req.http.x-fos-edge-data:{fid}, req.http.{hdr}), 0, {lim // 6}))}}V"'
+                f'"{fid}":"%{{json.escape(substr(if(req.http.x-fos-edge-data:{cap_key} != "",'
+                f' req.http.x-fos-edge-data:{cap_key}, req.http.{hdr}), 0, {lim // 6}))}}V"'
             )
+        else:
+            vcl = vcl.replace(f", 0, {variable_limits[fid]})", f", 0, {lim // 6})")
         parts.append(vcl)
 
-    for cf in sorted(custom_fields, key=lambda x: x["name"]):
+    sorted_cfs = sorted(custom_fields, key=lambda x: x["name"])
+    custom_reqs: list[tuple[int, int, str]] = []
+    for idx, cf in enumerate(sorted_cfs):
+        name = cf["name"]
+        value_type = cf.get("value_type", "string")
+        raw_est = cf.get("bytes_estimate")
+        estimate = int(raw_est) if raw_est not in (None, "") else 0
+        default_limit = min(max(estimate * 4, 40), 2000) if estimate else 2000
+        req_limit = int(cf.get("byte_limit") or limits.get(name) or default_limit)
+        if value_type in ("numeric", "boolean"):
+            req_limit = min(req_limit, _NUMERIC_FIELD_MAX_LEN)
+        custom_reqs.append((idx, req_limit, name))
+
+    allocated_limits: dict[int, int] = {}
+    for idx, req_limit, _ in sorted(custom_reqs, key=lambda item: (item[1], item[2], item[0])):
+        cf_limit = max(0, min(req_limit, budget))
+        budget -= cf_limit
+        allocated_limits[idx] = cf_limit
+
+    for idx, cf in enumerate(sorted_cfs):
         name = cf["name"]
         stage = cf.get("collection_stage", "edge")
         value_type = cf.get("value_type", "string")
-        estimate = cf.get("bytes_estimate")
-        default_limit = min(max((estimate or 0) * 4, 40), 2000) if estimate else 2000
-        cf_limit = int(cf.get("byte_limit") or limits.get(name) or default_limit)
-        if value_type in ("numeric", "boolean"):
-            cf_limit = min(cf_limit, _NUMERIC_FIELD_MAX_LEN)
-        cf_limit = max(0, min(cf_limit, budget))
-        budget -= cf_limit
+        cf_limit = allocated_limits[idx]
+        if cf_limit < (1 if value_type in ("numeric", "boolean") else 6):
+            continue
 
         if stage == "deliver":
             raw_expr = cf.get("vcl_log_expression") or f"req.http.x-fos-edge-data:{name}"
@@ -110,12 +175,15 @@ class VclSafetyError(ValueError):
     """
 
 
-_FORBIDDEN_STRICT = re.compile(r'["\\\x00-\x1f\x7f]')
-_FORBIDDEN_ALLOW_BACKSLASH = re.compile(r'["\x00-\x1f\x7f]')
+_FORBIDDEN_STRICT = re.compile(r'["\\\x00-\x1f\x7f-\x9f\u2028\u2029]')
+_FORBIDDEN_ALLOW_BACKSLASH = re.compile(r'["\x00-\x1f\x7f-\x9f\u2028\u2029]')
+_FORBIDDEN_QUOTED_SEQ = re.compile(r"\$\{|%\{|%00|%u0000|%u\{0+\}", re.IGNORECASE)
 
 
 def validate_quoted_literal(value: str, *, allow_backslash: bool = False, field: str = "value") -> str:
     """Validate a value destined for a VCL double-quoted string literal."""
+    if not isinstance(value, str):
+        raise VclSafetyError(f"{field} must be a string, got {type(value).__name__}")
     pattern = _FORBIDDEN_ALLOW_BACKSLASH if allow_backslash else _FORBIDDEN_STRICT
     m = pattern.search(value)
     if m is not None:
@@ -124,6 +192,12 @@ def validate_quoted_literal(value: str, *, allow_backslash: bool = False, field:
             f"{m.start()} ({value[m.start()]!r}); refusing to generate VCL "
             "(values are validated upstream + Fastly /validate-gated, so this "
             "indicates a caller that bypassed those checks)."
+        )
+    seq_m = _FORBIDDEN_QUOTED_SEQ.search(value)
+    if seq_m is not None:
+        raise VclSafetyError(
+            f"{field} contains a sequence unsafe to embed in a VCL/Terraform string literal at offset "
+            f"{seq_m.start()} ({seq_m.group(0)!r}); refusing to generate VCL."
         )
     return value
 
@@ -147,7 +221,6 @@ class LintResult:
 
 
 def _parse_falco_output(returncode: int, out: str, err: str) -> tuple[list[str], list[str], int | None]:
-    """Parse falco ``-v`` output into (errors, warnings, summary_error_count)."""
     out = out.strip()
     err = err.strip()
     combined = "\n".join(filter(None, [out, err]))
@@ -222,7 +295,6 @@ def _run_falco_lint(
     verbose: bool,
     redact_path_to: str | None = None,
 ) -> tuple[int, str, str]:
-    """Write ``vcl_text`` to a tempfile and run ``falco [-v] lint <file>``."""
     argv = [falco_bin]
     if verbose:
         argv.append("-v")
@@ -357,6 +429,15 @@ def validate_url_exclusion_regex(value: str) -> str:
     """Cheap input policing on a user-typed regex before VCL interpolation."""
     if not isinstance(value, str):
         raise RegexValidationError("type", f"regex must be a string, got {type(value).__name__}")
+    for ch in value:
+        cp = ord(ch)
+        if ch in ("\n", "\r", "\u2028", "\u2029") or cp < 32 or 0x7F <= cp <= 0x9F:
+            raise RegexValidationError(
+                "disallowed_char",
+                f"regex contains disallowed character (codepoint U+{cp:04X}): "
+                "double-quotes and control characters are not permitted because they "
+                "would break the surrounding VCL string literal",
+            )
     cleaned = value.strip()
     if not cleaned:
         return ""
@@ -367,26 +448,323 @@ def validate_url_exclusion_regex(value: str) -> str:
         )
     try:
         validate_quoted_literal(cleaned, allow_backslash=True, field="regex")
-    except VclSafetyError:
+    except VclSafetyError as exc:
         m = _FORBIDDEN_ALLOW_BACKSLASH.search(cleaned)
-        ch = m.group(0) if m else "?"
+        if m is not None:
+            ch = m.group(0)
+            raise RegexValidationError(
+                "disallowed_char",
+                f"regex contains disallowed character (codepoint U+{ord(ch):04X}): "
+                "double-quotes and control characters are not permitted because they "
+                "would break the surrounding VCL string literal",
+            ) from exc
         raise RegexValidationError(
             "disallowed_char",
-            f"regex contains disallowed character (codepoint U+{ord(ch):04X}): "
-            "double-quotes and control characters are not permitted because they "
-            "would break the surrounding VCL string literal",
-        )
+            f"regex contains disallowed VCL/template sequence: {exc}",
+        ) from exc
     try:
-        re.compile(cleaned)
+        parsed_regex = re.compile(cleaned)
     except re.error as exc:
         raise RegexValidationError(
             "invalid_regex", f"regex failed to compile: {exc.msg} at position {exc.pos}"
         ) from exc
+    _reject_redos_pattern(parsed_regex.pattern)
     return cleaned
 
 
+def _char_spec_for_category(cat: Any, sre_const: Any) -> frozenset[int] | None:
+    if cat == sre_const.CATEGORY_DIGIT:
+        return frozenset(range(ord("0"), ord("9") + 1))
+    if cat == sre_const.CATEGORY_WORD:
+        return frozenset(
+            {ord("_"), *range(ord("0"), ord("9") + 1), *range(ord("A"), ord("Z") + 1), *range(ord("a"), ord("z") + 1)}
+        )
+    if cat == sre_const.CATEGORY_SPACE:
+        return frozenset({9, 10, 11, 12, 13, 32})
+    return None
+
+
+def _can_match_empty(nodes: Any, sre_const: Any) -> bool:
+    for op, av in nodes:
+        if op in (sre_const.AT, sre_const.ASSERT, sre_const.ASSERT_NOT):
+            continue
+        if op in (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT):
+            min_c, _max_c, sub = av
+            if min_c == 0 or _can_match_empty(sub, sre_const):
+                continue
+            return False
+        if op == sre_const.SUBPATTERN:
+            if _can_match_empty(av[-1], sre_const):
+                continue
+            return False
+        if op == sre_const.ATOMIC_GROUP:
+            if _can_match_empty(av, sre_const):
+                continue
+            return False
+        if op == sre_const.BRANCH:
+            if any(_can_match_empty(b, sre_const) for b in av[1]):
+                continue
+            return False
+        if op == sre_const.GROUPREF_EXISTS:
+            yes_sub = av[1]
+            no_sub = av[2]
+            if _can_match_empty(yes_sub, sre_const) or (no_sub is not None and _can_match_empty(no_sub, sre_const)):
+                continue
+            return False
+        return False
+    return True
+
+
+def _atom_first_chars(op: Any, av: Any, sre_const: Any) -> tuple[frozenset[int] | None, bool]:
+    """Return ``(first_char_ordinals_or_None_for_any, is_zero_width_or_nullable)``."""
+    if op in (sre_const.AT, sre_const.ASSERT, sre_const.ASSERT_NOT):
+        return frozenset(), True
+    if op == sre_const.LITERAL:
+        return frozenset({av}), False
+    if op in (sre_const.ANY, sre_const.NOT_LITERAL, sre_const.GROUPREF):
+        return None, False
+    if op == sre_const.CATEGORY:
+        return _char_spec_for_category(av, sre_const), False
+    if op == sre_const.IN:
+        chars: set[int] = set()
+        for item_op, item_av in av:
+            if item_op == sre_const.NEGATE:
+                return None, False
+            if item_op == sre_const.LITERAL:
+                chars.add(item_av)
+            elif item_op == sre_const.RANGE:
+                lo, hi = item_av
+                if hi - lo > 256:
+                    return None, False
+                chars.update(range(lo, hi + 1))
+            elif item_op == sre_const.CATEGORY:
+                cat_chars = _char_spec_for_category(item_av, sre_const)
+                if cat_chars is None:
+                    return None, False
+                chars.update(cat_chars)
+            else:
+                return None, False
+        return frozenset(chars), False
+    if op in (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT):
+        min_c, _max_c, sub = av
+        sub_chars, sub_nullable = _first_chars_of_seq(sub, sre_const)
+        return sub_chars, (min_c == 0 or sub_nullable)
+    if op == sre_const.SUBPATTERN:
+        return _first_chars_of_seq(av[-1], sre_const)
+    if op == sre_const.ATOMIC_GROUP:
+        return _first_chars_of_seq(av, sre_const)
+    if op == sre_const.BRANCH:
+        union_chars: set[int] = set()
+        nullable = False
+        is_any = False
+        for branch in av[1]:
+            b_chars, b_null = _first_chars_of_seq(branch, sre_const)
+            nullable = nullable or b_null
+            if b_chars is None:
+                is_any = True
+            else:
+                union_chars.update(b_chars)
+        return (None if is_any else frozenset(union_chars)), nullable
+    if op == sre_const.GROUPREF_EXISTS:
+        yes_chars, yes_null = _first_chars_of_seq(av[1], sre_const)
+        if av[2] is None:
+            return yes_chars, True
+        no_chars, no_null = _first_chars_of_seq(av[2], sre_const)
+        if yes_chars is None or no_chars is None:
+            return None, (yes_null or no_null)
+        return (yes_chars | no_chars), (yes_null or no_null)
+    return None, False
+
+
+def _first_chars_of_seq(nodes: Any, sre_const: Any) -> tuple[frozenset[int] | None, bool]:
+    chars: set[int] = set()
+    is_any = False
+    for op, av in nodes:
+        node_chars, node_nullable = _atom_first_chars(op, av, sre_const)
+        if node_chars is None:
+            is_any = True
+        else:
+            chars.update(node_chars)
+        if not node_nullable:
+            return (None if is_any else frozenset(chars)), False
+    return (None if is_any else frozenset(chars)), True
+
+
+def _branches_share_first_char(branches: Any, sre_const: Any) -> bool:
+    seen_any = False
+    seen_chars: set[int] = set()
+    for branch in branches:
+        b_chars, _ = _first_chars_of_seq(branch, sre_const)
+        if b_chars is None:
+            if seen_any or seen_chars:
+                return True
+            seen_any = True
+        else:
+            if seen_any or (seen_chars & b_chars):
+                return True
+            seen_chars.update(b_chars)
+    return False
+
+
+def _chars_overlap(a: frozenset[int] | None, b: frozenset[int] | None) -> bool:
+    if a is None or b is None:
+        return True
+    return bool(a & b)
+
+
+def _has_nested_or_ambiguous_repetition(nodes: Any, in_repeat: bool = False) -> bool:
+    sre_const: Any = importlib.import_module("re._constants")
+
+    node_list = list(nodes)
+    chained_overlapping_unbounded = 0
+    repeat_ops = (sre_const.MAX_REPEAT, sre_const.MIN_REPEAT, sre_const.POSSESSIVE_REPEAT)
+    for idx, (op, av) in enumerate(node_list):
+        if op in repeat_ops:
+            min_c, max_c, sub = av
+            is_unbounded = max_c is sre_const.MAXREPEAT
+            repeats_multiple = is_unbounded or (isinstance(max_c, int) and max_c > 1)
+            if in_repeat and (repeats_multiple or min_c == 0 or _can_match_empty(sub, sre_const)):
+                return True
+            if is_unbounded and idx + 1 < len(node_list):
+                repeat_chars, _ = _first_chars_of_seq(sub, sre_const)
+                tail_chars, _ = _first_chars_of_seq(node_list[idx + 1 :], sre_const)
+                if tail_chars != frozenset() and _chars_overlap(repeat_chars, tail_chars):
+                    chained_overlapping_unbounded += 1
+                    if chained_overlapping_unbounded >= 3:
+                        return True
+            if _has_nested_or_ambiguous_repetition(sub, in_repeat=in_repeat or repeats_multiple):
+                return True
+        elif op == sre_const.SUBPATTERN:
+            if _has_nested_or_ambiguous_repetition(av[-1], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.ATOMIC_GROUP:
+            if _has_nested_or_ambiguous_repetition(av, in_repeat=in_repeat):
+                return True
+        elif op in (sre_const.ASSERT, sre_const.ASSERT_NOT):
+            if _has_nested_or_ambiguous_repetition(av[1], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.GROUPREF_EXISTS:
+            if _has_nested_or_ambiguous_repetition(av[1], in_repeat=in_repeat):
+                return True
+            if av[2] is not None and _has_nested_or_ambiguous_repetition(av[2], in_repeat=in_repeat):
+                return True
+        elif op == sre_const.GROUPREF:
+            if in_repeat:
+                return True
+        elif op == sre_const.BRANCH:
+            branches = av[1]
+            if in_repeat:
+                if any(_can_match_empty(b, sre_const) for b in branches):
+                    return True
+                if _branches_share_first_char(branches, sre_const):
+                    return True
+            if any(_has_nested_or_ambiguous_repetition(b, in_repeat=in_repeat) for b in branches):
+                return True
+    return False
+
+
+def _strip_group_prefix(inner: str) -> str:
+    if not inner.startswith("?"):
+        return inner
+    if inner.startswith(("?<=", "?<!")):
+        return inner[3:]
+    if inner.startswith(("?:", "?=", "?!", "?>")):
+        return inner[2:]
+    if inner.startswith("?P<"):
+        end = inner.find(">")
+        return inner[end + 1 :] if end != -1 else inner
+    return inner
+
+
+def _has_quantifier_multiple(pattern: str, idx: int) -> bool:
+    if idx >= len(pattern):
+        return False
+    ch = pattern[idx]
+    if ch in ("*", "+"):
+        return True
+    if ch == "{":
+        close = pattern.find("}", idx + 1)
+        if close != -1:
+            body = pattern[idx + 1 : close]
+            if "," in body:
+                hi = body.split(",", 1)[1].strip()
+                return hi == "" or (hi.isdigit() and int(hi) > 1)
+            if body.strip().isdigit():
+                return int(body.strip()) > 1
+    return False
+
+
+def _has_unfolded_overlapping_group_branches(pattern: str, sre_const: Any, sre_parse: Any) -> bool:
+    stack: list[list[int]] = []
+    i = 0
+    in_char_class = False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            if i < len(pattern) and pattern[i] == "^":
+                i += 1
+            if i < len(pattern) and pattern[i] == "]":
+                i += 1
+            continue
+        if ch == "(":
+            stack.append([i + 1])
+        elif ch == "|" and stack:
+            stack[-1].append(i)
+        elif ch == ")" and stack:
+            splits = stack.pop()
+            start = splits[0]
+            if len(splits) > 1 and _has_quantifier_multiple(pattern, i + 1):
+                raw_inner = pattern[start:i]
+                stripped = _strip_group_prefix(raw_inner)
+                shift = len(raw_inner) - len(stripped)
+                first_start = start + shift
+                if first_start <= splits[1]:
+                    cut_points = [first_start, *splits[1:], i]
+                    raw_branches = [
+                        pattern[cut_points[k] + (1 if k > 0 else 0) : cut_points[k + 1]]
+                        for k in range(len(cut_points) - 1)
+                    ]
+                    try:
+                        parsed_branches = [sre_parse.parse(b) for b in raw_branches]
+                    except re.error:
+                        parsed_branches = []
+                    if parsed_branches and (
+                        any(_can_match_empty(b, sre_const) for b in parsed_branches)
+                        or _branches_share_first_char(parsed_branches, sre_const)
+                    ):
+                        return True
+        i += 1
+    return False
+
+
+def _reject_redos_pattern(pattern: str) -> None:
+    sre_const: Any = importlib.import_module("re._constants")
+    sre_parse: Any = importlib.import_module("re._parser")
+
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error as exc:
+        raise RegexValidationError("invalid_regex", f"regex failed to parse: {exc.msg} at position {exc.pos}") from exc
+    if _has_nested_or_ambiguous_repetition(parsed) or _has_unfolded_overlapping_group_branches(
+        pattern, sre_const, sre_parse
+    ):
+        raise RegexValidationError(
+            "redos",
+            "regex contains nested repetition quantifiers that risk catastrophic backtracking",
+        )
+
+
 def _falco_binary() -> str | None:
-    """Return the falco binary path, or None if unavailable."""
     return shutil.which("falco")
 
 
@@ -459,7 +837,6 @@ _DESTRUCTIVE_SCOPE = "global"
 
 
 def _parse_scopes(raw: Any) -> list[str]:
-    """Normalize the ``scope`` field from /tokens/self into a list of scopes."""
     if raw is None:
         return []
     if isinstance(raw, list):
@@ -546,3 +923,15 @@ def validate_destructive_token(token: str, *, service_id: str) -> dict[str, Any]
         service_id,
     )
     return token_data
+
+
+def generate_traceparent_vcl() -> dict[str, str]:
+    """Generate W3C traceparent logic for High-Scale."""
+    return {
+        "recv": """  # W3C traceparent
+  if (req.http.traceparent !~ "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$" || req.http.traceparent ~ "^00-0{32}-" || req.http.traceparent ~ "-0{16}-") {
+    set req.http.traceparent = "00-" + randomstr(32, "0123456789abcdef") + "-" + randomstr(16, "0123456789abcdef") + "-01";
+  }""",
+        "miss": """  # Propagate W3C traceparent\n  set bereq.http.traceparent = req.http.traceparent;""",
+        "pass": """  # Propagate W3C traceparent\n  set bereq.http.traceparent = req.http.traceparent;""",
+    }

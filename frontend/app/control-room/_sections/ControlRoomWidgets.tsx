@@ -1,9 +1,9 @@
 'use client'
 
-import React, { useState, useMemo } from 'react'
+import React, { useState, useMemo, useEffect } from 'react'
 import { ArrowRight, AlertTriangle, HelpCircle } from 'lucide-react'
 import Link from 'next/link'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import type { components } from '@/types/api'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -13,7 +13,9 @@ import { HelpDialog } from '@/components/ui/confirm-dialog'
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { useNowMs } from '@/hooks/useSSE'
 import { useMounted } from '@/hooks/useBootstrap'
-import { adminJson } from '@/lib/api'
+import { keepPreviousWithinService } from '@/hooks/useDashboardCards'
+import { adminJson, queryKeys } from '@/lib/api'
+import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
 import { formatCount, formatDate, buildServiceHref, cn } from '@/lib/utils'
 import {
@@ -49,19 +51,19 @@ export {
 
 interface RealtimeMetricCardProps {
   title: string
-  value: number
+  value: number | null | undefined
   suffix?: string
-  rates?: Array<{ label: string; value: number }>
+  rates?: Array<{ label: string; value: number | null | undefined }>
   thresholds?: { warn: number; critical: number; direction: 'above' | 'below' }
   dimmed?: boolean
   helpText?: string
 }
 
 function getThresholdLevel(
-  value: number,
+  value: number | null | undefined,
   thresholds: RealtimeMetricCardProps['thresholds'],
 ): 'ok' | 'warn' | 'critical' {
-  if (!thresholds) return 'ok'
+  if (!thresholds || value == null || !Number.isFinite(value)) return 'ok'
   return thresholds.direction === 'above'
     ? value > thresholds.critical
       ? 'critical'
@@ -75,7 +77,8 @@ function getThresholdLevel(
         : 'ok'
 }
 
-function formatRate(value: number, suffix?: string): string {
+function formatRate(value: number | null | undefined, suffix?: string): string {
+  if (value == null || !Number.isFinite(value)) return '—'
   if (suffix?.includes('%')) return `${value.toFixed(1)}%`
   if (suffix?.includes('Mbps')) return `${value.toFixed(1)}`
   return value >= 1000 ? `${(value / 1000).toFixed(1)}k` : value < 10 ? value.toFixed(1) : Math.round(value).toString()
@@ -138,6 +141,7 @@ export function RealtimeMetricCard({
   dimmed,
   helpText,
 }: RealtimeMetricCardProps) {
+  const hasValue = value != null && Number.isFinite(value)
   return (
     <RealtimeCardShell
       title={title}
@@ -151,8 +155,8 @@ export function RealtimeMetricCard({
     >
       <div className="flex items-baseline min-h-[36px] whitespace-nowrap">
         <span className="text-3xl font-bold tabular-nums">
-          {value}
-          {suffix && <span className="text-lg font-normal text-muted-foreground ml-1">{suffix.trim()}</span>}
+          {hasValue ? value : '—'}
+          {hasValue && suffix && <span className="text-lg font-normal text-muted-foreground ml-1">{suffix.trim()}</span>}
         </span>
       </div>
       {rates && (
@@ -307,19 +311,25 @@ export function FreshnessBadge({ lastTickTime, timezone }: { lastTickTime: Date 
 
 export function RtDownBanner() {
   return (
-    <Alert variant="destructive" className="mb-4">
+    <Alert
+      variant="default"
+      className="mb-4 border-amber-500/50 text-amber-700 dark:text-amber-400 [&>svg]:text-amber-500"
+    >
       <AlertTriangle className="h-4 w-4" />
       <AlertDescription>Fastly RT unavailable — showing last-known-good values.</AlertDescription>
     </Alert>
   )
 }
 
-type CorrelatorResult = components['schemas']['CorrelateResponse']
+type CorrelatorResult = components['schemas']['CorrelateResponse'] & {
+  pii_restricted?: boolean
+  budget_exceeded?: boolean
+}
 
 export function CorrelatorLeaderboard({
   dimension,
   serviceId,
-  refreshInterval = 30_000,
+  refreshInterval = IS_CLOUD_MODE ? 60_000 : 30_000,
   limit = 10,
 }: {
   dimension: string
@@ -327,8 +337,9 @@ export function CorrelatorLeaderboard({
   refreshInterval?: number
   limit?: number
 }) {
-  const { data, isFetching: loading } = useQuery<CorrelatorResult | null>({
-    queryKey: ['control-room', 'correlate', serviceId, dimension, limit],
+  const correlateQueryKey = queryKeys.controlRoomCorrelate(serviceId, dimension, limit)
+  const { data, isFetching: loading, refetch } = useQuery<CorrelatorResult | null>({
+    queryKey: correlateQueryKey,
     queryFn: ({ signal }) =>
       adminJson<'/api/services/{service_id}/control-room/correlate', CorrelatorResult, 'post'>(
         '/api/services/{service_id}/control-room/correlate',
@@ -341,11 +352,26 @@ export function CorrelatorLeaderboard({
         },
       ),
     enabled: !!serviceId,
-    placeholderData: keepPreviousData,
+    placeholderData: keepPreviousWithinService(correlateQueryKey, 2),
     refetchInterval: refreshInterval,
     refetchIntervalInBackground: false,
     retry: false,
   })
+  useEffect(() => {
+    if (!IS_CLOUD_MODE || !serviceId) return
+    let cancelled = false
+    let unsubscribe: (() => void) | undefined
+    void import('@/lib/cloud-engine/dashboard/client').then(({ subscribeCatalogCommit }) => {
+      if (cancelled) return
+      unsubscribe = subscribeCatalogCommit(() => {
+        void refetch()
+      })
+    })
+    return () => {
+      cancelled = true
+      unsubscribe?.()
+    }
+  }, [serviceId, refetch])
   const maxCount = data?.top?.[0]?.count ?? 1
   return (
     <div className="space-y-3">
@@ -377,7 +403,20 @@ export function CorrelatorLeaderboard({
             </div>
           </div>
         ))}
-        {data?.top?.length === 0 && <div className="text-sm text-muted-foreground py-8 text-center">No data in window</div>}
+        {data?.top?.length === 0 && (
+          data?.budget_exceeded ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-6 text-center text-xs text-amber-700 dark:text-amber-300"
+            >
+              Scan budget exceeded (16 MiB / 256 files); unable to correlate values in this window.
+            </div>
+          ) : (
+            <div className="text-sm text-muted-foreground py-8 text-center">
+              {data?.pii_restricted ? 'Unavailable for PII-restricted role' : 'No data in window'}
+            </div>
+          )
+        )}
       </div>
     </div>
   )
@@ -412,12 +451,23 @@ export function MetricCardGrid({
     <div className={GRID_COL_CLASSES[cols]}>
       {prefix}
       {cards.map((item) => {
-        const rawVal = item.value ?? (data && item.rateFn ? item.rateFn(data) : 0)
+        const rawVal =
+          'value' in item && item.value !== undefined
+            ? item.value
+            : data && item.rateFn
+              ? item.rateFn(data)
+              : null
+        const displayVal =
+          rawVal != null && Number.isFinite(rawVal)
+            ? item.decimals !== undefined
+              ? Number(rawVal.toFixed(item.decimals))
+              : rawVal
+            : null
         return (
           <RealtimeMetricCard
             key={item.title}
             title={item.title}
-            value={item.decimals !== undefined ? Number(rawVal.toFixed(item.decimals)) : rawVal}
+            value={displayVal}
             suffix={item.suffix}
             rates={item.rates ?? (item.rateFn && rollingAvg ? makeRates(rollingAvg, item.rateFn) : undefined)}
             thresholds={

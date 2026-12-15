@@ -1,7 +1,8 @@
 'use client'
 
 import React, { useMemo } from 'react'
-import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table'
+import { flexRender, useTable } from '@tanstack/react-table'
+import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
 import { Database, DollarSign, HardDrive, Zap } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { StatCard } from '@/components/ui/confirm-dialog'
@@ -19,12 +20,40 @@ import {
   formatAbbreviatedCount,
   formatBytes,
   formatCount,
+  formatDuration,
   formatUSD,
 } from '@/lib/utils'
+import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
+import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
+import { highScaleIncurredLines, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
 import type { operations } from '@/types/api.generated'
+import {
+  ClassAOpsHelp,
+  ClassBOpsHelp,
+  EstimatedIncurredCostHelp,
+  StorageImpactHelp,
+} from './UsageHelp'
+
+const formatVcpu = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : formatDuration(ms / 1000))
 
 export type StorageUsageData =
-  operations['usage_current_storage_api_usage_current_storage_get']['responses'][200]['content']['application/json']
+  operations['usage_current_storage_api_usage_current_storage_get']['responses'][200]['content']['application/json'] & {
+    storage_billing_complete?: boolean
+    storage_billing_provenance?: string[]
+    live_billed_gb_hours?: number
+    deleted_billed_gb_hours?: number
+    minimum_billed_gb_hours?: number
+    /** Cloud: every product the install uses, priced at the service's configured rates (`incurredCost`). */
+    incurred?: { total: number; lines: IncurredCostLine[] }
+  }
+
+export type { IncurredCostLine }
+
+const INCURRED_SOURCE_LABEL: Record<IncurredCostLine['source'], string> = {
+  fastly: 'Fastly stats',
+  logged: 'Measured · this install',
+  none: 'Unavailable',
+}
 
 export type BreakdownRow = {
   id: string
@@ -33,16 +62,17 @@ export type BreakdownRow = {
   rowClassName?: string
 }
 
-const BREAKDOWN_COLUMNS: ColumnDef<BreakdownRow>[] = [
+const BREAKDOWN_COLUMNS: BasicColumnDef<BreakdownRow>[] = [
   { id: 'label', cell: ({ row }) => row.original.label },
   { id: 'value', cell: ({ row }) => <div className="text-right">{row.original.value}</div> },
 ]
 
+// Cells wrap so long cost details stay inside the card; a nowrap cell made the table a scrollable region.
 export function BreakdownTable({ rows }: { rows: BreakdownRow[] }) {
-  const table = useReactTable({
+  const table = useTable({
+    features: basicTableFeatures,
     data: rows,
     columns: BREAKDOWN_COLUMNS,
-    getCoreRowModel: getCoreRowModel(),
   })
   return (
     <Table className="mt-1 text-[11px] font-normal">
@@ -53,7 +83,7 @@ export function BreakdownTable({ rows }: { rows: BreakdownRow[] }) {
             className={cn('border-0 hover:bg-transparent', row.original.rowClassName)}
           >
             {row.getVisibleCells().map((cell) => (
-              <TableCell key={cell.id} className="p-0 py-0.5 align-top">
+              <TableCell key={cell.id} className="p-0 py-0.5 align-top whitespace-normal break-words">
                 {flexRender(cell.column.columnDef.cell, cell.getContext())}
               </TableCell>
             ))}
@@ -69,105 +99,202 @@ export function UsageStatCards({
   loadingStorage,
   errorStorage,
   loadingOps,
+  errorOps,
   loadingBw,
+  errorBw,
   isFetchingAny,
   isLoadingInitial,
   totalClassA,
   totalClassB,
   totalBwGB,
+  totalCdnRequests = 0,
+  coveredDays = 1,
+  bandwidthComplete = false,
   rateA,
   rateB,
   rateBPer10k,
   rateEgress,
+  rateCdnRequests = 0.01,
   rateStorage,
   activeServiceId,
   onNavigateToAdmin,
+  compute,
+  errorCompute,
+  localStorageGbHours,
+  storageBillingComplete,
+  storageBillingProvenance,
+  operationsSource,
+  operationsComplete,
+  highScale = false,
+  scorerRates,
 }: {
   storage: StorageUsageData | undefined
   loadingStorage: boolean
   errorStorage: Error | null | undefined | boolean
   loadingOps: boolean
+  errorOps: Error | null | undefined | boolean
   loadingBw: boolean
+  errorBw: Error | null | undefined | boolean
   isFetchingAny: boolean
   isLoadingInitial: boolean
-  totalClassA: number
-  totalClassB: number
-  totalBwGB: number
+  totalClassA: number | null | undefined
+  totalClassB: number | null | undefined
+  totalBwGB: number | null | undefined
+  totalCdnRequests?: number | null
+  coveredDays?: number
+  bandwidthComplete?: boolean
   rateA: number
   rateB: number
   rateBPer10k: number
   rateEgress: number
+  rateCdnRequests?: number
   rateStorage: number
   activeServiceId: string | null
   onNavigateToAdmin: (href: string) => void
+  /** Platform Metrics Compute summary for the range when Compute is applicable. */
+  compute?: ComputeUsageResponse
+  errorCompute?: unknown
+  localStorageGbHours?: number | null
+  storageBillingComplete?: boolean
+  storageBillingProvenance?: string[]
+  operationsSource?: string
+  operationsComplete?: boolean
+  /** High-Scale: price storage, operations, egress and the session scorer in Cloud's line format. */
+  highScale?: boolean
+  /** High-Scale session-scorer Compute and KV rates from the usage settings. */
+  scorerRates?: ScorerRates
 }) {
-  const roughCostA = (totalClassA / 1000) * rateA
-  const roughCostB = (totalClassB / 1000) * rateB
-  const roughStorage = ((storage?.total_billed_gb_hours ?? 0) / 720) * rateStorage
-  const roughBandwidth = totalBwGB * rateEgress
-  const roughTotal = roughCostA + roughCostB + roughStorage + roughBandwidth
+  const deletedBytesComplete = storage?.deleted_bytes_complete
+  const deletedBytesProvenance = storage?.deleted_bytes_provenance
+  const resolvedLocalGbHours = localStorageGbHours ?? storage?.total_billed_gb_hours ?? null
+  const storageIncomplete = (storageBillingComplete ?? storage?.storage_billing_complete) === false
+  const storageProvenance = storageBillingProvenance ?? storage?.storage_billing_provenance
+  const opsIncomplete = operationsComplete === false
+  const opsUnavailable = Boolean(errorOps) || opsIncomplete
+  const classAMissing = opsUnavailable || totalClassA == null
+  const classBMissing = opsUnavailable || totalClassB == null
+  const opsMissing = classAMissing || classBMissing
+  const storageMissing = Boolean(errorStorage) || resolvedLocalGbHours == null
+  const bwMissing = Boolean(errorBw) || totalBwGB == null
+  const roughCostA = classAMissing ? 0 : (totalClassA / 1000) * rateA
+  const roughCostB = classBMissing ? 0 : (totalClassB / 1000) * rateB
+  const roughStorage = storageMissing ? 0 : (resolvedLocalGbHours / 720) * rateStorage
+  const roughBandwidth = bwMissing ? 0 : totalBwGB * rateEgress
+  const highScaleLines = useMemo(
+    () =>
+      highScale && !storage?.incurred
+        ? highScaleIncurredLines({
+            billedGbHours: errorStorage ? null : resolvedLocalGbHours,
+            classA: totalClassA ?? null,
+            classB: totalClassB ?? null,
+            operationsSource,
+            egressGb: errorBw || !bandwidthComplete ? null : (totalBwGB ?? null),
+            cdnRequests: errorBw || !bandwidthComplete ? null : (totalCdnRequests ?? null),
+            coveredDays,
+            compute: compute ?? (errorCompute ? { source: 'unavailable', scope: 'scorer', reason: 'request_failed' } : undefined),
+            rates: {
+              ...scorerRates,
+              class_a_rate_per_1k: rateA,
+              class_b_rate_per_10k: rateBPer10k,
+              cdn_egress_rate_per_gb: rateEgress,
+              cdn_request_rate_per_10k: rateCdnRequests,
+              storage_rate_per_gb_month: rateStorage,
+            },
+          })
+        : null,
+    [highScale, storage?.incurred, errorStorage, resolvedLocalGbHours, totalClassA, totalClassB, operationsSource, errorBw, bandwidthComplete, totalBwGB, totalCdnRequests, coveredDays, compute, errorCompute, scorerRates, rateA, rateBPer10k, rateEgress, rateCdnRequests, rateStorage],
+  )
+  // Cloud prices every product (storage, operations, delivery, Compute, KV, secrets) in one table and
+  // High-Scale its own Fastly charges in the same format; operations still follow this card's own availability.
+  const pricedLines =
+    ((errorStorage ? null : storage?.incurred?.lines) ?? highScaleLines)?.map((line) =>
+      line.id === 'ops' && opsMissing ? { ...line, usd: null } : line,
+    ) ?? null
+  const hasAnyCost = pricedLines
+    ? pricedLines.some((line) => line.usd != null)
+    : !storageMissing || !opsMissing || !bwMissing
+  const roughTotal = pricedLines
+    ? pricedLines.reduce((sum, line) => sum + (line.usd ?? 0), 0)
+    : roughCostA + roughCostB + roughStorage + roughBandwidth
+  const excludedCosts = pricedLines
+    ? pricedLines.filter((line) => line.usd == null).map((line) => line.label)
+    : [
+        storageMissing ? 'storage' : null,
+        opsMissing ? 'operations' : null,
+        bwMissing ? 'CDN egress' : null,
+      ].filter((cost): cost is string => Boolean(cost))
+  const hasPartialCost = excludedCosts.length > 0
   const fmtUSD = (n: number) => formatUSD(n, { subDollarDigits: 2 })
 
-  const storageBreakdownRows = useMemo<BreakdownRow[]>(
-    () => [
+  const loggedRequests = (storage as Record<string, unknown> | undefined)?.compute_requests as number | null | undefined
+  const computeRow = useMemo(
+    () =>
+      compute?.source === 'fastly'
+        ? { source: 'fastly' as const, requests: compute.requests, vcpuMs: compute.vcpu_ms as number | null, billedMs: compute.billed_ms }
+        : loggedRequests != null && loggedRequests > 0
+          ? {
+              source: 'logged' as const,
+              requests: loggedRequests,
+              vcpuMs: ((storage as Record<string, unknown>)?.compute_vcpu_ms as number | null | undefined) ?? null,
+              billedMs: null,
+            }
+          : null,
+    [compute, loggedRequests, storage],
+  )
+  const storageBreakdownRows = useMemo<BreakdownRow[]>(() => {
+    const rawDeleted = storage?.raw_logs_deleted ?? true
+    const sub = (
+      id: string,
+      label: string,
+      value: number | null | undefined,
+      extra?: React.ReactNode,
+      className?: string,
+    ) =>
+      value != null && value > 0
+        ? [{
+            id,
+            rowClassName: className,
+            label: <span>{`↳ ${label}:`}</span>,
+            value: <strong>{formatBytes(value)}{extra}</strong>,
+          }]
+        : []
+    const rawRows = (suffix: string, className?: string) => [
+      ...sub(`raw-request${suffix}`, `Raw request logs${suffix ? ' (kept)' : ''}`, storage?.regular_log_bytes, undefined, className),
+      ...sub(`raw-rum${suffix}`, `Raw RUM logs${suffix ? ' (kept)' : ''}`, storage?.rum_bytes, undefined, className),
+    ]
+    const keptRaw = rawDeleted ? 0 : (storage?.regular_log_bytes ?? 0) + (storage?.rum_bytes ?? 0)
+    const other =
+      storage?.live_bytes != null
+        ? storage.live_bytes -
+          (storage.processed_request_bytes ?? 0) -
+          (storage.processed_rum_bytes ?? 0) -
+          (storage.quarantine_bytes ?? 0) -
+          keptRaw
+        : null
+    const objects = storage?.processed_objects ?? null
+    const deletedTint = 'text-amber-700/80 dark:text-amber-500/80'
+    return [
       {
         id: 'live',
         label: <span>Live Storage:</span>,
-        value: <strong className="text-foreground">{formatBytes(storage?.live_bytes ?? 0)}</strong>,
+        value: (
+          <strong className="text-foreground">
+            {storage?.live_bytes != null ? formatBytes(storage.live_bytes) : '—'}
+          </strong>
+        ),
       },
-      ...((storage?.rum_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'rum',
-              rowClassName: 'text-blue-700 dark:text-blue-400',
-              label: <span>RUM Logs:</span>,
-              value: <strong>{formatBytes(storage?.rum_bytes ?? 0)}</strong>,
-            },
-          ]
-        : []),
-      ...((storage?.regular_log_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'regular',
-              label: <span>Request Logs:</span>,
-              value: (
-                <strong className="text-foreground">
-                  {formatBytes(storage?.regular_log_bytes ?? 0)}
-                </strong>
-              ),
-            },
-          ]
-        : []),
-      ...((storage?.archive_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'archive',
-              rowClassName: 'text-blue-700 dark:text-blue-400',
-              label: <span>High-Scale Archive:</span>,
-              value: (
-                <strong>
-                  {formatBytes(storage?.archive_bytes ?? 0)}{' '}
-                  <span className="font-normal text-muted-foreground">
-                    ({formatCount(storage?.archive_objects ?? 0)} objects)
-                  </span>
-                </strong>
-              ),
-            },
-          ]
-        : []),
-      ...((storage?.quarantine_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'quarantine',
-              label: <span>Quarantine:</span>,
-              value: (
-                <strong className="text-foreground">
-                  {formatBytes(storage?.quarantine_bytes ?? 0)}
-                </strong>
-              ),
-            },
-          ]
-        : []),
+      ...sub(
+        'processed-request',
+        'Request data',
+        storage?.processed_request_bytes,
+        objects != null && objects > 0 ? (
+          <span className="font-normal text-muted-foreground"> ({formatCount(objects)} objects)</span>
+        ) : undefined,
+      ),
+      ...sub('processed-rum', 'RUM data', storage?.processed_rum_bytes, undefined, 'text-blue-700 dark:text-blue-400'),
+      ...(rawDeleted ? [] : rawRows(' (kept)')),
+      ...sub('quarantine', 'Quarantine', storage?.quarantine_bytes),
+      ...sub('other', 'Other', other),
       {
         id: 'deleted',
         rowClassName: 'text-amber-700 dark:text-amber-500',
@@ -180,52 +307,51 @@ export function UsageStatCards({
                 </span>
               </TooltipTrigger>
               <TooltipContent side="top" className="max-w-[280px] text-xs">
-                Objects deleted early (raw logs after ingest), data files the cloud copy or
-                compaction removed from Fastly Object Storage, and High-Scale archive artifacts the
-                worker expired in the last 30 days (past the service&apos;s retention). Fastly
-                Object Storage bills every object for a minimum of 30 days.
+                Objects deleted early: raw logs after ingest, data files compaction (or High-Scale&apos;s cloud
+                copy) replaced, and data the retention job expired in the last 30 days. Fastly Object Storage
+                bills every object for a minimum of 30 days.
               </TooltipContent>
             </Tooltip>
           </TooltipProvider>
         ),
-        value: <strong>{formatBytes(storage?.deleted_bytes ?? 0)}</strong>,
+        value:
+          deletedBytesComplete === false ? (
+            <strong title={`Provenance: ${deletedBytesProvenance}`}>Incomplete</strong>
+          ) : storage?.deleted_bytes != null ? (
+            <strong>{formatBytes(storage.deleted_bytes)}</strong>
+          ) : (
+            <strong>—</strong>
+          ),
       },
-      ...((storage?.cloud_copy_deleted_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'deleted-cloud-copy',
-              rowClassName: 'text-amber-700/80 dark:text-amber-500/80',
-              label: <span>↳ Cloud copy &amp; compaction:</span>,
-              value: <strong>{formatBytes(storage?.cloud_copy_deleted_bytes ?? 0)}</strong>,
-            },
-          ]
-        : []),
-      ...((storage?.archive_expired_bytes ?? 0) > 0
-        ? [
-            {
-              id: 'deleted-archive',
-              rowClassName: 'text-amber-700/80 dark:text-amber-500/80',
-              label: <span>↳ Expired archive:</span>,
-              value: <strong>{formatBytes(storage?.archive_expired_bytes ?? 0)}</strong>,
-            },
-          ]
-        : []),
-    ],
-    [
-      storage?.live_bytes,
-      storage?.rum_bytes,
-      storage?.regular_log_bytes,
-      storage?.quarantine_bytes,
-      storage?.deleted_bytes,
-      storage?.cloud_copy_deleted_bytes,
-      storage?.archive_expired_bytes,
-      storage?.archive_bytes,
-      storage?.archive_objects,
-    ],
-  )
+      ...(rawDeleted ? rawRows('', deletedTint) : []),
+      ...sub('deleted-compaction', 'Compaction', storage?.cloud_copy_deleted_bytes, undefined, deletedTint),
+      ...sub('deleted-retention', 'Expired by retention', storage?.archive_expired_bytes, undefined, deletedTint),
+    ]
+  }, [storage, deletedBytesComplete, deletedBytesProvenance])
 
   const costBreakdownRows = useMemo<BreakdownRow[]>(
-    () => [
+    () => pricedLines ? pricedLines.map((line) => ({
+      id: line.id,
+      label: <span>{line.label}:</span>,
+      value: (
+        <div className="flex flex-col items-end">
+          {line.usd == null ? (
+            <strong className="text-muted-foreground">n/a</strong>
+          ) : (
+            <strong className="text-foreground">{fmtUSD(line.usd)}</strong>
+          )}
+          {line.usd != null && line.parts?.map((part) => (
+            <span key={part.label} className="text-[10px] text-muted-foreground">
+              {`${part.label} ${fmtUSD(part.usd)}`}
+            </span>
+          ))}
+          <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">{line.detail}</span>
+          <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+            {INCURRED_SOURCE_LABEL[line.source]}
+          </span>
+        </div>
+      ),
+    })) : [
       {
         id: 'storage',
         label: <span>Storage:</span>,
@@ -233,9 +359,14 @@ export function UsageStatCards({
           <div className="flex flex-col items-end">
             {errorStorage ? (
               <strong className="text-destructive">n/a</strong>
+            ) : resolvedLocalGbHours == null ? (
+              <strong className="text-muted-foreground">—</strong>
             ) : (
               <strong className="text-foreground">{fmtUSD(roughStorage)}</strong>
             )}
+            <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+              Measured · this install
+            </span>
             <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
               Rate: ${rateStorage}/GB
             </span>
@@ -247,7 +378,20 @@ export function UsageStatCards({
         label: <span>Operations:</span>,
         value: (
           <div className="flex flex-col items-end">
-            <strong className="text-foreground">{fmtUSD(roughCostA + roughCostB)}</strong>
+            {errorOps ? (
+              <strong className="text-destructive">n/a</strong>
+            ) : opsIncomplete ? (
+              <strong className="text-muted-foreground">Unavailable</strong>
+            ) : opsMissing ? (
+              <strong className="text-muted-foreground">—</strong>
+            ) : (
+              <strong className="text-foreground">{fmtUSD(roughCostA + roughCostB)}</strong>
+            )}
+            {!opsMissing && (
+              <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+                {operationsSource === 'fastly' ? 'Fastly Platform (account-wide)' : 'Measured · this install'}
+              </span>
+            )}
             <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
               A: ${rateA}/1K · B: ${rateBPer10k}/10K
             </span>
@@ -259,42 +403,98 @@ export function UsageStatCards({
         label: <span>CDN Egress:</span>,
         value: (
           <div className="flex flex-col items-end">
-            <strong className="text-foreground">{fmtUSD(roughBandwidth)}</strong>
+            {errorBw ? (
+              <strong className="text-destructive">n/a</strong>
+            ) : totalBwGB == null ? (
+              <strong className="text-muted-foreground">—</strong>
+            ) : (
+              <strong className="text-foreground">{fmtUSD(roughBandwidth)}</strong>
+            )}
             <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
               Rate: ${rateEgress}/GB
             </span>
           </div>
         ),
       },
+      ...(computeRow
+        ? [
+            {
+              id: 'compute',
+              label: <span>Compute &amp; vCPU:</span>,
+              value: (
+                <div className="flex flex-col items-end">
+                  <strong className="text-foreground">
+                    {formatAbbreviatedCount(computeRow.requests)} reqs
+                  </strong>
+                  <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+                    vCPU: {computeRow.vcpuMs != null ? formatVcpu(computeRow.vcpuMs) : '—'}
+                    {computeRow.billedMs != null && <> · billed: {formatVcpu(computeRow.billedMs)}</>}
+                    {' '}· KV: {((storage as Record<string, unknown> | undefined)?.kv_ops as number | null | undefined) != null
+                      ? formatAbbreviatedCount((storage as Record<string, unknown>).kv_ops as number)
+                      : '—'}
+                  </span>
+                  <span
+                    className="text-[9px] uppercase tracking-tighter text-muted-foreground"
+                    data-testid="compute-source"
+                  >
+                    {computeRow.source === 'fastly' ? 'Fastly stats · KV logged' : 'logged'}
+                  </span>
+                </div>
+              ),
+            },
+          ]
+        : []),
     ],
     [
       errorStorage,
+      resolvedLocalGbHours,
       roughStorage,
       rateStorage,
       roughCostA,
       roughCostB,
+      errorOps,
+      opsIncomplete,
+      opsMissing,
+      operationsSource,
       rateA,
       rateBPer10k,
       roughBandwidth,
+      errorBw,
+      totalBwGB,
       rateEgress,
+      storage,
+      computeRow,
+      pricedLines,
     ],
+  )
+
+  const useCloudHeight = Boolean(
+    IS_CLOUD_MODE ||
+    isCloudMode() ||
+    computeRow ||
+    (compute != null && compute.source !== 'not_applicable') ||
+    storage?.incurred?.lines?.length ||
+    highScaleLines?.length,
   )
 
   return (
     <div
       className={cn(
-        'grid grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity duration-100 min-h-[140px] [contain-intrinsic-size:140px] [content-visibility:auto]',
+        'grid grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity duration-100 [content-visibility:auto]',
+        useCloudHeight
+          ? 'min-h-[420px] [contain-intrinsic-size:420px]'
+          : 'min-h-[180px] [contain-intrinsic-size:180px]',
         isFetchingAny && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
       <StatCard
         title="Storage Impact (Period)"
         value={
-          errorStorage ? (
+          errorStorage || resolvedLocalGbHours == null ? (
             <span className="text-muted-foreground">—</span>
           ) : (
             <span className="text-green-600">
-              {(storage?.total_billed_gb_hours ?? 0).toFixed(2)} GB-hrs
+              {resolvedLocalGbHours.toFixed(2)} GB-hrs
             </span>
           )
         }
@@ -309,18 +509,33 @@ export function UsageStatCards({
                 <Skeleton className="h-3 w-full" />
                 <Skeleton className="h-3 w-full" />
               </div>
+            ) : resolvedLocalGbHours == null ? (
+              <span className="text-[11px] text-muted-foreground">Storage measurement unavailable.</span>
             ) : (
-              <BreakdownTable rows={storageBreakdownRows} />
+              <div>
+                <BreakdownTable rows={storageBreakdownRows} />
+                <div className="mt-1 text-[9px] uppercase tracking-tighter text-muted-foreground">
+                  Measured · this install
+                </div>
+              </div>
             )}
           </div>
         }
         icon={HardDrive}
         loading={loadingStorage}
-        tooltip="Estimated minimum billed storage hours for objects created in this period."
+        tooltip="Selected-period billed storage hours for live and deleted-but-still-billed objects owned by this install."
+        helpTitle="About Storage Impact (Period)"
+        helpContent={<StorageImpactHelp />}
       />
       <StatCard
         title="Class A Ops (period)"
-        value={formatAbbreviatedCount(totalClassA)}
+        value={
+          opsUnavailable
+            ? 'Unavailable'
+            : totalClassA != null
+              ? formatAbbreviatedCount(totalClassA)
+              : '—'
+        }
         sub={
           <div className="min-h-[96px] space-y-1">
             <div>Writes, lists, deletes</div>
@@ -341,11 +556,23 @@ export function UsageStatCards({
         }
         icon={Zap}
         loading={loadingOps}
-        tooltip="Writes (log uploads) and lists (checking for new logs). Note: This is an account-wide total."
+        tooltip={
+          operationsSource === 'fastly'
+            ? 'Writes (log uploads) and lists (checking for new logs). Fallback: Fastly account-wide total.'
+            : 'Writes (log uploads) and lists (checking for new logs) recorded locally for this install.'
+        }
+        helpTitle="About Class A Ops"
+        helpContent={<ClassAOpsHelp />}
       />
       <StatCard
         title="Class B Ops (period)"
-        value={formatAbbreviatedCount(totalClassB)}
+        value={
+          opsUnavailable
+            ? 'Unavailable'
+            : totalClassB != null
+              ? formatAbbreviatedCount(totalClassB)
+              : '—'
+        }
         sub={
           <div className="min-h-[96px] space-y-1">
             <div>Reads / downloads</div>
@@ -366,13 +593,21 @@ export function UsageStatCards({
         }
         icon={Database}
         loading={loadingOps}
-        tooltip="Reads (downloading logs for processing). Note: This is an account-wide total."
+        tooltip={
+          operationsSource === 'fastly'
+            ? 'Reads (downloading logs for processing). Fallback: Fastly account-wide total.'
+            : 'Reads (downloading logs for processing) recorded locally for this install.'
+        }
+        helpTitle="About Class B Ops"
+        helpContent={<ClassBOpsHelp />}
       />
       <StatCard
         title="Estimated Incurred Cost"
-        value={fmtUSD(roughTotal)}
+        helpTitle="About Estimated Incurred Cost"
+        helpContent={<EstimatedIncurredCostHelp />}
+        value={hasAnyCost ? fmtUSD(roughTotal) : <span className="text-muted-foreground">—</span>}
         sub={
-          <div className="min-h-[96px]">
+          <div className={useCloudHeight ? 'min-h-[320px]' : 'min-h-[96px]'}>
             {loadingOps || loadingStorage || loadingBw ? (
               <div className="flex flex-col gap-1.5 mt-2">
                 <Skeleton className="h-3 w-full" />
@@ -382,18 +617,45 @@ export function UsageStatCards({
             ) : (
               <div>
                 <BreakdownTable rows={costBreakdownRows} />
-                {errorStorage && (
-                  <div role="alert" className="text-[10px] text-destructive mt-0.5">
-                    Partial estimate — storage cost excluded.
+                {hasPartialCost && (
+                  <div
+                    role={errorStorage || errorOps || errorBw ? 'alert' : 'status'}
+                    className="text-[10px] text-destructive mt-0.5"
+                  >
+                    Partial estimate — {excludedCosts.join(excludedCosts.length > 2 ? ', ' : ' and ')} cost excluded.
                   </div>
                 )}
+                {storageIncomplete && (
+                  <div
+                    role="status"
+                    title={`Partial storage cost — incomplete lifecycle data${storageProvenance && storageProvenance.length > 0 ? ` (${storageProvenance.join(', ')})` : ''}.`}
+                    className="text-[10px] leading-tight text-amber-700 dark:text-amber-500 mt-0.5 max-w-[240px] truncate"
+                  >
+                    Partial storage cost — incomplete lifecycle data
+                    {storageProvenance && storageProvenance.length > 0
+                      ? ` (${storageProvenance.join(', ')})`
+                      : ''}.
+                  </div>
+                )}
+                {!opsUnavailable && operationsSource === 'fastly' && (
+                  <div
+                    role="status"
+                    className="text-[10px] leading-tight text-amber-700 dark:text-amber-500 mt-0.5"
+                  >
+                    Operations use Fastly Platform account-wide fallback totals.
+                  </div>
+                )}
+                <div className="text-[10px] leading-tight text-muted-foreground mt-0.5">
+                  Estimated using configured rates. Account-wide allowances and unmeasured usage can change your bill.
+                  {highScale ? ' Hosting costs are not included.' : ' Raw log upload operations may not be included.'}
+                </div>
               </div>
             )}
           </div>
         }
         icon={DollarSign}
         loading={loadingOps || loadingStorage || loadingBw}
-        tooltip="Total estimated cost incurred for the selected period (Storage, Ops, Egress). Note: Operations are account-wide totals."
+        tooltip="Estimated cost for available usage in the selected period at configured rates. Some charges and account-wide billing terms are not measured."
       />
     </div>
   )

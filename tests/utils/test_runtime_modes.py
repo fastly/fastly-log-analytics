@@ -60,15 +60,11 @@ def test_production_with_mock_modes_disabled_is_valid(monkeypatch: pytest.Monkey
     validate_mock_modes()
 
 
-def test_celery_and_high_scale_workers_validate_mock_modes(monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend.celery_app import _worker_process_init
+def test_high_scale_worker_validates_mock_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.high_scale.worker import build_worker_from_environment
 
     monkeypatch.setenv("FLA_PRODUCTION", "true")
     monkeypatch.setenv("FASTLY_API_MOCK", "true")
-
-    with pytest.raises(RuntimeError, match="FASTLY_API_MOCK must not be enabled in production"):
-        _worker_process_init()
 
     with pytest.raises(RuntimeError, match="FASTLY_API_MOCK must not be enabled in production"):
         build_worker_from_environment()
@@ -112,3 +108,25 @@ def test_rum_assets_mock_bucket_requires_explicit_mock_mode(monkeypatch: pytest.
     monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
     rum_assets.upload_rum_tracker_js("svc_test", "tok")
     assert put_called == [], "mock_bucket with FASTLY_MOCK_MODE=1 should take the mock upload branch"
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("HIGH_SCALE_CURSOR_SECRET", "fla_local_dev_cursor_secret"),
+        ("SESSION_TOKEN_SECRET", "fla_local_dev_session_secret"),
+    ],
+)
+def test_production_refuses_to_start_with_a_known_dev_secret(monkeypatch, variable, value):
+    from backend.utils import runtime_modes
+
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setenv("FLA_PRODUCTION", "1")
+    with pytest.raises(RuntimeError, match=variable):
+        runtime_modes.validate_mock_modes()
+
+    monkeypatch.setenv("FLA_PRODUCTION", "0")
+    runtime_modes.validate_mock_modes()
+    monkeypatch.setenv("FLA_PRODUCTION", "1")
+    monkeypatch.setenv(variable, "a-real-operator-secret")
+    runtime_modes.validate_mock_modes()

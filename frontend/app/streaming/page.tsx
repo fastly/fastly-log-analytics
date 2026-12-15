@@ -1,52 +1,39 @@
 import { Suspense } from 'react'
 import { HydrationBoundary } from '@tanstack/react-query'
 
-import { fetchStreamingServerSide, resolvePageServiceId, seedDehydratedState } from '@/lib/ssr/upstream'
+import {
+  fetchStreamingServerSide,
+  seedReportPage,
+  type ReportSearchParams,
+} from '@/lib/ssr/upstream'
 import StreamingLoading from './loading'
 import StreamingClient from './_sections/StreamingClient'
 
 export const dynamic = 'force-dynamic'
 
-export default async function StreamingPage({
+export default function StreamingPage({
   searchParams,
 }: {
-  searchParams: Promise<{
-    service?: string | string[]
-    start_time?: string | string[]
-    end_time?: string | string[]
-    range?: string | string[]
-    filters?: string | string[]
-  }>
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const params = await searchParams
-  const serviceId = await resolvePageServiceId(params)
-  const isDefaultView =
-    !params.start_time && !params.end_time && !params.range && !params.filters
-
   return (
     <Suspense fallback={<StreamingLoading />}>
-      <StreamingPageContent serviceId={serviceId} isDefaultView={isDefaultView} />
+      <StreamingPageContent searchParams={searchParams} />
     </Suspense>
   )
 }
 
 async function StreamingPageContent({
-  serviceId,
-  isDefaultView,
+  searchParams,
 }: {
-  serviceId: string | undefined
-  isDefaultView: boolean
+  searchParams: Promise<ReportSearchParams>
 }) {
-  const now = new Date()
-  const seed = isDefaultView ? await fetchStreamingServerSide(serviceId, now) : null
-  const seedData = seed?.data as { available?: boolean; has_data?: boolean } | null | undefined
-  const dehydratedState =
-    seed && seedData?.available && seedData?.has_data
-      ? seedDehydratedState(
-          ['cmcd', 'aggregates', serviceId, seed.rangeToken, seed.anchor, {}],
-          seed.data,
-        )
-      : null
+  const { now, dehydratedState } = await seedReportPage({
+    searchParams,
+    fetchSeed: fetchStreamingServerSide,
+    namespace: ['cmcd', 'aggregates'],
+    accept: (data) => Boolean((data as { has_data?: boolean } | null | undefined)?.has_data),
+  })
 
   return (
     <HydrationBoundary state={dehydratedState}>

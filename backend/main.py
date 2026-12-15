@@ -15,17 +15,15 @@ import os
 mimetypes.add_type("application/javascript", ".mjs")
 
 # Mitigate macOS malloc/free C++ heap corruption (Abort trap 6)
-# DuckDB and PyArrow both use jemalloc internally which causes fatal crashes
-# when passing memory back and forth. Forcing PyArrow to use system malloc segregates them.
+# Force PyArrow to use the system allocator on macOS.
 os.environ["ARROW_DEFAULT_MEMORY_POOL"] = "system"
 
 import resource  # noqa: E402
 
 try:
-    # Increase file descriptor limit for DuckDB and DuckLake operations
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     # Target 65k or the hard limit, whichever is lower.
-    # 256/1024 is often too low for high-parallelism DuckDB/DuckLake scans.
+    # 256/1024 is often too low for high-parallelism ingest and query workloads.
     target = min(hard, 65536)
     if soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
@@ -34,7 +32,6 @@ except Exception:
 
 import sys  # noqa: E402
 
-# ── Logging ───────────────────────────────────────────────────────────────────
 # Activate structlog before uvicorn sets up its own handlers; this owns the root
 # logger's handler set (stdlib calls are bridged through ProcessorFormatter), so
 # every app/cron/scheduler log line renders through the same chain with OTel
@@ -53,9 +50,7 @@ configure_structlog()
 logging.getLogger("apscheduler").setLevel(logging.ERROR)
 logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
-# Prevent OpenTelemetry FastAPI instrumentation from crashing on fastapi.routing._IncludedRouter
-# during Match.PARTIAL route introspection (e.g. 405 Method Not Allowed).
-# See MONKEYPATCHES.md for full details and removal criteria.
+# DEBT(FLA-DEBT-001): FastAPI _IncludedRouter lacks .path on 405 Match.PARTIAL in opentelemetry-instrumentation-fastapi (see MONKEYPATCHES.md)
 try:
     import fastapi.routing
 
@@ -69,8 +64,6 @@ logger = logging.getLogger("backend.main")
 from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 
-# ── Path setup ────────────────────────────────────────────────────────────────
-# Ensure the project root is on sys.path so the backend package is importable.
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
@@ -84,11 +77,11 @@ from backend.core.lifespan import lifespan  # noqa: E402
 from backend.routers import (  # noqa: E402
     admin,
     alerts,
-    audit,
     bootstrap,
     control_room,
     dashboard,
     insights,
+    mcp,
     network,
     origin,
     performance,
@@ -107,11 +100,9 @@ from backend.routers.admin import high_scale  # noqa: E402
 from backend.routers.root_system import configure_root_system  # noqa: E402
 from backend.utils.module_shim import install_shim_module  # noqa: E402
 
-# ── Application ───────────────────────────────────────────────────────────────
-
 app = FastAPI(
     title="Fastly Log Analytics API",
-    version="3.0.0-rc1",
+    version=_root_system._APP_VERSION,
     description=(
         "FastAPI backend for the Fastly Log Analytics tool. "
         "Serves the Next.js frontend and exposes an OpenAPI spec at /openapi.json."
@@ -121,7 +112,6 @@ app = FastAPI(
 
 configure_root_system(app)
 
-# ── Routers ───────────────────────────────────────────────────────────────────
 
 app.include_router(dashboard.router)
 app.include_router(origin.router)
@@ -135,8 +125,8 @@ app.include_router(insights.router)
 app.include_router(session_scoring.sessions_router)
 app.include_router(alerts.views_router)
 app.include_router(alerts.alerts_router)
-app.include_router(audit.router)
 app.include_router(control_room.router)
+app.include_router(mcp.router)
 
 app.include_router(services.router)
 app.include_router(provision.router)
@@ -161,7 +151,6 @@ if share_admin.mock_idp_enabled():
 app.router.routes.extend(_root_system.router.routes)
 app.router._mark_routes_changed()
 
-# ── Static files (Next.js export) ────────────────────────────────────────────
 # When the Next.js app is built with STATIC_EXPORT=1, it outputs to frontend/out/.
 # Mount it here so FastAPI serves the frontend directly in production.
 # In development the Next.js dev server runs separately; this mount is a no-op.

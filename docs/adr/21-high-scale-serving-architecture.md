@@ -1,24 +1,22 @@
-# ADR-21 - High-Scale Ownership and Recovery Gate
+# ADR-21 - Unified ClickHouse Serving, Ownership, and Recovery Gate
 
-**Status:** Accepted. `high_scale` is a supported `DEPLOYMENT_MODE` alongside `standard`.
-**Date:** 2026-09-11 (Updated 2026-10-09)
+**Status:** Accepted. This is the single High-Scale architecture in v3.0.0; it replaced the earlier buffer, DuckDB and lakehouse storage designs.
+**Date:** 2026-09-11 (Updated 2026-10-09, Unified 2026-11-04)
 
 ## Decision
 
-The repository provides a separate, explicitly fenced `high_scale` data plane alongside `standard`.
-The two supported modes are `standard` and `high_scale`.
+The repository uses a single, unified ClickHouse + PostgreSQL 16 + Fastly Object Storage (FOS) data plane across all deployments (from a 1-worker laptop Docker Compose stack up to multi-node Kubernetes clusters).
 
-| Operation | standard | high_scale |
-|---|---|---|
-| Source discovery | synchronous ingest | high-scale ledger |
-| Durable event store | DuckLake | verified FOS archive |
-| Serving store | DuckDB/DuckLake | ClickHouse |
-| Source deletion | existing ingest path | archive deletion controller |
-| RUM ingest | existing mode path | high-scale RUM pipeline |
-| CMCD | request-row analytics | request-event projection |
-| DuckLake writers | allowed | prohibited |
+| Operation | Unified Architecture (`high_scale`) |
+|---|---|
+| Source discovery | PostgreSQL ingest ledger (`high_scale_source_cursors`, `high_scale_partition_cursors`) |
+| Durable event store | Verified FOS batch archive (`high-scale/archive/`, `HIGH_SCALE_ARCHIVE_PREFIX`) |
+| Serving store | ClickHouse (`request_facts`, `rum_vitals_facts`, `rum_error_facts`, `cmcd_projection_facts`, minute projections) |
+| Source deletion | Archive deletion controller (`HighScaleDeletionSweeper`, `HighScaleArchiveExpirer`) |
+| RUM ingest | Stateless worker RUM pipeline (`rum_vitals` + `rum_errors` sibling publication) |
+| CMCD | Request-event projection (`cmcd_projection_facts`) |
 
-The high-scale plane owns one owner epoch per service and, per the 2026-10-09 amendment below, one source cursor per key-range partition of that service.
+The data plane owns one owner epoch per service and, per the 2026-10-09 amendment below, one source cursor per key-range partition of that service.
 Cutover requires a drained old owner, a durable cursor handoff, and an
 atomic cutover record. Rollback is allowed only when the replacement archive
 is replayable and the prior owner has not lost source coverage.
@@ -56,18 +54,19 @@ insert, replication factor, live-ingest reservation, and recovery window. A
 budget is feasible only when the slowest measured stage can sustain the
 required replay rate after reserving live-ingest capacity.
 
-For 2,000,000 request events/sec and a 15-minute recovery window, the minimum
-replay rate is 192,000,000 events/sec before live-ingest reservation. With a
-25% reservation, the pipeline must sustain 256,000,000 events/sec.
+As an illustrative calculation for 2,000,000 request events/sec and a 15-minute
+recovery window (beyond the documented 1,000,000 RPS benchmark target — see
+[docs/runbooks/high-scale-capacity-and-recovery.md](../runbooks/high-scale-capacity-and-recovery.md)),
+the minimum replay rate would be 192,000,000 events/sec before live-ingest
+reservation (256,000,000 events/sec with a 25% reservation).
 
 ## Consequences
 
-- The existing ClickHouse prototype remains diagnostic tooling under ADR-20;
-  `CLICKHOUSE_ENABLED` does not become a serving switch.
-- High-scale code must not import the current DuckLake commit/admission path
-  as its durable or deletion authority.
-- RUM vitals, RUM errors, request facts, and CMCD projections require separate
-  identities, watermarks, retention, and conservation checks.
-- A selected ClickHouse/Keeper operator, continuous-ingest vertical slice,
-  archive-only recovery test, differential canary, and rollback evidence are
-  required before enabling the runtime mode.
+- ClickHouse + PostgreSQL 16 + FOS batch archive (`high_scale`) is the single
+  serving and ingest architecture across all container deployments; the legacy
+  DuckLake/DuckDB serving tiers and `CLICKHOUSE_ENABLED` feature switch have
+  been retired.
+- RUM vitals, RUM errors, request facts, and CMCD projections maintain separate
+  identities, watermarks, retention rules, and publication/conservation checks.
+- Archive-backed cold-start recovery (`scripts/restore_from_fos.py`) and
+  pending-to-visible batch publication gates uphold FOS as recovery authority.

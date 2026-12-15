@@ -5,6 +5,8 @@ import { AlertTriangle, CheckCircle2, Play, RotateCcw } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { ClickHouseReplayHelp } from '../../_sections/AdminHelp'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import type { ClickHouseReplayResponse } from './ClickHouseVitalsAndGeneration'
@@ -43,16 +45,21 @@ export function ClickHouseReplayControlPanel({
       data-testid="admin-clickhouse-replay-reservation"
       className="min-h-[320px]"
     >
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base flex items-center gap-2">
-          <RotateCcw className="h-4 w-4 text-primary" />
-          Bounded Artifact Replay Control Panel
-        </CardTitle>
-        <CardDescription>
-          Preview (dry-run) or execute a bounded replay of sealed FOS artifacts into ClickHouse
-          (1..100 artifacts per HTTP request). Specify either a <code>dataset_id</code> for a full
-          rebuild or a <code>generation</code> to resume unpublished batches.
-        </CardDescription>
+      <CardHeader className="pb-3 flex flex-row items-start justify-between gap-2">
+        <div>
+          <CardTitle className="text-base flex items-center gap-2">
+            <RotateCcw className="h-4 w-4 text-primary" />
+            Bounded Artifact Replay Control Panel
+          </CardTitle>
+          <CardDescription>
+            Preview (dry-run) or execute a bounded replay of sealed FOS artifacts into ClickHouse
+            (1..100 artifacts per HTTP request). Specify either a <code>dataset_id</code> for a full
+            rebuild or a <code>generation</code> to resume unpublished batches.
+          </CardDescription>
+        </div>
+        <CardHelpButton title="Bounded Artifact Replay Control Panel" label="Bounded Artifact Replay help">
+          <ClickHouseReplayHelp />
+        </CardHelpButton>
       </CardHeader>
       <CardContent className="space-y-4">
         <form

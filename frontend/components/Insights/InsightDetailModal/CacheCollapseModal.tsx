@@ -11,14 +11,15 @@ import {
   ShieldAlert,
 } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { TimeSeriesChart } from '@/components/AnalyticsCard'
 import { DataTableReadonly } from '@/components/DataTable'
-import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
 import { CHART_COLORS, cn, formatCount, statusBadgeClass } from '@/lib/utils'
 import { useDateFormat } from '@/hooks/useSSE'
 import { useServiceStore } from '@/stores/filterStore'
 import type { components } from '@/types/api.generated'
+import { cacheOutcome } from '@/lib/cloud-engine/cache-state'
 import { InsightStatCard } from '../shared'
 import { InsightModalShell } from './InsightModalShell'
 
@@ -43,14 +44,12 @@ export function CacheCollapseModal({
   const { full, abbr } = useDateFormat()
 
   const { data, isLoading, error } = useQuery({
-    queryKey: [
-      'insights',
-      'cache-collapse-detail',
+    queryKey: queryKeys.insights.cacheCollapseDetail(
       activeServiceId,
       url,
       windowHours,
       baselineHours,
-    ],
+    ),
     queryFn: async ({ signal }) =>
       unwrapClient(
         client.POST('/api/insights/cache-collapse-detail', {
@@ -75,8 +74,12 @@ export function CacheCollapseModal({
     return {
       totalRequests,
       realHits,
-      baselineHitRate: data.baseline_hit_rate,
-      windowHitRate: data.window_hit_rate,
+      baselineHitRate: (data.baseline_hit_rate_defined ?? data.baseline_hit_rate > 0)
+        ? data.baseline_hit_rate
+        : null,
+      windowHitRate: data.breakdown && data.breakdown.hits + data.breakdown.misses > 0
+        ? data.window_hit_rate
+        : null,
     }
   }, [data])
 
@@ -85,7 +88,7 @@ export function CacheCollapseModal({
     return [
       {
         x: data.timeline.map((p) => p.bucket),
-        y: data.timeline.map((p) => p.expected_hits),
+        y: data.timeline.map((p) => (p.expected_hits_defined ?? (data.baseline_hit_rate_defined ?? data.baseline_hit_rate > 0)) ? p.expected_hits : null),
         type: 'scatter',
         mode: 'lines',
         name: 'Expected HITs',
@@ -124,9 +127,10 @@ export function CacheCollapseModal({
         enableSorting: false,
         cell: ({ row }) => {
           const cache = row.original.cache
-          const cacheBadgeColor = cache.includes('PASS')
+          const outcome = cacheOutcome(cache)
+          const cacheBadgeColor = outcome === 'pass'
             ? 'bg-amber-500/10 text-amber-500 border-amber-500/20'
-            : cache.includes('MISS')
+            : outcome === 'miss'
               ? 'bg-red-500/10 text-red-500 border-red-500/20'
               : 'bg-muted text-muted-foreground border-border'
           return (
@@ -186,7 +190,7 @@ export function CacheCollapseModal({
       maxWidthClass="max-w-4xl"
       icon={<ShieldAlert className="h-5 w-5 text-red-500 shrink-0" />}
       title={<span className="truncate max-w-[90%]">Cache Analysis: {url}</span>}
-      description="Cacheable hit ratio (HIT/(HIT+MISS), PASS excluded) and cacheability (PASS share) vs. baseline."
+      description="Hit ratio (hits ÷ (hits + misses); PASS, synthetic and errors excluded) and cacheability (PASS share) vs. baseline."
     >
       {isLoading && (
         <div className="flex-1 flex flex-col items-center justify-center py-20 text-muted-foreground text-sm gap-2">
@@ -209,16 +213,16 @@ export function CacheCollapseModal({
             <InsightStatCard
               icon={<Clock className="h-3 w-3" />}
               label="Baseline Hit Ratio"
-              value={`${stats.baselineHitRate.toFixed(2)}%`}
+              value={stats.baselineHitRate == null ? '—' : `${stats.baselineHitRate.toFixed(2)}%`}
               valueClass="text-blue-500"
-              hint="cacheable (HIT/(HIT+MISS))"
+              hint="hits ÷ (hits + misses)"
             />
             <InsightStatCard
               icon={<ShieldAlert className="h-3 w-3 text-red-400" />}
               label="Recent Hit Ratio"
-              value={`${stats.windowHitRate.toFixed(2)}%`}
+              value={stats.windowHitRate == null ? '—' : `${stats.windowHitRate.toFixed(2)}%`}
               valueClass="text-red-500"
-              hint="cacheable (HIT/(HIT+MISS))"
+              hint="hits ÷ (hits + misses)"
             />
             <InsightStatCard
               icon={<Activity className="h-3 w-3" />}

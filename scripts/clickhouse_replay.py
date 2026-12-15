@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from dataclasses import asdict
@@ -24,57 +23,6 @@ from backend.core.clickhouse import (
 )
 from backend.core.request_telemetry import force_flush
 from backend.utils.telemetry import flush_usage_log
-
-
-def _restore_standalone_cli_modules() -> None:
-    scripts_pkg = sys.modules.get("scripts")
-    if scripts_pkg is None:
-        return
-    aliases = getattr(scripts_pkg, "_MODULE_ALIASES", None)
-    if isinstance(aliases, dict):
-        aliases.pop("scripts.backfill_high_scale", None)
-    backfill_mod = importlib.import_module("scripts.backfill_high_scale")
-    setattr(scripts_pkg, "backfill_high_scale", backfill_mod)
-
-    alias_loader = getattr(scripts_pkg, "_AliasLoader", None)
-    if alias_loader is not None and not getattr(alias_loader, "_standalone_hooked", False):
-        orig_exec = alias_loader.exec_module
-
-        def _exec_module(module) -> None:
-            orig_exec(module)
-            sys.modules["scripts.backfill_high_scale"] = backfill_mod
-            setattr(scripts_pkg, "backfill_high_scale", backfill_mod)
-
-        alias_loader.exec_module = staticmethod(_exec_module)
-        alias_loader._standalone_hooked = True
-
-
-_restore_standalone_cli_modules()
-
-from scripts.backfill_high_scale import (  # noqa: E402
-    AggregateBatchAdapter,
-    ClickHouseBatchAdapter,
-    ClickHousePublication,
-    PostgresBatchManifestStore,
-    PostgresControlPlane,
-    RecoveryCapacityMeasurement,
-    backfill_main,
-    get_high_scale_service_registry,
-    main_origin,
-    main_performance,
-    main_security,
-    parse_capacity_json,
-    purge_cmcd_projections,
-    purge_origin_projections,
-    purge_rum_facts,
-    rebuild_cmcd_projections_from_fos,
-    rebuild_origin_projections_from_fos,
-    rebuild_performance_projections_from_fos,
-    rebuild_rum_facts_from_fos,
-    rebuild_security_projections_from_fos,
-    register_high_scale_services_from_environment,
-    run_backfill_cli,
-)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -148,7 +96,7 @@ def replay_main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         # Driver/SDK errors can embed DSNs, paths and credentials.
-        sys.stderr.write(f"ClickHouse prototype command failed ({type(exc).__name__})\n")
+        sys.stderr.write(f"ClickHouse replay command failed ({type(exc).__name__})\n")
         return 1
     finally:
         force_flush()
@@ -156,40 +104,18 @@ def replay_main(argv: list[str] | None = None) -> int:
         if args.apply:
             flush_usage_log(args.service_id)
             if pg_connection.is_postgres():
-                pg_connection.get_pg_pool().close()
+                pg_connection.close_pg_pool()
 
 
 main = replay_main
 
 __all__ = [
-    "AggregateBatchAdapter",
-    "ClickHouseBatchAdapter",
     "ClickHouseClient",
-    "ClickHousePublication",
-    "PostgresBatchManifestStore",
-    "PostgresControlPlane",
-    "RecoveryCapacityMeasurement",
     "app_config",
-    "backfill_main",
-    "get_high_scale_service_registry",
     "main",
-    "main_origin",
-    "main_performance",
-    "main_security",
-    "parse_capacity_json",
     "parser",
-    "purge_cmcd_projections",
-    "purge_origin_projections",
-    "purge_rum_facts",
-    "rebuild_cmcd_projections_from_fos",
-    "rebuild_origin_projections_from_fos",
-    "rebuild_performance_projections_from_fos",
-    "rebuild_rum_facts_from_fos",
-    "rebuild_security_projections_from_fos",
-    "register_high_scale_services_from_environment",
     "replay_main",
     "run",
-    "run_backfill_cli",
 ]
 
 

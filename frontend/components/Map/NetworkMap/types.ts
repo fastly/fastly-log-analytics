@@ -3,6 +3,7 @@
 import { useEffect, type RefObject } from 'react'
 import * as maplibregl from 'maplibre-gl'
 import { type Map as MapLibreMap, type MapOptions } from 'maplibre-gl'
+import 'maplibre-gl/dist/maplibre-gl.css'
 import type { FeatureCollection } from 'geojson'
 import type { GeometryCollection, Topology } from 'topojson-specification'
 import type { components } from '@/types/api.generated'
@@ -209,7 +210,6 @@ export function createBaseMap(
   const options = {
     container,
     renderWorldCopies: opts.renderWorldCopies,
-    preserveDrawingBuffer: true,
     style: {
       version: 8,
       ...(opts.globe ? { projection: { type: 'globe' as const } } : {}),

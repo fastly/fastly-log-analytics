@@ -1,17 +1,16 @@
 /**
- * RUM Admin Configuration Page
- * Mirrors session_scoring/page.tsx and admin/queue/page.tsx patterns:
+ * RUM Admin Configuration Page (`/admin/rum`).
+ * Mirrors `admin/session-scoring/page.tsx` and `admin/queue/page.tsx`:
  * - Enable/disable RUM via SSE modal
  * - Status display (enabled, drift, capture settings, Faro SDK version)
- * - Zero-CLS pre-allocated layout reservations & manual refresh
- * - Admin-only access
+ * - Pre-allocated layout reservations & manual refresh (admin-only)
  */
 
 import { Suspense } from 'react';
 import { Metadata } from 'next';
 import { BackToAdminLink } from '@/components/ReportLayout';
 import { PageHeader } from '@/components/ui/confirm-dialog';
-import { RumStatusPanel } from '@/app/rum/page';
+import { RumStatusPanel } from '@/app/rum/_sections/RumStatusSection';
 import { RumPanelFallback } from './loading';
 
 export const dynamic = 'force-dynamic';

@@ -99,7 +99,7 @@ export function Timeseries({
         ) : originTsChartData.length === 0 ? (
           <div className="h-[300px] flex items-center justify-center bg-muted/10 border border-dashed rounded-md">
             <div className="flex flex-col items-center text-muted-foreground">
-              <span className="text-sm font-medium">No data available</span>
+              <span className="text-xs font-medium">No data available</span>
               <span className="text-xs mt-1">No origin timing data found for this period.</span>
             </div>
           </div>

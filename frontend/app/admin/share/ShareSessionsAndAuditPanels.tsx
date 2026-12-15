@@ -2,16 +2,19 @@
 
 import * as React from "react"
 import { useQuery } from "@tanstack/react-query"
-import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from "@tanstack/react-table"
+import { flexRender, useTable } from "@tanstack/react-table"
+import { basicTableFeatures, type BasicColumnDef } from "@/lib/table"
 import { ArrowDown, ArrowUp, ArrowUpDown, Loader2, Lock } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { CardHelpButton } from "@/components/ui/confirm-dialog"
 import { Input } from "@/components/ui/input"
+import { ShareAuditEventsHelp, ShareAuditFilterHelp, ShareSessionsHelp } from "../_sections/AdminHelp"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { client, extractApiError, unwrapClient } from "@/lib/api"
+import { client, extractApiError, queryKeys, unwrapClient } from "@/lib/api"
 import { cn, formatDeterministicUTC } from "@/lib/utils"
 import {
   EVENT_TYPE_FILTER_OPTIONS,
@@ -85,7 +88,7 @@ export function SessionsPanel({ status, onRefresh, onError }: SessionsPanelProps
     defaultDir: 'desc',
   })
 
-  const columns = React.useMemo<ColumnDef<ShareSession>[]>(
+  const columns = React.useMemo<BasicColumnDef<ShareSession>[]>(
     () => [
       {
         id: 'analyst',
@@ -106,6 +109,10 @@ export function SessionsPanel({ status, onRefresh, onError }: SessionsPanelProps
           return s.auth_method === 'oauth' ? (
             <Badge variant="outline" className="text-[10px] font-normal">
               SSO{s.oauth_provider ? ` · ${s.oauth_provider}` : ''}
+            </Badge>
+          ) : s.auth_method && s.auth_method !== 'passcode' ? (
+            <Badge variant="outline" className="text-[10px] font-normal">
+              {s.auth_method}
             </Badge>
           ) : (
             <span className="text-[10px] text-muted-foreground">Passcode</span>
@@ -148,11 +155,16 @@ export function SessionsPanel({ status, onRefresh, onError }: SessionsPanelProps
     [lockoutsByIp, failuresByIp, busy],
   )
 
-  const table = useReactTable({ data: sorted, columns, getCoreRowModel: getCoreRowModel() })
+  const table = useTable({ features: basicTableFeatures, data: sorted, columns })
 
   return (
     <section className="rounded-lg border bg-card p-4 space-y-3" data-testid="admin-share-sessions-panel">
-      <h4 className="text-sm font-semibold">Active sessions</h4>
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="text-sm font-semibold">Active sessions</h4>
+        <CardHelpButton title="Active sessions" label="Active sessions help">
+          <ShareSessionsHelp />
+        </CardHelpButton>
+      </div>
       <Table>
         <TableHeader>
           <TableRow>
@@ -214,9 +226,10 @@ export function AuditLogPanel({ status, onError, initialEmailFilter, onClearInit
     setAppliedFilters(initialEmailFilter ? { event_type: 'ALL', email: initialEmailFilter, since: '', until: '' } : null)
   }
 
+  const loadRecentAudit = status !== null && status.audit_logs == null
   const auditQuery = useQuery({
-    queryKey: ['share-audit-logs', appliedFilters],
-    enabled: appliedFilters !== null,
+    queryKey: queryKeys.admin.shareAuditLogs(appliedFilters),
+    enabled: appliedFilters !== null || loadRecentAudit,
     retry: false,
     queryFn: async () => {
       onError('')
@@ -254,9 +267,20 @@ export function AuditLogPanel({ status, onError, initialEmailFilter, onClearInit
     if (onClearInitialFilter) onClearInitialFilter()
   }
 
-  const filteredLogs = appliedFilters !== null ? (auditQuery.data ?? null) : null
+  const filteredLogs = appliedFilters !== null || loadRecentAudit ? (auditQuery.data ?? null) : null
   const loading = auditQuery.isFetching
-  const rows = filteredLogs ?? status?.audit_logs ?? []
+  const rows = React.useMemo(
+    () => filteredLogs ?? status?.audit_logs ?? [],
+    [filteredLogs, status?.audit_logs],
+  )
+  const eventTypeOptions = React.useMemo(
+    () => [...new Set([
+      ...EVENT_TYPE_FILTER_OPTIONS,
+      ...rows.map((row) => row.event_type).filter((event): event is string => typeof event === 'string' && event.length > 0),
+      filters.event_type,
+    ])],
+    [rows, filters.event_type],
+  )
 
   const auditAccessors = React.useMemo<SortAccessors<AuditLog>>(
     () => ({
@@ -273,7 +297,7 @@ export function AuditLogPanel({ status, onError, initialEmailFilter, onClearInit
     defaultDir: 'desc',
   })
 
-  const auditColumns = React.useMemo<ColumnDef<AuditLog>[]>(
+  const auditColumns = React.useMemo<BasicColumnDef<AuditLog>[]>(
     () => [
       { id: 'timestamp', cell: ({ row }) => formatDeterministicUTC(row.original.timestamp) },
       { id: 'event_type', cell: ({ row }) => <Badge variant="outline" className="text-[10px]">{row.original.event_type}</Badge> },
@@ -283,19 +307,24 @@ export function AuditLogPanel({ status, onError, initialEmailFilter, onClearInit
     ],
     [],
   )
-  const auditTable = useReactTable({ data: sorted, columns: auditColumns, getCoreRowModel: getCoreRowModel() })
+  const auditTable = useTable({ features: basicTableFeatures, data: sorted, columns: auditColumns })
 
   return (
     <div className="space-y-3" data-testid="admin-share-audit-panel">
       <section className="rounded-lg border bg-card p-3 space-y-2">
-        <h4 className="text-sm font-semibold">Filter audit log</h4>
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-sm font-semibold">Filter audit log</h4>
+          <CardHelpButton title="Filter audit log" label="Filter audit log help">
+            <ShareAuditFilterHelp />
+          </CardHelpButton>
+        </div>
         <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
           <div className="space-y-1">
             <Label htmlFor="audit-event-type" className="text-[10px]">Event type</Label>
             <Select value={filters.event_type} onValueChange={(v) => setFilters((f) => ({ ...f, event_type: v ?? 'ALL' }))}>
               <SelectTrigger id="audit-event-type"><SelectValue /></SelectTrigger>
               <SelectContent>
-                {EVENT_TYPE_FILTER_OPTIONS.map((opt) => (
+                {eventTypeOptions.map((opt) => (
                   <SelectItem key={opt} value={opt}>{opt}</SelectItem>
                 ))}
               </SelectContent>
@@ -323,9 +352,14 @@ export function AuditLogPanel({ status, onError, initialEmailFilter, onClearInit
         </div>
       </section>
       <section className="rounded-lg border bg-card p-4 max-h-[480px] overflow-y-auto">
-        <h4 className="text-sm font-semibold mb-2">
-          {filteredLogs ? 'Filtered audit events' : 'Recent audit events'}
-        </h4>
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <h4 className="text-sm font-semibold">
+            {appliedFilters !== null ? 'Filtered audit events' : 'Recent audit events'}
+          </h4>
+          <CardHelpButton title="Audit events" label="Audit events help">
+            <ShareAuditEventsHelp />
+          </CardHelpButton>
+        </div>
         <Table className="font-mono text-[11px]">
           <TableHeader>
             <TableRow>

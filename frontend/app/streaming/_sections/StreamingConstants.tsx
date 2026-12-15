@@ -1,4 +1,5 @@
 import React from 'react'
+import { formatCount, resolveCountryName } from '@/lib/format'
 import type { PlotlyLayout } from '@/types/api'
 
 export const OBJECT_TYPE_LABELS: Record<string, string> = {
@@ -120,48 +121,90 @@ export const STREAMING_INFO = {
     title: 'Rebuffer Rate by ASN',
     body: <p className="text-sm text-muted-foreground">Rebuffer rate broken down by the viewer&apos;s Autonomous System (ISP/network provider). Useful for identifying ISP-specific delivery issues — e.g., a single ISP with a disproportionately high rebuffer rate may indicate a peering or last-mile problem.</p>,
   },
+  bitrate_ladder: {
+    title: 'ABR Bitrate Ladder',
+    body: <p className="text-sm text-muted-foreground">Video segment requests grouped by encoded bitrate tier (<code>br</code>), along with session reach and starvation rate per rendition tier.</p>,
+  },
+  stream_type_dist: {
+    title: 'Stream Type Distribution',
+    body: <p className="text-sm text-muted-foreground">Split of CMCD playback sessions and segment requests between Live (<code>l</code>) and VOD (<code>v</code>) streams via the CMCD <code>st</code> key.</p>,
+  },
+  streaming_formats: {
+    title: 'Streaming Formats',
+    body: <p className="text-sm text-muted-foreground">Breakdown of active playback sessions by adaptive streaming container format (HLS, DASH, Smooth Streaming, or Other) reported via the CMCD <code>sf</code> parameter.</p>,
+  },
+  streaming_telemetry: {
+    title: 'Streaming Telemetry',
+    body: <p className="text-sm text-muted-foreground">Displays CMCD (Common Media Client Data) playback quality metrics once media segment requests carrying CMCD headers or query parameters are logged in the selected window.</p>,
+  },
 }
 
 export const SESSIONS_LAYOUT: PlotlyLayout = {
-  yaxis: { title: { text: 'Active Viewers' } },
-  yaxis2: { title: { text: 'Rebuffer Rate (%)' }, overlaying: 'y', side: 'right' as const, rangemode: 'tozero' },
+  yaxis: { title: { text: 'Active Viewers' }, rangemode: 'nonnegative' },
+  yaxis2: { title: { text: 'Rebuffer Rate (%)' }, overlaying: 'y', side: 'right' as const, rangemode: 'nonnegative' },
 }
-export const SESSION_STARTS_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'New Sessions' } }, barcornerradius: 3 }
+export const SESSION_STARTS_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'New Sessions' }, rangemode: 'nonnegative' }, barcornerradius: 3 }
 export const BUFFER_LAYOUT: PlotlyLayout = {
-  yaxis: { title: { text: 'Buffer Length (ms)' } },
-  yaxis2: { title: { text: 'Starvation Rate (%)' }, overlaying: 'y', side: 'right' as const },
+  yaxis: { title: { text: 'Buffer Length (ms)' }, rangemode: 'nonnegative' },
+  yaxis2: { title: { text: 'Starvation Rate (%)' }, overlaying: 'y', side: 'right' as const, rangemode: 'nonnegative' },
 }
 export const BITRATE_LAYOUT: PlotlyLayout = {
   yaxis: { title: { text: 'Bitrate (kbps)' } },
   yaxis2: { title: { text: 'Utilization Ratio' }, overlaying: 'y', side: 'right' as const },
 }
 export const THROUGHPUT_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'Throughput (kbps)' } } }
-export const STARTUP_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'Startup Ratio (%)' } } }
+export const STARTUP_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'Startup Ratio (%)' }, rangemode: 'nonnegative' } }
 export const DURATION_DIST_LAYOUT: PlotlyLayout = { yaxis: { title: { text: 'Sessions' } }, barcornerradius: 3 }
 export const EMPTY_PLOT_LAYOUT: PlotlyLayout = {}
 export const EMPTY_ROWS: never[] = []
 
+function formatRoundedMetric(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  return formatCount(Math.round(value))
+}
+
+function formatRebufferRate(value: unknown): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  return `${Number(value.toFixed(2))}%`
+}
+
 export const CONTENT_COLUMNS = [
   { accessorKey: 'content_id', header: 'Content ID' },
   { accessorKey: 'session_count', header: 'Sessions' },
-  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %' },
-  { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)' },
-  { accessorKey: 'avg_buffer_length', header: 'Avg Buffer (ms)' },
+  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %', cell: ({ getValue }: { getValue: () => unknown }) => formatRebufferRate(getValue()) },
+  { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'avg_buffer_length', header: 'Avg Buffer (ms)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
 ]
 export const REBUFFER_COUNTRY_COLUMNS = [
-  { accessorKey: 'country', header: 'Country' },
-  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %' },
+  {
+    accessorKey: 'country',
+    header: 'Country',
+    cell: ({ getValue }: { getValue: () => unknown }) => resolveCountryName(String(getValue() ?? '')),
+  },
+  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %', cell: ({ getValue }: { getValue: () => unknown }) => formatRebufferRate(getValue()) },
   { accessorKey: 'session_count', header: 'Sessions' },
-  { accessorKey: 'median_throughput', header: 'Median Throughput (kbps)' },
+  { accessorKey: 'median_throughput', header: 'Median Throughput (kbps)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
 ]
 export const REBUFFER_ASN_COLUMNS = [
   { accessorKey: 'label', header: 'ASN' },
-  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %' },
+  { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %', cell: ({ getValue }: { getValue: () => unknown }) => formatRebufferRate(getValue()) },
   { accessorKey: 'session_count', header: 'Sessions' },
-  { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)' },
-  { accessorKey: 'avg_buffer_length', header: 'Avg Buffer (ms)' },
+  { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'avg_buffer_length', header: 'Avg Buffer (ms)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
 ]
 export const STREAMING_FORMAT_COLUMNS = [
   { accessorKey: 'streaming_format', header: 'Format' },
   { accessorKey: 'session_count', header: 'Sessions' },
+]
+export const BITRATE_LADDER_COLUMNS = [
+  { accessorKey: 'tier', header: 'Bitrate Tier' },
+  { accessorKey: 'session_count', header: 'Sessions', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'request_count', header: 'Segments', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'rebuffer_rate', header: 'Starvation %', cell: ({ getValue }: { getValue: () => unknown }) => formatRebufferRate(getValue()) },
+]
+export const STREAM_TYPE_COLUMNS = [
+  { accessorKey: 'stream_type', header: 'Stream Type' },
+  { accessorKey: 'session_count', header: 'Sessions', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
+  { accessorKey: 'request_count', header: 'Requests', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
 ]

@@ -1,5 +1,3 @@
-"""Real OpenSSL/Caddy TLS contract tests; all PKI/processes are temporary."""
-
 from __future__ import annotations
 
 import contextlib
@@ -17,8 +15,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
-from scripts.lib import admin_tls
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts/admin_certificates.py"
@@ -65,8 +61,6 @@ def pki(certificate_temp):
     wrong = temp / "wrong"
     cli("client-request", "--out", wrong, "--name", "rogue")
     cli("sign-client", "--out", wrong, "--state", rogue, "--password-file", password, "--csr", wrong / "rogue.csr")
-    # Deliberately expired and wrong-purpose leaves: test helpers only,
-    # production CLI rejects nonpositive lifetimes and enforces purpose.
     from datetime import UTC, datetime
 
     from cryptography import x509
@@ -208,7 +202,7 @@ def run_gateway(pki, host: str, bundle: Path, name: str):
     if not shutil.which("caddy"):
         if os.getenv("ADMIN_MTLS_TEST_REQUIRED") == "1":
             pytest.fail("Missing validation tool: caddy >=2.8 (install explicitly)")
-        pytest.skip("Optional Caddy runtime not installed; scripts/perf_gate.sh --validate-admin-gateway requires it")
+        pytest.skip("Optional Caddy runtime not installed; set ADMIN_MTLS_TEST_REQUIRED=1 to require it")
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     thread.start()
@@ -260,7 +254,6 @@ def run_gateway(pki, host: str, bundle: Path, name: str):
             upstream.shutdown()
             upstream.server_close()
             thread.join(timeout=5)
-        # No gateway credential in Caddy startup/runtime logs.
         assert env["ADMIN_GATEWAY_SECRET"] not in logs
 
 
@@ -367,8 +360,6 @@ def test_ip_origin_valid_client_with_foreign_sni_reaches_upstream(pki, ip_gatewa
 
 
 def test_ip_origin_client_still_verifies_server_name(pki, ip_gateway):
-    # Production clients keep hostname verification: the IP-SAN server cert
-    # does not satisfy a foreign name.
     with pytest.raises(ssl.SSLCertVerificationError):
         tls_request(pki, ip_gateway, pki["client"] / "client.crt", pki["client"] / "operator.key", sni="evil.example")
 
@@ -443,60 +434,9 @@ def test_every_tls_handshake_shares_one_client_auth_policy(pki, gateway):
 
 
 def test_upstream_error_logs_do_not_contain_gateway_credential(pki, gateway):
-    # Force Caddy's default HTTP error logger, not just its access logger.
-    # The fixture checks all runtime log output after process termination.
     response = tls_request(pki, gateway, pki["client"] / "client.crt", pki["client"] / "operator.key", "/api/fail")
     assert response.startswith(b"HTTP/1.1 502")
     assert gateway[1]["ADMIN_GATEWAY_SECRET"].encode() not in response
-
-
-def test_stdlib_diagnostic_transport_verifies_real_server_and_client_tls(pki, monkeypatch):
-    server_dir = pki["temp"] / "diagnostic-server"
-    cli(
-        "server",
-        "--out",
-        server_dir,
-        "--state",
-        pki["state"],
-        "--password-file",
-        pki["password"],
-        "--host",
-        "127.0.0.1",
-    )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(server_dir / "server.crt", server_dir / "server.key")
-    context.load_verify_locations(pki["state"] / "client-ca.crt")
-    context.verify_mode = ssl.CERT_REQUIRED
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    origin = f"https://127.0.0.1:{server.server_port}"
-    for name in (
-        "ADMIN_GATEWAY_CLIENT_ORIGIN",
-        "ADMIN_GATEWAY_CLIENT_CERT",
-        "ADMIN_GATEWAY_CLIENT_KEY",
-        "ADMIN_GATEWAY_SERVER_CA",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    config = {
-        "origin": origin,
-        "cert": str(pki["client"] / "client.crt"),
-        "key": str(pki["client"] / "operator.key"),
-        "ca": str(pki["state"] / "server-ca.crt"),
-    }
-    try:
-        monkeypatch.setenv("ADMIN_GATEWAY_ENDPOINTS", json.dumps({"remote-high-scale": config}))
-        admin_tls.validate_admin_tls_config()
-        with admin_tls.admin_urlopen(f"{origin}/api/bootstrap") as response:
-            assert response.status == 200
-        monkeypatch.setenv("ADMIN_GATEWAY_ENDPOINTS", "{}")
-        with pytest.raises(OSError):
-            admin_tls.admin_urlopen(f"{origin}/api/bootstrap")
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
 
 IMAGE_CONTEXT = ROOT / "deploy/admin-gateway"
@@ -515,7 +455,7 @@ def gateway_image():
     if not shutil.which("docker") or _docker("info", check=False).returncode != 0:
         if os.getenv("ADMIN_MTLS_TEST_REQUIRED") == "1":
             pytest.fail("Missing validation tool: running docker daemon (start it explicitly)")
-        pytest.skip("Docker daemon unavailable; scripts/perf_gate.sh --validate-admin-gateway requires it")
+        pytest.skip("Docker daemon unavailable; set ADMIN_MTLS_TEST_REQUIRED=1 to require it")
     tag = f"fla-admin-gateway-test:{os.getpid()}"
     _docker("build", "-q", "-t", tag, str(IMAGE_CONTEXT))
     try:
@@ -524,20 +464,18 @@ def gateway_image():
         _docker("rmi", "-f", tag, check=False)
 
 
+@pytest.mark.timeout(300)
 def test_upstream_caddy_filecap_cannot_exec_with_all_capabilities_dropped(gateway_image):
-    # Root-cause pin: the official binary's cap_net_bind_service file capability
-    # is outside the empty bounding set, so the kernel refuses exec outright.
-    upstream = _docker("run", "--rm", *HARDENING, "caddy:2.11.7-alpine", "caddy", "version", check=False)
-    assert upstream.returncode != 0
-    assert b"operation not permitted" in upstream.stderr + upstream.stdout
+    upstream_cap = _docker("run", "--rm", "--user", "0:0", "caddy:2.11.9-alpine", "getcap", "/usr/bin/caddy")
+    assert b"cap_net_bind_service" in upstream_cap.stdout
+    stripped_cap = _docker("run", "--rm", "--user", "0:0", gateway_image, "getcap", "/usr/bin/caddy")
+    assert stripped_cap.stdout.strip() == b""
     stripped = _docker("run", "--rm", *HARDENING, gateway_image, "caddy", "version")
-    assert stripped.stdout.startswith(b"v2.11.7")
+    assert stripped.stdout.startswith(b"v2.11.9")
 
 
 @pytest.fixture(scope="module")
 def container_gateway(pki, gateway_image):
-    # Stream bundle + shared Caddyfile into a tmpfs instead of bind-mounting, so
-    # the test does not depend on which host paths the Docker VM shares.
     staging = pki["temp"] / "image-input"
     staging.mkdir(mode=0o700)
     (staging / "Caddyfile").write_bytes(CONFIG.read_bytes())
@@ -611,6 +549,7 @@ def container_gateway(pki, gateway_image):
         assert env["ADMIN_GATEWAY_SECRET"].encode() not in logs.stdout + logs.stderr
 
 
+@pytest.mark.timeout(300)
 def test_hardened_container_enforces_client_mtls(pki, container_gateway):
     with pytest.raises((ssl.SSLError, ConnectionResetError)):
         tls_request(pki, container_gateway)
@@ -627,29 +566,17 @@ def test_hardened_container_enforces_client_mtls(pki, container_gateway):
             sni=sni,
             host="admin.localhost",
         )
-        # Unreachable upstream: a 502 proves TLS + client auth succeeded in-container.
         assert response.startswith(b"HTTP/1.1 502")
         assert b"forged" not in response
 
 
-# ── Merged from tests/test_security_topology.py ──
-
-"""Consolidated tests for test_security_topology."""
-
-
-# Trust topology invariant — every test in this file pins one of the two
-# protections that keep request.client.host on the real client IP.
-# (scoped pytestmark) pytestmark = pytest.mark.security_regression
 import asyncio
 
 import pytest
 
-# ── 1. Startup assertion behavior ──────────────────────────────────────────
-
 
 @pytest.mark.security_regression
 def test_startup_assertion_warns_when_unset(monkeypatch):
-    """No env vars set → warns but does not raise (local dev mode)."""
     from unittest.mock import patch
 
     from backend import main
@@ -668,14 +595,12 @@ def test_startup_assertion_warns_when_unset(monkeypatch):
 
 @pytest.mark.security_regression
 def test_startup_assertion_passes_when_set(monkeypatch):
-    """With TRUSTED_PROXY_IPS set, function returns cleanly."""
     from unittest.mock import patch
 
     from backend import main
 
     monkeypatch.setenv("TRUSTED_PROXY_IPS", "127.0.0.1")
     with patch.object(main.logging, "info") as mock_info:
-        # Should not raise.
         main._enforce_proxy_headers_configured()
     assert mock_info.called, "expected info log when TRUSTED_PROXY_IPS is set"
     call_msg = " ".join(str(a) for a in mock_info.call_args.args)
@@ -684,7 +609,6 @@ def test_startup_assertion_passes_when_set(monkeypatch):
 
 @pytest.mark.security_regression
 def test_startup_assertion_fatals_when_strict(monkeypatch):
-    """In strict mode (REQUIRE_PROXY_HEADERS=1) the missing env var aborts boot."""
     from backend import main
 
     monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
@@ -696,8 +620,6 @@ def test_startup_assertion_fatals_when_strict(monkeypatch):
 
 @pytest.mark.security_regression
 def test_startup_assertion_fatals_when_strict_data_dir_check_set(monkeypatch):
-    """Production sets STRICT_DATA_DIR_CHECK=1 — that should also force strict
-    proxy-headers enforcement so prod can't accidentally boot without it."""
     from backend import main
 
     monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
@@ -741,11 +663,7 @@ def test_startup_assertion_accepts_pinned_subnet(monkeypatch):
     assert mock_info.called
 
 
-# ── 2. uvicorn ProxyHeadersMiddleware end-to-end ───────────────────────────
-
-
 def _run_through_proxy_middleware(*, peer_ip: str, xff: str | None, trusted_hosts: str | None):
-    """Drive uvicorn's ProxyHeadersMiddleware and return the rewritten client."""
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
     captured: dict = {}
@@ -797,16 +715,11 @@ def _run_through_proxy_middleware(*, peer_ip: str, xff: str | None, trusted_host
 
 @pytest.mark.security_regression
 def test_proxy_headers_trusts_xff_only_from_loopback():
-    """The production config (trusted_hosts="127.0.0.1") must rewrite XFF when
-    the peer is 127.0.0.1 (= Caddy on this host) and IGNORE XFF when the peer
-    is anything else."""
-    # Loopback peer + XFF set → middleware rewrites to the XFF value.
     res = _run_through_proxy_middleware(peer_ip="127.0.0.1", xff="203.0.113.7", trusted_hosts="127.0.0.1")
     assert res["client"][0] == "203.0.113.7", (
         f"loopback peer + XFF=203.0.113.7 should rewrite client to 203.0.113.7, got {res['client']}"
     )
 
-    # Non-loopback peer + XFF set → must NOT rewrite (untrusted XFF source).
     res = _run_through_proxy_middleware(peer_ip="8.8.8.8", xff="203.0.113.7", trusted_hosts="127.0.0.1")
     assert res["client"][0] == "8.8.8.8", (
         f"non-loopback peer should keep its peer IP regardless of XFF, got {res['client']}"
@@ -830,9 +743,6 @@ def test_without_proxy_headers_xff_is_ignored_entirely():
     assert res["client"][0] == "127.0.0.1", f"with no proxy trust, peer IP should win, got {res['client']}"
 
 
-# ── 3. Middleware-layer Host-spoof regression ──────────────────────────────
-
-
 @pytest.mark.security_regression
 def test_admin_host_spoof_rejected_after_phase0_fix():
     """Security regression test: a remote peer (uvicorn rewrote
@@ -844,57 +754,39 @@ def test_admin_host_spoof_rejected_after_phase0_fix():
     from backend.utils import tunnel
     from backend.utils.remote_access import is_request_remote
 
-    # Reset tunnel manager to ensure we don't accidentally honor the x-remote-analyst
-    # fallback during this test.
     tunnel.reset_for_tests()
-
-    async def _fake_send(_):
-        pass
+    app = FastAPI()
 
     async def _fake_receive():
         return {"type": "http.request", "body": b"", "more_body": False}
 
-    # Synthesise a request whose TCP peer is a public IP and Host header is
-    # spoofed to 'localhost'. Pre-fix this would have been classified local;
-    # post-fix it's remote because the peer != loopback.
-    scope = {
-        "type": "http",
-        "method": "GET",
-        "path": "/api/dashboard",
-        "headers": [(b"host", b"localhost")],
-        "query_string": b"",
-        "client": ("8.8.8.8", 31337),
-        "app": FastAPI(),
-    }
-    request = Request(scope, receive=_fake_receive)
-    assert is_request_remote(request) is True, "remote peer with Host:localhost must classify as remote"
+    def _make_host_spoof_request(peer_ip: str) -> Request:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/dashboard",
+            "headers": [(b"host", b"localhost")],
+            "query_string": b"",
+            "client": (peer_ip, 31337),
+            "app": app,
+        }
+        return Request(scope, receive=_fake_receive)
 
-    # And the inverse: a loopback peer with NO marker → admin (the only path
-    # legitimate admin connections take).
-    scope_admin = dict(scope)
-    scope_admin["client"] = ("127.0.0.1", 31337)
-    scope_admin["headers"] = [(b"host", b"localhost")]
-    req_admin = Request(scope_admin, receive=_fake_receive)
-    assert is_request_remote(req_admin) is False, "loopback peer + no marker = admin"
+    assert is_request_remote(_make_host_spoof_request("8.8.8.8")) is True, (
+        "remote peer with Host:localhost must classify as remote"
+    )
+    assert is_request_remote(_make_host_spoof_request("127.0.0.1")) is False, "loopback peer + no marker = admin"
 
-
-# ── Merged from test_trust_topology.py ──────────────────────────────────────────────
 
 from pathlib import Path
 
 import pytest
-
-# (scoped pytestmark) pytestmark = pytest.mark.security_regression
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _read(rel: str) -> str:
     return (REPO_ROOT / rel).read_text(encoding="utf-8")
-
-
-# ── 1. Caddyfile trust topology ──────────────────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -921,8 +813,6 @@ def test_caddyfile_rewrites_xff_only_when_peer_is_fastly():
 
 @pytest.mark.security_regression
 def test_caddyfile_share_login_rate_limit_present():
-    """5 share-login attempts per minute, keyed by Fastly-Client-IP.
-    Bounds brute force on the share passcode."""
     caddyfile = _read("Caddyfile")
     assert "/api/share/login" in caddyfile
     assert "rate_limit @share_login" in caddyfile
@@ -940,22 +830,14 @@ def test_caddyfile_injects_proxied_by_caddy_header():
     assert 'request_header X-Proxied-By-Caddy "true"' in caddyfile
 
 
-# ── 2. docker-compose.prod.yml backend hardening ─────────────────────────────
-
-
 @pytest.mark.security_regression
 def test_compose_prod_backend_binds_loopback_only():
-    """``--host 127.0.0.1`` keeps the backend off the public interface.
-    Combined with the GCP/AWS/Azure firewall this is defense in depth."""
     compose = _read("docker-compose.prod.yml")
     assert '"--host",\n        "127.0.0.1",' in compose, "backend --host not loopback"
 
 
 @pytest.mark.security_regression
 def test_compose_prod_backend_passes_proxy_headers_flag():
-    """uvicorn ``--proxy-headers`` populates request.client.host from
-    X-Forwarded-For (only when the TCP peer is in
-    ``--forwarded-allow-ips``)."""
     compose = _read("docker-compose.prod.yml")
     assert '"--proxy-headers"' in compose
 
@@ -971,34 +853,26 @@ def test_compose_prod_backend_pins_forwarded_allow_ips_to_loopback():
 
 @pytest.mark.security_regression
 def test_compose_prod_backend_has_memory_cap():
-    """Container memory cap so an OOM-killer event doesn't take out the
-    whole VM (sshd, caddy). Pre-2026-06-04 absence of this took down
-    the host multiple times."""
     compose = _read("docker-compose.prod.yml")
     assert "mem_limit:" in compose, "backend mem_limit missing"
     assert "memswap_limit:" in compose, "backend memswap_limit missing"
 
 
 @pytest.mark.security_regression
-def test_compose_prod_bounds_duckdb_connections_below_container_limit():
-    """The single-host deployment must survive dashboard and cron overlap."""
+def test_compose_prod_bounds_worker_and_backend_memory_below_container_limit():
     compose = _read("docker-compose.prod.yml")
-    assert "DUCKDB_POOL_WARM_AT_BOOT=true" in compose
-    assert "DUCKDB_POOL_MAX_SIZE=4" in compose
-    assert "DUCKDB_POOL_CONN_MEMORY_LIMIT=${DUCKDB_POOL_CONN_MEMORY_LIMIT:-6GB}" in compose
-    assert "DUCKDB_MEMORY_LIMIT=6GB" in compose
-    assert "PARTIAL_HOUR_MERGE_ENABLED=${PARTIAL_HOUR_MERGE_ENABLED:-true}" in compose
-
-
-# ── 3. backend/main.py middleware order (ADR-04) ─────────────────────────────
+    assert "BACKEND_GRACEFUL_RESTART_RSS_MB=9000" in compose
+    assert "HIGH_SCALE_WORKER_THREADS=1" in compose
+    assert "HIGH_SCALE_MAX_BATCH_BYTES=6291456" in compose
+    assert "HIGH_SCALE_MAX_BATCH_OBJECTS=10" in compose
+    assert "CLICKHOUSE_URL" in compose
 
 
 @pytest.mark.security_regression
 def test_middleware_order_declaration_matches_runtime():
-    """``MIDDLEWARE_ORDER`` tuple in main.py matches the actual
-    ``app.user_middleware`` tuple at boot. A reorder that compiles is
-    not enough to ship — the boot assertion in main.py crashes start-up
-    on divergence; this test catches the same drift at PR time."""
+    """``MIDDLEWARE_ORDER`` in ``backend/routers/root_system.py`` (re-exported on ``backend.main``, ADR-04)
+    must match ``app.user_middleware`` at boot; ``assert_middleware_order`` crashes startup on
+    divergence and this test catches drift in CI."""
     from backend.main import MIDDLEWARE_ORDER, app
 
     actual = tuple(m.cls.__name__ for m in app.user_middleware)
@@ -1007,15 +881,11 @@ def test_middleware_order_declaration_matches_runtime():
 
 @pytest.mark.security_regression
 def test_middleware_order_is_compress_outermost_cors_innermost():
-    """Spelled-out order assertion (independent of MIDDLEWARE_ORDER) so
-    a refactor of the tuple constant has to face this test, not just
-    rewrite the assertion target."""
     from backend.main import app
 
     names = tuple(m.cls.__name__ for m in app.user_middleware)
     assert names[0] == "CompressMiddleware", "Compress not outermost"
     assert names[-1] == "CORSMiddleware", "CORS not innermost"
-    # The two telemetry layers sit between Compress and RemoteAccess
     assert "BaseHTTPMiddleware" in names, "telemetry decorator missing"
     assert "TelemetryResponseBodyMiddleware" in names, "telemetry body backstop missing"
     assert "RemoteAccessMiddleware" in names, "remote-access firewall missing"
@@ -1032,7 +902,6 @@ def test_assert_middleware_order_crashes_on_violation():
     from backend.main import assert_middleware_order
 
     bad_app = FastAPI()
-    # Add CORS without anything else — won't match MIDDLEWARE_ORDER
     bad_app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -1042,9 +911,6 @@ def test_assert_middleware_order_crashes_on_violation():
     )
     with pytest.raises(RuntimeError, match="Middleware order violation"):
         assert_middleware_order(bad_app)
-
-
-# ── Merged from test_no_trace_leakage_sweep.py ──────────────────────────────────────────────
 
 
 import pytest
@@ -1092,7 +958,6 @@ def test_query_errors_decorator_does_not_leak_trace():
     assert "trace" not in json.dumps(detail).lower() or "traceback" not in r.text.lower(), (
         f"stack-trace leakage regression — response leaked traceback. body={r.text[:500]}"
     )
-    # Also assert the structured detail does not include a 'trace' key
     if isinstance(detail, dict):
         assert "trace" not in detail, f"detail leaked 'trace' key: {detail}"
 
@@ -1134,13 +999,10 @@ def test_real_routes_do_not_leak_trace_on_forced_500(url):
     with TestClient(app) as client:
         r = client.get(url)
 
-    # No 'Traceback' substring anywhere in the response body — even if the
-    # status code is 200/404/400, no leakage is allowed.
     assert "Traceback (most recent call last)" not in r.text, (
         f"response leaked a Python traceback for {url}; body[:500]={r.text[:500]}"
     )
 
-    # If the response is JSON, additionally assert no detail.trace key.
     try:
         body = r.json()
     except json.JSONDecodeError:

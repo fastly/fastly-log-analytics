@@ -1,7 +1,5 @@
-"""Transform rt.fastly.com JSON into SSE metrics_tick payloads.
-
-Pure function — no I/O, no state. The ``Data`` array from the RT API
-contains one entry per second; we aggregate into a single tick.
+"""Transform rt.fastly.com JSON into SSE metrics_tick payloads and coordinate
+background real-time polling via ``RealtimePoller`` / ``RealtimeMetricsPublisher``.
 """
 
 from __future__ import annotations
@@ -16,6 +14,7 @@ from typing import Any, cast
 
 import httpx
 
+from backend.core.cache_state import ratio
 from backend.core.retry import retry_call
 from backend.utils.http import make_client
 
@@ -51,7 +50,6 @@ def transform_rt_response(rt_json: dict) -> dict:
     total_synth = 0
     total_bandwidth = 0
     total_shield = 0
-    total_shield_resp_bytes = 0
     total_waf_blocked = 0
     total_waf_logged = 0
     total_waf_passed = 0
@@ -159,9 +157,6 @@ def transform_rt_response(rt_json: dict) -> dict:
         total_synth += int(agg.get("synth", 0))
         total_bandwidth += int(agg.get("resp_body_bytes", 0)) + int(agg.get("resp_header_bytes", 0))
         total_shield += int(agg.get("shield", 0))
-        total_shield_resp_bytes += int(agg.get("shield_resp_body_bytes", 0)) + int(
-            agg.get("shield_resp_header_bytes", 0)
-        )
         total_waf_blocked += int(agg.get("waf_blocked", 0))
         total_waf_logged += int(agg.get("waf_logged", 0))
         total_waf_passed += int(agg.get("waf_passed", 0))
@@ -247,10 +242,9 @@ def transform_rt_response(rt_json: dict) -> dict:
             if count:
                 status_breakdown[code_key] = status_breakdown.get(code_key, 0) + count
 
-    cache_total = total_hits + total_miss
-    cache_hit_ratio = (total_hits / cache_total) if cache_total > 0 else 0.0
+    cache_hit_ratio = ratio("hit_ratio", {"hit": total_hits, "miss": total_miss}) or 0.0
     error_rate = (total_errors / total_requests) if total_requests > 0 else 0.0
-    shield_hit_ratio = (total_shield / total_requests) if total_requests > 0 else 0.0
+    shield_hit_ratio = ratio("hit_ratio", {"hit": total_shield_hit_requests, "miss": total_shield_miss_requests}) or 0.0
 
     degraded_pops = [
         name
@@ -279,10 +273,10 @@ def transform_rt_response(rt_json: dict) -> dict:
     compute_req_time_ms = round(sum_compute_req_time / n, 2)
     compute_ram_avg = round(total_compute_ram / n)
 
-    vcl_recv_time_ms = round((sum_recv_sub_time / n) * 1000, 2)
-    vcl_fetch_time_ms = round((sum_fetch_sub_time / n) * 1000, 2)
-    vcl_deliver_time_ms = round((sum_deliver_sub_time / n) * 1000, 2)
-    vcl_error_time_ms = round((sum_error_sub_time / n) * 1000, 2)
+    vcl_recv_time_ms = round((sum_recv_sub_time / n) / 1_000_000, 2)
+    vcl_fetch_time_ms = round((sum_fetch_sub_time / n) / 1_000_000, 2)
+    vcl_deliver_time_ms = round((sum_deliver_sub_time / n) / 1_000_000, 2)
+    vcl_error_time_ms = round((sum_error_sub_time / n) / 1_000_000, 2)
 
     top_pops = sorted(
         [
@@ -292,7 +286,7 @@ def transform_rt_response(rt_json: dict) -> dict:
                 "errors": c["errors"],
                 "hits": c.get("hits", 0),
                 "miss": c.get("miss", 0),
-                "hit_ratio": round(c.get("hits", 0) / c["requests"], 4) if c["requests"] > 0 else 0.0,
+                "hit_ratio": round(ratio("hit_ratio", {"hit": c.get("hits", 0), "miss": c.get("miss", 0)}) or 0.0, 4),
                 "error_rate": round(c["errors"] / c["requests"], 4) if c["requests"] > 0 else 0.0,
             }
             for name, c in pop_counters.items()
@@ -399,6 +393,8 @@ def gap_tick_payload(ts: int = 0) -> dict:
     responded within 1 second.  Keeps the SSE cadence at 1 tick/s so the
     frontend chart scrolls smoothly even during low-traffic lulls."""
     payload = transform_rt_response({"Data": [], "Timestamp": ts, "AggregateDelay": 0})
+    if ts > 0:
+        payload["timestamp"] = datetime.fromtimestamp(ts, tz=UTC).isoformat()
     payload["data"]["requests_per_second"] = 0
     return payload
 
@@ -430,14 +426,8 @@ def error_tick_payload(last_good: dict | None = None) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Realtime metrics polling coordinator (folded from backend.core.realtime.poller)
-# ---------------------------------------------------------------------------
-
-import types
-
-from backend.celery_app import _InProcessPublisher
 from backend.config import SSE_BACKPLANE
+from backend.ingest_status import _InProcessPublisher
 
 BUFFER_SIZE = 120
 
@@ -447,11 +437,32 @@ class RealtimeMetricsPublisher(_InProcessPublisher):
 
     publisher: Any = None
 
-    def __init__(self) -> None:
+    def __init__(self, history_ttl_seconds: float = 15.0) -> None:
         super().__init__(replay_size=BUFFER_SIZE)
+        self._history_ttl_seconds = history_ttl_seconds
+        self._last_publish_mono: dict[str, float] = {}
+
+    def publish(self, service_id: str, payload: dict) -> None:
+        with self._lock:
+            self._last_publish_mono[service_id] = time.monotonic()
+        super().publish(service_id, payload)
+
+    def clear_history(self, service_id: str) -> None:
+        with self._lock:
+            self._replay.pop(service_id, None)
+            self._last_publish_mono.pop(service_id, None)
 
     def get_recent_ticks(self, service_id: str, count: int = 60) -> list[dict]:
         with self._lock:
+            last_mono = self._last_publish_mono.get(service_id)
+            if (
+                last_mono is not None
+                and self._history_ttl_seconds > 0
+                and (time.monotonic() - last_mono) > self._history_ttl_seconds
+            ):
+                self._replay.pop(service_id, None)
+                self._last_publish_mono.pop(service_id, None)
+                return []
             buf = self._replay.get(service_id)
             if not buf:
                 return []
@@ -461,21 +472,13 @@ class RealtimeMetricsPublisher(_InProcessPublisher):
 if SSE_BACKPLANE == "valkey":
     from backend.utils.telemetry import ValkeyPublisher
 
-    publisher: ValkeyPublisher | RealtimeMetricsPublisher = ValkeyPublisher("realtime", history_size=BUFFER_SIZE)
+    publisher: ValkeyPublisher | RealtimeMetricsPublisher = ValkeyPublisher(
+        "realtime", history_size=BUFFER_SIZE, history_ttl_seconds=15
+    )
     setattr(publisher, "publisher", None)
 else:
     publisher = RealtimeMetricsPublisher()
 
-
-class _PublisherShimModule(types.ModuleType):
-    def __getattr__(self, name: str):
-        if name == "publisher":
-            override = publisher.__dict__.get("publisher")
-            return override if override is not None else publisher
-        return getattr(sys.modules[__name__], name)
-
-
-sys.modules[f"{__name__}.publisher"] = _PublisherShimModule(f"{__name__}.publisher")
 
 RT_BASE = "https://rt.fastly.com"
 POLL_INTERVAL = 1
@@ -505,7 +508,6 @@ class _ServiceState:
     thread: threading.Thread | None = None
     last_error: str | None = None
     last_good: dict[str, Any] | None = None
-    last_good_at: datetime | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -537,18 +539,18 @@ class RealtimePoller:
         idle_cycles = 0
         session = make_client()
 
-        # Setup redis for leader election if valkey is active
         redis_client: Any = None
         pod_id = ""
         from backend.config import SSE_BACKPLANE
 
         if SSE_BACKPLANE == "valkey":
-            import os
             import uuid
 
             from redis import Redis
 
-            broker_url = os.environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
+            from backend.config import valkey_url
+
+            broker_url = valkey_url("redis://localhost:6379/0")
             redis_client = Redis.from_url(broker_url, decode_responses=True)
             pod_id = str(uuid.uuid4())
 
@@ -559,9 +561,16 @@ class RealtimePoller:
                     if publisher.subscriber_count(service_id) == 0:
                         idle_cycles += 1
                         if idle_cycles > 1:
-                            logger.debug("RT poller suspending for %s (no subscribers)", service_id)
-                            state.thread = None
-                            return
+                            with self._lock:
+                                if publisher.subscriber_count(service_id) == 0:
+                                    logger.debug("RT poller suspending for %s (no subscribers)", service_id)
+                                    state.cursor = 0
+                                    state.last_good = None
+                                    if hasattr(publisher, "clear_history"):
+                                        publisher.clear_history(service_id)
+                                    state.thread = None
+                                    return
+                                idle_cycles = 0
                     else:
                         idle_cycles = 0
 
@@ -588,20 +597,23 @@ class RealtimePoller:
                         if rt_json is not None:
                             state.cursor = rt_json.get("Timestamp", state.cursor)
                             data_points = rt_json.get("Data") or []
-                            if is_backfill and len(data_points) > 1:
+                            if len(data_points) > 1:
                                 base_ts = state.cursor - len(data_points)
                                 for i, point in enumerate(data_points):
                                     ts = datetime.fromtimestamp(base_ts + i, tz=UTC).isoformat()
                                     tick = transform_single_second(point, ts)
                                     publisher.publish(service_id, tick)
                                 state.last_good = tick
-                                state.last_good_at = datetime.now(UTC)
-                            else:
+                            elif len(data_points) == 1:
                                 tick = transform_rt_response(rt_json)
+                                if state.cursor > 0:
+                                    tick["timestamp"] = datetime.fromtimestamp(
+                                        max(0, state.cursor - 1), tz=UTC
+                                    ).isoformat()
                                 state.last_good = tick
-                                state.last_good_at = datetime.now(UTC)
-                                if not is_backfill:
-                                    publisher.publish(service_id, tick)
+                                publisher.publish(service_id, tick)
+                            elif not is_backfill:
+                                publisher.publish(service_id, gap_tick_payload(state.cursor))
                             state.last_error = None
                         else:
                             tick = error_tick_payload(state.last_good)
@@ -678,4 +690,3 @@ poller = RealtimePoller()
 poller.__dict__.update({k: v for k, v in sys.modules[__name__].__dict__.items() if not k.startswith("__")})
 poller.__dict__["poller"] = poller
 poller.__dict__["RealtimePoller"] = RealtimePoller
-setattr(sys.modules[__name__], "manager", sys.modules[__name__])

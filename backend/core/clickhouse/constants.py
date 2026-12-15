@@ -29,6 +29,10 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "high_scale_batch_publications",
         "request_facts",
         "request_aggregates",
+        "request_aggregates_1h",
+        "request_insight_hourly_v2",
+        "request_insight_hourly_v2_repair",
+        "request_insight_hourly_v2_repair_marker",
         "rum_vitals_facts",
         "rum_error_facts",
         "cmcd_projection_facts",
@@ -42,6 +46,8 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "performance_scatter_samples",
         "security_minute_dimensions",
         "network_minute_dimensions",
+        "slo_burn_5m",
+        "slo_burn_hourly",
     }
 )
 CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
@@ -64,6 +70,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "source_object_version",
         "line_ordinal",
         "transform_version",
+        "capture_v1",
         "country",
         "client_ip",
         "url",
@@ -71,6 +78,9 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "cmcd",
         "client_id",
         "request_event_id",
+        "req_id",
+        "edge_sid",
+        "trace_id",
         "metric_name",
         "metric_value",
         "metric_rating",
@@ -121,9 +131,13 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "pop",
         "tls",
         "ttfb",
+        "resource_url",
+        "sample_rate",
         "error_line",
         "error_col",
         "latency_sum_ms",
+        "latency_min_us",
+        "latency_max_us",
         "latency_p50_ms",
         "latency_p95_ms",
         "latency_p99_ms",
@@ -144,6 +158,8 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "ploss_sum",
         "ploss_count",
         "component_count",
+        "first_byte_count",
+        "last_byte_count",
         "edge_processing_sum_ms",
         "origin_wait_sum_ms",
         "origin_download_sum_ms",
@@ -152,6 +168,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "origin_ms",
         "edge_ms",
         "cache",
+        "semantic_version",
     }
 )
 CLICKHOUSE_ALLOWED_TABLES = frozenset({CLICKHOUSE_FACT_TABLE}) | CLICKHOUSE_HIGH_SCALE_TABLES
@@ -161,8 +178,8 @@ CLICKHOUSE_TABLE_COLUMNS = {
 }
 _DDL_PASSWORD = re.compile(r"(\bIDENTIFIED\s+WITH\s+\w+\s+BY\s+)'(?:[^'\\]|\\.|'')*'", re.IGNORECASE)
 
-# Per-query settings callers may add. They travel as HTTP settings (never as SQL text, where a user
-# comment could swallow them) and may only narrow what a query can read or return, never widen it.
+# Per-query settings callers may add. They travel as HTTP settings, never as SQL text where a user
+# comment could swallow them. Read settings may only narrow work; the insert token only deduplicates retries.
 _QUERY_SETTINGS = frozenset(
     {
         "additional_table_filters",
@@ -171,6 +188,10 @@ _QUERY_SETTINGS = frozenset(
         "result_overflow_mode",
         "max_rows_to_read",
         "read_overflow_mode",
+        "max_threads",
+        "optimize_aggregation_in_order",
+        "insert_deduplication_token",
+        "schema_inference_mode",
     }
 )
 _PARAM_ESCAPES = {
@@ -187,9 +208,10 @@ _PARAM_ESCAPES = {
 class ClickHouseError(RuntimeError):
     """Sanitized failure; insert timeouts can mean an ambiguously committed write."""
 
-    def __init__(self, reason: str, *, query_id: str, status_code: int | None = None):
+    def __init__(self, reason: str, *, query_id: str, status_code: int | None = None, ch_code: int | None = None):
         self.query_id = query_id
         self.status_code = status_code
+        self.ch_code = ch_code
         self.reason = reason
         suffix = f" (HTTP {status_code})" if status_code is not None else ""
         super().__init__(f"ClickHouse {reason}{suffix}; query_id={query_id}")
@@ -229,6 +251,7 @@ MAX_DATASET_ROWS = 1_000_000
 MAX_BATCH_ROWS = 10_000
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 MAX_ROW_BYTES = 64 * 1024
+PUBLICATION_HEARTBEAT_S = 60
 PAYLOAD_COLUMNS = ("source_identity", "row_ordinal", "timestamp", "country", "ip", "url", "conn_requests")
 ARTIFACT_SCHEMA = pa.schema(
     [

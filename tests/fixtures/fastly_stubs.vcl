@@ -1,27 +1,14 @@
 // Wrapper VCL for falco-driven semantic tests.
 //
 // The capture-VCL generator (backend.provision.generate_capture_vcl) emits
-// snippets meant for vcl_recv / vcl_fetch / vcl_deliver. Falco (the
-// open-source Fastly VCL linter / test runner) needs those snippets inside
-// a full, syntactically-valid VCL file with a backend declared and the
-// wrapping subroutines present. This file is that wrapper.
-//
-// The marker comments inside the subroutines below are substituted by the
-// test runner (str.replace) with the generated snippets. They render as
-// no-op comments to any VCL parser, so this file remains valid VCL on its
-// own (the IDE doesn't complain about template placeholders).
+// snippets meant for vcl_recv / vcl_fetch / vcl_deliver. Falco needs those
+// snippets inside a syntactically-valid VCL file with a backend declared and
+// wrapping subroutines present; marker comments below are replaced via str.replace.
 //
 // Why no vcl_recv wrapper here:
 // The generated recv snippet references proprietary Fastly variables
-// (fastly.ff.visits_this_service among others) that the open-source falco
-// parser cannot resolve at parse time. Wrapping recv in this template would
-// break every fetch/deliver test. When we want to exercise recv semantics
-// via falco, add a separate template that pre-binds the missing variables
-// via testing.inject_variable(...) rather than fighting Falco globally.
-//
-// Same caveat for the currently-skipped test_falco_origin_field_miss_pass_only
-// (fastly_info.state binding via !~ operator is broken in falco) — adding an
-// inject_variable stub here would let us re-enable that test.
+// (fastly.ff.visits_this_service among others) that open-source falco cannot
+// resolve at parse time without a separate testing.inject_variable(...) harness.
 
 backend F_origin {
     .connect_timeout = 1s;

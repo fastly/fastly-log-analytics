@@ -1,5 +1,6 @@
 import type { components } from '@/types/api.generated'
 import type { Service } from '@/stores/filterStore'
+import type { ProductRole } from '@/types/product-role'
 
 export type Schema<K extends keyof components['schemas']> = components['schemas'][K]
 
@@ -10,7 +11,6 @@ export function toService(s: components['schemas']['BootstrapService']): Service
     name: s.name || s.service_id,
     cmcdEnabled: s.cmcd_enabled ?? undefined,
     rum_enabled: s.rum_enabled ?? undefined,
-    is_high_scale: s.is_high_scale ?? undefined,
   }
 }
 
@@ -19,8 +19,14 @@ export function toService(s: components['schemas']['BootstrapService']): Service
  */
 export type ChartMetric = components['schemas']['AggregatesRequest']['chart_metric']
 
-// ── Wire-parity guards ────────────────────────────────────────────────────────
-//
+// Typed as a Record so a change to the generated union fails tsc until this list matches it.
+const CHART_METRICS: Record<ChartMetric, true> = {
+  requests: true, '5xx': true, '4xx': true, hit_rate: true, p50_latency: true, p95_latency: true,
+  p99_latency: true, throughput: true, req_size: true, ttfb: true, ttfb_ms: true,
+}
+
+export const isChartMetric = (value: string): value is ChartMetric => Object.hasOwn(CHART_METRICS, value)
+
 // The wire-safe backend response models (extra=allow + exclude_unset) generate
 // every field optional AND nullable, so several components keep deliberate
 // local row narrowings that encode what the producer actually always emits
@@ -73,15 +79,11 @@ export type WithRequiredNullable<T, K extends keyof StripIndex<T>> = Simplify<
   Omit<StripIndex<T>, K> & { [P in K]-?: Exclude<StripIndex<T>[P], undefined> }
 >
 
-// ── Shared request/response primitives ───────────────────────────────────────
-
 /** Sourced from the generated OpenAPI schema — includes the caller field. */
 export type DebugQuery = components['schemas']['DebugQuery']
 
 /** Sourced from the generated OpenAPI schema — includes the caller field. */
 export type DebugCall = components['schemas']['DebugCall']
-
-// ─────────────────────────────────────────────────────────────────────────────
 
 export type { components } from '@/types/api.generated'
 
@@ -89,7 +91,19 @@ export type ServiceConfig = components['schemas']['ServiceConfig']
 
 export type LogFieldsConfig = components['schemas']['LogFieldsConfig']
 
-export type BootstrapResponse = components['schemas']['BootstrapResponse']
+export type BootstrapResponse = components['schemas']['BootstrapResponse'] & {
+  build_sha?: string
+  user?: {
+    id?: string | null
+    role?: ProductRole | 'analyst-no-pii' | null
+  } | null
+  settings?: components['schemas']['BootstrapSettings'] & {
+    role?: ProductRole | 'analyst-no-pii' | null
+  }
+  capabilities?: components['schemas']['BootstrapCapabilities'] & {
+    invitable_roles?: ProductRole[] | null
+  }
+}
 
 export type DashboardTableData = components['schemas']['FieldAggregate']
 
@@ -109,11 +123,9 @@ export type SessionsResponse = components['schemas']['SessionsResponse']
 
 export type SessionDetailResponse = components['schemas']['SessionDetailResponse']
 
-// ── Filter Types & Payload Builder (folded from filters.ts) ──────────────────
-
 type FilterSpec = components["schemas"]["FilterSpec"]
-export type FilterMode = FilterSpec["mode"]
-export type FiltersPayload = Record<string, FilterSpec>
+export type FilterMode = FilterSpec["mode"] | "~" | "!~" | ">" | "<" | ">=" | "<="
+export type FiltersPayload = Record<string, FilterSpec | FilterSpec[]>
 
 export interface FilterPill {
   id: string
@@ -122,48 +134,42 @@ export interface FilterPill {
   mode: FilterMode
 }
 
+export function asFilterSpecs(entry: FilterSpec | FilterSpec[] | null | undefined): FilterSpec[] {
+  if (!entry) return []
+  return Array.isArray(entry) ? entry.filter((s): s is FilterSpec => Boolean(s)) : [entry]
+}
+
 /**
  * Build a FiltersPayload from an array of FilterPills.
  *
- * Dedup scheme: when the same column needs both an include AND an exclude
- * bucket, the second bucket gets a `_<n>` suffix (`country`, `country_1`).
- * hydrateFilterStoreFromUrl (lib/urlFilterHydration.ts) strips this suffix
- * on URL hydration, and the backend
- * (backend/repositories/utils/filters.py) strips it when building WHERE
- * clauses. As a consequence, column names literally ending in `_<digit>`
- * would be corrupted on round-trip. filterStore.addFilter guards entry —
- * any future field naming convention must avoid the collision.
+ * Groups pills by (column, mode). When a column has a single mode bucket it maps
+ * directly to a `FilterSpec`; when a column has multiple modes (e.g. include and
+ * exclude on the same column) it maps to `FilterSpec[]` under the exact column name.
  */
 export function buildFiltersPayload(filters: FilterPill[]): FiltersPayload {
+  const buckets = new Map<string, FilterSpec[]>()
+
+  for (const f of filters) {
+    let colBuckets = buckets.get(f.column)
+    if (!colBuckets) {
+      colBuckets = []
+      buckets.set(f.column, colBuckets)
+    }
+    let bucket = colBuckets.find((b) => b.mode === (f.mode as FilterSpec['mode']))
+    if (!bucket) {
+      bucket = { mode: f.mode as FilterSpec['mode'], values: [] }
+      colBuckets.push(bucket)
+    }
+    bucket.values!.push(f.value)
+  }
+
   const payload: FiltersPayload = {}
-
-  filters.forEach(f => {
-    let index = 0;
-    let targetKey: string | null = null;
-
-    while (true) {
-      const currentKey = index === 0 ? f.column : `${f.column}_${index}`;
-      if (!payload[currentKey]) {
-        targetKey = currentKey;
-        break;
-      } else if (payload[currentKey].mode === f.mode) {
-        targetKey = currentKey;
-        break;
-      }
-      index++;
-    }
-
-    if (!payload[targetKey]) {
-      payload[targetKey] = { mode: f.mode, values: [] };
-    }
-    payload[targetKey].values.push(f.value);
-  })
-
+  for (const [col, colBuckets] of buckets.entries()) {
+    payload[col] = colBuckets.length === 1 ? colBuckets[0] : colBuckets
+  }
   return payload
 }
 
-// ── Minimal Local Plotly Shapes (folded from plotly.ts) ──────────────────────
-//
 // react-plotly.js types `data` / `layout` / `config` as `unknown` and ships no plotly.js
 // typings; `plotly.js-cartesian-dist-min` has none either. These interfaces name the keys
 // this app actually reads or sets and leave every other Plotly attribute open through the
@@ -258,6 +264,7 @@ export interface PlotlyTrace {
   stackgroup?: string
   hovertemplate?: string
   width?: number | readonly number[]
+  offset?: number | readonly number[]
   marker?: Record<string, unknown>
   line?: Record<string, unknown>
   [key: string]: unknown

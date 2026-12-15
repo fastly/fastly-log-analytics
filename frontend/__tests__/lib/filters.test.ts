@@ -5,10 +5,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { applyShare, applySyncStatus, applySystemMetrics, makeCronRunsApplier } from '@/hooks/useSSE'
 import { buildFiltersPayload } from '@/types/api'
+import { applyUrlFiltersJsonToStore } from '@/lib/urlFilter'
+import { applySavedViewToStore } from '@/components/FilterBar/SavedViewControls'
 import {
   useFilterStore, useDebugStore, usePopGeoStore, useServiceStore,
-  useSessionRoleStore, useTimezoneStore, type Service,
+  selectIsRemoteAnalyst, useSessionRoleStore, useTimezoneStore, type Service,
 } from '@/stores/filterStore'
+import { DEFAULT_POP_GEO } from '@/lib/popGeo'
+import {
+  buildFilterNavigationHref,
+  resetUnfilteredDashboardRange,
+  resolveDashboardDefaultWindow,
+} from '@/lib/utils'
 import { createTestQueryClient } from '../helpers/page-smoke'
 
 const mockAddFilter = vi.fn()
@@ -23,7 +31,7 @@ beforeEach(() => {
   useDebugStore.setState({ enabled: false, apiCallsEnabled: false })
   usePopGeoStore.setState({ map: {} })
   useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false })
-  useSessionRoleStore.setState({ isRemoteAnalyst: false })
+  useSessionRoleStore.setState({ role: 'admin' })
   useTimezoneStore.setState({ mode: 'system', timezone: 'UTC' })
   useFilterStore.setState({
     ..._initial,
@@ -54,19 +62,36 @@ describe('buildFiltersPayload', () => {
       { id: '1', column: 'status', value: '200', mode: 'include' },
       { id: '2', column: 'status', value: '201', mode: 'include' },
     ])
-    expect(result.status.mode).toBe('include')
-    expect(result.status.values).toEqual(expect.arrayContaining(['200', '201']))
+    expect(result.status).toEqual({ mode: 'include', values: ['200', '201'] })
   })
 
-  it('include and exclude on the same column get separate keys', () => {
+  it('include and exclude on the same column produce an unambiguous list without numeric suffixing', () => {
     const result = buildFiltersPayload([
       { id: '1', column: 'status', value: '200', mode: 'include' },
       { id: '2', column: 'status', value: '500', mode: 'exclude' },
     ])
-    const keys = Object.keys(result)
-    expect(keys.some((k) => k === 'status' || k.startsWith('status_'))).toBe(true)
-    expect(keys).toHaveLength(2)
-    expect(keys.map((k) => result[k].mode)).toEqual(expect.arrayContaining(['include', 'exclude']))
+    expect(result).toEqual({
+      status: [
+        { mode: 'include', values: ['200'] },
+        { mode: 'exclude', values: ['500'] },
+      ],
+    })
+  })
+
+  it('keeps numeric-suffixed custom fields like response_1 distinct from response', () => {
+    const result = buildFiltersPayload([
+      { id: '1', column: 'response_1', value: 'alpha', mode: 'include' },
+      { id: '2', column: 'response_1', value: 'beta', mode: 'include' },
+      { id: '3', column: 'response_1', value: 'gamma', mode: 'exclude' },
+      { id: '4', column: 'response', value: 'ok', mode: 'include' },
+    ])
+    expect(result).toEqual({
+      response_1: [
+        { mode: 'include', values: ['alpha', 'beta'] },
+        { mode: 'exclude', values: ['gamma'] },
+      ],
+      response: { mode: 'include', values: ['ok'] },
+    })
   })
 
   it('multiple different columns each get their own key and match FiltersDict shape', () => {
@@ -79,8 +104,7 @@ describe('buildFiltersPayload', () => {
     expect(result.status).toBeDefined()
     expect(result.country).toBeDefined()
     expect(result.pop).toBeDefined()
-    expect(typeof result.ip.mode).toBe('string')
-    expect(Array.isArray(result.ip.values)).toBe(true)
+    expect(result.ip).toEqual({ mode: 'include', values: ['1.2.3.4'] })
   })
 })
 
@@ -131,6 +155,16 @@ describe('hydrateFilterStoreFromUrl', () => {
     setSearch('start_time=2026-01-01T00:00:00Z&end_time=2026-01-02T00:00:00Z')
     await hydrate()
     expect(mockSetRange).toHaveBeenCalledWith('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')
+  })
+
+  it('parses Insights start / end params and strips them after hydrating', async () => {
+    setSearch('start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z&filter_url=%2Fapi')
+    await hydrate()
+    expect(mockSetRange).toHaveBeenCalledWith('2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')
+    expect(mockAddFilter).toHaveBeenCalledWith('url', '/api', 'include')
+    const remaining = new URLSearchParams(window.location.search)
+    expect(remaining.get('start')).toBeNull()
+    expect(remaining.get('end')).toBeNull()
   })
 
   it.each(['24h', '5m'])('parses ?range=%s and calls setRelativeRange with computed start/end', async (token) => {
@@ -194,7 +228,7 @@ describe('Dashboard filter link contracts (Security, Network, Origin)', () => {
   it.each([
     ['Security: bot id', `/dashboard?filter__wellknown_bot_id=${encodeURIComponent('bot-123')}`, 'filter__wellknown_bot_id', 'bot-123'],
     ['Security: ngwaf bot', `/dashboard?filter__ngwaf_bot_name=${encodeURIComponent('scraperbot')}`, 'filter__ngwaf_bot_name', 'scraperbot'],
-    ['Security: tls fingerprint', `/dashboard?filter_tls_client_hello=${encodeURIComponent('abc123')}`, 'filter_tls_client_hello', 'abc123'],
+    ['Security: tls fingerprint', `/dashboard?filter_tls_ciphers_sha=${encodeURIComponent('abc123')}`, 'filter_tls_ciphers_sha', 'abc123'],
     ['Security: client IP', `/dashboard?filter_client_ip=${encodeURIComponent('1.2.3.4')}`, 'filter_client_ip', '1.2.3.4'],
     ['Network: POP', `/dashboard?filter_pop=${encodeURIComponent('JFK')}`, 'filter_pop', 'JFK'],
     ['Network: shield POP', `/dashboard?filter_shield_pop=${encodeURIComponent('IAD')}`, 'filter_shield_pop', 'IAD'],
@@ -245,12 +279,11 @@ describe('applySyncStatus, applySystemMetrics & applyShare', () => {
   it('fans non-null slices into their cache keys, skips null/omitted slices, and ignores non-object payloads', () => {
     const qc = makeQueryClient()
     const payload = {
-      health_snapshot: { status: 'ok' }, metric_history_1h: [{ t: 1, v: 2 }], queries_summary: { total: 42 },
+      health_snapshot: { status: 'ok' }, queries_summary: { total: 42 },
       slow_queries_count: 3, log_accounting: { rows: 1000 }, metadata_storage: { bytes: 9999 }, system_jobs: [{ id: 'job-1' }],
     }
     applySystemMetrics(qc, 'svc-1', payload)
     expect(qc.getQueryData(['admin', 'health-snapshot'])).toEqual(payload.health_snapshot)
-    expect(qc.getQueryData(['admin', 'metric-history-batch', '1h'])).toEqual(payload.metric_history_1h)
     expect(qc.getQueryData(['admin', 'overview', 'queries-summary'])).toEqual(payload.queries_summary)
     expect(qc.getQueryData(['admin', 'overview', 'slow-queries-count', 'svc-1'])).toEqual(payload.slow_queries_count)
     expect(qc.getQueryData(['admin', 'overview', 'log-accounting', 'svc-1'])).toEqual(payload.log_accounting)
@@ -407,6 +440,7 @@ describe('makeCronRunsApplier', () => {
         }),
     })
     const unsub = obs.subscribe(() => {})
+    vi.advanceTimersByTime(2_100)
 
     applier.apply({ task: 'log_discovery', status: 'running' })
     vi.advanceTimersByTime(100)
@@ -446,19 +480,54 @@ describe('filterStore actions (setRange, resetRange, addFilter, removeFilter, to
     expect(useFilterStore.getState().filters).toHaveLength(1)
   })
 
-  it('addFilter dedup-suffix guard drops /_\\d+$/ columns and allows embedded digits', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  it('addFilter accepts numeric-suffixed custom columns like response_1 and roundtrips URL & saved views without aliasing response', () => {
     const { addFilter } = useFilterStore.getState()
-    addFilter('response_1', 'foo', 'include')
+    addFilter('response_1', 'alpha', 'include')
+    addFilter('response_1', 'beta', 'include')
+    addFilter('response_1', 'gamma', 'exclude')
+    addFilter('response', 'ok', 'include')
     addFilter('field_42', 'bar', 'exclude')
-    expect(useFilterStore.getState().filters).toHaveLength(0)
-    expect(warn).toHaveBeenCalledTimes(2)
-    warn.mockRestore()
+    expect(useFilterStore.getState().filters).toHaveLength(5)
+    expect(useFilterStore.getState().filters.map((f) => [f.column, f.value, f.mode])).toEqual([
+      ['response_1', 'alpha', 'include'],
+      ['response_1', 'beta', 'include'],
+      ['response_1', 'gamma', 'exclude'],
+      ['response', 'ok', 'include'],
+      ['field_42', 'bar', 'exclude'],
+    ])
 
-    addFilter('status_code', '500', 'include')
-    addFilter('http2_pushes', '3', 'include')
-    addFilter('response', '200', 'include')
-    expect(useFilterStore.getState().filters).toHaveLength(3)
+    const payload = buildFiltersPayload(useFilterStore.getState().filters)
+    useFilterStore.getState().clearFilters()
+    expect(applyUrlFiltersJsonToStore(JSON.stringify(payload))).toBe(true)
+    expect(useFilterStore.getState().filters.map((f) => [f.column, f.value, f.mode])).toEqual([
+      ['response_1', 'alpha', 'include'],
+      ['response_1', 'beta', 'include'],
+      ['response_1', 'gamma', 'exclude'],
+      ['response', 'ok', 'include'],
+      ['field_42', 'bar', 'exclude'],
+    ])
+
+    const savedFilters = useFilterStore.getState().filters
+    useFilterStore.getState().clearFilters()
+    const applied = applySavedViewToStore({
+      id: '1',
+      service_id: 'svc-1',
+      name: 'numeric-suffix-view',
+      filters_json: JSON.stringify({ filters: savedFilters, _view_extras: {} }),
+      time_range_type: 'relative',
+      start_time: '2026-05-01T00:00:00.000Z',
+      end_time: '2026-05-08T00:00:00.000Z',
+      page: 'dashboard',
+      created_at: '2026-05-08T00:00:00.000Z',
+    } as Parameters<typeof applySavedViewToStore>[0])
+    expect(applied).toBe(true)
+    expect(useFilterStore.getState().filters.map((f) => [f.column, f.value, f.mode])).toEqual([
+      ['response_1', 'alpha', 'include'],
+      ['response_1', 'beta', 'include'],
+      ['response_1', 'gamma', 'exclude'],
+      ['response', 'ok', 'include'],
+      ['field_42', 'bar', 'exclude'],
+    ])
   })
 
   it('toggleFilterMode flips include <-> exclude only for the matching id and toggleEdgeOnly flips boolean', () => {
@@ -558,13 +627,13 @@ describe('debugStore, popGeoStore, serviceStore, sessionRoleStore & timezoneStor
     expect(parsed.state).toEqual({ activeServiceId: 'svc-1', services: [{ id: 'svc-1', name: 'S' }] })
   })
 
-  it('sessionRoleStore toggles analyst role without persisting to localStorage', () => {
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(false)
-    useSessionRoleStore.getState().setIsRemoteAnalyst(true)
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(true)
+  it('sessionRoleStore toggles canonical role without persisting to localStorage', () => {
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(false)
+    useSessionRoleStore.getState().setRole('analyst')
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(true)
     expect(Object.keys(window.localStorage).find((k) => /role|analyst/i.test(k))).toBeUndefined()
-    useSessionRoleStore.getState().setIsRemoteAnalyst(false)
-    expect(useSessionRoleStore.getState().isRemoteAnalyst).toBe(false)
+    useSessionRoleStore.getState().setRole('admin')
+    expect(selectIsRemoteAnalyst(useSessionRoleStore.getState())).toBe(false)
   })
 
   it('timezoneStore updates manual/system timezones, persists, and migrates pre-v1 blobs', () => {
@@ -586,5 +655,93 @@ describe('debugStore, popGeoStore, serviceStore, sessionRoleStore & timezoneStor
     window.localStorage.setItem('timezone-storage', JSON.stringify({ state: { timezone: 'Asia/Tokyo', mode: 'system' }, version: 1 }))
     useTimezoneStore.persist.rehydrate()
     expect(useTimezoneStore.getState()).toMatchObject({ timezone: 'Asia/Tokyo', mode: 'system' })
+  })
+
+  it('DEFAULT_POP_GEO provides fallback city/country/state entries while initial store stays empty', () => {
+    expect(usePopGeoStore.getState().map).toEqual({})
+    expect(DEFAULT_POP_GEO.SJC).toMatchObject({ city: 'San Jose', country: 'us' })
+    expect(Object.keys(DEFAULT_POP_GEO).length).toBeGreaterThanOrEqual(190)
+    usePopGeoStore.getState().setMap({ ...DEFAULT_POP_GEO, SJC: { city: 'Override', country: 'US', region: 'CA', state: 'CA' } })
+    expect(usePopGeoStore.getState().map.SJC?.city).toBe('Override')
+    expect(usePopGeoStore.getState().map.IAD?.city).toBeTruthy()
+  })
+})
+
+describe('buildFilterNavigationHref & resolveDashboardDefaultWindow', () => {
+  it('strips carried time range when navigating to /dashboard without active filters, but preserves it with filters or on other routes', () => {
+    const unfilteredParams = new URLSearchParams(
+      'range=1h&start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z',
+    )
+    expect(buildFilterNavigationHref('/dashboard', 'svc-1', unfilteredParams)).toBe('/dashboard?service=svc-1')
+
+    const filteredUrlParams = new URLSearchParams(
+      'range=1h&filters=%7B%22country%22%3A%7B%22mode%22%3A%22include%22%2C%22values%22%3A%5B%22US%22%5D%7D%7D',
+    )
+    expect(buildFilterNavigationHref('/dashboard', 'svc-1', filteredUrlParams)).toBe(
+      '/dashboard?range=1h&filters=%7B%22country%22%3A%7B%22mode%22%3A%22include%22%2C%22values%22%3A%5B%22US%22%5D%7D%7D&service=svc-1',
+    )
+
+    expect(
+      buildFilterNavigationHref('/dashboard', 'svc-1', new URLSearchParams('range=1h'), {
+        hasActiveFilters: true,
+      }),
+    ).toBe('/dashboard?range=1h&service=svc-1')
+
+    expect(buildFilterNavigationHref('/security', 'svc-1', new URLSearchParams('range=1h'))).toBe(
+      '/security?range=1h&service=svc-1',
+    )
+  })
+
+  it('resolves [now - 24h, now] when log history >= 24h or empty, and clamps to exact [earliest_log_at, now] when < 24h', () => {
+    const now = new Date('2026-11-29T20:00:00.000Z')
+    expect(resolveDashboardDefaultWindow(now, null)).toEqual({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: false,
+    })
+    expect(resolveDashboardDefaultWindow(now, '2026-11-26T20:00:00.000Z')).toEqual({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: false,
+    })
+    expect(resolveDashboardDefaultWindow(now, '2026-11-29T18:00:00.000Z')).toEqual({
+      startTime: '2026-11-29T18:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: true,
+    })
+    const skewed = resolveDashboardDefaultWindow(now, '2026-11-29T20:00:05.000Z')
+    expect(skewed).toEqual({
+      startTime: '2026-11-29T19:59:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      clampedToExtents: true,
+    })
+    expect(Date.parse(skewed.startTime)).toBeLessThan(Date.parse(skewed.endTime))
+  })
+
+  it('resetUnfilteredDashboardRange resets unfiltered range state and skips when filters or edgeOnly are active', () => {
+    const now = new Date('2026-11-29T20:00:00.000Z')
+    useFilterStore.getState().setRelativeRange('7d', '2026-11-22T20:00:00.000Z', '2026-11-29T20:00:00.000Z')
+    expect(resetUnfilteredDashboardRange('2026-11-29T17:30:00.000Z', now)).toBe(true)
+    expect(useFilterStore.getState()).toMatchObject({
+      relativeRange: null,
+      isAutoRange: true,
+      compareMode: false,
+      startTime: '2026-11-29T17:30:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+    })
+
+    useFilterStore.getState().addFilter('country', 'US', 'include')
+    useFilterStore.getState().setRange('2026-11-29T00:00:00.000Z', '2026-11-29T01:00:00.000Z')
+    expect(resetUnfilteredDashboardRange(null, now)).toBe(false)
+    expect(useFilterStore.getState()).toMatchObject({
+      isAutoRange: false,
+      startTime: '2026-11-29T00:00:00.000Z',
+      endTime: '2026-11-29T01:00:00.000Z',
+    })
+
+    useFilterStore.getState().clearFilters()
+    useFilterStore.getState().toggleEdgeOnly()
+    expect(resetUnfilteredDashboardRange(null, now)).toBe(false)
+    expect(useFilterStore.getState().isAutoRange).toBe(false)
   })
 })

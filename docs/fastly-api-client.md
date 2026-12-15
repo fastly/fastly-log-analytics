@@ -14,6 +14,8 @@ bypassing it.
   backoff and jitter.
 - The policy is **method-blind**: POST, PUT and DELETE are retried exactly like
   GET.
+- Only GET retries honor a `Retry-After` header, and only for HTTP 429 or 503.
+  Other methods and statuses use the exponential backoff with jitter.
 
 ## Duplicate-resource risk on POST
 

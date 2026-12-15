@@ -7,8 +7,7 @@ and nothing is dropped — an existing, populated database is left intact.
 Any DDL failure is printed with the offending statement and the script
 exits nonzero (errors are never swallowed).
 
-The backend and the Celery workers now ensure this schema themselves at
-startup; this script remains the explicit ops entry point for
+The backend ensures this schema itself at startup; this script remains the explicit ops entry point for
 provisioning a database ahead of a deploy, or for re-checking one by
 hand.
 """
@@ -17,6 +16,7 @@ import os
 import sys
 
 from backend.core.metadata.base import apply_pg_schema, get_pg_pool
+from backend.utils.pii_masking import redact_error_text
 
 
 def setup() -> None:
@@ -32,7 +32,7 @@ def setup() -> None:
                     applied, raced = apply_pg_schema(cur)
         except Exception as e:
             print("Error applying schema statement:")
-            print(e)
+            print(redact_error_text(e))
             sys.exit(1)
 
         if raced:

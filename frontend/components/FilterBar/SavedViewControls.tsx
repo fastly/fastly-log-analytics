@@ -9,7 +9,7 @@ import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { useBootstrapPending } from '@/hooks/useBootstrap'
 import { useDeferredDeleteWithUndo } from '@/hooks/useSSE'
 import { useFilterStore, useServiceStore } from '@/stores/filterStore'
-import type { FilterPill } from '@/types/api'
+import type { FilterMode, FilterPill } from '@/types/api'
 import type { components } from '@/types/api.generated'
 import { Button } from '@/components/ui/button'
 import {
@@ -43,7 +43,7 @@ export type SavedView = components['schemas']['SavedViewRecord']
 export interface SavedViewStoreSnapshot {
   edgeOnly: boolean
   compareMode: boolean
-  addFilter: (column: string, value: string, mode: 'include' | 'exclude') => void
+  addFilter: (column: string, value: string, mode: FilterMode) => void
   clearFilters: () => void
   setRange: (start: string, end: string) => void
   setRelativeRange: (label: string, start: string, end: string) => void
@@ -78,7 +78,6 @@ export function applySavedViewToStore(
   const store = liveState ?? fallbackStore
   if (!store) return false
 
-  // Edge-only toggle — flip if it differs from current.
   if (extras?.edgeOnly != null && extras.edgeOnly !== store.edgeOnly) store.toggleEdgeOnly()
 
   // Compare-mode toggle + range MUST run BEFORE setRelativeRange / setRange
@@ -233,8 +232,8 @@ export function ViewSelector() {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
   const queryClient = useQueryClient()
 
-  // Perf audit Phase D: useBootstrap seeds ['views', service_id] in
-  // its queryFn. Gate on bootstrap pending so this query hits the
+  // useBootstrap seeds ['views', service_id] in its queryFn.
+  // Gate on bootstrap pending so this query hits the
   // seeded cache on cold load instead of racing the seed.
   const bootstrapPending = useBootstrapPending()
 

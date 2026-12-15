@@ -26,12 +26,6 @@ import { cn, formatCount, formatCountMaybe, keyByOccurrence } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
 import type { InsightCardData } from '@/types/api'
 import {
-  BotFindingModal,
-  CacheCollapseModal,
-  ImpossibleDistanceModal,
-  ScriptedTrafficModal,
-} from './InsightDetailModal'
-import {
   buildInvestigateHref,
   DeltaIndicator,
   InsightCardSkeleton,
@@ -49,15 +43,28 @@ import type {
   ScriptedTrafficData,
 } from './types'
 
+const BotFindingModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.BotFindingModal),
+  { ssr: false },
+)
+const CacheCollapseModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.CacheCollapseModal),
+  { ssr: false },
+)
+const ImpossibleDistanceModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.ImpossibleDistanceModal),
+  { ssr: false },
+)
+const ScriptedTrafficModal = dynamic(
+  () => import('./InsightDetailModal').then((m) => m.ScriptedTrafficModal),
+  { ssr: false },
+)
+
 export {
-  BotFindingModal,
   buildInvestigateHref,
-  CacheCollapseModal,
   DeltaIndicator,
-  ImpossibleDistanceModal,
   InsightCardSkeleton,
   InsightStatCard,
-  ScriptedTrafficModal,
   SEVERITY_BADGE_CLASS,
   SEVERITY_ICON,
   SEVERITY_ICON_COLOR,
@@ -346,13 +353,9 @@ export function InsightDataModal({
   )
 }
 
-// Lazy-load the help modal: its index statically imports ~28KB of
-// per-insight help copy (InsightHelpModal/sections/*) that otherwise ships
-// in the /insights route chunk even though most users never open a help
-// dialog. next/dynamic(ssr:false) defers that chunk to the first help-button
-// click. The `helpEverOpened` latch below keeps the modal mounted after the
-// first open (so Radix's close animation still plays) while still keeping
-// the chunk off the cold-load critical path.
+// Lazy-load InsightHelpModal (~28KB of per-insight help copy) via next/dynamic(ssr:false)
+// on first help-button click, then keep it mounted via `helpEverOpened` so Dialog's
+// close animation plays without shipping help copy in the cold /insights chunk.
 const InsightHelpModal = dynamic(
   () => import('./InsightHelpModal').then((m) => m.InsightHelpModal),
   { ssr: false },
@@ -362,9 +365,10 @@ export interface InsightCardProps {
   insight: InsightCardData
   windowHours: string
   baselineHours: string
+  limitationHint?: string
 }
 
-export function InsightCard({ insight, windowHours, baselineHours }: InsightCardProps) {
+export function InsightCard({ insight, windowHours, baselineHours, limitationHint: _limitationHint }: InsightCardProps) {
   const [isHelpOpen, setIsHelpOpen] = useState(false)
   // Latches true on first help-button click so the lazy InsightHelpModal
   // mounts once and stays mounted (close animation), loading its chunk only
@@ -425,7 +429,13 @@ export function InsightCard({ insight, windowHours, baselineHours }: InsightCard
         </CardHeader>
 
         <CardContent className="flex-1 flex flex-col pt-0">
-          <p className="text-sm font-medium my-2 leading-snug">{insight.summary}</p>
+          <p
+            role={insight.severity === 'error' ? 'alert' : undefined}
+            data-variant={insight.severity === 'error' ? 'destructive' : undefined}
+            className="text-sm font-medium my-2 leading-snug"
+          >
+            {insight.summary}
+          </p>
 
           {insight.items && insight.items.length > 0 && (
             <div className="space-y-1.5 mt-1">
@@ -465,41 +475,51 @@ export function InsightCard({ insight, windowHours, baselineHours }: InsightCard
         />
       )}
 
-      <InsightDataModal
-        insight={insight}
-        isOpen={isDataModalOpen}
-        onOpenChange={setIsDataModalOpen}
-        onMapClick={(data) => setSelectedMapItem(data)}
-        onCacheCollapseClick={(url) => setSelectedCollapseUrl(url)}
-        onScriptedTrafficClick={(data) => setSelectedScriptedItem(data)}
-        onBotFindingClick={(data) => setSelectedBotFindingItem(data)}
-      />
+      {isDataModalOpen && (
+        <InsightDataModal
+          insight={insight}
+          isOpen={isDataModalOpen}
+          onOpenChange={setIsDataModalOpen}
+          onMapClick={(data) => setSelectedMapItem(data)}
+          onCacheCollapseClick={(url) => setSelectedCollapseUrl(url)}
+          onScriptedTrafficClick={(data) => setSelectedScriptedItem(data)}
+          onBotFindingClick={(data) => setSelectedBotFindingItem(data)}
+        />
+      )}
 
-      <ImpossibleDistanceModal
-        isOpen={!!selectedMapItem}
-        onOpenChange={(open) => !open && setSelectedMapItem(null)}
-        data={selectedMapItem}
-      />
+      {selectedMapItem && (
+        <ImpossibleDistanceModal
+          isOpen={!!selectedMapItem}
+          onOpenChange={(open) => !open && setSelectedMapItem(null)}
+          data={selectedMapItem}
+        />
+      )}
 
-      <CacheCollapseModal
-        isOpen={!!selectedCollapseUrl}
-        onOpenChange={(open) => !open && setSelectedCollapseUrl(null)}
-        url={selectedCollapseUrl}
-        windowHours={windowHours}
-        baselineHours={baselineHours}
-      />
+      {selectedCollapseUrl && (
+        <CacheCollapseModal
+          isOpen={!!selectedCollapseUrl}
+          onOpenChange={(open) => !open && setSelectedCollapseUrl(null)}
+          url={selectedCollapseUrl}
+          windowHours={windowHours}
+          baselineHours={baselineHours}
+        />
+      )}
 
-      <ScriptedTrafficModal
-        isOpen={!!selectedScriptedItem}
-        onOpenChange={(open) => !open && setSelectedScriptedItem(null)}
-        data={selectedScriptedItem}
-      />
+      {selectedScriptedItem && (
+        <ScriptedTrafficModal
+          isOpen={!!selectedScriptedItem}
+          onOpenChange={(open) => !open && setSelectedScriptedItem(null)}
+          data={selectedScriptedItem}
+        />
+      )}
 
-      <BotFindingModal
-        isOpen={!!selectedBotFindingItem}
-        onOpenChange={(open) => !open && setSelectedBotFindingItem(null)}
-        data={selectedBotFindingItem}
-      />
+      {selectedBotFindingItem && (
+        <BotFindingModal
+          isOpen={!!selectedBotFindingItem}
+          onOpenChange={(open) => !open && setSelectedBotFindingItem(null)}
+          data={selectedBotFindingItem}
+        />
+      )}
     </>
   )
 }

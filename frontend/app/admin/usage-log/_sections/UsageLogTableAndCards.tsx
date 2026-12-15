@@ -2,11 +2,12 @@
 
 import React from 'react'
 import { Database, Zap, Globe, DollarSign } from 'lucide-react'
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { formatAbbreviatedCount, formatBytes, formatCount } from '@/lib/utils'
 import type { components } from '@/types/api'
 import { Button } from '@/components/ui/button'
 import { StatCard } from '@/components/ui/confirm-dialog'
+import { UsageLogKpiHelp } from '../../_sections/AdminHelp'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -244,6 +245,7 @@ export function UsageLogKpiCards({ agg, isLoading, isRefreshing }: UsageLogKpiCa
     >
       <StatCard
         title="FOS Class A Ops"
+        helpContent={<UsageLogKpiHelp title="FOS Class A Ops" />}
         value={agg ? formatAbbreviatedCount(agg.total_class_a) : '—'}
         icon={Zap}
         iconClassName="text-blue-500"
@@ -258,6 +260,7 @@ export function UsageLogKpiCards({ agg, isLoading, isRefreshing }: UsageLogKpiCa
       />
       <StatCard
         title="FOS Class B Ops"
+        helpContent={<UsageLogKpiHelp title="FOS Class B Ops" />}
         value={agg ? formatAbbreviatedCount(agg.total_class_b) : '—'}
         icon={Database}
         iconClassName="text-green-500"
@@ -272,6 +275,7 @@ export function UsageLogKpiCards({ agg, isLoading, isRefreshing }: UsageLogKpiCa
       />
       <StatCard
         title="CDN Egress"
+        helpContent={<UsageLogKpiHelp title="CDN Egress" />}
         value={agg ? formatBytes(agg.total_cdn_bytes) : '—'}
         icon={Globe}
         iconClassName="text-purple-500"
@@ -293,6 +297,7 @@ export function UsageLogKpiCards({ agg, isLoading, isRefreshing }: UsageLogKpiCa
       />
       <StatCard
         title="Est. Total Cost"
+        helpContent={<UsageLogKpiHelp title="Est. Total Cost" />}
         value={agg ? `$${agg.estimated_cost_total.toFixed(2)}` : '—'}
         icon={DollarSign}
         iconClassName="text-amber-500"

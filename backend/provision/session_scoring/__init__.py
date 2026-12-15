@@ -10,7 +10,7 @@ from backend.core.fastly.client import (
     fastly,
     fastly_raw,
     get_active_version,
-    list_s3_endpoints,
+    list_log_endpoints,
     list_vcl_snippets,
 )
 from backend.core.vcl_generator import VclSafetyError, validate_quoted_literal
@@ -25,7 +25,6 @@ from backend.provision.session_scoring.orchestrate import (
     _add_scoring_custom_fields,
     _clone_swap_snippet,
     _remove_scoring_custom_fields,
-    _update_live_scoring_snippet,
     disable_scoring,
     enable_scoring,
     merge_scoring_custom_fields,
@@ -175,7 +174,6 @@ __all__ = [
     "_scoring_service_name",
     "_store_id",
     "_tenant_matrix_path",
-    "_update_live_scoring_snippet",
     "_write_matrix_to_kv",
     "delete_scoring_service",
     "deliver_snippet",
@@ -193,7 +191,7 @@ __all__ = [
     "generate_scoring_vcl",
     "get_active_version",
     "info",
-    "list_s3_endpoints",
+    "list_log_endpoints",
     "list_vcl_snippets",
     "merge_scoring_custom_fields",
     "miss_snippet",

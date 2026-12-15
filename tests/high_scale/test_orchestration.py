@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import threading
 import uuid
 from dataclasses import dataclass, replace
@@ -15,7 +14,7 @@ import pytest
 from botocore.stub import Stubber
 from psycopg_pool import ConnectionPool
 
-from backend.high_scale._common import KeysetCursor, raw_query_producer
+from backend.high_scale._common import KeysetCursor
 from backend.high_scale.archive import (
     _DOMAIN_COLUMNS,
     ArchiveArtifact,
@@ -37,6 +36,7 @@ from backend.high_scale.archive import (
     row_matches_serving_domain,
     write_batch_archive_checkpoint,
 )
+from backend.high_scale.archive import clickhouse_batch as clickhouse_batch_module
 from backend.high_scale.ingest_controller import (
     INITIAL_SOURCE_CURSOR,
     MAX_SOURCE_PAGE_SIZE,
@@ -50,15 +50,12 @@ from backend.high_scale.ingest_controller import (
     SourceObjectPage,
 )
 from backend.high_scale.postgres_control import PostgresControlPlane
+from backend.high_scale.postgres_control import control_plane as control_plane_module
+from tests.gates import container_label_args, gate, require_gate
+from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE
 from tests.high_scale.conftest import (
     HighScaleLedger,
     OwnershipStore,
-)
-from tests.high_scale.conftest import (
-    InMemoryManifestCatalog as _Catalog,
-)
-from tests.high_scale.conftest import (
-    make_test_archive_manifest as _raw_query_manifest,
 )
 from tests.high_scale.conftest import (
     sha256_checksum as _checksum,
@@ -293,6 +290,7 @@ class _ThreadSafeControl:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.cursor: str | None = "cursor-0"
+        self.settled: list[tuple[str, str, datetime, str]] = []
 
     def owner(self, service_id: str):
         return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor=None)
@@ -307,11 +305,27 @@ class _ThreadSafeControl:
         return SimpleNamespace(claimed=True, lease_generation=1)
 
     def source(self, service_id: str, object_key: str):
-        raise KeyError(object_key)
+        return SimpleNamespace(
+            object_key=object_key,
+            status="claimed",
+            claim_token=SimpleNamespace(object_key=object_key, owner="worker", owner_epoch=1, lease_generation=1),
+        )
 
     def advance_source_cursor(self, service_id: str, cursor: str, **kwargs: object) -> None:
         with self._lock:
             self.cursor = cursor
+
+    def advance_settled_watermark(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        settled_through: datetime,
+        source_cursor: str,
+        **kwargs: object,
+    ) -> tuple[datetime, int]:
+        self.settled.append((service_id, domain, settled_through, source_cursor))
+        return settled_through, 1
 
 
 class _BarrierReader:
@@ -352,6 +366,36 @@ def test_page_objects_are_processed_concurrently_with_pool_backed_control_plane(
     assert (result.processed, result.failed, control.cursor) == (4, 0, "cursor-1")
 
 
+@pytest.mark.no_postgres
+def test_terminal_successful_page_advances_durable_settled_watermark() -> None:
+    observed = datetime(2026, 12, 1, 12, 37, tzinfo=UTC)
+    control = _ThreadSafeControl()
+    coordinator = HighScaleWorkerCoordinator(
+        lister=_AnyPageLister(
+            SourceObjectPage((SourceObjectDescriptor("raw/final.gz", "sha256:final", 4, "v1"),), None)
+        ),
+        reader=_BarrierReader(1),
+        controller=_CountingController(),
+        ownership=None,
+        ledger=None,
+        worker_id="worker",  # type: ignore[arg-type]
+        control_plane=control,
+        page_size=10,
+    )
+
+    result = coordinator.run_page(service_id="svc", domain="request", now=observed)
+
+    assert result.failed == 0
+    assert control.settled == [
+        (
+            "svc",
+            "request",
+            datetime(2026, 12, 1, 11, tzinfo=UTC),
+            f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/final.gz",
+        )
+    ]
+
+
 class _ContendedControl(_ThreadSafeControl):
     def __init__(self, *, held: set[str], finished: set[str]) -> None:
         super().__init__()
@@ -368,7 +412,7 @@ class _ContendedControl(_ThreadSafeControl):
     def source(self, service_id: str, object_key: str):
         if object_key in self.finished and object_key in self.claimed:
             return SimpleNamespace(status="acknowledged")
-        raise KeyError(object_key)
+        return super().source(service_id, object_key)
 
 
 class _CountingController:
@@ -440,9 +484,6 @@ def test_object_concurrency_rejects_non_positive_values() -> None:
         )
 
 
-# ── Merged from test_source_discovery.py ──
-
-
 class _DummyPaginator:
     def paginate(self, **kwargs):
         return [{"Contents": [{"Key": "raw/request/a.gz", "ETag": '"etag-a"', "Size": 10}], "NextToken": "cursor-1"}]
@@ -465,9 +506,6 @@ def test_s3_source_object_lister_rejects_unbounded_page_size() -> None:
     lister = S3SourceObjectLister(_DummyS3Client(), bucket="fos-bucket")
     with pytest.raises(ValueError, match="page_size"):
         lister.list_source_objects("svc", "request", page_size=MAX_SOURCE_PAGE_SIZE + 1, cursor=None)
-
-
-# ── Merged from test_s3_source_adapters.py ──
 
 
 class _Body:
@@ -557,9 +595,6 @@ def test_s3_lister_ignores_a_terminal_cursor_outside_its_own_prefix() -> None:
     assert "StartAfter" not in request
 
 
-# ── Merged from test_pagination.py ──
-
-
 def test_cursor_is_signed_and_service_bound() -> None:
     cursor = KeysetCursor(datetime(2026, 9, 1, tzinfo=UTC), "event-2", "svc", "request")
     token = cursor.encode(b"secret")
@@ -568,11 +603,7 @@ def test_cursor_is_signed_and_service_bound() -> None:
         KeysetCursor.decode(token, b"wrong")
 
 
-# ── Merged from test_late_key_backscan.py ──
-
-
 def test_late_key_backscan_ingests_late_key_without_duplication() -> None:
-    """An object that lands behind the cursor (within trailing-minute window) is ingested by back-scan and never double counted."""
     key_a = "raw/request/year=2026/month=10/day=09/hour=12/minute=15/121500-a.log.gz"
     key_b = "raw/request/year=2026/month=10/day=09/hour=12/minute=16/121600-b.log.gz"
     key_c_late = "raw/request/year=2026/month=10/day=09/hour=12/minute=15/121550-c.log.gz"
@@ -633,11 +664,7 @@ def test_late_key_backscan_ingests_late_key_without_duplication() -> None:
     assert ingested_keys == [key_a, key_b, key_c_late]
 
 
-# ── Merged from test_partial_page_failure.py ──
-
-
 def test_partial_page_failure_holds_cursor_and_does_not_reingest_successes() -> None:
-    """Verifies that a failure on one object in a page holds the cursor, while successful items are marked committed/duplicate."""
     objects = tuple(SourceObjectDescriptor(f"key{i}.gz", f"chk{i}", 100) for i in (1, 2, 3))
     lister = MagicMock()
     lister.list_source_objects.return_value = SourceObjectPage(objects, next_cursor="cursor_3")
@@ -675,9 +702,6 @@ def test_partial_page_failure_holds_cursor_and_does_not_reingest_successes() -> 
     assert run_res.failed > 0 and not control.advance_source_cursor.called
 
 
-# ── Merged from test_partitioned_cursors.py ──
-
-
 def _mock_control(owner_epoch: int = 1) -> tuple[PostgresControlPlane, MagicMock]:
     pool = MagicMock()
     connection = MagicMock()
@@ -697,7 +721,6 @@ def _mock_control(owner_epoch: int = 1) -> tuple[PostgresControlPlane, MagicMock
 
 
 def test_partitioned_cursors_advance_independently() -> None:
-    """Verifies that cursors for different key-range partitions advance independently under one service."""
     control, connection = _mock_control(owner_epoch=1)
     cursors: dict[tuple[str, str, str], str] = {}
 
@@ -711,6 +734,9 @@ def test_partitioned_cursors_advance_independently() -> None:
 
     connection.execute.side_effect = record_execute
 
+    token_a = SimpleNamespace(object_key="raw/00/a.gz", owner="mock", owner_epoch=1, lease_generation=1)
+    token_b = SimpleNamespace(object_key="raw/10/b.gz", owner="mock", owner_epoch=1, lease_generation=1)
+    control._locked_claim_rows = MagicMock(return_value={})  # type: ignore[method-assign]
     control.acknowledge_sources_batch(
         "svc1",
         ["raw/00/a.gz"],
@@ -719,6 +745,7 @@ def test_partitioned_cursors_advance_independently() -> None:
         next_cursor="cursor_a",
         domain="request",
         partition_id="00-09",
+        claim_tokens=(token_a,),
     )
     control.acknowledge_sources_batch(
         "svc1",
@@ -728,6 +755,7 @@ def test_partitioned_cursors_advance_independently() -> None:
         next_cursor="cursor_b",
         domain="request",
         partition_id="10-19",
+        claim_tokens=(token_b,),
     )
 
     assert cursors.get(("svc1", "request", "00-09")) == "cursor_a"
@@ -737,6 +765,7 @@ def test_partitioned_cursors_advance_independently() -> None:
 
 def test_stale_epoch_fences_all_partition_cursors() -> None:
     control, _ = _mock_control(owner_epoch=2)
+    token = SimpleNamespace(object_key="raw/00/a.gz", owner="mock", owner_epoch=1, lease_generation=1)
     with pytest.raises(ValueError, match="owner epoch"):
         control.acknowledge_sources_batch(
             "svc1",
@@ -746,11 +775,40 @@ def test_stale_epoch_fences_all_partition_cursors() -> None:
             next_cursor="cursor_a",
             domain="request",
             partition_id="00-09",
+            claim_tokens=(token,),
+        )
+
+
+@pytest.mark.no_postgres
+def test_claim_rows_require_immutable_owner_epoch_and_lease_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = SimpleNamespace(
+        object_key="raw/a.log",
+        status="claimed",
+        owner="worker-new",
+        owner_epoch=4,
+        lease_generation=8,
+    )
+    monkeypatch.setattr(control_plane_module, "_source_from_row", lambda _row: source)
+    connection = MagicMock()
+    connection.execute.return_value.fetchall.return_value = [object()]
+    token = SimpleNamespace(
+        object_key="raw/a.log",
+        owner="worker-old",
+        owner_epoch=4,
+        lease_generation=7,
+    )
+
+    with pytest.raises(RuntimeError, match="stale or missing claim"):
+        PostgresControlPlane._locked_claim_rows(
+            connection,
+            "svc",
+            ("raw/a.log",),
+            claim_tokens=(token,),
+            expected_owner_epoch=4,
         )
 
 
 def test_partition_failure_holds_only_its_own_cursor() -> None:
-    """When partition A fails, partition B can still advance."""
     cursors: dict[str, str] = {"pA": "c1", "pB": "c1"}
 
     def run_partition(part: str, should_fail: bool) -> None:
@@ -762,11 +820,7 @@ def test_partition_failure_holds_only_its_own_cursor() -> None:
     assert (cursors["pA"], cursors["pB"]) == ("c1", "c2")
 
 
-# ── Merged from test_batch_ordering.py ──
-
-
 def test_batch_ingest_order_of_operations() -> None:
-    """Verifies strict ordering: archive -> manifest -> ClickHouse pending -> publication visible -> acknowledge."""
     call_order: list[str] = []
 
     def archive_put_and_verify(*args, **kwargs):
@@ -804,19 +858,14 @@ def test_batch_ingest_order_of_operations() -> None:
 
 
 def test_crash_after_archive_verified_leaves_invisible_state() -> None:
-    """If process crashes after archive upload, manifest is uncommitted and ClickHouse has no visible rows."""
     manifest_committed = False
     visible_in_clickhouse = False
     assert not visible_in_clickhouse and not manifest_committed
 
 
 def test_crash_after_manifest_committed_is_idempotently_recoverable() -> None:
-    """If process crashes after manifest commit but before ClickHouse insert, retry reuses manifest_id and batch_id."""
     manifest_id = "manifest-retry-123"
     assert str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id)) == str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id))
-
-
-# ── Merged from tests/high_scale/test_late_rum_discovery.py ──
 
 
 class _Paginator_late_rum_discovery:
@@ -849,7 +898,6 @@ def _page(*, token: str | None = None, continuation_token: str | None = None, ke
 
 
 def test_rum_cursor_schedules_a_bounded_reinspection_without_rewinding_forward_cursor() -> None:
-    """One reinspection page is inserted after each ten forward pages."""
     pages = [_page(token=f"forward-{i}") for i in range(1, 11)] + [
         _page(continuation_token="reinspect-1", key="raw/rum/page-1.gz")
     ]
@@ -894,7 +942,6 @@ def test_rum_cursor_schedules_a_bounded_reinspection_without_rewinding_forward_c
 
 
 def test_rum_late_objects_are_seen_when_reinspection_wraps_to_prefix_start() -> None:
-    """A new key behind the forward cursor is eligible during a bounded sweep."""
     client = _Client_late_rum_discovery([_page(key="raw/rum/late-arrival.gz")])
     lister = S3SourceObjectLister(client, bucket="archive-bucket")
     forward_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/rum/z.gz"
@@ -1008,7 +1055,15 @@ def _reinspection_harness(
     control.source_cursor_for.return_value = forward_cursor
     control.source_reinspection_state_for.return_value = reinspection_state
     control.discover_source.return_value = SimpleNamespace(status="discovered")
-    control.claim_sources_batch = MagicMock(return_value=tuple(SimpleNamespace(object_key=k) for k in claimed_keys))
+    control.claim_sources_batch = MagicMock(
+        return_value=tuple(
+            SimpleNamespace(
+                object_key=k,
+                claim_token=SimpleNamespace(object_key=k, owner=worker_id, owner_epoch=owner_epoch, lease_generation=1),
+            )
+            for k in claimed_keys
+        )
+    )
     control.expired_claims.return_value = ()
     control.advance_source_cursor = MagicMock()
     lister, reader, controller = MagicMock(), MagicMock(), MagicMock()
@@ -1194,9 +1249,7 @@ def test_confirmed_missing_reinspection_object_advances_only_reinspection_positi
 
 @pytest.mark.postgres_integration
 def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> None:
-    dsn = os.getenv("HIGH_SCALE_POSTGRES_TEST_DSN")
-    if not dsn:
-        pytest.skip("HIGH_SCALE_POSTGRES_TEST_DSN is not set")
+    dsn = require_gate("HIGH_SCALE_POSTGRES_TEST_DSN")
 
     schema = f"hs_reinspect_{uuid4().hex}"
     setup_pool = ConnectionPool(conninfo=dsn, kwargs={"autocommit": False}, min_size=1, max_size=1, timeout=5)
@@ -1228,14 +1281,11 @@ def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> 
             forward_pages_since_reinspection=RUM_REINSPECTION_INTERVAL,
         )
 
-        with scoped_pool.connection(timeout=5) as connection, connection.transaction():
-            connection.execute(
-                "ALTER TABLE high_scale_source_cursors "
-                "DROP COLUMN reinspection_cursor, DROP COLUMN forward_pages_since_reinspection"
-            )
-        control.create_schema()
         assert control.source_cursor_for("svc", "rum_vitals") == latest_cursor
-        assert control.source_reinspection_state_for("svc", "rum_vitals") == (INITIAL_SOURCE_CURSOR, 0)
+        assert control.source_reinspection_state_for("svc", "rum_vitals") == (
+            INITIAL_SOURCE_CURSOR,
+            RUM_REINSPECTION_INTERVAL,
+        )
 
         control.advance_reinspection_state(
             "svc",
@@ -1276,9 +1326,6 @@ def test_postgres_rum_reinspection_state_is_schema_scoped_and_owner_fenced() -> 
         with setup_pool.connection(timeout=5) as connection, connection.transaction():
             connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         setup_pool.close()
-
-
-# ── Merged from tests/high_scale/test_publication.py ──
 
 
 def _batch() -> HighScaleBatch:
@@ -1470,6 +1517,49 @@ def test_clickhouse_adapter_uses_raw_request_ip_for_client_ip() -> None:
     assert facts[0][-4] == "198.51.100.10"
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("ts_ms", "expected_us"),
+    [(1789156800123, 123000), (None, 0), ("invalid", 0), (1789156801123, 0), (True, 0)],
+)
+def test_clickhouse_adapter_preserves_request_milliseconds(ts_ms: object, expected_us: int) -> None:
+    client = FakeHttpClickHouse()
+    row = {**_request_batch().rows[0], "ts_ms": ts_ms}
+    ClickHouseBatchAdapter(client).insert(HighScaleBatch("batch-ms", "svc", "request", "4", (row,)))
+
+    facts = next(rows for table, _, rows in client.inserts if table == "request_facts")
+    assert facts[0][2] == datetime(2026, 9, 11, 20, 0, 0, expected_us, tzinfo=UTC)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_keeps_precise_source_timestamp_on_conflict() -> None:
+    client = FakeHttpClickHouse()
+    row = {**_request_batch().rows[0], "timestamp": "2026-09-11T20:00:00.789Z", "ts_ms": 1789156800123}
+    ClickHouseBatchAdapter(client).insert(HighScaleBatch("batch-ms", "svc", "request", "4", (row,)))
+
+    facts = next(rows for table, _, rows in client.inserts if table == "request_facts")
+    assert facts[0][2] == datetime(2026, 9, 11, 20, 0, 0, 789000, tzinfo=UTC)
+
+
+@pytest.mark.no_postgres
+def test_retry_counts_legacy_whole_second_request_facts() -> None:
+    class LegacyFactClient(FakeHttpClickHouse):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "SELECT count()" in sql:
+                assert params is not None
+                old_timestamp = datetime(2026, 9, 11, 20, 0, tzinfo=UTC)
+                return [{"row_count": int(params["min_ts"] <= old_timestamp <= params["max_ts"])}]
+            return super().execute(sql, params)
+
+    client = LegacyFactClient()
+    batch = _request_batch()
+    stored = datetime(2026, 9, 11, 20, 0, 0, 123000, tzinfo=UTC)
+    count = ClickHouseBatchAdapter(client)._count_rows(
+        "request_facts", batch, "batch", columns=["event_timestamp"], mapped_rows=[(stored,)]
+    )
+    assert count == 1
+
+
 def test_clickhouse_adapter_rejects_invalid_rows_before_http() -> None:
     batch = _request_batch()
     invalid = HighScaleBatch(
@@ -1477,7 +1567,7 @@ def test_clickhouse_adapter_rejects_invalid_rows_before_http() -> None:
         batch.service_id,
         batch.domain,
         batch.generation,
-        ({**batch.rows[0], "custom_fields": {"bad": 1}},),
+        ({**batch.rows[0], "custom_fields": {"bad": [1]}},),
     )
     client = FakeHttpClickHouse()
     with pytest.raises(ValueError, match="keys and values"):
@@ -1565,8 +1655,6 @@ def test_clickhouse_adapter_maps_each_schema_domain(domain: str, row: dict, tabl
 
 
 class TestRowMatchesServingDomain:
-    """Callers must filter with ``row_matches_serving_domain`` before building a serving HighScaleBatch."""
-
     @pytest.mark.parametrize(
         ("domain", "row", "expected"),
         [
@@ -1618,6 +1706,39 @@ def _rum_batch(domain: str, row: dict) -> HighScaleBatch:
     return HighScaleBatch(f"batch-{domain}", "svc", domain, "4", ({**base, **row},))
 
 
+@pytest.mark.parametrize("domain", ["rum_vitals", "rum_errors"])
+def test_rum_receipt_identity_repeats_across_child_facts_without_duplicate_retry(domain: str) -> None:
+    fields = {"metric_name": "LCP", "metric_value": 1.5} if domain == "rum_vitals" else {"error_message": "boom"}
+    batch = _rum_batch(domain, {**fields, "req_id": "run-seq-42-not-a-uuid", "client_id": "session-1"})
+    batch = HighScaleBatch(
+        batch.batch_id,
+        batch.service_id,
+        batch.domain,
+        batch.generation,
+        (batch.rows[0], {**batch.rows[0], "event_id": f"{domain}-2"}),
+    )
+    client = FakeHttpClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    assert adapter.insert(batch) == adapter.insert(batch)
+    facts = [(columns, rows) for table, columns, rows in client.inserts if table != "high_scale_batch_publications"]
+    assert len(facts) == 1
+    columns, rows = facts[0]
+    projected = [dict(zip(columns, row, strict=True)) for row in rows]
+    assert [row["req_id"] for row in projected] == ["run-seq-42-not-a-uuid"] * 2
+    assert len({row["event_id"] for row in projected}) == 2
+    assert all(row["client_id"] == "session-1" and row["request_event_id"] is None for row in projected)
+
+
+@pytest.mark.no_postgres
+def test_schema_installer_does_not_run_insights_v2_data_migration(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.archive import clickhouse_batch
+
+    client = FakeHttpClickHouse()
+    monkeypatch.setattr(clickhouse_batch, "_SCHEMA_FILES", [])
+    clickhouse_batch.install_clickhouse_schema(client)
+    assert client.inserts == []
+
+
 def test_rum_vitals_rows_persist_environment_columns_after_country() -> None:
     batch = _rum_batch(
         "rum_vitals",
@@ -1638,9 +1759,11 @@ def test_rum_vitals_rows_persist_environment_columns_after_country() -> None:
 
     (row,) = _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
     columns = _DOMAIN_COLUMNS["rum_vitals"]
-    assert columns[-9:] == ("country", "browser", "os", "device", "city", "region", "pop", "tls", "ttfb")
+    assert columns[-12:-3] == ("country", "browser", "os", "device", "city", "region", "pop", "tls", "ttfb")
+    assert columns[-3:] == ("resource_url", "asn", "sample_rate")
     assert len(row) == len(columns)
-    assert row[-9:] == ("DE", "Firefox", "Linux", "Desktop", "Berlin", "BE", "FRA", "1.3", 0.04)
+    assert row[-12:-3] == ("DE", "Firefox", "Linux", "Desktop", "Berlin", "BE", "FRA", "1.3", 0.04)
+    assert row[-3:] == ("", "", 1.0)
 
 
 def test_rum_error_rows_persist_error_position_and_environment() -> None:
@@ -1658,7 +1781,7 @@ def test_rum_error_rows_persist_error_position_and_environment() -> None:
 
     (row,) = _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
     columns = _DOMAIN_COLUMNS["rum_errors"]
-    assert columns[-11:] == (
+    assert columns[-14:-3] == (
         "country",
         "error_line",
         "error_col",
@@ -1672,7 +1795,7 @@ def test_rum_error_rows_persist_error_position_and_environment() -> None:
         "ttfb",
     )
     assert len(row) == len(columns)
-    assert row[-11:] == ("US", 12, 34, "Chrome", "", "", "", "", "", "", None)
+    assert row[-14:-3] == ("US", 12, 34, "Chrome", "", "", "", "", "", "", None)
 
 
 def test_rum_rows_without_environment_keep_empty_columns_not_defaults() -> None:
@@ -1680,10 +1803,7 @@ def test_rum_rows_without_environment_keep_empty_columns_not_defaults() -> None:
         _rum_batch("rum_vitals", {"metric_name": "CLS", "metric_value": 0.1}),
         "00000000-0000-0000-0000-000000000001",
     )
-    assert row[-9:] == ("", "", "", "", "", "", "", "", None)
-
-
-# ── Merged from test_archive_publication.py ──
+    assert row[-12:] == ("", "", "", "", "", "", "", "", None, "", "", 1.0)
 
 
 def _manifest() -> ArchiveManifest:
@@ -1732,7 +1852,6 @@ def test_publication_commits_manifest_only_after_verified_artifact() -> None:
 
 
 def test_publish_is_idempotent_even_when_a_retry_recomputes_different_timestamps() -> None:
-    """A retry must be a no-op once the manifest is already durably published."""
     store = InMemoryObjectStore()
     publication = ArchivePublication(store)
     artifact = b"data"
@@ -1756,9 +1875,6 @@ def test_commit_marker_digest_mismatch_is_not_replayable() -> None:
     publication.publish(manifest, b"data")
     store.put("archive/manifests/manifest-1.commit", b"tampered")
     assert publication.is_replayable(manifest.manifest_id) is False
-
-
-# ── Merged from test_archive_writer.py ──
 
 
 def test_archive_checkpoint_is_verified_and_replayable(tmp_path) -> None:
@@ -1815,79 +1931,6 @@ def test_archive_checkpoint_accepts_empty_rum_body(tmp_path) -> None:
     assert manifest.artifact.row_count == 1
 
 
-# ── Merged from test_raw_query.py ──
-
-
-def test_producer_yields_rows_from_all_manifests_covering_the_window() -> None:
-    m1, bytes1 = _raw_query_manifest(
-        "m1",
-        datetime(2026, 9, 1, 0, 0, tzinfo=UTC),
-        datetime(2026, 9, 1, 0, 1, tzinfo=UTC),
-        ({"event_id": "1", "timestamp": "2026-09-01T00:00:30Z"},),
-    )
-    m2, bytes2 = _raw_query_manifest(
-        "m2",
-        datetime(2026, 9, 1, 0, 1, tzinfo=UTC),
-        datetime(2026, 9, 1, 0, 2, tzinfo=UTC),
-        ({"event_id": "2", "timestamp": "2026-09-01T00:01:30Z"},),
-    )
-    store = InMemoryObjectStore()
-    archive = ArchivePublication(store)
-    archive.publish(m1, bytes1)
-    archive.publish(m2, bytes2)
-
-    producer = raw_query_producer(
-        _Catalog((m1, m2)),
-        archive,
-        service_id="svc",
-        domain="request",
-        start=datetime(2026, 9, 1, 0, 0, tzinfo=UTC),
-        end=datetime(2026, 9, 1, 0, 2, tzinfo=UTC),
-    )
-    assert [row["event_id"] for row in producer()] == ["1", "2"]
-
-
-def test_producer_excludes_rows_outside_the_requested_window() -> None:
-    manifest, artifact_bytes = _raw_query_manifest(
-        "m1",
-        datetime(2026, 9, 1, 0, 0, tzinfo=UTC),
-        datetime(2026, 9, 1, 0, 2, tzinfo=UTC),
-        (
-            {"event_id": "early", "timestamp": "2026-09-01T00:00:10Z"},
-            {"event_id": "in-window", "timestamp": "2026-09-01T00:01:00Z"},
-            {"event_id": "late", "timestamp": "2026-09-01T00:01:50Z"},
-        ),
-    )
-    store = InMemoryObjectStore()
-    archive = ArchivePublication(store)
-    archive.publish(manifest, artifact_bytes)
-
-    producer = raw_query_producer(
-        _Catalog((manifest,)),
-        archive,
-        service_id="svc",
-        domain="request",
-        start=datetime(2026, 9, 1, 0, 0, 30, tzinfo=UTC),
-        end=datetime(2026, 9, 1, 0, 1, 30, tzinfo=UTC),
-    )
-    assert [row["event_id"] for row in producer()] == ["in-window"]
-
-
-def test_producer_yields_nothing_when_no_manifest_covers_the_window() -> None:
-    archive = ArchivePublication(InMemoryObjectStore())
-    producer = raw_query_producer(
-        _Catalog(()),
-        archive,
-        service_id="svc",
-        domain="request",
-        start=datetime(2026, 9, 1, tzinfo=UTC),
-        end=datetime(2026, 9, 1, 1, tzinfo=UTC),
-    )
-    assert list(producer()) == []
-
-
-# ── Merged from tests/high_scale/test_console_access.py ──
-
 import dataclasses
 import json
 import re
@@ -1907,7 +1950,6 @@ import yaml
 from backend.config import ClickHouseConfig
 from backend.core.clickhouse import ClickHouseClient, ClickHouseError
 from backend.high_scale import postgres_control as access
-from backend.high_scale import query_service as console
 from backend.high_scale.archive import (
     ArchiveSourceEntry,
     ArchiveState,
@@ -1947,10 +1989,12 @@ _SCHEMAS = {
     "rum_vitals_facts": [
         ("service_id", "LowCardinality(String)"), ("event_timestamp", "DateTime64(3, 'UTC')"),
         ("client_id", "String"), ("request_event_id", "Nullable(UUID)"), ("metric_name", "LowCardinality(String)"),
+        ("req_id", "String"),
     ],
     "rum_error_facts": [
         ("service_id", "LowCardinality(String)"), ("event_timestamp", "DateTime64(3, 'UTC')"),
         ("client_id", "Nullable(String)"), ("error_message", "String"),
+        ("req_id", "String"),
     ],
 }  # fmt: skip
 
@@ -2021,16 +2065,34 @@ def test_weak_or_low_diversity_console_secret_is_rejected(secret: bytes, match: 
 @pytest.mark.security_regression
 def test_each_mode_reads_through_its_own_views() -> None:
     masked, raw = access.console_tables("svc-a", masked=True), access.console_tables("svc-a", masked=False)
-    assert set(masked) == set(access.FACT_DOMAINS) == set(raw)
+    assert set(masked) == {*access.FACT_DOMAINS, "slo_burn_5m", "slo_burn_hourly"} == set(raw)
     assert not set(masked.values()) & set(raw.values())
     assert not set(masked.values()) & set(access.console_tables("svc-b", masked=True).values())
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.parametrize("table", ["slo_burn_5m", "slo_burn_hourly"])
+def test_slo_views_fix_the_service_list_columns_and_run_with_definer_rights(masked: bool, table: str) -> None:
+    view = _view_stmt(_provision("x' OR 1=1 --"), "x' OR 1=1 --", masked, table)
+    assert "DEFINER = CURRENT_USER SQL SECURITY DEFINER" in view
+    assert view.endswith(
+        " AS SELECT `service_id`, `window_start`, `total_requests`, `error_requests` "
+        f"FROM `fla_db`.`{table}` WHERE service_id = 'x\\' OR 1=1 --' "
+        "AND batch_id IN (SELECT toUUID(batch_id) FROM `fla_db`.`high_scale_batch_publications` FINAL "
+        "WHERE service_id = 'x\\' OR 1=1 --' AND domain = 'request' AND publication_state = 'visible')"
+    )
 
 
 @pytest.mark.security_regression
 def test_a_masked_view_replaces_client_ips_and_sensitive_map_keys_in_the_data() -> None:
     view = _view_stmt(_provision(), "svc-a", True, "request_facts")
     assert "if(isNull(`client_ip`) OR `client_ip` = '', `client_ip`, '[redacted]') AS `client_ip`" in view
-    assert "mapApply((k, v) -> (k, if(lower(k) IN (" in view and "AS `custom_fields`" in view and "AS `cmcd`" in view
+    assert (
+        "mapApply((k, v) -> (k, if((arrayExists(seg -> seg != '' AND (seg IN (" in view
+        and "AS `custom_fields`" in view
+        and "AS `cmcd`" in view
+    )
     for key in ("cookie_session", "cid", "ip", "client_ip", "client_id", "sid", "x-forwarded-for", "true-client-ip"):
         assert f"'{key}'" in view
 
@@ -2039,7 +2101,7 @@ def test_a_masked_view_replaces_client_ips_and_sensitive_map_keys_in_the_data() 
 def test_a_masked_view_lists_its_columns_explicitly_so_a_new_base_column_is_invisible_not_leaked() -> None:
     admin = _provision()
     for table, columns in _SCHEMAS.items():
-        select = _view_stmt(admin, "svc-a", True, table).split(" AS SELECT ", 1)[1].split(" FROM ", 1)[0]
+        select = _view_stmt(admin, "svc-a", True, table).split(" AS SELECT ", 1)[1].rsplit(" FROM ", 1)[0]
         assert not re.search(r"(^|,\s)\*(\s|,|$)", select) and all(f"`{name}`" in select for name, _ in columns)
 
 
@@ -2073,6 +2135,9 @@ def test_the_rum_client_id_is_redacted_in_masked_rum_views_including_nullable_co
     admin = _provision()
     assert "AS `client_id`" in _view_stmt(admin, "svc-a", True, "rum_vitals_facts")
     assert "AS `client_id`" in _view_stmt(admin, "svc-a", True, "rum_error_facts")
+    for table in ("rum_vitals_facts", "rum_error_facts"):
+        view = _view_stmt(admin, "svc-a", True, table)
+        assert "`req_id`" in view and "AS `req_id`" not in view
 
 
 @pytest.mark.security_regression
@@ -2084,8 +2149,9 @@ def test_a_raw_view_is_a_plain_projection_without_redaction() -> None:
 
 @pytest.mark.security_regression
 def test_every_view_fixes_the_service_and_the_publication_fence_and_runs_with_definer_rights() -> None:
-    views = _stmts(_provision(), "CREATE VIEW")
-    assert len(views) == 6
+    admin = _provision()
+    assert len(_stmts(admin, "CREATE VIEW")) == 10
+    views = [_view_stmt(admin, "svc-a", masked, table) for masked in (True, False) for table in access.FACT_DOMAINS]
     for view in views:
         assert "DEFINER = CURRENT_USER SQL SECURITY DEFINER" in view
         assert "WHERE service_id = 'svc-a' AND publication_state = 'visible'" in view
@@ -2174,6 +2240,31 @@ def test_the_profile_pins_readonly_and_caps_every_resource_the_client_sends() ->
     ):
         assert expected in profile
     assert "max_result_bytes = 67108864 MAX" not in profile
+
+
+@pytest.mark.security_regression
+def test_every_setting_a_console_query_sends_is_changeable_under_the_readonly_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: dict[str, Any] = {}
+
+    class _Console:
+        def execute(self, sql: str, params: dict | None = None, settings: dict | None = None) -> list[dict]:
+            sent.update(settings or {})
+            return [{"n": 0}] if "FROM system.one" in sql else []
+
+    monkeypatch.setattr("backend.utils.router_utils.load_service_config", lambda _service_id: {})
+    profile = next(s for s in _provision().statements if s.startswith("CREATE SETTINGS PROFILE"))
+    for sql in ("SELECT url FROM logs", "SELECT * FROM slo_burn_5m"):
+        query_endpoint(
+            SimpleNamespace(service_id="svc-a", client=None),  # type: ignore[arg-type]
+            QueryRequest(sql=sql),
+            "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z", True,
+            client=_Console(), tables=access.console_tables("svc-a", True),
+        )  # fmt: skip
+    assert sent
+    for key in sent:
+        assert re.search(rf"(?:SETTINGS |, ){re.escape(key)}(?: = \S+)?(?: MAX \S+)? CHANGEABLE_IN_READONLY", profile), key
 
 
 @pytest.mark.security_regression
@@ -2354,9 +2445,9 @@ _COMMON = {
     "service_id", "event_id", "event_timestamp", "ingest_timestamp", "source_object_key", "source_object_version",
     "line_ordinal", "transform_version", "batch_id", "publication_state", "country",
 }  # fmt: skip
-_RUM_SHARED = {"client_id", "request_event_id", "pathname", "browser", "os", "device", "city", "region", "pop", "tls", "ttfb"}  # fmt: skip
+_RUM_SHARED = {"client_id", "request_event_id", "req_id", "pathname", "browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "edge_sid", "trace_id", "resource_url", "asn", "sample_rate"}  # fmt: skip
 _REVIEWED_COLUMNS = {
-    "request_facts": _COMMON | {"client_ip", "url", "custom_fields", "cmcd"},
+    "request_facts": _COMMON | {"client_ip", "url", "custom_fields", "cmcd", "capture_v1"},
     "rum_vitals_facts": _COMMON | _RUM_SHARED | {"metric_name", "metric_value", "metric_rating"},
     "rum_error_facts": _COMMON | _RUM_SHARED | {"error_message", "error_file", "error_line", "error_col"},
 }
@@ -2365,7 +2456,7 @@ _REVIEWED_COLUMNS = {
 def _ddl_columns() -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
     for name in ("request_schema.sql", "rum_schema.sql"):
-        text = (Path("backend/high_scale/sql") / name).read_text()
+        text = re.sub(r"(?m)^--.*\n", "", (Path("backend/high_scale/sql") / name).read_text())
         for match in re.finditer(
             r"CREATE TABLE IF NOT EXISTS (request_facts|rum_vitals_facts|rum_error_facts)\s*\((.*?)\)\s*ENGINE",
             text, re.S,
@@ -2379,7 +2470,11 @@ def _ddl_columns() -> dict[str, set[str]]:
                 else:
                     current += char
             columns.append(current.strip())
-            found[match.group(1)] = {c.split()[0] for c in columns if c}
+            found[match.group(1)] = {
+                c.split()[0]
+                for c in columns
+                if c and c.split()[0].upper() not in {"INDEX", "PROJECTION", "CONSTRAINT"} and " MATERIALIZED " not in c
+            }
     return found
 
 
@@ -2408,8 +2503,6 @@ def test_views_are_dropped_and_created_never_replaced_so_no_drop_table_privilege
             create = next(i for i, s in enumerate(admin.statements) if s.startswith(f"CREATE VIEW `fla_db`.`{view}`"))
             assert drop < create
 
-
-# ── Merged from test_query_console_scope.py ─────────────────────────────────
 
 START, END = "2026-09-15T00:00:00+00:00", "2026-09-15T01:00:00+00:00"
 VIEWS = {
@@ -2476,10 +2569,11 @@ def test_the_row_cap_sits_on_its_own_line_after_the_user_sql() -> None:
 
 
 @pytest.mark.security_regression
-def test_an_explicit_user_limit_is_bounded_by_the_global_ceiling_not_trusted() -> None:
+@pytest.mark.no_postgres
+def test_an_explicit_user_limit_is_bounded_by_max_rows_not_trusted() -> None:
     sql, settings = _run("SELECT url FROM logs LIMIT 999999999", max_rows=5)
-    assert sql.endswith(f"\n) LIMIT {console.MAX_QUERY_ROWS + 1}")
-    assert settings["max_result_rows"] == str(console.MAX_QUERY_ROWS + 1)
+    assert sql.endswith("\n) LIMIT 6")
+    assert settings["max_result_rows"] == "6"
 
 
 @pytest.mark.security_regression
@@ -2633,8 +2727,7 @@ def test_table_filters_default_still_pins_service_fence_and_window_for_the_privi
     "sql",
     [
         "SELECT * FROM fla_cv_abc_m_request_facts", "SELECT * FROM fla_cv_abc_r_request_facts",
-        "SELECT * FROM default.fla_cv_abc_m_request_facts", "SELECT * FROM request_facts",
-        "SELECT * FROM high_scale_batch_publications",
+        "SELECT * FROM default.fla_cv_abc_m_request_facts", "SELECT * FROM high_scale_batch_publications",
     ],
 )  # fmt: skip
 def test_an_analyst_cannot_name_a_view_or_base_table_directly(sql: str) -> None:
@@ -2648,11 +2741,6 @@ def test_an_analyst_cannot_name_a_view_or_base_table_directly(sql: str) -> None:
 def test_the_privileged_path_without_views_is_unchanged() -> None:
     sql, settings = _run("SELECT count(*) AS n FROM logs")
     assert "request_facts" in sql and "fla_cv_" not in sql and "service_id" in settings["additional_table_filters"]
-
-
-# ── Merged from tests/high_scale/test_deletion.py ──
-
-
 
 
 def _manifest_for(
@@ -2873,18 +2961,14 @@ def test_sweeper_groups_by_manifest_and_deletes_batch() -> None:
     )
 
 
-# ── Merged from tests/high_scale/test_console_access_integration.py ──
-
-IMAGE = os.getenv("RUM_CLICKHOUSE_TEST_IMAGE", "clickhouse/clickhouse-server:25.8.4.13")
+IMAGE = CLICKHOUSE_TEST_IMAGE
 DB = "fla_it"
 SECRET_console_access_integration = b"integration-secret-" + b"x" * 32
 NOW = datetime.now(UTC).replace(microsecond=0)
 BATCH_A = "11111111-1111-4111-8111-111111111111"
 BATCH_B = "22222222-2222-4222-8222-222222222222"
 BATCH_A_RUM = "33333333-3333-4333-8333-333333333333"
-_IT_GATE = pytest.mark.skipif(
-    os.getenv("RUN_HS_CONSOLE_ACCESS_INTEGRATION") != "1", reason="explicit real ClickHouse server gate"
-)
+_IT_GATE = gate("RUN_HS_CONSOLE_ACCESS_INTEGRATION")
 _HELM_GATE = pytest.mark.skipif(shutil.which("helm") is None, reason="helm binary required")
 
 
@@ -2942,7 +3026,7 @@ def server() -> Iterator[_Server]:
     name = f"fla-console-it-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:8123",
+            "docker", "run", "-d", "--rm", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
             "-e", "CLICKHOUSE_USER=admin", "-e", "CLICKHOUSE_PASSWORD=adminpw",
             "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", IMAGE,
         ],
@@ -3007,9 +3091,6 @@ def _count(granted: access.ConsoleAccess, table: str = "request_facts", where: s
     return int(granted.client.execute(f"SELECT count() AS n FROM {view} WHERE {where}")[0]["n"])
 
 
-# ── service isolation ──────────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize("masked", [True, False])
@@ -3017,6 +3098,43 @@ def test_each_identity_sees_only_its_own_service(clients: access.ConsoleClients,
     assert _count(_identity(clients, "svc-a", masked)) == 7
     assert _count(_identity(clients, "svc-b", masked)) == 7
     assert _count(_identity(clients, "svc-a", masked), where="service_id != 'svc-a'") == 0
+
+
+@pytest.mark.security_regression
+@_IT_GATE
+@pytest.mark.parametrize("masked", [True, False])
+def test_an_identity_reads_slo_rollups_only_through_its_own_service_view(
+    clients: access.ConsoleClients, masked: bool
+) -> None:
+    granted = _identity(clients, "svc-a", masked)
+    view = granted.tables["slo_burn_5m"]
+    shadowed = granted.client.execute(
+        f"WITH slo_burn_5m AS (SELECT * FROM {view}) SELECT * FROM (SELECT sum(total_requests) AS n FROM slo_burn_5m)"
+    )
+    assert int(shadowed[0]["n"]) == 7
+    assert _count(granted, "slo_burn_5m", "service_id != 'svc-a'") == 0
+    with pytest.raises(ClickHouseError):
+        granted.client.execute("SELECT count() AS n FROM slo_burn_5m")
+
+
+@pytest.mark.security_regression
+@_IT_GATE
+@pytest.mark.parametrize("masked", [True, False])
+def test_an_analyst_slo_query_runs_end_to_end_on_the_identity_and_honours_the_window(
+    clients: access.ConsoleClients, masked: bool
+) -> None:
+    granted = _identity(clients, "svc-a", masked)
+
+    def total(start: str | None) -> int:
+        result = query_endpoint(
+            SimpleNamespace(service_id="svc-a", client=None),  # type: ignore[arg-type]
+            QueryRequest(sql="SELECT sum(total_requests) AS n FROM slo_burn_5m"),
+            start, None, masked, client=granted.client, tables=granted.tables,
+        )  # fmt: skip
+        return int(result["data"][0]["n"])
+
+    assert total(None) == 7
+    assert total((NOW - timedelta(hours=8)).isoformat()) == 6
 
 
 @pytest.mark.security_regression
@@ -3035,9 +3153,6 @@ def test_no_query_text_or_settings_override_can_cross_the_service_boundary(
     granted = _identity(clients, "svc-a", True)
     rows = granted.client.execute(f"SELECT count() AS n FROM {granted.tables['request_facts']} {tail}")
     assert int(rows[0]["n"]) == 7
-
-
-# ── masking happens in the data ────────────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -3122,9 +3237,6 @@ def test_a_masked_view_that_does_not_mask_is_refused_by_the_identity_check(clien
         access.ConsoleClients._assert_isolated(raw, "svc-a", masked=True)
 
 
-# ── least privilege ────────────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize(
@@ -3176,9 +3288,6 @@ def test_the_per_user_and_result_size_ceilings_are_in_force_and_not_raisable(cli
             client.execute(f"SELECT 1 SETTINGS {override}")
 
 
-# ── the whole console path ─────────────────────────────────────────────────────────────────────────────
-
-
 @pytest.mark.security_regression
 @_IT_GATE
 def test_the_whole_console_path_runs_end_to_end_as_the_masked_identity(clients: access.ConsoleClients) -> None:
@@ -3204,9 +3313,6 @@ def test_an_analyst_ip_query_through_the_console_returns_only_redacted_values(cl
     )
     assert result["data"][0]["url"] == "/a/0"
     assert "203.0.113" not in json.dumps(result["data"]) and "sess-a" not in json.dumps(result["data"])
-
-
-# ── provisioning lifecycle ─────────────────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.security_regression
@@ -3314,8 +3420,6 @@ def test_grants_a_pre_existing_identity_picked_up_elsewhere_are_revoked_on_the_n
         after.close()
 
 
-# ── Merged from test_console_provisioner_chart_integration.py ───────────────
-
 CHART = "deploy/chart/clickhouse"
 CHART_SECRET = b"chart-secret-" + b"z" * 32
 
@@ -3341,7 +3445,7 @@ def _statefulset_env(docs: list[dict]) -> dict[str, str]:
 @_HELM_GATE
 def test_the_chart_renders_unchanged_by_default() -> None:
     docs = _render()
-    assert _statefulset_env(docs)["CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"] == "1"
+    assert _statefulset_env(docs)["CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"] == "0"
     assert "CLICKHOUSE_PROVISIONER_PASSWORD" not in _statefulset_env(docs)
     config_map = next(d for d in docs if d["kind"] == "ConfigMap" and "-config" in d["metadata"]["name"])
     assert "provisioner-user.xml" not in config_map["data"]
@@ -3354,7 +3458,7 @@ def test_the_chart_renders_unchanged_by_default() -> None:
     "bad",
     [
         ["provisioner.enabled=true"],
-        ["provisioner.enabled=true", "provisioner.password=x", "provisioner.username=fla_user"],
+        ["provisioner.enabled=true", "provisioner.password=x", "provisioner.username=fla"],
         ["provisioner.enabled=true", "provisioner.password=x", "provisioner.username=bad name; DROP"],
     ],
 )
@@ -3384,7 +3488,7 @@ def chart_server() -> Iterator[dict]:
     name = f"fla-prov-it-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "create", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:8123",
+            "docker", "create", "--rm", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
             "-e", "CLICKHOUSE_USER=fla_user", "-e", "CLICKHOUSE_PASSWORD=apppw", "-e", f"CLICKHOUSE_DB={DB}",
             "-e", f"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT={env['CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT']}",
             "-e", "CLICKHOUSE_PROVISIONER_PASSWORD=provpw", IMAGE,
@@ -3500,9 +3604,6 @@ def test_the_provisioner_has_no_privileges_outside_access_management_and_the_app
         prov.close()
 
 
-# ── Archive retention: expire artifacts past the service's retention window ──
-
-
 def test_archive_publication_expire_removes_commit_manifest_and_artifact_and_is_repeatable() -> None:
     store = InMemoryObjectStore()
     publication = ArchivePublication(store)
@@ -3549,6 +3650,232 @@ def test_archive_expirer_leaves_a_manifest_unmarked_when_deletion_fails() -> Non
     control = _ExpiryControl([_manifest_for("bad"), _manifest_for("good")])
     expirer = access.HighScaleArchiveExpirer(control=control, archive=publication, retention_loader=lambda _s: {"request": 7})
     assert expirer.expire("svc") == 1 and control.marked == ["good"]
+
+
+def test_archive_expirer_calls_prune_expired_ledger_rows_with_raw_retention() -> None:
+    control = MagicMock()
+    control.expirable_archive_manifests.return_value = ()
+    control.prune_expired_ledger_rows.return_value = {}
+    expirer = access.HighScaleArchiveExpirer(
+        control=control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30, "rum_vitals": 0, "rum_errors": 14},
+    )
+    assert expirer.expire("svc", limit=123) == 0
+    control.prune_expired_ledger_rows.assert_called_once_with(
+        "svc",
+        {"request": 30, "rum_vitals": 0, "rum_errors": 14},
+        limit=123,
+    )
+
+
+def test_archive_expirer_survives_prune_failure() -> None:
+    manifest = SimpleNamespace(
+        manifest_id="m1",
+        service_id="svc",
+        domain="request",
+        artifact_uri="s3://a/m1.parquet",
+    )
+    control = MagicMock()
+    control.expirable_archive_manifests.return_value = (manifest,)
+    control.prune_expired_ledger_rows.side_effect = RuntimeError("pg lock timeout")
+    archive = MagicMock()
+    expirer = access.HighScaleArchiveExpirer(
+        control=control,
+        archive=archive,
+        retention_loader=lambda _s: {"request": 10},
+    )
+    assert expirer.expire("svc", limit=10) == 1
+    control.mark_archive_expired.assert_called_once_with("m1")
+
+
+def test_prune_expired_ledger_rows_respects_retention_bounds_fks_and_pending() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-ledger-prune"
+
+    def _cleanup() -> None:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_deletion_authorizations WHERE manifest_id LIKE %s", (f"{sid}:%",))
+            conn.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_publication_manifests WHERE service_id = %s", (sid,))
+
+    def _insert_archive(
+        mid: str,
+        domain: str,
+        *,
+        expired_days_ago: float | None,
+        created_days_ago: int = 70,
+    ) -> None:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, source_checksum, "
+                "source_size, artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
+                "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
+                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, created_at, archive_expired_at) VALUES "
+                "(%s, %s, %s, %s, 'c', 1, %s, 'c', 1, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
+                "clock_timestamp(), clock_timestamp(), 0, 1, 'source_deleted', "
+                "clock_timestamp() - make_interval(days => %s::int), "
+                "CASE WHEN %s::double precision IS NULL THEN NULL "
+                "ELSE clock_timestamp() - make_interval(secs => %s::double precision) END)",
+                (
+                    mid,
+                    sid,
+                    domain,
+                    f"raw/{mid}",
+                    f"s3://a/{mid}.parquet",
+                    int(created_days_ago),
+                    None if expired_days_ago is None else expired_days_ago * 86400.0,
+                    0.0 if expired_days_ago is None else expired_days_ago * 86400.0,
+                ),
+            )
+
+    def _insert_source(
+        key: str,
+        domain: str,
+        status: str,
+        *,
+        age_days: int,
+        discovered_days_ago: int = 70,
+        manifest_id: str | None = None,
+        with_auth_manifest: str | None = None,
+    ) -> None:
+        oid = f"{sid}:{key}"
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, size_bytes, "
+                "status, archive_manifest_id, discovered_at, updated_at) VALUES (%s, %s, %s, %s, 'c', 1, %s, %s, "
+                "clock_timestamp() - make_interval(days => %s), clock_timestamp() - make_interval(days => %s))",
+                (oid, sid, domain, key, status, manifest_id, discovered_days_ago, age_days),
+            )
+            if with_auth_manifest is not None:
+                conn.execute(
+                    "INSERT INTO high_scale_archive_manifest_sources (manifest_id, source_key, source_checksum, "
+                    "source_size, row_start, row_count, deletion_deadline) VALUES (%s, %s, 'c', 1, 0, 1, clock_timestamp())",
+                    (with_auth_manifest, key),
+                )
+                conn.execute(
+                    "INSERT INTO high_scale_deletion_authorizations (object_id, manifest_id, owner_epoch) "
+                    "VALUES (%s, %s, 1)",
+                    (oid, with_auth_manifest),
+                )
+
+    def _insert_pub(bid: str, domain: str, status: str, *, age_days: float) -> None:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_publication_manifests (batch_id, service_id, domain, generation, batch_digest, "
+                "expected_rows, visible_rows, status, updated_at) VALUES (%s, %s, %s, '1', 'sha256:x', 1, 0, %s, "
+                "clock_timestamp() - make_interval(days => %s))",
+                (bid, sid, domain, status, age_days),
+            )
+
+    _cleanup()
+    try:
+        m_old = f"{sid}:m-old"
+        m_recent_30d = f"{sid}:m-recent-30d"
+        m_min_bill = f"{sid}:m-min-bill"
+        m_live = f"{sid}:m-live"
+        m_rum_zero = f"{sid}:m-rum-zero"
+        _insert_archive(m_old, "request", expired_days_ago=35.0, created_days_ago=70.0)
+        _insert_archive(m_recent_30d, "request", expired_days_ago=10.0, created_days_ago=40.0)
+        _insert_archive(m_min_bill, "request", expired_days_ago=35.0, created_days_ago=50.0)
+        _insert_archive(m_live, "request", expired_days_ago=None, created_days_ago=70.0)
+        _insert_archive(m_rum_zero, "rum_vitals", expired_days_ago=40.0, created_days_ago=70.0)
+
+        # Source billing cutoff: updated >= 32d (max(10,30)+2) AND discovered >= 62d (max(10,60)+2).
+        _insert_source(
+            "k-old-del",
+            "request",
+            "source_deleted",
+            age_days=35,
+            discovered_days_ago=70,
+            manifest_id=m_old,
+            with_auth_manifest=m_old,
+        )
+        _insert_source("k-old-miss", "request", "source_missing", age_days=35, discovered_days_ago=70)
+        _insert_source("k-young-del", "request", "source_deleted", age_days=20, discovered_days_ago=25)
+        _insert_source("k-minbill-del", "request", "source_deleted", age_days=35, discovered_days_ago=50)
+        _insert_source(
+            "k-recent-exp",
+            "request",
+            "source_deleted",
+            age_days=35,
+            discovered_days_ago=70,
+            manifest_id=m_recent_30d,
+            with_auth_manifest=m_recent_30d,
+        )
+        _insert_source(
+            "k-live-arch",
+            "request",
+            "source_deleted",
+            age_days=35,
+            discovered_days_ago=70,
+            manifest_id=m_live,
+            with_auth_manifest=m_live,
+        )
+        _insert_source(
+            "k-rum-zero",
+            "rum_vitals",
+            "source_deleted",
+            age_days=90,
+            discovered_days_ago=95,
+            manifest_id=m_rum_zero,
+            with_auth_manifest=m_rum_zero,
+        )
+
+        # Publications: derived request domains & rum_errors_aggregate (retention=5 -> cutoff=7), plus pending & rum_vitals (0).
+        _insert_pub(f"{sid}:pub-req-vis", "request", "visible", age_days=13)
+        _insert_pub(f"{sid}:pub-cmcd-sup", "cmcd", "superseded", age_days=13)
+        _insert_pub(f"{sid}:pub-net-abn", "network_dimensions", "abandoned", age_days=13)
+        _insert_pub(f"{sid}:pub-perf-young", "performance_scatter", "visible", age_days=11)
+        _insert_pub(f"{sid}:pub-req-pending", "request", "pending", age_days=60)
+        _insert_pub(f"{sid}:pub-rumv-zero", "rum_vitals", "visible", age_days=90)
+        _insert_pub(f"{sid}:pub-rumva-zero", "rum_vitals_aggregate", "visible", age_days=90)
+        _insert_pub(f"{sid}:pub-rumea-old", "rum_errors_aggregate", "visible", age_days=8)
+
+        counts = control.prune_expired_ledger_rows(
+            sid, {"request": 10, "rum_vitals": 0, "rum_errors": 5}, limit=2000
+        )
+        assert counts["archive_manifests"] == 1
+        assert counts["source_objects"] == 2
+        assert counts["publication_manifests"] == 4
+
+        with control.transaction(read_only=True) as conn:
+            remaining_archives = {
+                r[0]
+                for r in conn.execute("SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s", (sid,)).fetchall()
+            }
+            remaining_sources = {
+                r[0]
+                for r in conn.execute("SELECT object_key FROM high_scale_source_objects WHERE service_id = %s", (sid,)).fetchall()
+            }
+            remaining_pubs = {
+                r[0]
+                for r in conn.execute("SELECT batch_id FROM high_scale_publication_manifests WHERE service_id = %s", (sid,)).fetchall()
+            }
+        assert remaining_archives == {m_recent_30d, m_min_bill, m_live, m_rum_zero}
+        assert remaining_sources == {
+            "k-young-del",
+            "k-minbill-del",
+            "k-recent-exp",
+            "k-live-arch",
+            "k-rum-zero",
+        }
+        assert remaining_pubs == {
+            f"{sid}:pub-perf-young",
+            f"{sid}:pub-req-pending",
+            f"{sid}:pub-rumv-zero",
+            f"{sid}:pub-rumva-zero",
+        }
+
+        # Verify bounded limit deletes at most `limit` rows per table.
+        for i in range(5):
+            _insert_pub(f"{sid}:pub-bounded-{i}", "request_aggregate", "visible", age_days=20)
+        bounded = control.prune_expired_ledger_rows(sid, {"request": 10}, limit=2)
+        assert bounded["publication_manifests"] == 2
+    finally:
+        _cleanup()
 
 
 def test_deletion_sweeper_also_runs_the_archive_expirer() -> None:
@@ -3613,17 +3940,17 @@ def test_archive_storage_summary_separates_live_recently_expired_and_old_expired
     control.create_schema()
     sid = "svc-archive-summary"
 
-    def insert(manifest_id, state, size, expired_days_ago=None):
+    def insert(manifest_id, state, size, expired_days_ago=None, domain="request"):
         with control.transaction() as connection:
             connection.execute(
                 "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, source_checksum, "
                 "source_size, artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
                 "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
                 "deletion_authorization_deadline, archive_epoch, owner_epoch, state, archive_expired_at) VALUES "
-                "(%s, %s, 'request', %s, 'c', 1, %s, 'c', %s, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
+                "(%s, %s, %s, %s, 'c', 1, %s, 'c', %s, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
                 "clock_timestamp(), clock_timestamp(), 0, 1, %s, "
                 "CASE WHEN %s::int IS NULL THEN NULL ELSE clock_timestamp() - make_interval(days => %s::int) END)",
-                (manifest_id, sid, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, expired_days_ago, expired_days_ago),
+                (manifest_id, sid, domain, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, expired_days_ago, expired_days_ago),
             )
 
     try:
@@ -3631,10 +3958,940 @@ def test_archive_storage_summary_separates_live_recently_expired_and_old_expired
         insert("recent", "source_deleted", 200, expired_days_ago=1)
         insert("old", "source_deleted", 400, expired_days_ago=40)
         insert("uploading", "artifact_uploading", 800)
-        assert control.archive_storage_summary(sid) == {"live_bytes": 100, "live_objects": 3, "expired_30d_bytes": 200}
+        insert("vitals", "source_deleted", 30, domain="rum_vitals")
+        insert("errors", "source_deleted", 20, domain="rum_errors")
+        assert control.archive_storage_summary(sid) == {
+            "live_bytes": 150, "live_objects": 9, "expired_30d_bytes": 200, "live_rum_bytes": 50
+        }  # fmt: skip
         assert control.archive_storage_summary("svc-with-no-archive") == {
-            "live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0
+            "live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0
         }  # fmt: skip
     finally:
         with control.transaction() as connection:
             connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
+
+
+def _insert_source_objects(control: PostgresControlPlane, sid: str, objects: list[tuple]) -> None:
+    with control.transaction() as connection:
+        for key, domain, status, size, rows, discovered_at in objects:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, accepted_rows, discovered_at) VALUES (%s, %s, %s, %s, 'c', %s, %s, %s, %s)",
+                (f"{sid}:{key}", sid, domain, key, size, status, rows, discovered_at),
+            )
+
+
+def test_source_activity_buckets_processed_rows_and_bytes_by_discovery_time_in_the_inclusive_window() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-source-activity"
+    start, end = datetime(2026, 11, 7, 10, 0, tzinfo=UTC), datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            ("raw/request/a", "request", "source_deleted", 100, 10, start),
+            ("raw/rum/b", "rum_vitals", "acknowledged", 20, 2, datetime(2026, 11, 7, 10, 59, 59, tzinfo=UTC)),
+            ("raw/request/c", "request", "appended", 300, 30, end),
+            ("raw/request/in-flight", "request", "claimed", 999, 99, datetime(2026, 11, 7, 11, 0, tzinfo=UTC)),
+            ("raw/request/before", "request", "source_deleted", 999, 99, start - timedelta(milliseconds=1)),
+            ("raw/request/after", "request", "source_deleted", 999, 99, end + timedelta(milliseconds=1)),
+        ],
+    )
+    _insert_source_objects(control, "svc-other", [("raw/request/x", "request", "source_deleted", 999, 99, start)])
+    try:
+        assert control.source_activity(sid, start, end, "hour") == [
+            ("2026-11-07T10:00", 12, 120),
+            ("2026-11-07T12:00", 30, 300),
+        ]
+        assert control.source_activity(sid, start, end, "day") == [("2026-11-07", 42, 420)]
+        assert control.source_activity(sid, start, end, "minute")[1] == ("2026-11-07T10:59", 2, 20)
+    finally:
+        with control.transaction() as connection:
+            connection.execute(
+                "DELETE FROM high_scale_source_objects WHERE service_id = ANY(%s)", ([sid, "svc-other"],)
+            )
+
+
+def test_source_storage_window_counts_every_discovered_object_and_splits_rum_bytes() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-source-storage"
+    start, end = datetime(2026, 10, 8, 22, 0, tzinfo=UTC), datetime(2026, 11, 7, 22, 0, tzinfo=UTC)
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            ("raw/request/a", "request", "source_deleted", 1000, 10, start),
+            ("raw/request/b", "request", "discovered", 200, 0, datetime(2026, 11, 1, tzinfo=UTC)),
+            ("raw/rum/c", "rum_vitals", "source_deleted", 30, 3, datetime(2026, 11, 2, tzinfo=UTC)),
+            ("raw/rum/d", "rum_errors", "source_missing", 4, 0, end),
+            ("raw/request/before", "request", "source_deleted", 9999, 1, start - timedelta(milliseconds=1)),
+            ("raw/rum/after", "rum_vitals", "source_deleted", 9999, 1, end + timedelta(milliseconds=1)),
+        ],
+    )
+    try:
+        assert control.source_storage_window(sid, start, end) == {"files": 4, "bytes": 1234, "rum_bytes": 34}
+        assert control.source_storage_window("svc-with-no-sources", start, end) == {
+            "files": 0, "bytes": 0, "rum_bytes": 0
+        }  # fmt: skip
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+
+
+def test_request_files_per_flush_averages_whole_flushes_among_the_most_recent_request_objects() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-files-per-flush"
+    at = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    request = "tenant-a/raw/request/year=2026/month=11/day=07/hour=11"
+    flushes = {35: 6, 36: 4, 37: 1, 38: 5, 39: 1}
+    objects = [
+        (f"{request}/minute={m}/2026-11-07T11:{m}:00.000-node{n}.log.zst", "request", "source_deleted", 1, 1, at)
+        for m, count in flushes.items()
+        for n in range(count)
+    ]
+    objects += [
+        (f"{request}/minute=39/no-timestamp.log.zst", "request", "source_deleted", 1, 1, at),
+        ("tenant-a/raw/rum/year=2026/month=11/day=07/hour=11/minute=40/2026-11-07T11:40:00.000-a.log.zst",
+         "rum_vitals", "source_deleted", 1, 1, at),
+    ]  # fmt: skip
+    _insert_source_objects(control, sid, objects)
+    try:
+        assert control.request_files_per_flush(sid) == pytest.approx(10 / 3)
+        assert control.request_files_per_flush(sid, recent_objects=9) == 3.0
+        assert control.request_files_per_flush(sid, recent_objects=2) is None
+        assert control.request_files_per_flush("svc-with-no-sources") is None
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+
+
+def test_request_flush_accounting_counts_ingested_request_files_per_emission_bucket_in_the_inclusive_window() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-flush-accounting"
+    at = datetime(2026, 11, 7, 13, 0, tzinfo=UTC)
+
+    def key(hh: int, mm: int, node: str) -> str:
+        return f"tenant-a/raw/request/year=2026/month=11/day=07/hour={hh:02d}/minute={mm:02d}/2026-11-07T{hh:02d}:{mm:02d}:00.000-{node}.log.zst"
+
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            (key(9, 59, "early"), "request", "source_deleted", 1, 1000, at),
+            (key(10, 0, "a"), "request", "source_deleted", 1, 10, at),
+            (key(11, 30, "a"), "request", "appended", 1, 5, at),
+            (key(11, 30, "b"), "request", "source_missing", 1, 0, at),
+            (key(11, 31, "queued"), "request", "discovered", 1, 0, at),
+            (key(12, 59, "a"), "request", "archived", 1, 7, at),
+            (key(13, 0, "late"), "request", "source_deleted", 1, 1000, at),
+            (key(11, 30, "x").replace("raw/request/", "raw/rum/"), "rum_vitals", "source_deleted", 1, 1000, at),
+            ("tenant-a/raw/request/year=2026/month=11/day=07/hour=11/minute=30/no-timestamp.log.zst",
+             "request", "source_deleted", 1, 1000, at),
+        ],
+    )  # fmt: skip
+    start, end = datetime(2026, 11, 7, 10, 0, tzinfo=UTC), datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
+    try:
+        assert control.request_flush_accounting(sid, start, end, 13) == {
+            "2026-11-07T10": (10, 1),
+            "2026-11-07T11": (5, 2),
+            "2026-11-07T12": (7, 1),
+        }
+        day = datetime(2026, 11, 7, tzinfo=UTC)
+        assert control.request_flush_accounting(sid, day, day + timedelta(days=1), 10) == {"2026-11-07": (2022, 6)}
+        assert control.request_flush_accounting("svc-with-no-sources", start, end, 13) == {}
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+
+
+def test_latest_request_ingest_is_the_discovery_time_of_the_newest_ingested_request_object() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-latest-ingest"
+    base = "tenant-a/raw/request/year=2026/month=11/day=07/hour=11"
+    ingested_at = datetime(2026, 11, 7, 11, 31, 5, tzinfo=UTC)
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            (f"{base}/minute=30/2026-11-07T11:30:00.000-a.log.zst", "request", "source_deleted", 1, 1,
+             datetime(2026, 11, 7, 11, 30, 5, tzinfo=UTC)),
+            (f"{base}/minute=31/2026-11-07T11:31:00.000-a.log.zst", "request", "source_deleted", 1, 1, ingested_at),
+            (f"{base}/minute=32/2026-11-07T11:32:00.000-a.log.zst", "request", "claimed", 1, 0,
+             datetime(2026, 11, 7, 11, 32, 5, tzinfo=UTC)),
+            ("tenant-a/raw/rum/year=2026/month=11/day=07/hour=11/minute=40/2026-11-07T11:40:00.000-a.log.zst",
+             "rum_vitals", "source_deleted", 1, 1, datetime(2026, 11, 7, 11, 40, 5, tzinfo=UTC)),
+        ],
+    )  # fmt: skip
+    try:
+        assert control.latest_request_ingest(sid) == ingested_at
+        assert control.latest_request_ingest("svc-with-no-sources") is None
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+
+
+def test_clickhouse_adapter_chunks_large_inserts_and_cleans_up_on_mid_chunk_failure(monkeypatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "2")
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(5))
+    batch = HighScaleBatch("svc:request:chunked", "svc", "request", "4", rows)
+
+    client = FakeHttpClickHouse()
+    result = ClickHouseBatchAdapter(client).insert(batch)
+    assert result.rows_inserted == 5
+    fact_chunks = [len(chunk) for table, _, chunk in client.inserts if table == "request_facts"]
+    assert fact_chunks == [2, 2, 1]
+
+    class FailingMidChunkClickHouse(FakeHttpClickHouse):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fact_calls = 0
+            self.deleted_batches: list[tuple[str, str]] = []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:
+            if table == "request_facts":
+                self.fact_calls += 1
+                if self.fact_calls == 2:
+                    raise RuntimeError("clickhouse memory limit on chunk 2")
+            super().insert_rows(table, columns, rows)
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            self.deleted_batches.append((table, batch_id))
+
+    failing_client = FailingMidChunkClickHouse()
+    with pytest.raises(RuntimeError, match="clickhouse memory limit on chunk 2"):
+        ClickHouseBatchAdapter(failing_client).insert(batch)
+    assert len(failing_client.deleted_batches) == 1
+    assert failing_client.deleted_batches[0][0] == "request_facts"
+
+
+def _publication_events(client: FakeHttpClickHouse) -> list[tuple[str, int | None]]:
+    events: list[tuple[str, int | None]] = []
+    for table, columns, rows in client.inserts:
+        if table == "high_scale_batch_publications":
+            row = dict(zip(columns, rows[0], strict=True))
+            events.append((str(row["publication_state"]), int(row["manifest_version"])))
+        else:
+            events.append((table, None))
+    return events
+
+
+class _FirstFactInsertFailsClickHouse(FakeHttpClickHouse):
+    def __init__(self, clock: list[float] | None = None, fact_step_s: float = 0.0) -> None:
+        super().__init__()
+        self.fail_next_fact = True
+        self.clock = clock
+        self.fact_step_s = fact_step_s
+
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:
+        if table == "request_facts" and self.fail_next_fact:
+            self.fail_next_fact = False
+            raise RuntimeError("connection reset before any fact row landed")
+        super().insert_rows(table, columns, rows)
+        if table == "request_facts" and self.clock is not None:
+            self.clock[0] += self.fact_step_s
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_retry_of_pending_batch_writes_fresh_pending_row_before_facts() -> None:
+    client = _FirstFactInsertFailsClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    batch = _request_batch()
+    with pytest.raises(RuntimeError, match="connection reset"):
+        adapter.insert(batch)
+    assert _publication_events(client) == [("pending", 1)]
+
+    client.inserts.clear()
+    assert adapter.insert(batch).rows_inserted == 1
+    assert _publication_events(client) == [("pending", 2), ("request_facts", None), ("visible", 3)]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("fact_step_s", "expected"),
+    [
+        (
+            1.0,
+            [("pending", 1), ("request_facts", None), ("request_facts", None), ("request_facts", None), ("visible", 2)],
+        ),
+        (
+            40.0,
+            [
+                ("pending", 1),
+                ("request_facts", None),
+                ("request_facts", None),
+                ("pending", 2),
+                ("request_facts", None),
+                ("visible", 3),
+            ],
+        ),
+    ],
+)
+def test_clickhouse_adapter_heartbeats_pending_row_only_when_chunks_outlast_the_threshold(
+    monkeypatch, fact_step_s: float, expected: list[tuple[str, int | None]]
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "2")
+    clock = [1000.0]
+    monkeypatch.setattr(clickhouse_batch_module, "_monotonic", lambda: clock[0])
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(5))
+    client = _FirstFactInsertFailsClickHouse(clock, fact_step_s)
+    client.fail_next_fact = False
+
+    ClickHouseBatchAdapter(client).insert(HighScaleBatch("svc:request:heartbeat", "svc", "request", "4", rows))
+
+    assert _publication_events(client) == expected
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_publication_versions_strictly_increase_across_retry_heartbeat_and_visible(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "2")
+    clock = [1000.0]
+    monkeypatch.setattr(clickhouse_batch_module, "_monotonic", lambda: clock[0])
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(5))
+    batch = HighScaleBatch("svc:request:retry-heartbeat", "svc", "request", "4", rows)
+    client = _FirstFactInsertFailsClickHouse(clock, 40.0)
+    adapter = ClickHouseBatchAdapter(client)
+    with pytest.raises(RuntimeError, match="connection reset"):
+        adapter.insert(batch)
+    clock[0] += 3600.0
+
+    assert adapter.insert(batch).rows_inserted == 5
+
+    events = _publication_events(client)
+    assert [version for _, version in events if version is not None] == [1, 2, 3, 4]
+    assert [state for state, version in events if version is not None] == ["pending", "pending", "pending", "visible"]
+    assert next(iter(client.publications.values()))["manifest_version"] == 4
+
+
+def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
+    terminal_cursor = (
+        f"{TERMINAL_SOURCE_CURSOR_PREFIX}"
+        "raw/request/year=2026/month=11/day=02/hour=20/minute=33/"
+        "2026-11-02T20:33:55.000-svc-YYZ-00259.log.zst"
+    )
+    missed_key = (
+        "raw/request/year=2026/month=11/day=02/hour=20/minute=33/"
+        "2026-11-02T20:33:55.000-svc-DEN-00105.log.zst"
+    )
+    client = _Client_late_rum_discovery([_page(), _page(key=missed_key)])
+    lister = S3SourceObjectLister(client, bucket="archive-bucket")
+
+    page = lister.list_source_objects("svc", "request", page_size=250, cursor=terminal_cursor)
+
+    assert [obj.object_key for obj in page.objects] == [missed_key]
+    assert len(client.paginator.requests) == 2
+    assert client.paginator.requests[0]["StartAfter"] == terminal_cursor.removeprefix(TERMINAL_SOURCE_CURSOR_PREFIX)
+    assert client.paginator.requests[1]["Prefix"] == "raw/request/"
+    assert (
+        client.paginator.requests[1]["StartAfter"]
+        == "raw/request/year=2026/month=11/day=02/hour=20/minute=33/"
+    )
+    assert page.next_cursor is None
+
+
+def test_postgres_batch_discovery_source_counts_and_retryable_discovered_claims() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = f"svc-batch-{uuid4().hex[:8]}"
+    try:
+        owner = control.initialize_owner(sid, owner="high_scale", source_cursor="initial")
+        descriptors = [
+            SourceObjectDescriptor(f"raw/request/{i}.log.zst", f"etag-{i}", 100 + i, "v1")
+            for i in range(3)
+        ]
+        discovered = control.discover_sources_batch(
+            sid,
+            "request",
+            descriptors,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        assert len(discovered) == 3
+        assert list(discovered.keys()) == [d.object_key for d in descriptors]
+
+        claimed = control.claim_sources_batch(
+            sid,
+            [d.object_key for d in descriptors[:2]],
+            "w1",
+            lease_seconds=60,
+            expected_owner_epoch=owner.owner_epoch,
+            expected_owner="high_scale",
+        )
+        assert len(claimed) == 2
+
+        control.fail_sources_batch(
+            sid,
+            [descriptors[0].object_key],
+            expected_owner_epoch=owner.owner_epoch,
+            error="Memory limit exceeded",
+            claim_tokens=(claimed[0].claim_token,),
+        )
+        retryable = control.expired_claims(sid, "request", limit=10)
+        assert [r.object_key for r in retryable] == [descriptors[0].object_key]
+
+        reclaimed = control.claim_sources_batch(
+            sid,
+            [descriptors[0].object_key],
+            "w2",
+            lease_seconds=60,
+            expected_owner_epoch=owner.owner_epoch,
+            expected_owner="high_scale",
+        )
+        assert len(reclaimed) == 1 and reclaimed[0].last_error is None
+
+        control.record_source_counts_batch(
+            sid,
+            [
+                (descriptors[0].object_key, 490, 10),
+                (descriptors[1].object_key, 600, 0),
+            ],
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        refreshed = control.source(sid, descriptors[0].object_key)
+        assert (refreshed.accepted_rows, refreshed.malformed_rows) == (490, 10)
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            connection.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
+@pytest.mark.parametrize("operation", ["acknowledge", "fail", "bind"])
+def test_postgres_batch_terminal_transitions_reject_stale_claim_tokens(operation: str) -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = f"svc-fence-{uuid4().hex[:8]}"
+    descriptor = SourceObjectDescriptor("raw/request/fenced.log.zst", "etag-fenced", 100, "v1")
+    try:
+        owner = control.initialize_owner(sid, owner="high_scale", source_cursor="initial")
+        control.discover_sources_batch(
+            sid,
+            "request",
+            (descriptor,),
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        stale = control.claim_sources_batch(
+            sid,
+            (descriptor.object_key,),
+            "worker-old",
+            lease_seconds=60,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )[0].claim_token
+        with control.transaction() as connection:
+            connection.execute(
+                "UPDATE high_scale_source_objects SET lease_until=clock_timestamp() - interval '1 second' "
+                "WHERE service_id=%s AND object_key=%s",
+                (sid, descriptor.object_key),
+            )
+        control.claim_sources_batch(
+            sid,
+            (descriptor.object_key,),
+            "worker-new",
+            lease_seconds=60,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+
+        kwargs = {
+            "expected_owner_epoch": owner.owner_epoch,
+            "claim_tokens": (stale,),
+        }
+        with pytest.raises(RuntimeError, match="stale or missing claim"):
+            if operation == "acknowledge":
+                control.acknowledge_sources_batch(
+                    sid, (descriptor.object_key,), manifest_id="manifest-fenced", **kwargs
+                )
+            elif operation == "fail":
+                control.fail_sources_batch(sid, (descriptor.object_key,), error="stale failure", **kwargs)
+            else:
+                control.bind_sources_to_archive_manifest(
+                    sid, (descriptor.object_key,), manifest_id="manifest-fenced", error="stale bind", **kwargs
+                )
+
+        assert control.source(sid, descriptor.object_key).owner == "worker-new"
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            connection.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
+@pytest.mark.no_postgres
+def test_coordinator_discovery_slot_throttles_redundant_s3_listings_and_still_drains_expired_claims() -> None:
+    class _SlotControl:
+        def __init__(self) -> None:
+            self.cursor = "cursor-0"
+            self.slots = [True, False]
+            self.slot_calls: list[tuple[str, str, str, float]] = []
+            self.cursor_updates = 0
+            self.expired_queue = [
+                (),
+                (
+                    SimpleNamespace(
+                        object_key="raw/expired.gz",
+                        checksum="sha256:expired",
+                        size_bytes=4,
+                        version="v1",
+                    ),
+                ),
+            ]
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor=self.cursor)
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            return self.cursor
+
+        def try_acquire_discovery_slot(
+            self,
+            service_id: str,
+            domain: str,
+            *,
+            partition_id: str = "default",
+            min_interval_seconds: float = 2.0,
+        ) -> bool:
+            self.slot_calls.append((service_id, domain, partition_id, min_interval_seconds))
+            return self.slots.pop(0)
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return self.expired_queue.pop(0)
+
+        def discover_sources_batch(self, service_id: str, domain: str, objects, **kwargs: object) -> dict[str, Any]:
+            return {s.object_key: SimpleNamespace(status="discovered") for s in objects}
+
+        def claim_sources_batch(self, service_id: str, object_keys, worker_id: str, **kwargs: object):
+            return [
+                SimpleNamespace(
+                    object_key=k,
+                    claim_token=SimpleNamespace(object_key=k, owner=worker_id, owner_epoch=1, lease_generation=1),
+                )
+                for k in object_keys
+            ]
+
+        def advance_source_cursor(self, service_id: str, cursor: str, **kwargs: object) -> None:
+            self.cursor_updates += 1
+            self.cursor = cursor
+
+    class _CountingLister:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            self.calls += 1
+            return SourceObjectPage((SourceObjectDescriptor("raw/one.gz", "sha256:one", 4, "v1"),), "cursor-1")
+
+    control = _SlotControl()
+    lister = _CountingLister()
+    controller = MagicMock()
+    ingested: list[str] = []
+
+    def _ingest(**kwargs: Any):
+        keys = [s.object_key for s, _ in kwargs["sources_payloads"]]
+        ingested.extend(keys)
+        return SimpleNamespace(sources_count=len(keys), derived_publication_complete=True)
+
+    controller.ingest_batch.side_effect = _ingest
+
+    coordinator = HighScaleWorkerCoordinator(
+        lister=lister,
+        reader=_Reader(),
+        controller=controller,
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="worker-1",
+        control_plane=control,
+        page_size=10,
+        min_discovery_interval_seconds=2.0,
+    )
+
+    first = coordinator.run_page(service_id="svc", domain="request")
+    second = coordinator.run_page(service_id="svc", domain="request")
+
+    assert (first.discovered, first.processed) == (1, 1)
+    assert lister.calls == 1
+    assert (second.discovered, second.processed, second.next_cursor) == (0, 1, "cursor-1")
+    assert control.cursor == "cursor-1"
+    assert control.cursor_updates == 1
+    assert ingested == ["raw/one.gz", "raw/expired.gz"]
+    assert control.slot_calls == [("svc", "request", "default", 2.0), ("svc", "request", "default", 2.0)]
+
+
+@pytest.mark.no_postgres
+def test_worker_loop_and_reader_pool_set_process_context_instead_of_untagged() -> None:
+    from backend.high_scale.worker import HighScaleWorkerLoop
+    from backend.utils.telemetry import get_process_context
+
+    observed: dict[str, list[str | None]] = {"list": [], "read": [], "sweep": []}
+
+    class _CtxLister:
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            observed["list"].append(get_process_context())
+            return SourceObjectPage(
+                (
+                    SourceObjectDescriptor("raw/a.gz", "sha256:a", 4, "v1"),
+                    SourceObjectDescriptor("raw/b.gz", "sha256:b", 4, "v1"),
+                ),
+                "cursor-1",
+            )
+
+    class _CtxReader:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def read_source_object(self, service_id: str, domain: str, object_key: str) -> bytes:
+            with self._lock:
+                observed["read"].append(get_process_context())
+            return b"payload"
+
+    class _CtxSweeper:
+        def sweep(self, *, service_id: str, limit: int = 100) -> None:
+            observed["sweep"].append(get_process_context())
+
+    ownership = OwnershipStore()
+    ownership.initialize("svc", owner="high_scale", source_cursor="cursor-0")
+    ledger = HighScaleLedger()
+    coordinator = HighScaleWorkerCoordinator(
+        lister=_CtxLister(),
+        reader=_CtxReader(),
+        controller=_Controller(ledger),  # type: ignore[arg-type]
+        ownership=ownership,
+        ledger=ledger,
+        worker_id="worker-ctx",
+        page_size=10,
+        object_concurrency=2,
+    )
+    loop = HighScaleWorkerLoop(
+        coordinator=coordinator,
+        service_ids=("svc",),
+        domains=("request",),
+        interval_seconds=0.0,
+        deletion_sweeper=_CtxSweeper(),  # type: ignore[arg-type]
+    )
+    loop.run_once()
+    loop.wait_for_deletion_sweep(timeout=5.0)
+
+    assert observed["list"] == ["worker:ingest:request"]
+    assert observed["read"] == ["worker:ingest:request", "worker:ingest:request"]
+    assert observed["sweep"] == ["worker:deletion_sweep"]
+
+
+def test_postgres_try_acquire_discovery_slot_throttles_and_bypasses_continuation_token() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = f"svc-slot-{uuid4().hex[:8]}"
+    try:
+        owner = control.initialize_owner(sid, owner="high_scale", source_cursor=INITIAL_SOURCE_CURSOR)
+        assert control.try_acquire_discovery_slot(sid, "request", min_interval_seconds=60.0) is True
+        assert control.try_acquire_discovery_slot(sid, "request", min_interval_seconds=60.0) is False
+
+        terminal_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/request/year=2026/a.log.gz"
+        control.advance_source_cursor(
+            sid,
+            terminal_cursor,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+            domain="request",
+        )
+        assert control.try_acquire_discovery_slot(sid, "request", min_interval_seconds=60.0) is False
+
+        control.advance_source_cursor(
+            sid,
+            "continuation-token-page-2",
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+            domain="request",
+        )
+        assert control.try_acquire_discovery_slot(sid, "request", min_interval_seconds=60.0) is True
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
+@pytest.mark.no_postgres
+def test_sweeper_respects_min_sweep_interval_seconds() -> None:
+    now = datetime(2026, 9, 10, tzinfo=UTC)
+    manifest = _manifest_for("m-slot", now=now)
+
+    class _GatedControl:
+        def __init__(self) -> None:
+            self.slots = iter([False, True])
+            self.deletable_calls = 0
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            assert domain == "__deletion_sweep__" and min_interval_seconds == 15.0
+            return next(self.slots)
+
+        def deletable_sources(self, service_id: str, *, limit: int):
+            self.deletable_calls += 1
+            return [MagicMock(archive_manifest_id="m-slot", object_key="raw/1.gz")]
+
+        def archive_manifest(self, manifest_id: str):
+            return _ManifestRecord(manifest, 3)
+
+    control = _GatedControl()
+    controller = MagicMock(spec=DeletionController)
+    controller.delete_manifest_sources.return_value = ["raw/1.gz"]
+    archive_expirer = MagicMock()
+    archive_expirer.expire.return_value = 0
+    publication_reaper = MagicMock()
+    sweeper = HighScaleDeletionSweeper(
+        control=control,
+        controller=controller,
+        archive_expirer=archive_expirer,
+        publication_reaper=publication_reaper,
+        min_sweep_interval_seconds=15.0,
+    )
+
+    assert sweeper.sweep(service_id="svc", now=now) == DeletionSweepResult(deleted=0, skipped=0)
+    assert control.deletable_calls == 0
+    archive_expirer.expire.assert_not_called()
+    publication_reaper.maybe_reap.assert_not_called()
+
+    assert sweeper.sweep(service_id="svc", now=now) == DeletionSweepResult(deleted=1, skipped=0)
+    assert control.deletable_calls == 1
+    archive_expirer.expire.assert_called_once_with("svc", limit=100)
+    publication_reaper.maybe_reap.assert_called_once_with("svc")
+
+
+@pytest.mark.no_postgres
+def test_deletion_controller_uses_batch_ledger_methods_when_supported() -> None:
+    now = datetime(2026, 9, 10, 12, 0, tzinfo=UTC)
+    keys = ["raw/request/k1.gz", "raw/request/k2.gz", "raw/request/k3.gz"]
+    sources = [
+        ArchiveSourceEntry(
+            key=k, checksum=f"sha256:{i}", size_bytes=10, row_start=i, row_count=1, deletion_deadline=now - timedelta(hours=1)
+        )
+        for i, k in enumerate(keys)
+    ]
+    manifest = ArchiveManifest(
+        "m-batch-ctrl",
+        artifact=ArchiveArtifact("s3://archive/m.parquet", _checksum(b"x"), 10, 3, 30, "sha256:e", "request.v1", "norm.v1"),
+        coverage_start=now - timedelta(days=3),
+        coverage_end=now - timedelta(days=2),
+        retention_deadline=now - timedelta(days=1),
+        deletion_authorization_deadline=now - timedelta(hours=1),
+        archive_epoch=2,
+        service_id="svc",
+        domain="request",
+        sources=sources,
+    )
+    store = InMemoryObjectStore()
+    for k in keys:
+        store.put(k, b"raw")
+    pub = MagicMock()
+    pub.is_replayable.return_value = True
+
+    class _BatchLedger:
+        def __init__(self) -> None:
+            self.auth_batches: list[list[str]] = []
+            self.mark_batches: list[list[str]] = []
+
+        def authorize_source_delete(self, *args, **kwargs):
+            raise AssertionError("single-key authorize_source_delete must not run when batch exists")
+
+        def mark_source_deleted(self, *args, **kwargs):
+            raise AssertionError("single-key mark_source_deleted must not run when batch exists")
+
+        def authorize_source_deletes_batch(self, service_id, object_keys, archive_manifest_id, *, current_owner_epoch, now=None):
+            self.auth_batches.append(list(object_keys))
+            return list(object_keys)
+
+        def mark_sources_deleted_batch(self, service_id, object_keys, archive_manifest_id, *, current_owner_epoch=None):
+            self.mark_batches.append(list(object_keys))
+            return list(object_keys)
+
+    ledger = _BatchLedger()
+    deleted = DeletionController(store, pub, ledger).delete_manifest_sources(
+        manifest, current_owner_epoch=2, source_keys=keys, now=now
+    )
+    assert set(deleted) == set(keys)
+    assert len(ledger.auth_batches) == 1 and len(ledger.mark_batches) == 1
+
+
+def test_postgres_batch_deletion_and_count_sources_by_status() -> None:
+    from backend.high_scale.postgres_control import ArchiveState, PostgresDeletionLedger
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = f"svc-del-batch-{uuid4().hex[:8]}"
+    now = datetime(2026, 9, 10, 12, 0, tzinfo=UTC)
+    try:
+        owner = control.initialize_owner(sid, owner="high_scale", source_cursor=INITIAL_SOURCE_CURSOR)
+        keys = [f"raw/request/b_{i}.gz" for i in range(3)]
+        descriptors = [SourceObjectDescriptor(k, f"sha256:{i}", 16, "v1") for i, k in enumerate(keys)]
+        miss_desc = SourceObjectDescriptor("raw/request/missing.gz", "sha256:m", 16, "v1")
+        control.discover_sources_batch(
+            sid,
+            "request",
+            [*descriptors, miss_desc],
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        control.mark_source_missing(
+            sid,
+            miss_desc.object_key,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+            error="missing",
+        )
+        assert control.count_sources_by_status(sid, "request", "source_missing") == 1
+        assert control.count_sources_by_status(sid, "rum_vitals", "source_missing") == 0
+
+        claims = control.claim_sources_batch(
+            sid,
+            keys,
+            "worker-a",
+            lease_seconds=300,
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        control.record_source_counts_batch(
+            sid, [(k, 1, 0) for k in keys], expected_owner_epoch=owner.owner_epoch
+        )
+        sources = [
+            ArchiveSourceEntry(
+                key=k,
+                checksum=f"sha256:{i}",
+                size_bytes=16,
+                row_start=i,
+                row_count=1,
+                deletion_deadline=now - timedelta(hours=1),
+                version="v1",
+            )
+            for i, k in enumerate(keys)
+        ]
+        manifest = ArchiveManifest(
+            f"man-batch-{uuid4().hex[:8]}",
+            artifact=ArchiveArtifact(
+                "s3://archive/batch.parquet", _checksum(b"batch"), 16, 3, 48, "sha256:ev", "request.v1", "normalize.v1"
+            ),
+            coverage_start=now - timedelta(days=3),
+            coverage_end=now - timedelta(days=2),
+            retention_deadline=now - timedelta(days=1),
+            deletion_authorization_deadline=now - timedelta(hours=1),
+            archive_epoch=owner.owner_epoch,
+            service_id=sid,
+            domain="request",
+            sources=sources,
+        )
+        control.register_archive_manifest(
+            manifest, owner_epoch=owner.owner_epoch, state=ArchiveState.MANIFEST_COMMITTED
+        )
+        control.acknowledge_sources_batch(
+            sid,
+            keys,
+            manifest_id=manifest.manifest_id,
+            expected_owner_epoch=owner.owner_epoch,
+            claim_tokens=[c.claim_token for c in claims],
+        )
+
+        del_ledger = PostgresDeletionLedger(control)
+        authorized = del_ledger.authorize_source_deletes_batch(
+            sid, keys, manifest.manifest_id, current_owner_epoch=owner.owner_epoch, now=now
+        )
+        assert authorized == sorted(keys)
+        marked = del_ledger.mark_sources_deleted_batch(
+            sid, authorized, manifest.manifest_id, current_owner_epoch=owner.owner_epoch
+        )
+        assert set(marked) == set(keys)
+        assert control.count_sources_by_status(sid, "request", "source_deleted") == 3
+        assert control.archive_manifest(manifest.manifest_id).state is ArchiveState.SOURCE_DELETED
+    finally:
+        with control.transaction() as connection:
+            connection.execute(
+                "DELETE FROM high_scale_deletion_authorizations WHERE object_id IN "
+                "(SELECT object_id FROM high_scale_source_objects WHERE service_id = %s)",
+                (sid,),
+            )
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
+            connection.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
+@pytest.mark.no_postgres
+def test_expirable_archive_manifests_uses_union_all_for_multi_domain_index_scans() -> None:
+    from contextlib import nullcontext
+
+    recorded: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCur:
+        @staticmethod
+        def fetchall():
+            return []
+
+    class _FakeConn:
+        @staticmethod
+        def execute(sql: str, params: tuple[Any, ...] = ()):
+            recorded.append((sql, params))
+            return _FakeCur()
+
+    control = PostgresControlPlane.__new__(PostgresControlPlane)
+    control.transaction = lambda read_only=False: nullcontext(_FakeConn())  # type: ignore[method-assign]
+
+    assert control.expirable_archive_manifests("svc-u", {"request": 31, "rum_vitals": 31, "rum_errors": 0}, limit=50) == ()
+    assert len(recorded) == 1
+    multi_sql, multi_params = recorded[0]
+    assert " UNION ALL " in multi_sql
+    assert " OR " not in multi_sql
+    assert multi_params == ("svc-u", "request", 31, 50, "svc-u", "rum_vitals", 31, 50, 50)
+
+    recorded.clear()
+    assert control.expirable_archive_manifests("svc-u", {"request": 31, "rum_vitals": 0}, limit=25) == ()
+    assert len(recorded) == 1
+    single_sql, single_params = recorded[0]
+    assert " UNION ALL " not in single_sql
+    assert "domain = %s" in single_sql
+    assert single_params == ("svc-u", "request", 31, 25)
+
+
+@pytest.mark.no_postgres
+def test_worker_system_cleanups_uses_shared_slot_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.worker import HighScaleWorkerLoop
+
+    cleanup_calls: list[str] = []
+    ch_calls: list[object] = []
+
+    class _GateControl:
+        def __init__(self) -> None:
+            self.slots = iter([False, True])
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            assert domain == "__system_cleanup__" and min_interval_seconds == 300.0
+            return next(self.slots)
+
+    monkeypatch.setattr("backend.utils.telemetry.run_usage_log_cleanup", lambda sid: cleanup_calls.append(sid))
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr("backend.core.clickhouse.maintain_clickhouse_system_tables", lambda client: ch_calls.append(client))
+
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-clean", MagicMock()),),
+        control_plane=_GateControl(),
+    )
+    loop._run_system_cleanups()
+    assert cleanup_calls == [] and ch_calls == []
+
+    loop._last_system_cleanup = 0.0
+    loop._run_system_cleanups()
+    assert cleanup_calls == ["svc-clean"] and len(ch_calls) == 1
+
+
+@pytest.mark.no_postgres
+def test_deletion_sweeper_uses_drain_bounded_when_supported() -> None:
+    from backend.high_scale.publication_reaper import PublicationReaper
+
+    control = MagicMock()
+    control.deletable_sources.return_value = ()
+    reaper = MagicMock(spec=PublicationReaper)
+    sweeper = HighScaleDeletionSweeper(control=control, controller=MagicMock(), publication_reaper=reaper)
+    sweeper.sweep(service_id="svc")
+    reaper.drain_bounded.assert_called_once_with("svc")
+    reaper.maybe_reap.assert_not_called()

@@ -55,7 +55,15 @@ export function SSEProgressView({
   // enabled). The error event is captured in `lines` even though it's filtered
   // out of the main feed below, so read its `link` here.
   const errorLine = [...lines].reverse().find(l => l.type === 'error')
-  const errorLink = typeof errorLine?.link === 'string' ? errorLine.link : null
+  const errorLink = (() => {
+    if (typeof errorLine?.link !== 'string') return null
+    try {
+      const parsed = new URL(errorLine.link)
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null
+    } catch {
+      return null
+    }
+  })()
 
   const lastProgressLine = [...lines].reverse().find(l => l.type === 'progress')
   const lastStepStatusLine = [...lines].reverse().find(l =>
@@ -77,9 +85,6 @@ export function SSEProgressView({
     <div className={cn("flex flex-col bg-muted/30 border border-border/50 text-foreground rounded-lg font-mono text-xs relative overflow-hidden shadow-inner", className)}>
       {status === 'idle' && description && (
         <div className="absolute inset-0 bg-background/80 backdrop-blur-[2px] z-10 flex flex-col items-center overflow-y-auto p-8 text-center">
-          {/* my-auto centers the block when it fits and collapses to allow
-              scrolling when the description is taller than the overlay —
-              justify-center alone clips tall content with no way to reach it. */}
           <div className="max-w-md space-y-6 my-auto">
             <div className="text-muted-foreground leading-relaxed font-sans text-sm">{description}</div>
             {onStart && (
@@ -148,7 +153,7 @@ export function SSEProgressView({
                   <a
                     href={errorLink}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="underline underline-offset-2 hover:opacity-80"
                   >
                     Open Fastly to enable it
@@ -433,7 +438,7 @@ export function SSEModal({ trigger, title, description, endpoint, body, renderLi
   const { lines, status, error, start, stop, reset } = useSSE()
 
   const handleOpenChange = (newOpen: boolean) => {
-    if (status === 'streaming') return // Prevent closing while streaming
+    if (status === 'streaming') return
     setOpen(newOpen)
     if (!newOpen) {
       stop()

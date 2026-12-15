@@ -3,8 +3,9 @@
 import React from 'react'
 import { AlertTriangle } from 'lucide-react'
 import dynamic from 'next/dynamic'
-import { Card, CardContent } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
 import { CHART_COLORS } from '@/lib/utils'
 import {
@@ -22,9 +23,13 @@ const PopTrafficMap = dynamic(() => import('@/components/Map/NetworkMap').then((
 export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }: TabCommonProps) {
   const data = tick?.data
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
-  const issued = data?.bot_challenges_issued ?? 0
-  const succeeded = data?.bot_challenges_succeeded ?? 0
-  const failed = data?.bot_challenges_failed ?? 0
+  const issued = data?.bot_challenges_issued ?? null
+  const succeeded = data?.bot_challenges_succeeded ?? null
+  const failed = data?.bot_challenges_failed ?? null
+  const passRate =
+    issued != null && succeeded != null
+      ? Number((issued > 0 ? (succeeded / issued) * 100 : 0).toFixed(1))
+      : null
 
   return (
     <TabPanelShell rtDown={rtDown} historicalHref={historicalHref} historicalLabel="security">
@@ -36,28 +41,34 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
           {
             title: 'WAF Blocked',
             suffix: ' req',
-            rateFn: (d) => d.waf_blocked ?? 0,
+            rateFn: (d) => d.waf_blocked,
             helpText:
               'Requests blocked by the Web Application Firewall. These matched a WAF rule configured to block — the request never reached your origin.',
           },
           {
             title: 'WAF Logged',
             suffix: ' req',
-            rateFn: (d) => d.waf_logged ?? 0,
+            rateFn: (d) => d.waf_logged,
             helpText:
               'Requests that triggered a WAF rule in logging mode — suspicious but allowed through. Use logged events to tune rules before switching them to block mode.',
           },
           {
             title: '4xx Responses',
             suffix: ' req',
-            rateFn: (d) => d.status_breakdown?.status_4xx ?? 0,
+            rateFn: (d) =>
+              d.status_breakdown != null && d.total_requests != null
+                ? (d.status_breakdown.status_4xx ?? 0)
+                : d.status_breakdown?.status_4xx,
             helpText:
               'Client error responses (400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 429 Rate Limited). Spikes may indicate scanning activity, broken links, or auth issues.',
           },
           {
             title: '5xx Responses',
             suffix: ' req',
-            rateFn: (d) => d.status_breakdown?.status_5xx ?? 0,
+            rateFn: (d) =>
+              d.status_breakdown != null && d.total_requests != null
+                ? (d.status_breakdown.status_5xx ?? 0)
+                : d.status_breakdown?.status_5xx,
             thresholds: { warn: 1, critical: 10, direction: 'above' },
             helpText:
               'Server error responses. 502/503 typically indicate origin unreachable or overloaded. 500 indicates an application error. Any sustained 5xx traffic warrants immediate investigation.',
@@ -112,7 +123,7 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
           },
           {
             title: 'Pass Rate',
-            value: Number((issued > 0 ? (succeeded / issued) * 100 : 0).toFixed(1)),
+            value: passRate,
             suffix: '%',
             helpText:
               'Percentage of issued challenges that were passed. Very low rates suggest the challenges are effectively blocking bots. Very high rates may mean challenges are too easy or mostly hitting real users.',
@@ -125,21 +136,21 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
         cards={[
           {
             title: 'Bots Detected',
-            value: data?.bot_detected ?? 0,
+            value: data?.bot_detected ?? null,
             suffix: ' req',
             helpText:
               "Requests classified as bot traffic by Fastly's bot detection engine, based on behavioral fingerprinting and reputation data.",
           },
           {
             title: 'Verified Bots',
-            value: data?.bot_verified ?? 0,
+            value: data?.bot_verified ?? null,
             suffix: ' req',
             helpText:
               'Verified legitimate bots like Googlebot, Bingbot, and other search engine crawlers that have been authenticated via reverse DNS or IP verification.',
           },
           {
             title: 'AI Crawlers',
-            value: data?.bot_ai_crawlers ?? 0,
+            value: data?.bot_ai_crawlers ?? null,
             suffix: ' req',
             helpText:
               'Requests from identified AI training crawlers (GPTBot, ClaudeBot, etc.). These can consume significant bandwidth — consider blocking via robots.txt or WAF rules.',
@@ -165,14 +176,14 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
         cards={[
           {
             title: 'DDoS Detected',
-            value: data?.ddos_detect ?? 0,
+            value: data?.ddos_detect ?? null,
             suffix: ' req',
             helpText:
               "Requests classified as distributed denial-of-service by Fastly's automatic DDoS protection. Detection is always on — no configuration required.",
           },
           {
             title: 'DDoS Mitigated',
-            value: data?.ddos_mitigate ?? 0,
+            value: data?.ddos_mitigate ?? null,
             suffix: ' req',
             helpText:
               'DDoS requests that were actively mitigated (blackholed, tarpitted, closed, or downgraded). The gap between detected and mitigated indicates requests still under analysis.',
@@ -193,7 +204,15 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
       />
       <SectionHeading>WAF Signal Classification</SectionHeading>
       <Card>
-        <CardContent className="pt-4">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm font-medium">Top WAF Signals</CardTitle>
+          <CardHelpButton title="About WAF Signal Classification" ariaLabel="About WAF Signal Classification">
+            <p className="text-sm text-muted-foreground">
+              Ranks the most active Fastly Next-Gen WAF signal tags detected in live requests so operators can immediately spot dominant attack vectors during an incident.
+            </p>
+          </CardHelpButton>
+        </CardHeader>
+        <CardContent>
           <CorrelatorLeaderboard dimension="waf_sig" serviceId={activeServiceId} limit={5} />
         </CardContent>
       </Card>
@@ -214,19 +233,19 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
         cards={[
           {
             title: 'Active PoPs',
-            rateFn: (d) => d.pop_count ?? 0,
+            rateFn: (d) => d.pop_count,
             helpText:
               'Number of Fastly Points of Presence actively serving traffic for this service. Each PoP is a data center location worldwide.',
           },
           {
             title: 'Healthy PoPs',
-            rateFn: (d) => (d.pop_count ?? 0) - (d.degraded_pops?.length ?? 0),
+            rateFn: (d) => (d.pop_count != null ? d.pop_count - (d.degraded_pops?.length ?? 0) : null),
             helpText: 'PoPs with error rates below the degradation threshold. A sudden drop may indicate a regional issue.',
           },
           {
             title: 'Degraded PoPs',
             thresholds: { warn: 1, critical: 3, direction: 'above' },
-            rateFn: (d) => d.degraded_pops?.length ?? 0,
+            rateFn: (d) => d.degraded_pops?.length,
             helpText: 'PoPs with elevated error rates. Low-traffic PoPs may appear degraded during traffic lulls.',
           },
         ]}
@@ -242,6 +261,7 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
       <RealtimeChart
         title="PoP Count"
         yAxisSuffix=" PoPs"
+        helpText="Tracks how many Fastly edge POPs are actively serving your traffic vs how many are reporting elevated error rates over time."
         traces={seriesTraces(series, [
           ['Active PoPs', CHART_COLORS.info, (d) => d.pop_count ?? 0],
           ['Degraded', CHART_COLORS.danger, (d) => d.degraded_pops?.length ?? 0],
@@ -249,7 +269,15 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
       />
       <SectionHeading>Traffic Distribution</SectionHeading>
       <Card>
-        <CardContent className="pt-4">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+          <CardTitle className="text-sm font-medium">Edge PoP Traffic Map</CardTitle>
+          <CardHelpButton title="About Traffic Distribution Map" ariaLabel="About Traffic Distribution Map">
+            <p className="text-sm text-muted-foreground">
+              Geographic distribution of live request volume and error rate by Fastly Edge PoP, highlighting regional shifts or localized error hotspots.
+            </p>
+          </CardHelpButton>
+        </CardHeader>
+        <CardContent>
           <PopTrafficMap allPops={data?.all_pops ?? {}} className="h-[420px]" />
         </CardContent>
       </Card>
@@ -259,13 +287,18 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
         dimmed={rtDown}
         cards={(
           [
-            ['HTTP/2', data?.h2_pct],
-            ['HTTP/3', data?.h3_pct],
-            ['IPv6', data?.ipv6_pct],
-            ['TLS 1.2', data?.tls12_pct],
-            ['TLS 1.3', data?.tls13_pct],
+            ['HTTP/2', data?.h2_pct, 'Share of live requests using multiplexed HTTP/2 connections.'],
+            ['HTTP/3', data?.h3_pct, 'Share of live requests negotiated over QUIC (HTTP/3).'],
+            ['IPv6', data?.ipv6_pct, 'Share of client connections arriving over IPv6.'],
+            ['TLS 1.2', data?.tls12_pct, 'Share of TLS handshakes using TLS 1.2.'],
+            ['TLS 1.3', data?.tls13_pct, 'Share of TLS handshakes using modern TLS 1.3 (0-RTT capable).'],
           ] as const
-        ).map(([title, pct]) => ({ title, value: Number((pct ?? 0).toFixed(1)), suffix: '%' }))}
+        ).map(([title, pct, helpText]) => ({
+          title,
+          value: pct != null ? Number(pct.toFixed(1)) : null,
+          suffix: '%',
+          helpText,
+        }))}
       />
       <RealtimeChart
         title="Protocol Distribution"

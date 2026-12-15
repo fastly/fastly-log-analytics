@@ -3,36 +3,92 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import hmac
 import json
 import math
+import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol, overload
+from urllib.parse import unquote
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from backend.repositories.utils.filters import filter_spec_attr, normalize_filter_key
-from backend.utils.date_utils import safe_iso
+from backend.core.catalog import (
+    get_boolean_field_ids,
+    get_catalog_duckdb_types,
+    get_hs_field_dimensions,
+    get_int_card_field_ids,
+    get_lf_config,
+    get_rounded_int_field_ids,
+    get_vcl_enum_decode_map,
+    get_virtual_csv_columns,
+    get_virtual_field_ids,
+)
+from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs, normalize_filter_key
+from backend.utils.date_utils import ensure_utc, safe_iso
 
 if TYPE_CHECKING:
-    from backend.high_scale.archive import ArchiveManifest, ArchivePublication
+    from backend.high_scale.archive import ArchiveManifest
 
 GAMMA: float = 1.02
 RELATIVE_ERROR: float = (GAMMA - 1.0) / (GAMMA + 1.0)
 _LOG_GAMMA: float = math.log(GAMMA)
+HIST_BUCKETS: int = 672
+_LN_600K: float = math.log(600_000.0)
+HIST_BOUNDS: tuple[int, ...] = tuple(
+    60_000_000 if i == HIST_BUCKETS else math.floor(100.0 * (600_000.0 ** (i / HIST_BUCKETS)) + 0.5)
+    for i in range(HIST_BUCKETS + 1)
+)
+HIST_MIDS: tuple[float, ...] = tuple(math.sqrt(HIST_BOUNDS[i] * HIST_BOUNDS[i + 1]) for i in range(HIST_BUCKETS))
+HIST_BOUNDS_SQL: str = ", ".join(str(b) for b in HIST_BOUNDS)
+REQUEST_TIMESTAMP_SQL = (
+    "fromUnixTimestamp64Milli("
+    "if(toUnixTimestamp64Milli(event_timestamp) % 1000 = 0 "
+    "AND toInt64OrNull(custom_fields['ts_ms']) >= toUnixTimestamp64Milli(event_timestamp) "
+    "AND toInt64OrNull(custom_fields['ts_ms']) < toUnixTimestamp64Milli(event_timestamp) + 1000, "
+    "ifNull(toInt64OrNull(custom_fields['ts_ms']), toUnixTimestamp64Milli(event_timestamp)), "
+    "toUnixTimestamp64Milli(event_timestamp)), 'UTC')"
+)
+
+
+def recover_request_timestamp(timestamp: datetime, ts_ms: int | str | None) -> datetime:
+    if timestamp.microsecond or isinstance(ts_ms, bool):
+        return timestamp
+    if isinstance(ts_ms, str):
+        if len(ts_ms) > 20 or not re.fullmatch(r"[+-]?[0-9]+", ts_ms):
+            return timestamp
+        ts_ms = int(ts_ms)
+    if not isinstance(ts_ms, int) or not -(2**63) <= ts_ms < 2**63:
+        return timestamp
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = ensure_utc(timestamp) - epoch
+    whole_second_ms = (delta.days * 86400 + delta.seconds) * 1000
+    if whole_second_ms <= ts_ms < whole_second_ms + 1000:
+        return timestamp + timedelta(milliseconds=ts_ms - whole_second_ms)
+    return timestamp
 
 
 def _centroid(value: float) -> float:
+    """Map an observation onto the Cloud-compatible 672-bucket log histogram geometric midpoint."""
     if value == 0.0:
         return 0.0
-    index = math.ceil(math.log(abs(value)) / _LOG_GAMMA)
-    return math.copysign(2.0 * GAMMA**index / (GAMMA + 1.0), value)
+    mag = abs(value)
+    if 100.0 <= mag < 60_000_000.0:
+        slot = min(bisect.bisect_right(HIST_BOUNDS, mag) - 1, HIST_BUCKETS - 1)
+        mid = HIST_MIDS[slot]
+    else:
+        raw_slot = math.floor((math.log(mag / 100.0) / _LN_600K) * HIST_BUCKETS)
+        slot = min(-1, raw_slot) if mag < 100.0 else max(HIST_BUCKETS, raw_slot)
+        mid = 100.0 * (600_000.0 ** ((slot + 0.5) / HIST_BUCKETS))
+    return math.copysign(mid, value)
 
 
 def sketch(values: list[float]) -> tuple[list[float], list[int]]:
@@ -40,6 +96,26 @@ def sketch(values: list[float]) -> tuple[list[float], list[int]]:
     histogram = Counter(_centroid(value) for value in values)
     centroids = sorted(histogram)
     return centroids, [histogram[centroid] for centroid in centroids]
+
+
+@lru_cache(maxsize=8192)
+def _parse_iso_cached(stripped: str) -> datetime:
+    return datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+
+
+@lru_cache(maxsize=8192)
+def _parse_iso_utc_cached(stripped: str) -> datetime:
+    dt = _parse_iso_cached(stripped)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+@lru_cache(maxsize=8192)
+def _bucket_str_cached(value: str) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    except ValueError:
+        return None
+    return timestamp.replace(second=0, microsecond=0)
 
 
 @overload
@@ -52,10 +128,10 @@ def range_value(value: str | datetime | None) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return value
-    stripped = str(value).strip()
+    stripped = value.strip() if isinstance(value, str) else str(value).strip()
     if not stripped:
         return None
-    return datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+    return _parse_iso_cached(stripped)
 
 
 def normalize_cache_bound(value: str | datetime | None) -> str | None:
@@ -74,18 +150,38 @@ def normalize_cache_bound(value: str | datetime | None) -> str | None:
         return stripped
 
 
+def decode_pct(value: Any) -> str:
+    """Percent-decode string values only when ``%`` is present."""
+    text_val = str(value or "")
+    return unquote(text_val) if "%" in text_val else text_val
+
+
+def is_real_clickhouse_client(client: Any) -> bool:
+    """Return True when ``client`` carries a non-MockTransport HTTP transport."""
+    return hasattr(client, "_http") and "MockTransport" not in type(client._http._transport).__name__
+
+
+def is_live_clickhouse_client(client: Any) -> bool:
+    """Return True when real-ClickHouse optimized SQL paths should run outside pytest."""
+    return is_real_clickhouse_client(client) and not os.getenv("PYTEST_CURRENT_TEST")
+
+
+def pk_range_or_expr(windows: Sequence[tuple[int, int]], *, column: str = "event_timestamp") -> str:
+    """Render a parenthesized ClickHouse OR disjunction of ``[lo, hi)`` UTC timestamp predicates."""
+    clauses = [
+        f"({column} >= toDateTime({w_start}, 'UTC') AND {column} < toDateTime({w_end}, 'UTC'))"
+        for w_start, w_end in windows
+    ]
+    return f"({' OR '.join(clauses)})"
+
+
 def bucket(value: object) -> datetime | None:
     """Floor a datetime or ISO string to its UTC minute; ``None`` when unparseable."""
+    if isinstance(value, str):
+        return _bucket_str_cached(value)
     if isinstance(value, datetime):
-        timestamp = value.astimezone(UTC)
-    elif isinstance(value, str):
-        try:
-            timestamp = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
-        except ValueError:
-            return None
-    else:
-        return None
-    return timestamp.replace(second=0, microsecond=0)
+        return value.astimezone(UTC).replace(second=0, microsecond=0)
+    return None
 
 
 _bucket = bucket
@@ -103,6 +199,10 @@ def finite_float(value: object) -> float | None:
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def clickhouse_string_literal(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 def _flt(value: Any, *, precision: int | None = None) -> float:
@@ -190,55 +290,83 @@ class ArchiveManifestCatalog(Protocol):
     ) -> tuple[ArchiveManifest, ...]: ...
 
 
-_OPAQUE_ARCHIVE_KEYS = frozenset({"raw_json", "raw_line_base64", "raw_line", "_record_kind", "raw_payload"})
+MAX_PARQUET_ARTIFACT_ROWS = 500_000
+MAX_PARQUET_ARTIFACT_BYTES = 256 * 1024 * 1024
+_S3_READ_CHUNK_BYTES = 256 * 1024
 
 
-def _sanitize_archive_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    cleaned = {k: v for k, v in row.items() if k not in _OPAQUE_ARCHIVE_KEYS}
-    if "_record_kind" in row and cleaned.get("reason") is None:
-        cleaned.pop("reason", None)
-    custom_fields = cleaned.get("custom_fields")
-    if isinstance(custom_fields, Mapping):
-        cleaned["custom_fields"] = {k: v for k, v in custom_fields.items() if k not in _OPAQUE_ARCHIVE_KEYS}
-    return cleaned
-
-
-def raw_query_producer(
-    catalog: ArchiveManifestCatalog,
-    archive: ArchivePublication,
+def read_bounded_s3_body(
+    body: Any,
+    max_bytes: int,
     *,
-    service_id: str,
-    domain: str,
-    start: datetime,
-    end: datetime,
-) -> Callable[[], Iterable[Mapping[str, Any]]]:
-    """Build a producer scanning archived rows in ``[start, end)``."""
+    content_length: Any = None,
+    label: str = "S3 object",
+) -> bytes:
+    """Read an S3 response body in bounded chunks, always closing the stream."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    try:
+        if isinstance(content_length, int) and not isinstance(content_length, bool) and content_length > max_bytes:
+            raise ValueError(f"{label} size {content_length} exceeds maximum allowed {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = body.read(_S3_READ_CHUNK_BYTES)
+            except TypeError:
+                if total != 0:
+                    raise
+                data = body.read()
+                if len(data) > max_bytes:
+                    raise ValueError(f"{label} size {len(data)} exceeds maximum allowed {max_bytes} bytes")
+                return data
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"{label} exceeds maximum allowed {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        close = getattr(body, "close", None)
+        if callable(close):
+            close()
 
-    def _produce() -> Iterator[dict[str, Any]]:
-        manifests = sorted(catalog.manifests_covering(service_id, domain, start, end), key=lambda m: m.coverage_start)
-        for manifest in manifests:
-            table = pq.read_table(pa.BufferReader(archive.read_artifact(manifest)))
-            for row in table.to_pylist():
-                if row.get("_record_kind") not in (None, "event"):
-                    continue
-                if row.get("raw_line_base64") not in (None, "") or row.get("raw_line") not in (None, ""):
-                    continue
-                try:
-                    timestamp = _row_timestamp(row)
-                except (ValueError, TypeError):
-                    continue
-                if timestamp is not None and start <= timestamp < end:
-                    yield _sanitize_archive_row(row)
 
-    return _produce
+def iter_bounded_parquet_rows(
+    payload: bytes,
+    *,
+    max_rows: int = MAX_PARQUET_ARTIFACT_ROWS,
+    max_bytes: int = MAX_PARQUET_ARTIFACT_BYTES,
+    batch_size: int = 8192,
+) -> Iterator[dict[str, Any]]:
+    """Validate Parquet metadata bounds and stream rows via ``iter_batches``."""
+    pf = pq.ParquetFile(pa.BufferReader(payload))
+    meta = pf.metadata
+    if meta.num_rows > max_rows:
+        raise ValueError(f"Parquet artifact row count {meta.num_rows} exceeds maximum {max_rows}")
+    total_byte_size = sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups))
+    if total_byte_size > max_bytes:
+        raise ValueError(f"Parquet artifact uncompressed size {total_byte_size} exceeds maximum {max_bytes}")
+    rows_seen = 0
+    bytes_seen = 0
+    for batch in pf.iter_batches(batch_size=batch_size):
+        rows_seen += batch.num_rows
+        if rows_seen > max_rows:
+            raise ValueError(f"Parquet artifact decoded row count {rows_seen} exceeds maximum {max_rows}")
+        bytes_seen += batch.nbytes
+        if bytes_seen > max_bytes:
+            raise ValueError(f"Parquet artifact decoded size {bytes_seen} exceeds maximum {max_bytes}")
+        yield from batch.to_pylist()
 
 
 def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
     value = row.get("timestamp")
+    if isinstance(value, str):
+        stripped = value.strip()
+        return _parse_iso_utc_cached(stripped) if stripped else None
     if isinstance(value, datetime):
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-    if isinstance(value, str) and value.strip():
-        return range_value(value).astimezone(UTC)
     return None
 
 
@@ -250,7 +378,9 @@ VISIBLE_PUBLICATION_FENCE_SQL = (
 )
 
 
-def visible_publication_fence_sql(domain: str | None = None) -> str:
+def visible_publication_fence_sql(
+    domain: str | None = None, *, client: Any = None, service_id: str | None = None
+) -> str:
     """Return the publication-fence SQL predicate, optionally scoped to ``domain``."""
     if domain is None:
         return VISIBLE_PUBLICATION_FENCE_SQL
@@ -263,7 +393,17 @@ def visible_publication_fence_sql(domain: str | None = None) -> str:
     )
 
 
-def visible_fact_clauses(domain: str) -> list[str]:
+def visible_rollup_publication_fence_sql(domain: str) -> str:
+    """Fence rollup rows by publication receipt."""
+    if not _DOMAIN_IDENT_RE.fullmatch(domain):
+        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
+    return (
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+        f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')"
+    )
+
+
+def visible_fact_clauses(domain: str, *, client: Any = None, service_id: str | None = None) -> list[str]:
     """Predicates (with a ``{service_id:String}`` parameter) limiting a fact table to visible batches of ``domain``."""
     if not _DOMAIN_IDENT_RE.fullmatch(domain):
         raise ValueError(f"Invalid publication domain identifier: {domain!r}")
@@ -323,9 +463,13 @@ def format_iso_utc_or_empty(value: Any) -> str:
     return format_iso_utc(value) or ""
 
 
-def _bucket_case(column: str, buckets: tuple[tuple[int, str], ...], last: str) -> str:
-    """Build a ClickHouse ``multiIf(col <= limit, 'label', ..., 'last')`` expression."""
-    arms = ", ".join(f"{column} <= {limit}, '{label}'" for limit, label in buckets)
+def _bucket_case(column: str, buckets: Iterable[Any], last: str) -> str:
+    bucket_list = list(buckets)
+    if bucket_list and isinstance(bucket_list[0], str):
+        from backend.repositories.utils.response_shaping.domains import PERF_TTL_BUCKET_EDGES
+
+        bucket_list = list(PERF_TTL_BUCKET_EDGES)
+    arms = ", ".join(f"{column} <= {limit}, '{label}'" for limit, label in bucket_list)
     return f"multiIf({arms}, '{last}')"
 
 
@@ -334,7 +478,7 @@ def resolve_asn_display_labels(service_id: str, asns: Iterable[int]) -> dict[int
     asn_list = list(asns)
     if not asn_list:
         return {}
-    from backend.core import duckdb as _db
+    from backend.core import fos_client as _db
 
     try:
         names = _db.get_asn_names(service_id, asn_list)
@@ -343,10 +487,116 @@ def resolve_asn_display_labels(service_id: str, asns: Iterable[int]) -> dict[int
     return {asn: _db.format_asn_label(asn, names.get(asn, "")) for asn in asn_list}
 
 
+_SENTINEL_EMPTY_VALUES: frozenset[str] = frozenset({"", "None", "none", "null", "NULL"})
+_BOOLEAN_DIMENSIONS: frozenset[str] = get_boolean_field_ids()
+_ROUNDED_INT_DIMENSIONS: frozenset[str] = get_rounded_int_field_ids()
+_INT_CARD_FIELDS: frozenset[str] = get_int_card_field_ids()
+_VCL_ENUM_DECODE_MAP: dict[str, dict[str, str]] = get_vcl_enum_decode_map()
+_CONN_REQUESTS_RANGES: dict[str, tuple[str, str]] = {
+    "2\u20135": ("2\u20135", "BETWEEN 2 AND 5"),
+    "2-5": ("2\u20135", "BETWEEN 2 AND 5"),
+    "6\u201320": ("6\u201320", "BETWEEN 6 AND 20"),
+    "6-20": ("6\u201320", "BETWEEN 6 AND 20"),
+    "21+": ("21+", ">= 21"),
+}
+
+
+def conn_requests_bucket(val: Any) -> str | None:
+    """Map raw positive ``conn_requests`` integers to Cloud's display bucket labels."""
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if s in _SENTINEL_EMPTY_VALUES:
+        return None
+    if s in _CONN_REQUESTS_RANGES:
+        return _CONN_REQUESTS_RANGES[s][0]
+    try:
+        num = float(s)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    n = int(round(num))
+    if n <= 0:
+        return None
+    if n == 1:
+        return "1"
+    if n <= 5:
+        return "2\u20135"
+    if n <= 20:
+        return "6\u201320"
+    return "21+"
+
+
+def normalize_request_dimension_values(dimension: str, val: Any) -> tuple[str, ...]:
+    """Normalize a raw request log field into zero or more clean dimension strings."""
+    if val is None:
+        return ()
+    if dimension in _VIRTUAL_CSV_COLUMNS:
+        raw_s = str(val).strip()
+        if raw_s in _SENTINEL_EMPTY_VALUES:
+            return ()
+        return tuple(tok for part in raw_s.split(",") if (tok := part.strip()) and tok not in _SENTINEL_EMPTY_VALUES)
+    if dimension == "conn_requests":
+        bucket_val = conn_requests_bucket(val)
+        return (bucket_val,) if bucket_val is not None else ()
+    if dimension in _BOOLEAN_DIMENSIONS:
+        if isinstance(val, bool):
+            return ("true" if val else "false",)
+        s = str(val).strip()
+        if s in _SENTINEL_EMPTY_VALUES:
+            return ()
+        low = s.lower()
+        if low in ("true", "1", "t", "yes"):
+            return ("true",)
+        if low in ("false", "0", "f", "no"):
+            return ("false",)
+        return (s,)
+    if dimension in _ROUNDED_INT_DIMENSIONS:
+        if isinstance(val, bool):
+            return ()
+        s = str(val).strip()
+        if s in _SENTINEL_EMPTY_VALUES:
+            return ()
+        try:
+            f = float(s)
+        except (ValueError, TypeError):
+            return ()
+        if not math.isfinite(f):
+            return ()
+        return (str(int(round(f))),)
+    if dimension in _VCL_ENUM_DECODE_MAP:
+        s = str(val).strip()
+        if s in _SENTINEL_EMPTY_VALUES:
+            return ()
+        return (_VCL_ENUM_DECODE_MAP[dimension].get(s, s),)
+    s = val if type(val) is str else str(val)
+    if s in _SENTINEL_EMPTY_VALUES or s.strip() in _SENTINEL_EMPTY_VALUES:
+        return ()
+    return (s,)
+
+
+def coerce_dashboard_card_value(field: str, norm_str: str) -> str | int | bool:
+    """Coerce a normalized card dimension string to the scalar type expected by UI card tables."""
+    if field in _BOOLEAN_DIMENSIONS:
+        if norm_str == "true":
+            return True
+        if norm_str == "false":
+            return False
+        return norm_str
+    if field in _INT_CARD_FIELDS:
+        try:
+            return int(norm_str)
+        except ValueError:
+            return norm_str
+    return norm_str
+
+
 _COLUMNS = {"client_ip": "client_ip", "ip": "client_ip", "country": "country", "url": "url"}
-_ROUNDED = frozenset({"age", "ttl"})
-_BOOLEAN = frozenset({"edge", "is_ipv6", "waf"})
-_UNSUPPORTED = frozenset({"_bot_name", "_ngwaf_bot_name", "_tunnel_requests", "waf_sig_ind", "edge_score_reason_ind"})
+_ROUNDED = _ROUNDED_INT_DIMENSIONS
+_BOOLEAN = _BOOLEAN_DIMENSIONS
+_VIRTUAL_CSV_COLUMNS = get_virtual_csv_columns()
+_UNSUPPORTED = (frozenset(get_virtual_field_ids()) - frozenset(_VIRTUAL_CSV_COLUMNS)) | frozenset({"_tunnel_requests"})
 
 
 def _column(key: str, params: dict[str, Any], param: str) -> str:
@@ -361,13 +611,42 @@ def _column(key: str, params: dict[str, Any], param: str) -> str:
     return lookup
 
 
+_BUILTIN_FIELDS = frozenset(get_catalog_duckdb_types())
+_INTEGRAL_DECIMAL = re.compile(r"(-?(?:0|[1-9][0-9]{0,18}))(?:\.0+)?")
+
+
+def _integral_decimal(value: Any) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and abs(value) < 2**53 else None
+    if isinstance(value, str) and (match := _INTEGRAL_DECIMAL.fullmatch(value)):
+        return int(match[1])
+    return None
+
+
+def _custom_integer_limits(service_id: str) -> dict[str, int]:
+    from backend import config as svcconfig
+
+    lf = get_lf_config(svcconfig.load_config(service_id) or {})
+    return {
+        field["name"]: 2**63 if field["sql_type"] == "BIGINT" else 2**31
+        for field in lf.get("custom_fields", [])
+        if isinstance(field, dict) and field.get("enabled", True) and field.get("sql_type") in ("INTEGER", "BIGINT")
+    }
+
+
 def request_filter_clauses(
-    filters: Mapping[str, Any] | None, *, prefix: str = "flt"
+    filters: Mapping[str, Any] | None, *, prefix: str = "flt", service_id: str | None = None
 ) -> tuple[list[str], dict[str, Any]]:
     """Return ``(clauses, params)`` AND-ing every non-empty filter in ``filters``."""
     clauses: list[str] = []
     params: dict[str, Any] = {}
-    for i, (raw_key, spec) in enumerate((filters or {}).items()):
+    integer_limits: dict[str, int] | None = None
+    flattened = [
+        (k, s) for k, raw_spec in (filters or {}).items() if k != "filter_mode" for s in iter_filter_specs(raw_spec)
+    ]
+    for i, (raw_key, spec) in enumerate(flattened):
         key = normalize_filter_key(raw_key)
         mode = str(filter_spec_attr(spec, "mode") or "include")
         raw_values = filter_spec_attr(spec, "values") or []
@@ -376,25 +655,148 @@ def request_filter_clauses(
             continue
         if key in _UNSUPPORTED or not key:
             raise ValueError(f"high-scale request readers do not support filtering on {raw_key!r}")
-        column = _column(key, params, f"{prefix}_k{i}")
         concrete = [v for v in values if v is not None]
-        names: list[str] = []
+        include = mode != "exclude"
+        if key in _VIRTUAL_CSV_COLUMNS:
+            backing_key = _VIRTUAL_CSV_COLUMNS[key]
+            key_param = f"{prefix}_k{i}"
+            params[key_param] = backing_key
+            lookup = f"custom_fields[{{{key_param}:String}}]"
+            parts: list[str] = []
+            if mode in ("~", "!~"):
+                regex_preds: list[str] = []
+                for j, value in enumerate(concrete):
+                    name = f"{prefix}_{i}_{j}"
+                    params[name] = str(value)
+                    pred = f"arrayExists(x -> match(trimBoth(x), {{{name}:String}}), splitByChar(',', {lookup}))"
+                    regex_preds.append(pred if mode == "~" else f"NOT {pred}")
+                parts.extend(regex_preds)
+                is_inc = mode == "~"
+                if len(concrete) != len(values):
+                    eq_op = "=" if is_inc else "!="
+                    parts.append(f"{lookup} {eq_op} ''")
+                joiner = " OR " if is_inc else " AND "
+                clauses.append(f"({joiner.join(parts)})")
+                continue
+            if mode in (">", "<", ">=", "<="):
+                raise ValueError(f"numeric comparison mode {mode!r} is not supported for {raw_key!r}")
+            names: list[str] = []
+            for j, value in enumerate(concrete):
+                name = f"{prefix}_{i}_{j}"
+                params[name] = str(value)
+                names.append(f"{{{name}:String}}")
+            if names:
+                arr_expr = f"arrayExists(x -> trimBoth(x) IN ({', '.join(names)}), splitByChar(',', {lookup}))"
+                parts.append(arr_expr if include else f"NOT {arr_expr}")
+            if len(concrete) != len(values):
+                eq_op = "=" if include else "!="
+                parts.append(f"{lookup} {eq_op} ''")
+            joiner = " OR " if include else " AND "
+            clauses.append(f"({joiner.join(parts)})")
+            continue
+        if mode in (">", "<", ">=", "<="):
+            if key in _COLUMNS:
+                raw_num_col = _COLUMNS[key]
+            else:
+                key_param = f"{prefix}_k{i}"
+                params[key_param] = key
+                raw_num_col = f"custom_fields[{{{key_param}:String}}]"
+            num_preds: list[str] = []
+            for j, value in enumerate(concrete):
+                if isinstance(value, bool):
+                    raise ValueError(f"numeric comparison requires a number, got {value!r}")
+                try:
+                    num_val = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"numeric comparison requires a number, got {value!r}") from exc
+                if not math.isfinite(num_val):
+                    raise ValueError(f"numeric comparison requires a finite number, got {value!r}")
+                name = f"{prefix}_{i}_{j}"
+                params[name] = num_val
+                num_preds.append(f"toFloat64OrNull({raw_num_col}) {mode} {{{name}:Float64}}")
+            if len(concrete) != len(values):
+                num_preds.append(f"{raw_num_col} = ''")
+            if num_preds:
+                clauses.append(f"({' OR '.join(num_preds)})")
+            continue
+        if mode in ("~", "!~"):
+            column = _column(key, params, f"{prefix}_k{i}")
+            is_inc = mode == "~"
+            regex_preds = []
+            for j, value in enumerate(concrete):
+                name = f"{prefix}_{i}_{j}"
+                params[name] = str(value)
+                pred = f"match({column}, {{{name}:String}})"
+                regex_preds.append(pred if is_inc else f"NOT {pred}")
+            parts = list(regex_preds)
+            if len(concrete) != len(values):
+                eq_op = "=" if is_inc else "!="
+                parts.append(f"{column} {eq_op} ''")
+            joiner = " OR " if is_inc else " AND "
+            clauses.append(f"({joiner.join(parts)})")
+            continue
+        if key == "conn_requests":
+            column = _column(key, params, f"{prefix}_k{i}")
+            bucket_preds: list[str] = []
+            exact_names: list[str] = []
+            for j, value in enumerate(concrete):
+                str_val = str(value).strip()
+                range_spec = _CONN_REQUESTS_RANGES.get(str_val)
+                if range_spec is not None:
+                    pred = f"toInt64OrNull({column}) {range_spec[1]}"
+                    bucket_preds.append(pred if include else f"NOT coalesce({pred}, false)")
+                else:
+                    name = f"{prefix}_{i}_{j}"
+                    params[name] = str_val
+                    exact_names.append(f"{{{name}:String}}")
+            parts = []
+            if exact_names:
+                op = "IN" if include else "NOT IN"
+                parts.append(f"{column} {op} ({', '.join(exact_names)})")
+            parts.extend(bucket_preds)
+            if len(concrete) != len(values):
+                eq_op = "=" if include else "!="
+                parts.append(f"{column} {eq_op} ''")
+            joiner = " OR " if include else " AND "
+            clauses.append(f"({joiner.join(parts)})")
+            continue
+        names = []
+        has_zero = False
+        column = _column(key, params, f"{prefix}_k{i}")
+        parts = []
         for j, value in enumerate(concrete):
             name = f"{prefix}_{i}_{j}"
             str_val = str(value)
+            if service_id and key not in _BUILTIN_FIELDS and (number := _integral_decimal(value)) is not None:
+                if integer_limits is None:
+                    integer_limits = _custom_integer_limits(service_id)
+                if (limit := integer_limits.get(key)) and -limit <= number < limit:
+                    # The Map retains the source spelling. Never round BIGINTs through Float64.
+                    digits = "-?0" if number == 0 else str(number)
+                    params[name] = f"^{digits}([.]0+)?$"
+                    predicate = f"match({column}, {{{name}:String}})"
+                    parts.append(predicate if include else f"NOT {predicate}")
+                    continue
             if key in _BOOLEAN:
                 lowered = str_val.strip().lower()
                 if lowered in ("true", "1"):
                     str_val = "true"
                 elif lowered in ("false", "0"):
                     str_val = "false"
+            if key in _ROUNDED and str_val == "0":
+                has_zero = True
             params[name] = str_val
             names.append(f"{{{name}:String}}")
-        include = mode != "exclude"
-        parts: list[str] = []
         if names:
             op = "IN" if include else "NOT IN"
-            parts.append(f"{column} {op} ({', '.join(names)})")
+            if key in _ROUNDED and has_zero:
+                raw_col = f"custom_fields[{{{prefix}_k{i}:String}}]"
+                if include:
+                    parts.append(f"({column} IN ({', '.join(names)}) AND {raw_col} != '')")
+                else:
+                    parts.append(f"({column} NOT IN ({', '.join(names)}) OR {raw_col} = '')")
+            else:
+                parts.append(f"{column} {op} ({', '.join(names)})")
         if len(concrete) != len(values):
             eq_op = "=" if include else "!="
             parts.append(f"{column} {eq_op} ''")
@@ -404,10 +806,10 @@ def request_filter_clauses(
 
 
 def build_clickhouse_filters(
-    filters: Mapping[str, Any] | None, *, prefix: str = "filter"
+    filters: Mapping[str, Any] | None, *, prefix: str = "filter", service_id: str | None = None
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(sql, params)`` where ``sql`` is ``1=1`` when no filter is active."""
-    clauses, params = request_filter_clauses(filters, prefix=prefix)
+    clauses, params = request_filter_clauses(filters, prefix=prefix, service_id=service_id)
     return (" AND ".join(clauses) if clauses else "1=1"), params
 
 
@@ -427,7 +829,7 @@ def build_published_projection_where(
         clauses.append("bucket_start >= {start:DateTime64(3)}")
         params["start"] = start
     if end is not None:
-        clauses.append("bucket_start <= {end:DateTime64(3)}")
+        clauses.append("bucket_start < {end:DateTime64(3)}")
         params["end"] = end
     if dimension is not None:
         clauses.append("dimension={dimension:String}")
@@ -445,7 +847,7 @@ def build_published_facts_where(
     domain: str = "request",
 ) -> tuple[str, dict[str, Any]]:
     """Build ClickHouse WHERE predicate and params for published fact rows."""
-    filter_sql, filter_params = build_clickhouse_filters(dict(filters or {}))
+    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service_id)
     clauses = ["service_id={service_id:String}", visible_publication_fence_sql(domain), filter_sql]
     params: dict[str, Any] = {"service_id": service_id, **filter_params}
     start, end = range_value(start_time), range_value(end_time)
@@ -459,45 +861,4 @@ def build_published_facts_where(
     return " AND ".join(clauses), params
 
 
-_FIELD_DIMENSIONS: dict[str, str] = {
-    "url": "url",
-    "country": "country",
-    "ip": "client_ip",
-    "asn": "asn",
-    "host": "host",
-    "method": "method",
-    "status": "status",
-    "cache": "cache",
-    "proto": "proto",
-    "ua": "ua",
-    "referer": "referer",
-    "cookie_session": "cookie_session",
-    "resp_header_content_encoding": "resp_header_content_encoding",
-    "ttl": "ttl",
-    "age": "age",
-    "hits": "hits",
-    "digest": "digest",
-    "city": "city",
-    "region": "region",
-    "metro": "metro",
-    "transport": "transport",
-    "c_speed": "c_speed",
-    "c_type": "c_type",
-    "pop": "pop",
-    "backend": "backend",
-    "edge": "edge",
-    "server_region": "server_region",
-    "tls": "tls",
-    "is_ipv6": "is_ipv6",
-    "conn_requests": "conn_requests",
-    "waf": "waf",
-    "waf_resp": "waf_resp",
-    "waf_ms": "waf_ms",
-    "p_type": "p_type",
-    "p_desc": "p_desc",
-    "ja3": "ja3",
-    "ja4": "ja4",
-    "tls_ciphers_sha": "tls_ciphers_sha",
-    "io_input_format": "io_input_format",
-    "io_output_format": "io_output_format",
-}
+_FIELD_DIMENSIONS: dict[str, str] = get_hs_field_dimensions()

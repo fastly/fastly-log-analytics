@@ -1,5 +1,3 @@
-"""Unit tests for opaque AES-GCM session tokens."""
-
 from __future__ import annotations
 
 import threading
@@ -8,20 +6,9 @@ import pytest
 
 import backend.core.request_context as _st_mod
 from backend.core.request_context import SessionTokenError, open_session_token, seal_session_token
+from tests._helpers import _run_barrier_threads
 
-
-def _run_barrier_threads(n: int, fn) -> None:
-    barrier = threading.Barrier(n)
-
-    def _worker(idx: int) -> None:
-        barrier.wait()
-        fn(idx)
-
-    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(n)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+pytestmark = pytest.mark.no_postgres
 
 
 @pytest.fixture

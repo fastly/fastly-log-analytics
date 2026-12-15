@@ -8,10 +8,6 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
-// First-element of every React Query key whose results depend on the
-// global start/end time range. Used by the active-pill loading dot's
-// predicate so background polls (admin metrics, log-extents, etc.)
-// don't blink the pill while their refetches are in flight.
 export const PRESET_WINDOWS: ReadonlyArray<readonly [string, number]> = [
   ['1h', 1],
   ['3h', 3],

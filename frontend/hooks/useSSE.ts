@@ -3,7 +3,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { buildServiceHref } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
-import { buildStreamRequest, extractSSEFrameData } from './sseStreamAppliers'
+import { buildStreamRequest, extractSSEFrameData, extractSSEFrameEvent, parseSSEJson } from './sseStreamAppliers'
 import { runEventStream } from './useEventStream'
 
 export * from './sseStreamAppliers'
@@ -11,8 +11,6 @@ export * from './useEventStream'
 export * from './useAdminStream'
 export * from './useClipboardToast'
 export * from './usePersistentPreferences'
-
-// ── Imperative SSE Hook ──────────────────────────────────────────────────────
 
 export type SSEStatus = 'idle' | 'streaming' | 'done' | 'error'
 export interface SSELine {
@@ -45,7 +43,6 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
       try {
         abortRef.current.abort()
       } catch {
-        /* best-effort */
       }
       abortRef.current = null
     }
@@ -71,6 +68,7 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
       const abort = new AbortController()
       abortRef.current = abort
       const isActive = () => currentReqId === requestIdRef.current && mountedRef.current
+      let terminal = false
 
       try {
         const request = buildStreamRequest({
@@ -86,13 +84,13 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
           signal: abort.signal,
           isActive,
           onFrame: (frame) => {
+            if (!isActive()) return
+            const frameEvent = extractSSEFrameEvent(frame)
             const dataStr = extractSSEFrameData(frame)
             if (!dataStr) return
-            let data: SSELine
-            try {
-              data = JSON.parse(dataStr) as SSELine
-            } catch (e) {
-              console.error('Failed to parse SSE message:', dataStr, e)
+            const data = parseSSEJson<SSELine>(dataStr)
+            if (!data) {
+              console.error('Failed to parse SSE message:', dataStr)
               return
             }
             let finalStatus: SSEStatus | null = null
@@ -103,7 +101,11 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
               finalError = typeof data.message === 'string' ? data.message : 'Unknown error'
             }
             if (mountedRef.current) {
-              const stamped: SSELine = { ...data, _id: ++lineSeqRef.current }
+              const stamped: SSELine = {
+                ...data,
+                ...(data.event === undefined && frameEvent ? { event: frameEvent } : {}),
+                _id: ++lineSeqRef.current,
+              }
               const transformed = transformRef.current ? transformRef.current(stamped) : (stamped as unknown as T)
               if (transformed !== null) {
                 setLines((prev) => {
@@ -112,13 +114,16 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
                 })
               }
               if (finalStatus) {
+                terminal = true
                 setStatus(finalStatus)
                 if (finalError) setError(finalError)
+                abort.abort()
               }
             }
           },
         })
         if (!isActive()) return
+        if (terminal) return
         setStatus((prev) => {
           if (prev === 'streaming') {
             setError('Connection closed unexpectedly before completion.')
@@ -127,7 +132,7 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
           return prev
         })
       } catch (err) {
-        if (!isActive()) return
+        if (!isActive() || terminal) return
         setStatus('error')
         if (err instanceof TypeError && (err.message === 'Failed to fetch' || err.message.includes('network error'))) {
           setError('Backend API unreachable. Ensure the FastAPI server is running (usually on port 8000).')
@@ -149,7 +154,6 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
         try {
           abortRef.current.abort()
         } catch {
-          /* best-effort */
         }
         abortRef.current = null
       }

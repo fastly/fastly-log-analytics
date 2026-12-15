@@ -3,7 +3,7 @@
 import React from 'react'
 import { Shield } from 'lucide-react'
 import { PopLabel } from '@/components/DataTable'
-import type { ShieldingRowInput } from '@/app/network/page'
+import type { ShieldingRowInput } from '@/app/network/_sections/shieldingConfig'
 import { formatCount, CHART_COLORS, keyByOccurrence } from '@/lib/utils'
 
 export interface ShieldingTooltipInfo {
@@ -11,8 +11,6 @@ export interface ShieldingTooltipInfo {
   clientY: number
   props: Record<string, unknown>
 }
-
-// ── Geometry helpers ──────────────────────────────────────────────────────────
 
 export function greatCirclePoints(
   lat1: number,
@@ -74,8 +72,6 @@ export function efficiencyColor(ratio: number | null | undefined): string {
 export function lineWidth(requests: number): number {
   return Math.max(1.5, Math.min(6, 1.5 + Math.log10(Math.max(1, requests)) * 1.2))
 }
-
-// ── Tooltip ───────────────────────────────────────────────────────────────────
 
 export function ShieldingTooltip({ info }: { info: ShieldingTooltipInfo }) {
   const { props, clientX, clientY } = info
@@ -170,8 +166,6 @@ export function ShieldingTooltip({ info }: { info: ShieldingTooltipInfo }) {
   )
 }
 
-// ── GeoJSON builders ──────────────────────────────────────────────────────────
-
 export function buildArcFeatures(rows: readonly ShieldingRowInput[]): GeoJSON.FeatureCollection {
   const features: GeoJSON.Feature[] = []
   for (const row of rows) {
@@ -239,8 +233,6 @@ export function buildDotFeatures(rows: readonly ShieldingRowInput[]): GeoJSON.Fe
   }
   return { type: 'FeatureCollection', features }
 }
-
-// ── Empty & Accessibility Subcomponents ───────────────────────────────────────
 
 export function ShieldingEmptyState({
   errored,

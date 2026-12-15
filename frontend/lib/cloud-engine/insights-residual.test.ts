@@ -1,0 +1,570 @@
+// @vitest-environment node
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { describe, expect, it } from "vitest";
+import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashboard/rollup-query";
+import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
+import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
+import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, rustF64 } from "./insights-residual";
+import { INSIGHTS_SUMMARY_SPEC } from "./insights-rollup";
+import { _coalesced_dim_aggregates, handleInsights } from "./insights";
+import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
+
+const GROUPS = [["ins_url", "url"], ["ins_ip", "ip"], ["ins_lat", "city"], ["ins_lat", "pop"], ["ins_asn", "asn"], ["urls", "url"]];
+
+const sums = (values: Map<string, RollupAgg> | undefined) =>
+  Object.fromEntries(
+    [...(values ?? [])].map(([value, a]) => [
+      value,
+      [a.requests, a.errors, a.count, a.status5xx, a.hitRequests, a.missRequests, a.passRequests, a.elapsedCount,
+        a.hists.elapsed?.toBytes()?.join(",") ?? null],
+    ]),
+  );
+
+function insightsView(rollup: Rollup) {
+  const pick = (values: Map<string, RollupAgg> | undefined, keys: (keyof RollupAgg)[]) =>
+    Object.fromEntries([...(values ?? [])].map(([v, a]) => [v, keys.map((k) => a[k])]));
+  return {
+    city: pick(rollup.dims.get("city"), ["requests", "errors"]),
+    proto: pick(rollup.dims.get("proto"), ["requests"]),
+    fields: Object.fromEntries(
+      INSIGHTS_RESIDUAL_FIELDS.map((field) => [field, Object.fromEntries(rollup.fields.get(field) ?? [])]),
+    ),
+    groups: Object.fromEntries(
+      GROUPS.map(([group, field]) => [`${group}/${field}`, sums(rollup.groups?.get(group)?.get(field))]),
+    ),
+    present: GROUPS.map(([group, field]) => rollup.present?.has(`${group}/${field}`)),
+  };
+}
+
+async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Infinity) {
+  const into = INSIGHTS_RESIDUAL.accumulate(fromMs, toMs);
+  for (const buffer of buffers) await into.add(buffer);
+  return into.finish();
+}
+
+describe("INSIGHTS_RESIDUAL", () => {
+  it("counts clipped probe URL errors and drops proof when mixed with legacy summaries", async () => {
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [1_000, 2_000, 3_000, 4_000, 5_000].map((t) => new Date(t)) },
+        { name: "url", type: "STRING", data: Array(5).fill("/.env") },
+        { name: "status", type: "INT64", data: [404, 200, 404, 500, 600].map(BigInt) },
+      ],
+    });
+    const rollup = await residualOf([raw], 2_000, 5_000);
+    expect(rollup.groups!.get("ins_url")!.get("url")!.get("/.env")).toMatchObject({
+      requests: 3, errors: 2, status5xx: 1,
+    });
+    const marker = "ins_source/!probe_url:errors_v1";
+    expect(rollup.present?.has(marker)).toBe(true);
+    const legacy = { ...rollup, present: new Set([...rollup.present!].filter((key) => key !== marker)) };
+    expect(mergeRollups([rollup, legacy]).present?.has(marker)).toBe(false);
+  });
+
+  it("matches raw connection-type findings when null and empty speed values coexist", async () => {
+    const baseline = 100;
+    const speed = [...Array<string>(baseline).fill("fast"), ...Array<null>(10).fill(null),
+      ...Array<string>(10).fill(""), ...Array<string>(80).fill("fast")];
+    const type = [...Array<string>(baseline).fill("broadband"), ...Array<string>(20).fill("cellular"),
+      ...Array<string>(80).fill("broadband")];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: speed.map((_, i) => new Date(i < baseline ? 1_000 : 3_601_000)) },
+        { name: "c_type", type: "STRING", data: type },
+        { name: "c_speed", type: "STRING", data: speed },
+      ],
+    });
+    const engine = new DuckDBAnalyticalEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile("connection-mix", "connection-mix.parquet", file, undefined, undefined, "request");
+      await lease.publishView();
+      const read = lease.readContext();
+      const rawRows = await read.executeSql(_coalesced_dim_aggregates(
+        "requests", new Date(3_600_000).toISOString(), new Set(["c_type", "c_speed"]),
+      ));
+      const w = await residualOf([file], 3_600_000, 7_200_000);
+      const b = await residualOf([file], 0, 3_600_000);
+      const wg = w.groups!.get("ins_asn")!.get("c_type_mix")!;
+      const bg = b.groups!.get("ins_asn")!.get("c_type_mix")!;
+      const residualRows = [...new Set([...wg.keys(), ...bg.keys()])].map((key) => {
+        const [c_type, c_speed] = JSON.parse(key) as [string, string | null];
+        return { dimension: "connection_type", c_type, c_speed,
+          w_cnt: wg.get(key)?.requests ?? 0, b_cnt: bg.get(key)?.requests ?? 0 };
+      });
+      const body = { window_size_hrs: 1, baseline_hours: 1, end_time: new Date(7_200_000).toISOString() };
+      const card = async (rows: typeof residualRows) => (await handleInsights(body, {
+        now: new Date(7_200_000), availableHistoryHours: 2,
+        availableColumns: new Set(["c_type", "c_speed"]), dimensionAggregateRows: rows,
+      })).insights.find((item) => item.id === "connection_type_mix")!;
+      expect((await card(rawRows as typeof residualRows)).items).toEqual([]);
+      expect((await card(residualRows)).items).toEqual([]);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
+  it("only certifies connection-mix residuals with both string columns for every contributing row", async () => {
+    const raw = (withSpeed: boolean) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "c_type", type: "STRING", data: ["cellular"] },
+        ...(withSpeed ? [{ name: "c_speed", type: "STRING" as const, data: [""] }] : []),
+      ],
+    });
+    const marker = "ins_source/!c_type_mix:exact_v1";
+    const exact = await residualOf([raw(true)]);
+    const missing = await residualOf([raw(false)]);
+    expect(exact.present?.has(marker)).toBe(true);
+    expect(exact.present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
+    expect(missing.present?.has(marker)).toBe(false);
+    expect(mergeRollups([exact, missing]).present?.has(marker)).toBe(false);
+  });
+
+  it("certifies positive status values only and intersects residual coverage", async () => {
+    const raw = (statuses: Array<bigint | null>) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: statuses.map(() => new Date(1_000)) },
+        { name: "status", type: "INT64", data: statuses },
+      ],
+    });
+    const marker = "ins_source/!status:positive_v1";
+    const complete = await residualOf([raw([100, 200, 599, 999].map(BigInt))]);
+    expect(complete.present?.has(marker)).toBe(true);
+    for (const status of [null, BigInt(0), BigInt(-1)]) {
+      const incomplete = await residualOf([raw([BigInt(200), status])]);
+      expect(incomplete.present?.has(marker)).toBe(false);
+      expect(mergeRollups([complete, incomplete]).present?.has(marker)).toBe(false);
+    }
+  });
+
+  it("only certifies unsampled residual rows and intersects coverage on merge", async () => {
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    const slot = GENERATED_CLOUD_WIRE_SLOTS.sample_prob;
+    bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    const source = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const raw = (prob: number | null) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [prob] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [source] },
+      ],
+    });
+    const marker = "ins_source/!sampling:unsampled_v2";
+    const unsampled = await residualOf([raw(1)]);
+    const fractional = await residualOf([raw(0.4)]);
+    const small = await residualOf([raw(0.005)]);
+    expect(unsampled.present?.has(marker)).toBe(true);
+    expect(fractional.present?.has(marker)).toBe(false);
+    expect(small.present?.has(marker)).toBe(false);
+    expect(mergeRollups([unsampled, fractional]).present?.has(marker)).toBe(false);
+    for (const invalid of [null, 0, -1, 2, NaN, Infinity]) {
+      expect((await residualOf([raw(invalid)])).present?.has(marker)).toBe(false);
+    }
+    const legacy = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1] },
+      ],
+    });
+    expect((await residualOf([legacy])).present?.has(marker)).toBe(false);
+  });
+
+  it("does not certify residuals with an unsupported probability type", async () => {
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "FLOAT", data: [0.4] },
+      ],
+    });
+    expect((await residualOf([raw])).present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
+  });
+
+  it("preserves exact category completeness when merging a summary and raw residual", async () => {
+    const { buffers, files } = loadSummaryFixtures("network-summaries");
+    const summary = (await decodeRollup(buffers[files("window")[0].key], 300_000, INSIGHTS_SUMMARY_SPEC))!;
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "asn", type: "INT64", data: [BigInt(64512)] },
+      ],
+    });
+    const residual = await residualOf([raw]);
+    expect(mergeRollups([summary, residual]).uncutGroups?.has("all_fields/asn")).toBe(true);
+  });
+
+  it("weights sampled residuals when merged with summaries without weighting distinct IPs", async () => {
+    const probabilities = [null, 1, 0, -0.5, NaN, Infinity, 2, 0.4, 0.001];
+    const { buffers, files } = loadSummaryFixtures("network-summaries");
+    const summary = (await decodeRollup(buffers[files("window")[0].key], 300_000, INSIGHTS_SUMMARY_SPEC))!;
+    const [protoKey, summaryProto] = [...summary.dims.get("proto")!][0];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: probabilities.map(() => new Date(1_000)) },
+        { name: "sample_prob", type: "DOUBLE", data: probabilities },
+        { name: "ip", type: "STRING", data: probabilities.map(() => "198.51.100.55") },
+        { name: "url", type: "STRING", data: probabilities.map(() => "/admin/login") },
+        { name: "protocol", type: "STRING", data: probabilities.map(() => protoKey) },
+        { name: "status", type: "INT64", data: probabilities.map(() => BigInt(500)) },
+        { name: "elapsed", type: "INT64", data: probabilities.map(() => BigInt(1000)) },
+        { name: "conn_requests", type: "INT64", data: probabilities.map(() => BigInt(12)) },
+        { name: "ja4", type: "STRING", data: probabilities.map(() => "weighted-fingerprint") },
+        { name: "waf_sig", type: "STRING", data: probabilities.map(() => "SQLI") },
+        { name: "_fla_source_fields_v1", type: "STRING", data: probabilities.map(() => "05000004:") },
+      ],
+    });
+    const residual = await residualOf([file]);
+    const merged = mergeRollups([summary, residual]);
+    expect(merged.dims.get("proto")?.get(protoKey)?.requests).toBe(summaryProto.requests + 110);
+    const url = merged.groups!.get("ins_url")!.get("url")!.get("/admin/login")!;
+    expect(url).toMatchObject({ requests: 110, status5xx: 110 });
+    const timed = merged.groups!.get("urls")!.get("url")!.get("/admin/login")!;
+    expect(timed.elapsedCount).toBe(110);
+    expect(timed.elapsedSum).toBe(110_000);
+    expect(timed.hists.elapsed?.count()).toBe(110);
+    const connection = merged.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.55")!;
+    expect(connection).toMatchObject({ requests: 110, elapsedSum: 1320 });
+    expect(connection.hists.elapsed?.count()).toBe(110);
+    expect(residual.fields.get("waf_sig_ind")?.get("SQLI")).toBe(110);
+    expect(residual.fieldIpSketches?.get("ja4")?.get("weighted-fingerprint")?.count()).toBe(1);
+    expect(residual.present?.has("ins_source/ip")).toBe(true);
+    expect(residual.present?.has("ins_source/conn_requests")).toBe(true);
+    expect(residual.truncated.size).toBe(0);
+  });
+
+  it("weights each populated counter and histogram but leaves distinct sketches unchanged", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [0.25, null] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.1"] },
+        { name: "url", type: "STRING", data: ["/admin/login", "/a/b/c"] },
+        { name: "status", type: "INT64", data: [BigInt(403), BigInt(404)] },
+        { name: "cache", type: "STRING", data: ["MISS", "HIT"] },
+        { name: "elapsed", type: "INT64", data: [BigInt(1000), BigInt(2000)] },
+        { name: "city", type: "STRING", data: ["Boston", "Boston"] },
+        { name: "country", type: "STRING", data: ["US", "US"] },
+        { name: "pop", type: "STRING", data: ["BOS", "BOS"] },
+        { name: "asn", type: "INT64", data: [BigInt(12), BigInt(12)] },
+        { name: "metro", type: "INT64", data: [BigInt(501), BigInt(501)] },
+        { name: "delivery_rate", type: "INT64", data: [BigInt(100), BigInt(200)] },
+        { name: "tcp_rtt", type: "INT64", data: [BigInt(50), BigInt(100)] },
+        { name: "p_type", type: "STRING", data: ["hosting", "hosting"] },
+        { name: "c_type", type: "STRING", data: ["cellular", "cellular"] },
+        { name: "c_speed", type: "STRING", data: ["mobile", "mobile"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0 Chrome/118.0", "Mozilla/5.0 Chrome/118.0"] },
+        { name: "referer", type: "STRING", data: ["https://google.com/search", "-"] },
+        { name: "edge_sid", type: "STRING", data: ["s1", "s1"] },
+        { name: "oip", type: "STRING", data: ["10.0.0.1", "10.0.0.1"] },
+        { name: "ost", type: "INT64", data: [BigInt(502), BigInt(200)] },
+      ],
+    });
+    const r = await residualOf([file]);
+    const group = (name: string, field: string, key: string) => r.groups!.get(name)!.get(field)!.get(key)!;
+    expect(r.dims.get("city")?.get(JSON.stringify(["US", "Boston"]))).toMatchObject({ requests: 5, errors: 5 });
+    expect(r.dims.get("oip")?.get("10.0.0.1")).toMatchObject({ requests: 5, ostTotal: 5, ost5xx: 4 });
+    expect(r.fields.get("cache")?.get("MISS")).toBe(4);
+    expect(r.fields.get("_ref_stem")?.get("google")).toBe(4);
+    expect(group("ins_url", "url", "/admin/login")).toMatchObject({ requests: 4, missRequests: 4 });
+    const ip = group("ins_ip", "ip_win", "198.51.100.1");
+    expect(ip).toMatchObject({ ipTotalReqs: 5, authAttempts: 4, errors: 4, count: 1 });
+    expect(ip.sketches.authPath?.count()).toBe(1);
+    expect(group("ins_ip", "stale_browser", "Chrome 118").requests).toBe(5);
+    expect(group("ins_ip", "ip_ls", "198.51.100.1").hists.elapsed?.count()).toBe(4);
+    expect(group("ins_ip", "ip_odc", "198.51.100.1").requests).toBe(1);
+    const session = group("ins_ip", "ip_sh", "198.51.100.1");
+    expect(session.requests).toBe(5);
+    expect(session.sketches.authPath?.count()).toBe(1);
+    expect(group("ins_lat", "pop", "BOS")).toMatchObject({ requests: 5, elapsedCount: 5, elapsedSum: 6000 });
+    expect(group("ins_lat", "metro_dr", "501").hists.elapsed?.count()).toBe(5);
+    expect(group("ins_lat", "asn_metro", JSON.stringify([12, 501])).hists.elapsed?.count()).toBe(5);
+    expect(group("ins_asn", "asn", "12")).toMatchObject({ requests: 5, count: 5 });
+    expect(group("ins_asn", "c_type_mix", JSON.stringify(["cellular", "mobile"])).requests).toBe(5);
+  });
+
+  it("treats a non-double sampling column as absent, as the summary producer does", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "sample_prob", type: "FLOAT", data: [0.25] },
+        { name: "url", type: "STRING", data: ["/sample"] },
+      ],
+    });
+    const url = (await residualOf([file])).groups!.get("ins_url")!.get("url")!.get("/sample")!;
+    expect(url.requests).toBe(1);
+  });
+
+  it("weights both legs of sampled shield links and their negative overhead histogram", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [0.25, 0.5] },
+        { name: "edge", type: "BOOLEAN", data: [true, false] },
+        { name: "rid", type: "STRING", data: ["r1", null] },
+        { name: "prid", type: "STRING", data: [null, "r1"] },
+        { name: "pop", type: "STRING", data: ["IAD", "DCA"] },
+        { name: "ottfb", type: "INT64", data: [BigInt(10_000), BigInt(20_000)] },
+      ],
+    });
+    const route = (await residualOf([file])).groups!.get("shield_routes")!.get("route")!
+      .get(JSON.stringify(["IAD", "DCA"]))!;
+    expect(route).toMatchObject({ requests: 8, errors: 8 });
+    expect(route.hists.overhead?.count()).toBe(8);
+    expect(route.hists.overhead?.min).toBe(-10_000);
+  });
+
+  it("intersects source coverage across raw files, even when values are empty", async () => {
+    const raw = (marker: string | null) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "ip", type: "STRING", data: [""] },
+        { name: "conn_requests", type: "INT64", data: [null] },
+        ...(marker === null ? [] : [{ name: "_fla_source_fields_v1", type: "STRING" as const, data: [marker] }]),
+      ],
+    });
+    const covered = await residualOf([raw("05000004:")]);
+    expect(covered.present?.has("ins_source/ip")).toBe(true);
+    expect(covered.present?.has("ins_source/conn_requests")).toBe(true);
+    const disabledCustom = await residualOf([raw("05000004:!edge_sid")]);
+    expect(disabledCustom.present?.has("ins_source/ip")).toBe(true);
+    expect(disabledCustom.present?.has("ins_source/conn_requests")).toBe(true);
+    expect(disabledCustom.present?.has("ins_source/edge_sid")).toBe(false);
+    const mixed = await residualOf([raw("05000004:"), raw("05000000:")]);
+    expect(mixed.present?.has("ins_source/ip")).toBe(true);
+    expect(mixed.present?.has("ins_source/conn_requests")).toBe(false);
+    expect((await residualOf([raw(null)])).present?.has("ins_source/ip")).toBe(false);
+  });
+
+  for (const dir of ["network-summaries", "origin-summaries", "security-value-summaries"]) {
+    it(`rolls up raw windows as summary.rs does (${dir})`, async () => {
+      const { buffers, files } = loadSummaryFixtures(dir);
+      const raw = files("raw");
+      const summaries = files("window");
+      expect(raw.length).toBeGreaterThan(0);
+      for (const file of raw) {
+        const summary = summaries.find((s) => s.start === file.start && s.end === file.end)!;
+        const decoded = (await decodeRollup(buffers[summary.key], 300_000, INSIGHTS_SUMMARY_SPEC))!;
+        for (const [group, field] of GROUPS) expect(decoded.truncated.has(`${group}/${field}`)).toBe(false);
+      }
+    });
+  }
+
+  it("counts 404s and auth-path denials per IP as ins_ip does", async () => {
+    const rows: [string | null, number | null, string | null][] = [
+      ["1.1.1.1", 404, "/x"],
+      ["1.1.1.1", 403, "/API/OAuth/cb"],
+      ["1.1.1.1", 401, "/public"],
+      ["1.1.1.1", 403, ""],
+      ["2.2.2.2", 401, "/wp/XMLRPC.php"],
+      ["", 404, "/x"],
+      [null, 404, "/x"],
+      ["3.3.3.3", null, "/login"],
+      ["3.3.3.3", 200, "/login"],
+    ];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map(() => new Date(1_000)) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r[0]) },
+        { name: "status", type: "INT64", data: rows.map((r) => (r[1] === null ? null : BigInt(r[1]))) },
+        { name: "url", type: "STRING", data: rows.map((r) => r[2]) },
+      ],
+    });
+    const ips = (await residualOf([file])).groups!.get("ins_ip")!.get("ip")!;
+    expect(Object.fromEntries([...ips].map(([ip, a]) => [ip, [a.requests, a.errors, a.count]]))).toEqual({
+      "1.1.1.1": [2, 1, 1],
+      "2.2.2.2": [1, 1, 0],
+    });
+  });
+
+  it("counts only rows in the range, adding up across a split", async () => {
+    const { buffers, files } = loadSummaryFixtures("network-summaries");
+    const raw = files("raw").map((file) => buffers[file.key]);
+    const cut = Date.parse(files("raw")[2].start) + 7 * 60_000;
+    const whole = await residualOf(raw);
+    const [head, tail] = await Promise.all([residualOf(raw, -Infinity, cut), residualOf(raw, cut, Infinity)]);
+    const total = (r: Rollup) => [...r.dims.get("proto")!.values()].reduce((n, a) => n + a.requests, 0);
+    expect(total(head)).toBeGreaterThan(0);
+    expect(total(tail)).toBeGreaterThan(0);
+    expect(total(head) + total(tail)).toBe(total(whole));
+    expect(insightsView(mergeRollups([head, tail]))).toEqual(insightsView(whole));
+  });
+
+  it("renders floats as Rust's f64 Display", () => {
+    expect([3, 0.1, 1e21, 1.5e-7, -2.5e22, 123.456].map(rustF64)).toEqual([
+      "3", "0.1", "1000000000000000000000", "0.00000015", "-25000000000000000000000", "123.456",
+    ]);
+  });
+
+  it("accumulates ins_ip/ip_win sketches, dims/oip, all_fields_ip, waf_sig_ind, and shield_routes", async () => {
+    const t0 = 1_800_000_000_000;
+    const rows = [
+      { ts: t0 + 1000, ip: "9.9.9.1", status: 401, url: "/login", tls: "c1", ja4: "ja4_a", ja3: "ja3_a", oip: "10.0.0.1", ost: 502, waf_sig: "SQLI, XSS", edge: true, rid: "r1", prid: null, pop: "IAD", ottfb: 80_000 },
+      { ts: t0 + 2000, ip: "9.9.9.1", status: 403, url: "/oauth/cb", tls: "c1", ja4: "ja4_a", ja3: "ja3_a", oip: "10.0.0.1", ost: 200, waf_sig: "SQLI", edge: false, rid: null, prid: "r1", pop: "DCA", ottfb: 20_000 },
+      { ts: t0 + 3000, ip: "9.9.9.1", status: 404, url: "/missing/1", tls: "c2", ja4: "ja4_a", ja3: null, oip: "10.0.0.2", ost: 200, waf_sig: "", edge: null, rid: null, prid: null, pop: "IAD", ottfb: null },
+      { ts: t0 + 4000, ip: "9.9.9.2", status: 200, url: "/login", tls: "c1", ja4: "ja4_a", ja3: "ja3_a", oip: null, ost: null, waf_sig: null, edge: null, rid: null, prid: null, pop: "IAD", ottfb: null },
+    ];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
+        { name: "status", type: "INT64", data: rows.map((r) => BigInt(r.status)) },
+        { name: "url", type: "STRING", data: rows.map((r) => r.url) },
+        { name: "tls_ciphers_sha", type: "STRING", data: rows.map((r) => r.tls) },
+        { name: "ja4", type: "STRING", data: rows.map((r) => r.ja4) },
+        { name: "ja3", type: "STRING", data: rows.map((r) => r.ja3) },
+        { name: "oip", type: "STRING", data: rows.map((r) => r.oip) },
+        { name: "ost", type: "INT64", data: rows.map((r) => (r.ost == null ? null : BigInt(r.ost))) },
+        { name: "waf_sig", type: "STRING", data: rows.map((r) => r.waf_sig) },
+        { name: "edge", type: "BOOLEAN", data: rows.map((r) => r.edge) },
+        { name: "rid", type: "STRING", data: rows.map((r) => r.rid) },
+        { name: "prid", type: "STRING", data: rows.map((r) => r.prid) },
+        { name: "pop", type: "STRING", data: rows.map((r) => r.pop) },
+        { name: "ottfb", type: "INT64", data: rows.map((r) => (r.ottfb == null ? null : BigInt(r.ottfb))) },
+      ],
+    });
+    const r = await residualOf([file]);
+    const ipWin = r.groups!.get("ins_ip")!.get("ip_win")!.get("9.9.9.1")!;
+    expect(ipWin.errors).toBe(2);
+    expect(ipWin.count).toBe(1);
+    expect(ipWin.ipTotalReqs).toBe(3);
+    expect(ipWin.authAttempts).toBe(2);
+    expect(ipWin.sketches.authPath?.count()).toBe(2);
+    expect(ipWin.sketches.notFoundPath?.count()).toBe(1);
+
+    expect(r.dims.get("oip")?.get("10.0.0.1")).toMatchObject({ requests: 2, ostTotal: 2, ost5xx: 1 });
+    expect(r.fields.get("waf_sig_ind")?.get("SQLI")).toBe(2);
+    expect(r.fields.get("waf_sig_ind")?.get("XSS")).toBe(1);
+    expect(r.fieldIpSketches?.get("ja4")?.get("ja4_a")?.count()).toBe(2);
+    expect(r.fieldIpSketches?.get("tls_ciphers_sha")?.get("c1")?.count()).toBe(2);
+    expect(r.present?.has("all_fields_ip/ja4")).toBe(true);
+
+    const route = r.groups!.get("shield_routes")!.get("route")!.get(JSON.stringify(["IAD", "DCA"]))!;
+    expect(route.requests).toBe(1);
+    expect(route.hists.overhead?.quantile(0.5)).toBeCloseTo(60_000, -3);
+  });
+
+  it("accumulates and marks present all 12 P2-5 keys from raw rows", async () => {
+    const t0 = 1_800_000_000_000;
+    const rows = [
+      { ts: t0 + 1000, ip: "198.51.100.1", status: 200, url: "/.env", ua: "Mozilla/5.0 Chrome/118.0.0.0", ref: "https://www.google.com/search", ja4: "fp_res", ja3: "j3_res", p_type: null, asn: 15169, country: "US", metro: 501, dr: 5_000_000, rtt: 40_000, cr: 75, sid: "s1", c_type: "residential", c_speed: "broadband" },
+      { ts: t0 + 1_201_000, ip: "198.51.100.1", status: 200, url: "/a/b/c", ua: "Mozilla/5.0 Chrome/118.0.0.0", ref: "-", ja4: "fp_res", ja3: "j3_res", p_type: "hosting", asn: 15169, country: "US", metro: 501, dr: 10_000_000, rtt: 60_000, cr: 120, sid: "s2", c_type: "cellular", c_speed: "mobile" },
+    ];
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
+        { name: "status", type: "INT64", data: rows.map((r) => BigInt(r.status)) },
+        { name: "url", type: "STRING", data: rows.map((r) => r.url) },
+        { name: "ua", type: "STRING", data: rows.map((r) => r.ua) },
+        { name: "referer", type: "STRING", data: rows.map((r) => r.ref) },
+        { name: "ja4", type: "STRING", data: rows.map((r) => r.ja4) },
+        { name: "ja3", type: "STRING", data: rows.map((r) => r.ja3) },
+        { name: "p_type", type: "STRING", data: rows.map((r) => r.p_type) },
+        { name: "asn", type: "INT64", data: rows.map((r) => BigInt(r.asn)) },
+        { name: "country", type: "STRING", data: rows.map((r) => r.country) },
+        { name: "metro", type: "INT64", data: rows.map((r) => BigInt(r.metro)) },
+        { name: "delivery_rate", type: "INT64", data: rows.map((r) => BigInt(r.dr)) },
+        { name: "tcp_rtt", type: "INT64", data: rows.map((r) => BigInt(r.rtt)) },
+        { name: "conn_requests", type: "INT64", data: rows.map((r) => BigInt(r.cr)) },
+        { name: "edge_sid", type: "STRING", data: rows.map((r) => r.sid) },
+        { name: "c_type", type: "STRING", data: rows.map((r) => r.c_type) },
+        { name: "c_speed", type: "STRING", data: rows.map((r) => r.c_speed) },
+      ],
+    });
+    const r = await residualOf([file]);
+    for (const key of [
+      "all_fields_ip/_ref_stem",
+      "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
+      "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
+      "ins_lat/metro_dr", "ins_lat/asn_metro", "ins_asn/c_type_mix",
+    ]) {
+      expect(r.present?.has(key), key).toBe(true);
+    }
+    expect(r.fields.get("_ref_stem")?.get("google")).toBe(1);
+    expect(r.fieldIpSketches?.get("_ref_stem")?.get("google")?.count()).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("stale_browser")!.get("Chrome 118")?.requests).toBe(2);
+    expect(r.groups!.get("ins_ip")!.get("ip_ls")!.get("198.51.100.1")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("ip_odc")!.get("198.51.100.1")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.1")?.requests).toBe(2);
+    expect(r.groups!.get("ins_ip")!.get("ip_sh")!.get("198.51.100.1")?.sketches.authPath?.count()).toBe(2);
+    expect(r.groups!.get("ins_ip")!.get("rfd_ja4")!.get("fp_res")?.requests).toBe(1);
+    expect(r.groups!.get("ins_ip")!.get("rfd_ja3")!.get("j3_res")?.requests).toBe(1);
+    expect(r.groups!.get("ins_lat")!.get("metro_dr")!.get("501")?.elapsedCount).toBe(2);
+    expect(r.groups!.get("ins_lat")!.get("asn_metro")!.get(JSON.stringify([15169, 501]))?.elapsedCount).toBe(2);
+    expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["residential", "broadband"]))?.requests).toBe(1);
+    expect(r.groups!.get("ins_asn")!.get("c_type_mix")!.get(JSON.stringify(["cellular", "mobile"]))?.requests).toBe(1);
+  });
+
+  it("only advertises all_fields_ip sketch keys whose source columns are read", () => {
+    const readColumns = new Set<string>(INSIGHTS_RESIDUAL.columns);
+    for (const key of INSIGHTS_RESIDUAL.keys) {
+      if (!key.startsWith("all_fields_ip/")) continue;
+      const field = key.slice("all_fields_ip/".length);
+      if (field === "_ref_stem") continue;
+      expect(readColumns.has(field), `${key} must have ${field} in INSIGHTS_RESIDUAL.columns`).toBe(true);
+    }
+  });
+
+  it("keeps leading-zero Chrome major versions separate and advertises exact stale_browser marker", async () => {
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000), new Date(2_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.2"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0 Chrome/01.0", "Mozilla/5.0 Chrome/1.0"] },
+      ],
+    });
+    const r = await residualOf([file]);
+    expect(r.present?.has("ins_source/!stale_browser:exact_v1")).toBe(true);
+    const sb = r.groups!.get("ins_ip")!.get("stale_browser")!;
+    expect(sb.get("Chrome 01")?.requests).toBe(1);
+    expect(sb.get("Chrome 1")?.requests).toBe(1);
+  });
+
+  it("accumulates ins_source/!source_coverage:complete_v1, ins_url/pcr, ins_ip/ip_rsa, and ins_ip/fp_cov", async () => {
+    const t0 = 1_800_000_000_000;
+    const slots = GENERATED_CLOUD_WIRE_SLOTS as Record<string, number>;
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    for (const f of ["url", "status", "resp_bytes", "resp_header_content_encoding", "ip", "req_header_bytes", "ja4", "ja3"]) {
+      const slot = slots[f];
+      if (slot !== undefined) bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    }
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:`;
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1000), new Date(t0 + 2000), new Date(t0 + 3000), new Date(t0 + 4000), new Date(t0 + 5000)] },
+        { name: "url", type: "STRING", data: ["/static/app.js", "/static/app.js", "/api/data", "/static/app.js", "/static/app.js"] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200), BigInt(200), BigInt(304), BigInt(200)] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(2048), BigInt(2048), BigInt(2048), BigInt(4096), BigInt(512)] },
+        { name: "resp_header_content_encoding", type: "STRING", data: ["", "gzip", "", "", ""] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.1", "198.51.100.2", "198.51.100.2", "198.51.100.2"] },
+        { name: "req_header_bytes", type: "INT64", data: [BigInt(16384), BigInt(8192), BigInt(512), BigInt(512), BigInt(512)] },
+        { name: "ja4", type: "STRING", data: ["fp1", "fp1", "fp2", null, null] },
+        { name: "ja3", type: "STRING", data: ["j1", "j1", null, null, null] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [marker, marker, marker, marker, marker] },
+      ],
+    });
+    const r = await residualOf([file]);
+    expect(r.present?.has("ins_source/!source_coverage:complete_v1")).toBe(true);
+    expect(r.present?.has("ins_url/pcr")).toBe(true);
+    expect(r.present?.has("ins_ip/ip_rsa")).toBe(true);
+    expect(r.present?.has("ins_ip/fp_cov")).toBe(true);
+
+    const pcr = r.groups!.get("ins_url")!.get("pcr")!;
+    expect(pcr.get("/static/app.js")?.requests).toBe(2);
+    expect(pcr.get("/static/app.js")?.count).toBe(1);
+    expect(pcr.has("/api/data")).toBe(false);
+
+    const rsa = r.groups!.get("ins_ip")!.get("ip_rsa")!.get("198.51.100.1")!;
+    expect(rsa.requests).toBe(2);
+    expect(rsa.count).toBe(2);
+    expect(rsa.elapsedSum).toBe(24576);
+
+    const fpCov = r.groups!.get("ins_ip")!.get("fp_cov")!;
+    expect(fpCov.get("ja4")?.requests).toBe(3);
+    expect(fpCov.get("ja3")?.requests).toBe(2);
+  });
+});

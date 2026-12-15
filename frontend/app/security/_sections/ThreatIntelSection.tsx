@@ -2,14 +2,16 @@
 
 import React from 'react'
 import type { Dispatch, SetStateAction } from 'react'
-import type { ColumnDef, VisibilityState } from '@tanstack/react-table'
+import type { ColumnVisibilityState } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
-import { CHART_COLORS, useTimeseriesToTraces, formatCount, formatCountMaybe } from '@/lib/utils'
+import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
+import { CHART_COLORS, formatCount, formatCountMaybe, formatDate, lineTrace, parseUtcMs } from '@/lib/utils'
 import { useServiceQuery } from '@/hooks/useDashboardCards'
 import { AnalyticsCard, ChartEmptyState, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { DataTable, ColumnVisibilityDropdown, FilterValueCell } from '@/components/DataTable'
 import { PlotlyChart } from '@/components/PlotlyChart'
-import { client, extractApiError } from '@/lib/api'
+import { client, extractApiError, queryKeys } from '@/lib/api'
 import { Activity, Cpu, Globe, HelpCircle, Network, Repeat, Scale, Shield, ShieldAlert } from 'lucide-react'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -17,10 +19,14 @@ import { Button } from '@/components/ui/button'
 import { HelpDialog } from '@/components/ui/confirm-dialog'
 import type { PlotlyLayout, PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
-import { SECURITY_INFO, type SecurityData } from './BotsSection'
+import { SECURITY_INFO, type SecurityData, type SummaryQueryState } from './BotsSection'
+import { approxMark, boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 
 type TopIpHeader = components['schemas']['TopIpHeaderRow']
 type ThreatIntelItem = components['schemas']['ThreatIntelItem']
+type ThreatIntelRow = ThreatIntelItem & { proxyFieldActive: boolean }
+type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
 
 const TOP_IP_COLUMN_IDS = ['ip', 'max_header']
 
@@ -28,28 +34,48 @@ export function ThreatIntelPanel({
   serviceId,
   startTime,
   endTime,
+  filterPayload,
 }: {
   serviceId: string | null
   startTime: string | null
   endTime: string | null
+  filterPayload?: SecurityFilters
 }) {
   const [isHelpOpen, setIsHelpOpen] = React.useState(false)
+  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
+  const proxyFieldActive = activeFieldsReady && areCatalogRequirementsMet('security_proxy_breakdown', isFieldActive)
+  const hasFilters = hasFilterValues(filterPayload)
 
-  const { data, isLoading, error } = useServiceQuery<ThreatIntelItem[]>(
-    ['security', 'threat-intel', serviceId, startTime, endTime],
+  const { data: response, isLoading, error } = useServiceQuery<{ data?: ThreatIntelItem[] } | undefined>(
+    queryKeys.security.threatIntel(serviceId, startTime, endTime, hasFilters ? filterPayload : undefined),
     async ({ signal }) => {
-      if (!serviceId) return []
+      if (!serviceId) return undefined
+      const query: Record<string, string | undefined> = {
+        start_time: startTime ?? undefined,
+        end_time: endTime ?? undefined,
+      }
+      if (hasFilters && filterPayload) {
+        query.filters = JSON.stringify(filterPayload)
+      }
       const { data: res, error: reqErr } = await client.GET('/api/security/threat-intel', {
         signal,
-        params: { query: { start_time: startTime ?? undefined, end_time: endTime ?? undefined } },
+        params: { query: query as { start_time?: string; end_time?: string } },
       })
       if (reqErr) throw new Error(extractApiError(reqErr))
-      return res?.data || []
+      return res
     },
     { enabled: !!serviceId },
   )
+  const data = response?.data
+  const tableData = React.useMemo<ThreatIntelRow[]>(
+    () => data?.map((row) => ({ ...row, proxyFieldActive })) ?? [],
+    [data, proxyFieldActive],
+  )
+  const rollup = readRollupMeta(response)
+  const requestsMark = boundMark(rollup, 'threat_intel.requests')
+  const countryMark = approxMark(rollup, 'threat_intel.top_country')
 
-  const columns = React.useMemo<ColumnDef<ThreatIntelItem>[]>(
+  const columns = React.useMemo<ColumnDef<ThreatIntelRow>[]>(
     () => [
       {
         accessorKey: 'tls_fingerprint',
@@ -68,7 +94,7 @@ export function ThreatIntelPanel({
         header: 'Requests',
         cell: ({ row }) => (
           <span className="font-semibold font-mono text-xs text-foreground/80 tabular-nums">
-            {formatCount(row.original.requests)}
+            {requestsMark}{formatCount(row.original.requests)}
           </span>
         ),
       },
@@ -80,6 +106,7 @@ export function ThreatIntelPanel({
           return (
             <div className="flex items-center gap-1.5 text-xs font-medium text-foreground/80">
               <Globe className="h-3.5 w-3.5 text-muted-foreground" />
+              {countryMark}
               <FilterValueCell filters={[{ column: 'country', value: country }]} display={country} />
             </div>
           )
@@ -89,7 +116,9 @@ export function ThreatIntelPanel({
         accessorKey: 'matched_waf_rules_count',
         header: 'Matched WAF Rules',
         cell: ({ row }) =>
-          row.original.matched_waf_rules_count > 0 ? (
+          row.original.matched_waf_rules_count == null ? (
+            <span className="text-xs text-muted-foreground font-medium">Unavailable</span>
+          ) : row.original.matched_waf_rules_count > 0 ? (
             <Badge
               variant="outline"
               className="font-mono bg-destructive/10 text-destructive border-destructive/20 hover:bg-destructive/15"
@@ -126,6 +155,8 @@ export function ThreatIntelPanel({
             >
               VPN / Proxy / Tor
             </Badge>
+          ) : !row.original.proxyFieldActive ? (
+            <span className="text-xs text-muted-foreground font-medium">Unknown</span>
           ) : (
             <Badge
               variant="secondary"
@@ -136,7 +167,7 @@ export function ThreatIntelPanel({
           ),
       },
     ],
-    [],
+    [requestsMark, countryMark],
   )
 
   if (isLoading) {
@@ -179,10 +210,15 @@ export function ThreatIntelPanel({
 
   return (
     <>
+      <RollupDataThroughSlot
+        reserve={Boolean(rollup)}
+        meta={rollup}
+        className="mb-6"
+      />
       <Card className="col-span-12 border-muted/40 shadow-sm bg-card p-0">
         <DataTable
           columns={columns}
-          data={data || []}
+          data={tableData}
           isLoading={isLoading}
           searchKey="tls_fingerprint"
           initialSorting={[{ id: 'requests', desc: true }]}
@@ -277,9 +313,10 @@ export type HeaderAnomaliesProps = {
   isFetching: boolean
   error: Error | null
   getFieldLabel: (id: string) => string
-  topIpVisibility: VisibilityState
-  setTopIpVisibility: Dispatch<SetStateAction<VisibilityState>>
+  topIpVisibility: ColumnVisibilityState
+  setTopIpVisibility: Dispatch<SetStateAction<ColumnVisibilityState>>
   onTopIpVisChange: (id: string, vis: boolean) => void
+  summary?: SummaryQueryState
 }
 
 export function HeaderAnomaliesSection({
@@ -291,6 +328,7 @@ export function HeaderAnomaliesSection({
   topIpVisibility,
   setTopIpVisibility,
   onTopIpVisChange,
+  summary,
 }: HeaderAnomaliesProps) {
   const { isFieldActive } = useActiveLogFields()
   const headerSizeData = React.useMemo((): PlotlyTrace[] => {
@@ -322,27 +360,29 @@ export function HeaderAnomaliesSection({
   ]
 
   const cardErr = error as AnalyticsCardError | null
+  const sum = summary ?? { isLoading, isFetching, error, rollup: undefined }
+  const sumErr = sum.error as AnalyticsCardError | null
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
       <AnalyticsCard
-        title="Request Header Size Distribution"
+        title={`Request Header Size Distribution${boundMark(sum.rollup, 'req_size_dist') ? ' (≥ counts)' : ''}`}
         icon={<Scale className="h-4 w-4" />}
-        isLoading={isLoading}
-        isFetching={isFetching}
+        isLoading={sum.isLoading}
+        isFetching={sum.isFetching}
         loadingMessage="Loading request header size distribution..."
-        error={cardErr}
+        error={sumErr}
         className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
         contentClassName="p-2"
         helpTitle={SECURITY_INFO.req_size.title}
         helpContent={SECURITY_INFO.req_size.body}
       >
-        {headerSizeData.length === 0 && !isLoading ? (
+        {headerSizeData.length === 0 && !sum.isLoading ? (
           <ChartEmptyState
             requires={
-              isFieldActive('req_header_bytes')
+              areCatalogRequirementsMet('security_req_header_size', isFieldActive)
                 ? undefined
-                : 'Request Identity (Group A) fields to be enabled in Fastly logging.'
+                : GENERATED_WIDGET_PREREQS.security_req_header_size.prereq_message
             }
           />
         ) : (
@@ -364,7 +404,7 @@ export function HeaderAnomaliesSection({
         isFetching={isFetching}
         loadingMessage="Loading oversized request headers..."
         error={cardErr}
-        className="min-h-[300px] [contain-intrinsic-size:300px] [content-visibility:auto]"
+        className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
         contentClassName="p-0"
         helpTitle={SECURITY_INFO.top_ips_header.title}
         helpContent={SECURITY_INFO.top_ips_header.body}
@@ -375,11 +415,12 @@ export function HeaderAnomaliesSection({
           emptyMessage={
             isLoading
               ? ''
-              : isFieldActive('req_header_bytes')
+              : areCatalogRequirementsMet('security_req_header_size', isFieldActive)
                 ? 'No data in this time range yet.'
-                : 'Requires Request Identity (Group A) log fields to be enabled in Fastly logging.'
+                : GENERATED_WIDGET_PREREQS.security_req_header_size.prereq_message
           }
           hideToolbar
+          tableContainerClassName="max-h-[280px]"
           columnVisibility={topIpVisibility}
           onColumnVisibilityChange={setTopIpVisibility}
         />
@@ -395,6 +436,7 @@ export type NetworkSectionProps = {
   error: Error | null
   timezone: string
   commonTimeLayout: PlotlyLayout
+  summary?: SummaryQueryState
 }
 
 export function NetworkSection({
@@ -404,13 +446,35 @@ export function NetworkSection({
   error,
   timezone,
   commonTimeLayout,
+  summary,
 }: NetworkSectionProps) {
   const { isFieldActive } = useActiveLogFields()
-  const ipv6Data = useTimeseriesToTraces(
-    data?.ipv6_adoption,
-    [{ key: 'pct', name: 'IPv6 %', color: '#8b5cf6', fill: 'tozeroy' }],
-    timezone,
-  )
+  const ipv6Data = React.useMemo((): PlotlyTrace[] => {
+    const observations = new Map<number, number>()
+    for (const { time, pct } of data?.ipv6_adoption ?? []) {
+      const ms = parseUtcMs(time)
+      if (Number.isFinite(ms) && pct != null && Number.isFinite(pct)) observations.set(ms, pct)
+    }
+    if (!observations.size) return []
+    const x: string[] = []
+    const y: Array<number | null> = []
+    const hour = 3_600_000
+    let previous: number | undefined
+    for (const [ms, pct] of [...observations].sort(([a], [b]) => a - b)) {
+      if (previous != null && ms - previous > hour) {
+        x.push(formatDate(new Date(previous + hour), timezone, 'yyyy-MM-dd HH:mm:ss'))
+        y.push(null)
+      }
+      x.push(formatDate(new Date(ms), timezone, 'yyyy-MM-dd HH:mm:ss'))
+      y.push(pct)
+      previous = ms
+    }
+    return [{
+      ...lineTrace({ name: 'IPv6 %', x, y, color: '#8b5cf6', width: 1.5, connectgaps: false }),
+      mode: 'lines+markers',
+      marker: { size: 4 },
+    }]
+  }, [data?.ipv6_adoption, timezone])
 
   const proxyData = React.useMemo((): PlotlyTrace[] => {
     const proxy_dist = data?.proxy_dist
@@ -441,7 +505,8 @@ export function NetworkSection({
     ]
   }, [data])
 
-  const cardErr = error as AnalyticsCardError | null
+  const sum = summary ?? { isLoading, isFetching, error, rollup: undefined }
+  const sumErr = sum.error as AnalyticsCardError | null
 
   return (
     <>
@@ -449,18 +514,22 @@ export function NetworkSection({
         <AnalyticsCard
           title="IPv6 Adoption over Time"
           icon={<Globe className="h-4 w-4" />}
-          isLoading={isLoading}
-          isFetching={isFetching}
+          isLoading={sum.isLoading}
+          isFetching={sum.isFetching}
           loadingMessage="Loading IPv6 adoption data..."
-          error={cardErr}
+          error={sumErr}
           className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
           contentClassName="p-2"
           helpTitle={SECURITY_INFO.ipv6.title}
           helpContent={SECURITY_INFO.ipv6.body}
         >
-          {ipv6Data.length === 0 && !isLoading ? (
+          {ipv6Data.length === 0 && !sum.isLoading ? (
             <ChartEmptyState
-              requires={isFieldActive('is_ipv6') ? undefined : 'Infrastructure (Group C) fields to be enabled in Fastly logging.'}
+              requires={
+                areCatalogRequirementsMet('security_ipv6_adoption', isFieldActive)
+                  ? undefined
+                  : GENERATED_WIDGET_PREREQS.security_ipv6_adoption.prereq_message
+              }
             />
           ) : (
             <PlotlyChart
@@ -472,23 +541,23 @@ export function NetworkSection({
         </AnalyticsCard>
 
         <AnalyticsCard
-          title="Proxy/Anonymizer Breakdown"
+          title={`Proxy/Anonymizer Breakdown${boundMark(sum.rollup, 'proxy_dist') ? ' (≥ counts)' : ''}`}
           icon={<Network className="h-4 w-4" />}
-          isLoading={isLoading}
-          isFetching={isFetching}
+          isLoading={sum.isLoading}
+          isFetching={sum.isFetching}
           loadingMessage="Loading proxy/anonymizer breakdown..."
-          error={cardErr}
+          error={sumErr}
           className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
           contentClassName="p-2"
           helpTitle={SECURITY_INFO.proxy.title}
           helpContent={SECURITY_INFO.proxy.body}
         >
-          {proxyData.length === 0 && !isLoading ? (
+          {proxyData.length === 0 && !sum.isLoading ? (
             <ChartEmptyState
               requires={
-                isFieldActive('p_type')
+                areCatalogRequirementsMet('security_proxy_breakdown', isFieldActive)
                   ? undefined
-                  : 'Security: Proxy & Anonymization (Group I) fields to be enabled in Fastly logging.'
+                  : GENERATED_WIDGET_PREREQS.security_proxy_breakdown.prereq_message
               }
             />
           ) : (
@@ -499,23 +568,23 @@ export function NetworkSection({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <AnalyticsCard
-          title="Connection Reuse (Requests per Connection)"
+          title={`Connection Reuse (Requests per Connection)${boundMark(sum.rollup, 'conn_reuse_dist') ? ' (≥ counts)' : ''}`}
           icon={<Repeat className="h-4 w-4" />}
-          isLoading={isLoading}
-          isFetching={isFetching}
+          isLoading={sum.isLoading}
+          isFetching={sum.isFetching}
           loadingMessage="Loading connection reuse distribution..."
-          error={cardErr}
+          error={sumErr}
           className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
           contentClassName="p-2"
           helpTitle={SECURITY_INFO.conn_reuse.title}
           helpContent={SECURITY_INFO.conn_reuse.body}
         >
-          {connReuseData.length === 0 && !isLoading ? (
+          {connReuseData.length === 0 && !sum.isLoading ? (
             <ChartEmptyState
               requires={
-                isFieldActive('conn_requests')
+                areCatalogRequirementsMet('security_conn_reuse', isFieldActive)
                   ? undefined
-                  : 'Infrastructure (Group C) fields to be enabled in Fastly logging.'
+                  : GENERATED_WIDGET_PREREQS.security_conn_reuse.prereq_message
               }
             />
           ) : (

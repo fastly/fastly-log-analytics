@@ -1,6 +1,6 @@
 """Per-service operational metadata store, backed by Postgres.
 
-DuckDB is reserved for analytical queries over DuckLake log data. Everything
+ClickHouse serves analytical queries over log data. Everything
 else — alerts, saved views, audit logs, ingested-file dedup tracking, cron run
 history, ASN name cache, source registration, FOS/CDN usage telemetry — lives
 here, in a single shared Postgres database (``METADATA_DSN``), with every
@@ -12,8 +12,7 @@ autocommit=True pool), shared across every service that thread touches — see
 
 This package is decomposed into concern-specific submodules (``pg_pool``,
 ``pg_schema``, ``admin_state``, ``alerts_db``, ``state_sync``, ``fos_usage``,
-``slow_queries_db``, ``cron_runs``, ``ingest_log``, ``quarantine_evidence``,
-``ingest_ledger``) with thin re-export shims at ``base`` and ``usage_log``.
+``slow_queries_db``, ``cron_runs``, ``ingest_log``, ``quarantine_evidence``) with thin re-export shims at ``base`` and ``usage_log``.
 Writes to shared state attributes are mirrored across ``metadata``, ``base``,
 ``usage_log``, and the underlying submodules via ``install_shim_module``.
 """
@@ -62,16 +61,11 @@ from backend.utils.module_shim import install_shim_module
 
 state = _base
 alerts = _base
-asn_cache = _base
-views = _base
-cron_log = _usage_log
-usage_log_db = _usage_log
 quarantine = _ingest_log
 pg_schema = _base
 reconciliation = _base
 pg_connection = _base
 
-# Base: connection management, schema, dedup cache, parse helpers, state/alerts/views/audit.
 from backend.core.metadata.base import (
     _CLEANUP_TABLES,
     _FILE_DATE_RE,
@@ -92,7 +86,6 @@ from backend.core.metadata.base import (
     get_con,
     get_con_readonly,
     get_metadata_storage_stats,
-    is_ingested_files_dedup_active,
     list_alerts,
     list_alerts_cross_service,
     list_audit,
@@ -103,16 +96,13 @@ from backend.core.metadata.base import (
     save_view,
     teardown,
     toggle_alert,
+    update_alert_evaluation_state,
     update_alert_last_triggered,
     upsert_asn_names,
 )
-
-# Ingested-files tracking + activity reporting + quarantined-file tracking.
 from backend.core.metadata.ingest_log import (
     QUARANTINE_ITEM_CAP,
-    _bootstrap_ingested_files_summary,
     capture_evidence,
-    clear_in_flight,
     count_quarantine_evidence,
     delete_quarantine_evidence,
     get_ingested_filenames,
@@ -133,22 +123,16 @@ from backend.core.metadata.ingest_log import (
     get_storage_stats_window,
     insert_ingested_files,
     insert_quarantine_evidence,
-    list_in_flight,
     list_ingested_files,
     list_quarantine_evidence,
     list_unbackfilled_fastly_edge_files,
     purge_evidence,
     read_evidence,
-    recompute_ingested_files_summary,
-    record_in_flight,
 )
-
-# Source registry + usage telemetry + persistent slow-SQL history + cron run history.
 from backend.core.metadata.usage_log import (
     DEFAULT_METADATA_RETENTION,
     _query_usage_log_aggregate_rollup,
     adaptive_stale_minutes,
-    clear_slow_queries,
     clear_usage_log,
     count_slow_queries,
     cron_busy,
@@ -208,7 +192,6 @@ __all__ = [
     "_FILE_DATE_RE",
     "_SCHEMA",
     "_STATS_TABLES",
-    "_bootstrap_ingested_files_summary",
     "_clear_ingested_filenames_cache",
     "_ingested_filenames_cache",
     "_ingested_filenames_cache_lock",
@@ -218,8 +201,6 @@ __all__ = [
     "asn_ints_for_search",
     "capture_evidence",
     "cleanup_metadata",
-    "clear_in_flight",
-    "clear_slow_queries",
     "clear_usage_log",
     "close_all_connections",
     "count_alerts",
@@ -260,13 +241,11 @@ __all__ = [
     "insert_ingested_files",
     "insert_quarantine_evidence",
     "insert_slow_query",
-    "is_ingested_files_dedup_active",
     "iter_usage_logs_chunks",
     "latest_cron_per_task",
     "list_alerts",
     "list_alerts_cross_service",
     "list_audit",
-    "list_in_flight",
     "list_ingested_files",
     "list_quarantine_evidence",
     "list_scoring_audit",
@@ -282,10 +261,8 @@ __all__ = [
     "purge_usage_log",
     "read_evidence",
     "reap_running_cron_runs",
-    "recompute_ingested_files_summary",
     "reconcile_fastly_stats",
     "record_audit",
-    "record_in_flight",
     "record_scoring_audit",
     "register_source",
     "save_alert",
@@ -293,6 +270,7 @@ __all__ = [
     "start_cron_run",
     "teardown",
     "toggle_alert",
+    "update_alert_evaluation_state",
     "update_alert_last_triggered",
     "update_cron_duration",
     "upsert_asn_names",

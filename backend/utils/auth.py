@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, Response
 
+from backend.core.product_role import role_masks_pii
+
 ANALYST_SESSION_COOKIE = "analyst_session_id"
 ANALYST_PENDING_SESSION_COOKIE = "analyst_pending_session_id"
 
@@ -84,5 +86,6 @@ def require_owned_row(
 def mask_ips_for(analyst_session: object | None) -> bool:
     if analyst_session is None:
         return False
+    role = getattr(analyst_session, "role", None)
     policy = getattr(analyst_session, "pii_policy", None)
-    return bool(policy.get("mask_ips")) if isinstance(policy, dict) else False
+    return role_masks_pii(role, pii_policy=policy)

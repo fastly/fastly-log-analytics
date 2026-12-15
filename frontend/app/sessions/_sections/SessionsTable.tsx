@@ -1,28 +1,31 @@
 'use client'
 
 import React from 'react'
-import { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef } from '@/lib/table'
 import { AlertTriangle, Clock, ExternalLink, Film } from 'lucide-react'
 
-import { type LabelRow, type LabelValue } from '@/components/SessionScoring/ScoringAdminPanels'
-import { FlagSessionPopover } from '@/components/SessionScoring/TopFlaggedTable'
+import { type LabelValue } from '@/components/SessionScoring/scoringHooks'
+import { FlagSessionPopover } from '@/components/SessionScoring/SessionFlagAndEvents'
+import { RelativeTimeTooltip } from '@/components/SessionDetailModal'
 import { useDateFormat } from '@/hooks/useSSE'
 import { DataTable } from '@/components/DataTable'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { Switch } from '@/components/ui/switch'
+import { SessionsScoringControlsHelp, SessionsTableHelp } from './SessionsHelp'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { RelativeTimeTooltip } from '@/components/SessionDetailModal'
-import { cn, formatCountMaybe } from '@/lib/utils'
+import { cn, formatCount, formatCountMaybe } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 import type { Session, SessionsResponse } from '@/types/api'
 
+type SessionsResponseWithScope = SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }
+
 export interface SessionsTableProps {
-  data: SessionsResponse | undefined
+  data: SessionsResponseWithScope | undefined
   activeServiceId: string | null
   isLoadingInitial: boolean
   isFetching: boolean
-  labels: LabelRow[]
   labelBySid: Map<string, LabelValue>
   idBySid: Map<string, string>
   onFlagged: () => void
@@ -30,7 +33,7 @@ export interface SessionsTableProps {
 }
 
 export function SessionsTable({
-  data, activeServiceId, isLoadingInitial, isFetching, labels, labelBySid, idBySid, onFlagged, onRowClick,
+  data, activeServiceId, isLoadingInitial, isFetching, labelBySid, idBySid, onFlagged, onRowClick,
 }: SessionsTableProps) {
   const { full, relative, abbr } = useDateFormat()
 
@@ -44,6 +47,7 @@ export function SessionsTable({
             <span className="font-medium">{row.getValue('ip') as string}</span>
             {row.original.is_streaming && <span title="Streaming Session"><Film className="h-3.5 w-3.5 text-blue-500 shrink-0" /></span>}
             {row.original.flagged && <span title="Flagged Session"><AlertTriangle className="h-3.5 w-3.5 text-yellow-500 shrink-0" /></span>}
+            {row.original.flagged == null && <span title="Flag status unavailable" className="text-muted-foreground">?</span>}
           </div>
         ),
       },
@@ -78,9 +82,9 @@ export function SessionsTable({
         accessorKey: 'reqs_4xx',
         header: '4xx%',
         cell: ({ row }) => {
-          const n4xx = (row.getValue('reqs_4xx') as number) ?? 0
+          const n4xx = row.getValue('reqs_4xx') as number | null | undefined
           const total = (row.original.req_count as number) ?? 0
-          if (!total) return '—'
+          if (!total || n4xx == null) return '—'
           const pct = (n4xx / total) * 100
           return <span className={pct >= 20 ? 'text-yellow-800 dark:text-yellow-400 font-semibold' : ''}>{pct.toFixed(1)}%</span>
         },
@@ -91,8 +95,8 @@ export function SessionsTable({
       cols.push({
         accessorKey: 'median_rtt_ms', header: 'Med. RTT',
         cell: ({ row }) => {
-          const val = row.getValue('median_rtt_ms') as number
-          return val ? `${val.toFixed(1)}ms` : '—'
+          const val = row.getValue('median_rtt_ms') as number | null | undefined
+          return val != null ? `${val.toFixed(1)}ms` : '—'
         },
       })
     }
@@ -108,7 +112,12 @@ export function SessionsTable({
     if (data?.has_edge) {
       cols.push({
         id: 'edge', header: 'Edge / Shield',
-        cell: ({ row }) => `${row.original.edge_count ?? 0} / ${row.original.shield_count ?? 0}`,
+        cell: ({ row }) => {
+          const edge = row.original.edge_count
+          const shield = row.original.shield_count
+          if (edge == null && shield == null) return '—'
+          return `${edge ?? '—'} / ${shield ?? '—'}`
+        },
       })
     }
 
@@ -153,6 +162,8 @@ export function SessionsTable({
     return cols
   }, [data, relative, full, abbr, labelBySid, idBySid, activeServiceId, onFlagged, onRowClick])
 
+  const totalScope = data?.total_scope
+
   return (
     <div
       data-testid="sessions-table-container"
@@ -161,6 +172,22 @@ export function SessionsTable({
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
+      <div className="flex items-center justify-between px-4 py-2 border-b bg-muted/20">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-medium">Sessions</span>
+          {totalScope === 'loaded_slice' && data && (
+            <span
+              data-testid="sessions-loaded-slice-badge"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              {formatCount(data.total)} in loaded slice
+            </span>
+          )}
+        </div>
+        <CardHelpButton title="Sessions" label="Sessions table help">
+          <SessionsTableHelp />
+        </CardHelpButton>
+      </div>
       <DataTable columns={columns} data={data?.sessions || []} isLoading={isLoadingInitial} searchKey="ip" onRowClick={onRowClick} />
     </div>
   )
@@ -237,9 +264,14 @@ export function ScoringControls({
         </Button>
       )}
 
-      <Button variant="outline" size="sm" className="h-8 ml-auto" onClick={() => refetch()} disabled={isFetching}>
-        <Clock className={cn('h-3.5 w-3.5 mr-2', isFetching && 'animate-spin')} />Refresh
-      </Button>
+      <div className="flex items-center gap-1.5 ml-auto">
+        <Button variant="outline" size="sm" className="h-8" onClick={() => refetch()} disabled={isFetching}>
+          <Clock className={cn('h-3.5 w-3.5 mr-2', isFetching && 'animate-spin')} />Refresh
+        </Button>
+        <CardHelpButton title="Session Scoring & Threshold Filters" label="Session scoring controls help">
+          <SessionsScoringControlsHelp />
+        </CardHelpButton>
+      </div>
     </div>
   )
 }

@@ -1,0 +1,878 @@
+"""Supersede publication manifests orphaned by a failed attempt whose sources were republished elsewhere.
+
+A failed publish leaves its Postgres manifest ``pending`` and returns the sources to ``discovered``. They are
+re-claimed in a different page grouping, so the retry has a new archive manifest and a new batch id, and the old
+manifest is never retried. This module proves, per pending publication, that its data went out under the
+replacement batches, then marks it ``superseded``. It only changes Postgres bookkeeping: ClickHouse rows and
+receipts are never touched, so nothing becomes visible or hidden, and ``ClickHousePublication.publish`` refuses a
+superseded manifest so a late retry of the old batch can never double count.
+
+Run ``python -m backend.high_scale.publication_reaper --service-id SID`` for a dry run of the whole backlog; add
+``--apply`` to write. The worker reaps only orphans younger than ``max_age_seconds`` on its own.
+
+``--abandon-older-than-days N`` also retires pending publications the reaper cannot prove (sources lost, or the
+replacement never became visible) once they are older than N days and ClickHouse shows no visible receipt for them.
+It marks them ``abandoned``: their rows never became visible and stay invisible, which accepts that data as lost. Only
+an operator does this; the worker never abandons.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import time
+import uuid
+from argparse import ArgumentParser
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+
+logger = logging.getLogger("backend.high_scale.publication_reaper")
+
+VisibleReceipts = Callable[[str, frozenset[str]], set[str]]
+ZeroRowsChecker = Callable[[str, str, str], bool]
+
+_TERMINAL_SOURCE_STATUSES = frozenset({"acknowledged", "source_deleted"})
+_DURABLE_DIRECT_SOURCE_STATUSES = frozenset({"appended", "acknowledged", "source_deleted"})
+_SETTLED_OR_MISSING_SOURCE_STATUSES = _DURABLE_DIRECT_SOURCE_STATUSES | {"source_missing"}
+_LEGACY_DIRECT_MIN_AGE_SECONDS = 600.0
+_UNINDEXED_OR_EXPIRED_ABANDON_AGE_SECONDS = 3600.0
+_CATCHUP_INTERVAL_SECONDS = 5.0
+_PUBLICATION_SOURCE_DOMAINS: dict[str, tuple[str, ...]] = {
+    "request": ("request",),
+    "request_aggregate": ("request",),
+    "cmcd": ("request",),
+    "cmcd_aggregate": ("request",),
+    "origin_summary": ("request",),
+    "origin_dimensions": ("request",),
+    "performance_dimensions": ("request",),
+    "performance_summary": ("request",),
+    "performance_scatter": ("request",),
+    "security_dimensions": ("request",),
+    "network_dimensions": ("request",),
+    "rum_vitals": ("rum_vitals", "rum_errors"),
+    "rum_vitals_aggregate": ("rum_vitals", "rum_errors"),
+    "rum_errors": ("rum_vitals", "rum_errors"),
+    "rum_errors_aggregate": ("rum_vitals", "rum_errors"),
+}
+_PUBLICATION_CLICKHOUSE_TABLES: dict[str, str] = {
+    "request": "request_facts",
+    "request_aggregate": "request_aggregates",
+    "cmcd": "cmcd_projection_facts",
+    "cmcd_aggregate": "cmcd_aggregates",
+    "origin_summary": "origin_minute_summary",
+    "origin_dimensions": "origin_minute_dimensions",
+    "performance_dimensions": "performance_minute_dimensions",
+    "performance_summary": "performance_minute_summary",
+    "performance_scatter": "performance_scatter_samples",
+    "security_dimensions": "security_minute_dimensions",
+    "network_dimensions": "network_minute_dimensions",
+    "rum_vitals": "rum_vitals_facts",
+    "rum_vitals_aggregate": "rum_vitals_aggregates",
+    "rum_errors": "rum_error_facts",
+    "rum_errors_aggregate": "rum_error_aggregates",
+}
+
+
+def publication_batch_id(manifest_id: str, manifest_domain: str, domain: str) -> str:
+    """The batch id the coordinator gives archive manifest ``manifest_id``'s publication for ``domain``."""
+    if domain == manifest_domain:
+        return build_batch_id_from_manifest_id(manifest_id)
+    return build_batch_id_from_manifest_id(f"{manifest_id}:{domain}")
+
+
+_VISIBLE_RECEIPTS_CHUNK_SIZE = 1000
+
+
+def _fetch_visible_receipt_rows(
+    client: Any,
+    service_id: str,
+    batch_uuids: frozenset[str],
+    columns: str,
+) -> list[dict[str, Any]]:
+    ordered = [str(uuid.UUID(value)) for value in sorted(batch_uuids)]
+    rows: list[dict[str, Any]] = []
+    for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
+        literals = ",".join(f"'{bid}'" for bid in ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE])
+        rows.extend(
+            client.execute(
+                f"SELECT {columns} FROM high_scale_batch_publications FINAL "
+                f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals}) AND publication_state='visible'",
+                {"service_id": service_id},
+            )
+            or []
+        )
+    return rows
+
+
+def clickhouse_visible_receipts(client: Any) -> VisibleReceipts:
+    def visible(service_id: str, batch_uuids: frozenset[str]) -> set[str]:
+        if not batch_uuids:
+            return set()
+        rows = _fetch_visible_receipt_rows(client, service_id, batch_uuids, "batch_id")
+        return {str(row["batch_id"]) for row in rows}
+
+    def visible_with_rows(service_id: str, batch_uuids: frozenset[str]) -> dict[str, int]:
+        if not batch_uuids:
+            return {}
+        rows = _fetch_visible_receipt_rows(client, service_id, batch_uuids, "batch_id, visible_rows")
+        return {str(row["batch_id"]): int(row.get("visible_rows") or 0) for row in rows}
+
+    visible.with_rows = visible_with_rows  # type: ignore[attr-defined]
+    return visible
+
+
+def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
+    """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table; fail closed otherwise."""
+
+    def has_no_rows(service_id: str, domain: str, batch_uuid: str) -> bool:
+        table = _PUBLICATION_CLICKHOUSE_TABLES.get(domain)
+        if table is None:
+            return False
+        uid = str(uuid.UUID(batch_uuid))
+        rows = client.execute(
+            f"SELECT count() AS row_count FROM `{table}` "
+            "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+            {"service_id": service_id, "batch_id": uid},
+        )
+        if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
+            return False
+        return int(rows[0]["row_count"]) == 0
+
+    def batches_with_no_rows(service_id: str, batches_by_domain: Mapping[str, AbstractSet[str]]) -> frozenset[str]:
+        empty_uuids: set[str] = set()
+        for domain, raw_uuids in batches_by_domain.items():
+            table = _PUBLICATION_CLICKHOUSE_TABLES.get(domain)
+            if table is None or not raw_uuids:
+                continue
+            ordered = [str(uuid.UUID(u)) for u in sorted(raw_uuids)]
+            for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
+                chunk = ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
+                literals = ",".join(f"'{bid}'" for bid in chunk)
+                rows = client.execute(
+                    f"SELECT DISTINCT toString(batch_id) AS batch_id FROM `{table}` "
+                    f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
+                    {"service_id": service_id},
+                )
+                if not isinstance(rows, list) or not all(
+                    isinstance(r, dict) and isinstance(r.get("batch_id"), str) for r in rows
+                ):
+                    logger.warning(
+                        "high-scale publication reaper batch zero-row check returned invalid rows",
+                        extra={"service_id": service_id, "domain": domain, "table": table},
+                    )
+                    continue
+                present = {str(r["batch_id"]) for r in rows}
+                empty_uuids.update(uid for uid in chunk if uid not in present)
+        return frozenset(empty_uuids)
+
+    has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
+    return has_no_rows
+
+
+@dataclass(frozen=True)
+class ReapResult:
+    superseded: tuple[str, ...]
+    kept: dict[str, int]
+    applied: int
+    scanned: int
+    cursor: tuple[datetime, str] | None
+    by_domain: dict[str, int] = field(default_factory=dict)
+    abandoned: tuple[str, ...] = ()
+    abandoned_applied: int = 0
+    abandoned_by_domain: dict[str, int] = field(default_factory=dict)
+    reconciled: tuple[str, ...] = ()
+    reconciled_applied: int = 0
+    reconciled_by_domain: dict[str, int] = field(default_factory=dict)
+    pending_cursor: tuple[datetime, str] | None = None
+
+
+class PublicationReaper:
+    def __init__(
+        self,
+        *,
+        control: Any,
+        visible_receipts: VisibleReceipts,
+        zero_rows_checker: ZeroRowsChecker | None = None,
+        grace_seconds: float = 3600.0,
+        max_age_seconds: float | None = None,
+        interval_seconds: float = 600.0,
+        limit: int = 200,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._control = control
+        self._visible_receipts = visible_receipts
+        self._zero_rows_checker = zero_rows_checker
+        self.grace_seconds = grace_seconds
+        self.max_age_seconds = max_age_seconds
+        self._interval_seconds = interval_seconds
+        self._limit = limit
+        self._clock = clock
+        self._last_run: dict[str, float] = {}
+        self._next_interval: dict[str, float] = {}
+        self._cursor: dict[str, tuple[datetime, str] | None] = {}
+        self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
+
+    def maybe_reap(self, service_id: str) -> ReapResult | None:
+        now = self._clock()
+        last = self._last_run.get(service_id)
+        interval = self._next_interval.get(service_id, self._interval_seconds)
+        if last is not None and now - last < interval:
+            return None
+        self._last_run[service_id] = now
+        result = self.reap(
+            service_id,
+            apply=True,
+            grace_seconds=self.grace_seconds,
+            max_age_seconds=self.max_age_seconds,
+            limit=self._limit,
+            after=self._cursor.get(service_id),
+            pending_after=self._pending_cursor.get(service_id),
+        )
+        self._cursor[service_id] = result.cursor
+        self._pending_cursor[service_id] = result.pending_cursor
+        self._update_next_interval(service_id, result)
+        self._log_pass(service_id, result)
+        return result
+
+    def drain_bounded(self, service_id: str, *, max_pages: int = 5) -> ReapResult | None:
+        """Run up to ``max_pages`` catch-up pages on the same sweep while cursors remain."""
+        first = self.maybe_reap(service_id)
+        if first is None:
+            return None
+        page_limit = max(1, int(max_pages))
+        if page_limit == 1 or (self._cursor.get(service_id) is None and self._pending_cursor.get(service_id) is None):
+            return first
+
+        superseded: list[str] = list(first.superseded)
+        abandoned: list[str] = list(first.abandoned)
+        reconciled: list[str] = list(first.reconciled)
+        kept: Counter[str] = Counter(first.kept)
+        by_domain: Counter[str] = Counter(first.by_domain)
+        abandoned_by_domain: Counter[str] = Counter(first.abandoned_by_domain)
+        reconciled_by_domain: Counter[str] = Counter(first.reconciled_by_domain)
+        applied = first.applied
+        abandoned_applied = first.abandoned_applied
+        reconciled_applied = first.reconciled_applied
+        scanned = first.scanned
+        pages = 1
+        while pages < page_limit and (
+            self._cursor.get(service_id) is not None or self._pending_cursor.get(service_id) is not None
+        ):
+            scan_archives = self._cursor.get(service_id) is not None
+            scan_pending = self._pending_cursor.get(service_id) is not None
+            page = self.reap(
+                service_id,
+                apply=True,
+                grace_seconds=self.grace_seconds,
+                max_age_seconds=self.max_age_seconds,
+                limit=self._limit,
+                after=self._cursor.get(service_id),
+                pending_after=self._pending_cursor.get(service_id),
+                scan_archives=scan_archives,
+                scan_pending=scan_pending,
+            )
+            pages += 1
+            if scan_archives:
+                self._cursor[service_id] = page.cursor
+            if scan_pending:
+                self._pending_cursor[service_id] = page.pending_cursor
+            superseded.extend(page.superseded)
+            abandoned.extend(page.abandoned)
+            reconciled.extend(page.reconciled)
+            kept.update(page.kept)
+            by_domain.update(page.by_domain)
+            abandoned_by_domain.update(page.abandoned_by_domain)
+            reconciled_by_domain.update(page.reconciled_by_domain)
+            applied += page.applied
+            abandoned_applied += page.abandoned_applied
+            reconciled_applied += page.reconciled_applied
+            scanned += page.scanned
+            self._log_pass(service_id, page)
+
+        combined = ReapResult(
+            tuple(sorted(set(superseded))),
+            dict(kept),
+            applied,
+            scanned,
+            self._cursor.get(service_id),
+            dict(sorted(by_domain.items())),
+            tuple(sorted(set(abandoned))),
+            abandoned_applied,
+            dict(sorted(abandoned_by_domain.items())),
+            tuple(sorted(set(reconciled))),
+            reconciled_applied,
+            dict(sorted(reconciled_by_domain.items())),
+            pending_cursor=self._pending_cursor.get(service_id),
+        )
+        self._update_next_interval(service_id, combined)
+        return combined
+
+    def _update_next_interval(self, service_id: str, result: ReapResult) -> None:
+        has_more_work = (
+            self._cursor.get(service_id) is not None
+            or self._pending_cursor.get(service_id) is not None
+            or result.applied > 0
+            or result.reconciled_applied > 0
+            or result.abandoned_applied > 0
+        )
+        self._next_interval[service_id] = (
+            min(_CATCHUP_INTERVAL_SECONDS, self._interval_seconds) if has_more_work else self._interval_seconds
+        )
+
+    @staticmethod
+    def _log_pass(service_id: str, result: ReapResult) -> None:
+        if result.applied or result.reconciled_applied or result.abandoned_applied or result.kept:
+            logger.info(
+                "high-scale publication reaper pass",
+                extra={
+                    "service_id": service_id,
+                    "superseded": result.applied,
+                    "superseded_by_domain": result.by_domain,
+                    "reconciled_visible": result.reconciled_applied,
+                    "reconciled_by_domain": result.reconciled_by_domain,
+                    "abandoned": result.abandoned_applied,
+                    "abandoned_by_domain": result.abandoned_by_domain,
+                    "kept": result.kept,
+                },
+            )
+
+    def _has_zero_clickhouse_rows(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
+        if self._zero_rows_checker is None:
+            return False
+        batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+        try:
+            return bool(self._zero_rows_checker(service_id, domain, batch_uuid))
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper zero-row check failed",
+                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                exc_info=True,
+            )
+            return False
+
+    def _zero_rows_for_batches(self, service_id: str, candidates: Sequence[tuple[str, str, str]]) -> set[str]:
+        if self._zero_rows_checker is None or not candidates:
+            return set()
+        batch_fn = getattr(self._zero_rows_checker, "batch", None)
+        if callable(batch_fn):
+            uuid_to_batches: dict[tuple[str, str], list[str]] = {}
+            by_domain: dict[str, set[str]] = {}
+            for batch_id, domain, generation in candidates:
+                batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+                uuid_to_batches.setdefault((domain, batch_uuid), []).append(batch_id)
+                by_domain.setdefault(domain, set()).add(batch_uuid)
+            try:
+                empty_uuids = batch_fn(service_id, by_domain)
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper batched zero-row check failed",
+                    extra={"service_id": service_id, "domains": sorted(by_domain), "batches": len(candidates)},
+                    exc_info=True,
+                )
+                return set()
+            return {b for (_dom, uid), bs in uuid_to_batches.items() if uid in empty_uuids for b in bs}
+        return {
+            batch_id
+            for batch_id, domain, generation in candidates
+            if self._has_zero_clickhouse_rows(service_id, domain, generation, batch_id)
+        }
+
+    def reap(
+        self,
+        service_id: str,
+        *,
+        apply: bool,
+        grace_seconds: float = 3600.0,
+        max_age_seconds: float | None = None,
+        limit: int = 500,
+        after: tuple[datetime, str] | None = None,
+        pending_after: tuple[datetime, str] | None = None,
+        abandon_after_seconds: float | None = None,
+        scan_archives: bool = True,
+        scan_pending: bool = True,
+    ) -> ReapResult:
+        orphans = (
+            self._control.committed_archive_manifests(
+                service_id, min_age_seconds=grace_seconds, max_age_seconds=max_age_seconds, after=after, limit=limit
+            )
+            if scan_archives
+            else []
+        )
+        cursor = (orphans[-1][2], orphans[-1][0]) if len(orphans) >= limit else None
+        domains = self._control.pending_publication_domains(service_id)
+        if not domains:
+            return ReapResult((), {}, 0, len(orphans), cursor)
+
+        candidates = {
+            publication_batch_id(manifest_id, manifest_domain, domain): manifest_id
+            for manifest_id, manifest_domain, _created in orphans
+            for domain in domains
+        }
+        states = self._control.publication_manifest_states(service_id, tuple(candidates))
+        pending: dict[str, dict[str, Any]] = {b: s for b, s in states.items() if s["status"] == "pending"}
+
+        pending_direct = (
+            self._control.pending_publication_manifests(
+                service_id, min_age_seconds=grace_seconds, after=pending_after, limit=limit
+            )
+            if scan_pending
+            else []
+        )
+        pending_cursor = (
+            (pending_direct[-1]["updated_at"], pending_direct[-1]["batch_id"])
+            if len(pending_direct) >= limit and pending_direct[-1].get("updated_at") is not None
+            else None
+        )
+        direct_batches: set[str] = set()
+        for row in pending_direct:
+            b = row["batch_id"]
+            direct_batches.add(b)
+            if b not in pending:
+                pending[b] = {
+                    "status": "pending",
+                    "domain": row["domain"],
+                    "generation": row["generation"],
+                    "expected_rows": row["expected_rows"],
+                    "age_seconds": row["age_seconds"],
+                    "updated_at": row.get("updated_at"),
+                    "source_keys": row.get("source_keys"),
+                }
+            else:
+                if row.get("updated_at") is not None:
+                    pending[b].setdefault("updated_at", row["updated_at"])
+                if row.get("source_keys") is not None:
+                    pending[b]["source_keys"] = row["source_keys"]
+
+        if not pending:
+            return ReapResult((), {}, 0, len(orphans), cursor, pending_cursor=pending_cursor)
+
+        # Check ClickHouse visible receipts first for every stale pending publication so receipts
+        # already visible in ClickHouse are reconciled in Postgres regardless of archive manifest state.
+        check_visible = [b for b, s in pending.items() if s["age_seconds"] >= grace_seconds]
+        uuids = {
+            publication_batch_uuid(service_id, pending[b]["domain"], pending[b]["generation"], b): b
+            for b in check_visible
+        }
+        visible = self._visible_receipts(service_id, frozenset(uuids))
+        visible_batches = {uuids[u] for u in visible}
+        reconcile_rows_by_batch: dict[str, int] = {}
+        if visible:
+            with_rows = getattr(self._visible_receipts, "with_rows", None)
+            rows_by_uuid = with_rows(service_id, frozenset(visible)) if callable(with_rows) else {}
+            for u in visible:
+                b = uuids[u]
+                reconcile_rows_by_batch[b] = (
+                    rows_by_uuid[u] if u in rows_by_uuid else int(pending[b].get("expected_rows") or 0)
+                )
+        reconciled = tuple(sorted(reconcile_rows_by_batch))
+        reconciled_applied = (
+            self._control.mark_publications_visible(service_id, reconcile_rows_by_batch)
+            if apply and reconcile_rows_by_batch
+            else 0
+        )
+
+        # Resolve manifest_id for any remaining non-visible pending manifests whose archive row moved
+        # out of manifest_committed (only when unbounded by max_age_seconds, or for direct pending rows).
+        remaining_pending = [b for b in pending if b not in visible_batches]
+        unmatched_pending = {b for b in remaining_pending if b not in candidates}
+        if unmatched_pending and max_age_seconds is None:
+            unmatched_domains = {pending[b]["domain"] for b in unmatched_pending}
+            for manifest_id, manifest_domain in self._control.archive_manifest_domains_for_service(
+                service_id, max_age_seconds=max_age_seconds
+            ):
+                for domain in unmatched_domains:
+                    bid = publication_batch_id(manifest_id, manifest_domain, domain)
+                    if bid in unmatched_pending and bid not in candidates:
+                        candidates[bid] = manifest_id
+
+        kept: Counter[str] = Counter()
+        unprovable: list[str] = []
+        auto_abandoned: list[str] = []
+        direct_fallback: list[str] = []
+        zero_row_checks: list[tuple[str, dict[str, Any], str]] = []
+        provable_pending = [b for b in remaining_pending if b in candidates]
+        sources = self._control.archive_manifest_source_states(
+            service_id, sorted({candidates[b] for b in provable_pending})
+        )
+        replacements: dict[str, frozenset[str]] = {}
+        expired_check_batches: list[str] = []
+        expired_min_age = max(grace_seconds, _UNINDEXED_OR_EXPIRED_ABANDON_AGE_SECONDS)
+        for batch_id in provable_pending:
+            manifest_id = candidates[batch_id]
+            manifest_sources = sources.get(manifest_id, ())
+            owners = _republished_under(manifest_id, manifest_sources)
+            if owners is not None:
+                if pending[batch_id]["age_seconds"] < grace_seconds:
+                    kept["recently_updated"] += 1
+                else:
+                    replacements[batch_id] = owners
+                continue
+            if batch_id in direct_batches and (
+                pending[batch_id].get("source_keys") is not None or not manifest_sources
+            ):
+                direct_fallback.append(batch_id)
+                continue
+            if _sources_settled_with_missing(manifest_sources):
+                info = pending[batch_id]
+                if info["age_seconds"] < grace_seconds:
+                    kept["recently_updated"] += 1
+                elif self._zero_rows_checker is None:
+                    kept["sources_not_republished"] += 1
+                    unprovable.append(batch_id)
+                else:
+                    zero_row_checks.append((batch_id, info, "auto_abandon"))
+                continue
+            if (
+                manifest_sources
+                and all(st in _SETTLED_OR_MISSING_SOURCE_STATUSES for st, _ in manifest_sources)
+                and pending[batch_id]["age_seconds"] >= expired_min_age
+            ):
+                expired_check_batches.append(batch_id)
+                continue
+            kept["sources_not_republished"] += 1
+            unprovable.append(batch_id)
+
+        if expired_check_batches:
+            expired_fn = getattr(self._control, "expired_archive_manifest_ids", None)
+            expired_manifests = (
+                frozenset(expired_fn(service_id, sorted({candidates[b] for b in expired_check_batches})))
+                if callable(expired_fn)
+                else frozenset()
+            )
+            for batch_id in expired_check_batches:
+                manifest_id = candidates[batch_id]
+                if manifest_id in expired_manifests:
+                    if self._zero_rows_checker is None:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                    else:
+                        zero_row_checks.append((batch_id, pending[batch_id], "auto_abandon"))
+                else:
+                    kept["sources_not_republished"] += 1
+                    unprovable.append(batch_id)
+
+        direct_proven: list[str] = []
+        direct_eval_set = set(direct_fallback)
+        eligible_direct: list[tuple[str, dict[str, Any], tuple[str, ...], list[str] | None]] = []
+        keys_by_source_domains: dict[tuple[str, ...], set[str]] = {}
+        for batch_id in remaining_pending:
+            if (batch_id not in candidates and batch_id in direct_batches) or batch_id in direct_eval_set:
+                info = pending[batch_id]
+                domain = info["domain"]
+                source_domains = _PUBLICATION_SOURCE_DOMAINS.get(domain)
+                if source_domains is None:
+                    kept["sources_not_republished"] += 1
+                    unprovable.append(batch_id)
+                    continue
+                source_keys = info.get("source_keys")
+                required_age = (
+                    grace_seconds if source_keys is not None else max(grace_seconds, _LEGACY_DIRECT_MIN_AGE_SECONDS)
+                )
+                if info["age_seconds"] < required_age:
+                    kept["recently_updated"] += 1
+                    continue
+                if source_keys is not None:
+                    unique_keys = sorted({str(k) for k in source_keys if k})
+                    if not unique_keys:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
+                    keys_by_source_domains.setdefault(source_domains, set()).update(unique_keys)
+                    eligible_direct.append((batch_id, info, source_domains, unique_keys))
+                else:
+                    eligible_direct.append((batch_id, info, source_domains, None))
+
+        statuses_by_domain_group = {
+            source_domains: self._control.source_statuses_for_keys(service_id, source_domains, sorted(domain_keys))
+            for source_domains, domain_keys in keys_by_source_domains.items()
+            if domain_keys
+        }
+        settled_before_cache: dict[tuple[tuple[str, ...], datetime], bool] = {}
+
+        def _settled_before(source_domains: tuple[str, ...], cutoff: datetime | None) -> bool:
+            if cutoff is None:
+                return False
+            cache_key = (source_domains, cutoff)
+            if cache_key not in settled_before_cache:
+                settled_before_cache[cache_key] = bool(
+                    self._control.has_settled_durable_sources_before(service_id, source_domains, cutoff=cutoff)
+                )
+            return settled_before_cache[cache_key]
+
+        for batch_id, info, source_domains, batch_keys in eligible_direct:
+            is_missing = False
+            if batch_keys is not None:
+                domain_statuses = statuses_by_domain_group.get(source_domains, {})
+                statuses_by_key = {k: domain_statuses[k] for k in batch_keys if k in domain_statuses}
+                if len(statuses_by_key) < len(batch_keys):
+                    if not (
+                        info["age_seconds"] >= expired_min_age
+                        and all(st in _SETTLED_OR_MISSING_SOURCE_STATUSES for st in statuses_by_key.values())
+                        and _settled_before(source_domains, info.get("updated_at"))
+                    ):
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
+                    is_missing = True
+                else:
+                    statuses_set = set(statuses_by_key.values())
+                    if statuses_set <= _DURABLE_DIRECT_SOURCE_STATUSES:
+                        is_missing = False
+                    elif statuses_set <= _SETTLED_OR_MISSING_SOURCE_STATUSES and "source_missing" in statuses_set:
+                        is_missing = True
+                    else:
+                        kept["sources_not_republished"] += 1
+                        unprovable.append(batch_id)
+                        continue
+            elif not _settled_before(source_domains, info.get("updated_at")):
+                kept["sources_not_republished"] += 1
+                unprovable.append(batch_id)
+                continue
+
+            if self._zero_rows_checker is None:
+                kept["sources_not_republished" if is_missing else "clickhouse_rows_unverified"] += 1
+                unprovable.append(batch_id)
+                continue
+            zero_row_checks.append((batch_id, info, "auto_abandon" if is_missing else "supersede"))
+
+        if zero_row_checks:
+            zero_row_batches = self._zero_rows_for_batches(
+                service_id,
+                [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
+            )
+            for batch_id, _info, disposition in zero_row_checks:
+                if batch_id not in zero_row_batches:
+                    kept["clickhouse_rows_present"] += 1
+                    unprovable.append(batch_id)
+                elif disposition == "auto_abandon":
+                    auto_abandoned.append(batch_id)
+                else:
+                    direct_proven.append(batch_id)
+
+        replacement_domains = self._control.archive_manifest_domains(
+            service_id, sorted({m for owners in replacements.values() for m in owners})
+        )
+        replacement_batches = {
+            batch_id: {
+                publication_batch_id(m, replacement_domains[m], pending[batch_id]["domain"])
+                for m in owners
+                if m in replacement_domains
+            }
+            for batch_id, owners in replacements.items()
+        }
+        replacement_states = self._control.publication_manifest_states(
+            service_id, sorted({b for batches in replacement_batches.values() for b in batches})
+        )
+        proven: list[str] = list(direct_proven)
+        for batch_id, batches in replacement_batches.items():
+            statuses = [replacement_states[b]["status"] for b in batches if b in replacement_states]
+            # A replacement with no publication for this domain had no rows for it; one that is not visible
+            # (or a replacement manifest that cannot be found) leaves the data unproven.
+            if len(batches) != len(replacements[batch_id]) or not statuses or set(statuses) != {"visible"}:
+                kept["replacement_not_visible"] += 1
+                unprovable.append(batch_id)
+            else:
+                proven.append(batch_id)
+
+        stale = (
+            [b for b in unprovable if pending[b]["age_seconds"] >= abandon_after_seconds]
+            if abandon_after_seconds is not None
+            else []
+        )
+        superseded = tuple(sorted(proven))
+        abandoned = tuple(sorted({*stale, *auto_abandoned}))
+        applied = self._control.mark_publications_superseded(service_id, superseded) if apply and superseded else 0
+        abandoned_applied = (
+            self._control.mark_publications_abandoned(service_id, abandoned) if apply and abandoned else 0
+        )
+        return ReapResult(
+            superseded,
+            dict(kept),
+            applied,
+            len(orphans),
+            cursor,
+            dict(sorted(Counter(pending[b]["domain"] for b in superseded).items())),
+            abandoned,
+            abandoned_applied,
+            dict(sorted(Counter(pending[b]["domain"] for b in abandoned).items())),
+            reconciled,
+            reconciled_applied,
+            dict(sorted(Counter(pending[b]["domain"] for b in reconciled).items())),
+            pending_cursor=pending_cursor,
+        )
+
+
+def _sources_settled_with_missing(sources: Sequence[tuple[str | None, str | None]]) -> bool:
+    if not sources:
+        return False
+    saw_missing = False
+    for status, _owner in sources:
+        if status not in _SETTLED_OR_MISSING_SOURCE_STATUSES:
+            return False
+        if status == "source_missing":
+            saw_missing = True
+    return saw_missing
+
+
+def _republished_under(manifest_id: str, sources: Sequence[tuple[str | None, str | None]]) -> frozenset[str] | None:
+    """The archive manifests that acknowledged every one of this manifest's sources, or None if any did not."""
+    if not sources:
+        return None
+    owners = set()
+    for status, owner in sources:
+        if status not in _TERMINAL_SOURCE_STATUSES or not owner or owner == manifest_id:
+            return None
+        owners.add(owner)
+    return frozenset(owners)
+
+
+def _visible_receipts_from_environment() -> VisibleReceipts:
+    from backend import config as app_config
+    from backend.core.clickhouse import ClickHouseClient
+
+    settings = app_config.load_clickhouse_config()
+    if settings is None:
+        raise RuntimeError("publication reaper requires CLICKHOUSE_ENABLED=true")
+    client = ClickHouseClient(settings)
+    fn = clickhouse_visible_receipts(client)
+    fn._clickhouse_client = client  # type: ignore[attr-defined]
+    return fn
+
+
+def _zero_rows_checker_from_environment() -> ZeroRowsChecker | None:
+    from backend import config as app_config
+    from backend.core.clickhouse import ClickHouseClient
+
+    settings = app_config.load_clickhouse_config()
+    if settings is None:
+        return None
+    client = ClickHouseClient(settings)
+    fn = clickhouse_batch_has_no_rows(client)
+    fn._clickhouse_client = client  # type: ignore[attr-defined]
+    return fn
+
+
+def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper | None:
+    if os.getenv("HIGH_SCALE_PUBLICATION_REAPER_ENABLED", "1").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    raw_max_age = os.getenv("HIGH_SCALE_PUBLICATION_REAPER_MAX_AGE_SECONDS", "").strip()
+    return PublicationReaper(
+        control=control,
+        visible_receipts=clickhouse_visible_receipts(clickhouse),
+        zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse),
+        grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
+        max_age_seconds=float(raw_max_age) if raw_max_age else None,
+        interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
+        limit=max(1, int(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_LIMIT", "1000"))),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from backend.core.metadata.base import closing_pg_pool
+
+    with closing_pg_pool():
+        return _main(argv)
+
+
+def _main(argv: Sequence[str] | None) -> int:
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    parser = ArgumentParser(description="Supersede orphaned high-scale publication manifests (dry run by default)")
+    parser.add_argument("--service-id", required=True)
+    parser.add_argument("--apply", action="store_true", help="write the superseded status (default: dry run)")
+    parser.add_argument("--grace-seconds", type=float, default=3600.0)
+    parser.add_argument("--max-age-seconds", type=float, default=None)
+    parser.add_argument("--page-size", type=int, default=500)
+    parser.add_argument("--max-pages", type=int, default=1000)
+    parser.add_argument(
+        "--abandon-older-than-days",
+        type=float,
+        default=None,
+        help="also mark unprovable pending publications older than this abandoned (accepts their data as lost)",
+    )
+    args = parser.parse_args(argv)
+    if args.abandon_older_than_days is not None and args.abandon_older_than_days <= 0:
+        parser.error("--abandon-older-than-days must be positive")
+    abandon_after = None if args.abandon_older_than_days is None else args.abandon_older_than_days * 86400
+
+    visible_receipts = _visible_receipts_from_environment()
+    zero_rows_checker: ZeroRowsChecker | None = None
+    try:
+        zero_rows_checker = _zero_rows_checker_from_environment()
+        reaper = PublicationReaper(
+            control=PostgresControlPlane(),
+            visible_receipts=visible_receipts,
+            zero_rows_checker=zero_rows_checker,
+        )
+        by_domain: Counter[str] = Counter()
+        abandoned_by_domain: Counter[str] = Counter()
+        kept: Counter[str] = Counter()
+        applied = abandoned = scanned = pages = 0
+        cursor: tuple[datetime, str] | None = None
+        pending_cursor: tuple[datetime, str] | None = None
+        archives_done = False
+        pending_done = False
+        while pages < args.max_pages:
+            result = reaper.reap(
+                args.service_id,
+                apply=args.apply,
+                grace_seconds=args.grace_seconds,
+                max_age_seconds=args.max_age_seconds,
+                limit=args.page_size,
+                after=cursor,
+                pending_after=pending_cursor,
+                abandon_after_seconds=abandon_after,
+                scan_archives=not archives_done,
+                scan_pending=not pending_done,
+            )
+            pages += 1
+            by_domain.update(result.by_domain)
+            abandoned_by_domain.update(result.abandoned_by_domain)
+            abandoned += result.abandoned_applied
+            kept.update(result.kept)
+            applied += result.applied
+            scanned += result.scanned
+            cursor = result.cursor
+            pending_cursor = result.pending_cursor
+            if cursor is None:
+                archives_done = True
+            if pending_cursor is None:
+                pending_done = True
+            if archives_done and pending_done:
+                break
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "service_id": args.service_id,
+                    "apply": args.apply,
+                    "scanned_archive_manifests": scanned,
+                    "would_supersede": dict(sorted(by_domain.items())),
+                    "applied": applied,
+                    "would_abandon": dict(sorted(abandoned_by_domain.items())),
+                    "abandoned": abandoned,
+                    "kept": dict(sorted(kept.items())),
+                    "complete": archives_done and pending_done,
+                },
+                indent=1,
+            )
+            + "\n"
+        )
+        return 0
+    finally:
+        for helper in (visible_receipts, zero_rows_checker):
+            client = getattr(helper, "_clickhouse_client", None)
+            if client is not None and callable(getattr(client, "close", None)):
+                client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,12 +5,12 @@ import { cookies, headers } from "next/headers";
 import { QueryClient, dehydrate } from "@tanstack/react-query";
 import type { DehydratedState } from "@tanstack/react-query";
 import "./globals.css";
-import "maplibre-gl/dist/maplibre-gl.css";
 import QueryProvider, { ReloadLoopGuard, StoreHydrator, WebVitalsReporter } from "@/components/QueryProvider";
 import { ThemeProvider } from "next-themes";
 import { AppLayout } from "@/components/AppLayout";
 import { ServerFooter } from "@/components/ServerFooter";
 import { SIDEBAR_COLLAPSED_COOKIE } from "@/lib/utils";
+import { isPublicRequest } from "@/lib/networkTrust";
 import { ErrorBoundaryWithRouteReset } from "@/components/AnalyticsCard";
 import { queryKeys, seedBootstrapDependentCaches } from "@/lib/api";
 import { fetchBootstrapServerSide } from '@/lib/ssr/upstream';
@@ -37,55 +37,32 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  // P-2 (audit): the unconditional <link rel="modulepreload"> for the
-  // 1.4MB Plotly chunk was emitted on every route — including
-  // /share-login (unauthenticated) and /admin/* (no charts). It used
-  // high-priority browser scheduling and wasted ~150KB gzip of
-  // bandwidth + paint contention on those pages. The pathname-gated
-  // <PlotlyPrewarm> / <MapPrewarm> in AppLayout (see needsPlotlyPrewarm
-  // / needsMapPrewarm) already trigger the dynamic import on the
-  // chart-bearing routes that actually render Plotly / MapLibre, so
-  // removing the layout-level preload is a net win: non-chart pages
-  // stop wasting bandwidth, chart pages still fetch the chunk via the
-  // prewarmer (slight ~100-200ms later than the preload-hot path, but
-  // still well before the user-visible chart render).
 
   // Read the sidebar-collapsed cookie server-side so SSR paints the
   // correct width on first render. Without this, the client useState
   // initializer (which reads the cookie in the browser) would flip the
   // sidebar from expanded → collapsed during hydration, producing a
   // visible flash on every page load for users with a collapsed pref.
-  const initialSidebarCollapsed =
-    (await cookies()).get(SIDEBAR_COLLAPSED_COOKIE)?.value === "1";
+  const isStaticExport = process.env.STATIC_EXPORT === "1";
+  const initialSidebarCollapsed = isStaticExport
+    ? false
+    : (await cookies()).get(SIDEBAR_COLLAPSED_COOKIE)?.value === "1";
 
   // Per-request CSP nonce, set by proxy.ts. Next.js auto-applies it to
   // its own injected <script>/<link> tags; we have to pass it manually to
   // next-themes (its theme-bootstrap inline script doesn't read the
   // header) so the strict script-src nonce policy doesn't drop it.
-  const requestHeaders = await headers();
+  const requestHeaders = isStaticExport ? new Headers() : await headers();
   const nonce = requestHeaders.get("x-nonce") ?? undefined;
 
-  // Per-request SSR fetch of /api/bootstrap. Pre-seeds React Query so
-  // useBootstrap (and every hook that reads bootstrap.* via
-  // queryClient.getQueryData) finds data already cached on first
-  // render — the share banner, header badge, etc. land in the
-  // initial HTML paint instead of after the client-side fetch.
-  //
-  // SECURITY: the SSR helper sets X-Remote-Analyst:1 whenever the
-  // inbound request carries the X-Proxied-By-Caddy marker, so the
-  // backend correctly scopes the response to the analyst session
-  // (or returns the anonymous stub) instead of falling back to its
-  // loopback=admin default. See backend/utils/remote_access.py:264
-  // and lib/ssr/bootstrap.ts for the full topology.
-  //
-  // Failure path: helper returns null on any error (network blip,
-  // 5xx, timeout, missing API_PROXY_URL). Layout renders without
-  // HydrationBoundary state and the existing client-side useBootstrap
-  // path takes over unchanged. Never a broken page.
+  // ADR-023: Per-request SSR bootstrap fetch forwards X-Remote-Analyst on Caddy-proxied requests (lib/ssr/upstream.ts) and degrades to null on failure.
   const bootstrap = await fetchBootstrapServerSide();
   let dehydratedState: DehydratedState | null = null;
-  let isRumEnabled = false;
-  let sid: string | null = null;
+  const ssrShell = {
+    activeServiceId: bootstrap?.active_service_id ?? null,
+    isRumEnabled: false,
+    isCmcdEnabled: false,
+  };
 
   if (bootstrap) {
     const client = new QueryClient();
@@ -94,31 +71,24 @@ export default async function RootLayout({
     // seedBootstrapDependentCaches so hooks gated on the bootstrap status flip
     // find their slice in cache too.
     seedBootstrapDependentCaches(client, bootstrap);
-    sid = bootstrap.active_service_id ?? null;
-    const services = bootstrap.services;
-    if (Array.isArray(services) && sid) {
-      const activeSvc = services.find((s) => s.service_id === sid);
-      isRumEnabled = !!activeSvc?.rum_enabled;
+    if (ssrShell.activeServiceId) {
+      const activeSvc = bootstrap.services?.find(
+        (service) => service.service_id === ssrShell.activeServiceId,
+      );
+      ssrShell.isRumEnabled = activeSvc?.rum_enabled === true;
+      ssrShell.isCmcdEnabled = activeSvc?.cmcd_enabled === true;
     }
     dehydratedState = dehydrate(client);
   }
   const loadRumScript = shouldLoadRumScript({
     host: requestHeaders.get("host"),
-    proxiedByCaddy: requestHeaders.get("x-proxied-by-caddy") === "true",
-    rumEnabled: isRumEnabled,
+    proxiedByCaddy: isPublicRequest(requestHeaders),
+    rumEnabled: ssrShell.isRumEnabled,
   });
 
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        {/* world.topo.json preload + plotly modulepreload both moved out of
-            this root layout. world.topo.json lives in <AppLayout> (emits
-            only on map-using routes /dashboard, /network); plotly chunk
-            loads on-demand via <PlotlyPrewarm> on chart-bearing routes.
-            Removing the always-on global emits saves ~400KB raw / ~150KB
-            gzip of bandwidth on every non-chart page (/share-login,
-            /admin/*, /alerts, /usage, /logs). See P-1 / P-2 in the
-            2026-06-15 audit. */}
         {/* RUM collector script only when the active service has RUM
             enabled — an unconditional emit makes every page load proxy
             /js/rum.js to the backend, which fails (ECONNRESET log spam)
@@ -166,8 +136,9 @@ export default async function RootLayout({
             <WebVitalsReporter />
             <AppLayout
               initialCollapsed={initialSidebarCollapsed}
-              ssrActiveServiceId={sid}
-              ssrIsRumEnabled={isRumEnabled}
+              ssrActiveServiceId={ssrShell.activeServiceId}
+              ssrIsRumEnabled={ssrShell.isRumEnabled}
+              ssrIsCmcdEnabled={ssrShell.isCmcdEnabled}
               serverFooter={
                 <Suspense fallback={<div aria-hidden="true" className="mt-12 h-[50px]" />}>
                   <ServerFooter />

@@ -1,7 +1,6 @@
 'use client'
 
 import React from 'react'
-import type { ColumnDef, SortingState } from '@tanstack/react-table'
 import { useDateFormat } from '@/hooks/useSSE'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -16,13 +15,12 @@ import {
   DropdownMenuLabel,
   DropdownMenuGroup,
 } from '@/components/ui/dropdown-menu'
-import { DataTable } from '@/components/DataTable'
-import { Database, History, Bookmark, Download, X, Clock } from 'lucide-react'
+import { Database, History, Bookmark, Download, X } from 'lucide-react'
 import { PageHeader } from '@/components/ui/confirm-dialog'
-import { formatCount, cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { components } from '@/types/api.generated'
 import type { QueryMode } from './QueryEditorSection'
+import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 
 export type QueryResponse = components['schemas']['QueryResponse']
 export type PresetQuery = components['schemas']['PresetQuery']
@@ -180,59 +178,6 @@ export function QueryToolbar({
   )
 }
 
-export function ResultsTable({
-  data,
-  isPending,
-  isStructured,
-  columns,
-  structuredSorting,
-  onStructuredSortingChange,
-}: {
-  data: QueryResponse
-  isPending: boolean
-  isStructured: boolean
-  columns: ColumnDef<Record<string, unknown>>[]
-  structuredSorting: SortingState
-  onStructuredSortingChange: (sorting: SortingState) => void
-}) {
-  return (
-    <div
-      className={cn('space-y-4 transition-opacity duration-150', isPending && 'opacity-60')}
-      data-testid="query-results-table"
-    >
-      <div className="flex items-center gap-4 text-xs text-muted-foreground px-1">
-        <span className="flex items-center gap-1">
-          <Database className="h-3 w-3" />
-          {data.data?.length || 0} rows returned
-          {data.truncated && (
-            <span className="text-amber-500 font-semibold ml-1">
-              {data.total_rows && data.total_rows > 0
-                ? `(Truncated to ${data.data?.length} of ${formatCount(data.total_rows)})`
-                : `(Truncated to ${data.data?.length} — more available; add LIMIT to count)`}
-            </span>
-          )}
-        </span>
-        <span className="flex items-center gap-1">
-          <Clock className="h-3 w-3" />
-          {data.elapsed_ms}ms execution time
-        </span>
-      </div>
-
-      <div className="border rounded-lg bg-card overflow-hidden">
-        <DataTable
-          tableCaption="Log Explorer Data Results"
-          columns={columns}
-          data={data.data || []}
-          isLoading={isPending}
-          {...(isStructured
-            ? { sorting: structuredSorting, onSortingChange: onStructuredSortingChange }
-            : { initialSorting: [{ id: 'timestamp', desc: true }] })}
-        />
-      </div>
-    </div>
-  )
-}
-
 export const SKELETON_ROWS = Array.from({ length: 8 }, (_, i) => `query-skel-row-${i}`)
 
 export function QueryInitializingSkeleton({ controls }: { controls?: React.ReactNode }) {
@@ -247,11 +192,11 @@ export function QueryInitializingSkeleton({ controls }: { controls?: React.React
       >
         <Button disabled size="lg" data-testid="query-run-btn">
           <Database className="h-4 w-4 mr-2 animate-spin" />
-          Initializing DuckDB analytical engine...
+          {IS_CLOUD_MODE ? 'Initializing DuckDB analytical engine...' : 'Initializing ClickHouse analytical engine...'}
         </Button>
       </PageHeader>
       {controls ?? <Skeleton className="h-9 w-full rounded-lg" />}
-      <Skeleton className="h-[235px] w-full rounded-lg" />
+      <Skeleton className="h-[272px] w-full rounded-lg" />
       <Skeleton className="h-[380px] w-full rounded-lg" />
     </div>
   )

@@ -6,12 +6,19 @@ import hashlib
 import json
 import secrets
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from backend.core.fastly.client import fastly, fastly_raw, get_active_version, list_vcl_snippets
 from backend.core.vcl_generator import VclSafetyError, validate_quoted_literal
 from backend.provision.cli import BOLD, _c, draft_version, info, ok, warn
+from backend.provision.fastly_api import delete_fastly_service
+from backend.provision.opaque_names import (
+    MAX_COLLISION_ATTEMPTS,
+    generate_opaque_scorer_domain,
+    is_domain_collision_error,
+)
 from backend.provision.orchestrator import product_enabled
 from backend.provision.session_scoring.stores import (
     _SCORER_PACKAGE,
@@ -63,7 +70,49 @@ def _scoring_service_name(logging_service_id: str) -> str:
 
 
 def _scoring_domain(logging_service_id: str) -> str:
+    """Return the legacy deterministic scoring domain for backwards-compatible lookups."""
     return SCORING_DOMAIN_TEMPLATE.format(sid_lower=logging_service_id.lower())
+
+
+def _persisted_scoring_domain(logging_service_id: str) -> str:
+    try:
+        from backend import config as svcconfig
+
+        cfg = svcconfig.load_config(logging_service_id) or {}
+        scoring_cfg = cfg.get("scoring") or {}
+        if isinstance(scoring_cfg, dict):
+            dom = scoring_cfg.get("scoring_domain") or scoring_cfg.get("domain") or ""
+            if isinstance(dom, str) and dom.strip():
+                return dom.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _fetch_existing_scoring_domain(
+    scoring_service_id: str,
+    token: str,
+    *,
+    versions: list[dict[str, Any]] | None = None,
+) -> str:
+    try:
+        ver_list = versions
+        if ver_list is None:
+            ver_list = fastly("GET", f"/service/{scoring_service_id}/version", token=token) or []
+        active_ver = next((v.get("number") for v in ver_list if v.get("active")), None)
+        target_ver = active_ver or (
+            max((v.get("number", 0) for v in ver_list if isinstance(v.get("number"), int)), default=0) or None
+        )
+        if not target_ver:
+            return ""
+        domains = fastly("GET", f"/service/{scoring_service_id}/version/{target_ver}/domain", token=token) or []
+        for entry in domains:
+            name = (entry or {}).get("name", "")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except RuntimeError:
+        return ""
+    return ""
 
 
 def _find_scoring_service(logging_service_id: str, token: str) -> dict | None:
@@ -79,10 +128,17 @@ def _find_scoring_service(logging_service_id: str, token: str) -> dict | None:
     return None
 
 
-def ensure_scoring_service(logging_service_id: str, token: str, *, status_cb=None) -> dict[str, Any]:
+def ensure_scoring_service(
+    logging_service_id: str,
+    token: str,
+    *,
+    status_cb=None,
+    preferred_domain: str | None = None,
+    allow_domain_retry: bool | None = None,
+    on_domain_selected: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     """Create (or reuse) the per-customer session-scoring Compute service,     its two ConfigStores, the AES-256 key, and resource links from v1 of     the service to the stores."""
     name = _scoring_service_name(logging_service_id)
-    domain = _scoring_domain(logging_service_id)
     info(f"Ensuring scoring service {_c(BOLD, name)}")
     if status_cb:
         status_cb(f"⏳ Ensuring scoring service '{name}'...")
@@ -92,6 +148,16 @@ def ensure_scoring_service(logging_service_id: str, token: str, *, status_cb=Non
         if status_cb:
             status_cb(f"✅ Scoring service '{name}' already exists.")
         scoring_service_id = existing["id"]
+        domain = (preferred_domain or "").strip() or _persisted_scoring_domain(logging_service_id)
+        if not domain:
+            versions = existing.get("versions")
+            domain = _fetch_existing_scoring_domain(
+                scoring_service_id,
+                token,
+                versions=versions if isinstance(versions, list) and versions else None,
+            )
+        if not domain:
+            domain = _scoring_domain(logging_service_id)
         keys_store = _find_config_store(KEYS_STORE_NAME_TEMPLATE.format(sid=scoring_service_id), token)
         cfg_store = _find_config_store(CONFIG_STORE_NAME_TEMPLATE.format(sid=scoring_service_id), token)
         matrix_store = _find_kv_store(MATRIX_STORE_NAME_TEMPLATE.format(sid=scoring_service_id), token)
@@ -117,8 +183,11 @@ def ensure_scoring_service(logging_service_id: str, token: str, *, status_cb=Non
             "aes_key_hex": "",  # AES key stays write-only by policy.
             "request_secret": store_request_secret,
         }
-    # ── Fresh create. The scorer runs on Compute, which needs THREE Fastly
-    # botched enable never leaves an orphaned half-built service behind. ───────
+    persisted = (preferred_domain or "").strip() or _persisted_scoring_domain(logging_service_id)
+    domain = persisted or generate_opaque_scorer_domain()
+    retry_on_collision = (not persisted) if allow_domain_retry is None else allow_domain_retry
+    if on_domain_selected:
+        on_domain_selected(domain)
     if not product_enabled(token, "kv_store"):
         raise EntitlementError(
             "kv_store_not_enabled",
@@ -147,7 +216,19 @@ def ensure_scoring_service(logging_service_id: str, token: str, *, status_cb=Non
         ok(f"Created scoring service {scoring_service_id}")
         if status_cb:
             status_cb(f"✅ Created scoring service '{name}'.")
-        fastly("POST", f"/service/{scoring_service_id}/version/1/domain", {"name": domain}, token=token)
+        attempts = MAX_COLLISION_ATTEMPTS if retry_on_collision else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                fastly("POST", f"/service/{scoring_service_id}/version/1/domain", {"name": domain}, token=token)
+                break
+            except RuntimeError as exc:
+                if retry_on_collision and attempt < attempts and is_domain_collision_error(exc):
+                    warn(f"Scoring domain '{domain}' already taken (attempt {attempt}/{attempts}); retrying…")
+                    domain = generate_opaque_scorer_domain()
+                    if on_domain_selected:
+                        on_domain_selected(domain)
+                    continue
+                raise
         ok(f"Added domain {domain}")
         if status_cb:
             status_cb(f"✅ Added domain '{domain}'.")
@@ -232,6 +313,12 @@ def ensure_scoring_service(logging_service_id: str, token: str, *, status_cb=Non
             "scoring_matrix_store_id": _store_id(matrix_store),
             "aes_key_hex": aes_key_hex,
             "request_secret": request_secret,
+            "created_resources": {
+                "scoring_service_id": scoring_service_id,
+                "scoring_keys_store_id": keys_store["id"],
+                "scoring_config_store_id": cfg_store["id"],
+                "scoring_matrix_store_id": _store_id(matrix_store),
+            },
         }
     except Exception:
         if scoring_service_id:
@@ -268,26 +355,10 @@ def delete_scoring_service(
     info(f"Tearing down scoring service {_c(BOLD, scoring_service_id)}")
     if status_cb:
         status_cb(f"⏳ Tearing down scoring service '{scoring_service_id}'...")
-    try:
-        versions = fastly("GET", f"/service/{scoring_service_id}/version", token=token) or []
-        for v in versions:
-            if v.get("active"):
-                if status_cb:
-                    status_cb(f"⏳ Deactivating version {v['number']}...")
-                fastly("PUT", f"/service/{scoring_service_id}/version/{v['number']}/deactivate", token=token)
-    except RuntimeError as exc:
-        if "404" in str(exc):
-            ok("Scoring service already deleted")
-            return failed
-        warn(f"Failed to deactivate versions (will try delete anyway): {exc}")
-    try:
-        fastly("DELETE", f"/service/{scoring_service_id}", token=token, expect_empty=True)
+    if delete_fastly_service(scoring_service_id, token=token, status_cb=status_cb, request=fastly):
         ok("Scoring service deleted")
-    except RuntimeError as exc:
-        if "404" in str(exc):
-            ok("Scoring service already deleted")
-        else:
-            raise
+    else:
+        ok("Scoring service already deleted")
     for label, store_id in (("scoring_keys", scoring_keys_store_id), ("scoring_config", scoring_config_store_id)):
         if not store_id:
             continue
@@ -323,12 +394,20 @@ def delete_scoring_service(
 
 
 _VCL_FINGERPRINT_SECRET = "drift-fingerprint"
+_PACKAGE_SHA_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _package_sha(path: Path = _SCORER_PACKAGE) -> str | None:
-    """sha256 of the committed Wasm package bytes — the exact bytes the     backend uploads on deploy. Returns None if the file is missing/unreadable     (a fresh checkout without the prebuilt package)."""
+    """sha256 of the prebuilt Wasm package bytes — the exact bytes the     backend uploads on deploy. Returns None if the file is missing/unreadable     (a fresh checkout without the prebuilt package)."""
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        st = path.stat()
+        cache_key = (str(path), st.st_mtime_ns, st.st_size)
+        cached = _PACKAGE_SHA_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        _PACKAGE_SHA_CACHE[cache_key] = digest
+        return digest
     except OSError:
         return None
 
@@ -340,7 +419,7 @@ def scorer_vcl_fingerprint(logging_service_id: str) -> str:
 
 
 def shipped_scorer_identity(logging_service_id: str) -> dict[str, str | None]:
-    """Identity of the scorer build the backend would deploy *right now*:     the committed Wasm package sha + the VCL generator fingerprint. The     status endpoint compares this to the {deployed_package_sha,     deployed_vcl_sha} stamped at the last enable to flag edge drift."""
+    """Identity of the scorer build the backend would deploy *right now*:     the prebuilt Wasm package sha + the VCL generator fingerprint. The     status endpoint compares this to the {deployed_package_sha,     deployed_vcl_sha} stamped at the last enable to flag edge drift."""
     return {"package_sha": _package_sha(_SCORER_PACKAGE), "vcl_sha": scorer_vcl_fingerprint(logging_service_id)}
 
 
@@ -434,7 +513,6 @@ def _deploy_wasm_package(
 
 
 def _remove_scoring_backend(logging_service_id: str, version: int, token: str) -> None:
-    """Remove the scoring backend (idempotent — 404 is fine)."""
     encoded = urllib.parse.quote(SCORING_BACKEND_API_NAME, safe="")
     try:
         fastly(
@@ -452,7 +530,6 @@ def _remove_scoring_backend(logging_service_id: str, version: int, token: str) -
 
 
 def _remove_scoring_snippets(logging_service_id: str, version: int, token: str) -> None:
-    """Delete the six scoring snippets by name (idempotent)."""
     present = set(list_vcl_snippets(logging_service_id, version, token))
     for name in scoring_snippet_names():
         if name not in present:
@@ -474,12 +551,11 @@ def _remove_scoring_snippets(logging_service_id: str, version: int, token: str) 
 
 def _assert_vcl_string_safe(value: str, *, field: str, allow_backslash: bool = False) -> str:
     """Raise ``ValueError`` if ``value`` can't be safely embedded in a VCL
-    double-quoted string literal; return it unchanged otherwise. See the module
-    note above — this is a defense-in-depth guard at the generation boundary, not
+    double-quoted string literal; return it unchanged otherwise. This is a defense-in-depth guard at the generation boundary, not
     the primary validation (that lives in the persisted-write + Fastly /validate
     path). ``allow_backslash`` for regex inputs that legitimately contain ``\\``.
 
-    Delegates to the unified :mod:`backend.utils.vcl_safety` char policy so the
+    Delegates to the unified :mod:`backend.core.vcl_generator` char policy so the
     forbidden-char rules can't drift from the other generators/validators.
     ``VclSafetyError`` subclasses ``ValueError`` so existing callers catching
     ``ValueError`` are unaffected."""
@@ -498,14 +574,10 @@ SCORING_DELIVER_NAME = "Session Scoring - Deliver"
 SCORING_MISS_NAME = "Session Scoring - Miss"
 SCORING_ENFORCE_NAME = "Session Scoring - Enforce"
 SCORING_SNIPPET_PRIORITY = 100
-DEFAULT_ASSET_EXT_REGEX = (
-    r"^[^?#;]*"
-    r"\.(aif|aiff|au|avi|bin|bmp|cab|carb|cct|cdf|class|css|dcr|doc|"
-    r"dtd|exe|flv|gcf|gff|gif|grv|hdml|hqx|ico|ini|jpeg|jpg|js|mov|"
-    r"mp3|mp4|nc|pct|pdf|png|ppc|pws|svg|swa|swf|txt|vbs|w32|wav|"
-    r"wbmp|wml|wmlc|wmls|wmlsc|xsd|zip|webp|woff|woff2|ttf|bz2|gz|"
-    r"tgz|tar|lzma|rar|war|bz|7z|ts|m3u8)($|\?|#)"
+_SCORING_DEFAULTS = json.loads(
+    (Path(__file__).resolve().parents[3] / "catalog_data" / "scoring_defaults.json").read_text(encoding="utf-8")
 )
+DEFAULT_ASSET_EXT_REGEX: str = _SCORING_DEFAULTS["default_asset_ext_regex"]
 
 
 def resolve_exclude_url_regex(operator_override: str | None) -> str:
@@ -516,9 +588,9 @@ def resolve_exclude_url_regex(operator_override: str | None) -> str:
     return cleaned or DEFAULT_ASSET_EXT_REGEX
 
 
-DEFAULT_ENFORCE_STATUS_CODE = 429
-_ENFORCE_STATUS_CODE_MIN = 400
-_ENFORCE_STATUS_CODE_MAX = 599
+DEFAULT_ENFORCE_STATUS_CODE: int = _SCORING_DEFAULTS["enforce_status_code"]["default"]
+_ENFORCE_STATUS_CODE_MIN: int = _SCORING_DEFAULTS["enforce_status_code"]["min"]
+_ENFORCE_STATUS_CODE_MAX: int = _SCORING_DEFAULTS["enforce_status_code"]["max"]
 
 
 def enforce_reason_phrase(status_code: int) -> str:
@@ -564,8 +636,8 @@ if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {{
   # prev_anchor to None (compute/scorer/src/main.rs), but a client-supplied
   # X-Edge-Prev-Anchor must never reach Compute regardless: a SEEN
   # high-probability anchor would otherwise raise the L2 transition prob and
-  # depress the sequence-anomaly score (the audit F009 evasion class, which
-  # the codebase already closed for the sibling X-Edge-Prev-Route header).
+  # depress the sequence-anomaly score (matching the guard on the sibling
+  # X-Edge-Prev-Route header).
   unset req.http.X-Edge-Prev-Anchor;
   # NGWAF skip-inspection bypass guard. Only WE may set
   # x-sigsci-skip-inspection-once (below, on the scoring sub-fetch) — strip any
@@ -638,6 +710,7 @@ if (req.restarts == 1) {{
 
 def pass_snippet(logging_service_id: str, request_secret: str) -> str:
     """vcl_pass snippet: when this is the scoring sub-fetch (backend ==     scorer), rewrite bereq.method to GET so the client request body stays     buffered at the edge for the restarts == 1 origin pass (paired with the     service's preflight body preservation pragmas), and inject the auth +     service-id headers on bereq for the upcoming sub-fetch. Also unset     bereq.http.x-edge-score so any attacker-supplied inbound x-edge-score     doesn't get echoed into the scorer's view of the request."""
+    _assert_vcl_string_safe(logging_service_id, field="logging_service_id")
     _assert_vcl_string_safe(request_secret, field="request_secret")  # EC-07
     return f"""# Session Scoring: inject auth + service-id on the scorer sub-fetch.
 # vcl_pass is the right subroutine for bereq mutations when recv used
@@ -651,10 +724,23 @@ if (req.backend == {SCORING_BACKEND_VCL_NAME}) {{
   # Shared-secret header — the scorer compares this to the
   # request_secret ConfigStore entry and 401s on mismatch. Embedded
   # literally in VCL which is compiled and never sent to clients.
-  set bereq.http.X-Edge-Scorer-Auth = "{request_secret}";
+    set bereq.http.X-Edge-Scorer-Auth = "{request_secret}";
   # X-Edge-Scoring-Pass is an internal marker; the scorer doesn't need
   # to see it and we don't want it polluting any downstream telemetry.
   unset bereq.http.X-Edge-Scoring-Pass;
+  # Forward only allowlisted scorer state cookies; never leak customer cookies.
+  declare local var.scorer_state_cookie STRING;
+  declare local var.scorer_ess_cookie STRING;
+  set var.scorer_state_cookie = subfield(req.http.Cookie, "X-Session-State", ";");
+  set var.scorer_ess_cookie = subfield(req.http.Cookie, "_ess", ";");
+  unset bereq.http.Cookie;
+  if (var.scorer_state_cookie != "" && var.scorer_ess_cookie != "") {{
+    set bereq.http.Cookie = "X-Session-State=" + var.scorer_state_cookie + "; _ess=" + var.scorer_ess_cookie;
+  }} else if (var.scorer_state_cookie != "") {{
+    set bereq.http.Cookie = "X-Session-State=" + var.scorer_state_cookie;
+  }} else if (var.scorer_ess_cookie != "") {{
+    set bereq.http.Cookie = "_ess=" + var.scorer_ess_cookie;
+  }}
 }}
 # Strip any inbound x-edge-score header an attacker may have set; the
 # real one is built by us in vcl_deliver after the scorer responds.

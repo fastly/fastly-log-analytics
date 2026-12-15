@@ -15,6 +15,7 @@ from pydantic import (
     Field,
     PlainSerializer,
     model_serializer,
+    model_validator,
 )
 
 
@@ -109,6 +110,9 @@ class SchemaColumn(WireSafeModel):
     column: str | None = None
     name: str = ""
     type: str
+    nullable: bool | None = None
+    aliases: list[str] = Field(default_factory=list)
+    edition: str | None = None
     min: str | None = None
     max: str | None = None
     approx_unique: int | None = None
@@ -156,8 +160,6 @@ class ErrorEnvelope(BaseModel):
     detail: ErrorDetail
 
 
-# ── Default responses= mapping ────────────────────────────────────────────────
-#
 # Apply to every router via ``APIRouter(responses=DEFAULT_ERROR_RESPONSES)``
 # so the OpenAPI schema documents every error code the router tree actually
 # raises. Per-endpoint ``responses=`` keyword arguments still override these
@@ -174,9 +176,6 @@ DEFAULT_ERROR_RESPONSES: dict[int | str, dict] = {
     502: {"model": ErrorEnvelope, "description": "Upstream error"},
     503: {"model": ErrorEnvelope, "description": "Service unavailable"},
 }
-
-
-# ── Annotated clamping types (replaces repeated @field_validator boilerplate) ──
 
 
 def _clamp_to(hi: int):
@@ -224,9 +223,6 @@ def _valid_sort_dir(v: str) -> str:
 SortDir = Annotated[str, AfterValidator(_valid_sort_dir)]
 
 
-# ── Filter models ─────────────────────────────────────────────────────────────
-
-
 class FilterSpec(BaseModel):
     """Multi-value filter for a single column.
 
@@ -234,16 +230,29 @@ class FilterSpec(BaseModel):
         {"country": {"mode": "include", "values": ["US", "CA"]}}
     """
 
-    mode: Literal["include", "exclude"] = "include"
+    mode: Literal["include", "exclude", "~", "!~", ">", "<", ">=", "<="] = "include"
     values: list[Any] = []
 
 
-# The frontend sends filters as {column_name: {mode, values}} — a plain dict.
+# The frontend sends filters as {column_name: FilterSpec | list[FilterSpec]} — a plain dict.
 # We use a type alias so routers can annotate request bodies cleanly.
-FiltersDict = dict[str, FilterSpec]
+FiltersDict = dict[str, FilterSpec | list[FilterSpec]]
 
 
-# ── Shared request fragments ──────────────────────────────────────────────────
+def resolve_legacy_range_shorthand(data: dict[str, Any]) -> dict[str, Any]:
+    if data.get("start_time") is not None or data.get("end_time") is not None:
+        return data
+    raw_range = data.get("range_token") or data.get("range")
+    if not isinstance(raw_range, str):
+        return data
+    from backend.utils.time_window import resolve_window
+
+    resolved = resolve_window(raw_range, data.get("anchor") if isinstance(data.get("anchor"), str) else None)
+    if resolved is None:
+        return data
+    out = dict(data)
+    out["start_time"], out["end_time"] = resolved
+    return out
 
 
 class DateRangeMixin(BaseModel):
@@ -252,11 +261,52 @@ class DateRangeMixin(BaseModel):
     start_time: str | None = None
     end_time: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_legacy_range_shorthand(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "range_token" in cls.model_fields:
+            return data
+        return resolve_legacy_range_shorthand(data)
+
 
 class FilteredRequest(DateRangeMixin):
     """Base for POST bodies that carry both a date range and column filters."""
 
     filters: FiltersDict = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_list_filters(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_filters = data.get("filters")
+        if not isinstance(raw_filters, dict) or not raw_filters:
+            return data
+        default_mode = raw_filters.get("filter_mode") or data.get("filter_mode") or "include"
+        if default_mode not in ("include", "exclude"):
+            default_mode = "include"
+
+        def _is_bare_value_list(val: Any) -> bool:
+            if not isinstance(val, (list, tuple)):
+                return False
+            return not (val and all(isinstance(item, (dict, FilterSpec)) for item in val))
+
+        needs_normalization = "filter_mode" in raw_filters or any(
+            _is_bare_value_list(v) for k, v in raw_filters.items() if k != "filter_mode"
+        )
+        if not needs_normalization:
+            return data
+        normalized: dict[str, Any] = {}
+        for k, v in raw_filters.items():
+            if k == "filter_mode":
+                continue
+            if _is_bare_value_list(v):
+                normalized[k] = {"mode": default_mode, "values": list(v)}
+            else:
+                normalized[k] = v
+        out = dict(data)
+        out["filters"] = normalized
+        return out
 
 
 class RangeKeyedRequest(FilteredRequest):
@@ -275,6 +325,15 @@ class RangeKeyedRequest(FilteredRequest):
     range_token: str | None = None
     anchor: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_range_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("range_token") is None and isinstance(data.get("range"), str):
+            out = dict(data)
+            out["range_token"] = out["range"]
+            return out
+        return data
+
 
 class LimitedRequest(FilteredRequest):
     """``FilteredRequest`` plus a row ``limit`` (clamped to 100, default 30)."""
@@ -292,9 +351,6 @@ class PaginationMixin(BaseModel):
 
     page: Page = 1
     sort_dir: SortDir = "desc"
-
-
-# ── Common response fragments ─────────────────────────────────────────────────
 
 
 class DebugQuery(BaseModel):
@@ -336,9 +392,9 @@ class LogExtentsMixin(BaseModel):
     """Mixin for responses that expose the per-service log time-extents.
 
     ``earliest_log_at`` / ``latest_log_at`` appear together on four
-    response models (admin status + dashboard variants) — the audit
-    flagged them as a one-shape pair worth co-locating so a new field
-    on this pair (e.g. ``coverage_pct``) lands in one place.
+    response models (admin status + dashboard variants) — co-located
+    as a single shared pair so a new field on this pair (e.g.
+    ``coverage_pct``) lands in one place.
     """
 
     earliest_log_at: str | None = None
@@ -356,21 +412,7 @@ class OkResponse(BaseModel):
     ok: bool = True
 
 
-# 038: telemetry payloads (raw SQL + outbound API URL/timing) are useful
-# during development and incident response but they're an information-leak
-# surface in normal operation — every analyst dashboard fetch echoes the
-# server's internal SQL and the FOS object keys it touched. Gate inclusion
-# on a process-level ``DEBUG_RESPONSES`` env var so production
-# deployments default to "telemetry excluded from API responses" and an
-# operator who needs the debug panel during triage can flip the flag and
-# restart the process. The frontend DebugPanel reads ``_debug_queries`` /
-# ``_debug_calls`` via optional-chain access so a missing field renders
-# as an empty panel rather than throwing.
-#
-# Implementation uses ``model_serializer`` (not ``Field(exclude=...)``)
-# so the OpenAPI schema continues to describe the fields — keeps the
-# committed snapshot stable regardless of which mode the deployment
-# is running in, and avoids per-deployment frontend type drift.
+# ADR-028: Gate _debug_* fields via model_serializer on DEBUG_RESPONSES so analyst responses omit SQL/FOS telemetry without OpenAPI drift
 def _debug_responses_enabled() -> bool:
     return _os.getenv("DEBUG_RESPONSES", "").lower() in ("1", "true", "yes")
 
@@ -419,8 +461,6 @@ class BaseResponse(BaseModel):
 
     debug_queries: list[DebugQuery] = Field(default_factory=list, serialization_alias="_debug_queries")
     debug_calls: list[DebugCall] = Field(default_factory=list, serialization_alias="_debug_calls")
-    # SQLite statements executed while serving THIS request (page-scoped
-    # Postgres/metadata SQL statements captured for this request.
     debug_sqlite: list[dict] = Field(default_factory=list, serialization_alias="_debug_sqlite")
     debug_postgres: list[dict] = Field(default_factory=list, serialization_alias="_debug_postgres")
     is_cached: bool = Field(default=False, serialization_alias="_is_cached")

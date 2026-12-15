@@ -1,7 +1,6 @@
 <clickhouse>
     <!-- Disable memory profiler trace log to prevent hundreds of millions of allocation traces -->
     <trace_log remove="1"/>
-    <!-- Disable query pipeline profiler -->
     <processors_profile_log remove="1"/>
 
     <!-- Retain system logs for only 1 day to prevent unbounded disk and memory growth -->
@@ -39,8 +38,8 @@
     <merge_tree>
         <!-- Merge sizing for the 8G container, doubled from the prior 6G
              tuning now that there's real headroom. -->
-        <max_bytes_to_merge_at_max_space_in_pool>134217728</max_bytes_to_merge_at_max_space_in_pool> <!-- 128 MB -->
-        <max_bytes_to_merge_at_min_space_in_pool>16777216</max_bytes_to_merge_at_min_space_in_pool> <!-- 16 MB -->
+        <max_bytes_to_merge_at_max_space_in_pool>134217728</max_bytes_to_merge_at_max_space_in_pool>
+        <max_bytes_to_merge_at_min_space_in_pool>16777216</max_bytes_to_merge_at_min_space_in_pool>
         <!-- Reduce merge block size to lower peak memory per merge thread (default is 8192). -->
         <merge_max_block_size>1024</merge_max_block_size>
         <!-- Vertical merge algorithm (processes columns independently for wide tables) is

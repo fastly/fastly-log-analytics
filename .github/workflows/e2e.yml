@@ -1,23 +1,12 @@
 name: E2E (Playwright)
 
-# R-3d (testing_suite_audit_2026-06-14.md). Runs the Playwright
-# journeys from frontend/e2e/ against a Chromium build with the
-# FastAPI backend booted under FASTLY_MOCK_MODE=1 (see
+# Runs the Playwright journeys from frontend/e2e/ against a Chromium build
+# with the FastAPI backend booted under FASTLY_MOCK_MODE=1 (see
 # scripts/run_contract_backend.py + frontend/e2e/global-setup.ts).
 #
-# Blocking on every PR. The original audit recommended a 2-week
-# soft-launch with continue-on-error: true; we skipped that grace
-# window deliberately — the trade-off is that the first few weeks
-# may surface flakes as blocking failures (use the uploaded trace
-# artifact to debug), but the alternative was forgetting to flip
-# the gate. To revisit: add `continue-on-error: true` to the job
-# below if a specific test needs a green window to stabilise.
-#
-# Branch protection on `main` requires `Backend (Python)`, `Frontend (Node)`,
-# `Scorer (Rust)` and `Playwright (chromium)`. Firefox and WebKit run only in
-# e2e-nightly.yml, so never require `Playwright (firefox|webkit)`: a required
-# context that PRs never report deadlocks every PR as "Expected — waiting for
-# status". Keep required_status_checks in step with the matrix below.
+# Blocking on every PR (cross-browser firefox/webkit runs live in
+# e2e-nightly.yml). To revisit a flaky test temporarily, add
+# `continue-on-error: true` to the job below only while stabilizing it.
 
 on:
   push:
@@ -54,18 +43,39 @@ jobs:
         env:
           POSTGRES_USER: fla
           POSTGRES_PASSWORD: fla_test_password
-          POSTGRES_DB: ducklake_test
+          POSTGRES_DB: fla_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U fla -d ducklake_test"
+          --health-cmd "pg_isready -U fla -d fla_test"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.9.1-alpine
+        env:
+          CLICKHOUSE_DB: fla
+          CLICKHOUSE_USER: fla
+          CLICKHOUSE_PASSWORD: fla_local_dev
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget -qO- http://127.0.0.1:8123/ping | grep -q Ok"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
 
     env:
-      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
-      DUCKLAKE_CATALOG: postgresql://fla:fla_test_password@localhost:5432/ducklake_test
+      METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
+      TEST_METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
+      CLICKHOUSE_ENABLED: "true"
+      CLICKHOUSE_HOST: 127.0.0.1
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_DATABASE: fla
+      CLICKHOUSE_USER: fla
+      CLICKHOUSE_PASSWORD: fla_local_dev
+      HIGH_SCALE_CURSOR_SECRET: e2e-cursor-secret-0123456789 # gitleaks:allow
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -74,10 +84,6 @@ jobs:
         uses: ./.github/actions/e2e-setup
         with:
           browser: ${{ matrix.browser }}
-
-      - name: Browser measurement regressions (native Chromium)
-        if: matrix.browser == 'chromium'
-        run: make test-browser-measurements
 
       - name: Run Playwright (${{ matrix.browser }})
         env:

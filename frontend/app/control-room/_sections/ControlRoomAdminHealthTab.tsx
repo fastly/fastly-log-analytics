@@ -5,6 +5,7 @@ import { ArrowRight } from 'lucide-react'
 import Link from 'next/link'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
 import { buildServiceHref, CHART_COLORS } from '@/lib/utils'
 import {
@@ -74,10 +75,15 @@ export function AdminHealthTab({
         dimmed={rtDown}
         prefix={
           <Card>
-            <CardHeader className="pb-0">
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-0">
               <CardTitle className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 RT Stream
               </CardTitle>
+              <CardHelpButton title="About RT Stream" ariaLabel="About RT Stream">
+                <p className="text-sm text-muted-foreground">
+                  Shows real-time SSE connection state to Fastly Real-Time Analytics (rt.fastly.com). Degraded means ticks are stalled or upstream RT API calls are failing.
+                </p>
+              </CardHelpButton>
             </CardHeader>
             <CardContent>
               <div className={`text-3xl font-bold tabular-nums ${!connected ? 'opacity-50' : ''}`}>
@@ -87,11 +93,16 @@ export function AdminHealthTab({
           </Card>
         }
         cards={[
-          { title: 'Active PoPs', rateFn: (d) => d.pop_count ?? 0 },
+          {
+            title: 'Active PoPs',
+            rateFn: (d) => d.pop_count,
+            helpText: 'Count of Fastly Edge POPs currently reporting real-time telemetry ticks.',
+          },
           {
             title: 'Degraded PoPs',
-            rateFn: (d) => d.degraded_pops?.length ?? 0,
+            rateFn: (d) => d.degraded_pops?.length,
             thresholds: { warn: 1, critical: 3, direction: 'above' },
+            helpText: 'Fastly Edge POPs exceeding elevated real-time error-rate thresholds.',
           },
         ]}
       />
@@ -107,7 +118,7 @@ export function AdminHealthTab({
             decimals: 1,
             suffix: ' ms',
             thresholds: { warn: 50, critical: 200, direction: 'above' },
-            rateFn: (d) => d.compute_exec_time_ms ?? 0,
+            rateFn: (d) => d.compute_exec_time_ms,
             helpText:
               'Compute@Edge Wasm execution time (CPU-only, excludes I/O waits). The scorer is cold on every request — watch for execution time creep after code changes.',
           },
@@ -116,34 +127,34 @@ export function AdminHealthTab({
             decimals: 1,
             suffix: ' ms',
             thresholds: { warn: 100, critical: 500, direction: 'above' },
-            rateFn: (d) => d.compute_req_time_ms ?? 0,
+            rateFn: (d) => d.compute_req_time_ms,
             helpText:
               'Total Compute@Edge request time including I/O (backend fetches, KV lookups). The gap between this and execution time is I/O wait.',
           },
           {
             title: 'RAM Used',
-            value: Number(((data?.compute_ram_used ?? 0) / 1_048_576).toFixed(1)),
+            value: data?.compute_ram_used != null ? Number((data.compute_ram_used / 1_048_576).toFixed(1)) : null,
             suffix: ' MB',
             helpText:
               'Peak memory usage of the Compute@Edge scorer per request. The Wasm runtime allocates a fresh heap per request — if this climbs toward the limit, the scorer may start hitting Resource Exceeded errors.',
           },
           {
             title: 'Backend Errors',
-            value: data?.compute_bereq_errors ?? 0,
+            value: data?.compute_bereq_errors ?? null,
             thresholds: { warn: 1, critical: 10, direction: 'above' },
             helpText:
               'Failed backend requests from the Compute scorer (e.g., origin unreachable). The scorer fails open on these — sessions are passed without scoring.',
           },
           {
             title: 'Guest Errors',
-            value: data?.compute_guest_errors ?? 0,
+            value: data?.compute_guest_errors ?? null,
             thresholds: { warn: 1, critical: 5, direction: 'above' },
             helpText:
               'Wasm runtime errors in the scorer (panics, traps, invalid memory access). Any non-zero value warrants investigation — it means the scorer code is hitting an unhandled edge case.',
           },
           {
             title: 'Resource Exceeded',
-            value: data?.compute_resource_exceeded ?? 0,
+            value: data?.compute_resource_exceeded ?? null,
             thresholds: { warn: 1, critical: 5, direction: 'above' },
             helpText:
               'Requests where the scorer exceeded its CPU or memory allocation. The scorer is cold on every request — if this grows, the scorer binary may need optimization or wasm-opt tuning.',
@@ -182,14 +193,14 @@ export function AdminHealthTab({
           {
             title: 'Restarts',
             suffix: '/s',
-            rateFn: (d) => d.restarts ?? 0,
+            rateFn: (d) => d.restarts,
             thresholds: { warn: 1, critical: 10, direction: 'above' },
             helpText:
               'VCL restart count per second. Restarts re-enter vcl_recv with modified state — used for routing fallbacks but expensive. High rates indicate a misconfigured restart loop.',
           },
           ...vclSubs.map((v) => ({
             title: `vcl_${v.sub}`,
-            value: Number((v.timeMs ?? 0).toFixed(1)),
+            value: v.timeMs != null ? Number(v.timeMs.toFixed(1)) : null,
             suffix: ' ms',
             helpText: v.helpText,
           })),
@@ -218,7 +229,7 @@ export function AdminHealthTab({
         />
       </div>
       <div className="flex justify-end">
-        <Link href={buildServiceHref('/admin/trends', activeServiceId)} prefetch={false}>
+        <Link href={buildServiceHref('/admin', activeServiceId)} prefetch={false}>
           <Button variant="outline" size="sm">
             View admin dashboard
             <ArrowRight className="ml-1.5 h-3.5 w-3.5" />

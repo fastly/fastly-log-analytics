@@ -12,6 +12,9 @@ import { Button } from '@/components/ui/button'
 import { HelpDialog } from '@/components/ui/confirm-dialog'
 import type { ImpossibleDistanceData } from '@/components/Insights'
 import type { SecurityData } from './BotsSection'
+import { approxMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
+import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
+import type { components } from '@/types/api.generated'
 import {
   ProxyExportCenterCard,
   ProxyWatchdogStatCards,
@@ -165,6 +168,9 @@ export interface ProxyWatchdogSectionProps {
   startTime?: string | null
   endTime?: string | null
   activeServiceId?: string | null
+  filterPayload?: components['schemas']['SecurityAggregatesRequest']['filters']
+  /** Cloud's summary block when it answered the watchdog from summaries. */
+  rollup?: NetworkRollupMeta
 }
 
 export function ProxyWatchdogSection({
@@ -174,6 +180,8 @@ export function ProxyWatchdogSection({
   startTime,
   endTime,
   activeServiceId,
+  filterPayload,
+  rollup,
 }: ProxyWatchdogSectionProps) {
   const [threshold, setThreshold] = useState<'High' | 'Medium' | 'Low'>('High')
   const [format, setFormat] = useState<'fastly-acl' | 'plain'>('fastly-acl')
@@ -198,6 +206,9 @@ export function ProxyWatchdogSection({
         threshold,
         format,
       })
+      if (hasFilterValues(filterPayload) && filterPayload) {
+        params.set('filters', JSON.stringify(filterPayload))
+      }
       const response = await adminFetch(`/api/security/proxies/export?${params.toString()}`, {
         headers: activeServiceId ? { 'x-fastly-service-id': activeServiceId } : {},
       })
@@ -249,15 +260,20 @@ export function ProxyWatchdogSection({
     )
   }
 
-  const activeProxiesCount = data?.active_proxies_count ?? 0
-  const tunnelRequestsCount = data?.tunnel_requests_count ?? 0
-  const distanceMismatchesCount = data?.distance_mismatches_count ?? 0
+  const activeProxiesCount = data?.active_proxies_count ?? null
+  const tunnelRequestsCount = data?.tunnel_requests_count ?? null
+  const distanceMismatchesCount = data?.distance_mismatches_count ?? null
   const trafficQuality = data?.traffic_quality ?? []
   const suspiciousIsps = data?.suspicious_isps ?? []
   const activeClients = data?.active_clients ?? []
 
   return (
     <div className="space-y-6">
+      {approxMark(rollup, 'proxies') && (
+        <p className="text-xs text-muted-foreground">
+          ≈ Estimated from a sample of the connections the summaries keep.
+        </p>
+      )}
       <ProxyWatchdogStatCards
         isLoading={isLoading}
         activeProxiesCount={activeProxiesCount}

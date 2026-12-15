@@ -2,11 +2,12 @@
 
 import React, { useEffect, useRef, useState } from 'react'
 import * as maplibregl from 'maplibre-gl'
+import 'maplibre-gl/dist/maplibre-gl.css'
 import { useTheme } from 'next-themes'
 import { createPortal } from 'react-dom'
 import { Shield, Maximize2 } from 'lucide-react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
-import type { ShieldingRowInput } from '@/app/network/page'
+import type { ShieldingRowInput } from '@/app/network/_sections/shieldingConfig'
 import { CHART_COLORS, formatCountMaybe } from '@/lib/utils'
 import {
   rafThrottle,
@@ -46,8 +47,6 @@ export interface ShieldingMapProps {
   fillHeight?: boolean
 }
 
-// ── Component ─────────────────────────────────────────────────────────────────
-
 export function ShieldingMap({
   rows,
   isLoading,
@@ -62,7 +61,6 @@ export function ShieldingMap({
   const isDarkRef = useRef(false)
   const [mapReady, setMapReady] = useState(false)
   const [tooltip, setTooltip] = useState<ShieldingTooltipInfo | null>(null)
-  // Fullscreen "expand" dialog — a bigger interactive globe of the same arcs.
   const [isExpanded, setIsExpanded] = useState(false)
   // WebGL-unavailable fallback (headless / locked-down browser).
   const [mapError, setMapError] = useState(false)
@@ -74,15 +72,18 @@ export function ShieldingMap({
     isDarkRef.current = isDark
   }, [isDark])
 
-  // Sync country fill color when theme changes
   useEffect(() => {
     if (!map.current || !mapReady) return
     updateCountryBaseLayerTheme(map.current, isDark)
   }, [isDark, mapReady])
 
-  // Initialize map once
+  const arcFeatures = React.useMemo(() => buildArcFeatures(rows), [rows])
+  const arcCount = arcFeatures.features.length
+  const emptyState = ShieldingEmptyState({ errored, edgeOnly, isLoading, rows, arcCount })
+  const shouldMountMap = !emptyState && !mapError
+
   useEffect(() => {
-    if (!mapContainer.current) return
+    if (!shouldMountMap || !mapContainer.current) return
 
     if (!map.current) {
       try {
@@ -114,7 +115,6 @@ export function ShieldingMap({
             extraPaint: { 'fill-opacity': 0.8 },
           })
 
-          // Arc glow (thicker, transparent)
           map.current.addLayer({
             id: 'arc-glow',
             type: 'line',
@@ -126,7 +126,6 @@ export function ShieldingMap({
             },
           })
 
-          // Arc line
           map.current.addLayer({
             id: 'arc-lines',
             type: 'line',
@@ -154,7 +153,6 @@ export function ShieldingMap({
             },
           })
 
-          // POP dots — edge (blue)
           map.current.addLayer({
             id: 'dots-edge',
             type: 'circle',
@@ -168,7 +166,6 @@ export function ShieldingMap({
             },
           })
 
-          // POP dots — shield (purple)
           map.current.addLayer({
             id: 'dots-shield',
             type: 'circle',
@@ -182,7 +179,6 @@ export function ShieldingMap({
             },
           })
 
-          // Arc hover
           map.current.on('mouseenter', 'arc-lines', (e) => {
             if (!e.features?.length || !map.current) return
             map.current.getCanvas().style.cursor = 'pointer'
@@ -219,9 +215,8 @@ export function ShieldingMap({
       map.current = null
       setMapReady(false)
     }
-  }, [fillHeight])
+  }, [fillHeight, shouldMountMap])
 
-  // Update sources when rows change or map becomes ready
   useEffect(() => {
     if (!map.current || !mapReady) return
 
@@ -234,7 +229,6 @@ export function ShieldingMap({
       arcSrc.setData(buildArcFeatures(rows))
       dotSrc.setData(buildDotFeatures(rows))
 
-      // Center map on shield POPs if available
       const shieldLons: number[] = []
       const shieldLats: number[] = []
       for (const row of rows) {
@@ -313,10 +307,6 @@ export function ShieldingMap({
   }, [sortedRows])
   const a11yRows = React.useMemo(() => sortedRows.slice(0, 50), [sortedRows])
 
-  const arcFeatures = React.useMemo(() => buildArcFeatures(rows), [rows])
-  const arcCount = arcFeatures.features.length
-
-  const emptyState = ShieldingEmptyState({ errored, edgeOnly, isLoading, rows, arcCount })
   if (emptyState) return emptyState
 
   return (

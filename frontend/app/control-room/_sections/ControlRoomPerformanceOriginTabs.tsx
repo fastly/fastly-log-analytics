@@ -25,7 +25,7 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
             title: 'Cache Hit Ratio',
             decimals: 1,
             suffix: '%',
-            rateFn: (d) => d.cache_hit_ratio * 100,
+            rateFn: (d) => (d.cache_hit_ratio != null ? d.cache_hit_ratio * 100 : null),
             thresholds: { warn: 90, critical: 50, direction: 'below' },
             helpText:
               'Percentage of requests served from edge cache. Below 90% warns, below 50% is critical. Drops may indicate cache-busting query strings, low TTLs, or new uncacheable content.',
@@ -33,7 +33,7 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
           {
             title: 'Origin Requests/s',
             suffix: ' req/s',
-            rateFn: (d) => d.origin_requests_per_second ?? 0,
+            rateFn: (d) => d.origin_requests_per_second,
             helpText:
               "Requests that reached your origin server per second. Lower is better — it means more traffic is being served from Fastly's edge cache.",
           },
@@ -42,14 +42,14 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
             decimals: 1,
             suffix: '%',
             thresholds: { warn: 80, critical: 50, direction: 'below' },
-            rateFn: (d) => (d.origin_offload ?? 0) * 100,
+            rateFn: (d) => (d.origin_offload != null ? d.origin_offload * 100 : null),
             helpText:
               'Percentage of total bandwidth served from cache vs. origin. Higher means less origin load and lower egress costs.',
           },
           {
             title: 'Pass-through',
             suffix: ' req',
-            rateFn: (d) => d.pass_requests ?? 0,
+            rateFn: (d) => d.pass_requests,
             helpText:
               'Requests that bypassed cache entirely — either uncacheable content types or explicit VCL pass rules. Every pass request hits your origin.',
           },
@@ -63,28 +63,28 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
           {
             title: 'Collapse Usable',
             suffix: ' req',
-            rateFn: (d) => d.request_collapse_usable ?? 0,
+            rateFn: (d) => d.request_collapse_usable,
             helpText:
               'Requests eligible for request collapsing — multiple identical requests are collapsed into a single origin fetch. Higher counts mean more origin load reduction.',
           },
           {
             title: 'Collapse Unusable',
             suffix: ' req',
-            rateFn: (d) => d.request_collapse_unusable ?? 0,
+            rateFn: (d) => d.request_collapse_unusable,
             helpText:
               'Requests that could not be collapsed (e.g., different Vary headers, POST requests). High unusable counts may indicate opportunities to improve cache key design.',
           },
           {
             title: 'Segment Origin Fetches',
             suffix: ' req',
-            rateFn: (d) => d.segblock_origin_fetches ?? 0,
+            rateFn: (d) => d.segblock_origin_fetches,
             helpText:
               'Segment block fetches to origin for large objects. Fastly breaks large files into segments cached independently, enabling range requests and parallel fetching.',
           },
           {
             title: 'Segment Shield Fetches',
             suffix: ' req',
-            rateFn: (d) => d.segblock_shield_fetches ?? 0,
+            rateFn: (d) => d.segblock_shield_fetches,
             helpText:
               'Segment block fetches handled at the shield PoP. When these are high relative to origin fetches, segmented caching is working well.',
           },
@@ -94,11 +94,13 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
         <RealtimeChart
           title="Cache Hit Ratio"
           yAxisSuffix="%"
-          traces={seriesTraces(series, [['Hit Ratio %', '#22c55e', (d) => d.cache_hit_ratio * 100]])}
+          helpText="Percentage of cacheable edge responses served directly from Fastly cache over time. Drops immediately highlight purge events, cache key fragmentation, or origin bypass rules."
+          traces={seriesTraces(series, [['Hit Ratio %', '#22c55e', (d) => (d.cache_hit_ratio ?? 0) * 100]])}
         />
         <RealtimeChart
           title="Origin Latency Breakdown"
           yAxisSuffix=" req/s"
+          helpText="Compares live origin request rate against uncacheable PASS traffic so you can see whether origin pressure comes from dynamic passes or cache misses."
           traces={seriesTraces(series, [
             ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
             ['Pass', '#f97316', (d) => d.pass_requests ?? 0],
@@ -183,7 +185,7 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
           {
             title: 'Origin Requests/s',
             suffix: ' req/s',
-            rateFn: (d) => d.origin_requests_per_second ?? 0,
+            rateFn: (d) => d.origin_requests_per_second,
             helpText:
               'Requests per second reaching your origin server. Lower is better — cache and shield should absorb most traffic before it gets here.',
           },
@@ -191,14 +193,14 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
             title: 'Origin Bandwidth',
             decimals: 2,
             suffix: ' Mbps',
-            rateFn: (d) => d.origin_bandwidth_mbps ?? 0,
+            rateFn: (d) => d.origin_bandwidth_mbps,
             helpText:
               'Bandwidth transferred from your origin server to Fastly. This is your origin egress — lower means better cache offload.',
           },
           {
             title: 'Shield Requests',
             suffix: ' req',
-            rateFn: (d) => d.shield_requests ?? 0,
+            rateFn: (d) => d.shield_requests,
             helpText:
               'Requests routed through the shield PoP — a mid-tier cache between edge PoPs and your origin. The shield absorbs duplicate misses from multiple edge PoPs.',
           },
@@ -206,28 +208,28 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
             title: 'Shield Hit Ratio',
             decimals: 1,
             suffix: '%',
-            rateFn: (d) => (d.shield_hit_ratio ?? 0) * 100,
+            rateFn: (d) => (d.shield_hit_ratio != null ? d.shield_hit_ratio * 100 : null),
             helpText:
               'Percentage of shield requests served from the shield cache. Higher means fewer requests reach your origin.',
           },
           {
             title: 'Origin Fetches',
             suffix: ' req',
-            rateFn: (d) => d.origin_fetches ?? 0,
+            rateFn: (d) => d.origin_fetches,
             helpText:
               'Total fetch requests sent from Fastly to your origin. Includes full fetches, revalidations, and cache-eligible fetches. This is the broadest measure of origin load.',
           },
           {
             title: 'Revalidations',
             suffix: ' req',
-            rateFn: (d) => d.origin_revalidations ?? 0,
+            rateFn: (d) => d.origin_revalidations,
             helpText:
               'Conditional requests (If-Modified-Since/If-None-Match) sent to your origin. When the origin returns 304 Not Modified, Fastly reuses the cached copy — cheaper than a full fetch.',
           },
           {
             title: 'Cache Fetches',
             suffix: ' req',
-            rateFn: (d) => d.origin_cache_fetches ?? 0,
+            rateFn: (d) => d.origin_cache_fetches,
             helpText:
               'Origin fetches that returned a cacheable response (the response will be stored and served to future requests). A low ratio of cache fetches to total fetches may indicate your origin is sending too many no-cache/private headers.',
           },
@@ -238,6 +240,7 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         dualYAxis
         yAxisSuffix=" req/s"
         y2AxisSuffix="%"
+        helpText="Plots live requests sent forward to origin (left axis) against Shield POP hit percentage (right axis). Healthy origin shielding keeps Origin req/s flat during global cache misses."
         traces={seriesTraces(series, [
           ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
           ['Shield Hit %', '#22c55e', (d) => (d.shield_hit_ratio ?? 0) * 100, 'y2'],
@@ -262,19 +265,19 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         cards={[
           {
             title: 'Shield Hits',
-            rateFn: (d) => d.shield_hit_requests ?? 0,
+            rateFn: (d) => d.shield_hit_requests,
             helpText:
               "Requests served from the shield PoP's cache, preventing duplicate origin fetches from multiple edge PoPs.",
           },
           {
             title: 'Shield Misses',
-            rateFn: (d) => d.shield_miss_requests ?? 0,
+            rateFn: (d) => d.shield_miss_requests,
             helpText:
               'Requests that missed the shield cache and were forwarded to your origin. Every shield miss becomes an origin fetch.',
           },
           {
             title: 'Shield Revalidations',
-            rateFn: (d) => d.shield_revalidations ?? 0,
+            rateFn: (d) => d.shield_revalidations,
             helpText:
               'Conditional requests at the shield tier — the shield checks with origin whether stale content is still valid. A 304 response avoids transferring the full object.',
           },
@@ -282,7 +285,7 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
             title: 'Shield Fetch Bytes',
             decimals: 2,
             suffix: ' MB',
-            rateFn: (d) => (d.shield_fetch_body_bytes ?? 0) / 1_000_000,
+            rateFn: (d) => (d.shield_fetch_body_bytes != null ? d.shield_fetch_body_bytes / 1_000_000 : null),
             helpText:
               'Total bytes fetched through the shield tier from origin. This represents the bandwidth your origin actually serves — compare against total edge bandwidth to measure offload efficiency.',
           },

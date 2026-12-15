@@ -1,8 +1,7 @@
 .env
-.env.deploy.local
+.env.*
+!.env.example
 setup-state.json
-*.duckdb
-*.duckdb.wal
 /configs/*
 # Keep the configs/ directory present on a fresh clone so "drop a JSON
 # config here" works without a manual mkdir; the dir's real contents stay
@@ -14,6 +13,7 @@ setup-state.json
 __pycache__/
 *.pyc
 .venv/
+/build/
 dist/
 *.egg-info/
 .DS_Store
@@ -21,17 +21,6 @@ dist/
 *.cron.lock
 /cache/*
 !/cache/.gitkeep
-.claude/
-.agents/
-.trail/
-gemini.md
-SYSTEM.md
-DEPLOYMENT.md
-local-docs/*
-pending-docs/*
-.superpowers/
-docs/superpowers/
-docs/plans/
 node_modules/
 .coverage
 .coverage.*
@@ -48,14 +37,17 @@ node_modules/
 .osv.json
 .osv-scanner.toml
 
-/.antigravitycli
-
-# Local Swival tool state (REPL history, per-session audit dirs). Per-user.
-.swival/
-/audit-findings/
-
 # ChatGPT
 .codex/
+
+# Local agent, editor and planning state
+.claude/
+.agents/
+.trail/
+.cursor/
+.idea/
+.gemini/
+local-docs/
 
 # Ad-hoc debug screenshots dropped at the repo root by browser-driven
 # verification sessions. Intentional docs/assets/*.png are tracked; these
@@ -75,7 +67,7 @@ tests/fixtures/scoring/
 tests/perf/latest.json
 
 # Trained matrix.json carries real customer route names. Regenerable via
-# POST /api/session-scoring/retrain (backend.scoring.build_matrix).
+# POST /api/services/{service_id}/scoring/retrain (backend.scoring.build_matrix).
 compute/scorer/matrix.json
 
 # Per-tenant matrices pulled from FOS on every backend startup
@@ -85,17 +77,20 @@ compute/scorer/matrix.json
 compute/scorer/matrix_*.json
 
 # Rust build artifacts.
+compute/target/
 compute/scorer/target/
 compute/scorer/bin/
 compute/scorer/pkg/
+compute/cloud/target/
+compute/cloud/bin/
+compute/cloud/pkg/
+target/release-cache/
+/target/
+frontend/public/duckdb/
+frontend/out/
+/.worktrees/
 
-# Per-deployment secrets: AES cookie keys, deploy-time IDs the service files
-# might reference. NEVER commit.
-.scoring/
 .aider*
-
-# Local operator script snapshots (never committed).
-/scripts/restart.sh.deployed
 
 # Local profiling and performance-audit working directories.
 /scratch/
@@ -123,24 +118,12 @@ frontend/tsconfig.tsbuildinfo
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
-configs-hs/
-/scripts/dev/deploy_test_all.sh
-/reports/
-
-# Per-developer agent tooling (untracked; see AGENTS.md / CLAUDE.md for shared instructions)
-/.mcp.json
-/.ignore
-/.github/copilot-instructions.md
-/Current_Project_State_and_Current_Goals.md
 
 # Playwright output when e2e is run from the repo root
 /test-results/
 /artifacts/
 .tmp/
 .playwright-cli/
-/.streaming-test-artifacts
 
 # pytest-benchmark default output dir
 .benchmarks/
-# stray DuckLake test artifact dir
-catalog_test.db.files/

@@ -1,13 +1,19 @@
 'use client'
 
 import React from 'react'
+import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { AlertTriangle, HelpCircle, Loader2 } from 'lucide-react'
-import type { ColumnDef } from '@tanstack/react-table'
-import { DataTableReadonly } from '@/components/DataTable'
+import type { ColumnDef } from '@/lib/table'
+import type { DataTableReadonly as DataTableReadonlyType } from '@/components/DataTable'
 import { formatBytes, formatCount } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 import type { AssetHelpContent } from './AssetsSummaryAndHelp'
+
+const DataTableReadonly = dynamic(
+  () => import('@/components/DataTable').then((m) => m.DataTableReadonly),
+  { ssr: false, loading: () => <LoadingBlock message="Loading table..." /> },
+) as typeof DataTableReadonlyType
 
 export type AssetsAggregates = components['schemas']['AssetsAggregatesResponse']
 export type LargeUncompressedRow = components['schemas']['LargeUncompressedAssetRow']
@@ -16,6 +22,7 @@ export type LowTtlRow = components['schemas']['LowTtlAssetRow']
 export interface AssetsTableProps<T> {
   rows: T[]
   isLoading: boolean
+  isDeferred?: boolean
   /** Dashboard deep link up to and including `filter_url=`; the asset URL is appended encoded. */
   urlHrefPrefix: string
 }
@@ -46,7 +53,15 @@ export function LoadingBlock({ message }: { message: string }) {
   )
 }
 
-export function LargeUncompressedTable({ rows, isLoading, urlHrefPrefix }: AssetsTableProps<LargeUncompressedRow>) {
+function DeferredBlock({ message }: { message: string }) {
+  return (
+    <div className="py-8 text-center text-muted-foreground text-xs">
+      <span>{message}</span>
+    </div>
+  )
+}
+
+export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, urlHrefPrefix }: AssetsTableProps<LargeUncompressedRow>) {
   const columns = React.useMemo<ColumnDef<LargeUncompressedRow>[]>(
     () => [
       {
@@ -68,22 +83,22 @@ export function LargeUncompressedTable({ rows, isLoading, urlHrefPrefix }: Asset
       {
         id: 'avg_bytes',
         header: 'Avg Size',
-        accessorFn: (r) => r.avg_bytes ?? 0,
+        accessorFn: (r) => r.avg_bytes ?? -1,
         size: 110,
         cell: ({ row }) => (
           <span className="block text-right text-sm text-muted-foreground">
-            {formatBytes(row.original.avg_bytes ?? 0)}
+            {row.original.avg_bytes != null ? formatBytes(row.original.avg_bytes) : '—'}
           </span>
         ),
       },
       {
         id: 'total_bytes',
         header: 'Bandwidth',
-        accessorFn: (r) => r.total_bytes ?? 0,
+        accessorFn: (r) => r.total_bytes ?? -1,
         size: 120,
         cell: ({ row }) => (
           <span className="block text-right text-sm font-bold text-rose-500">
-            {formatBytes(row.original.total_bytes ?? 0)}
+            {row.original.total_bytes != null ? formatBytes(row.original.total_bytes) : '—'}
           </span>
         ),
       },
@@ -92,6 +107,7 @@ export function LargeUncompressedTable({ rows, isLoading, urlHrefPrefix }: Asset
   )
 
   if (isLoading) return <LoadingBlock message="Scanning uncompressed static assets..." />
+  if (isDeferred && rows.length === 0) return <DeferredBlock message="Scroll to scan uncompressed static assets." />
   return (
     <DataTableReadonly
       columns={columns}
@@ -104,7 +120,7 @@ export function LargeUncompressedTable({ rows, isLoading, urlHrefPrefix }: Asset
   )
 }
 
-export function LowTtlTable({ rows, isLoading, urlHrefPrefix }: AssetsTableProps<LowTtlRow>) {
+export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix }: AssetsTableProps<LowTtlRow>) {
   const columns = React.useMemo<ColumnDef<LowTtlRow>[]>(
     () => [
       {
@@ -137,11 +153,11 @@ export function LowTtlTable({ rows, isLoading, urlHrefPrefix }: AssetsTableProps
       {
         id: 'avg_ttl',
         header: 'Avg TTL',
-        accessorFn: (r) => r.avg_ttl ?? 0,
+        accessorFn: (r) => r.avg_ttl ?? -1,
         size: 100,
         cell: ({ row }) => (
           <span className="block text-right text-sm text-muted-foreground">
-            {row.original.avg_ttl ? `${row.original.avg_ttl.toFixed(1)}s` : '0s'}
+            {row.original.avg_ttl != null ? `${row.original.avg_ttl.toFixed(1)}s` : '—'}
           </span>
         ),
       },
@@ -150,6 +166,7 @@ export function LowTtlTable({ rows, isLoading, urlHrefPrefix }: AssetsTableProps
   )
 
   if (isLoading) return <LoadingBlock message="Detecting low cache-TTL hotspots..." />
+  if (isDeferred && rows.length === 0) return <DeferredBlock message="Scroll to detect low cache-TTL hotspots." />
   return (
     <DataTableReadonly
       columns={columns}
@@ -166,18 +183,19 @@ export function AssetsHotspotsSection({
   largeUncompressed,
   lowTtl,
   isLoading,
+  isDeferred = false,
   urlFilterHrefPrefix,
   onSelectHelp,
 }: {
   largeUncompressed: LargeUncompressedRow[]
   lowTtl: LowTtlRow[]
   isLoading: boolean
+  isDeferred?: boolean
   urlFilterHrefPrefix: string
   onSelectHelp: (help: AssetHelpContent) => void
 }) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      {/* Large Uncompressed Assets table */}
       <div
         data-testid="assets-uncompressed-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"
@@ -188,7 +206,7 @@ export function AssetsHotspotsSection({
           <button
             onClick={() => onSelectHelp({
               title: 'Large Uncompressed Assets',
-              calculated: 'Identified by scanning static asset requests (with text-based compressible headers like Javascript, CSS, HTML, SVG, Fonts, JSON) that were served without any gzip or Brotli (br) encoding where the file size exceeds 50KB.',
+              calculated: 'Identified by scanning static asset requests (with text-based compressible headers like Javascript, CSS, HTML, SVG, Fonts, JSON) that were served without any gzip or Brotli (br) encoding where the file size is at least 10 KB.',
               means: 'Lists specific raw files that are being delivered completely uncompressed, consuming massive excess CDN egress bandwidth and dragging down user load speed performance.',
               action: 'Verify your Fastly Gzip/Brotli rules are active for this content-type. If the file is extremely large, check if your origin server is stripping or missing Accept-Encoding headers, or check if the asset has a Cache-Control header preventing compression.',
             })}
@@ -201,10 +219,9 @@ export function AssetsHotspotsSection({
         <p className="text-xs text-muted-foreground mb-4">
           Compressible assets served without compression (br or gzip), consuming excessive origin & CDN bandwidth.
         </p>
-        <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} urlHrefPrefix={urlFilterHrefPrefix} />
+        <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />
       </div>
 
-      {/* Low Cache-TTL table */}
       <div
         data-testid="assets-low-ttl-card"
         className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"
@@ -228,7 +245,7 @@ export function AssetsHotspotsSection({
         <p className="text-xs text-muted-foreground mb-4">
           Static resources receiving repeated Cache MISSes, potentially due to low/zero TTL configurations.
         </p>
-        <LowTtlTable rows={lowTtl} isLoading={isLoading} urlHrefPrefix={urlFilterHrefPrefix} />
+        <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />
       </div>
     </div>
   )

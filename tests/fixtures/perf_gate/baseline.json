@@ -1,0 +1,6 @@
+{
+  "regression_pct_threshold": 10,
+  "scenarios": {
+    "required_scenario_ms": 100
+  }
+}

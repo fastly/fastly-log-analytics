@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time as _time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
+from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import (
     RequestContext,
     ServiceId,
@@ -21,12 +26,10 @@ from backend.core.request_context import (
     require_admin,
     seal_session_token,
 )
-from backend.core.storage import execute_with_stale_view_retry
 from backend.models.analytics import (
     ScoringAnalyticsResponse,
     ScoringComplianceBreakdownResponse,
     ScoringCurvesResponse,
-    ScoringDashboardResponse,
     ScoringEvaluationResponse,
     ScoringHealthResponse,
     ScoringLabelCreate,
@@ -46,20 +49,116 @@ from backend.models.analytics import (
     SessionsResponse,
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES
-from backend.repositories import sessions as _scoring_repo
-from backend.repositories import sessions as repo
+from backend.repositories.utils.response_cache import coalesce
 from backend.utils.auth import mask_ips_for, require_service_in_scope
 from backend.utils.bounded_cache import BoundedTTLCache as _BoundedTTLCache
 from backend.utils.date_utils import parse_iso_utc
 from backend.utils.remote_access import clamp_or_400, get_analyst_time_bounds
-from backend.utils.router_utils import make_error, not_found, query_errors
+from backend.utils.router_utils import make_error, not_found, query_errors, redact_error_text, require_high_scale
 from backend.utils.telemetry import process_context_scope
-
-from .scoring_vcl import scoring_status
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 sessions_router = APIRouter(prefix="/api/sessions", tags=["sessions"], responses=DEFAULT_ERROR_RESPONSES)
+
+_SCORING_COLUMNS: frozenset[str] = frozenset(
+    {
+        "edge_score",
+        "edge_score_l1",
+        "edge_score_l2",
+        "edge_sid",
+        "edge_score_reason",
+        "edge_cookie_compliance",
+        "edge_score_rtt_us",
+        "edge_score_exec_us",
+    }
+)
+
+_COOKIE_COMPLIANCE_ALIASES: dict[str, str] = {
+    "missin": "missing",
+    "unknow": "unknown",
+    "tamper": "tampered",
+    "expire": "expired",
+}
+
+
+def _normalize_cookie_compliance(value: str | None) -> str | None:
+    """Normalize truncated 6-char VCL edge_cookie_compliance values."""
+    if value is None:
+        return None
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return None
+    return _COOKIE_COMPLIANCE_ALIASES.get(cleaned, cleaned)
+
+
+def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dict]:
+    """Execute ClickHouse SQL against request_facts for ``service_id`` and return ``list[dict]``."""
+    from backend.core.clickhouse import get_clickhouse_client
+    from backend.high_scale.ingest_controller import get_high_scale_service_registry
+    from backend.utils.telemetry import get_queries
+
+    if get_source_for_service(service_id) is None:
+        raise HTTPException(status_code=404, detail={"error": f"No service {service_id}"})
+    hs = get_high_scale_service_registry().resolve(service_id)
+    client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
+    if client is None:
+        raise HTTPException(status_code=503, detail={"error": "ClickHouse client unavailable"})
+    t0 = _time.monotonic()
+    try:
+        bind_params = {"service_id": service_id, **(params if isinstance(params, dict) else {})}
+        rows = client.execute(sql, bind_params)
+        result = [dict(r) for r in (rows or [])]
+        get_queries().append(
+            {
+                "sql": " ".join(sql.strip().split()),
+                "time_ms": round((_time.monotonic() - t0) * 1000, 2),
+                "rows": len(result),
+                "engine": "ClickHouse",
+            }
+        )
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail={"error": redact_error_text(e)})
+
+
+def _scoring_source(table: str, cols: set[str] | None = None) -> str:
+    del table, cols
+    return (
+        "("
+        "SELECT "
+        "event_timestamp AS timestamp, "
+        "client_ip AS ip, "
+        "url, "
+        "country, "
+        "custom_fields['ua'] AS ua, "
+        "toInt32OrZero(custom_fields['status']) AS status, "
+        "(lower(custom_fields['edge']) IN ('1', 'true')) AS edge, "
+        "custom_fields['edge_sid'] AS edge_sid, "
+        "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score, "
+        "toFloat64OrNull(nullIf(custom_fields['edge_score_l1'], '')) AS edge_score_l1, "
+        "toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS edge_score_l2, "
+        "multiIf("
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = '', CAST(NULL, 'Nullable(String)'), "
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'missin', 'missing', "
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'unknow', 'unknown', "
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'tamper', 'tampered', "
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'expire', 'expired', "
+        "lower(trimBoth(custom_fields['edge_cookie_compliance']))) AS edge_cookie_compliance, "
+        "nullIf(custom_fields['edge_score_reason'], '') AS edge_score_reason, "
+        "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
+        "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
+        "FROM request_facts "
+        "WHERE service_id = {service_id:String} "
+        "AND publication_state = 'visible' "
+        "AND batch_id IN ("
+        "SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible'"
+        ")"
+        ")"
+    )
 
 
 def _enforce_scoring_service_scope(request: Request | None, service_id: str) -> None:
@@ -72,7 +171,7 @@ def _enforce_scoring_service_scope(request: Request | None, service_id: str) -> 
 _ANALYTICS_TTL_SEC = 20.0
 _analytics_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=1000, ttl_seconds=_ANALYTICS_TTL_SEC)
 _analytics_cache_lock = threading.Lock()
-_inflight: dict[tuple, threading.Lock] = {}
+_inflight: dict[tuple, list[Any]] = {}
 
 
 def _finalize_cached(value, *, is_cached: bool) -> object:
@@ -89,7 +188,12 @@ def _cached(key: tuple, producer):
         entry = _analytics_cache.get(key)
         if entry and (_time.monotonic() - entry[0]) < _ANALYTICS_TTL_SEC:
             return _finalize_cached(entry[1], is_cached=True)
-        key_lock = _inflight.setdefault(key, threading.Lock())
+        slot = _inflight.get(key)
+        if slot is None:
+            slot = [threading.Lock(), 0]
+            _inflight[key] = slot
+        slot[1] += 1
+        key_lock = slot[0]
     with key_lock:
         try:
             with _analytics_cache_lock:
@@ -119,7 +223,9 @@ def _cached(key: tuple, producer):
             return _finalize_cached(stored, is_cached=False)
         finally:
             with _analytics_cache_lock:
-                _inflight.pop(key, None)
+                slot[1] -= 1
+                if slot[1] <= 0:
+                    _inflight.pop(key, None)
 
 
 def _bust_analytics_cache(service_id: str | None = None) -> None:
@@ -177,22 +283,21 @@ _table_columns_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=128, ttl_secon
 
 
 def _table_columns(service_id: str) -> set[str]:
-    from backend.core.duckdb import _safe_table_name
-
     in_test = bool(os.getenv("PYTEST_CURRENT_TEST"))
     if not in_test and (cached := _table_columns_cache.get(service_id)) is not None:
         return cached
+    from backend import config as svcconfig
+
     try:
-        rows = _scoring_repo.describe_table(service_id, _safe_table_name(service_id))
-    except Exception:  # noqa: BLE001
-        return set()
-    cols = {str(r.get("column_name")) for r in rows if r.get("column_name")}
-    if cols and not in_test:
+        cfg = svcconfig.load_config(service_id) or {}
+    except Exception:
+        cfg = {}
+    cols = set(svcconfig.active_log_field_ids(cfg))
+    if not in_test:
         _table_columns_cache[service_id] = cols
     return cols
 
 
-_scoring_source = _scoring_repo.scoring_source
 _RECONSTRUCT_CACHE_TTL = 5.0
 _reconstruct_labeled_sessions_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=64, ttl_seconds=_RECONSTRUCT_CACHE_TTL)
 
@@ -202,12 +307,101 @@ def _labels_fingerprint(labels: list[dict]) -> str:
     return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
 
 
+def _fetch_session_events(
+    service_id: str,
+    sids: list[str],
+    since_days: int = 30,
+    limit_per_sid: int = 500,
+    *,
+    ts_predicate: str | None = None,
+) -> dict[str, list[dict]]:
+    if not sids:
+        return {}
+    src = _scoring_source(_safe_table_name(service_id), _table_columns(service_id))
+    params: dict[str, str] = {}
+    sid_placeholders: list[str] = []
+    for idx, raw_sid in enumerate(sids):
+        key = f"sid_{idx}"
+        params[key] = str(raw_sid)
+        sid_placeholders.append(f"{{{key}:String}}")
+    sids_in = ", ".join(sid_placeholders)
+    where_ts = ts_predicate or f"timestamp >= now() - INTERVAL {int(since_days)} DAY"
+    per_sid_cap = int(limit_per_sid)
+    sql = f"""
+        SELECT edge_sid, ts, url, status, ip, ua,
+               edge_score, edge_cookie_compliance, edge_score_reason
+        FROM (
+            SELECT edge_sid, timestamp AS ts, url, status, ip, ua,
+                   edge_score, edge_cookie_compliance, edge_score_reason,
+                   row_number() OVER (PARTITION BY edge_sid ORDER BY timestamp) AS _rn
+            FROM {src}
+            WHERE edge_sid IN ({sids_in})
+              AND {where_ts}
+        )
+        WHERE _rn <= {per_sid_cap}
+        ORDER BY edge_sid, ts
+    """
+    rows = query_logs(service_id, sql, params)
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        sid = r.get("edge_sid")
+        if not sid:
+            continue
+        bucket = grouped.setdefault(sid, [])
+        if len(bucket) >= limit_per_sid:
+            continue
+        ts = r.get("ts")
+        ts_str = None if ts is None else (ts.isoformat() if hasattr(ts, "isoformat") else str(ts))
+        bucket.append(
+            {
+                "ts": ts_str,
+                "url": r.get("url") or "/",
+                "status": r.get("status"),
+                "ip": r.get("ip"),
+                "ua": r.get("ua"),
+                "edge_score": r.get("edge_score"),
+                "edge_cookie_compliance": _normalize_cookie_compliance(r.get("edge_cookie_compliance")),
+                "edge_score_reason": r.get("edge_score_reason"),
+            }
+        )
+    return grouped
+
+
 def _reconstruct_labeled_sessions(service_id: str, labels: list[dict]) -> list[tuple[dict, str]]:
+    if not labels:
+        return []
+    sid_to_label = {row["sid"]: row["label"] for row in labels if row.get("sid")}
+    if not sid_to_label:
+        return []
     cache_key = (service_id, _labels_fingerprint(labels))
     if (cached := _reconstruct_labeled_sessions_cache.get(cache_key)) is not None:
         return cached
-    result = _scoring_repo.reconstruct_labeled_sessions(service_id, labels)
-    _reconstruct_labeled_sessions_cache[cache_key] = result
+
+    def _compute() -> list[tuple[dict, str]]:
+        if (cached_inner := _reconstruct_labeled_sessions_cache.get(cache_key)) is not None:
+            return cached_inner
+        grouped = _fetch_session_events(service_id, list(sid_to_label.keys()), since_days=30)
+        result: list[tuple[dict, str]] = []
+        for sid, label in sid_to_label.items():
+            events = grouped.get(sid, [])
+            if not events:
+                continue
+            scored_values: list[float] = [v for e in events if (v := e.get("edge_score")) is not None]
+            max_score = max(scored_values) if scored_values else None
+            result.append(
+                (
+                    {
+                        "session_id": sid,
+                        "events": events,
+                        "max_edge_score": max_score,
+                    },
+                    label,
+                )
+            )
+        _reconstruct_labeled_sessions_cache[cache_key] = result
+        return result
+
+    result, _ = coalesce(f"scoring_reconstruct:{cache_key[0]}:{cache_key[1]}", _compute)
     return result
 
 
@@ -257,29 +451,96 @@ def _finalize_label_write(request: Request, service_id: str, row: dict) -> dict:
     return _project_label_for_analyst(row) if _is_analyst_request(request) else row
 
 
-def _scoring_time_window(request: Request, since_hours: int) -> tuple[str, str | None]:
+def _resolve_scoring_end_anchor(
+    request: Request,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
+) -> datetime | None:
+    qp = getattr(request, "query_params", None)
+    end_val = end_time if isinstance(end_time, str) else None
+    clamp_val = clamp_end if isinstance(clamp_end, str) else None
+    raw = end_val if end_val is not None else clamp_val
+    if raw is None and qp is not None:
+        raw = qp.get("end_time") or qp.get("clamp_end")
+    if raw is None or not str(raw).strip():
+        return None
+    parsed = parse_iso_utc(str(raw).strip())
+    if parsed is None:
+        raise HTTPException(
+            status_code=400,
+            detail=make_error("invalid_time_range", "Invalid end_time / clamp_end timestamp"),
+        )
+    return parsed
+
+
+def _anchor_kwargs(end_time: str | None, clamp_end: str | None) -> dict[str, str]:
+    kw: dict[str, str] = {}
+    if isinstance(end_time, str):
+        kw["end_time"] = end_time
+    if isinstance(clamp_end, str):
+        kw["clamp_end"] = clamp_end
+    return kw
+
+
+def _scoring_time_window(
+    request: Request,
+    since_hours: int,
+    *,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
+) -> tuple[str, str | None]:
     since_hours = int(since_hours)
     session = getattr(request.state, "analyst_session", None)
+    anchor_end = _resolve_scoring_end_anchor(request, end_time=end_time, clamp_end=clamp_end)
+    if anchor_end is not None:
+        start_dt = anchor_end - timedelta(hours=since_hours)
+        start_iso: str | None
+        end_iso: str | None
+        if session is None:
+            start_iso, end_iso = start_dt.isoformat(), anchor_end.isoformat()
+        else:
+            start_iso, end_iso = clamp_or_400(
+                get_analyst_time_bounds(request),
+                start_dt.isoformat(),
+                anchor_end.isoformat(),
+                analyst_session=session,
+            )
+        return (
+            f"timestamp >= parseDateTime64BestEffort('{start_iso}', 3, 'UTC') "
+            f"AND timestamp < parseDateTime64BestEffort('{end_iso}', 3, 'UTC')",
+            f"{start_iso}|{end_iso}",
+        )
     if session is None:
         return f"timestamp >= now() - INTERVAL {since_hours} HOUR", None
     now = datetime.now(UTC)
-    start_iso, end_iso = clamp_or_400(
+    clamped_start, clamped_end = clamp_or_400(
         get_analyst_time_bounds(request),
         (now - timedelta(hours=since_hours)).isoformat(),
         now.isoformat(),
         analyst_session=session,
     )
-    return f"timestamp >= TIMESTAMPTZ '{start_iso}' AND timestamp < TIMESTAMPTZ '{end_iso}'", f"{start_iso}|{end_iso}"
+    return (
+        f"timestamp >= parseDateTime64BestEffort('{clamped_start}', 3, 'UTC') "
+        f"AND timestamp < parseDateTime64BestEffort('{clamped_end}', 3, 'UTC')",
+        f"{clamped_start}|{clamped_end}",
+    )
 
 
 def _prepare_scoring_query(
-    request: Request, service_id: str, since_hours: int
+    request: Request,
+    service_id: str,
+    since_hours: int,
+    *,
+    end_time: str | None = None,
+    clamp_end: str | None = None,
 ) -> tuple[str, set[str], str, str | None]:
-    from backend.core.duckdb import _safe_table_name
-
     _enforce_scoring_service_scope(request, service_id)
     cols = _table_columns(service_id)
-    return _scoring_source(_safe_table_name(service_id), cols), cols, *_scoring_time_window(request, since_hours)
+    return (
+        _scoring_source(_safe_table_name(service_id), cols),
+        cols,
+        *_scoring_time_window(request, since_hours, end_time=end_time, clamp_end=clamp_end),
+    )
 
 
 def _cached_scoring_rows(cache_key: tuple, since_hours: int, fetch_fn, ts_field: str = "hour", **extra: object) -> dict:
@@ -288,7 +549,341 @@ def _cached_scoring_rows(cache_key: tuple, since_hours: int, fetch_fn, ts_field:
     )
 
 
-_fetch_session_events = _scoring_repo.fetch_session_events
+def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> list[dict]:
+    sql = f"""
+        SELECT
+            timestamp,
+            edge_sid,
+            edge_score,
+            edge_score_l1,
+            edge_score_l2,
+            edge_cookie_compliance,
+            edge_score_reason,
+            ip,
+            ua,
+            url,
+            status,
+            country
+        FROM {src}
+        WHERE edge_score IS NOT NULL
+          AND {ts_pred}
+        ORDER BY edge_score DESC, timestamp DESC
+        LIMIT {int(limit)}
+    """
+    return query_logs(service_id, sql)
+
+
+def _score_distribution_rows(service_id: str, src: str, ts_pred: str) -> list[dict]:
+    sql = f"""
+        SELECT
+            toStartOfHour(timestamp) AS hour,
+            multiIf(
+                edge_score < 25, '0-25',
+                edge_score < 50, '25-50',
+                edge_score < 75, '50-75',
+                '75-100'
+            ) AS bucket,
+            count() AS count
+        FROM {src}
+        WHERE edge_score IS NOT NULL
+          AND {ts_pred}
+        GROUP BY hour, bucket
+        ORDER BY hour, bucket
+    """
+    return query_logs(service_id, sql)
+
+
+def _compliance_breakdown_rows(service_id: str, src: str, ts_pred: str) -> list[dict]:
+    sql = f"""
+        SELECT
+            toStartOfHour(timestamp) AS hour,
+            edge_cookie_compliance AS compliance,
+            count() AS count
+        FROM {src}
+        WHERE edge_cookie_compliance IS NOT NULL
+          AND edge_cookie_compliance != ''
+          AND {ts_pred}
+        GROUP BY hour, compliance
+        ORDER BY hour, compliance
+    """
+    return query_logs(service_id, sql)
+
+
+def _latency_timeseries_rows(
+    service_id: str, src: str, ts_pred: str, bucket: str, has_rtt: bool, has_exec: bool
+) -> list[dict]:
+    bucket_fn = "toStartOfMinute" if bucket == "minute" else "toStartOfHour"
+    select_parts = [
+        f"{bucket_fn}(timestamp) AS hour",
+        "countIf(edge_score IS NOT NULL) AS scored_count",
+        "countIf(positionCaseInsensitive(ifNull(edge_score_reason, ''), 'compute-unavailable') > 0) AS fail_open_count",
+        "count() AS total_count",
+    ]
+    if has_rtt:
+        select_parts += [
+            "CAST(quantileIf(0.5)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL) AS Nullable(Int64)) AS rtt_p50_us",
+            "CAST(quantileIf(0.95)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL) AS Nullable(Int64)) AS rtt_p95_us",
+            "CAST(quantileIf(0.99)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL) AS Nullable(Int64)) AS rtt_p99_us",
+        ]
+    if has_exec:
+        select_parts += [
+            "CAST(quantileIf(0.5)(edge_score_exec_us, edge_score_exec_us IS NOT NULL) AS Nullable(Int64)) AS exec_p50_us",
+            "CAST(quantileIf(0.95)(edge_score_exec_us, edge_score_exec_us IS NOT NULL) AS Nullable(Int64)) AS exec_p95_us",
+        ]
+    sql = f"""
+        SELECT {", ".join(select_parts)}
+        FROM {src}
+        WHERE (edge = 1 OR edge_score IS NOT NULL)
+          AND {ts_pred}
+        GROUP BY hour
+        ORDER BY hour
+    """
+    return query_logs(service_id, sql)
+
+
+def _build_reason_sql(src: str, ts_pred: str) -> str:
+    return f"""
+        SELECT
+            trimBoth(reason) AS reason,
+            count() AS count
+        FROM {src}
+        ARRAY JOIN splitByChar(',', ifNull(edge_score_reason, '')) AS reason
+        WHERE edge_score IS NOT NULL
+          AND edge_score_reason IS NOT NULL
+          AND edge_score_reason != ''
+          AND {ts_pred}
+          AND trimBoth(reason) != ''
+        GROUP BY reason
+        ORDER BY count DESC
+    """
+
+
+def _apply_reason_rows(row: dict, reason_rows: list[dict]) -> None:
+    row["top_reasons"] = [{"reason": r["reason"], "count": int(r["count"])} for r in reason_rows[:10]]
+    row["fail_open_breakdown"] = [
+        {"reason": r["reason"], "count": int(r["count"])}
+        for r in reason_rows
+        if str(r.get("reason") or "").lower().startswith(("compute-unavailable", "internal-error"))
+    ]
+
+
+def _health_snapshot_select_parts(has_rtt: bool, has_exec: bool, *, guard_edge: bool = False) -> list[str]:
+    edge_cond = "edge = 1 OR edge_score IS NOT NULL"
+    rtt_cond = f"edge_score_rtt_us IS NOT NULL AND ({edge_cond})" if guard_edge else "edge_score_rtt_us IS NOT NULL"
+    select_parts = [
+        f"countIf({edge_cond}) AS total_edge_rows" if guard_edge else "count() AS total_edge_rows",
+        "countIf(edge_score IS NOT NULL) AS scored_rows",
+        "uniqExactIf(edge_sid, edge_score IS NOT NULL AND edge_sid != '') AS distinct_sids",
+        "avgIf(edge_score, edge_score IS NOT NULL) AS avg_score",
+        "quantileIf(0.5)(edge_score, edge_score IS NOT NULL) AS p50_score",
+        "quantileIf(0.95)(edge_score, edge_score IS NOT NULL) AS p95_score",
+        "maxIf(edge_score, edge_score IS NOT NULL) AS max_score",
+        "countIf(edge_score IS NOT NULL AND positionCaseInsensitive(ifNull(edge_score_reason, ''), 'compute-unavailable') > 0) AS scorer_errors",
+        "countIf(edge_score IS NOT NULL AND edge_score_l2 IS NOT NULL) AS l2_evaluated",
+        "countIf(edge_score IS NOT NULL AND edge_score_l2 >= 50) AS l2_high_count",
+    ]
+    if has_rtt:
+        select_parts += [
+            f"CAST(quantileIf(0.5)(edge_score_rtt_us, {rtt_cond}) AS Nullable(Int64)) AS rtt_p50_us",
+            f"CAST(quantileIf(0.95)(edge_score_rtt_us, {rtt_cond}) AS Nullable(Int64)) AS rtt_p95_us",
+            f"CAST(quantileIf(0.99)(edge_score_rtt_us, {rtt_cond}) AS Nullable(Int64)) AS rtt_p99_us",
+            f"maxIf(edge_score_rtt_us, {rtt_cond}) AS rtt_max_us",
+        ]
+    if has_exec:
+        select_parts += [
+            "CAST(quantileIf(0.5)(edge_score_exec_us, edge_score IS NOT NULL AND edge_score_exec_us IS NOT NULL) AS Nullable(Int64)) AS exec_p50_us",
+            "CAST(quantileIf(0.95)(edge_score_exec_us, edge_score IS NOT NULL AND edge_score_exec_us IS NOT NULL) AS Nullable(Int64)) AS exec_p95_us",
+        ]
+    return select_parts
+
+
+def _health_snapshot_row(service_id: str, src: str, ts_pred: str, has_rtt: bool, has_exec: bool) -> dict:
+    select_parts = _health_snapshot_select_parts(has_rtt, has_exec)
+    sql = f"""
+        SELECT {", ".join(select_parts)}
+        FROM {src}
+        WHERE (edge = 1 OR edge_score IS NOT NULL)
+          AND {ts_pred}
+    """
+    reason_sql = _build_reason_sql(src, ts_pred)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        main_fut = pool.submit(contextvars.copy_context().run, query_logs, service_id, sql)
+        reason_fut = pool.submit(contextvars.copy_context().run, query_logs, service_id, reason_sql)
+        rows = main_fut.result()
+        reason_rows = reason_fut.result()
+        if not rows:
+            return {}
+        row = dict(rows[0])
+        if "top_reasons" not in row and int(row.get("scored_rows") or 0) > 0:
+            _apply_reason_rows(row, reason_rows)
+    return row
+
+
+def _build_scoring_health_payload(
+    since_hours: int,
+    has_rtt: bool,
+    has_exec: bool,
+    row: dict,
+    l2_enforce: dict | None,
+) -> dict:
+    total, scored = int(row.get("total_edge_rows") or 0), int(row.get("scored_rows") or 0)
+    l2_evaluated, l2_high = int(row.get("l2_evaluated") or 0), int(row.get("l2_high_count") or 0)
+    l2_high_pct = (l2_high / l2_evaluated * 100.0) if l2_evaluated else 0.0
+    scorer_errors = int(row.get("scorer_errors") or 0)
+    return {
+        "since_hours": since_hours,
+        "total_edge_rows": total,
+        "scored_rows": scored,
+        "fire_rate_pct": round((scored / total * 100.0) if total else 0.0, 2),
+        "distinct_sids": int(row.get("distinct_sids") or 0),
+        "avg_score": float(row.get("avg_score") or 0),
+        "p50_score": float(row.get("p50_score") or 0),
+        "p95_score": float(row.get("p95_score") or 0),
+        "max_score": int(row.get("max_score") or 0),
+        "scorer_errors": scorer_errors,
+        "fail_open_rate_pct": round(scorer_errors / total * 100.0, 2) if total else 0.0,
+        "top_reasons": row.get("top_reasons") or [],
+        "fail_open_breakdown": row.get("fail_open_breakdown") or [],
+        "latency": {
+            "available": has_rtt or has_exec,
+            **{
+                k: (int(v) if (v := row.get(k)) is not None else None)
+                for k in ("rtt_p50_us", "rtt_p95_us", "rtt_p99_us", "rtt_max_us", "exec_p50_us", "exec_p95_us")
+            },
+        },
+        "matrix_staleness": {
+            "l2_evaluated": l2_evaluated,
+            "l2_high_count": l2_high,
+            "l2_high_pct": round(l2_high_pct, 2),
+            "is_stale": l2_evaluated >= 100 and l2_high_pct > 25.0,
+            "threshold_pct": 25.0,
+        },
+        "l2_enforce": l2_enforce,
+    }
+
+
+def _composite_aggregates_rows(
+    service_id: str,
+    src: str,
+    ts_pred: str,
+    lat_bucket: str,
+    has_rtt: bool,
+    has_exec: bool,
+) -> list[dict]:
+    lat_fn = "toStartOfMinute" if lat_bucket == "minute" else "toStartOfHour"
+    edge_cond = "(edge = 1 OR edge_score IS NOT NULL)"
+    select_parts = [
+        "grouping(bucket) AS g_dist",
+        "grouping(compliance) AS g_comp",
+        "grouping(lat_bucket) AS g_lat",
+        "toStartOfHour(timestamp) AS hour",
+        f"{lat_fn}(timestamp) AS lat_bucket",
+        "multiIf(edge_score < 25, '0-25', edge_score < 50, '25-50', edge_score < 75, '50-75', '75-100') AS bucket",
+        "edge_cookie_compliance AS compliance",
+        "countIf(edge_score IS NOT NULL) AS dist_count",
+        "countIf(edge_cookie_compliance IS NOT NULL AND edge_cookie_compliance != '') AS comp_count",
+        "countIf(edge_score IS NOT NULL) AS scored_count",
+        f"countIf({edge_cond} AND positionCaseInsensitive(ifNull(edge_score_reason, ''), 'compute-unavailable') > 0) AS fail_open_count",
+        f"countIf({edge_cond}) AS total_count",
+        *_health_snapshot_select_parts(has_rtt, has_exec, guard_edge=True),
+    ]
+    if has_rtt:
+        select_parts += [
+            f"CAST(quantileIf(0.5)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL AND {edge_cond}) AS Nullable(Int64)) AS lat_rtt_p50_us",
+            f"CAST(quantileIf(0.95)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL AND {edge_cond}) AS Nullable(Int64)) AS lat_rtt_p95_us",
+            f"CAST(quantileIf(0.99)(edge_score_rtt_us, edge_score_rtt_us IS NOT NULL AND {edge_cond}) AS Nullable(Int64)) AS lat_rtt_p99_us",
+        ]
+    if has_exec:
+        select_parts += [
+            f"CAST(quantileIf(0.5)(edge_score_exec_us, edge_score_exec_us IS NOT NULL AND {edge_cond}) AS Nullable(Int64)) AS lat_exec_p50_us",
+            f"CAST(quantileIf(0.95)(edge_score_exec_us, edge_score_exec_us IS NOT NULL AND {edge_cond}) AS Nullable(Int64)) AS lat_exec_p95_us",
+        ]
+    sql = f"""
+        SELECT {", ".join(select_parts)}
+        FROM {src}
+        WHERE ({edge_cond} OR (edge_cookie_compliance IS NOT NULL AND edge_cookie_compliance != ''))
+          AND {ts_pred}
+        GROUP BY GROUPING SETS ((hour, bucket), (hour, compliance), (lat_bucket), ())
+    """
+    return query_logs(service_id, sql)
+
+
+def _store_and_finalize_cached(key: tuple, value: dict, *, elapsed_ms: float = 0.0) -> dict:
+    stored = dict(value)
+    stored.setdefault("_debug_queries", [])
+    stored.setdefault("_debug_calls", [])
+    section_name = str(key[0]) if key else "scoring:unknown"
+    stored["_section_timings"] = [
+        *list(stored.get("_section_timings") or []),
+        {"section": section_name, "time_ms": elapsed_ms},
+    ]
+    with _analytics_cache_lock:
+        _analytics_cache[key] = (_time.monotonic(), stored)
+    finalized = _finalize_cached(stored, is_cached=False)
+    return finalized if isinstance(finalized, dict) else stored
+
+
+def _get_fresh_cached(key: tuple) -> dict | None:
+    with _analytics_cache_lock:
+        entry = _analytics_cache.get(key)
+        if entry and (_time.monotonic() - entry[0]) < _ANALYTICS_TTL_SEC:
+            val = _finalize_cached(entry[1], is_cached=True)
+            return val if isinstance(val, dict) else None
+    return None
+
+
+def _threshold_preview_counts(
+    service_id: str, src: str, ts_pred: str, threshold: int, labeled_pairs: list[tuple[str, str]]
+) -> dict:
+    threshold_int = int(threshold)
+    params: dict[str, str] = {}
+    if labeled_pairs:
+        good_placeholders: list[str] = []
+        bad_placeholders: list[str] = []
+        for idx, (raw_sid, lbl) in enumerate(labeled_pairs):
+            if lbl == "good":
+                key = f"good_sid_{idx}"
+                params[key] = str(raw_sid)
+                good_placeholders.append(f"{{{key}:String}}")
+            elif lbl == "bad":
+                key = f"bad_sid_{idx}"
+                params[key] = str(raw_sid)
+                bad_placeholders.append(f"{{{key}:String}}")
+        good_cond = f"edge_sid IN ({', '.join(good_placeholders)})" if good_placeholders else "0 = 1"
+        bad_cond = f"edge_sid IN ({', '.join(bad_placeholders)})" if bad_placeholders else "0 = 1"
+        sql = f"""
+            SELECT
+                count() AS total,
+                countIf(max_score >= {threshold_int}) AS flagged_total,
+                countIf(max_score >= {threshold_int} AND {good_cond}) AS flagged_good,
+                countIf(max_score >= {threshold_int} AND {bad_cond}) AS flagged_bad,
+                countIf(max_score < {threshold_int} AND {good_cond}) AS passed_good,
+                countIf(max_score < {threshold_int} AND {bad_cond}) AS passed_bad
+            FROM (
+                SELECT edge_sid, max(edge_score) AS max_score
+                FROM {src}
+                WHERE edge_score IS NOT NULL
+                  AND edge_sid != ''
+                  AND {ts_pred}
+                GROUP BY edge_sid
+            )
+        """
+    else:
+        sql = f"""
+            SELECT
+                count() AS total,
+                countIf(max_score >= {threshold_int}) AS flagged_total
+            FROM (
+                SELECT edge_sid, max(edge_score) AS max_score
+                FROM {src}
+                WHERE edge_score IS NOT NULL
+                  AND edge_sid != ''
+                  AND {ts_pred}
+                GROUP BY edge_sid
+            )
+        """
+    rows = query_logs(service_id, sql, params)
+    return rows[0] if rows else {}
 
 
 @router.get(
@@ -298,20 +893,196 @@ def scoring_analytics_composite(
     request: Request,
     service_id: str = Path(..., description="Logging service ID"),
     since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Composite of the analytics endpoints into a single round-trip."""
     _enforce_scoring_service_scope(request, service_id)
+    _table_columns(service_id)
     sh = int(since_hours)
-    result = {
-        "top_flagged": scoring_top_flagged(request=request, service_id=service_id, since_hours=sh, limit=200),
-        "score_distribution": scoring_score_distribution(request=request, service_id=service_id, since_hours=sh),
-        "compliance_breakdown": scoring_compliance_breakdown(request=request, service_id=service_id, since_hours=sh),
-        "latency_timeseries": scoring_latency_timeseries(request=request, service_id=service_id, since_hours=sh),
-        "health": scoring_health(request=request, service_id=service_id, since_hours=sh),
+    anchor_kw: dict[str, str] = {}
+    if isinstance(end_time, str):
+        anchor_kw["end_time"] = end_time
+    if isinstance(clamp_end, str):
+        anchor_kw["clamp_end"] = clamp_end
+    tasks = {
+        "top_flagged": lambda: scoring_top_flagged(
+            request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
+        ),
+        "score_distribution": lambda: scoring_score_distribution(
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
+        ),
+        "compliance_breakdown": lambda: scoring_compliance_breakdown(
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
+        ),
+        "latency_timeseries": lambda: scoring_latency_timeseries(
+            request=request, service_id=service_id, since_hours=sh, **anchor_kw
+        ),
+        "health": lambda: scoring_health(request=request, service_id=service_id, since_hours=sh, **anchor_kw),
     }
     if not _is_analyst_request(request):
-        result["evaluation"] = scoring_evaluation(request=request, service_id=service_id)
-        result["evaluation_per_reason"] = scoring_evaluation_per_reason(service_id=service_id)
+        tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
+        tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
+
+    def _run_task(fn):
+        from backend.core.metadata import pg_pool
+
+        ctx = contextvars.copy_context()
+        try:
+            return ctx.run(fn)
+        finally:
+            pg_pool.release_thread_connection()
+
+    is_analyst = _is_analyst_request(request)
+    unpatched_agg = (
+        scoring_score_distribution is _ORIG_SCORE_DISTRIBUTION
+        and scoring_compliance_breakdown is _ORIG_COMPLIANCE_BREAKDOWN
+        and scoring_latency_timeseries is _ORIG_LATENCY_TIMESERIES
+        and scoring_health is _ORIG_HEALTH
+    )
+    if unpatched_agg:
+        src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, sh, **anchor_kw)
+        k_dist = ("score-distribution", service_id, sh, win_disc)
+        k_comp = ("compliance-breakdown", service_id, sh, win_disc)
+        k_lat = ("latency-timeseries", service_id, sh, win_disc)
+        k_health = ("scoring-health", service_id, sh, win_disc, is_analyst)
+        cached_dist = _get_fresh_cached(k_dist)
+        cached_comp = _get_fresh_cached(k_comp)
+        cached_lat = _get_fresh_cached(k_lat)
+        cached_health = _get_fresh_cached(k_health)
+        uncached_count = sum(1 for c in (cached_dist, cached_comp, cached_lat, cached_health) if c is None)
+        if uncached_count >= 2:
+            has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
+            bucket = "minute" if sh <= 1 else "hour"
+            agg_tasks: dict[str, Any] = {
+                "top_flagged": lambda: scoring_top_flagged(
+                    request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
+                ),
+                "agg": lambda: _composite_aggregates_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
+            }
+            if cached_health is None:
+                agg_tasks["reasons"] = lambda: query_logs(service_id, _build_reason_sql(src, ts_pred))
+            if not is_analyst:
+                agg_tasks["l2_enforce"] = lambda: l2_enforce_readiness_block(service_id)
+                agg_tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
+                agg_tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
+
+            t0 = _time.perf_counter()
+            with ThreadPoolExecutor(max_workers=len(agg_tasks)) as pool:
+                futs = {k: pool.submit(_run_task, fn) for k, fn in agg_tasks.items()}
+                top_flagged_res = futs["top_flagged"].result()
+                agg_rows = futs["agg"].result()
+                eval_res = futs["evaluation"].result() if "evaluation" in futs else None
+                eval_reason_res = futs["evaluation_per_reason"].result() if "evaluation_per_reason" in futs else None
+                l2_res = futs["l2_enforce"].result() if "l2_enforce" in futs else None
+
+                dist_rows: list[dict] = []
+                comp_rows: list[dict] = []
+                lat_rows: list[dict] = []
+                health_row: dict = {}
+                for r in agg_rows:
+                    g_dist = int(r.get("g_dist") if r.get("g_dist") is not None else 1)
+                    g_comp = int(r.get("g_comp") if r.get("g_comp") is not None else 1)
+                    g_lat = int(r.get("g_lat") if r.get("g_lat") is not None else 1)
+                    if g_dist == 0:
+                        cnt = int(r.get("dist_count") or 0)
+                        if cnt > 0:
+                            dist_rows.append({"hour": r.get("hour"), "bucket": r.get("bucket"), "count": cnt})
+                    elif g_comp == 0:
+                        cnt = int(r.get("comp_count") or 0)
+                        comp_val = r.get("compliance")
+                        if cnt > 0 and comp_val:
+                            comp_rows.append({"hour": r.get("hour"), "compliance": comp_val, "count": cnt})
+                    elif g_lat == 0:
+                        t_cnt = int(r.get("total_count") or 0)
+                        if t_cnt > 0:
+                            lat_entry: dict[str, Any] = {
+                                "hour": r.get("lat_bucket") if "lat_bucket" in r else r.get("hour"),
+                                "scored_count": int(r.get("scored_count") or 0),
+                                "fail_open_count": int(r.get("fail_open_count") or 0),
+                                "total_count": t_cnt,
+                            }
+                            if has_rtt:
+                                lat_entry["rtt_p50_us"] = (
+                                    r.get("lat_rtt_p50_us") if "lat_rtt_p50_us" in r else r.get("rtt_p50_us")
+                                )
+                                lat_entry["rtt_p95_us"] = (
+                                    r.get("lat_rtt_p95_us") if "lat_rtt_p95_us" in r else r.get("rtt_p95_us")
+                                )
+                                lat_entry["rtt_p99_us"] = (
+                                    r.get("lat_rtt_p99_us") if "lat_rtt_p99_us" in r else r.get("rtt_p99_us")
+                                )
+                            if has_exec:
+                                lat_entry["exec_p50_us"] = (
+                                    r.get("lat_exec_p50_us") if "lat_exec_p50_us" in r else r.get("exec_p50_us")
+                                )
+                                lat_entry["exec_p95_us"] = (
+                                    r.get("lat_exec_p95_us") if "lat_exec_p95_us" in r else r.get("exec_p95_us")
+                                )
+                            lat_rows.append(lat_entry)
+                    else:
+                        health_row = dict(r)
+
+                reason_rows = futs["reasons"].result() if "reasons" in futs else None
+                if (
+                    reason_rows is not None
+                    and "top_reasons" not in health_row
+                    and int(health_row.get("scored_rows") or 0) > 0
+                ):
+                    _apply_reason_rows(health_row, reason_rows)
+
+            elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
+            dist_rows.sort(key=lambda x: (str(x.get("hour") or ""), str(x.get("bucket") or "")))
+            comp_rows.sort(key=lambda x: (str(x.get("hour") or ""), str(x.get("compliance") or "")))
+            lat_rows.sort(key=lambda x: str(x.get("hour") or ""))
+
+            out: dict[str, Any] = {
+                "top_flagged": top_flagged_res,
+                "score_distribution": cached_dist
+                if cached_dist is not None
+                else _store_and_finalize_cached(
+                    k_dist,
+                    {"rows": _isoformat_ts(dist_rows, "hour"), "since_hours": sh},
+                    elapsed_ms=elapsed_ms,
+                ),
+                "compliance_breakdown": cached_comp
+                if cached_comp is not None
+                else _store_and_finalize_cached(
+                    k_comp,
+                    {"rows": _isoformat_ts(comp_rows, "hour"), "since_hours": sh},
+                    elapsed_ms=elapsed_ms,
+                ),
+                "latency_timeseries": cached_lat
+                if cached_lat is not None
+                else _store_and_finalize_cached(
+                    k_lat,
+                    {
+                        "rows": _isoformat_ts(lat_rows, "hour"),
+                        "since_hours": sh,
+                        "has_latency": has_rtt or has_exec,
+                        "granularity": bucket,
+                    },
+                    elapsed_ms=elapsed_ms,
+                ),
+                "health": cached_health
+                if cached_health is not None
+                else _store_and_finalize_cached(
+                    k_health,
+                    _build_scoring_health_payload(sh, has_rtt, has_exec, health_row, l2_res),
+                    elapsed_ms=elapsed_ms,
+                ),
+            }
+            if eval_res is not None:
+                out["evaluation"] = eval_res
+            if eval_reason_res is not None:
+                out["evaluation_per_reason"] = eval_reason_res
+            return out
+
+    result: dict = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(tasks))) as pool:
+        futs = {k: pool.submit(_run_task, fn) for k, fn in tasks.items()}
+        for k, fut in futs.items():
+            result[k] = fut.result()
     return result
 
 
@@ -342,10 +1113,18 @@ def scoring_labels_create(
 
     require_service_in_scope(request, service_id)
     _strip_pii_fields_for_analyst(request, body)
+    clean_sid = body.sid.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", clean_sid):
+        raise HTTPException(
+            status_code=400,
+            detail=make_error(
+                "invalid_label", "Session id must be 1-64 alphanumeric, underscore, or hyphen characters"
+            ),
+        )
     try:
         row = _labels.save_label(
             service_id,
-            sid=body.sid.strip(),
+            sid=clean_sid,
             label=body.label.strip(),
             notes=body.notes,
             flagged_by=body.flagged_by,
@@ -403,15 +1182,28 @@ def scoring_top_flagged(
     service_id: str = Path(...),
     since_hours: int = Query(default=24, ge=1, le=168),
     limit: int = Query(default=50, ge=1, le=500),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Recent rows with non-null edge_score, sorted by score DESC."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
-    return _cached_scoring_rows(
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
+    out = _cached_scoring_rows(
         ("top-flagged", service_id, since_hours, limit, win_disc),
         since_hours,
-        lambda: _scoring_repo.top_flagged_rows(service_id, src, ts_pred, limit),
+        lambda: _top_flagged_rows(service_id, src, ts_pred, limit),
         ts_field="timestamp",
     )
+    analyst_session = getattr(getattr(request, "state", None), "analyst_session", None)
+    if mask_ips_for(analyst_session):
+        from backend.core.share_db import apply_pii_policy
+
+        out = apply_pii_policy(out, {"mask_ips": True})
+        scrubbed = _scrub_string_leaves(out)
+        if isinstance(scrubbed, dict):
+            out = scrubbed
+    return out
 
 
 @router.get(
@@ -420,14 +1212,20 @@ def scoring_top_flagged(
     response_model_exclude_unset=True,
 )
 def scoring_score_distribution(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Hourly buckets × score buckets (0, 25, 50, 75, 100)."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
     return _cached_scoring_rows(
         ("score-distribution", service_id, since_hours, win_disc),
         since_hours,
-        lambda: _scoring_repo.score_distribution_rows(service_id, src, ts_pred),
+        lambda: _score_distribution_rows(service_id, src, ts_pred),
     )
 
 
@@ -437,14 +1235,20 @@ def scoring_score_distribution(
     response_model_exclude_unset=True,
 )
 def scoring_compliance_breakdown(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Hourly count grouped by edge_cookie_compliance."""
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
     return _cached_scoring_rows(
         ("compliance-breakdown", service_id, since_hours, win_disc),
         since_hours,
-        lambda: _scoring_repo.compliance_breakdown_rows(service_id, src, ts_pred),
+        lambda: _compliance_breakdown_rows(service_id, src, ts_pred),
     )
 
 
@@ -454,16 +1258,22 @@ def scoring_compliance_breakdown(
     response_model_exclude_unset=True,
 )
 def scoring_latency_timeseries(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Time-series of scorer latency + fail-open errors (minute buckets for <=1h, hourly otherwise)."""
-    src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
     bucket = "minute" if int(since_hours) <= 1 else "hour"
     return _cached_scoring_rows(
         ("latency-timeseries", service_id, since_hours, win_disc),
         since_hours,
-        lambda: _scoring_repo.latency_timeseries_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
+        lambda: _latency_timeseries_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
         has_latency=has_rtt or has_exec,
         granularity=bucket,
     )
@@ -471,54 +1281,57 @@ def scoring_latency_timeseries(
 
 @router.get("/{service_id}/scoring/health", response_model=ScoringHealthResponse, response_model_exclude_unset=True)
 def scoring_health(
-    request: Request, service_id: str = Path(...), since_hours: int = Query(default=24, ge=1, le=168)
+    request: Request,
+    service_id: str = Path(...),
+    since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """High-level scoring health snapshot for the admin dashboard."""
-    src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
 
-    def _produce() -> dict:
-        row = _scoring_repo.health_snapshot_row(service_id, src, ts_pred, has_rtt, has_exec)
-        total, scored = int(row.get("total_edge_rows") or 0), int(row.get("scored_rows") or 0)
-        l2_evaluated, l2_high = int(row.get("l2_evaluated") or 0), int(row.get("l2_high_count") or 0)
-        l2_high_pct = (l2_high / l2_evaluated * 100.0) if l2_evaluated else 0.0
-        scorer_errors = int(row.get("scorer_errors") or 0)
-        return {
-            "since_hours": since_hours,
-            "total_edge_rows": total,
-            "scored_rows": scored,
-            "fire_rate_pct": round((scored / total * 100.0) if total else 0.0, 2),
-            "distinct_sids": int(row.get("distinct_sids") or 0),
-            "avg_score": float(row.get("avg_score") or 0),
-            "p50_score": float(row.get("p50_score") or 0),
-            "p95_score": float(row.get("p95_score") or 0),
-            "max_score": int(row.get("max_score") or 0),
-            "scorer_errors": scorer_errors,
-            "fail_open_rate_pct": round(scorer_errors / total * 100.0, 2) if total else 0.0,
-            "top_reasons": row.get("top_reasons") or [],
-            "fail_open_breakdown": row.get("fail_open_breakdown") or [],
-            "latency": {
-                "available": has_rtt or has_exec,
-                **{
-                    k: (int(v) if (v := row.get(k)) is not None else None)
-                    for k in ("rtt_p50_us", "rtt_p95_us", "rtt_p99_us", "rtt_max_us", "exec_p50_us", "exec_p95_us")
-                },
-            },
-            "matrix_staleness": {
-                "l2_evaluated": l2_evaluated,
-                "l2_high_count": l2_high,
-                "l2_high_pct": round(l2_high_pct, 2),
-                "is_stale": l2_evaluated >= 100 and l2_high_pct > 25.0,
-                "threshold_pct": 25.0,
-            },
-            "l2_enforce": None if _is_analyst_request(request) else l2_enforce_readiness_block(service_id),
-        }
+    is_analyst = _is_analyst_request(request)
 
-    return _cached(("scoring-health", service_id, since_hours, win_disc), _produce)
+    def _produce() -> dict:
+        if is_analyst:
+            row = _health_snapshot_row(service_id, src, ts_pred, has_rtt, has_exec)
+            l2_enforce = None
+        else:
+
+            def _run_l2() -> dict:
+                from backend.core.metadata import pg_pool
+
+                try:
+                    return l2_enforce_readiness_block(service_id)
+                finally:
+                    pg_pool.release_thread_connection()
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                row_fut = pool.submit(
+                    contextvars.copy_context().run, _health_snapshot_row, service_id, src, ts_pred, has_rtt, has_exec
+                )
+                l2_fut = pool.submit(contextvars.copy_context().run, _run_l2)
+                row = row_fut.result()
+                l2_enforce = l2_fut.result()
+        return _build_scoring_health_payload(since_hours, has_rtt, has_exec, row, l2_enforce)
+
+    return _cached(("scoring-health", service_id, since_hours, win_disc, is_analyst), _produce)
+
+
+_ORIG_SCORE_DISTRIBUTION = scoring_score_distribution
+_ORIG_COMPLIANCE_BREAKDOWN = scoring_compliance_breakdown
+_ORIG_LATENCY_TIMESERIES = scoring_latency_timeseries
+_ORIG_HEALTH = scoring_health
 
 
 @router.get(
-    "/{service_id}/scoring/evaluation", response_model=ScoringEvaluationResponse, response_model_exclude_unset=True
+    "/{service_id}/scoring/evaluation",
+    response_model=ScoringEvaluationResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require_admin)],
 )
 def scoring_evaluation(
     service_id: str = Path(...),
@@ -539,19 +1352,31 @@ def scoring_evaluation(
             min_check := _check_min_samples(n_good, n_bad, n_neutral=n_neutral, matrix_version=matrix_version)
         ) is not None:
             return min_check
-        matrix = _load_matrix(service_id)
-        if matrix is None:
-            return {
-                "has_min_samples": True,
-                "min_per_class": _MIN_LABELS_PER_CLASS,
-                "n_good": n_good,
-                "n_bad": n_bad,
-                "n_neutral": n_neutral,
-                "matrix_version": matrix_version,
-                "error": "Trained matrix is missing (no local compute/scorer/matrix_<service_id>.json "
-                "and no FOS copy). Run Retrain Matrix from the Session Scoring page (POST /api/session-scoring/retrain) to produce one.",
-            }
-        label_rows = _labels.list_labels(service_id)
+
+        def _load_labels() -> list[dict]:
+            from backend.core.metadata import pg_pool
+
+            try:
+                return _labels.list_labels(service_id)
+            finally:
+                pg_pool.release_thread_connection()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            matrix_fut = pool.submit(contextvars.copy_context().run, _load_matrix, service_id)
+            labels_fut = pool.submit(contextvars.copy_context().run, _load_labels)
+            matrix = matrix_fut.result()
+            if matrix is None:
+                return {
+                    "has_min_samples": True,
+                    "min_per_class": _MIN_LABELS_PER_CLASS,
+                    "n_good": n_good,
+                    "n_bad": n_bad,
+                    "n_neutral": n_neutral,
+                    "matrix_version": matrix_version,
+                    "error": "Trained matrix is missing (no local compute/scorer/matrix_<service_id>.json "
+                    "and no FOS copy). Run Retrain Matrix from the Session Scoring page (POST /api/services/{service_id}/scoring/retrain) to produce one.",
+                }
+            label_rows = labels_fut.result()
         labeled_sessions = _reconstruct_labeled_sessions(service_id, label_rows)
         result = evaluate_from_persisted_scores(labeled_sessions)
         return {
@@ -572,7 +1397,12 @@ def scoring_evaluation(
     return _cached(("scoring-evaluation", service_id, n_good, n_bad, n_neutral), _produce)
 
 
-@router.get("/{service_id}/scoring/curves", response_model=ScoringCurvesResponse, response_model_exclude_unset=True)
+@router.get(
+    "/{service_id}/scoring/curves",
+    response_model=ScoringCurvesResponse,
+    response_model_exclude_unset=True,
+    dependencies=[Depends(require_admin)],
+)
 def scoring_curves(
     service_id: str = Path(...),
     request: Request = None,  # type: ignore[assignment]
@@ -598,7 +1428,7 @@ def scoring_curves(
                 "min_per_class": _MIN_LABELS_PER_CLASS,
                 "n_good": n_good,
                 "n_bad": n_bad,
-                "note": "labels exist but none of their sids have landed in DuckDB yet",
+                "note": "labels exist but none of their sids have landed in ClickHouse yet",
             }
         total_pos = sum(1 for _, lbl in scored if lbl == "bad")
         total_neg = sum(1 for _, lbl in scored if lbl == "good")
@@ -641,17 +1471,23 @@ def scoring_threshold_preview(
     service_id: str = Path(...),
     threshold: int = Query(default=75, ge=0, le=100),
     since_hours: int = Query(default=24, ge=1, le=168),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Preview flagged vs passed confusion counts at a given enforcement threshold."""
     import backend.scoring as _labels
 
-    src, _cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, since_hours)
+    src, _cols, ts_pred, win_disc = _prepare_scoring_query(
+        request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
+    )
     threshold_int = int(threshold)
+
+    is_analyst = _is_analyst_request(request)
 
     def _produce() -> dict:
         sid_to_label = {row["sid"]: row["label"] for row in _labels.list_labels(service_id) if row.get("sid")}
         labeled_pairs = [(s, lbl) for s, lbl in sid_to_label.items() if s]
-        counts_row = _scoring_repo.threshold_preview_counts(service_id, src, ts_pred, threshold_int, labeled_pairs)
+        counts_row = _threshold_preview_counts(service_id, src, ts_pred, threshold_int, labeled_pairs)
         total, flagged_total = int(counts_row.get("total") or 0), int(counts_row.get("flagged_total") or 0)
         passed_total = total - flagged_total
         flagged_good, flagged_bad, passed_good, passed_bad = (
@@ -691,10 +1527,27 @@ def scoring_session_events(
     service_id: ServiceId,
     sid: str = Path(..., description="Edge session id (12-hex chars)"),
     since_days: int = Query(default=30, ge=1, le=90),
+    end_time: str | None = Query(default=None),
+    clamp_end: str | None = Query(default=None),
 ) -> dict:
     """Return the event timeline for a single session (up to 500 events)."""
     _enforce_scoring_service_scope(request, service_id)
-    ts_pred, disc = _scoring_time_window(request, int(since_days) * 24)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+        raise HTTPException(
+            status_code=400,
+            detail=make_error("invalid_sid", "Session id must be 1-64 alphanumeric, underscore, or hyphen characters"),
+        )
+    analyst_session = getattr(getattr(request, "state", None), "analyst_session", None)
+    if mask_ips_for(analyst_session):
+        raise HTTPException(
+            status_code=403,
+            detail=make_error(
+                "pii_policy_violation",
+                "Raw session event drill-down is blocked when IP masking is enabled",
+                field="sid",
+            ),
+        )
+    ts_pred, disc = _scoring_time_window(request, int(since_days) * 24, end_time=end_time, clamp_end=clamp_end)
     grouped = _fetch_session_events(
         service_id, [sid], since_days=since_days, ts_predicate=(ts_pred if disc is not None else None)
     )
@@ -735,74 +1588,6 @@ def scoring_evaluation_per_reason(service_id: ServiceId) -> dict:
     return _cached(cache_key, _produce)
 
 
-@router.get(
-    "/{service_id}/scoring/dashboard",
-    response_model=ScoringDashboardResponse,
-    response_model_exclude_unset=True,
-    dependencies=[Depends(require_admin)],
-)
-def scoring_dashboard(
-    request: Request,
-    service_id: ServiceId,
-    since_hours: int = Query(default=24, ge=1, le=168),
-    threshold: int = Query(default=75, ge=0, le=100, description="Preview cutoff for threshold-preview block"),
-) -> dict:
-    """One-shot composite dashboard payload across status, evaluation, health, charts, and config."""
-    from backend import config as svcconfig
-
-    n_good, n_bad, n_neutral = _label_counts(service_id)
-    cache_key = ("scoring-dashboard", service_id, since_hours, threshold, n_good, n_bad, n_neutral)
-
-    def _produce() -> dict:
-        import contextvars
-        from concurrent.futures import ThreadPoolExecutor
-
-        cfg = svcconfig.load_config(service_id)
-        status_block: dict = scoring_status(service_id=service_id) if cfg else {"enabled": False}
-        _table_columns(service_id)
-        tasks = {
-            "evaluation": lambda: scoring_evaluation(service_id=service_id),
-            "evaluation_per_reason": lambda: scoring_evaluation_per_reason(service_id=service_id),
-            "health": lambda: scoring_health(request=request, service_id=service_id, since_hours=since_hours),
-            "top_flagged": lambda: scoring_top_flagged(
-                request=request, service_id=service_id, since_hours=since_hours, limit=50
-            ),
-            "score_distribution": lambda: scoring_score_distribution(
-                request=request, service_id=service_id, since_hours=since_hours
-            ),
-            "compliance_breakdown": lambda: scoring_compliance_breakdown(
-                request=request, service_id=service_id, since_hours=since_hours
-            ),
-            "curves": lambda: scoring_curves(service_id=service_id),
-            "threshold_preview": lambda: scoring_threshold_preview(
-                request=request, service_id=service_id, threshold=threshold, since_hours=since_hours
-            ),
-        }
-        results: dict = {}
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futs = {k: pool.submit(contextvars.copy_context().run, fn) for k, fn in tasks.items()}
-            for k, fut in futs.items():
-                results[k] = fut.result()
-        return {
-            "since_hours": since_hours,
-            "threshold": threshold,
-            "status": status_block,
-            **results,
-            **{
-                ("config_threshold" if k == "threshold" else k): v
-                for k, v in _build_scoring_config_bundle(service_id).items()
-            },
-        }
-
-    return _cached(cache_key, _produce)
-
-
-def _dispatch_sessions_query(ctx: RequestContext, hs_fn, duck_fn) -> dict:
-    if ctx.high_scale is not None:
-        return hs_fn(ctx.high_scale)
-    return execute_with_stale_view_retry(ctx.con, ctx.source, duck_fn)
-
-
 def _seal_session_rows(rows: list[dict], service_id: str) -> None:
     for row in rows:
         row["session_token"] = seal_session_token(
@@ -823,33 +1608,27 @@ def sessions_endpoint(req: SessionsRequest, ctx: RequestContext = Depends(build_
             _now = datetime.now(UTC)
             end_time = end_time or _now.isoformat()
             start_time = start_time or (_now - timedelta(days=7)).isoformat()
+        from backend.high_scale.sessions import sessions_endpoint as hs_sessions
 
-        def _hs_list(hs):
-            from backend.high_scale.sessions import sessions_endpoint as hs_sessions
-
-            return hs_sessions(hs, req, start_time, end_time)
-
-        result = _dispatch_sessions_query(
-            ctx,
-            _hs_list,
-            lambda con: repo.get_sessions(
-                con=con,
-                src=ctx.source,
-                start_time=start_time,
-                end_time=end_time,
-                filters=req.filters,
-                page=req.page,
-                limit=req.limit,
-                sort_by=req.sort_by,
-                sort_dir=req.sort_dir,
-                flagged_only=req.flagged_only,
-                min_reqs_flag=req.min_reqs_flag,
-                min_4xx_pct_flag=req.min_4xx_pct_flag,
-                streaming_only=req.streaming_only,
-            ),
-        )
+        result = hs_sessions(require_high_scale(ctx), req, start_time, end_time)
         _seal_session_rows(result.get("sessions", []), ctx.service_id)
+        if mask_ips_for(ctx.analyst_session):
+            result["sessions"] = _scrub_string_leaves(result.get("sessions", []))
         return SessionsResponse.with_telemetry(**result)
+
+
+def _scrub_string_leaves(obj: object) -> object:
+    from backend.core.share_db import scrub_ip_text
+
+    if isinstance(obj, str):
+        return scrub_ip_text(obj) if obj and obj != "[redacted]" else obj
+    if isinstance(obj, dict):
+        return {k: _scrub_string_leaves(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_string_leaves(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_scrub_string_leaves(v) for v in obj)
+    return obj
 
 
 @sessions_router.post("/detail", response_model=SessionDetailResponse)
@@ -873,32 +1652,30 @@ def sessions_detail(req: SessionDetailRequest, ctx: RequestContext = Depends(bui
         if not ip or not start_raw or not end_raw:
             raise HTTPException(status_code=400, detail={"error": "ip, session_start, and session_end are required"})
         s_dt, e_dt = parse_iso_utc(start_raw), parse_iso_utc(end_raw)
-        if s_dt is not None and e_dt is not None and e_dt <= s_dt:
-            start_raw = (s_dt - timedelta(seconds=1)).isoformat()
-            end_raw = (e_dt + timedelta(seconds=1)).isoformat()
+        single_instant = s_dt if s_dt is not None and e_dt == s_dt else None
+        if single_instant is not None:
+            start_raw = (single_instant - timedelta(milliseconds=1)).isoformat()
+            end_raw = (single_instant + timedelta(milliseconds=1)).isoformat()
         start_time, end_time = ctx.clamp(start_raw, end_raw)
         if start_time is None or end_time is None:
             raise RuntimeError("clamp returned no bounds although both were supplied")
+        if single_instant is not None:
+            clamped_start, clamped_end = parse_iso_utc(start_time), parse_iso_utc(end_time)
+            if clamped_start is None or clamped_end is None or not clamped_start <= single_instant <= clamped_end:
+                raise HTTPException(
+                    status_code=400, detail={"error": "clamped time range is empty", "time_range_empty": True}
+                )
+            start_time = end_time = single_instant.isoformat()
+        from backend.high_scale.sessions import sessions_detail as hs_detail
 
-        def _hs_detail(hs):
-            from backend.high_scale.sessions import sessions_detail as hs_detail
+        res = hs_detail(require_high_scale(ctx), req, start_time, end_time, ip, ja4)
+        if mask_ips_for(ctx.analyst_session):
+            from backend.core.share_db import apply_pii_policy
 
-            return hs_detail(hs, req, start_time, end_time, ip, ja4)
-
-        res = _dispatch_sessions_query(
-            ctx,
-            _hs_detail,
-            lambda con: repo.get_session_detail(
-                con=con, src=ctx.source, ip=ip, ja4=ja4, session_start=start_time, session_end=end_time
-            ),
-        )
+            res = apply_pii_policy(dict(res), {"mask_ips": True})
+            if isinstance(res.get("data"), list):
+                res["data"] = _scrub_string_leaves(res["data"])
         return SessionDetailResponse.with_telemetry(**res)
-
-
-def _build_scoring_config_bundle(service_id: str) -> dict:
-    from . import scoring_admin
-
-    return scoring_admin._build_scoring_config_bundle(service_id)
 
 
 def l2_enforce_readiness_block(service_id: str) -> dict:
