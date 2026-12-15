@@ -1952,7 +1952,7 @@ export async function handleInsights(
             const wCount = n(r, "ottfb_w_cnt"), bCount = n(r, "ottfb_b_cnt");
             const wP95 = n(r, "ottfb_w_p95") / 1000.0, bP95 = n(r, "ottfb_b_p95") / 1000.0;
             if (wCount >= 10 && bCount >= 50 && bP95 > 0 && wP95 >= bP95 * 2 && wP95 - bP95 >= 1.0) {
-               add("empty", Math.round(wP95 * 1000), Math.round(bP95 * 1000), "ms P95", { regression_ratio: wP95 / bP95, requests: wCount }, wP95 >= bP95 * 5 ? "critical" : "warning");
+               add("empty", wP95, bP95, "ms P95", { regression_ratio: wP95 / bP95, requests: wCount }, wP95 >= bP95 * 5 ? "critical" : "warning");
             }
           } else if (d.id === "timeout_split") {
             const wCount = n(r, "oconnect_w_cnt"), bCount = n(r, "oconnect_b_cnt");
@@ -1960,10 +1960,10 @@ export async function handleInsights(
             const wr = n(r, "read_ms_w_p95") / 1000.0, br = n(r, "read_ms_b_p95") / 1000.0;
             if (wCount >= 10 && bCount >= 50) {
                if (bc > 0 && wc >= bc * 2 && wc - bc >= 0.5) {
-                 add("Origin Connect", Math.round(wc * 1000), Math.round(bc * 1000), "ms P95 connect", { requests: wCount, read_w_p95: Math.round(wr * 1000), read_b_p95: Math.round(br * 1000) }, "warning");
+                 add("Origin Connect", wc, bc, "ms P95 connect", { requests: wCount, read_w_p95: wr, read_b_p95: br }, "warning");
                }
                if (br > 0 && wr >= br * 2 && wr - br >= 0.5) {
-                 add("Origin Read", Math.round(wr * 1000), Math.round(br * 1000), "ms P95 read", { requests: wCount, connect_w_p95: Math.round(wc * 1000), connect_b_p95: Math.round(bc * 1000) }, "warning");
+                 add("Origin Read", wr, br, "ms P95 read", { requests: wCount, connect_w_p95: wc, connect_b_p95: bc }, "warning");
                }
             }
           } else if (wTotal >= 100 && bTotal >= (cache ? 200 : 100) && b >= (cache ? 40 : 30) && w <= b - (cache ? 15 : 20)) {

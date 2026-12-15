@@ -23,7 +23,7 @@ import {
   fixturePage,
 } from "./dashboard/summary-fixtures";
 import { fixtureSource, projectingSource, rangedReadsOnly } from "./dashboard/test-fixtures";
-import { queryCloudInsights } from "./insight-scans";
+import { insightFollowUpChunks, queryCloudInsights } from "./insight-scans";
 import {
   _coalesced_asn_aggregates,
   _coalesced_city_aggregates,
@@ -3281,6 +3281,9 @@ describe("P2-5 summary-backed Insights detectors", () => {
     elapsed_sum?: number | null;
     elapsed_count?: number | null;
     elapsed_hist?: Uint8Array | null;
+    resp_bytes_sum?: number;
+    ploss_sum?: number;
+    ploss_count?: number;
     overhead_hist?: Uint8Array | null;
     auth_path_sketch?: Uint8Array | null;
     not_found_path_sketch?: Uint8Array | null;
@@ -3311,6 +3314,9 @@ describe("P2-5 summary-backed Insights detectors", () => {
         { name: "elapsed_sum", type: "DOUBLE", data: rows.map((r) => r.elapsed_sum ?? null) },
         { name: "elapsed_count", type: "INT64", data: rows.map((r) => (r.elapsed_count == null ? null : BigInt(r.elapsed_count))) },
         { name: "elapsed_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.elapsed_hist ?? null) },
+        { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => r.resp_bytes_sum == null ? null : BigInt(r.resp_bytes_sum)) },
+        { name: "ploss_sum", type: "DOUBLE", data: rows.map((r) => r.ploss_sum ?? null) },
+        { name: "ploss_count", type: "INT64", data: rows.map((r) => r.ploss_count == null ? null : BigInt(r.ploss_count)) },
         { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.overhead_hist ?? null) },
         { name: "auth_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.auth_path_sketch ?? null) },
         { name: "not_found_path_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.not_found_path_sketch ?? null) },
@@ -3366,6 +3372,111 @@ describe("P2-5 summary-backed Insights detectors", () => {
   const exactStaleBrowser: SummaryRow = {
     bundle: "dim_totals", bucket: null, field: "!stale_browser:exact_v1", value: "ins_source",
   };
+
+  it.each(["complete", "missing one baseline day's connect evidence"] as const)(
+    "evaluates a 24h window over 168h of daily summaries: %s",
+    async (coverage) => {
+      const ids = [
+        "region_latency", "origin_latency_spike", "timeout_split", "network_asn_health",
+        "crawler_disparity", "payload_compression_regression",
+      ];
+      const fields = [
+        "timestamp", "server_region", "elapsed", "ottfb", "oconnect_ms", "asn", "ploss", "rtt_var",
+        "retrans", "ua", "referer", "ip", "resp_bytes", "url", "status", "resp_header_content_encoding",
+      ];
+      const sources = [...fields, "!source_coverage:complete_v1", "!sampling:unsampled_v2", "!status:positive_v1"];
+      const buffers: Record<string, ArrayBuffer> = {};
+      const files = Array.from({ length: 8 }, (_, day) => {
+        const start = Date.UTC(2025, 0, 1 + day);
+        const window = day === 7;
+        const crawlerRequests = window ? 5 : 1;
+        const hist = (us: number) => makeHist(Array(10).fill(us));
+        const rows: SummaryRow[] = [];
+        for (let hour = 0; hour < 24; hour++) {
+          const bucket = start + hour * HOUR;
+          for (const field of sources) {
+            if (day === 3 && coverage !== "complete" && field === "oconnect_ms") continue;
+            rows.push({ bundle: "dim_totals", bucket, field, value: "ins_source", truncated: false });
+          }
+          const group = (bundle: string, field: string, value: string, requests: number, metrics: Partial<SummaryRow>) => {
+            rows.push(
+              { bundle: "dim_totals", bucket, field, value: bundle, truncated: false, requests },
+              { bundle, bucket, field, value, requests, ...metrics },
+            );
+          };
+          group("dims", "proto", "HTTP/2", 100, { resp_bytes_sum: 1_000_000 });
+          group("ins_lat", "server_region", "EU", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 900_000 : 150_000) });
+          group("ins_lat", "ottfb", "all", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 600_000 : 100_000) });
+          group("ins_lat", "timeout_split", "connect", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 180_000 : 20_000) });
+          rows.push({ bundle: "ins_lat", bucket, field: "timeout_split", value: "read", elapsed_count: 10, elapsed_hist: hist(window ? 420_000 : 80_000) });
+          group("ins_asn", "health", "64512", 100, { ploss_count: 100, ploss_sum: window ? 12 : 1 });
+          group("ins_url", "url", "/app.js", 10, {});
+          group("urls", "url", "/app.js", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 900_000 : 150_000) });
+          group("ins_url", "pcr", "/app.js", 10, { count: window ? 8 : 1 });
+          group("crawler_ua", "ua", "ExampleBot/1.0", crawlerRequests, { resp_bytes_sum: crawlerRequests * 20_000 });
+          rows.push(
+            { bundle: "field_totals", bucket, field: "asn", value: null, count: 100, truncated: false },
+            { bundle: "all_fields", bucket, field: "asn", value: "64512", count: 100 },
+            { bundle: "field_totals", bucket, field: "ua", value: null, count: crawlerRequests, truncated: false },
+            { bundle: "all_fields", bucket, field: "ua", value: "ExampleBot/1.0", count: crawlerRequests },
+            { bundle: "field_ip_totals", bucket, field: "_ref_stem", value: null, count: 1, truncated: false },
+            { bundle: "all_fields_ip", bucket, field: "_ref_stem", value: "example", count: 1, ip_sketch: makeHll(["192.0.2.1"]) },
+          );
+        }
+        const key = `processed/summary_bundle/request/year=2025/month=01/day=0${day + 1}/day_bundle=c24-n2400-h0000000000000001.parquet`;
+        const bytes = writeSummaryParquet(rows);
+        buffers[key] = bytes;
+        return { key, start: new Date(start).toISOString(), end: new Date(start + 24 * HOUR).toISOString(),
+          size: bytes.byteLength, rows: 2400, kind: "day" as const, sources: 24 };
+      });
+      const src = projectingSource(fixtureSource([], buffers, { json: [], files: [] }, [fixturePage(files)]), buffers);
+      const request = {
+        service_id: "example", enabled_log_fields: fields, earliest_log_at: files[0].start,
+        window_size_hrs: 24, baseline_hours: 168, clamp_end: files[7].end,
+      };
+      const result = (await insightsFromRollup(request, [], src, signal))!;
+      expect(result).toMatchObject({
+        baseline_start: files[0].start, baseline_end: files[7].start,
+        window_start: files[7].start, window_end: files[7].end, window_total_requests: 2400,
+      });
+      const raw = coverage === "complete" ? [] : ["timeout_split"];
+      expect(result.deferred_detectors.filter((id) => ids.includes(id))).toEqual(raw);
+      const card = (id: string) => result.insights.find((item) => item.id === id)!;
+      expect(card("region_latency").items).toMatchObject([{ label: "EU", current_val: 900, baseline_val: 150 }]);
+      expect(card("origin_latency_spike").items).toMatchObject([
+        { unit: "ms P95", current_val: 600, baseline_val: 100, meta: { requests: 240 } },
+      ]);
+      if (coverage === "complete") {
+        expect(card("timeout_split").items).toMatchObject([
+          { label: "Origin Read", current_val: 420, baseline_val: 80, meta: { requests: 240, connect_w_p95: 180, connect_b_p95: 20 } },
+          { label: "Origin Connect", current_val: 180, baseline_val: 20, meta: { requests: 240, read_w_p95: 420, read_b_p95: 80 } },
+        ]);
+      } else {
+        expect(card("timeout_split")).toMatchObject({ placeholder: true, items: [] });
+      }
+      expect(card("network_asn_health").items).toMatchObject([
+        { unit: "% packet loss", current_val: 12, baseline_val: 1, meta: { asn: 64512, ploss_samples: 2400 } },
+      ]);
+      expect(card("crawler_disparity").items).toMatchObject([
+        { current_val: 120, baseline_val: 168, meta: { referrals: 1, w_bytes: 2_400_000, bandwidth_share_pct: 10 } },
+      ]);
+      expect(card("payload_compression_regression").items).toMatchObject([
+        { label: "/app.js", current_val: 80, baseline_val: 10, meta: { window_requests: 240, baseline_requests: 1680 } },
+      ]);
+      const baseline = (await insightsBaselineFromRollup(request, [], src, signal))!;
+      const { rollup } = structuredClone(insightsBaselineRollup(baseline));
+      const chunks = insightFollowUpChunks(ids, {
+        deferred: insightsDeferredDetectors(rollup),
+        schemaUnevaluated: insightsSchemaUnevaluatedDetectors(rollup),
+      });
+      expect(chunks.filter((chunk) => chunk.summaryCovered).flatMap((chunk) => chunk.ids).sort())
+        .toEqual(ids.filter((id) => !raw.includes(id)).sort());
+      expect(chunks.filter((chunk) => !chunk.summaryCovered).flatMap((chunk) => chunk.ids)).toEqual(raw);
+      expect(src.log.json).toEqual([]);
+      expect(src.log.summary).toHaveLength(1);
+      expect(new Set([...src.log.files, ...src.ranges])).toEqual(new Set(files.map((file) => file.key)));
+    },
+  );
 
   it("carries generated coverage requirements past quiet bounds without disabling independent bounds", async () => {
     const contracts = [

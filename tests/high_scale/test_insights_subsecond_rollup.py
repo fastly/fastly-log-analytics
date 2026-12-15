@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -852,6 +854,108 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
     assert "countIf(has_tls) AS tls_populated" in outer_select
     assert "countIf(is_v6) AS ipv6_rows" in outer_select
     assert res.model_dump()["fingerprint_coverage"]["tls_ciphers_sha"] == 0.4
+
+
+@pytest.mark.parametrize("legacy_baseline", [False, True], ids=["complete", "mixed"])
+def test_insights_full_week_capture_evaluation(monkeypatch: pytest.MonkeyPatch, legacy_baseline: bool) -> None:
+    from chdb.session import Session
+
+    from backend.core.clickhouse.params import _date_value
+    from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+    from backend.models.analytics import InsightsResponse
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
+    monkeypatch.setattr("backend.utils.pop_utils.get_pop_lat_lon_map", lambda: {})
+    end = datetime(2025, 1, 9, tzinfo=UTC)
+    split = end - timedelta(hours=24)
+    start = split - timedelta(hours=168)
+    fx = _Fixture()
+    rows = []
+    # Uniform 225s spacing divides both sampling blocks, so scaled crawler counts are exact.
+    for i in range(192 * 16):
+        when = start + timedelta(seconds=225 * i)
+        current = when >= split
+        fields = dict(
+            pop="SJC",
+            server_region="US-West",
+            elapsed=800000 if current else 100000,
+            ottfb=600000 if current else 50000,
+            oconnect_ms=10,
+            asn=64500,
+            metro="807",
+            delivery_rate=1000000,
+            ploss=0.08 if current else 0.01,
+            rtt_var=5000,
+            retrans=0,
+            ua="ExampleBot/1.0",
+            referer="",
+            resp_bytes=2048,
+            status=200,
+            resp_header_content_encoding="" if current else "gzip",
+        )
+        row = fx.request(when, "/app.js", **fields)
+        row["custom_fields"] = _extract_custom_fields(fields)
+        rows.append(row)
+    if legacy_baseline:
+        del rows[0]["capture_v1"]
+        del rows[0]["custom_fields"]["_fla_encoding_captured_v1"]
+    rows.extend([fx.request(start - timedelta(milliseconds=1)), fx.request(end)])
+    fx.insert("request_facts", "request", rows)
+    enabled = frozenset({"timestamp", "ip", "url", *fields})
+    lock = threading.Lock()
+
+    class EmbeddedClient:
+        _enable_cf_rewrite_in_tests = True
+
+        def execute(
+            self, sql: str, params: dict[str, Any], *, settings: Mapping[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in params.items()}
+            if settings:
+                sql += " SETTINGS " + ", ".join(f"{k}='{v}'" for k, v in settings.items())
+            with lock:
+                return json.loads(str(db.query(sql, "JSON", params=bound)))["data"]
+
+    with Session() as db:
+        db.query(
+            "SET session_timezone='UTC'; SET date_time_input_format='best_effort'; "
+            "SET max_threads=1; SET output_format_json_quote_64bit_integers=0"
+        )
+        db.query(fx.seed)
+        service = make_ch_test_service(EmbeddedClient(), SERVICE, b"")
+        payload, partial = evaluator._evaluate(
+            service, 24, 168, None, end.isoformat(), False, "", {}, enabled, max_workers=1, bypass_history_cache=True
+        )
+    response = InsightsResponse.model_validate(payload)
+    cards = {card.id: card for card in response.insights}
+    assert not partial, {k: c.summary for k, c in cards.items() if c.severity == "error"}
+    assert response.baseline_start == start.isoformat()
+    assert response.baseline_end == response.window_start == split.isoformat()
+    assert response.window_end == end.isoformat()
+    assert response.window_total_requests == 384
+    expected = {
+        "region_latency": (800, 100),
+        "origin_latency_spike": (600, 50),
+        "timeout_split": (590, 40),
+        "network_asn_health": (8, 1),
+        "crawler_disparity": (384, 2688),
+        "payload_compression_regression": (100, 0),
+    }
+    for name, values in expected.items():
+        card = cards[name]
+        if legacy_baseline:
+            assert card.severity == "info" and not card.items, name
+            assert card.not_evaluated and card.not_evaluated.reason == "source_coverage", name
+        else:
+            assert card.severity in {"warning", "critical"} and not card.not_evaluated, name
+            (item,) = card.items
+            assert (item.current_val, item.baseline_val) == values, name
+            if card.id == "payload_compression_regression":
+                compression = card.items[0].meta
+                assert (compression.window_requests, compression.baseline_requests) == (384, 2688)
 
 
 def test_insights_history_and_security_overview_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
