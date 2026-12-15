@@ -664,6 +664,32 @@ jobs:
       - name: Cloud browser engine tests & STATIC_EXPORT verification
         run: make cloud-browser-test
 
+      # cargo accepts manifests the Fastly CLI cannot read, so build the release
+      # package exactly as a deploy does, with the CLI version deploys use.
+      - name: Install Fastly CLI
+        run: |
+          FASTLY_CLI_VERSION=16.1.0
+          case "$(uname -m)" in
+            x86_64)
+              ARCH=amd64
+              FASTLY_CLI_SHA256=48e8b1dcf9fbe44c21fac06e32c3f9f670c1e9c611776199bfe61990e6dbe7ad
+              ;;
+            aarch64)
+              ARCH=arm64
+              FASTLY_CLI_SHA256=89f7f06e5f9fe5c2aa8e3f8dd45213caae4797bc41534ecdead04131d82baa0e
+              ;;
+            *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -sSfL "https://github.com/fastly/cli/releases/download/v${FASTLY_CLI_VERSION}/fastly_v${FASTLY_CLI_VERSION}_linux-${ARCH}.tar.gz" \
+            -o /tmp/fastly-cli.tar.gz
+          echo "${FASTLY_CLI_SHA256}  /tmp/fastly-cli.tar.gz" | sha256sum -c -
+          sudo tar -xz -f /tmp/fastly-cli.tar.gz -C /usr/local/bin fastly
+          rm -f /tmp/fastly-cli.tar.gz
+          fastly version
+
+      - name: Cloud release build with the Fastly CLI
+        run: make cloud-build
+
       - name: Install Cloud acceptance browser
         run: cd frontend && npx playwright install --with-deps chromium
 
