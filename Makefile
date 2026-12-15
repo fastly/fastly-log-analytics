@@ -55,8 +55,8 @@ compute-lint:
 .PHONY: compute-wasm-check cloud-infra-test cloud-browser-test cloud-e2e cloud-ci
 
 compute-wasm-check:
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo check -p fastly-logs-parquet-shell --locked --target wasm32-wasip1 --bin flp
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy -p fastly-logs-parquet-shell --locked --target wasm32-wasip1 --bin flp -- -D warnings
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo check -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin flp
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin flp -- -D warnings
 
 cloud-infra-test:
 	PYTHONPATH=. uv run pytest -p tests.skip_gate compute/cloud/infra compute/cloud/tools -o addopts="-q -rs --strict-markers"
@@ -361,11 +361,11 @@ release-confidence-tests:
 		tests/remote_access/test_middleware.py::test_admin_attachment_analyst_scope_and_revocation_lifecycle \
 		tests/routers/test_services_router.py::test_custom_field_lifecycle_validates_changes_rejects_unsupported_values_and_removes
 	cd frontend && STATIC_EXPORT=1 NEXT_PUBLIC_DEPLOYMENT_MODE=cloud npx vitest run lib/cloud-engine/dashboard/bounded-scan.test.ts
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest canonical_fixture_has_cross_stack_ingest_parity
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest canonical_fixture_six_paginated_objects_interrupted_publication_parity
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test ingest storage_tree_replays_the_same_cursor_after_a_failed_list
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test route_auth analyst_attachment_is_read_only_and_revocation_invalidates_the_session
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-logs-parquet-shell --test service_jobs custom_field_lifecycle_rejects_bad_types_and_allows_change_and_removal_before_commit
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-log-analytics-cloud --test ingest canonical_fixture_has_cross_stack_ingest_parity
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-log-analytics-cloud --test ingest canonical_fixture_six_paginated_objects_interrupted_publication_parity
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-log-analytics-cloud --test ingest storage_tree_replays_the_same_cursor_after_a_failed_list
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-log-analytics-cloud --test route_auth analyst_attachment_is_read_only_and_revocation_invalidates_the_session
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo test --locked -p fastly-log-analytics-cloud --test service_jobs custom_field_lifecycle_rejects_bad_types_and_allows_change_and_removal_before_commit
 
 # Offline release soak: no deploy, browser, or generated live traffic. The
 # ignored simulation asserts sustained-ingest backlog, scan lag, and latency.

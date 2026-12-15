@@ -18,18 +18,18 @@ REPO_ROOT := $(abspath $(CURDIR)/../..)
 trim-target:
 	@size_kb=$$(du -sk ../target 2>/dev/null | cut -f1); \
 	if [ -n "$$size_kb" ] && [ "$$size_kb" -gt $$(( $(TARGET_MAX_GB) * 1024 * 1024 )) ]; then \
-		echo "target/ is $$(( size_kb / 1024 / 1024 )) GB, over $(TARGET_MAX_GB) GB: removing stale fastly-logs-parquet-shell artifacts"; \
-		cargo clean --manifest-path ../Cargo.toml -p fastly-logs-parquet-shell && \
-		cargo clean --manifest-path ../Cargo.toml -p fastly-logs-parquet-shell --release && \
-		cargo clean --manifest-path ../Cargo.toml -p fastly-logs-parquet-shell --release --target wasm32-wasip1; \
+		echo "target/ is $$(( size_kb / 1024 / 1024 )) GB, over $(TARGET_MAX_GB) GB: removing stale fastly-log-analytics-cloud artifacts"; \
+		cargo clean --manifest-path ../Cargo.toml -p fastly-log-analytics-cloud && \
+		cargo clean --manifest-path ../Cargo.toml -p fastly-log-analytics-cloud --release && \
+		cargo clean --manifest-path ../Cargo.toml -p fastly-log-analytics-cloud --release --target wasm32-wasip1; \
 	fi
 
 test: trim-target
 	@rc=0; \
 	if command -v cargo-nextest > /dev/null || [ -x "$$HOME/.cargo/bin/cargo-nextest" ]; then \
-		PATH="$$HOME/.cargo/bin:$$PATH" cargo nextest run --manifest-path ../Cargo.toml -p fastly-logs-parquet-shell -p compute-common --locked --all-targets --no-fail-fast || rc=1; \
+		PATH="$$HOME/.cargo/bin:$$PATH" cargo nextest run --manifest-path ../Cargo.toml -p fastly-log-analytics-cloud -p compute-common --locked --all-targets --no-fail-fast || rc=1; \
 	else \
-		PATH="$$HOME/.cargo/bin:$$PATH" cargo test --manifest-path ../Cargo.toml -p fastly-logs-parquet-shell -p compute-common --locked --all-targets || rc=1; \
+		PATH="$$HOME/.cargo/bin:$$PATH" cargo test --manifest-path ../Cargo.toml -p fastly-log-analytics-cloud -p compute-common --locked --all-targets || rc=1; \
 	fi; \
 	if [ -d "$(REPO_ROOT)/frontend/lib/cloud-engine" ] && find "$(REPO_ROOT)/frontend/lib/cloud-engine" -name '*.test.ts*' 2>/dev/null | grep -q .; then \
 		(cd "$(REPO_ROOT)/frontend" && npx vitest run lib/cloud-engine) || rc=1; \
@@ -41,9 +41,9 @@ test: trim-target
 
 soak:
 	@if command -v cargo-nextest > /dev/null || [ -x "$$HOME/.cargo/bin/cargo-nextest" ]; then \
-		PATH="$$HOME/.cargo/bin:$$PATH" cargo nextest run --manifest-path ../Cargo.toml --release -p fastly-logs-parquet-shell --locked --test ingest --run-ignored ignored-only --no-tests=fail -E 'test(/(^|::)simulation::(two_days_of_1s_ticks_at_52_files_per_period_convert_exactly_without_a_backlog|every_maintenance_stage_gets_a_turn_within_four_intervals_under_load)$$/)'; \
+		PATH="$$HOME/.cargo/bin:$$PATH" cargo nextest run --manifest-path ../Cargo.toml --release -p fastly-log-analytics-cloud --locked --test ingest --run-ignored ignored-only --no-tests=fail -E 'test(/(^|::)simulation::(two_days_of_1s_ticks_at_52_files_per_period_convert_exactly_without_a_backlog|every_maintenance_stage_gets_a_turn_within_four_intervals_under_load)$$/)'; \
 	else \
-		PATH="$$HOME/.cargo/bin:$$PATH" cargo test --manifest-path ../Cargo.toml --release -p fastly-logs-parquet-shell --locked --test ingest simulation:: -- --ignored --nocapture; \
+		PATH="$$HOME/.cargo/bin:$$PATH" cargo test --manifest-path ../Cargo.toml --release -p fastly-log-analytics-cloud --locked --test ingest simulation:: -- --ignored --nocapture; \
 	fi
 
 lint:
