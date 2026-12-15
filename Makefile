@@ -55,8 +55,8 @@ compute-lint:
 .PHONY: compute-wasm-check cloud-infra-test cloud-browser-test cloud-e2e cloud-ci
 
 compute-wasm-check:
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo check -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin flp
-	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin flp -- -D warnings
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo check -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin fastly-log-analytics-cloud
+	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin fastly-log-analytics-cloud -- -D warnings
 
 cloud-infra-test:
 	PYTHONPATH=. uv run pytest -p tests.skip_gate compute/cloud/infra compute/cloud/tools -o addopts="-q -rs --strict-markers"

@@ -14,7 +14,7 @@ path = "src/test_server.rs"
 name = "fastly_log_analytics"
 
 [[bin]]
-name = "flp"
+name = "fastly-log-analytics-cloud"
 path = "src/main.rs"
 test = false
 bench = false
