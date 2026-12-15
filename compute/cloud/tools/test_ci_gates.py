@@ -187,9 +187,12 @@ def test_ci_workflow_curl_downloads_verify_sha256_checksums() -> None:
     dockerfile_falco = re.search(r"ARG FALCO_VERSION=([^\s]+)", dockerfile)
     assert dockerfile_falco is not None
     expected_falco_version = dockerfile_falco.group(1)
+    dockerfile_fastly = re.search(r"ARG FASTLY_CLI_VERSION=([^\s]+)", dockerfile)
+    assert dockerfile_fastly is not None
 
     checked_steps = 0
     falco_steps: list[str] = []
+    fastly_steps: list[str] = []
     for wf_path in sorted(workflows_dir.glob("*.yml")):
         workflow = yaml.safe_load(wf_path.read_text())
         for job_name, job in (workflow.get("jobs") or {}).items():
@@ -213,8 +216,12 @@ def test_ci_workflow_curl_downloads_verify_sha256_checksums() -> None:
                 assert "x86_64" in code and "aarch64" in code, f"{label} must handle x86_64 and aarch64"
                 if step.get("name") == "Install falco":
                     falco_steps.append(code)
+                if step.get("name") == "Install Fastly CLI":
+                    fastly_steps.append(code)
 
-    assert checked_steps == 6
+    assert checked_steps == 7
+    assert len(fastly_steps) == 1
+    assert f"FASTLY_CLI_VERSION={dockerfile_fastly.group(1)}" in fastly_steps[0]
     assert len(falco_steps) == 2
     for run in falco_steps:
         assert f"FALCO_VERSION={expected_falco_version}" in run

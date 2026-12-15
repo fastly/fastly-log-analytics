@@ -81,6 +81,7 @@ cloud-ci:
 	$(MAKE) vcl-test
 	$(MAKE) cloud-infra-test
 	$(MAKE) cloud-browser-test
+	$(MAKE) cloud-build
 	$(MAKE) cloud-e2e
 
 compute-audit:

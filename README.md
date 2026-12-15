@@ -25,7 +25,7 @@ You'll need:
 - **Object Storage enabled** on the account — it's a separately activated product, not on by default
 - At least one **VCL service** to stream logs from
 - **High-Scale edition runtime:** **Docker** (recommended) — or Python 3.12+, Node.js 26+, **ClickHouse**, and a **PostgreSQL 16** server for a manual install
-- **Cloud edition deploy:** `uv` (`Python 3.12+`), Node.js 26+, Fastly CLI (`>= 16.1.0`), [`falco`](https://github.com/ysugimoto/falco), a C compiler (`clang` on Linux), and **Rust 1.96.0** (pinned in `compute/rust-toolchain.toml`) with `wasm32-wasip1` (`rustup target add wasm32-wasip1`)
+- **Cloud edition deploy:** `uv` (`Python 3.12+`), Node.js 26+, Fastly CLI (`>= 18.0.0`, the version CI builds with), [`falco`](https://github.com/ysugimoto/falco), a C compiler (`clang` on Linux), and **Rust 1.96.0** (pinned in `compute/rust-toolchain.toml`) with `wasm32-wasip1` (`rustup target add wasm32-wasip1`)
 - *Optional:* a Fastly API token with the **Billing** permission to power the [Usage & Cost page](docs/pages/usage-and-cost.md)
 - *Optional (High-Scale edition):* [`falco`](https://github.com/ysugimoto/falco) to validate VCL during provisioning (High-Scale degrades gracefully without it)
 - *Optional:* **Rust 1.96.0** with `wasm32-wasip1` — also used if you rebuild the [Session Scoring](docs/session_scoring_runbook.md) Compute Wasm scorer from source

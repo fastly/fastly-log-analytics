@@ -56,9 +56,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM rust:1.100-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS scorer-builder
 
 ARG TARGETARCH
-ARG FASTLY_CLI_VERSION=16.1.0
-ARG FASTLY_CLI_SHA256_AMD64=48e8b1dcf9fbe44c21fac06e32c3f9f670c1e9c611776199bfe61990e6dbe7ad
-ARG FASTLY_CLI_SHA256_ARM64=89f7f06e5f9fe5c2aa8e3f8dd45213caae4797bc41534ecdead04131d82baa0e
+ARG FASTLY_CLI_VERSION=18.0.0
+ARG FASTLY_CLI_SHA256_AMD64=293850fef9192ebe6f051e1d285fb55ee7912c8244e9f1da7682584143b27d4c
+ARG FASTLY_CLI_SHA256_ARM64=225cccc9df5b97b6ffbf7bc4ba1aa45d7d5ae5de68dbacba27d9d9d26d2b51f1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates binaryen \
