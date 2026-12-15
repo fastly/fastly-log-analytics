@@ -74,6 +74,7 @@ const KEYS = new Set([
   "ins_asn/asn",
   "ins_asn/c_type_mix",
   "ins_asn/health",
+  "crawler_ua/ua",
   "urls/url",
   "shield_routes/route",
 ]);
@@ -86,7 +87,7 @@ const PRESENT = [
   "ins_ip/rfd_ja4", "ins_ip/rfd_ja3",
   "ins_lat/city", "ins_lat/pop", "ins_lat/server_region", "ins_lat/ottfb", "ins_lat/timeout_split", "ins_lat/metro_dr", "ins_lat/asn_metro",
   "ins_asn/asn", "ins_asn/c_type_mix", "ins_asn/health",
-  "urls/url", "shield_routes/route",
+  "crawler_ua/ua", "urls/url", "shield_routes/route",
   ...IP_SKETCH_FIELDS.map((field) => `all_fields_ip/${field}`),
 ];
 
@@ -114,6 +115,9 @@ const NEW_PROBE_TOKENS = [
 ];
 
 const asciiLower = (s: string) => s.replace(/[A-Z]+/g, (c) => c.toLowerCase());
+
+// summary.rs `is_crawler_ua` selects whole UAs. The detector groups them by stem later.
+const CRAWLER_UA = /bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|other|preview|headless|go-http-client|curl|wget|scrapy|aiohttp|httpx|okhttp|axios|python-[a-z0-9_.-]/i;
 
 const isNewProbeUrl = (url: string) => {
   if (!url) return false;
@@ -203,7 +207,7 @@ const isCompressedEncoding = (enc: string): boolean => {
 };
 
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v11",
+  id: "insights-residual-v12",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
@@ -221,6 +225,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
     const fieldIpSketches = new Map<string, Map<string, Hll>>(IP_SKETCH_FIELDS.map((field) => [field, new Map()]));
     const insUrl = new Map<string, RollupAgg>();
     const insUrlPcr = new Map<string, RollupAgg>();
+    const crawlerUa = new Map<string, RollupAgg>();
     const insIp = new Map<string, RollupAgg>();
     const insIpWin = new Map<string, RollupAgg>();
     const insIpRsa = new Map<string, RollupAgg>();
@@ -257,7 +262,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const kind = kinds.get(field);
           if (field === "timestamp") return kind === "ts";
           if (field === "edge") return kind === "b";
-          if (field === "status" || field === "elapsed") return kind === "i";
+          if (field === "status" || field === "elapsed" || field === "resp_bytes") return kind === "i";
+          if (field === "resp_header_content_encoding") return kind === "s" || kinds.get("content_encoding") === "s";
           if (strings.has(field)) return kind === "s";
           if (field === "delivery_rate") return ["i", "f"].includes(kind ?? "") || ["i", "f"].includes(kinds.get("tcpi_delivery_rate") ?? "");
           return kind === "i" || kind === "f";
@@ -289,9 +295,13 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const retransCol = columns.get("retrans") ?? empty;
         const clientRetransCol = columns.get("client_tcpi_delta_retrans") ?? empty;
         const metroCol = columns.get("metro") ?? empty;
-        const respBytesCol = columns.get("resp_bytes") ?? empty;
-        const encCol = columns.get("resp_header_content_encoding") ?? columns.get("content_encoding") ?? empty;
-        const hasEncodingCol = kinds.has("resp_header_content_encoding") || kinds.has("content_encoding");
+        const respBytesCol = int("resp_bytes");
+        const encCol = str("content_encoding");
+        const respEncCol = str("resp_header_content_encoding");
+        // Rust's Str::new ignores all-null columns, but an empty string is a logged identity response.
+        const hasEncodingCol = ["content_encoding", "resp_header_content_encoding"].some((name) =>
+          kinds.get(name) === "s" && Array.prototype.some.call(columns.get(name) ?? [], (value) => value != null));
+        if (!hasEncodingCol) covered.delete("resp_header_content_encoding");
         const reqHeaderBytesCol = columns.get("req_header_bytes") ?? empty;
         const hasReqHeaderBytesCol = kinds.has("req_header_bytes");
         const hasSourceMarkerCol = kinds.get("_fla_source_fields_v1") === "s";
@@ -377,7 +387,9 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           if (s !== null && s >= 500 && s <= 599) city.status5xx += weight;
 
           const proto = aggOf(protos, nonEmpty(protocol[i]) ?? nonEmpty(protoCol[i]) ?? "Other");
+          const respBytes = toNumber(respBytesCol[i]) ?? 0;
           proto.requests += weight;
+          proto.respBytes += respBytes * weight;
           if (s !== null && (s >= 400 || s === 0)) proto.errors += weight;
           if (s !== null && s >= 500 && s <= 599) proto.status5xx += weight;
 
@@ -414,16 +426,10 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             if (outcome === "hit") u.hitRequests += weight;
             else if (outcome === "miss") u.missRequests += weight;
             else if (outcome === "pass") u.passRequests += weight;
-            if (hasEncodingCol && s === 200 && isCompressiblePcrUrl(urlKey)) {
-              const respBytes = toFiniteNumber(respBytesCol[i]);
-              if (respBytes !== null && respBytes >= 1024) {
-                const pcr = aggOf(insUrlPcr, urlKey);
-                pcr.requests += weight;
-                const encVal = typeof encCol[i] === "string" ? (encCol[i] as string) : "";
-                if (!isCompressedEncoding(encVal)) {
-                  pcr.count += weight;
-                }
-              }
+            if (hasEncodingCol && s === 200 && respBytes >= 1024 && isCompressiblePcrUrl(urlKey)) {
+              const pcr = aggOf(insUrlPcr, urlKey);
+              pcr.requests += weight;
+              if (!isCompressedEncoding(encCol[i] || respEncCol[i] || "")) pcr.count += weight;
             }
             const timed = aggOf(urls, urlKey);
             timed.requests += weight;
@@ -448,6 +454,11 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           }
           const uaVal = nonEmpty(uaCol[i]);
           if (uaVal !== null) {
+            if (CRAWLER_UA.test(uaVal)) {
+              const crawler = aggOf(crawlerUa, uaVal);
+              crawler.requests += weight;
+              crawler.respBytes += respBytes * weight;
+            }
             const major = staleChromeMajor(uaVal);
             if (major !== null) {
               const sb = aggOf(staleBrowser, `Chrome ${major}`);
@@ -683,6 +694,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           truncated: new Set(),
           uncutGroups: new Set([...PRESENT, ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`)]),
           groups: new Map([
+            ["crawler_ua", new Map([["ua", crawlerUa]])],
             ["ins_url", new Map([["url", insUrl], ["pcr", insUrlPcr]])],
             ["ins_ip", new Map([
               ["ip", insIp],

@@ -1798,6 +1798,87 @@ describe("IP detectors from the window's ins_ip", () => {
   });
 });
 
+describe("1h + 1h Insights over fresh Parquet residuals", () => {
+  const start = Date.UTC(2025, 0, 1, 0, 15);
+  const fields = ["timestamp", "ua", "referer", "ip", "resp_bytes", "url", "status", "resp_header_content_encoding", "sample_prob"];
+  const detectors = ["crawler_disparity", "payload_compression_regression"];
+  const request = { ...body, enabled_log_fields: fields, clamp_end: new Date(start + 2 * HOUR).toISOString() };
+
+  function rawPair(gap?: string) {
+    const buffers: Record<string, ArrayBuffer> = {};
+    const files = [start, start + HOUR].map((from, hour) => {
+      const rows = Array.from({ length: 101 }, (_, i) => i);
+      const marker = sourceMarker(fields);
+      const bytes = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: rows.map((i) => new Date(from + i * 1000)) },
+          { name: "ua", type: "STRING", data: rows.map((i) => i < (hour ? 51 : 11)
+            ? `ExampleBot/${i % 2}` : i === 100 ? null : "Mozilla/5.0") },
+          { name: "referer", type: "STRING", data: rows.map((i) => i === 90 ? "https://example.test/" : null) },
+          { name: "ip", type: "STRING", data: rows.map((i) => i === 1 ? null : "192.0.2.1") },
+          { name: "resp_bytes", type: "INT64", data: rows.map((i) => i === 0 ? null : BigInt(32768)) },
+          { name: "status", type: "INT64", data: rows.map(() => BigInt(200)) },
+          { name: "url", type: "STRING", data: rows.map(() => "/main.js") },
+          { name: "resp_header_content_encoding", type: "STRING", data: rows.map((i) => i === 1 ? null : i <= (hour ? 80 : 10) ? "" : "Br") },
+          { name: "sample_prob", type: "DOUBLE", data: rows.map((i) => !hour && i === 3 && gap === "sampled" ? 0.5 : 1) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: rows.map((i) =>
+            !hour && i === 3 ? sourceMarker(fields.filter((field) => field !== gap)) : marker) },
+        ],
+      });
+      const key = `processed/request/residual-${hour}.parquet`;
+      buffers[key] = bytes;
+      return { key, start: new Date(from).toISOString(), end: new Date(from + HOUR).toISOString(),
+        size: bytes.byteLength, rows: rows.length };
+    });
+    return { src: fixtureSource([fixturePage(files)], buffers), buffers };
+  }
+
+  it("matches DuckDB findings including crawler site-byte share and compression percentages", async () => {
+    const { src, buffers } = rawPair();
+    const rolled = (await insightsFromRollup(request, [], src, signal))!;
+    expect(rolled.deferred_detectors.filter((id) => detectors.includes(id))).toEqual([]);
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    try {
+      for (const [key, bytes] of Object.entries(buffers)) {
+        await lease.ingestFile(key, key, bytes, undefined, undefined, "request", { deferView: true });
+      }
+      await lease.publishView();
+      const raw = await queryCloudInsights({ ...request, detectors }, {
+        engine: lease.readContext(), filters: [], maskIps: false, signal,
+      });
+      for (const id of detectors) {
+        const expected = raw.insights.find((card) => card.id === id)!.items;
+        expect(expected, id).toHaveLength(1);
+        const actual = rolled.insights.find((card) => card.id === id)!.items;
+        expect(actual, id).toMatchObject(expected);
+      }
+      expect(rolled.insights.find((card) => card.id === "crawler_disparity")!.items).toMatchObject([
+        { current_val: 51, baseline_val: 11, meta: { referrals: 1, w_bytes: 1_638_400, bandwidth_share_pct: 50 } },
+      ]);
+      expect(rolled.insights.find((card) => card.id === "payload_compression_regression")!.items).toMatchObject([
+        { current_val: 80, baseline_val: 10, meta: { window_requests: 100, baseline_requests: 100 } },
+      ]);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
+  it.each([
+    ["referer", ["crawler_disparity"]],
+    ["resp_header_content_encoding", ["payload_compression_regression"]],
+    ["sampled", detectors],
+  ] as const)("retains deferral for one baseline row with a %s gap", async (gap, deferred) => {
+    const result = (await insightsFromRollup(request, [], rawPair(gap).src, signal))!;
+    for (const id of detectors) {
+      const card = result.insights.find((candidate) => candidate.id === id)!;
+      if (deferred.some((name) => name === id)) expect(card).toMatchObject({ placeholder: true, items: [] });
+      else expect(card.items, id).toHaveLength(1);
+    }
+  });
+});
+
 describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment", () => {
   it("omits series5 and scopes expensive columns in INSIGHTS_SUMMARY_SPEC to their owning groups", () => {
     expect(INSIGHTS_SUMMARY_SPEC.groups.has("series5")).toBe(false);

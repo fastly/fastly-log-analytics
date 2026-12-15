@@ -3,9 +3,10 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { describe, expect, it } from "vitest";
 import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashboard/rollup-query";
 import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
+import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, rustF64 } from "./insights-residual";
-import { INSIGHTS_SUMMARY_SPEC } from "./insights-rollup";
+import { INSIGHTS_SUMMARY_SPEC, insightsDeferredDetectors } from "./insights-rollup";
 import { _coalesced_dim_aggregates, handleInsights } from "./insights";
 import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
 
@@ -43,6 +44,58 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("weights exact crawler UAs and site bytes, excluding clipped rows but not null IPs", async () => {
+    const uas = ["ExampleBot", "EXAMPLEBOT", "python-", "Python-requests", "Mozilla", null, "curl"];
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: uas.map((_, i) => new Date(i * 1000)) },
+        { name: "ua", type: "STRING", data: uas },
+        { name: "resp_bytes", type: "INT64", data: [10, 20, 30, 40, 50, 60, 70].map(BigInt) },
+        { name: "sample_prob", type: "DOUBLE", data: [1, 0.25, 1, 0.5, 1, 1, 1] },
+      ],
+    });
+    const rollup = await residualOf([raw], 0, 6000);
+    const crawlers = rollup.groups!.get("crawler_ua")!.get("ua")!;
+    expect([...crawlers.keys()]).toEqual(["ExampleBot", "EXAMPLEBOT", "Python-requests"]);
+    expect(crawlers.get("EXAMPLEBOT")).toMatchObject({ requests: 4, respBytes: 80 });
+    expect(crawlers.get("Python-requests")).toMatchObject({ requests: 2, respBytes: 80 });
+    expect(rollup.dims.get("proto")!.get("Other")!.respBytes).toBe(310);
+    expect(insightsDeferredDetectors(rollup).has("crawler_disparity")).toBe(true);
+  });
+
+  it("coalesces non-empty encoding strings per row and requires typed, marked capture", async () => {
+    const fields = ["url", "status", "resp_bytes", "resp_header_content_encoding"];
+    const marker = fixtureSourceMarker(fields, { completeProbability: true });
+    const raw = (encoding: Parameters<typeof parquetWriteBuffer>[0]["columnData"], proof = marker) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [1, 2, 3, 4].map((i) => new Date(i)) },
+          { name: "url", type: "STRING", data: Array(4).fill("/static.js") },
+          { name: "status", type: "INT64", data: Array(4).fill(BigInt(200)) },
+          { name: "resp_bytes", type: "INT64", data: Array(4).fill(BigInt(1024)) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: Array(4).fill(proof) },
+          ...encoding,
+        ],
+      });
+    const alias = { name: "content_encoding", type: "STRING" as const, data: ["GZIP", "", null, "identity"] };
+    const primary = { name: fields[3], type: "STRING" as const, data: [null, "br", null, "deflate"] };
+    for (const [columns, uncompressed] of [[[alias, primary], 2], [[alias], 3]] as const) {
+      const rollup = await residualOf([raw([...columns])]);
+      expect(insightsDeferredDetectors(rollup).has("payload_compression_regression")).toBe(false);
+      expect(rollup.groups!.get("ins_url")!.get("pcr")!.get("/static.js"))
+        .toMatchObject({ requests: 4, count: uncompressed });
+    }
+    for (const incomplete of [
+      raw([]),
+      raw([{ ...primary, type: "INT64", data: Array(4).fill(BigInt(1)) }]),
+      raw([{ ...primary, data: Array(4).fill(null) }]),
+      raw([alias], fixtureSourceMarker(["url", "status", "resp_bytes", "content_encoding"], { completeProbability: true })),
+    ]) {
+      const mixed = await residualOf([raw([primary]), incomplete]);
+      expect(insightsDeferredDetectors(mixed).has("payload_compression_regression")).toBe(true);
+    }
+  });
+
   it("counts clipped probe URL errors and drops proof when mixed with legacy summaries", async () => {
     const raw = parquetWriteBuffer({
       columnData: [
