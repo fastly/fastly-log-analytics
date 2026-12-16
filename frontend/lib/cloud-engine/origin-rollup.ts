@@ -1,6 +1,6 @@
 import type { Histogram } from "./dashboard/histogram";
 import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
-import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
+import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rebucketSeries, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs } from "./dashboard/rollup-query";
 import { parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {
@@ -398,31 +398,49 @@ export function originAggregatesFromRollup(
   };
 }
 
-/**
- * /network and /origin shielding analysis from `shield_routes` (window-local join
- * of edge `rid` to shield `prid`), ranked by requests desc and p50 desc.
- * Returns null when summaries predate `shield_routes`.
- */
+export function certifiedShieldRoutes(rollup: RollupResult["rollup"]) {
+  if (!rollup.uncutGroups?.has(SHIELD_ROUTE_PROOF) || rollup.truncated.has("shield_routes/route")
+    || !rollup.present?.has("series5/origin") || rollup.truncated.has("series5/origin")) return null;
+  const routes = rollupGroup(rollup, "shield_routes", "route");
+  if (!routes) return null;
+  let matched = 0;
+  for (const route of routes.values()) matched += route.requests;
+  const shields = sumAggs(rollup.series.get("origin")?.get("false")?.values() ?? []).requests;
+  return matched === shields ? routes : null;
+}
+
+export function unavailableShielding(
+  options?: { active_log_field_ids?: readonly string[]; edge_only?: boolean },
+) {
+  const missing: string[] = [];
+  if (!options?.edge_only && options?.active_log_field_ids) {
+    const enabled = new Set(options.active_log_field_ids);
+    for (const field of ["edge", "rid", "prid", "pop"]) if (!enabled.has(field)) missing.push(field);
+    if (!enabled.has("ottfb") && !enabled.has("ttfb")) missing.push("ttfb");
+  }
+  if (!options?.edge_only && !missing.length) return null;
+  return {
+    has_data: false, requires_fields: missing, edge_only: Boolean(options?.edge_only),
+    rows: [], total_routes: 0, truncated: false, error: false,
+  };
+}
+
 export function shieldingFromRollup(
   result: RollupResult,
   limit = 50,
   options?: { active_log_field_ids?: readonly string[]; edge_only?: boolean },
 ) {
-  if (options?.edge_only === true) {
-    return {
-      has_data: false,
-      requires_fields: [] as string[],
-      edge_only: true,
-      rows: [],
-      total_routes: 0,
-      truncated: false,
-      error: false,
-      _approx: true as const,
-      _approx_note: "≈ (window-local join)",
-    };
-  }
-  const routes = rollupGroup(result.rollup, "shield_routes", "route");
+  const unavailable = unavailableShielding(options);
+  if (unavailable) return unavailable;
+  const routes = certifiedShieldRoutes(result.rollup);
   if (!routes) return null;
+  return shapeShieldingRoutes(routes, limit);
+}
+
+export function shapeShieldingRoutes(
+  routes: ReadonlyMap<string, RollupAgg>,
+  limit: number,
+) {
   const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
   const shaped = [...routes].map(([key, agg]) => {
     const [edge_pop, shield_pop] = JSON.parse(key) as [string, string];
@@ -443,23 +461,17 @@ export function shieldingFromRollup(
   const keep = new Set([...byReqs.slice(0, safeLimit), ...byP50.slice(0, safeLimit)]);
   const rows = byReqs.filter((r) => keep.has(r));
   const total_routes = routes.size;
-  const truncated = total_routes > rows.length || result.rollup.truncated.has("shield_routes/route");
-  const activeSet = Array.isArray(options?.active_log_field_ids)
-    ? new Set(options.active_log_field_ids)
-    : null;
-  const requiresFields = activeSet
-    ? ["edge", "rid", "prid", "pop"].filter((f) => !activeSet.has(f))
-    : ([] as string[]);
+  const truncated = total_routes > rows.length;
   return {
-    has_data: rows.length > 0 && requiresFields.length === 0,
-    requires_fields: requiresFields,
-    edge_only: typeof options?.edge_only === "boolean" ? options.edge_only : false,
-    rows: requiresFields.length > 0 ? [] : rows,
-    total_routes: requiresFields.length > 0 ? 0 : total_routes,
-    truncated: requiresFields.length > 0 ? false : truncated,
+    has_data: rows.length > 0,
+    requires_fields: [],
+    edge_only: false,
+    rows,
+    total_routes,
+    truncated,
     error: false,
     _approx: true as const,
-    _approx_note: "≈ (window-local join)",
+    _approx_note: APPROX_EXACT_NOTE,
   };
 }
 

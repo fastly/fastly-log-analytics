@@ -24,6 +24,7 @@ pub(super) fn request_catalog_plan_id(
         "version": 3,
         "request_schema": schema,
         "summary_version": summary::SUMMARY_VERSION,
+        "shield_route_join": summary::SHIELD_JOIN,
         "categorical_counts": {
             "fields": fields,
             "recipes": catalog["categorical_rollups"],

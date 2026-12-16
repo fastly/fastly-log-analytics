@@ -1,6 +1,6 @@
 import { abortError } from "./abort";
 import { z } from "zod";
-import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
+import { streamCloudRange, type EnsureCloudRangeOptions, type RangeChunkInfo } from "./chunk-runner";
 import {
   answerRollupInWorker,
   dashboardIdentityInvalidationGeneration,
@@ -70,12 +70,14 @@ import {
   type ScoringRangeLoader,
 } from "./scoring-reads";
 import { buildNetworkWhereClause, handleNetworkRequest, handleNetworkRequestChunked, networkBundle, networkScanColumns, networkScans, type NetworkQueryParams } from "./network";
-import { isNetworkPartial, mergeNetworkPartial, networkRollupEligible } from "./network-rollup";
-import { CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rebucketSeries, rollupFilteredSeries, type PrefetchedRollupManifest, type RollupResult } from "./dashboard/rollup-query";
+import { isNetworkPartial, isShieldingPartial, mergeNetworkPartial, networkRollupEligible, type ShieldingPartial } from "./network-rollup";
+import { CACHE_V2_COLUMN, cacheOutcomesKnown, mergeTimeIntervals, queryRollup, rebucketSeries, rollupFilteredSeries, type PrefetchedRollupManifest, type RollupAgg, type RollupResult, type TimeInterval } from "./dashboard/rollup-query";
+import { Histogram } from "./dashboard/histogram";
+import { getOrCreateAgg } from "./residual-primitives";
 import { answerFromRollup } from "./rollup-answer";
 import { singleLowCardFilter } from "./rollup-sections";
 import { enrichShieldingRouteWithPopDistance, handleOriginRequest, handleOriginRequestChunked, originScanColumns } from "./origin";
-import { originRollupEligible } from "./origin-rollup";
+import { originRollupEligible, shapeShieldingRoutes } from "./origin-rollup";
 import { handlePerformanceRequest, handlePerformanceRequestChunked, performanceScanColumns } from "./performance";
 import { performanceRollupEligible } from "./performance-rollup";
 import { securityRollupEligible } from "./security-rollup";
@@ -1353,6 +1355,9 @@ async function cloudNetworkRollup(
     console.warn("fla: /network summaries failed; reading raw Parquet", error);
     return null;
   }
+  if (isShieldingPartial(answer)) {
+    return cloudNetworkShielding(request, path, entryMetaEpoch, { ...answer, start, end });
+  }
   if (!isNetworkPartial(answer)) return answer ? jsonResponse(answer, request) : null;
   const residual = await handleCloudRequest(new Request(request.url, {
     method: "POST", headers: request.headers, signal: request.signal,
@@ -1391,6 +1396,7 @@ async function cloudNetworkShielding(
   request: Request,
   path: string,
   entryMetaEpoch: number,
+  partial?: ShieldingPartial & { start: string; end: string },
 ): Promise<Response | null> {
   assertAdapterEpoch(request, entryMetaEpoch);
   const params = await readRequestParams(request) as NetworkQueryParams & Record<string, unknown>;
@@ -1400,7 +1406,7 @@ async function cloudNetworkShielding(
     return null;
   }
   const tokenWindow = params.network_residual ? null : resolveRangeTokenWindow(params.range_token, params.anchor);
-  let end = tokenWindow?.end ?? String(params.end_time ?? params.end ?? "");
+  let end = partial?.end ?? tokenWindow?.end ?? String(params.end_time ?? params.end ?? "");
   if (!end) {
     const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
     assertAdapterEpoch(request, entryMetaEpoch);
@@ -1408,7 +1414,7 @@ async function cloudNetworkShielding(
     const extents = await response.json() as { latest_log_at?: string | null };
     end = extents.latest_log_at ?? new Date().toISOString();
   }
-  const { start } = tokenWindow ?? queryRange({ ...params, end }, 24);
+  const { start } = partial ?? tokenWindow ?? queryRange({ ...params, end }, 24);
   const startMs = Date.parse(start);
   const endMs = Date.parse(end);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) {
@@ -1424,7 +1430,7 @@ async function cloudNetworkShielding(
     !hasFilterValues(params.filters) &&
     !hasFilterValues(params.custom_filters);
   const cacheKey = isUnfiltered
-    ? `${currentStoreMetaEpoch()}|${currentCloudMetadataEpoch()}|${dashboardIdentityInvalidationGeneration()}|${currentOpsCacheEpoch()}|${serviceId ?? ""}|${start}|${scanEnd}|${safeLimit}`
+    ? `${currentStoreMetaEpoch()}|${currentCloudMetadataEpoch()}|${dashboardIdentityInvalidationGeneration()}|${currentOpsCacheEpoch()}|${serviceId ?? ""}|${start}|${scanEnd}|${safeLimit}|${Boolean(partial)}`
     : null;
   if (cacheKey) {
     const cached = shieldingCache.get(cacheKey);
@@ -1461,29 +1467,19 @@ async function cloudNetworkShielding(
   try {
     await previous;
     assertAdapterEpoch(request, entryMetaEpoch);
-    const timeWhere = buildNetworkWhereClause({ start_time: start, end_time: end, service_id: serviceId });
     const shieldByPrid = new Map<string, Array<{ pop: string; ottfbUs: number | null }>>();
-    let minShieldTs = Infinity;
-    let maxShieldTs = -Infinity;
-
-    await streamCloudRange(
-      start,
-      scanEnd,
-      request.signal,
-      ["request"],
-      {
-        serviceId,
-        customFields,
-        projection: {
-          columns: [...SHIELDING_PHASE1_COLUMNS],
-          requireAnyColumns: ["prid"],
-        },
-      },
-      async (loaded) => {
+    const edgeIntervals: TimeInterval[] = [];
+    for (const iv of partial?.intervals ?? [{ startMs, endMs }]) {
+      let minShieldTs = Infinity;
+      let maxShieldTs = -Infinity;
+      const collectShields = async (loaded: DuckDBReadContext, chunk: RangeChunkInfo) => {
         loaded.assertCurrent();
         assertAdapterEpoch(request, entryMetaEpoch);
         const present = await loaded.getPresentColumns();
         if (present.size > 0 && (!present.has("prid") || !present.has("edge"))) return;
+        const timeWhere = buildNetworkWhereClause({
+          start_time: Math.max(iv.startMs, chunk.fromMs), end_time: Math.min(iv.endMs, chunk.toMs), service_id: serviceId,
+        });
         const popExpr = present.has("fastly_pop") && present.has("pop")
           ? 'COALESCE(NULLIF("pop", \'\'), "fastly_pop")'
           : present.has("fastly_pop")
@@ -1516,8 +1512,34 @@ async function cloudNetworkShielding(
             if (tsVal > maxShieldTs) maxShieldTs = tsVal;
           }
         }, request.signal);
-      },
-    );
+      };
+      await streamCloudRange(
+        partial ? new Date(iv.startMs).toISOString() : start,
+        partial ? new Date(iv.endMs).toISOString() : scanEnd,
+        request.signal,
+        ["request"],
+        {
+          serviceId, customFields,
+          projection: { columns: [...SHIELDING_PHASE1_COLUMNS], requireAnyColumns: ["prid"] },
+        },
+        collectShields,
+      );
+      if (Number.isFinite(minShieldTs)) {
+        edgeIntervals.push({
+          startMs: Math.max(startMs, Math.floor(minShieldTs - 600_000)),
+          endMs: Math.min(Date.parse(scanEnd), Math.ceil(maxShieldTs + 600_000)),
+        });
+      }
+    }
+
+    const mixed = partial ? new Map<string, RollupAgg>() : null;
+    if (mixed && partial) {
+      for (const [key, requests, hist] of partial.routes) {
+        const agg = getOrCreateAgg(mixed, key);
+        agg.requests = requests;
+        agg.hists.overhead = hist ? Histogram.fromBytes(hist) : null;
+      }
+    }
 
     const routeAcc = new Map<string, {
       edgePop: string;
@@ -1528,14 +1550,8 @@ async function cloudNetworkShielding(
     }>();
 
     if (shieldByPrid.size > 0) {
-      const scanEndMs = Date.parse(scanEnd);
-      const edgeFromMs = Number.isFinite(minShieldTs)
-        ? Math.max(startMs, Math.floor(minShieldTs - 600_000))
-        : startMs;
-      const edgeToMs = Number.isFinite(maxShieldTs)
-        ? Math.min(scanEndMs, Math.ceil(maxShieldTs + 600_000))
-        : scanEndMs;
-      if (edgeToMs > edgeFromMs) {
+      if (!edgeIntervals.length) edgeIntervals.push({ startMs, endMs: Date.parse(scanEnd) });
+      for (const { startMs: edgeFromMs, endMs: edgeToMs } of mergeTimeIntervals(edgeIntervals)) {
         const filterCols = extractFilterFieldNames(params.filters, params.custom_filters);
         const whereCols: string[] = [];
         if (params.filter_country) whereCols.push("country", "geo_country");
@@ -1566,15 +1582,15 @@ async function cloudNetworkShielding(
               },
             } : {},
           },
-          async (loaded) => {
+          async (loaded, chunk) => {
             loaded.assertCurrent();
             assertAdapterEpoch(request, entryMetaEpoch);
             const present = await loaded.getPresentColumns();
             if (present.size > 0 && (!present.has("rid") || !present.has("edge"))) return;
             const edgeWhere = buildNetworkWhereClause({
               ...params,
-              start_time: start,
-              end_time: end,
+              start_time: Math.max(edgeFromMs, chunk.fromMs),
+              end_time: Math.min(edgeToMs, endMs, chunk.toMs),
               ...(serviceId ? { service_id: serviceId } : {}),
               customColumnTypes: loaded.getCustomColumnTypes(),
             });
@@ -1604,6 +1620,14 @@ async function cloudNetworkShielding(
               const eOttfbRaw = r.ottfb_us != null ? Number(r.ottfb_us) : NaN;
               const eOttfbUs = Number.isFinite(eOttfbRaw) ? eOttfbRaw : null;
               for (const shield of shields) {
+                if (mixed) {
+                  const agg = getOrCreateAgg(mixed, JSON.stringify([edgePop, shield.pop]));
+                  agg.requests++;
+                  if (eOttfbUs !== null && shield.ottfbUs !== null) {
+                    (agg.hists.overhead ??= new Histogram()).add(Math.round(eOttfbUs - shield.ottfbUs));
+                  }
+                  continue;
+                }
                 const routeKey = `${edgePop}\0${shield.pop}`;
                 let entry = routeAcc.get(routeKey);
                 if (!entry) {
@@ -1668,7 +1692,7 @@ async function cloudNetworkShielding(
 
     const healthPayload: Record<string, unknown> = {
       available: true,
-      shielding_analysis: {
+      shielding_analysis: mixed ? shapeShieldingRoutes(mixed, safeLimit) : {
         has_data: rows.length > 0,
         rows,
         total_routes: allRoutes.length,

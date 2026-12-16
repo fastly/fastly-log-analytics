@@ -446,7 +446,7 @@ fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-const PARTIAL_VERSION: u32 = 5;
+const PARTIAL_VERSION: u32 = 6;
 
 /// The fingerprint a `partial=` name carries: its windows, state layout and catalog plan, so a
 /// partial written by a build with another plan is never a candidate. Its decode reads
@@ -1058,7 +1058,7 @@ const INS_ASN_COLS: &[(C, Op)] = &[
     (C::RetransCount, Sum),
 ];
 
-/// `shield_routes` (`route` field): window-local join of edge `rid` to shield `prid`;
+/// `shield_routes` (`route` field): edge `rid` to shield `prid`;
 /// `OverheadHist` holds `(edge_ottfb_us - shield_ottfb_us)` and `Errors` counts negative deltas.
 const SHIELD_ROUTES_COLS: &[(C, Op)] = &[
     (C::Requests, Sum),
@@ -1311,8 +1311,8 @@ const GROUPS: [Group; 23] = [
         name: "shield_routes",
         cols: SHIELD_ROUTES_COLS,
         timed: false,
-        fields: &["route"],
-        gated: &["route"],
+        fields: &["route", "!complete_v1"],
+        gated: &["route", "!complete_v1"],
     },
     Group {
         name: "filtered_rollups",
@@ -1858,8 +1858,121 @@ const SLICE_GROUPS: &[&str] = &[
     "slice_fields",
 ];
 
+// The source list is ordered by window, not POP. Keep a bounded neighborhood
+// across partials, settling each shield once after adjacent files have arrived.
+#[derive(Default)]
+struct ShieldJoin {
+    windows: BTreeMap<i64, Vec<u8>>,
+    settled_before: i64,
+}
+
+impl ShieldJoin {
+    fn push(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
+        const NEIGHBOR_MS: i64 = 60_000;
+        if bucket < self.settled_before
+            || legs.is_empty()
+            || !legs.len().is_multiple_of(summary::SHIELD_LEG_BYTES)
+        {
+            return None;
+        }
+        let cutoff = bucket.saturating_sub(NEIGHBOR_MS);
+        if self
+            .windows
+            .range(self.settled_before..cutoff.max(self.settled_before))
+            .next()
+            .is_some()
+        {
+            self.settle(cutoff, routes)?;
+            self.windows
+                .retain(|&ts, _| ts >= cutoff.saturating_sub(NEIGHBOR_MS));
+        }
+        let size: usize = self.windows.values().map(Vec::len).sum();
+        if size + legs.len() > summary::SHIELD_JOIN_LIMIT {
+            return None;
+        }
+        self.windows
+            .entry(bucket)
+            .or_default()
+            .extend_from_slice(legs);
+        Some(())
+    }
+
+    fn settle(&mut self, cutoff: i64, routes: &mut GroupAcc) -> Option<()> {
+        let mut edges = FastMap::default();
+        for leg in self
+            .windows
+            .values()
+            .flat_map(|b| b.chunks_exact(summary::SHIELD_LEG_BYTES))
+        {
+            match leg[19] {
+                0 => {}
+                1 if edges.insert(&leg[..16], leg).is_none() => {}
+                _ => return None,
+            }
+        }
+        let latency = |leg: &[u8]| u32::from_le_bytes(leg[20..24].try_into().expect("fixed leg"));
+        for bytes in self
+            .windows
+            .range(self.settled_before..cutoff)
+            .map(|(_, b)| b)
+        {
+            for shield in bytes
+                .chunks_exact(summary::SHIELD_LEG_BYTES)
+                .filter(|leg| leg[19] == 0)
+            {
+                let edge = *edges.get(&shield[..16])?;
+                let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
+                let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
+                let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
+                let cells = routes
+                    .values
+                    .entry(key)
+                    .or_default()
+                    .entry(0)
+                    .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
+                let [Cell::I(count), hist, Cell::I(errors)] = cells.as_mut_slice() else {
+                    return None;
+                };
+                *count += 1;
+                routes.total += 1;
+                let (e, s) = (latency(edge), latency(shield));
+                if e != u32::MAX && s != u32::MAX {
+                    let delta = i64::from(e) - i64::from(s);
+                    if matches!(hist, Cell::Null) {
+                        *hist = Cell::H(Box::default());
+                    }
+                    let Cell::H(h) = hist else { return None };
+                    h.add(delta);
+                    *errors += i64::from(delta < 0);
+                }
+                if routes.values.len() > summary::SHIELD_ROUTE_K {
+                    return None;
+                }
+            }
+        }
+        self.settled_before = cutoff;
+        Some(())
+    }
+
+    fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
+        let Some(join) = join else {
+            return out.put(&[0]);
+        };
+        out.put(&[1])?;
+        Acc::put_i64(out, join.settled_before)?;
+        Acc::put_u32(out, join.windows.len() as u32)?;
+        for (&ts, data) in &join.windows {
+            Acc::put_i64(out, ts)?;
+            Acc::put_u32(out, data.len() as u32)?;
+            out.put(data)?;
+        }
+        Ok(())
+    }
+}
+
 /// The merge state of a bundle under construction.
 struct Acc {
+    shield_join: Option<ShieldJoin>,
     /// Per hour bucket (ms): sums, IP sketch, `sample_capped` of any source.
     overview: BTreeMap<i64, (Vec<Cell>, Hll, bool)>,
     minutes: BTreeMap<i64, Vec<Cell>>,
@@ -1931,6 +2044,7 @@ fn retain_top<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher>(
 impl Acc {
     fn new(unit: Unit) -> Self {
         Self {
+            shield_join: matches!(unit, Unit::Hour).then(ShieldJoin::default),
             overview: BTreeMap::new(),
             minutes: BTreeMap::new(),
             fields: BTreeMap::new(),
@@ -2017,6 +2131,24 @@ impl Acc {
                     };
                     match bundle {
                         "overview" => {
+                            self.shield_join = self.shield_join.take().and_then(|mut join| {
+                                let index =
+                                    super::arrow::col::<BinaryArray>(&batch, summary::SHIELD_JOIN);
+                                let data = super::arrow::cell(index, i)?;
+                                if saw_overview
+                                    || cols.i(C::Requests, i)?
+                                        != (data.len() / summary::SHIELD_LEG_BYTES) as i64
+                                {
+                                    return None;
+                                }
+                                let g = group_index("shield_routes")?;
+                                join.push(
+                                    cols.i(C::Bucket, i)?,
+                                    data,
+                                    self.group_acc(g, "!pending"),
+                                )?;
+                                Some(join)
+                            });
                             saw_overview = true;
                             empty_overview &= cols.i(C::Requests, i) == Some(0);
                         }
@@ -2079,6 +2211,9 @@ impl Acc {
             acc.sources = acc.sources.saturating_add(weight);
         }
         self.sources = self.sources.saturating_add(weight);
+        if !saw_overview {
+            self.shield_join = None;
+        }
         if saw_overview && empty_overview {
             self.empty_sources = self.empty_sources.saturating_add(weight);
         }
@@ -2627,6 +2762,7 @@ impl Acc {
         Self::write_sample_section(out, &self.sample, &mut scratch)?;
         Self::write_pivots_section(out, &self.pivots, &mut scratch)?;
         Self::write_field_ip_sources_section(out, &self.field_ip_sources)?;
+        ShieldJoin::encode(self.shield_join.as_ref(), out)?;
         out.put(&[u8::from(self.foreign)])
     }
 
@@ -2667,6 +2803,7 @@ impl Acc {
             let field_ip_sources = std::mem::take(&mut self.field_ip_sources);
             Self::write_field_ip_sources_section(out, &field_ip_sources)?;
         }
+        ShieldJoin::encode(self.shield_join.as_ref(), out)?;
         out.put(&[u8::from(self.foreign)])
     }
 
@@ -3064,6 +3201,33 @@ impl Acc {
             let src_count = cur.u64()?;
             acc.field_ip_sources.insert(field, src_count);
         }
+        acc.shield_join = match cur.u8()? {
+            0 => None,
+            1 if matches!(unit, Unit::Hour) => {
+                let mut join = ShieldJoin {
+                    settled_before: cur.i64()?,
+                    ..Default::default()
+                };
+                let mut remaining = summary::SHIELD_JOIN_LIMIT;
+                for _ in 0..cur.u32()? {
+                    let ts = cur.i64()?;
+                    let n = cur.u32()? as usize;
+                    if n == 0
+                        || n > remaining
+                        || !n.is_multiple_of(summary::SHIELD_LEG_BYTES)
+                        || join.windows.contains_key(&ts)
+                    {
+                        return Err("partial_unreadable".to_string());
+                    }
+                    let mut bytes = vec![0; n];
+                    cur.read_exact_slice(&mut bytes)?;
+                    join.windows.insert(ts, bytes);
+                    remaining -= n;
+                }
+                Some(join)
+            }
+            _ => return Err("partial_unreadable".to_string()),
+        };
         acc.foreign = cur.u8()? != 0;
         if cur.remaining != 0 {
             return Err("partial_unreadable".to_string());
@@ -3120,6 +3284,30 @@ impl Acc {
         let top_k = unit.map(Unit::top_k);
         let sources = self.sources;
         let foreign = self.foreign;
+        let routes = &mut self.groups[group_index("shield_routes").expect("shield group")];
+        let mut joined = routes.remove("!pending").unwrap_or_default();
+        if let Some(mut join) = self.shield_join.take() {
+            if sources > 0
+                && !foreign
+                && !joined.truncated
+                && join.settle(i64::MAX, &mut joined).is_some()
+            {
+                joined.sources = sources;
+                routes.insert("route".into(), joined);
+                routes.insert(
+                    "!complete_v1".into(),
+                    GroupAcc {
+                        sources,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if !routes.get("route").is_some_and(|r| {
+            r.sources == sources && !r.truncated && r.values.len() <= summary::SHIELD_ROUTE_K
+        }) {
+            routes.remove("!complete_v1");
+        }
         let mut writer = super::convert::SummaryBatchWriter::try_new(
             summary::schema(),
             vec![
@@ -5895,6 +6083,102 @@ mod tests {
             .get("tenant")
             .filter(|f| acc.covered("tenant", f))
             .map(|f| f.total)
+    }
+
+    fn shield_window(offset: i64, legs: &[(bool, &str, &str, i64)], sampled: bool) -> Vec<u8> {
+        let start = 1_800_000_000 + offset;
+        let mut bits = [0_u8; 32];
+        bits[31] = 128;
+        for field in crate::catalog::data()["fields"].as_array().unwrap() {
+            if matches!(
+                field["id"].as_str(),
+                Some("edge" | "pop" | "rid" | "prid" | "ottfb" | "sample_prob")
+            ) {
+                let slot = field["wire_slot"].as_u64().unwrap() as usize;
+                bits[slot / 8] |= 1 << (slot % 8);
+            }
+        }
+        let mut input = Vec::new();
+        for &(edge, pop, id, us) in legs {
+            let row = serde_json::json!({
+                "timestamp": time::OffsetDateTime::from_unix_timestamp(start).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "edge": edge, "pop": pop, "ottfb": us, "rid": if edge { id } else { "child" },
+                "prid": if edge { "" } else { id }, "sample_prob": if sampled { 0.5 } else { 1.0 },
+                "_fla_source_fields_v1": format!("{}:", hex::encode(bits)),
+            });
+            serde_json::to_writer(&mut input, &row).unwrap();
+            input.push(b'\n');
+        }
+        let compressed = zstd::stream::encode_all(input.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 60, start).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], start).unwrap()
+    }
+
+    #[test]
+    fn shield_routes_join_separate_pop_shards_through_partial_hour_and_day() {
+        let start = 1_800_000_000;
+        let edge = shield_window(0, &[(true, "CHI", "a", 120_000)], false);
+        let shield = shield_window(
+            60,
+            &[(false, "IAD", "a", 95_000), (false, "IAD", "a", 85_000)],
+            false,
+        );
+        let local = shield_window(
+            300,
+            &[(true, "CHI", "b", 130_000), (false, "IAD", "b", 90_000)],
+            false,
+        );
+        let mut acc = Acc::default();
+        acc.fold(edge.clone(), 1).unwrap();
+        let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(shield.clone(), 1).unwrap();
+        resumed.fold(local.clone(), 1).unwrap();
+        let mut resumed = Acc::decode_partial(&resumed.encode_partial(), Unit::Hour).unwrap();
+        resumed.prune();
+        let hour = resumed.finish(start, Unit::Hour).unwrap();
+        assert_eq!(
+            hour,
+            merge(&[&edge, &shield, &local], start, Unit::Hour).unwrap()
+        );
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for file in [hour, day] {
+            let mut decoded = Acc::new(Unit::Day);
+            decoded.fold(file, 1).unwrap();
+            let routes = &decoded.groups[group_index("shield_routes").unwrap()];
+            let cells = &routes["route"].values[r#"["CHI","IAD"]"#][&0];
+            assert_eq!(int(&cells[0]), 3);
+            let Cell::H(h) = &cells[1] else {
+                panic!("missing overhead distribution")
+            };
+            assert_eq!((h.count(), h.min, h.max), (3, 25_000, 40_000));
+            assert!(routes.contains_key("!complete_v1"));
+        }
+    }
+
+    #[test]
+    fn shield_routes_never_certify_unresolved_sampled_or_legacy_inputs() {
+        let start = 1_800_000_000;
+        let edge = shield_window(0, &[(true, "CHI", "a", 120_000)], false);
+        let shield = shield_window(0, &[(false, "IAD", "a", 95_000)], false);
+        let good = merge(&[&shield, &edge], start, Unit::Hour).unwrap();
+        let certified = |file| {
+            let mut decoded = Acc::new(Unit::Day);
+            decoded.fold(file, 1).unwrap();
+            decoded.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v1")
+        };
+        assert!(certified(good.clone()));
+        for bad in [
+            shield_window(60, &[(false, "IAD", "unmatched", 1)], false),
+            shield_window(60, &[(false, "IAD", "a", 1)], true),
+            window(60, false),
+        ] {
+            let hour = merge(&[&shield, &edge, &bad], start, Unit::Hour).unwrap();
+            assert!(!certified(hour.clone()));
+            assert!(!certified(
+                merge(&[&good, &hour], start, Unit::Day).unwrap()
+            ));
+        }
     }
 
     #[test]

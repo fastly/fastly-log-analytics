@@ -1,10 +1,12 @@
 // @vitest-environment node
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["client_rtt_us", "client_ploss", "client_tcpi_rtt", "client_tcpi_rttvar"]),
 }));
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { Histogram } from "./dashboard/histogram";
+import { MissingCloudFileError } from "./dashboard/file-errors";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import {
@@ -20,7 +22,8 @@ import {
   fixtureFiles,
   fixturePage,
 } from "./dashboard/summary-fixtures";
-import { fixtureSource } from "./dashboard/test-fixtures";
+import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
+import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
 import { handleNetworkRequest, queryNetworkHealth, queryNetworkQuality, queryPopHealth } from "./network";
 import { NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
 import {
@@ -450,6 +453,105 @@ describe("networkFromRollup", () => {
     fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(summaries)]);
   const health = { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString(), sections: SECTIONS };
 
+  const shielding = { ...health, sections: ["shielding_analysis"], active_log_field_ids: ["edge", "rid", "prid", "pop", "ottfb"] };
+  const routes = (win: ManifestFile, proof: boolean | null = false, cut = false, shields = 3) => {
+    const h = new Histogram();
+    h.add(30_000, 3);
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["dim_totals", "series5", "dim_totals", "dim_totals", "shield_routes"], type: "STRING" },
+        { name: "bucket", data: [null, new Date(win.start), null, null, null], type: "TIMESTAMP" },
+        { name: "field", data: ["origin", "origin", "route", "!complete_v1", "route"], type: "STRING" },
+        { name: "value", data: ["series5", "false", "shield_routes", "shield_routes", JSON.stringify(["EWR", "IAD"])], type: "STRING" },
+        { name: "requests", data: [shields, shields, 3, 3, 3].map(BigInt), type: "INT64" },
+        { name: "truncated", data: [false, null, cut, proof, null], type: "BOOLEAN" },
+        { name: "overhead_hist", data: [null, null, null, null, h.toBytes()], type: "BYTE_ARRAY" },
+      ],
+    });
+  };
+
+  it("serves complete cross-shard shielding counts and histogram percentiles without raw reads", async () => {
+    const buffers: Record<string, ArrayBuffer> = {};
+    const span = await Promise.all(WINDOWS.slice(0, 2).map(async win => {
+      const buf = await withSummaryLayout(await editSummaryRows(routes(win), rows => [
+        ...rows, { bundle: "origin", field: "overall", overhead_hist: randomBytes(256 * 1024) },
+      ]));
+      buffers[win.key] = buf;
+      return { ...win, size: buf.byteLength };
+    }));
+    const s = projectingSource(source(span, buffers), buffers);
+    const params = { ...shielding, end_time: span[1].end };
+    const answer = await networkFromRollup("/api/network-health", params, s);
+    expect(answer).toMatchObject({
+      shielding_analysis: {
+        has_data: true, total_routes: 1, truncated: false, _approx_note: expect.stringContaining("summary histograms"),
+        rows: [{ edge_pop: "EWR", shield_pop: "IAD", requests: 6, p50_ms: 30 }],
+      },
+    });
+    expect(s.log.files).toEqual([]);
+    expect(new Set(s.ranges)).toEqual(new Set(span.map(win => win.key)));
+    expect(await networkFromRollup("/api/network-health", { ...params, active_log_field_ids: shielding.active_log_field_ids.slice(0, 4) }, s))
+      .toMatchObject({ shielding_analysis: { has_data: false, requires_fields: ["ttfb"], rows: [] } });
+    expect(await networkFromRollup("/api/network-health", {
+      ...params, custom_filters: { tier: { mode: "include", values: ["paid"] } },
+    }, s)).toBeNull();
+  });
+
+  it("retains disjoint raw edges and the unproven tail without reading them in the rollup worker", async () => {
+    const span = WINDOWS.slice(0, 5);
+    const buffers = { ...BUFFERS, ...Object.fromEntries(span.map((win, i) => [win.key, routes(win, i === 3 ? null : false)])) };
+    const s = source(span, buffers);
+    const from = T0 + 15_000;
+    const to = Date.parse(span[4].end) - 15_000;
+    const answer = await networkFromRollup("/api/network-health", { ...shielding, start_time: from, end_time: to }, s);
+    expect(structuredClone(answer)).toMatchObject({
+      shielding_partial: true,
+      intervals: [{ startMs: from, endMs: Date.parse(span[0].end) }, { startMs: Date.parse(span[3].start), endMs: to }],
+      routes: [[JSON.stringify(["EWR", "IAD"]), 6, expect.any(Uint8Array)]],
+    });
+    expect(s.log.files.sort()).toEqual(span.slice(1, 4).map(win => win.key).sort());
+    const missing = await networkFromRollup("/api/network-health", {
+      ...shielding, start_time: from, end_time: to, active_log_field_ids: ["edge", "rid", "pop", "ttfb"],
+    }, s);
+    expect(missing).toMatchObject({ shielding_analysis: { has_data: false, requires_fields: ["prid"] } });
+  });
+
+  it("reads only the uncovered interval when compaction retires a listed summary", async () => {
+    const span = WINDOWS.slice(0, 3);
+    const s = source(span, Object.fromEntries(span.map(win => [win.key, routes(win)])));
+    const read = s.fetchFile;
+    s.fetchFile = async (key, ...args) => {
+      if (key === span[1].key) throw new MissingCloudFileError(key);
+      return read(key, ...args);
+    };
+    expect(await networkFromRollup("/api/network-health", { ...shielding, end_time: span[2].end }, s)).toMatchObject({
+      shielding_partial: true,
+      intervals: [{ startMs: Date.parse(span[1].start), endMs: Date.parse(span[1].end) }],
+      routes: [[JSON.stringify(["EWR", "IAD"]), 6, expect.any(Uint8Array)]],
+    });
+  });
+
+  it("keeps non-overlapping certified windows when another shard overlaps an unproven window", async () => {
+    const span = WINDOWS.slice(0, 3);
+    const late = { ...RAW[1], key: RAW[1].key.replace("p1s0", "p2s1") };
+    const s = fixtureSource([fixturePage([...RAW.slice(0, 3), late])],
+      Object.fromEntries(span.map(win => [win.key, routes(win)])), undefined, [fixturePage(span)]);
+    expect(await networkFromRollup("/api/network-health", { ...shielding, end_time: span[2].end }, s)).toMatchObject({
+      shielding_partial: true,
+      intervals: [{ startMs: Date.parse(span[1].start), endMs: Date.parse(span[1].end) }],
+      routes: [[JSON.stringify(["EWR", "IAD"]), 6, expect.any(Uint8Array)]],
+    });
+  });
+
+  it.each([
+    [null, false, 3], [true, false, 3], [false, true, 3], [false, false, 4],
+  ] as const)("rejects incomplete route evidence (proof truncated=%s, routes cut=%s, shields=%s)", async (proof, cut, shields) => {
+    const win = WINDOWS[0];
+    const s = source([win], { [win.key]: routes(win, proof, cut, shields) });
+    expect(await networkFromRollup("/api/network-health", { ...shielding, end_time: win.end }, s)).toBeNull();
+  });
+
   it("answers unfiltered health and PoP bundle reads from summaries without reading raw files", async () => {
     const s = source();
     const served = await networkFromRollup("/api/network-health", health, s) as { summary: { total_requests: number } };
@@ -662,20 +764,10 @@ describe("networkFromRollup", () => {
     ).toBeNull();
 
     const rollup = await decodeRollup(summaryBuf, 300_000);
-    const served = shieldingFromRollup(
+    expect(shieldingFromRollup(
       { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
       30,
-    )!;
-    expect(served.has_data).toBe(true);
-    expect(served.total_routes).toBe(1);
-    expect(served._approx).toBe(true);
-    expect(served._approx_note).toBe("≈ (window-local join)");
-    expect(served.rows[0]).toMatchObject({
-      edge_pop: "EWR",
-      shield_pop: "IAD",
-      requests: 10,
-    });
-    expect(served.rows[0].p50_ms).toBeGreaterThan(20);
+    )).toBeNull();
 
     const edgeOnlyServed = shieldingFromRollup(
       { rollup: rollup!, dataFromMs: Date.parse(win.start), dataThroughMs: Date.parse(win.end) },
@@ -956,8 +1048,11 @@ describe("networkFromRollup", () => {
   });
 
   it("uses SHIELDING_PREFLIGHT_SUMMARY_SPEC and SHIELDING_PREFLIGHT_RESIDUAL for standalone shielding preflight", async () => {
-    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.groups).toEqual(new Set(["series5", "dims", "dim_totals"]));
-    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.fields).toEqual(new Map([["series5", new Set(["origin"])], ["dims", new Set(["country"])]]));
+    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.groups).toEqual(new Set(["series5", "dims", "dim_totals", "shield_routes"]));
+    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.fields).toEqual(new Map([
+      ["series5", new Set(["origin"])], ["dims", new Set(["country"])], ["shield_routes", new Set(["route", "!complete_v1"])],
+    ]));
+    expect(SHIELDING_PREFLIGHT_SUMMARY_SPEC.only.get("overhead_hist")).toEqual(new Set(["shield_routes"]));
     expect(SHIELDING_PREFLIGHT_RESIDUAL.columns).toEqual(["timestamp", "edge"]);
     expect(SHIELDING_PREFLIGHT_RESIDUAL.keys).toEqual(new Set(["series5/origin"]));
 

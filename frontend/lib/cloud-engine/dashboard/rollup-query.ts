@@ -625,9 +625,11 @@ export function bucketMs(value: unknown): number | null {
 
 const GUARDED = process.env.NODE_ENV !== "production";
 
-export const SUMMARY_UNCUT_GROUPS: ReadonlySet<string> = new Set(
-  Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => requirement.uncut ?? []),
-);
+export const SHIELD_ROUTE_PROOF = "shield_routes/!complete_v1";
+export const SUMMARY_UNCUT_GROUPS: ReadonlySet<string> = new Set([
+  ...Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => requirement.uncut ?? []),
+  SHIELD_ROUTE_PROOF,
+]);
 
 function assertLoaded(loaded: ReadonlySet<string> | undefined, group: string) {
   if (GUARDED && loaded && !loaded.has(group)) throw new Error(`Summary group ${group} was not loaded`);
@@ -1430,6 +1432,28 @@ export type RollupPlan = {
   dataThroughMs: number;
 };
 
+/** Keep raw ownership per summary until the caller has checked each part's coverage. */
+export function planRollupParts(
+  rawFiles: readonly ManifestFile[],
+  summaryFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+) {
+  const raw = filesOverlapping([...rawFiles], fromMs, toMs);
+  const coarse = planCoarsestFirst(raw, summaryFiles, fromMs, toMs);
+  const used = new Set(coarse.summaries.map((use) => use.file.key));
+  const compacted = planCompactsFromWindows(
+    coarse.raw,
+    summaryFiles.filter((file) => !used.has(file.key)),
+    fromMs,
+    toMs,
+  );
+  return {
+    summaries: [...coarse.summaries, ...compacted.summaries],
+    raw: compacted.raw,
+  };
+}
+
 /**
  * Picks the summaries that answer [fromMs, toMs), or null when raw Parquet
  * must answer instead. A raw window that starts before the range is trimmed
@@ -1454,19 +1478,7 @@ export function planRollup(
   toMs: number,
   options: { residualBytes?: number } = {},
 ): RollupPlan | null {
-  const raw = filesOverlapping([...rawFiles], fromMs, toMs);
-  const coarse = planCoarsestFirst(raw, summaryFiles, fromMs, toMs);
-  const used = new Set(coarse.summaries.map((use) => use.file.key));
-  const compacted = planCompactsFromWindows(
-    coarse.raw,
-    summaryFiles.filter((file) => !used.has(file.key)),
-    fromMs,
-    toMs,
-  );
-  const plan = {
-    summaries: [...coarse.summaries, ...compacted.summaries],
-    raw: compacted.raw,
-  };
+  const plan = planRollupParts(rawFiles, summaryFiles, fromMs, toMs);
   if (options.residualBytes !== undefined) {
     const residual = plan.raw;
     if (!plan.summaries.length && !residual.length) return null;
@@ -2115,7 +2127,7 @@ function decodedRollupIdentity(
 
 const decodedReadStats = new Map<string, { byteLength: number; cached: boolean; downloadedBytes: number; cdn?: string | null }>();
 
-function decodeCached(
+export function decodeCached(
   source: RollupSource,
   file: ManifestFile,
   spec: SummarySpec | undefined,

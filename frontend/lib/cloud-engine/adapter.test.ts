@@ -28,6 +28,7 @@ import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollu
 import { INSIGHTS_RESIDUAL, POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { securityFromRollup } from "./security-rollup";
 import { emptyAgg, mergeRollups } from "./dashboard/rollup-query";
+import { Histogram } from "./dashboard/histogram";
 import { resetCloudMetadataCache } from "./metadata-cache";
 import { SCORING_CORE_COLUMNS } from "./scoring-reads";
 import { rumWaterfallColumns } from "./rum-wire";
@@ -1897,6 +1898,55 @@ describe("adapter.ts domain route dispatching", () => {
     await joinReq();
     expect(ensureCloudRange).toHaveBeenCalledTimes(4);
     vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+  });
+
+  it("joins uncovered shields to neighboring certified edges and ranks only after merging histograms", async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext()); });
+    const start = Date.parse("2026-11-05T10:00:00Z");
+    const end = start + 86_400_000;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const intervals = [{ startMs: start, endMs: start + 60_000 }, { startMs: end - 60_000, endMs: end }];
+    const hist = new Histogram();
+    hist.add(10_000, 2);
+    vi.mocked(networkFromRollup).mockResolvedValueOnce({
+      shielding_partial: true, intervals,
+      routes: [[JSON.stringify(["IAD", "LHR"]), 2, hist.toBytes()], [JSON.stringify(["EWR", "DFW"]), 3, null]],
+    } as never);
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "prid", "pop", "ottfb"]));
+    const scans: [string, string, string][] = [];
+    vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _datasets, opts) => {
+      const cols = opts?.projection?.columns ?? [];
+      const shield = cols.includes("prid");
+      const first = Date.parse(from) < start + 3_600_000;
+      const ts = first ? start + 59_000 : end - 59_000;
+      const id = first ? "a" : "b";
+      scans.push([shield ? "shield" : "edge", from, to]);
+      return {
+        assertCurrent: () => {}, release: vi.fn(), getPresentColumns: async () => new Set(cols),
+        getCustomColumnTypes: () => new Map(),
+        forEachRow: async (sql: string, visit: (row: Record<string, unknown>) => void) => {
+          expect(sql).toContain(`ts_ms >= ${Date.parse(from)}`);
+          expect(sql).toContain(`ts_ms < ${Date.parse(to)}`);
+          if (shield) visit({ prid: id, pop: "LHR", ottfb_us: 10_000, ts_ms: ts });
+          else visit({ rid: id, pop: "IAD", ottfb_us: 110_000 });
+        },
+      } as unknown as DuckDBReadContext;
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], start_time: iso(start), end_time: iso(end), top_n: 1, edge_only: false }),
+    }));
+    expect(scans).toEqual([
+      ["shield", iso(start), iso(start + 60_000)], ["shield", iso(end - 60_000), iso(end)],
+      ["edge", iso(start), iso(start + 659_000)], ["edge", iso(end - 659_000), iso(end)],
+    ]);
+    const result = (await response!.json()).shielding_analysis;
+    expect(result).toMatchObject({
+      has_data: true, total_routes: 2, truncated: true,
+      rows: [{ edge_pop: "IAD", shield_pop: "LHR", requests: 4 }],
+    });
+    expect(result.rows[0].p95_ms).toBeGreaterThan(95);
+    expect(result.rows[0].p50_ms).toBeLessThan(95);
   });
 
   it("says which /network scan is over budget, the columns it reads and how to narrow it", async () => {

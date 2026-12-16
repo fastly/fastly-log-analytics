@@ -1,6 +1,13 @@
 import { UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
-import type { PrefetchedRollupManifest, RollupAgg, RollupResult } from "./dashboard/rollup-query";
-import { allCacheOutcomesKnown, CACHE_V2_COLUMN, queryRollup, rebucketSeries, rollupGroup, sumAggs } from "./dashboard/rollup-query";
+import { abortError } from "./abort";
+import { MissingCloudFileError } from "./dashboard/file-errors";
+import type { PrefetchedRollupManifest, Rollup, RollupAgg, RollupResult, TimeInterval } from "./dashboard/rollup-query";
+import {
+  allCacheOutcomesKnown, CACHE_V2_COLUMN, decodeCached, mergeRollups, mergeTimeIntervals, planRollupParts,
+  queryRollup, rebucketSeries, rollupCacheEpoch, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs,
+} from "./dashboard/rollup-query";
+import { fetchManifestWithSummaries } from "./dashboard/manifest";
+import { certifiedShieldRoutes, shieldingFromRollup, unavailableShielding } from "./origin-rollup";
 import { cacheRatio, cacheRatioCounts } from "./cache-state";
 import {
   asnTrendFromBuckets,
@@ -74,8 +81,7 @@ const lowerBounds = (rollup: RollupResult["rollup"]) =>
 /**
  * True when every requested /network-health section can come from summaries:
  * the core sections and the city map (for every ASN; one map ASN needs rows).
- * Shielding requires raw rows because edge and shield POPs upload separate
- * raw log shards that must be joined across POPs.
+ * Standalone shielding can reuse certified cross-shard joins.
  */
 export function canServeHealthFromRollup(sections: readonly string[] | undefined, mapAsn?: string): boolean {
   return Boolean(sections?.length) && sections!.every((section) =>
@@ -356,7 +362,7 @@ function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
     error: boolean;
   } | undefined;
   if (wantsShielding) {
-    if (!result.rollup.present?.has("series5/origin")) return null;
+    if (!result.rollup.present?.has("series5/origin") || result.rollup.truncated.has("series5/origin")) return null;
     const shieldReqs = sumAggs(result.rollup.series.get("origin")?.get("false")?.values() ?? []).requests;
     if (shieldReqs > 0) return null;
     shieldingAnalysis = {
@@ -744,7 +750,7 @@ function hasAnyNetworkFilter(params: NetworkQueryParams): boolean {
     params.filter_country ||
     params.filter_pop ||
     (params.filter_asn !== undefined && params.filter_asn !== "") ||
-    hasFilterValues(params.filters),
+    hasFilterValues(params.filters, params.custom_filters),
   );
 }
 
@@ -828,9 +834,10 @@ export const POP_HEALTH_SUMMARY_SPEC = defineSummarySpec({
 });
 
 export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["series5", "dims", "dim_totals"],
-  columns: ["requests", "rtt_count", "ploss_count", "cwnd_count", "rttvar_count", "retrans_count"],
+  groups: ["series5", "dims", "dim_totals", "shield_routes"],
+  columns: ["requests", "rtt_count", "ploss_count", "cwnd_count", "rttvar_count", "retrans_count", "overhead_hist"],
   only: {
+    overhead_hist: ["shield_routes"],
     rtt_count: ["dims"],
     ploss_count: ["dims"],
     cwnd_count: ["dims"],
@@ -840,9 +847,100 @@ export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
   fields: {
     series5: ["origin"],
     dims: ["country"],
+    shield_routes: ["route", "!complete_v1"],
   },
   wholeBelowBytes: 64 * 1024,
 });
+
+/** Worker-safe route counts and histograms, before any percentile or top-N selection. */
+export type ShieldingPartial = {
+  shielding_partial: true;
+  intervals: TimeInterval[];
+  routes: [string, number, Uint8Array | null][];
+};
+
+export function isShieldingPartial(value: unknown): value is ShieldingPartial {
+  return typeof value === "object" && value !== null && "shielding_partial" in value && value.shielding_partial === true;
+}
+
+async function standaloneShielding(
+  params: NetworkQueryParams,
+  source: Parameters<typeof queryRollup>[0],
+  fromMs: number,
+  toMs: number,
+  spec?: SummarySpec,
+  signal?: AbortSignal,
+  prefetched?: PrefetchedRollupManifest,
+) {
+  const unavailable = unavailableShielding(params);
+  if (unavailable) return { available: true, shielding_analysis: unavailable };
+  const epoch = rollupCacheEpoch();
+  const manifest = prefetched ?? await fetchManifestWithSummaries(
+    source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
+    new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
+  );
+  if (!manifest.raw.complete || !manifest.summaries.complete || prefetched?.summaryFirst) return null;
+  const plan = planRollupParts(manifest.raw.files, manifest.summaries.files, fromMs, toMs);
+  const parts = await Promise.all(plan.summaries.map(({ file }) =>
+    decodeCached(source, file, spec, signal, epoch).catch((error: unknown) => {
+      if (!(error instanceof MissingCloudFileError) || error.key !== file.key) throw error;
+      console.warn(`fla: summary ${file.key} is listed but missing; reading its shielding interval from raw`);
+      return null;
+    }),
+  ));
+  signal?.throwIfAborted();
+  if (epoch !== rollupCacheEpoch()) throw abortError();
+  const spans: (TimeInterval & { part?: Rollup })[] = plan.raw.map(f => ({
+    startMs: Math.max(fromMs, Date.parse(f.start)), endMs: Math.min(toMs, Date.parse(f.end)),
+  }));
+  for (const [i, { covers }] of plan.summaries.entries()) {
+    const part = parts[i];
+    if (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
+      && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests
+      && !part.groups?.get("shield_routes")?.get("route")?.size) continue;
+    const span = {
+      startMs: Math.min(...covers.map(f => Date.parse(f.start))),
+      endMs: Math.max(...covers.map(f => Date.parse(f.end))),
+    };
+    spans.push(part && certifiedShieldRoutes(part) ? { ...span, part } : span);
+  }
+  if (spans.length === plan.raw.length) {
+    const result = await queryRollup(source, { fromMs, toMs, signal, spec, manifest, residual: SHIELDING_PREFLIGHT_RESIDUAL });
+    return result && healthFromRollup(result, params);
+  }
+
+  // Several summaries may own the same compact. A time-clipped raw scan cannot
+  // separate their shards, so each overlapping set must use one source.
+  spans.sort((a, b) => a.startMs - b.startMs);
+  const certified: Rollup[] = [];
+  const uncovered: TimeInterval[] = [];
+  for (let i = 0; i < spans.length;) {
+    const { startMs } = spans[i];
+    let endMs = spans[i].endMs;
+    const cluster: Rollup[] = [];
+    const first = i;
+    do {
+      const span = spans[i++];
+      endMs = Math.max(endMs, span.endMs);
+      if (span.part) cluster.push(span.part);
+    } while (i < spans.length && spans[i].startMs < endMs);
+    if (cluster.length === i - first) certified.push(...cluster);
+    else uncovered.push({ startMs, endMs });
+  }
+  if (!certified.length) return null;
+  const intervals = mergeTimeIntervals(uncovered);
+  const rollup = mergeRollups(certified, new Set(["series5/origin", "shield_routes/route", SHIELD_ROUTE_PROOF]));
+  if (!intervals.length) {
+    const analysis = shieldingFromRollup({ rollup, dataFromMs: fromMs, dataThroughMs: toMs }, params.top_n ?? 30);
+    return analysis && { available: true, shielding_analysis: analysis };
+  }
+  const routes = certifiedShieldRoutes(rollup);
+  if (!routes) return null;
+  return {
+    shielding_partial: true, intervals,
+    routes: [...routes].map(([key, agg]) => [key, agg.requests, agg.hists.overhead?.toBytes() ?? null]),
+  } satisfies ShieldingPartial;
+}
 
 /**
  * Answers a Cloud /network read from v3 summaries, or returns null when the raw
@@ -875,14 +973,16 @@ export async function networkFromRollup(
         ? SHIELDING_PREFLIGHT_SUMMARY_SPEC
         : NETWORK_SUMMARY_SPEC
       : spec;
-  const effectiveResidual = shieldingPreflight ? SHIELDING_PREFLIGHT_RESIDUAL : NETWORK_RESIDUAL;
+  if (shieldingPreflight) {
+    return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
+  }
   const [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
       toMs,
       signal,
       spec: effectiveSpec ?? undefined,
-      residual: effectiveResidual,
+      residual: NETWORK_RESIDUAL,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     }),
     loadAsnNames(),

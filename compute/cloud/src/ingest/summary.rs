@@ -22,6 +22,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::file::metadata::KeyValue;
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -3799,7 +3800,7 @@ struct InsIpHistAgg {
 
 pub(super) const SOURCE_CAPTURE_PROOF: &str = "!capture:bounded_v1";
 
-fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
+fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
     let fields = crate::catalog::data()["fields"]
         .as_array()
         .map(Vec::as_slice)
@@ -3811,11 +3812,11 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
             continue;
         }
         let Some(values): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
-            return;
+            return false;
         };
         for &i in &row.live_rows {
             if values.is_null(i) {
-                return;
+                return false;
             }
             let marker = values.value(i);
             if previous == Some(marker) {
@@ -3823,10 +3824,10 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
             }
             previous = Some(marker);
             let Some((_, custom)) = marker.split_once(':') else {
-                return;
+                return false;
             };
             let Some(bits) = crate::catalog::source_marker_bytes(marker) else {
-                return;
+                return false;
             };
             if common.as_ref().is_some_and(BTreeSet::is_empty) {
                 continue;
@@ -3870,15 +3871,19 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
         false,
     );
     let Some(common) = common.filter(|fields| !fields.is_empty()) else {
-        return;
+        return false;
     };
     push_total(out, bucket, "ins_source", SOURCE_CAPTURE_PROOF, 0, false);
-    for field in common {
-        push_total(out, bucket, "ins_source", &field, 0, false);
+    for field in &common {
+        push_total(out, bucket, "ins_source", field, 0, false);
     }
+    ["edge", "pop", "prid", "rid"]
+        .iter()
+        .all(|f| common.contains(*f))
+        && (common.contains("ottfb") || common.contains("ttfb"))
 }
 
-fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
+fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
     let unsampled = rows.iter().all(|row| {
         if row.live_rows.is_empty() {
             return true;
@@ -3924,6 +3929,7 @@ fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
             false,
         );
     }
+    unsampled
 }
 
 fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
@@ -4612,6 +4618,52 @@ struct ShieldRouteAgg {
     errors: i64,
 }
 
+// Only ingest windows carry join inputs. Keep raw request IDs out of summaries and
+// put this in a separate column so browser projections never download the index.
+pub(super) const SHIELD_JOIN: &str = "shield_join_v1";
+pub(super) const SHIELD_LEG_BYTES: usize = 24;
+pub(super) const SHIELD_JOIN_LIMIT: usize = 65_536 * SHIELD_LEG_BYTES;
+
+fn shield_legs(rows: &[Rows]) -> Option<Vec<u8>> {
+    let count = rows.iter().map(|r| r.live_rows.len()).sum::<usize>();
+    if count == 0 || count > SHIELD_JOIN_LIMIT / SHIELD_LEG_BYTES {
+        return None;
+    }
+    let mut legs = Vec::with_capacity(count * SHIELD_LEG_BYTES);
+    for r in rows {
+        for &i in &r.live_rows {
+            let edge = cell(r.edge, i)?;
+            let id = (if edge { &r.net.rid } else { &r.net.prid }).get(i, true)?;
+            let pop = r.net.pop.get(i, true)?;
+            if pop.len() != 3 || !pop.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
+            let time = match us {
+                None => u32::MAX,
+                Some(v) if (0..i64::from(u32::MAX)).contains(&v) => v as u32,
+                _ => return None,
+            };
+            legs.extend_from_slice(&Sha256::digest(id.as_bytes())[..16]);
+            legs.extend(pop.bytes().map(|b| b.to_ascii_uppercase()));
+            legs.push(u8::from(edge));
+            legs.extend_from_slice(&time.to_le_bytes());
+        }
+    }
+    Some(legs)
+}
+
+fn with_shield_legs(batch: RecordBatch, legs: Vec<u8>) -> Result<RecordBatch, String> {
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+    let mut arrays = batch.columns().to_vec();
+    let mut index = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
+    index.append_value(legs);
+    index.append_nulls(batch.num_rows() - 1);
+    arrays.push(Arc::new(index.finish()));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| "summary_batch".into())
+}
+
 fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut shields: FastMap<&str, Vec<(&str, Option<i64>)>> = FastMap::default();
     for r in rows {
@@ -5060,13 +5112,18 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_shield_routes(&rows, bucket, &mut out);
     write_filtered_rollups(filtered, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
-    write_insight_source_coverage(&rows, bucket, &mut out);
-    write_insight_sampling_coverage(&rows, bucket, &mut out);
+    let shield_fields = write_insight_source_coverage(&rows, bucket, &mut out);
+    let unsampled = write_insight_sampling_coverage(&rows, bucket, &mut out);
     write_insight_status_coverage(&rows, bucket, &mut out);
 
-    let batch = out.finish()?;
+    let mut batch = out.finish()?;
+    if shield_fields && unsampled {
+        if let Some(legs) = shield_legs(&rows) {
+            batch = with_shield_legs(batch, legs)?;
+        }
+    }
     convert::encode_record_batch(
-        schema(),
+        batch.schema(),
         &batch,
         vec![
             KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
