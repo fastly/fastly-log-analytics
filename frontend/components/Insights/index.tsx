@@ -149,7 +149,7 @@ function InsightsBody({
       }
       return unwrapClient(client.POST('/api/insights', {
         signal,
-        headers: { 'x-flp-insights-followup': '1' },
+        headers: { 'x-fla-insights-followup': '1' },
         body,
       }))
     },
@@ -174,7 +174,7 @@ function InsightsBody({
           return unwrapClient(client.POST('/api/insights', {
             signal,
             // Cloud loads a speculative prefetch only within its own smaller budget.
-            headers: { 'x-flp-cloud-prefetch': '1' },
+            headers: { 'x-fla-cloud-prefetch': '1' },
             body: {
               window_size_hrs: 24,
               baseline_hours: 720,

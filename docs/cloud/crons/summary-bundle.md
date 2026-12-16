@@ -1,6 +1,6 @@
 # summary_bundle
 
-Round-robin maintenance stage on `flp-worker` (`/_internal/stage`, `MAINT_STAGES` position 5) that folds per-window summaries into immutable `hour_bundle=`, `open_bundle=`, and `day_bundle=` files under `processed/summary_bundle/{table}/` across **three** datasets: `request`, `cmcd_summary`, and `rum` ([`stage-worker.md`](stage-worker.md)).
+Round-robin maintenance stage on `fla-worker` (`/_internal/stage`, `MAINT_STAGES` position 5) that folds per-window summaries into immutable `hour_bundle=`, `open_bundle=`, and `day_bundle=` files under `processed/summary_bundle/{table}/` across **three** datasets: `request`, `cmcd_summary`, and `rum` ([`stage-worker.md`](stage-worker.md)).
 
 > **High-Scale Edition:** High-Scale uses ClickHouse materialized minute projections (`request_minute_summary`, `origin_minute_summary`, `performance_minute_dimensions`, `security_minute_dimensions`, `request_insight_hourly_v2` via `request_insight_hourly_v2_effective`) directly inside ClickHouse.
 

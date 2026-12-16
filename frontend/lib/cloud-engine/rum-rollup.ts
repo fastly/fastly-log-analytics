@@ -998,7 +998,7 @@ async function loadMergedRumSummary(
   } catch (error) {
     params.signal?.throwIfAborted();
     if (!(error instanceof MissingCloudFileError)) throw error;
-    console.warn(`flp: RUM summary ${error.key} is listed but missing; reading raw Parquet`);
+    console.warn(`fla: RUM summary ${error.key} is listed but missing; reading raw Parquet`);
     return null;
   }
   if (decoded.some((part) => part === null)) return null;

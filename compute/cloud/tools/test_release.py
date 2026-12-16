@@ -349,7 +349,7 @@ def test_web_out_cache_key_changes_when_build_recipe_changes() -> None:
 
 
 def write_package(repository: Path, sha: str) -> Path:
-    package = repository / "compute/cloud/pkg/flp.tar.gz"
+    package = repository / "compute/cloud/pkg/fla.tar.gz"
     package.parent.mkdir(parents=True, exist_ok=True)
     wasm = b"\x00asm" + sha.encode()
     with tarfile.open(package, "w:gz") as archive:
@@ -376,7 +376,7 @@ def release_cli(repository: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Call
     commands: list[list[str]] = []
 
     def open_lock(path: Path, *args, **kwargs):
-        if path == Path("/tmp/flp-deploy.lock"):
+        if path == Path("/tmp/fla-deploy.lock"):
             path = repository / ".deploy.lock"
         return original_open(path, *args, **kwargs)
 
@@ -393,7 +393,7 @@ def release_cli(repository: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Call
             (out / "maplibre-gl-worker.mjs").write_text("worker")
             (out / "maplibre-gl-shared.mjs").write_text("shared")
         elif command[:3] == ["fastly", "compute", "build"]:
-            write_package(cwd.parent.parent, kwargs["env"]["FLP_BUILD_SHA"])
+            write_package(cwd.parent.parent, kwargs["env"]["FLA_BUILD_SHA"])
         return subprocess.CompletedProcess(command, 0)
 
     def invoke(command: str) -> None:
@@ -519,7 +519,7 @@ def test_explicit_build_still_runs_frozen_frontend_and_compute_builds(
         ["fastly", "compute", "build"],
     ]
     assert json.loads(capsys.readouterr().out)["build_sha"] == frozen_source(repository)
-    assert (repository / "compute/cloud/pkg/flp.tar.gz").is_file()
+    assert (repository / "compute/cloud/pkg/fla.tar.gz").is_file()
     assert not (repository / "target/release-cache/work").exists()
     assert (repository / "compute/cloud/pkg/early-hints.json").is_file()
     assert "early_hints_sha256" in json.loads((repository / "compute/cloud/pkg/provenance.json").read_text())

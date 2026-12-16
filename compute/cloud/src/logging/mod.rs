@@ -40,9 +40,9 @@ const FORBIDDEN_VCL_IDENTIFIERS: &[&str] = &[
     "fos_credentials",
     "session_scoring_secrets",
     "cdn_auth",
-    "flp_fos_credentials",
-    "flp_front_auth",
-    "flp_fos_buckets",
+    "fla_fos_credentials",
+    "fla_front_auth",
+    "fla_fos_buckets",
     "auth_fail_rc",
     "auth_fail_pb",
 ];
@@ -53,9 +53,9 @@ const FORBIDDEN_LOG_HEADERS: &[&str] = &[
     "proxy-authorization",
     "fastly-key",
     "x-fastly-key",
-    "x-flp-front-key",
-    "x-flp-worker-key",
-    "x-flp-clock-secret",
+    "x-fla-front-key",
+    "x-fla-worker-key",
+    "x-fla-clock-secret",
     "cookie",
 ];
 
@@ -311,8 +311,8 @@ fn contains_forbidden_secret_header(unquoted_lower: &str, allow_req_set_cookie: 
         }
         let header = &normalized[hdr_start..hdr_end];
         if FORBIDDEN_LOG_HEADERS.contains(&header)
-            || header == "x-flp"
-            || header.starts_with("x-flp-")
+            || header == "x-fla"
+            || (header.starts_with("x-fla-") && header != "x-fla-sample-prob")
         {
             return true;
         }

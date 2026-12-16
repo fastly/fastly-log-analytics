@@ -24,7 +24,7 @@ pub fn is_internal_body_route(request: &Request) -> bool {
 }
 
 /// Bytes the entrypoint reads before handlers apply their own, tighter limits.
-/// Only grants `INTERNAL_BODY_LIMIT` after verifying `x-flp-worker-key` in
+/// Only grants `INTERNAL_BODY_LIMIT` after verifying `x-fla-worker-key` in
 /// constant time against `worker_secret` so unauthenticated callers cannot
 /// amplify request-body buffering to 2 MiB via header presence alone.
 pub fn body_limit_for_runtime<R: crate::shell::Runtime>(runtime: &R, request: &Request) -> usize {
@@ -320,9 +320,9 @@ mod tests {
         let mut request = Request::default();
         request.headers.insert(
             "cookie".into(),
-            "not_flp_session=attacker; flp_session=verified; other=third".into(),
+            "not_fla_session=attacker; fla_session=verified; other=third".into(),
         );
-        assert_eq!(request.cookie("flp_session").as_deref(), Some("verified"));
+        assert_eq!(request.cookie("fla_session").as_deref(), Some("verified"));
         assert_eq!(request.cookie("missing"), None);
     }
 
@@ -382,9 +382,9 @@ mod tests {
 
     #[test]
     fn multiple_set_cookie_headers_preserve_order_and_first_map_entry() {
-        let a = "flp_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
-        let b = "flp_cdn=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
-        let c = "__Host-flp_cdn=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
+        let a = "fla_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
+        let b = "fla_cdn=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
+        let c = "__Host-fla_cdn=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax";
         let response = Response::new(200, "ok")
             .cookie(a)
             .cookie(b)

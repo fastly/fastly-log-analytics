@@ -23,7 +23,7 @@ from tests.e2e_security.cloud_harness import (
     build_front_vcl_wrapper,
     cloud_desired_snippets,
     cloud_issue_cdn_cookie,
-    make_flp_cdn_cookie,
+    make_fla_cdn_cookie,
 )
 from tests.e2e_security.conftest import (
     SHARED_18_PII_KEYS,
@@ -477,7 +477,7 @@ sub test_non_shield_fos_origin_rum_js_signs {
         assert res.returncode == 0, f"Pairwise 7 {label} RUM parity failed:\n{res.stdout}\n{res.stderr}"
 
 
-def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_binding(
+def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_fla_cdn_binding(
     cloud_server: CloudTestServer,
 ) -> None:
     admin = cloud_server.register_admin()
@@ -491,7 +491,7 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
         auth_epoch=1,
     )
     assert pre_logout_cdn["set_cookie"] is not None and 180 <= pre_logout_cdn["ttl"] <= 300
-    m_cdn = re.search(r"flp_cdn=([^;]+)", pre_logout_cdn["set_cookie"])
+    m_cdn = re.search(r"fla_cdn=([^;]+)", pre_logout_cdn["set_cookie"])
     assert m_cdn is not None
     pre_logout_cdn_val = m_cdn.group(1)
 
@@ -499,7 +499,7 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
     r_out = cloud_server.request("POST", "/api/auth/logout", session_cookie=old_sess, json_body={})
     assert r_out.status_code == 200
     sc_list = r_out.headers.get_list("set-cookie")
-    for cname in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+    for cname in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
         assert any(h.startswith(cname) and "Max-Age=0" in h for h in sc_list), (
             f"Missing clear header for {cname}: {sc_list}"
         )
@@ -507,12 +507,12 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
     r_file_replay = cloud_server.request(
         "GET",
         "/api/file",
-        raw_cookie=f"flp_session={old_sess}; flp_cdn={pre_logout_cdn_val}",
+        raw_cookie=f"fla_session={old_sess}; fla_cdn={pre_logout_cdn_val}",
     )
     assert r_file_replay.status_code == 401
-    assert r_file_replay.headers.get("x-flp-auth-fail") == "1"
+    assert r_file_replay.headers.get("x-fla-auth-fail") == "1"
     sc_replay = r_file_replay.headers.get_list("set-cookie")
-    for cname in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+    for cname in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
         assert any(h.startswith(cname) and "Max-Age=0" in h for h in sc_replay), (
             f"GET /api/file replay did not clear {cname}: {sc_replay}"
         )
@@ -521,7 +521,7 @@ def test_t3_08_cloud_logout_multi_cookie_clear_server_revocation_and_flp_cdn_bin
     assert cloud_server.request("GET", "/api/admin/audit-logs", session_cookie=old_sess).status_code == 401
 
     epoch2_vcl, epoch2_extra = build_front_vcl_wrapper(extra_front_auth={"auth_epoch": "2"})
-    epoch2_cdn = make_flp_cdn_cookie(session_cookie=old_sess, exp=int(time.time()) + 240, epoch="2")
+    epoch2_cdn = make_fla_cdn_cookie(session_cookie=old_sess, exp=int(time.time()) + 240, epoch="2")
     r_vcl = run_falco_test(
         epoch2_vcl,
         f"""
@@ -532,23 +532,23 @@ sub test_t3_08_epoch_and_session_binding {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/f.parquet";
-  set req.http.Cookie = "flp_session={old_sess}; flp_cdn={pre_logout_cdn_val}";
+  set req.http.Cookie = "fla_session={old_sess}; fla_cdn={pre_logout_cdn_val}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.backend, F_compute);
   assert.contains(req.url, "/api/file?key=");
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-api-file);
 
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/f.parquet";
-  set req.http.Cookie = "flp_session=other-browser-session; flp_cdn={epoch2_cdn}";
+  set req.http.Cookie = "fla_session=other-browser-session; fla_cdn={epoch2_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.backend, F_compute);
   assert.contains(req.url, "/api/file?key=");
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-api-file);
 }}
 """,
         extra_files=epoch2_extra,
@@ -556,11 +556,11 @@ sub test_t3_08_epoch_and_session_binding {{
     assert r_vcl.returncode == 0, f"Pairwise 8 VCL binding failed:\n{r_vcl.stdout}\n{r_vcl.stderr}"
 
 
-def test_t3_09_cloud_front_vcl_expired_flp_cdn_passthrough_vs_tampered_flp_cdn_penaltybox() -> None:
+def test_t3_09_cloud_front_vcl_expired_fla_cdn_passthrough_vs_tampered_fla_cdn_penaltybox() -> None:
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "active-browser-sess-1"
-    expired_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=1700000000)
-    tampered_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240, tamper_sig=True)
+    expired_cdn = make_fla_cdn_cookie(session_cookie=sess, exp=1700000000)
+    tampered_cdn = make_fla_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240, tamper_sig=True)
 
     expired_loop = "\n  ".join(
         [
@@ -568,10 +568,10 @@ def test_t3_09_cloud_front_vcl_expired_flp_cdn_passthrough_vs_tampered_flp_cdn_p
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/f.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={expired_cdn}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={expired_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.is_notset(req.http.x-flp-auth-fail);"""
+  assert.is_notset(req.http.x-fla-auth-fail);"""
         ]
         * 20
     )
@@ -579,7 +579,7 @@ def test_t3_09_cloud_front_vcl_expired_flp_cdn_passthrough_vs_tampered_flp_cdn_p
         [
             """testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "198.51.100.112";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
         ]
         * 10
@@ -587,7 +587,7 @@ def test_t3_09_cloud_front_vcl_expired_flp_cdn_passthrough_vs_tampered_flp_cdn_p
     test_vcl = f"""
 // @scope: recv
 sub test_expired_clean_never_penalized_while_tampered_raises_629 {{
-  // Honest client with expired flp_cdn never gets 618 or 629
+  // Honest client with expired fla_cdn never gets 618 or 629
   testing.inject_variable("client.ip", std.str2ip("198.51.100.111", "127.0.0.1"));
   {expired_loop}
 
@@ -597,7 +597,7 @@ sub test_expired_clean_never_penalized_while_tampered_raises_629 {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/f.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={tampered_cdn}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={tampered_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(629);
 }}
@@ -606,7 +606,7 @@ sub test_expired_clean_never_penalized_while_tampered_raises_629 {{
 sub test_error_629_sets_auth_fail_marker {{
   set obj.status = 629;
   testing.call_subroutine("vcl_error");
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 }}
 
 // @scope: deliver
@@ -700,7 +700,7 @@ def test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity(
     )
 
 
-def test_t3_11_cloud_nested_rsc_subpaths_and_forged_flp_session_cookie_clearing(
+def test_t3_11_cloud_nested_rsc_subpaths_and_forged_fla_session_cookie_clearing(
     cloud_server: CloudTestServer,
 ) -> None:
     admin = cloud_server.register_admin()
@@ -715,9 +715,9 @@ def test_t3_11_cloud_nested_rsc_subpaths_and_forged_flp_session_cookie_clearing(
         assert r_forged.status_code in {302, 303, 401, 403}
         assert "SECRET_PAYLOAD" not in r_forged.text
         sc_forged = r_forged.headers.get_list("set-cookie")
-        for cname in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+        for cname in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
             assert any(h.startswith(cname) and "Max-Age=0" in h for h in sc_forged), (
-                f"Forged flp_session on {rsc_path} did not clear {cname}: {sc_forged}"
+                f"Forged fla_session on {rsc_path} did not clear {cname}: {sc_forged}"
             )
 
     r_api_forged = cloud_server.request(
@@ -726,9 +726,9 @@ def test_t3_11_cloud_nested_rsc_subpaths_and_forged_flp_session_cookie_clearing(
         session_cookie="forged-rsc-probe-cookie",
     )
     assert r_api_forged.status_code == 401
-    assert r_api_forged.headers.get("x-flp-auth-fail") == "1"
+    assert r_api_forged.headers.get("x-fla-auth-fail") == "1"
     sc_api = r_api_forged.headers.get_list("set-cookie")
-    for cname in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+    for cname in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
         assert any(h.startswith(cname) and "Max-Age=0" in h for h in sc_api)
 
 

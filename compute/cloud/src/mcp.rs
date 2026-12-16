@@ -216,7 +216,7 @@ const SECRET_MARKERS: &[&str] = &[
     "basic ",
     "authorization:",
     "x-admin-gateway-token",
-    "x-flp-front-key",
+    "x-fla-front-key",
     "sk_live_",
     "sk_test_",
     "fos_secret",
@@ -1200,7 +1200,7 @@ mod tests {
             json!({ "header": format!("Basic\t{sentinel}") }),      // gitleaks:allow
             json!({ "header": format!("Authorization:\nBearer {sentinel}") }), // gitleaks:allow
             json!({ "x-admin-gateway-token": sentinel }),           // gitleaks:allow
-            json!({ "x-flp-front-key": sentinel }),                 // gitleaks:allow
+            json!({ "x-fla-front-key": sentinel }),                 // gitleaks:allow
         ] {
             let runtime = MockRuntime::with_active_service(checks);
             let result = call_tool(&runtime, "fla_health_summary");

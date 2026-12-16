@@ -1208,7 +1208,7 @@ impl Runtime for Fake {
                 let request = fastly_log_analytics::http::Request {
                     method: "POST".into(),
                     path: path.clone(),
-                    headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+                    headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
                     body: body.to_string().into_bytes(),
                 };
                 let response = self.execution("stage", || {
@@ -1247,7 +1247,7 @@ impl Runtime for Fake {
             let request = fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: path.clone(),
-                headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
                 body: body.to_string().into_bytes(),
             };
             // A fresh execution: its own 32-call budget and Secret Store reads.
@@ -1285,7 +1285,7 @@ impl Runtime for Fake {
         let request = fastly_log_analytics::http::Request {
             method: "POST".into(),
             path: "/_internal/delete".into(),
-            headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+            headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
             body: body.to_string().into_bytes(),
         };
         let spent = self.calls.replace(0);
@@ -1620,7 +1620,7 @@ pub(super) fn run_tick(fake: &Fake) -> Value {
     value
 }
 
-/// The front service's `/_flush` probe: one flp execution running only the log flush.
+/// The front service's `/_flush` probe: one fla execution running only the log flush.
 pub(super) fn run_flush(fake: &Fake) -> Value {
     fake.new_request();
     let value = fastly_log_analytics::admin::record_flush(fake).unwrap();
@@ -2210,7 +2210,7 @@ pub(super) fn worker_call(fake: &Fake, keys: &[String], stop_ms: u64) -> Value {
         &fastly_log_analytics::http::Request {
             method: "POST".into(),
             path: ingest::worker::PATH.into(),
-            headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+            headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
             body: body.to_string().into_bytes(),
         },
     );

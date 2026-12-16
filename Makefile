@@ -4,7 +4,7 @@
 unexport VIRTUAL_ENV
 
 help:
-	@echo "Targets: make test, make fast-ci, make release-confidence-offline, make ci, make cloud-test, make admin-reset [NAME=flp] [VERBOSE=1]"
+	@echo "Targets: make test, make fast-ci, make release-confidence-offline, make ci, make cloud-test, make admin-reset [NAME=fla] [VERBOSE=1]"
 
 
 install:
@@ -67,7 +67,7 @@ cloud-browser-test:
 
 cloud-e2e:
 	cd frontend && node e2e/cloud/native-servers.mjs --build-only
-	cd frontend && NODE_OPTIONS="--max-http-header-size=65536" FLP_SKIP_NEXT_BUILD=1 FLP_E2E_NATIVE=1 PROJECTS=chromium PLAYWRIGHT_WORKERS=1 npx playwright test --project=chromium --output=test-results/cloud
+	cd frontend && NODE_OPTIONS="--max-http-header-size=65536" FLA_SKIP_NEXT_BUILD=1 FLA_E2E_NATIVE=1 PROJECTS=chromium PLAYWRIGHT_WORKERS=1 npx playwright test --project=chromium --output=test-results/cloud
 
 # Mirrors the Cloud Compute & Browser Engine job, including dedicated native
 # browser acceptance. Excluding Cloud specs from Standard must not drop coverage.
@@ -91,7 +91,7 @@ compute-audit:
 		echo "⚠️  Skipping compute-audit: cargo-audit not on PATH (cargo install cargo-audit --locked)."; \
 	fi
 
-NAME ?= flp
+NAME ?= fla
 VERBOSE ?= 0
 TARGET_MAX_GB ?= 20
 AR_wasm32_wasip1 ?= $(shell PATH="$$HOME/.cargo/bin:$$PATH" rustc +1.96.0 --print sysroot 2>/dev/null)/lib/rustlib/$(shell PATH="$$HOME/.cargo/bin:$$PATH" rustc +1.96.0 -vV 2>/dev/null | sed -n 's/^host: //p')/bin/llvm-ar

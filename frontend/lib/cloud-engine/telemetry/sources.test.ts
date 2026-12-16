@@ -83,7 +83,7 @@ describe("browserOpsSource fetchFile deduplication", () => {
     resolveFetch(
       new Response(payload, {
         status: 200,
-        headers: { "x-flp-cdn-cache": "HIT" },
+        headers: { "x-fla-cdn-cache": "HIT" },
       }),
     );
 
@@ -345,7 +345,7 @@ describe("browserOpsSource fetchFile deduplication", () => {
         status: 206,
         headers: {
           "content-range": `bytes 2-5/${payload.byteLength}`,
-          "x-flp-cdn-cache": "HIT",
+          "x-fla-cdn-cache": "HIT",
         },
       }),
     );
@@ -417,7 +417,7 @@ describe("browserOpsSource fetchFile deduplication", () => {
     const fakeResponse = {
       ok: true,
       status: 200,
-      headers: new Headers({ "x-flp-cdn-cache": "HIT" }),
+      headers: new Headers({ "x-fla-cdn-cache": "HIT" }),
       clone() {
         return new Response(payload, { status: 200 });
       },

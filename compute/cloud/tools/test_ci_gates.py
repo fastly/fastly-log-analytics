@@ -92,7 +92,7 @@ def test_cloud_acceptance_builds_current_assets_before_playwright_readiness_wait
     recipe = make.split("\ncloud-e2e:\n", 1)[1].split("\n\n", 1)[0]
     prepare, run = recipe.strip().splitlines()
     assert "node e2e/cloud/native-servers.mjs --build-only" in prepare
-    assert "FLP_E2E_NATIVE=1" in run
+    assert "FLA_E2E_NATIVE=1" in run
     assert "PROJECTS=chromium PLAYWRIGHT_WORKERS=1" in run
     assert "npx playwright test --project=chromium" in run
 

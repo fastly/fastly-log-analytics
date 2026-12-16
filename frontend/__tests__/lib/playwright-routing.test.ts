@@ -14,7 +14,7 @@ function discover(env: Record<string, string>, project = 'chromium'): string[] {
         cwd: root,
         env: {
           ...process.env,
-          FLP_E2E_NATIVE: '0',
+          FLA_E2E_NATIVE: '0',
           PROJECTS: '',
           ...env,
         },
@@ -42,7 +42,7 @@ describe('Playwright routing', () => {
   }, 45_000)
 
   it('keeps all dedicated Cloud contracts in native discovery, without Standard journeys', () => {
-    const files = discover({ FLP_E2E_NATIVE: '1' })
+    const files = discover({ FLA_E2E_NATIVE: '1' })
     expect(files.map((file) => file.split('/').slice(-2).join('/')).sort()).toEqual([
       'cloud/csp.spec.ts',
       'cloud/engine.spec.ts',

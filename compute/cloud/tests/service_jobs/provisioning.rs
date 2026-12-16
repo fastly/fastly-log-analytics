@@ -781,7 +781,7 @@ fn shell_enforces_roles_front_auth_origin_and_json_for_all_provision_aliases() {
             Hmac::<Sha256>::new_from_slice(b"fixture-session-signing-material-32-bytes").unwrap();
         mac.update(claims.as_bytes());
         let cookie = format!(
-            "flp_session={claims}.{}",
+            "fla_session={claims}.{}",
             auth::encode(&mac.finalize().into_bytes())
         );
         for path in ["/api/services", "/api/log-fields/catalog"] {
@@ -789,9 +789,9 @@ fn shell_enforces_roles_front_auth_origin_and_json_for_all_provision_aliases() {
                 method: "GET".into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "fixture-front-key".into()),
+                    ("x-fla-front-key".into(), "fixture-front-key".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                     ("cookie".into(), cookie.clone()),
                 ]),
                 body: vec![],
@@ -809,9 +809,9 @@ fn shell_enforces_roles_front_auth_origin_and_json_for_all_provision_aliases() {
                 method: "POST".into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "fixture-front-key".into()),
+                    ("x-fla-front-key".into(), "fixture-front-key".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                     ("origin".into(), "https://logs.example.com".into()),
                     ("content-type".into(), "application/json".into()),
                     ("cookie".into(), cookie.clone()),
@@ -839,7 +839,7 @@ fn shell_enforces_roles_front_auth_origin_and_json_for_all_provision_aliases() {
                 Shell::new(&platform, &store, &[]).handle(&request).status,
                 401
             );
-            request.headers.remove("x-flp-front-key");
+            request.headers.remove("x-fla-front-key");
             assert_eq!(
                 Shell::new(&platform, &store, &[]).handle(&request).status,
                 403
@@ -855,9 +855,9 @@ fn shell_enforces_roles_front_auth_origin_and_json_for_all_provision_aliases() {
                 method: method.into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "fixture-front-key".into()),
+                    ("x-fla-front-key".into(), "fixture-front-key".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                     ("origin".into(), "https://logs.example.com".into()),
                     ("content-type".into(), "application/json".into()),
                     ("cookie".into(), cookie.clone()),
@@ -946,7 +946,7 @@ fn empty_reconcile_does_not_clone_and_ip_reset_precedes_capture() {
 fn reconcile_sets_the_front_clock_health_checks_from_the_log_periods() {
     let platform = Platform::new();
     platform.drain(platform.provision()["job"].clone());
-    for (name, path) in [("flp_clock", "/_tick"), ("flp_flush", "/_flush")] {
+    for (name, path) in [("fla_clock", "/_tick"), ("fla_flush", "/_flush")] {
         platform.adapter.seed_resource(
             "fixtureFront",
             "healthcheck",
@@ -984,8 +984,8 @@ fn reconcile_sets_the_front_clock_health_checks_from_the_log_periods() {
     assert_eq!(
         dry["front_changes"],
         json!([
-            {"resource": "healthcheck", "name": "flp_clock", "action": "upsert"},
-            {"resource": "healthcheck", "name": "flp_flush", "action": "upsert"},
+            {"resource": "healthcheck", "name": "fla_clock", "action": "upsert"},
+            {"resource": "healthcheck", "name": "fla_flush", "action": "upsert"},
         ])
     );
     assert!(
@@ -1004,8 +1004,8 @@ fn reconcile_sets_the_front_clock_health_checks_from_the_log_periods() {
     assert_eq!(
         intervals(),
         vec![
-            ("flp_clock".to_owned(), Some(want)),
-            ("flp_flush".to_owned(), Some(want))
+            ("fla_clock".to_owned(), Some(want)),
+            ("fla_flush".to_owned(), Some(want))
         ]
     );
 
@@ -1722,11 +1722,11 @@ fn shell_setup_grant_remains_usable_for_registration_and_system_checks() {
         method: "POST".into(),
         path: "/api/setup/accept".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.11".into()),
             ("origin".into(), "https://logs.example.com".into()),
             ("content-type".into(), "application/json".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
         ]),
         body: json!({"code":"fixture-setup"}).to_string().into_bytes(),
     };
@@ -1948,7 +1948,7 @@ fn service_patch_rejects_poisoned_custom_and_disabled_rum_conditions() {
         ") || true || (",
         "req.http.x-fastly-key != \"\"",
         "header.get(req, \"Auth\" + \"orization\") != \"\"",
-        "req.http.Cookie:flp_session != \"\"",
+        "req.http.Cookie:fla_session != \"\"",
     ] {
         let bad_custom = platform.call(
             "PATCH",
@@ -1963,7 +1963,7 @@ fn service_patch_rejects_poisoned_custom_and_disabled_rum_conditions() {
 
     for bad_rum in [
         ") || table.lookup(fos_credentials, \"secret_key\") != \"\" || (",
-        "req.http.x-flp-front-key != \"\"",
+        "req.http.x-fla-front-key != \"\"",
         "REQ.URL.path ~ \"^/secret\"",
     ] {
         let bad_disabled_rum = platform.call(

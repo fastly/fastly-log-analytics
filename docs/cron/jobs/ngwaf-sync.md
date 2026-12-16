@@ -1,6 +1,6 @@
 # Background Job Specification: `ngwaf_sync_{service_id}`
 
-> **Edition Availability:** **High-Scale** (`APScheduler` + PostgreSQL `ngwaf_bots`). **Cloud Serverless** runs its own bounded NGWAF verified-bot polling stage inside the `flp-worker` maintenance rotation ([`docs/cloud/crons/ngwaf-bots.md`](../../cloud/crons/ngwaf-bots.md)), writing per-day summaries to FOS (`processed/ngwaf_bots/day=YYYY-MM-DD.json`) and serving `GET /api/security/ngwaf-bots`.
+> **Edition Availability:** **High-Scale** (`APScheduler` + PostgreSQL `ngwaf_bots`). **Cloud Serverless** runs its own bounded NGWAF verified-bot polling stage inside the `fla-worker` maintenance rotation ([`docs/cloud/crons/ngwaf-bots.md`](../../cloud/crons/ngwaf-bots.md)), writing per-day summaries to FOS (`processed/ngwaf_bots/day=YYYY-MM-DD.json`) and serving `GET /api/security/ngwaf-bots`.
 
 ## 1. Overview & Objectives
 - **Job Identifier:** `ngwaf_sync_{service_id}`

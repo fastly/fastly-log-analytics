@@ -58,7 +58,7 @@
       "ipv4": null,
       "tcp_keepalive_probes": null,
       "request_condition": "",
-      "name": "flp_compute",
+      "name": "fla_compute",
       "use_ssl": true,
       "error_threshold": 0,
       "override_host": "compute.example",

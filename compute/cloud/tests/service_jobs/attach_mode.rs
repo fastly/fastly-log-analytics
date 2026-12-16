@@ -24,7 +24,7 @@ fn other_install_resources(
         for mut value in other.adapter.resources("fixtureService", resource) {
             if value["name"]
                 .as_str()
-                .is_some_and(|n| n.starts_with("flp-owner-"))
+                .is_some_and(|n| n.starts_with("fla-owner-"))
             {
                 continue;
             }
@@ -138,7 +138,7 @@ fn attach_alongside(other_has_rum: bool) {
     assert_eq!(service["service"]["capture"], "attached");
     assert_eq!(
         service["service"]["logging_endpoint_name"],
-        "FLP Cloud Logs"
+        "FLA Cloud Logs"
     );
 
     for (resource, value) in &seeded {
@@ -161,26 +161,26 @@ fn attach_alongside(other_has_rum: bool) {
         names.sort();
         names
     };
-    assert_eq!(names("snippet"), ["flp-owner-fixtureApp"]);
-    assert_eq!(names("logging/fos"), ["FLP Cloud Logs"]);
-    assert_eq!(names("condition"), ["flp_cloud_log_condition"]);
+    assert_eq!(names("snippet"), ["fla-owner-fixtureApp"]);
+    assert_eq!(names("logging/fos"), ["FLA Cloud Logs"]);
+    assert_eq!(names("condition"), ["fla_cloud_log_condition"]);
     let endpoint = platform
         .adapter
         .resources("fixtureService", "logging/fos")
         .into_iter()
-        .find(|v| v["name"] == "FLP Cloud Logs")
+        .find(|v| v["name"] == "FLA Cloud Logs")
         .unwrap();
-    assert_eq!(endpoint["response_condition"], "flp_cloud_log_condition");
+    assert_eq!(endpoint["response_condition"], "fla_cloud_log_condition");
     assert_eq!(endpoint["bucket_name"], "fla-000000000000000000000002");
     let conditions = platform.adapter.resources("fixtureService", "condition");
     let statement =
         |name: &str| conditions.iter().find(|v| v["name"] == name).unwrap()["statement"].clone();
     assert_eq!(
-        statement("flp_cloud_log_condition"),
+        statement("fla_cloud_log_condition"),
         statement("log_analytics_condition")
     );
     assert_eq!(
-        statement("flp_cloud_log_condition")
+        statement("fla_cloud_log_condition")
             .as_str()
             .unwrap()
             .contains("req.url.path != \"/rum-beacon\""),
@@ -226,9 +226,9 @@ fn attach_alongside(other_has_rum: bool) {
     assert_eq!(
         removed,
         [
-            ("delete".to_owned(), "FLP Cloud Logs".to_owned()),
-            ("delete".to_owned(), "flp-owner-fixtureApp".to_owned()),
-            ("delete".to_owned(), "flp_cloud_log_condition".to_owned()),
+            ("delete".to_owned(), "FLA Cloud Logs".to_owned()),
+            ("delete".to_owned(), "fla-owner-fixtureApp".to_owned()),
+            ("delete".to_owned(), "fla_cloud_log_condition".to_owned()),
         ]
     );
     for resource in [
@@ -338,7 +338,7 @@ fn attach_mode_supports_cmcd_and_rum_without_touching_vcl_backend_or_dictionary(
     let service = platform.service();
     assert_eq!(service["service"]["capture"], "attached");
     assert_eq!(service["service"]["rum"]["enabled"], true);
-    assert_eq!(service["service"]["rum"]["endpoint_name"], "FLP Cloud RUM");
+    assert_eq!(service["service"]["rum"]["endpoint_name"], "FLA Cloud RUM");
     assert_eq!(service["service"]["cmcd"]["enabled"], true);
 
     for (resource, value) in &seeded {
@@ -361,36 +361,36 @@ fn attach_mode_supports_cmcd_and_rum_without_touching_vcl_backend_or_dictionary(
         names.sort();
         names
     };
-    assert_eq!(names("snippet"), ["flp-owner-fixtureApp"]);
-    assert_eq!(names("logging/fos"), ["FLP Cloud Logs", "FLP Cloud RUM"]);
+    assert_eq!(names("snippet"), ["fla-owner-fixtureApp"]);
+    assert_eq!(names("logging/fos"), ["FLA Cloud Logs", "FLA Cloud RUM"]);
     assert_eq!(
         names("condition"),
-        ["flp_cloud_log_condition", "flp_cloud_rum_condition"]
+        ["fla_cloud_log_condition", "fla_cloud_rum_condition"]
     );
 
     let logs_ep = platform
         .adapter
         .resources("fixtureService", "logging/fos")
         .into_iter()
-        .find(|v| v["name"] == "FLP Cloud Logs")
+        .find(|v| v["name"] == "FLA Cloud Logs")
         .unwrap();
-    assert_eq!(logs_ep["response_condition"], "flp_cloud_log_condition");
+    assert_eq!(logs_ep["response_condition"], "fla_cloud_log_condition");
     assert!(logs_ep["format"].as_str().unwrap().contains("cmcd"));
 
     let rum_ep = platform
         .adapter
         .resources("fixtureService", "logging/fos")
         .into_iter()
-        .find(|v| v["name"] == "FLP Cloud RUM")
+        .find(|v| v["name"] == "FLA Cloud RUM")
         .unwrap();
-    assert_eq!(rum_ep["response_condition"], "flp_cloud_rum_condition");
+    assert_eq!(rum_ep["response_condition"], "fla_cloud_rum_condition");
     assert_eq!(rum_ep["bucket_name"], "fla-000000000000000000000002");
 
     let conditions = platform.adapter.resources("fixtureService", "condition");
     let statement =
         |name: &str| conditions.iter().find(|v| v["name"] == name).unwrap()["statement"].clone();
     assert_eq!(
-        statement("flp_cloud_rum_condition"),
+        statement("fla_cloud_rum_condition"),
         statement("rum_log_condition")
     );
 
@@ -424,7 +424,7 @@ fn attach_mode_supports_cmcd_and_rum_without_touching_vcl_backend_or_dictionary(
     assert_eq!(
         updated_conditions
             .iter()
-            .find(|v| v["name"] == "flp_cloud_rum_condition")
+            .find(|v| v["name"] == "fla_cloud_rum_condition")
             .unwrap()["statement"],
         changed_rum
     );
@@ -466,7 +466,7 @@ fn attached_statement(platform: &Platform) -> Value {
         .adapter
         .resources("fixtureService", "condition")
         .into_iter()
-        .find(|v| v["name"] == "flp_cloud_log_condition")
+        .find(|v| v["name"] == "fla_cloud_log_condition")
         .unwrap()["statement"]
         .clone()
 }
@@ -705,11 +705,11 @@ fn attach_mode_accepts_partial_log_fields_with_cmcd_rum_and_teardown_preserves_o
     assert_eq!(
         removed,
         [
-            ("delete".to_owned(), "FLP Cloud Logs".to_owned()),
-            ("delete".to_owned(), "FLP Cloud RUM".to_owned()),
-            ("delete".to_owned(), "flp-owner-fixtureApp".to_owned()),
-            ("delete".to_owned(), "flp_cloud_log_condition".to_owned()),
-            ("delete".to_owned(), "flp_cloud_rum_condition".to_owned()),
+            ("delete".to_owned(), "FLA Cloud Logs".to_owned()),
+            ("delete".to_owned(), "FLA Cloud RUM".to_owned()),
+            ("delete".to_owned(), "fla-owner-fixtureApp".to_owned()),
+            ("delete".to_owned(), "fla_cloud_log_condition".to_owned()),
+            ("delete".to_owned(), "fla_cloud_rum_condition".to_owned()),
         ]
     );
     for resource in [

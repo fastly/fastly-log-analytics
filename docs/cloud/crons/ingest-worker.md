@@ -1,6 +1,6 @@
 # ingest_worker
 
-`POST /_internal/ingest` on the peer worker service (`flp-worker`). Converts one ingest shard (up to 22 raw objects) into Parquet window files within its own execution's budget. It has no `cron_kind` row: the coordinator ([request-ingest.md](request-ingest.md)) records the outcome.
+`POST /_internal/ingest` on the peer worker service (`fla-worker`). Converts one ingest shard (up to 22 raw objects) into Parquet window files within its own execution's budget. It has no `cron_kind` row: the coordinator ([request-ingest.md](request-ingest.md)) records the outcome.
 
 ## Purpose
 
@@ -13,15 +13,15 @@ A Compute service cannot call its own domain, so the fan-out goes to a peer serv
 ## How it works
 
 **Dispatch** (`FastlyRuntime::worker_dispatch`, `sdk.rs`)
-- The coordinator sends a batch of `(path, body)` requests to backend `flp_worker` (host config `worker_host`) with `send_async`.
+- The coordinator sends a batch of `(path, body)` requests to backend `fla_worker` (host config `worker_host`) with `send_async`.
 - 1 budget call is charged per request up front.
 - All requests are polled until done or the deadline. A non-200 answer is `worker_http_<status>`; an unfinished request is `worker_deadline`. Bodies are read with the 2 MiB `bounded_json` cap.
-- Dispatch is refused when `worker_service_id` is unset. On the worker service itself only shard requests (`/_internal/ingest`, `/_internal/ingest-range`) may be dispatched, and they go to backend `flp_compute` (host config `compute_host`): a service can't call its own domain, so a relay reaches the main service, never itself.
+- Dispatch is refused when `worker_service_id` is unset. On the worker service itself only shard requests (`/_internal/ingest`, `/_internal/ingest-range`) may be dispatched, and they go to backend `fla_compute` (host config `compute_host`): a service can't call its own domain, so a relay reaches the main service, never itself.
 - The batch is generic: the stage worker can send `/_internal/stage` requests in it too.
 
 **Relay** (`POST /_internal/relay`, `worker.rs` `handle_worker_relay`), opt-in with config `ingest_relay` = shards per relay (2..=16; 0 or 1 is off)
 - Body `{deadline_ms, requests: [[path, ShardRequest]…]}`, at most 60,000 bytes (`RELAY_BODY_LIMIT`), 2..=16 requests (`MAX_RELAY_SHARDS`), each path a shard path and `deadline_ms` ≤ 32 s. Anything else is 400; a wrong worker key is 403.
-- The relay runs on `flp-worker` and dispatches its shards to `flp`'s own `compute_host`, where `main.rs` routes a worker-keyed `POST /_internal/ingest(-range)` straight to `handle_worker_ingest` (the worker key is checked there) instead of the front-authenticated shell. Each shard therefore still runs in its own execution with its own 32 calls; the relay spends 1 secret read + 1 call per shard.
+- The relay runs on `fla-worker` and dispatches its shards to `fla`'s own `compute_host`, where `main.rs` routes a worker-keyed `POST /_internal/ingest(-range)` straight to `handle_worker_ingest` (the worker key is checked there) instead of the front-authenticated shell. Each shard therefore still runs in its own execution with its own 32 calls; the relay spends 1 secret read + 1 call per shard.
 - It waits until every shard answered or `deadline_ms − 2 s` (`RELAY_MARGIN`), then answers `{status: "ok", replies: [{reply} | {error}], calls, vcpu_ms}` in request order. Relayed shards get a worker stop 2 s earlier than direct ones.
 - Depth is bounded at two hops: the main service accepts only shard paths from the worker key, and a relay forwards only shard paths.
 
@@ -31,7 +31,7 @@ A Compute service cannot call its own domain, so the fan-out goes to a peer serv
 A segment shard (`segment: {start, end?}`, exactly one key) is sent to `POST /_internal/ingest-range`, so a release without segments answers 404 before writing. It reads the object (at most 24 MiB compressed) and converts only lines whose first byte lies in `[start, end)`, decompressing and discarding the bytes before `start`.
 
 **Steps** (`handle_worker_ingest`, `convert_shard`)
-1. Authenticate `x-flp-worker-key` against secret `worker_secret` (constant time); 403 otherwise. Validate the body; 400 otherwise.
+1. Authenticate `x-fla-worker-key` against secret `worker_secret` (constant time); 403 otherwise. Validate the body; 400 otherwise.
 2. If `schema` differs from this build's `convert::schema_hash`, answer `{status: "schema_mismatch"}` and touch nothing.
 3. Read `worker_secret`, `fos_sk.<sid>` and `cdn_key` (3 secret reads total). `fos_sk.<sid>` holds the provisioning envelope `{access_key, secret_key}`; it is unwrapped with `admin::fos_credentials`, the same as the admin path. `fos_ak.<sid>` is legacy metadata and is not read by the worker. Missing secrets give 503.
 4. GET every raw key through the CDN path, with a cumulative decompressed cap, and convert it.

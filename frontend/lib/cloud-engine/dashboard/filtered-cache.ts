@@ -23,9 +23,9 @@ export type FilteredResultCacheOptions = {
   hash?: (id: string) => Promise<string>;
 };
 
-export const FILTERED_CACHE_NAME = "flp-filtered-v1";
+export const FILTERED_CACHE_NAME = "fla-filtered-v1";
 const FORMAT = 1;
-const BYTES_HEADER = "x-flp-bytes";
+const BYTES_HEADER = "x-fla-bytes";
 const FLUSH_DELAY_MS = 1_000;
 
 type IndexEntry = [used: number, bytes: number];
@@ -77,8 +77,8 @@ export class FilteredResultCache {
     this.hash = options.hash ?? sha256;
     const base = options.baseUrl.replace(/\/+$/, "");
     const scope = encodeURIComponent(options.scope);
-    this.prefix = `${base}/__flp_filtered?v=${FORMAT}&scope=${scope}&id=`;
-    this.indexUrl = `${base}/__flp_filtered_index?v=${FORMAT}&scope=${scope}`;
+    this.prefix = `${base}/__fla_filtered?v=${FORMAT}&scope=${scope}&id=`;
+    this.indexUrl = `${base}/__fla_filtered_index?v=${FORMAT}&scope=${scope}`;
   }
 
   async read(id: string): Promise<FilteredFileResult | null> {

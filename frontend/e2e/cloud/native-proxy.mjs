@@ -5,11 +5,11 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
-const frontKey = process.env.FLP_TEST_FRONT_KEY;
+const frontKey = process.env.FLA_TEST_FRONT_KEY;
 if (!frontKey)
-  throw new Error("FLP_TEST_FRONT_KEY is required for the native test proxy");
+  throw new Error("FLA_TEST_FRONT_KEY is required for the native test proxy");
 const backend = new URL(
-  process.env.FLP_E2E_NATIVE_BACKEND || "http://127.0.0.1:8787",
+  process.env.FLA_E2E_NATIVE_BACKEND || "http://127.0.0.1:8787",
 );
 if (
   backend.protocol !== "http:" ||
@@ -54,17 +54,17 @@ try {
 }
 
 createServer({ ...credentials, maxHeaderSize: 65536 }, (incoming, outgoing) => {
-  const omitFrontKey = incoming.headers["x-flp-test-omit-front-key"] === "1";
-  const frontRateLimit = incoming.headers["x-flp-test-front-rl"] === "1" ? "1" : "0";
+  const omitFrontKey = incoming.headers["x-fla-test-omit-front-key"] === "1";
+  const frontRateLimit = incoming.headers["x-fla-test-front-rl"] === "1" ? "1" : "0";
   const headers = {
     ...incoming.headers,
-    "x-flp-front-rl": frontRateLimit,
+    "x-fla-front-rl": frontRateLimit,
     "fastly-client-ip": incoming.headers["fastly-client-ip"] || "127.0.0.1",
     "x-forwarded-proto": "https",
     connection: "close",
   };
   if (!omitFrontKey) {
-    headers["x-flp-front-key"] = frontKey;
+    headers["x-fla-front-key"] = frontKey;
   }
   const upstream = request(
     backend,
@@ -98,7 +98,7 @@ createServer({ ...credentials, maxHeaderSize: 65536 }, (incoming, outgoing) => {
   });
   incoming.pipe(upstream);
 }).listen(
-  Number(process.env.FLP_E2E_NATIVE_TLS_PORT || "8443"),
+  Number(process.env.FLA_E2E_NATIVE_TLS_PORT || "8443"),
   "127.0.0.1",
   () => {
     process.send?.({ ready: true });

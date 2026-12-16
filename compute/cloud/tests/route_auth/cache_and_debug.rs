@@ -24,7 +24,7 @@ fn status_reads_are_cached_per_service_and_never_reach_unauthorized_callers() {
         .cache
         .borrow()
         .keys()
-        .all(|k| !k.starts_with("flp-status-") || k.contains("fixtureService")));
+        .all(|k| !k.starts_with("fla-status-") || k.contains("fixtureService")));
     assert_eq!(status_entries(&h), 2);
     for path in ["/api/sync-status", "/api/cron-runs"] {
         for session in ["anonymous", "expired", "tampered"] {
@@ -83,7 +83,7 @@ fn manual_tick_purges_the_status_cache_and_the_next_read_is_fresh() {
         h.send("POST", "/api/cron-runs/trigger", "admin").status,
         200
     );
-    assert_eq!(*h.platform.purges.borrow(), ["flp-status-fixtureService"]);
+    assert_eq!(*h.platform.purges.borrow(), ["fla-status-fixtureService"]);
     assert_eq!(status_entries(&h), 0);
     let after: Value =
         serde_json::from_slice(&h.send("GET", "/api/cron-runs", "admin").body).unwrap();
@@ -125,7 +125,7 @@ fn admin_pages_accept_head_requests_and_enforce_session_gate() {
             method: "HEAD".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("cookie".into(), h.sessions["admin"].clone().unwrap()),
             ]),
@@ -136,7 +136,7 @@ fn admin_pages_accept_head_requests_and_enforce_session_gate() {
             method: "HEAD".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("cookie".into(), h.sessions["analyst"].clone().unwrap()),
             ]),
@@ -168,7 +168,7 @@ fn page_load_id_is_recorded_in_telemetry_and_debug_headers_are_emitted() {
         method: "GET".into(),
         path: "/api/admin/services/fixtureService".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
             ("cookie".into(), h.sessions["admin"].clone().unwrap()),
             ("x-page-load-id".into(), "pl_test_123".into()),
@@ -177,11 +177,11 @@ fn page_load_id_is_recorded_in_telemetry_and_debug_headers_are_emitted() {
         body: vec![],
     });
     assert_eq!(res.status, 200);
-    assert!(res.headers.contains_key("x-flp-vcpu-ms"));
+    assert!(res.headers.contains_key("x-fla-vcpu-ms"));
     let debug_calls: Value = serde_json::from_str(
         res.headers
-            .get("x-flp-debug-calls")
-            .expect("x-flp-debug-calls header"),
+            .get("x-fla-debug-calls")
+            .expect("x-fla-debug-calls header"),
     )
     .unwrap();
     let arr = debug_calls.as_array().expect("debug_calls array");
@@ -195,9 +195,9 @@ fn page_load_id_is_recorded_in_telemetry_and_debug_headers_are_emitted() {
         method: "POST".into(),
         path: "/api/telemetry/query".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("origin".into(), "https://logs.example.com".into()),
             ("cookie".into(), h.sessions["analyst"].clone().unwrap()),
             ("x-page-load-id".into(), "pl_beacon_456".into()),
@@ -244,7 +244,7 @@ fn page_load_id_is_recorded_in_telemetry_and_debug_headers_are_emitted() {
 #[test]
 fn harness_header_is_recorded_only_for_authenticated_requests() {
     let path = "/api/admin/services/fixtureService";
-    let authed = harness_request(path, &[("x-flp-harness", "camp-p10-s1")], true);
+    let authed = harness_request(path, &[("x-fla-harness", "camp-p10-s1")], true);
     assert_eq!(
         compute_row_details(&authed, "/api/admin/services/:id"),
         Some(json!({"harness": "camp-p10-s1"}))
@@ -259,7 +259,7 @@ fn harness_header_is_recorded_only_for_authenticated_requests() {
 
     let anonymous = harness_request(
         "/api/auth/session",
-        &[("x-flp-harness", "camp-p10-s1")],
+        &[("x-fla-harness", "camp-p10-s1")],
         false,
     );
     assert_eq!(compute_row_details(&anonymous, "/api/auth/session"), None);
@@ -271,7 +271,7 @@ fn harness_header_is_recorded_only_for_authenticated_requests() {
         .iter()
         .all(|r| r.get("harness").is_none()));
 
-    let bad = harness_request(path, &[("x-flp-harness", "bad label!")], true);
+    let bad = harness_request(path, &[("x-fla-harness", "bad label!")], true);
     assert_eq!(compute_row_details(&bad, "/api/admin/services/:id"), None);
     assert!(usage_callers(&bad)
         .iter()
@@ -283,7 +283,7 @@ fn harness_label_and_page_load_id_share_details_json() {
     let h = harness_request(
         "/api/admin/services/fixtureService",
         &[
-            ("x-flp-harness", "camp-p10-s1"),
+            ("x-fla-harness", "camp-p10-s1"),
             ("x-page-load-id", "pl_test_123"),
         ],
         true,
@@ -352,7 +352,7 @@ fn shield_clock_advertises_sleep_ttl_until_next_due_wake() {
     let tick0 = h.send("GET", "/_tick", "anonymous");
     assert_eq!(tick0.status, 200);
     assert_eq!(
-        tick0.headers.get("x-flp-tick-ttl").map(String::as_str),
+        tick0.headers.get("x-fla-tick-ttl").map(String::as_str),
         Some("60")
     );
     assert_eq!(
@@ -363,7 +363,7 @@ fn shield_clock_advertises_sleep_ttl_until_next_due_wake() {
     let flush0 = h.send("GET", "/_flush", "anonymous");
     assert_eq!(flush0.status, 200);
     assert_eq!(
-        flush0.headers.get("x-flp-tick-ttl").map(String::as_str),
+        flush0.headers.get("x-fla-tick-ttl").map(String::as_str),
         Some("60")
     );
     assert_eq!(
@@ -374,12 +374,12 @@ fn shield_clock_advertises_sleep_ttl_until_next_due_wake() {
     h.platform.clock.fetch_add(13, Ordering::SeqCst);
     let tick1 = h.send("GET", "/_tick", "anonymous");
     assert_eq!(
-        tick1.headers.get("x-flp-tick-ttl").map(String::as_str),
+        tick1.headers.get("x-fla-tick-ttl").map(String::as_str),
         Some("47")
     );
     let flush1 = h.send("GET", "/_flush", "anonymous");
     assert_eq!(
-        flush1.headers.get("x-flp-tick-ttl").map(String::as_str),
+        flush1.headers.get("x-fla-tick-ttl").map(String::as_str),
         Some("47")
     );
 }

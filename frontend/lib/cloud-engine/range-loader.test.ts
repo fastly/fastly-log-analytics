@@ -740,7 +740,7 @@ describe("Cloud first-page analytical range loading", () => {
     });
     const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-flp-insights-followup": "1" },
+      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-fla-insights-followup": "1" },
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
         end_time: endIso, detectors: ["low_and_slow", "origin_retries"] }),
     }));

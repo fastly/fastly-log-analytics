@@ -30,7 +30,7 @@ from tests.e2e_security.cloud_harness import (
     FakeRawSocket,
     build_front_vcl_wrapper,
     cloud_issue_cdn_cookie,
-    make_flp_cdn_cookie,
+    make_fla_cdn_cookie,
 )
 from tests.e2e_security.conftest import (
     RecordingClickHouseClient,
@@ -370,13 +370,13 @@ sub test_hs_bruteforce_and_clean_peer {{
 
     front_main, front_extra = build_front_vcl_wrapper()
     good_sess = "legit-browser-session"
-    good_cdn = make_flp_cdn_cookie(session_cookie=good_sess, exp=int(time.time()) + 240)
-    bad_cdn = make_flp_cdn_cookie(session_cookie=good_sess, exp=int(time.time()) + 240, tamper_sig=True)
+    good_cdn = make_fla_cdn_cookie(session_cookie=good_sess, exp=int(time.time()) + 240)
+    bad_cdn = make_fla_cdn_cookie(session_cookie=good_sess, exp=int(time.time()) + 240, tamper_sig=True)
     cloud_deliver_10 = "\n  ".join(
         [
             """testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "2001:db8:dead:1::1";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
         ]
         * 10
@@ -391,7 +391,7 @@ sub test_cloud_tampered_raises_629 {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={good_sess}; flp_cdn={bad_cdn}";
+  set req.http.Cookie = "fla_session={good_sess}; fla_cdn={bad_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(629);
 }}
@@ -400,7 +400,7 @@ sub test_cloud_tampered_raises_629 {{
 sub test_cloud_629_sets_auth_fail {{
   set obj.status = 629;
   testing.call_subroutine("vcl_error");
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 }}
 
 // @scope: deliver
@@ -427,7 +427,7 @@ sub test_cloud_tampered_lockout_and_clean_browser {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={good_sess}; flp_cdn={good_cdn}";
+  set req.http.Cookie = "fla_session={good_sess}; fla_cdn={good_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(618);
 
@@ -437,7 +437,7 @@ sub test_cloud_tampered_lockout_and_clean_browser {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={good_sess}; flp_cdn={good_cdn}";
+  set req.http.Cookie = "fla_session={good_sess}; fla_cdn={good_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(lookup);
@@ -455,13 +455,13 @@ def test_scenario_e4_cloud_multi_role_enterprise_lifecycle_and_logout_revocation
     assert cloud_server.request("GET", "/").status_code == 200
     assert (
         cloud_server.request(
-            "GET", "/_tick", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-flp-tick": "1"}
+            "GET", "/_tick", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-fla-tick": "1"}
         ).status_code
         == 200
     )
     assert (
         cloud_server.request(
-            "GET", "/_flush", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-flp-tick": "1"}
+            "GET", "/_flush", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-fla-tick": "1"}
         ).status_code
         == 200
     )
@@ -519,7 +519,7 @@ def test_scenario_e4_cloud_multi_role_enterprise_lifecycle_and_logout_revocation
     )
 
     front_main, front_extra = build_front_vcl_wrapper()
-    expired = make_flp_cdn_cookie(session_cookie=admin.session_cookie, exp=1700000000)
+    expired = make_fla_cdn_cookie(session_cookie=admin.session_cookie, exp=1700000000)
     r_refresh = run_falco_test(
         front_main,
         f"""
@@ -530,10 +530,10 @@ sub test_e4_expired_refresh {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={admin.session_cookie}; flp_cdn={expired}";
+  set req.http.Cookie = "fla_session={admin.session_cookie}; fla_cdn={expired}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.is_notset(req.http.x-flp-auth-fail);
+  assert.is_notset(req.http.x-fla-auth-fail);
   assert.contains(req.url, "/api/file?key=");
 }}
 """,
@@ -547,7 +547,7 @@ sub test_e4_expired_refresh {{
         auth_epoch=1,
     )
     assert 180 <= pre_logout_issued["ttl"] <= 300
-    m_pre_cdn = re.search(r"flp_cdn=([^;]+)", pre_logout_issued["set_cookie"] or "")
+    m_pre_cdn = re.search(r"fla_cdn=([^;]+)", pre_logout_issued["set_cookie"] or "")
     assert m_pre_cdn is not None
     pre_cdn_val = m_pre_cdn.group(1)
 
@@ -565,7 +565,7 @@ sub test_e4_expired_refresh {{
         cloud_server.request(
             "GET",
             "/api/file",
-            raw_cookie=f"flp_session={nopii.session_cookie}; flp_cdn={pre_cdn_val}",
+            raw_cookie=f"fla_session={nopii.session_cookie}; fla_cdn={pre_cdn_val}",
         ).status_code
         == 401
     )
@@ -579,15 +579,15 @@ sub test_e4_expired_refresh {{
     )
     assert r_logout.status_code == 200
     sc = r_logout.headers.get_list("set-cookie")
-    for cname in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+    for cname in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
         assert any(h.startswith(cname) and "Max-Age=0" in h for h in sc)
     r_file_after = cloud_server.request(
         "GET",
         "/api/file",
-        raw_cookie=f"flp_session={old_admin_cookie}; flp_cdn={pre_cdn_val}",
+        raw_cookie=f"fla_session={old_admin_cookie}; fla_cdn={pre_cdn_val}",
     )
     assert r_file_after.status_code == 401
-    assert r_file_after.headers.get("x-flp-auth-fail") == "1"
+    assert r_file_after.headers.get("x-fla-auth-fail") == "1"
     assert cloud_server.request("GET", "/api/admin/audit-logs", session_cookie=old_admin_cookie).status_code == 401
 
 
@@ -847,13 +847,13 @@ sub test_harness_dual_cdn_dict {{
     assert cloud_server.request("GET", "/").status_code == 200
     assert (
         cloud_server.request(
-            "GET", "/_tick", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-flp-tick": "1"}
+            "GET", "/_tick", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-fla-tick": "1"}
         ).status_code
         == 200
     )
     assert (
         cloud_server.request(
-            "GET", "/_flush", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-flp-tick": "1"}
+            "GET", "/_flush", front_key=DEFAULT_FRONT_KEY, extra_headers={"x-fla-tick": "1"}
         ).status_code
         == 200
     )
@@ -912,10 +912,10 @@ sub test_harness_dual_cdn_dict {{
     assert r_ext.status_code == 200
     assert r_ext.json()["configured"] is True
     issued = cloud_issue_cdn_cookie(session_cookie=cloud_admin.session_cookie, role="admin")
-    assert issued["set_cookie"] is not None and issued["set_cookie"].startswith("flp_cdn=")
+    assert issued["set_cookie"] is not None and issued["set_cookie"].startswith("fla_cdn=")
 
     front_main, front_extra = build_front_vcl_wrapper()
-    exp_cdn = make_flp_cdn_cookie(
+    exp_cdn = make_fla_cdn_cookie(
         session_cookie=cloud_admin.session_cookie,
         sid=FIXTURE_22_SID,
         cdn_key=DEFAULT_CDN_KEY,
@@ -925,16 +925,16 @@ sub test_harness_dual_cdn_dict {{
         front_main,
         f"""
 // @scope: recv
-sub test_e6_cloud_expired_flp_cdn_refresh {{
+sub test_e6_cloud_expired_fla_cdn_refresh {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.191", "127.0.0.1"));
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/sample.parquet";
-  set req.http.Cookie = "flp_session={cloud_admin.session_cookie}; flp_cdn={exp_cdn}";
+  set req.http.Cookie = "fla_session={cloud_admin.session_cookie}; fla_cdn={exp_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.is_notset(req.http.x-flp-auth-fail);
+  assert.is_notset(req.http.x-fla-auth-fail);
 }}
 """,
         extra_files=front_extra,

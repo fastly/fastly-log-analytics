@@ -35,7 +35,7 @@ There is no recursive storage walk. Live object sizes come from the last `storag
 
 ## Shield trade-off
 
-Every `flp` execution runs at the IAD shield. That adds latency for far-away callers but concentrates cache lookups and collapses CDN fills, which lowers Class B reads. The effect is visible as the CDN hit ratio.
+Every `fla` execution runs at the IAD shield. That adds latency for far-away callers but concentrates cache lookups and collapses CDN fills, which lowers Class B reads. The effect is visible as the CDN hit ratio.
 
 ## Overhead of the logging system itself
 

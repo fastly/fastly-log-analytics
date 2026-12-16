@@ -255,7 +255,7 @@ fn auth_store() -> MemoryStore {
 fn front(mut request: Request) -> Request {
     request
         .headers
-        .insert("x-flp-front-key".into(), "fixture-front-key".into());
+        .insert("x-fla-front-key".into(), "fixture-front-key".into());
     request
         .headers
         .insert("fastly-client-ip".into(), "192.0.2.1".into());

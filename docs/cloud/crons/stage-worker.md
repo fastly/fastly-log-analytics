@@ -1,6 +1,6 @@
 # stage worker (`/_internal/stage`)
 
-Runs one maintenance stage per clock tick in its own `flp-worker` execution. `MAINT_STAGES` lists **eight** stages, in this order (`MAINT_STAGES`, `admin/logs.rs`): `retention_sweep`, `log_compact`, `delete_history`, `storage_reconcile`, `summary_bundle`, `request_compact`, `delete_data`, and `ngwaf_bots`. `request_compact` is in the list only for its cron row and schedule entry: request & RUM compaction run as their own compact-only execution (`compaction.md`). The tick sends the stage request in the same parallel batch as its ingest shard workers, so maintenance costs the tick one backend call.
+Runs one maintenance stage per clock tick in its own `fla-worker` execution. `MAINT_STAGES` lists **eight** stages, in this order (`MAINT_STAGES`, `admin/logs.rs`): `retention_sweep`, `log_compact`, `delete_history`, `storage_reconcile`, `summary_bundle`, `request_compact`, `delete_data`, and `ngwaf_bots`. `request_compact` is in the list only for its cron row and schedule entry: request & RUM compaction run as their own compact-only execution (`compaction.md`). The tick sends the stage request in the same parallel batch as its ingest shard workers, so maintenance costs the tick one backend call.
 
 ## Purpose
 
@@ -11,7 +11,7 @@ Keeps maintenance out of the clock execution. The tick's 32 calls go to ingest a
 
 ## Why it exists
 
-Maintenance originally ran at the end of the clock tick on whatever calls ingest left, which starved maintenance or forced ingest to reserve calls on maintenance buckets, and ran flush scans inside the same execution where Core Cache lookups could hit Fastly's per-execution transaction limit (`{"diagnostic":"instance_limit","limit":"cache_transactions"}`). The flush now has its own `/_flush` probe ([log-flush.md](log-flush.md)), and maintenance runs here on `flp-worker`.
+Maintenance originally ran at the end of the clock tick on whatever calls ingest left, which starved maintenance or forced ingest to reserve calls on maintenance buckets, and ran flush scans inside the same execution where Core Cache lookups could hit Fastly's per-execution transaction limit (`{"diagnostic":"instance_limit","limit":"cache_transactions"}`). The flush now has its own `/_flush` probe ([log-flush.md](log-flush.md)), and maintenance runs here on `fla-worker`.
 
 ## How it works
 
@@ -23,7 +23,7 @@ Maintenance originally ran at the end of the clock tick on whatever calls ingest
 3. Ingest reserves `RAW_DELETE_CALLS` (5) for raw delete. Raw delete keeps `TICK_TAIL` (6) for the tick row, the `cron:state` CAS and its conflict retry. Shards, the stage request and the coordinator's own calls share the rest. The tick never skips ingest for maintenance.
 
 **Worker** (`handle_worker_stage`, `compute/cloud/src/admin/stage.rs`; route in `sdk::worker`, `sdk.rs`)
-1. Requires the `x-flp-worker-key` peer secret (`ingest::worker::authorized`), like `/_internal/ingest` and `/_internal/delete`. A bad key gets 403, and a malformed or invalid body gets 400.
+1. Requires the `x-fla-worker-key` peer secret (`ingest::worker::authorized`), like `/_internal/ingest` and `/_internal/delete`. A bad key gets 403, and a malformed or invalid body gets 400.
 2. Loads the installed service; a different `service_id` replies `not_installed` with `next = start`. Reads the FOS credentials.
 3. Backdates its wall clock so every storage helper stops starting FOS calls at `STAGE_STOP` (20 s), well before the tick stops waiting.
 4. Runs `logs::maintenance_stage` (`admin/logs.rs`):
@@ -53,7 +53,7 @@ Maintenance originally ran at the end of the clock tick on whatever calls ingest
 
 ## Roles and permissions
 
-Peer-only: the route exists only on `flp-worker` and needs the `worker_secret` key. `flp` never calls its own domain.
+Peer-only: the route exists only on `fla-worker` and needs the `worker_secret` key. `fla` never calls its own domain.
 
 ## Manual triggers and admin controls
 

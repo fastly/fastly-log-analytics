@@ -1566,7 +1566,7 @@ describe("adapter.ts domain route dispatching", () => {
     });
     try {
       vi.mocked(ensureCloudRange).mockRejectedValueOnce(new CloudBudgetError("over budget"));
-      expect((await handleCloudAnalyticalRequest(request({ "x-flp-cloud-prefetch": "1" })))?.status).toBe(413);
+      expect((await handleCloudAnalyticalRequest(request({ "x-fla-cloud-prefetch": "1" })))?.status).toBe(413);
       expect(states).toEqual([]);
       vi.mocked(ensureCloudRange).mockRejectedValue(new CloudBudgetError("over budget"));
       expect((await handleCloudAnalyticalRequest(request({})))?.status).toBe(413);
@@ -1622,7 +1622,7 @@ describe("adapter.ts domain route dispatching", () => {
     const collapseOptions = await options("/api/insights/cache-collapse-detail", post({ url: "/a", window_size_hrs: 24, baseline_hours: 168 }));
     expect(collapseOptions?.projection?.columns).toEqual([...CACHE_COLLAPSE_COLUMNS]);
     expect(collapseOptions?.projection?.filters).toEqual([{ field: "url", mode: "include", values: ["/a"] }]);
-    expect((await options("/api/insights", post({ window_size_hrs: 24, baseline_hours: 720 }, { "x-flp-cloud-prefetch": "1" })))
+    expect((await options("/api/insights", post({ window_size_hrs: 24, baseline_hours: 720 }, { "x-fla-cloud-prefetch": "1" })))
       ?.projection?.maxBytes).toBe(32 * 1024 * 1024);
     expect((await options("/api/security/aggregates", post({ sections: ["summary"] })))?.projection)
       .toEqual({ columns: securityScanColumns(undefined, ["summary"]) });
@@ -2463,7 +2463,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(filters).toEqual([]);
     expect(source.cacheScope).toContain("svc-1");
 
-    const prefetch = await insights({ "x-flp-cloud-prefetch": "1" });
+    const prefetch = await insights({ "x-fla-cloud-prefetch": "1" });
     expect(prefetch.range[0][0]).toBe(iso(end - 24 * hour));
     expect(prefetch.range[0][4]?.projection?.maxBytes).toBeGreaterThan(0);
   });
@@ -2512,7 +2512,7 @@ describe("adapter.ts domain route dispatching", () => {
       headers: {
         "content-type": "application/json",
         "x-service-id": "svc-1",
-        "x-flp-insights-followup": "1",
+        "x-fla-insights-followup": "1",
       },
       body: JSON.stringify({
         window_size_hrs: 24,
@@ -2536,7 +2536,7 @@ describe("adapter.ts domain route dispatching", () => {
       headers: {
         "content-type": "application/json",
         "x-service-id": "svc-1",
-        "x-flp-insights-followup": "1",
+        "x-fla-insights-followup": "1",
       },
       body: JSON.stringify({
         window_size_hrs: 24,
@@ -2665,7 +2665,7 @@ describe("adapter.ts domain route dispatching", () => {
       try {
         const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+          headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
           body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
             end_time: new Date(end).toISOString(), detectors: ["low_and_slow"] }),
         }));
@@ -2702,7 +2702,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: new Date(end).toISOString(), detectors: ["low_and_slow"] }),
       }));
@@ -2827,8 +2827,8 @@ describe("adapter.ts domain route dispatching", () => {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
         headers: { "content-type": "application/json", "x-service-id": "svc-1",
-          ...(headerless ? {} : scenario === "window-only-over-budget" ? { "x-flp-insights-window-only": "1" }
-            : { "x-flp-insights-followup": "1" }) },
+          ...(headerless ? {} : scenario === "window-only-over-budget" ? { "x-fla-insights-window-only": "1" }
+            : { "x-fla-insights-followup": "1" }) },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: new Date(end).toISOString(),
           detectors: headerless ? ["botnet_grouping", "origin_retries"]
@@ -2859,7 +2859,7 @@ describe("adapter.ts domain route dispatching", () => {
         vi.mocked(ensureCloudRange).mockClear();
         const batchRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+          headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
           body: JSON.stringify({
             window_size_hrs: 24,
             baseline_hours: 168,
@@ -2939,7 +2939,7 @@ describe("adapter.ts domain route dispatching", () => {
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["ja4", "ja3", "ip", "asn", "p_type", "timestamp"]));
     const followUp = () => handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST", headers: { "content-type": "application/json", "x-service-id": "svc-1",
-        ...(followUpHeader ? { "x-flp-insights-followup": "1" } : {}) },
+        ...(followUpHeader ? { "x-fla-insights-followup": "1" } : {}) },
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
         end_time: iso(end), detectors: [detector] }),
     }));
@@ -2986,7 +2986,7 @@ describe("adapter.ts domain route dispatching", () => {
     });
     const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+      headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
       body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
         end_time: new Date(end).toISOString(), detectors: ["asn_metro_performance"] }),
     }));
@@ -3009,7 +3009,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors: ["origin_retries", "repeated_patterns_fp"] }),
       }));
@@ -3035,7 +3035,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors: ["low_and_slow", "asn_metro_performance"] }),
       }));
@@ -3107,7 +3107,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({
           window_size_hrs: 24,
           baseline_hours: 168,
@@ -3246,7 +3246,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors }),
       }));
@@ -3296,7 +3296,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({
           window_size_hrs: 24,
           baseline_hours: 168,
@@ -3339,7 +3339,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors }),
       }));
@@ -3382,7 +3382,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors }),
       }));
@@ -3409,7 +3409,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({
           window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors,
@@ -3445,7 +3445,7 @@ describe("adapter.ts domain route dispatching", () => {
     try {
       const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-flp-insights-followup": "1" },
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
         body: JSON.stringify({
           window_size_hrs: 24, baseline_hours: 168, filters: {},
           end_time: "2026-11-06T00:00:00Z", detectors,
@@ -4128,7 +4128,7 @@ describe("adapter.ts domain route dispatching", () => {
     });
 
     const runSpy = vi.spyOn(dashboardClient, "runInWorker").mockImplementation(async () => {
-      await caches.open("flp-parquet-v1");
+      await caches.open("fla-parquet-v1");
       return {
         totalRequests: 1,
         buckets: [],
@@ -4137,7 +4137,7 @@ describe("adapter.ts domain route dispatching", () => {
       } as never;
     });
     const searchSpy = vi.spyOn(dashboardClient, "searchFieldValuesInWorker").mockImplementation(async () => {
-      await caches.open("flp-manifest-v1");
+      await caches.open("fla-manifest-v1");
       return [];
     });
 
@@ -4294,7 +4294,7 @@ describe("adapter.ts domain route dispatching", () => {
       new Request("http://localhost/api/usage/current-storage?start=2026-11-10T00:00:00Z&end=2026-11-10T01:00:00Z"),
     ).catch(() => null);
     expect([...cacheBuckets.keys()].some((k) => k.includes("default:admin"))).toBe(false);
-    expect([...cacheBuckets.keys()]).toContain("flp-ops-parquet-v1:alice:admin");
+    expect([...cacheBuckets.keys()]).toContain("fla-ops-parquet-v1:alice:admin");
 
     let notifyCronPageStarted!: () => void;
     let releaseCronPage!: (res: Response) => void;
@@ -4573,7 +4573,7 @@ describe("adapter.ts domain route dispatching", () => {
     await expect(abortedExtentsReq).rejects.toMatchObject({ name: "AbortError" });
   });
 
-  it("uses volatile-ops scope after unauthenticated /api/bootstrap and never creates shared flp-ops-parquet-v1:anonymous:admin", async () => {
+  it("uses volatile-ops scope after unauthenticated /api/bootstrap and never creates shared fla-ops-parquet-v1:anonymous:admin", async () => {
     vi.restoreAllMocks();
     const { dashboardCacheIdentity } = await import("./dashboard/sources");
     const { activeOpsUser } = await import("./telemetry/sources");
@@ -4666,7 +4666,7 @@ describe("adapter.ts domain route dispatching", () => {
 
     const names = [...cacheBuckets.keys()];
     expect(names.some((k) => k.includes("anonymous"))).toBe(false);
-    expect(names.some((k) => /^flp-ops-parquet-v1:volatile-ops-\d+:admin$/.test(k))).toBe(true);
+    expect(names.some((k) => /^fla-ops-parquet-v1:volatile-ops-\d+:admin$/.test(k))).toBe(true);
   });
 
   it("enforces per-tab identity isolation on cross-tab localStorage demotion/switch/logout, serializes concurrent setDashboardCacheIdentity calls, and scopes current-storage deletion reads by currentOpsIdentity + epoch", async () => {
@@ -4754,9 +4754,9 @@ describe("adapter.ts domain route dispatching", () => {
     // ops cache for alice:admin, and starts an in-flight admin metadata fetch.
     await setDashboardCacheIdentity("alice:admin");
     await syncOpsCacheForSession({ userId: "alice", role: "admin", needsLogin: false });
-    const aliceOpsCache = await caches.open("flp-ops-parquet-v1:alice:admin");
+    const aliceOpsCache = await caches.open("fla-ops-parquet-v1:alice:admin");
     await aliceOpsCache.put("http://localhost/fos/pq/ops.parquet", new Response(new Uint8Array([1, 2, 3, 4])));
-    expect(cacheBuckets.has("flp-ops-parquet-v1:alice:admin")).toBe(true);
+    expect(cacheBuckets.has("fla-ops-parquet-v1:alice:admin")).toBe(true);
 
     const engine = getDuckDBEngine();
     engine.setPresentColumnsOverride(["ip", "status"]);
@@ -4817,7 +4817,7 @@ describe("adapter.ts domain route dispatching", () => {
     );
     await new Promise((r) => setTimeout(r, 10));
 
-    ls.set("flp-dashboard-cache-identity", "alice:analyst-no-pii");
+    ls.set("fla-dashboard-cache-identity", "alice:analyst-no-pii");
     const metaEpochBefore = currentStoreMetaEpoch();
     const opsEpochBefore = currentOpsCacheEpoch();
 
@@ -4828,7 +4828,7 @@ describe("adapter.ts domain route dispatching", () => {
 
     expect(currentStoreMetaEpoch()).toBeGreaterThan(metaEpochBefore);
     expect(currentOpsCacheEpoch()).toBeGreaterThan(opsEpochBefore);
-    expect(cacheBuckets.has("flp-ops-parquet-v1:alice:admin")).toBe(false);
+    expect(cacheBuckets.has("fla-ops-parquet-v1:alice:admin")).toBe(false);
     expect(openSessionToken(sealedToken)).toBeNull();
     expect(duckdbResetSpy).toHaveBeenCalledTimes(1);
     expect(await inFlightBundle).toBe("ERR:AbortError");
@@ -4837,9 +4837,9 @@ describe("adapter.ts domain route dispatching", () => {
       const secondToken = sealSessionToken(sealedPayload);
       expect(openSessionToken(secondToken)).toMatchObject(sealedPayload);
       const epochBeforeStorage = currentStoreMetaEpoch();
-      ls.delete("flp-dashboard-cache-identity");
+      ls.delete("fla-dashboard-cache-identity");
       const storageEvt = Object.assign(new Event("storage"), {
-        key: "flp-dashboard-cache-identity",
+        key: "fla-dashboard-cache-identity",
         oldValue: "alice:analyst-no-pii",
         newValue: null,
       });
@@ -4850,7 +4850,7 @@ describe("adapter.ts domain route dispatching", () => {
     }
 
     // 2. Concurrent setDashboardCacheIdentity("bob:admin") calls MUST coalesce & wait for full cleanup!
-    const preBobCache = await caches.open("flp-parquet-v1");
+    const preBobCache = await caches.open("fla-parquet-v1");
     await preBobCache.put("http://localhost/__pre_bob", new Response("stale"));
     holdCacheDelete = true;
     let call1Settled = false;
@@ -5009,12 +5009,12 @@ describe("adapter.ts domain route dispatching", () => {
     clearCloudSessionKeys();
 
     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-      ls.set("flp-dashboard-cache-identity", "alice:admin");
-      ls.set("flp-dashboard-cache-session", "stale-session-uuid");
+      ls.set("fla-dashboard-cache-identity", "alice:admin");
+      ls.set("fla-dashboard-cache-session", "stale-session-uuid");
       holdCacheDelete = true;
       window.dispatchEvent(
         Object.assign(new Event("storage"), {
-          key: "flp-dashboard-cache-identity",
+          key: "fla-dashboard-cache-identity",
           oldValue: "alice:admin",
           newValue: null,
         }),
@@ -5024,8 +5024,8 @@ describe("adapter.ts domain route dispatching", () => {
       holdCacheDelete = false;
       (releaseCacheDelete as (() => void) | null)?.();
       await localClear;
-      expect(ls.has("flp-dashboard-cache-session")).toBe(false);
-      expect(ls.has("flp-dashboard-cache-identity")).toBe(false);
+      expect(ls.has("fla-dashboard-cache-session")).toBe(false);
+      expect(ls.has("fla-dashboard-cache-identity")).toBe(false);
     }
 
     // Rejected reset() waits via Promise.allSettled before releasing transition lock so bob's cache survives:
@@ -5034,14 +5034,14 @@ describe("adapter.ts domain route dispatching", () => {
     const failingReset = setDashboardCacheIdentity("alice:admin").catch(() => "FAILED");
     await new Promise((r) => setTimeout(r, 10));
     const bobAfterFail = setDashboardCacheIdentity("bob:admin").then(async () => {
-      const bobCache = await caches.open("flp-parquet-v1");
+      const bobCache = await caches.open("fla-parquet-v1");
       await bobCache.put("http://localhost/__bob_survives", new Response("bob-data"));
     });
     holdCacheDelete = false;
     (releaseCacheDelete as (() => void) | null)?.();
     expect(await failingReset).toBe("FAILED");
     await bobAfterFail;
-    expect(cacheBuckets.get("flp-parquet-v1")?.has("http://localhost/__bob_survives")).toBe(true);
+    expect(cacheBuckets.get("fla-parquet-v1")?.has("http://localhost/__bob_survives")).toBe(true);
 
     const badRumRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/services/svc%ZZbad/rum/analytics", {

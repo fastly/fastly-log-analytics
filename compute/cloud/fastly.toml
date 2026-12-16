@@ -1,5 +1,5 @@
 manifest_version = 3
-name = "flp"
+name = "fla"
 description = "Fastly Log Analytics"
 language = "rust"
 

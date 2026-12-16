@@ -996,7 +996,7 @@ fn rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
                 ));
             }
             let tmp = std::env::temp_dir().join(format!(
-                "flp-rum-fos-{logging_enabled}-{rum_enabled}-{}.vcl",
+                "fla-rum-fos-{logging_enabled}-{rum_enabled}-{}.vcl",
                 std::process::id()
             ));
             std::fs::write(&tmp, &vcl).unwrap();
@@ -1023,6 +1023,7 @@ fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration(
         "req.url.path !~ \"^/health\"",
         "(req.restarts == 0 && req.http.Set-Cookie == \"\")",
         "req.http.x-error-code != \"500\"",
+        "req.http.x-fla-sample-prob != \"\"",
     ];
     for cond in valid_conditions {
         assert!(
@@ -1047,7 +1048,7 @@ fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration(
         "req.method == \"GET\" # comment",
         "table.lookup(fos_credentials, \"secret_key\") != \"\"",
         "TABLE . LOOKUP(fos_credentials, \"secret_key\") != \"\"",
-        "table.contains(flp_front_auth, \"front_key\")",
+        "table.contains(fla_front_auth, \"front_key\")",
         "header.get(req, \"Auth\" + \"orization\") != \"\"",
         "HEADER . GET(req, \"x-fastly-key\") != \"\"",
         "header.filter(req, \"Cookie\")",
@@ -1058,19 +1059,19 @@ fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration(
         "req . http . Authorization != \"\"",
         "bereq.http.Proxy-Authorization != \"\"",
         "req.http.x-edge-scorer-auth != \"\"",
-        "req.http.x-flp-front-key != \"\"",
-        "req.http.x-flp-worker-key != \"\"",
-        "req.http.x-flp-internal != \"\"",
+        "req.http.x-fla-front-key != \"\"",
+        "req.http.x-fla-worker-key != \"\"",
+        "req.http.x-fla-internal != \"\"",
         "req.http.Cookie != \"\"",
-        "req.http.Cookie:flp_session != \"\"",
+        "req.http.Cookie:fla_session != \"\"",
         "resp.http.Set-Cookie != \"\"",
         "beresp.http.Set-Cookie != \"\"",
         "fos_credentials != \"\"",
         "session_scoring_secrets != \"\"",
         "cdn_auth != \"\"",
-        "flp_fos_credentials != \"\"",
-        "flp_front_auth != \"\"",
-        "flp_fos_buckets != \"\"",
+        "fla_fos_credentials != \"\"",
+        "fla_front_auth != \"\"",
+        "fla_fos_buckets != \"\"",
         "synthetic \"x\"",
         "call my_sub",
         "return(pass)",
@@ -1115,6 +1116,7 @@ fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration(
         "resp.http.X-Cache-Status",
         "beresp.http.Cache-Control",
         "if(req.http.X-A != \"\", req.http.X-A, \"none\")",
+        "req.http.x-fla-sample-prob",
     ];
     for expr in valid_exprs {
         assert!(
@@ -1148,20 +1150,20 @@ fn vcl_condition_and_log_expression_validators_block_breakouts_and_exfiltration(
         "req.http.X)",
         r#"if(req.http.X == "\"", "a", "b")"#,
         "table.lookup(fos_credentials, \"secret_key\")",
-        "TABLE . LOOKUP(flp_front_auth, \"front_key\")",
+        "TABLE . LOOKUP(fla_front_auth, \"front_key\")",
         "return(pass)",
         "req.http.X-Edge-Scorer-Auth",
         "req.http.Authorization",
         "req.http.authorization:Bearer",
         "bereq.http.X-Fastly-Key",
-        "req.http.X-FLP-Front-Key",
-        "req.http.X-FLP-Worker-Key",
-        "req.http.X-FLP-Clock-Secret",
-        "req.http.x-flp-any-internal",
+        "req.http.X-FLA-Front-Key",
+        "req.http.X-FLA-Worker-Key",
+        "req.http.X-FLA-Clock-Secret",
+        "req.http.x-fla-any-internal",
         "req.http.Fastly-Key",
         "bereq.http.Proxy-Authorization",
         "req.http.Cookie",
-        "req.http.Cookie:flp_session",
+        "req.http.Cookie:fla_session",
         "req.http.Set-Cookie",
         "resp.http.Set-Cookie",
         "header.get(req, \"Auth\" + \"orization\")",

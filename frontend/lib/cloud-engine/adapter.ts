@@ -1343,7 +1343,7 @@ async function cloudNetworkRollup(
     if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
-    console.warn("flp: /network summaries failed; reading raw Parquet", error);
+    console.warn("fla: /network summaries failed; reading raw Parquet", error);
     return null;
   }
   if (!isNetworkPartial(answer)) return answer ? jsonResponse(answer, request) : null;
@@ -2115,7 +2115,7 @@ async function cloudSectionRollup(
     ) {
       throw error;
     }
-    console.warn(`flp: ${route.label} summaries failed; reading raw Parquet`, error);
+    console.warn(`fla: ${route.label} summaries failed; reading raw Parquet`, error);
     return null;
   }
 }
@@ -2295,7 +2295,7 @@ async function cloudInsightsRollup(
     if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
-    console.warn("flp: /insights summaries failed; reading raw Parquet", error);
+    console.warn("fla: /insights summaries failed; reading raw Parquet", error);
     return null;
   }
 }
@@ -2307,8 +2307,8 @@ function needsRawFingerprintBaseline(detectors: readonly string[] | null | undef
 }
 
 function boundedInsightsRequest(request: Request, detectors: readonly string[] | null | undefined): boolean {
-  return request.headers.get("x-flp-insights-followup") === "1"
-    || request.headers.get("x-flp-insights-window-only") === "1"
+  return request.headers.get("x-fla-insights-followup") === "1"
+    || request.headers.get("x-fla-insights-window-only") === "1"
     || needsRawFingerprintBaseline(detectors);
 }
 
@@ -2344,7 +2344,7 @@ async function loadInsightsBaselineRollup(
     if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
       throw error;
     }
-    console.warn("flp: /insights baseline summaries failed; reading raw Parquet", error);
+    console.warn("fla: /insights baseline summaries failed; reading raw Parquet", error);
     return null;
   }
 }
@@ -2592,7 +2592,7 @@ async function prepareCloudScan(
   }
   const detectorsList = Array.isArray(params.detectors) ? params.detectors.map(String) : undefined;
   const strictWindowOnly = url.pathname === "/api/insights" && (
-    request.headers.get("x-flp-insights-window-only") === "1" ||
+    request.headers.get("x-fla-insights-window-only") === "1" ||
     Boolean(detectorsList?.length && detectorsList.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery"))
   );
   const defaultWindowHours =
@@ -2764,7 +2764,7 @@ async function prepareCloudScan(
     ...insights ? { projection: {
       columns: insightScanColumns(filters, detectors),
       ...(isBoundedFollowUp || hasFilterValues(filters) ? { maxFiles: FOLLOWUP_MAX_FILES } : {}),
-      ...request.headers.get("x-flp-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
+      ...request.headers.get("x-fla-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
       ...isBoundedFollowUp ? {
         maxBytes: Math.min(FOLLOWUP_PROJECTION_BYTES, followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES),
         ...followUpBudget ? { onMeasured: (bytes: number) => { followUpBudget.measured = bytes; } } : {},
@@ -2978,7 +2978,7 @@ export async function handleCloudAnalyticalRequest(
     );
   });
   // A speculative prefetch is not part of the page's selected result; its budget miss is expected.
-  if (request.headers.get("x-flp-cloud-prefetch") === "1") return handle();
+  if (request.headers.get("x-fla-cloud-prefetch") === "1") return handle();
   return measureCloudQuery(`api.${url.pathname}`, handle, undefined, serviceId);
 }
 
@@ -3706,7 +3706,7 @@ async function dispatchInsightsWithFallback(
     read.release?.();
     read = undefined;
     const headers = new Headers(prepared.headers);
-    headers.delete("x-flp-insights-window-only");
+    headers.delete("x-fla-insights-window-only");
     const rawRequest = new Request(prepared.url, {
       method: prepared.method,
       headers,
@@ -3916,7 +3916,7 @@ async function insightsFollowUpOverBudget(
     let chargeBudget = true;
     try {
       const headers = new Headers(request.headers);
-      if (chunk.windowOnly) headers.set("x-flp-insights-window-only", "1");
+      if (chunk.windowOnly) headers.set("x-fla-insights-window-only", "1");
       if (budget) budget.measured = 0;
       const prepared = await prepareInsightsScan(new Request(request.url, {
         method: request.method,
@@ -3980,7 +3980,7 @@ async function insightsFollowUpOverBudget(
     skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
   }
   if (evaluated.length === 0 && skipped.length === 0) {
-    console.warn(`flp: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
+    console.warn(`fla: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
     return jsonResponse(insightsOverBudget(body as OverBudgetBody, error.detail), request);
   }
   // Every scan covers the same selected window and baseline, so any envelope frames the answer.
@@ -3994,7 +3994,7 @@ async function insightsFollowUpOverBudget(
     (envelope.unevaluated_detectors ?? []).map((detector) => [detector.id, detector] as const)));
   const unevaluatedIds = skipped.flatMap((envelope) => envelope.insights.map((card) => card.id));
   if (unevaluatedIds.length) {
-    console.warn(`flp: /insights ${unevaluatedIds.join(", ")} not evaluated (evaluated ${
+    console.warn(`fla: /insights ${unevaluatedIds.join(", ")} not evaluated (evaluated ${
       envelopes.flatMap((envelope) => envelope.insights.map((card) => card.id)).join(", ")}): ${error.message}`);
   }
   return jsonResponse({
@@ -4270,7 +4270,7 @@ async function dispatchCloudRequest(
 
   if (pathname === "/api/file" || pathname === "/api/files") {
     try {
-      request.headers.set("x-flp-fold-telemetry", "1");
+      request.headers.set("x-fla-fold-telemetry", "1");
     } catch {
       /* immutable headers in synthetic test requests */
     }
@@ -5778,7 +5778,7 @@ async function dispatchCloudRequest(
       engine: read,
       baseline: insightBaselines.get(request),
       earliestLogAtMs,
-      windowOnly: request.headers.get("x-flp-insights-window-only") === "1",
+      windowOnly: request.headers.get("x-fla-insights-window-only") === "1",
     });
     return jsonResponse(data, request);
   }

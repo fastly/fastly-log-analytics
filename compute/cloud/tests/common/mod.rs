@@ -38,7 +38,7 @@ pub struct FixtureRuntime {
 impl FixtureRuntime {
     pub fn new() -> Self {
         let config = BTreeMap::from([
-            ("flp_service_id".into(), "fixtureApp".into()),
+            ("fla_service_id".into(), "fixtureApp".into()),
             ("worker_service_id".into(), "fixtureWorker".into()),
             ("front_service_id".into(), "fixtureFront".into()),
             ("install_name".into(), "fixture".into()),
@@ -217,7 +217,7 @@ pub fn session_cookie(user_id: &str, role: Role, key: &[u8], now: u64) -> String
         }),
     )
     .unwrap();
-    format!("flp_session={token}")
+    format!("fla_session={token}")
 }
 
 pub fn authed_get(path: &str, cookie: &str) -> Request {
@@ -260,7 +260,7 @@ pub fn service_json(service_id: &str, fos_prefix: &str) -> Value {
         "service_id": service_id,
         "name": "Test Service",
         "service_type": "vcl",
-        "logging_endpoint_name": "flp_s3_logs",
+        "logging_endpoint_name": "fla_s3_logs",
         "fos_bucket": "fos-logs",
         "fos_region": "us-east-1",
         "fos_prefix": fos_prefix,

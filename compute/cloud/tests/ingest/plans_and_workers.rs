@@ -474,7 +474,7 @@ fn worker_ingest_authenticates_validates_and_reports_schema_mismatch() {
             &fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: ingest::worker::PATH.into(),
-                headers: [("x-flp-worker-key".to_owned(), header.to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), header.to_owned())].into(),
                 body: body.to_string().into_bytes(),
             },
         )
@@ -531,7 +531,7 @@ fn worker_routes_untimestamped_rows_by_the_plan_time_so_retries_write_the_same_k
             &fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: ingest::worker::PATH.into(),
-                headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
                 body: body.to_string().into_bytes(),
             },
         );
@@ -606,7 +606,7 @@ fn raw_delete_requeues_manifests_it_could_not_delete() {
     assert_eq!(processed_ips(&fake), ["a", "a"]);
 }
 
-/// Dispatcher cadence: the front service's `/_tick` and `/_flush` probes reach flp every
+/// Dispatcher cadence: the front service's `/_tick` and `/_flush` probes reach fla every
 /// second, fast-forwarded over a 52-files-per-period load with a 60 s log period.
 mod simulation {
     use super::*;

@@ -73,12 +73,12 @@ def _load_dotenv(path: Path | None = None) -> None:
 FOS_REGIONS = tuple(SHIELD_MAP.keys())
 
 VCL = _FILE_RESOLVED.parents[1] / "vcl" / "front"
-LOG = logging.getLogger("flp.bootstrap")
-LINKS = {"secret": "flp_secrets", "config": "flp_config", "kv": "flp_state"}
+LOG = logging.getLogger("fla.bootstrap")
+LINKS = {"secret": "fla_secrets", "config": "fla_config", "kv": "fla_state"}
 DICTIONARIES = {
-    "front_auth": ("flp_front_auth", True),
-    "buckets": ("flp_fos_buckets", False),
-    "credentials": ("flp_fos_credentials", True),
+    "front_auth": ("fla_front_auth", True),
+    "buckets": ("fla_fos_buckets", False),
+    "credentials": ("fla_fos_credentials", True),
 }
 
 HTTP_TRANSPORT: httpx.BaseTransport | None = None
@@ -143,11 +143,11 @@ class FastlyAPI:
         )
 
     def upload_package(self, service_id: str, version: int, package: Path) -> Any:
-        boundary = "flp-" + uuid.uuid4().hex
+        boundary = "fla-" + uuid.uuid4().hex
         data = (
             (
                 f"--{boundary}\r\n"
-                'Content-Disposition: form-data; name="package"; filename="flp.tar.gz"\r\n'
+                'Content-Disposition: form-data; name="package"; filename="fla.tar.gz"\r\n'
                 "Content-Type: application/gzip\r\n\r\n"
             ).encode()
             + package.read_bytes()
@@ -308,8 +308,8 @@ def backend(name: str, host: str, *, shield: bool = False) -> dict[str, str]:
 
 # The front service's health checks are the clocks: `/_tick` drives ingest and maintenance,
 # `/_flush` the operational-log flush in its own Compute execution. The VCL caches each at the
-# IAD shield for 1 s, or for the sleep TTL flp returns in `x-flp-tick-ttl` (up to 60 s), so at
-# most one probe a second reaches flp, whose dispatcher decides whether anything runs. Every POP
+# IAD shield for 1 s, or for the sleep TTL fla returns in `x-fla-tick-ttl` (up to 60 s), so at
+# most one probe a second reaches fla, whose dispatcher decides whether anything runs. Every POP
 # sends both probes and each is a billed front request, so they start at 1 s here and every
 # reconcile (including each deploy's) sets them to half the shortest log period, 1-30 s
 # (`clock_interval_ms` in src/admin/reconcile.rs).
@@ -335,25 +335,25 @@ def clock_healthcheck(name: str, host: str, path: str) -> dict[str, str]:
 
 def flush_clock_backend(host: str) -> dict[str, str]:
     return {
-        **backend("flp_flush_clock", host),
-        "request_condition": "flp_clock_never",
-        "healthcheck": "flp_flush",
+        **backend("fla_flush_clock", host),
+        "request_condition": "fla_clock_never",
+        "healthcheck": "fla_flush",
     }
 
 
 def ensure_flush_clock(api: Any, base: str) -> None:
     """Adds the `/_flush` health check and its backend to a front draft that predates them."""
     checks = {item["name"]: item for item in api.request("GET", base + "/healthcheck")}
-    host = checks["flp_clock"]["host"]
-    if "flp_flush" not in checks:
+    host = checks["fla_clock"]["host"]
+    if "fla_flush" not in checks:
         api.request(
             "POST",
             base + "/healthcheck",
-            clock_healthcheck("flp_flush", host, "/_flush"),
+            clock_healthcheck("fla_flush", host, "/_flush"),
             form=True,
         )
     backends = {item["name"] for item in api.request("GET", base + "/backend")}
-    if "flp_flush_clock" not in backends:
+    if "fla_flush_clock" not in backends:
         api.request("POST", base + "/backend", flush_clock_backend(host), form=True)
 
 
@@ -446,7 +446,7 @@ def _attach_domain_with_retry(
 
 
 def resource_plan(
-    name: str = "flp",
+    name: str = "fla",
     *,
     public_host: str | None = None,
     compute_host: str | None = None,
@@ -495,8 +495,8 @@ def resource_plan(
             "compute": [
                 backend("api_fastly", "api.fastly.com"),
                 backend("rt_fastly", "rt.fastly.com"),
-                backend("flp_worker", hosts["worker"]),
-                backend("flp_front", hosts["front"]),
+                backend("fla_worker", hosts["worker"]),
+                backend("fla_front", hosts["front"]),
                 *[
                     backend(
                         "fos_" + region.replace("-", "_"),
@@ -508,8 +508,8 @@ def resource_plan(
             "worker": [
                 backend("api_fastly", "api.fastly.com"),
                 backend("rt_fastly", "rt.fastly.com"),
-                backend("flp_compute", hosts["compute"]),
-                backend("flp_front", hosts["front"]),
+                backend("fla_compute", hosts["compute"]),
+                backend("fla_front", hosts["front"]),
                 *[
                     backend(
                         "fos_" + region.replace("-", "_"),
@@ -520,23 +520,23 @@ def resource_plan(
             ],
             "front": [
                 {
-                    **backend("flp", hosts["compute"], shield=True),
-                    "request_condition": "flp_app",
+                    **backend("fla", hosts["compute"], shield=True),
+                    "request_condition": "fla_app",
                 },
                 {
-                    **backend("flp_tick", hosts["compute"], shield=True),
-                    "request_condition": "flp_tick",
+                    **backend("fla_tick", hosts["compute"], shield=True),
+                    "request_condition": "fla_tick",
                 },
                 {
-                    **backend("flp_clock", hosts["front"]),
-                    "request_condition": "flp_clock_never",
-                    "healthcheck": "flp_clock",
+                    **backend("fla_clock", hosts["front"]),
+                    "request_condition": "fla_clock_never",
+                    "healthcheck": "fla_clock",
                 },
                 flush_clock_backend(hosts["front"]),
             ],
         },
-        "healthcheck": clock_healthcheck("flp_clock", hosts["front"], "/_tick"),
-        "flush_healthcheck": clock_healthcheck("flp_flush", hosts["front"], "/_flush"),
+        "healthcheck": clock_healthcheck("fla_clock", hosts["front"], "/_tick"),
+        "flush_healthcheck": clock_healthcheck("fla_flush", hosts["front"], "/_flush"),
         "dictionaries": {key: {"name": value[0], "write_only": value[1]} for key, value in DICTIONARIES.items()},
         "config_defaults": {
             "raw_prefix": raw_prefix,
@@ -562,7 +562,7 @@ def resource_plan(
 def prepare_storage_backends(api: Any, base: str, front_host: str) -> None:
     desired = [
         backend("rt_fastly", "rt.fastly.com"),
-        backend("flp_front", front_host),
+        backend("fla_front", front_host),
         *[
             backend(
                 "fos_" + region.replace("-", "_"),
@@ -639,15 +639,15 @@ def early_hints_size(links: list[str]) -> int:
 def _hint_dispatch(routes: list[tuple[str, str]]) -> list[str]:
     """Route chain on the normalized path: /x, /x/ and /x.html share /x; "" means /."""
     lines = [
-        "  declare local var.flp_hint_route STRING;",
-        '  set var.flp_hint_route = regsub(req.url.path, "(\\.html|/)$", "");',
-        '  if (var.flp_hint_route == "") {',
-        '    set var.flp_hint_route = "/";',
+        "  declare local var.fla_hint_route STRING;",
+        '  set var.fla_hint_route = regsub(req.url.path, "(\\.html|/)$", "");',
+        '  if (var.fla_hint_route == "") {',
+        '    set var.fla_hint_route = "/";',
         "  }",
     ]
     for index, (route, body) in enumerate(routes):
         keyword = "if" if index == 0 else "} else if"
-        lines.append(f'  {keyword} (var.flp_hint_route == "{route}") {{')
+        lines.append(f'  {keyword} (var.fla_hint_route == "{route}") {{')
         lines.append(body)
     if routes:
         lines.append("  }")
@@ -657,9 +657,9 @@ def _hint_dispatch(routes: list[tuple[str, str]]) -> list[str]:
 def early_hints_vcl(hints: dict[str, Any]) -> str:
     """Render the hint subs; every value is allowlisted so nothing can escape its VCL string.
 
-    flp_early_hints (vcl_recv) passes each preload as its own early_hints() argument, one Link
+    fla_early_hints (vcl_recv) passes each preload as its own early_hints() argument, one Link
     line each as in Fastly's example; falco's linter rejects a single-argument call, so routes
-    need at least two preloads. flp_hint_links (vcl_deliver) repeats them as one Link header on
+    need at least two preloads. fla_hint_links (vcl_deliver) repeats them as one Link header on
     the final HTML for clients that ignore 103 preloads (Safari, HTTP/1.1), followed by the
     route's rel=prefetch links, which Chrome ignores in a 103.
     """
@@ -689,11 +689,11 @@ def early_hints_vcl(hints: dict[str, Any]) -> str:
     return "\n".join(
         [
             "#EARLYHINTS_BEGIN",
-            "sub flp_early_hints {",
+            "sub fla_early_hints {",
             *_hint_dispatch(early),
             "}",
             "",
-            "sub flp_hint_links {",
+            "sub fla_hint_links {",
             *_hint_dispatch(final),
             "}",
             "#EARLYHINTS_END",
@@ -708,7 +708,7 @@ def build_key_vcl(build_sha: str) -> str:
     return "\n".join(
         [
             "#BUILDKEY_BEGIN",
-            "sub flp_build_hash {",
+            "sub fla_build_hash {",
             f'  set req.hash += "build:{build_sha}";',
             "}",
             "#BUILDKEY_END",
@@ -742,8 +742,8 @@ def load_vcl(
             flags=re.DOTALL,
         )
         content = content.replace(
-            'set req.http.x-flp-front-rl = "1";',
-            'set req.http.x-flp-front-rl = "0";',
+            'set req.http.x-fla-front-rl = "1";',
+            'set req.http.x-fla-front-rl = "0";',
         )
     return content
 
@@ -760,9 +760,9 @@ def lint_front(
         path.write_text(
             _cli.VclBuilder.join_lines(
                 (
-                    'table flp_front_auth {\n  "front_key": "test-not-live",\n}',
-                    "table flp_fos_buckets {}",
-                    "table flp_fos_credentials {}",
+                    'table fla_front_auth {\n  "front_key": "test-not-live",\n}',
+                    "table fla_fos_buckets {}",
+                    "table fla_fos_credentials {}",
                     load_vcl(rate_limiting, source=source, early_hints=early_hints, build_sha=build_sha),
                 )
             )
@@ -864,14 +864,14 @@ def prepare_front(
         {"content": content, "main": "true"},
         form=True,
     )
-    if "req.http.x-flp-fos-service" in content:
+    if "req.http.x-fla-fos-service" in content:
         api.request(
             "PUT",
-            base + "/condition/flp_app",
+            base + "/condition/fla_app",
             {"statement": APP_CONDITION},
             form=True,
         )
-    api.request("PUT", base + "/condition/flp_tick", {"statement": TICK_CONDITION}, form=True)
+    api.request("PUT", base + "/condition/fla_tick", {"statement": TICK_CONDITION}, form=True)
     ensure_flush_clock(api, base)
     validation = api.request("GET", base + "/validate")
     if validation.get("status") != "ok":
@@ -981,7 +981,7 @@ def purge_html(api: Any, inventory_path: Path) -> dict[str, Any]:
     if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
         raise ValueError("Purge-only requires the recorded deployed build SHA")
     wait_for_front(front["domain"], build_sha)
-    api.request("POST", f"/service/{front['id']}/purge/flp-html")
+    api.request("POST", f"/service/{front['id']}/purge/fla-html")
     inventory["html_purged"] = True
     _save(inventory_path, inventory)
     return inventory
@@ -1224,8 +1224,8 @@ def _normalize_origin(base_url: str) -> str:
 
 def _normalize_session_cookie(raw: str) -> str:
     value = raw.strip()
-    if value.startswith("flp_session="):
-        value = value[len("flp_session=") :].strip()
+    if value.startswith("fla_session="):
+        value = value[len("fla_session=") :].strip()
     if not value or any(ch in value for ch in ("\r", "\n", ";")):
         raise ValueError("Invalid admin session cookie")
     return value
@@ -1493,9 +1493,9 @@ def recover_relink(
             inventory["dictionaries"][dict_role] = {"id": created_dict["id"], "name": dict_name}
             _save(inventory_path, inventory)
         for name, expression, priority in (
-            ("flp_app", APP_CONDITION, "20"),
-            ("flp_tick", TICK_CONDITION, "10"),
-            ("flp_clock_never", "false", "1"),
+            ("fla_app", APP_CONDITION, "20"),
+            ("fla_tick", TICK_CONDITION, "10"),
+            ("fla_clock_never", "false", "1"),
         ):
             api.request(
                 "POST",
@@ -1565,7 +1565,7 @@ def recover_relink(
     config_updates: dict[str, str] = {
         "install_name": plan["install_name"],
         "public_base_url": plan["public_base_url"],
-        "flp_service_id": inventory["services"]["compute"]["id"],
+        "fla_service_id": inventory["services"]["compute"]["id"],
         "worker_service_id": inventory["services"]["worker"]["id"],
         "front_service_id": front_id,
         "worker_host": plan["domains"]["worker"],
@@ -1650,7 +1650,7 @@ def recover_fos(
                     "Origin": origin,
                     "Content-Type": "application/json",
                     "Accept": "application/json",
-                    "Cookie": f"flp_session={cookie_value}",
+                    "Cookie": f"fla_session={cookie_value}",
                 },
                 json=payload,
             )
@@ -1672,7 +1672,7 @@ def recover_fos(
         LOG.info(
             json.dumps(
                 {
-                    "event": "flp.recover_fos",
+                    "event": "fla.recover_fos",
                     "method": "POST",
                     "path": path,
                     "status": status,
@@ -1773,9 +1773,9 @@ def bootstrap(
         _save(inventory_path, inventory)
 
     for name, expression, priority in (
-        ("flp_app", APP_CONDITION, "20"),
-        ("flp_tick", TICK_CONDITION, "10"),
-        ("flp_clock_never", "false", "1"),
+        ("fla_app", APP_CONDITION, "20"),
+        ("fla_tick", TICK_CONDITION, "10"),
+        ("fla_clock_never", "false", "1"),
     ):
         api.request(
             "POST",
@@ -1819,7 +1819,7 @@ def bootstrap(
         **plan["config_defaults"],
         "install_name": plan["install_name"],
         "public_base_url": plan["public_base_url"],
-        "flp_service_id": inventory["services"]["compute"]["id"],
+        "fla_service_id": inventory["services"]["compute"]["id"],
         "worker_service_id": inventory["services"]["worker"]["id"],
         "front_service_id": front_id,
         "worker_host": plan["domains"]["worker"],
@@ -1831,8 +1831,8 @@ def bootstrap(
         "buckets_dictionary_id": inventory["dictionaries"]["buckets"]["id"],
         "credentials_dictionary_id": inventory["dictionaries"]["credentials"]["id"],
     }
-    if os.environ.get("FLP_DEV_TELEMETRY"):
-        config["dev_telemetry"] = os.environ["FLP_DEV_TELEMETRY"]
+    if os.environ.get("FLA_DEV_TELEMETRY"):
+        config["dev_telemetry"] = os.environ["FLA_DEV_TELEMETRY"]
     for key, value in config.items():
         api.request(
             "PUT",
@@ -1875,7 +1875,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     install = subcommands.add_parser("bootstrap", help="Plan, or create unactivated drafts")
-    install.add_argument("--name", default="flp")
+    install.add_argument("--name", default="fla")
     install.add_argument("--public-host")
     install.add_argument("--compute-host")
     install.add_argument("--worker-host")
@@ -1889,7 +1889,7 @@ def main(argv: list[str] | None = None) -> int:
     front.add_argument("--apply", action="store_true")
     front.add_argument("--no-erl", action="store_true")
     release = subcommands.add_parser("deploy", help="Deploy a frozen package; call through make")
-    release.add_argument("--name", default="flp")
+    release.add_argument("--name", default="fla")
     release.add_argument("--package", type=Path, required=True)
     release.add_argument("--inventory", type=Path)
     release.add_argument("--dry-run", action="store_true")
@@ -1899,7 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
     for command in ("admin-reset", "admin-setup-code"):
         reset = subcommands.add_parser(command, help="Rotate the one-time setup code")
         reset.add_argument("--secret-store-id")
-        reset.add_argument("--name", default="flp")
+        reset.add_argument("--name", default="fla")
         reset.add_argument("--apply", action="store_true")
         if command == "admin-reset":
             reset.add_argument(
@@ -1912,7 +1912,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Recover from accidental service deletion (relink) or full KV loss (fos)",
     )
     recover.add_argument("--mode", choices=("relink", "fos"), required=True)
-    recover.add_argument("--name", default="flp")
+    recover.add_argument("--name", default="fla")
     recover.add_argument("--public-host")
     recover.add_argument("--compute-host")
     recover.add_argument("--worker-host")
@@ -1926,7 +1926,7 @@ def main(argv: list[str] | None = None) -> int:
     recover.add_argument("--no-erl", action="store_true")
     recover.add_argument(
         "--base-url",
-        help="Target Cloud install origin, e.g. https://flp.global.ssl.fastly.net",
+        help="Target Cloud install origin, e.g. https://fla.global.ssl.fastly.net",
     )
     recover.add_argument("--service-id", help="Monitored Fastly VCL service ID to recover")
     recover.add_argument(
@@ -1982,7 +1982,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     json.dumps(
                         {
-                            "action": "wait for deployed front, purge flp-html",
+                            "action": "wait for deployed front, purge fla-html",
                             "writes": False,
                         }
                     )
@@ -1995,7 +1995,7 @@ def main(argv: list[str] | None = None) -> int:
             resource_plan(args.name)
             inventory_path = args.inventory or Path(
                 os.environ.get(
-                    "FLP_INVENTORY",
+                    "FLA_INVENTORY",
                     str(VCL.parents[1] / "pkg" / f"{args.name}-resources.local.json"),
                 )
             )
@@ -2003,7 +2003,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     json.dumps(
                         {
-                            "action": "deploy frozen paired package and front, purge flp-html",
+                            "action": "deploy frozen paired package and front, purge fla-html",
                             "package": str(args.package),
                             "inventory": str(inventory_path),
                             "writes": False,
@@ -2107,7 +2107,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 0
             api_token = _credential("FASTLY_API_TOKEN", "Fastly API token: ")
-            admin_cookie = _credential("FLP_ADMIN_COOKIE", "Admin session cookie (flp_session): ")
+            admin_cookie = _credential("FLA_ADMIN_COOKIE", "Admin session cookie (fla_session): ")
             result = recover_fos(
                 origin,
                 service_id=args.service_id,

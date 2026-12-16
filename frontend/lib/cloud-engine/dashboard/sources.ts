@@ -40,10 +40,10 @@ import {
 
 export { getStoreStats, keyWindowMs };
 
-export const SESSION_CACHE_KEY = "flp-dashboard-cache-session";
-export const IDENTITY_CACHE_KEY = "flp-dashboard-cache-identity";
+export const SESSION_CACHE_KEY = "fla-dashboard-cache-session";
+export const IDENTITY_CACHE_KEY = "fla-dashboard-cache-identity";
 /** The identity whose caches a finished transition cleared; a new tab of it reuses them. */
-export const READY_CACHE_KEY = "flp-dashboard-cache-ready";
+export const READY_CACHE_KEY = "fla-dashboard-cache-ready";
 let volatileCacheScope: string | undefined;
 let volatileCacheIdentity: string | null = null;
 
@@ -187,7 +187,7 @@ export function parseVcpuMsHeader(
   input?: Pick<Headers, "get"> | string | null,
 ): number | null {
   const raw =
-    typeof input === "string" ? input : input?.get?.("x-flp-vcpu-ms");
+    typeof input === "string" ? input : input?.get?.("x-fla-vcpu-ms");
   if (raw == null || raw === "") return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
@@ -265,8 +265,8 @@ async function manifestJson(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder().decode(body));
 }
 
-export const CACHE_NAME = "flp-parquet-v1";
-const ROLLUP_CACHE_PREFIX = "flp-parquet-rollup-";
+export const CACHE_NAME = "fla-parquet-v1";
+const ROLLUP_CACHE_PREFIX = "fla-parquet-rollup-";
 /** Bump when per-file rollup aggregation changes without a CARD_FIELDS change. */
 export const ROLLUP_SEMANTICS = "rollup-3-sampled-codec-v4";
 export const BROWSER_CACHE_RETENTION_MS = 30 * 24 * 3600 * 1000;
@@ -308,7 +308,7 @@ export function rollupVariantVersion(variant = ""): string {
 }
 
 function rollupCacheUrl(baseUrl: string, key: string, variant = ""): string {
-  return `${baseUrl}/__flp_rollup?${new URLSearchParams({ v: rollupVariantVersion(variant), key })}`;
+  return `${baseUrl}/__fla_rollup?${new URLSearchParams({ v: rollupVariantVersion(variant), key })}`;
 }
 
 export async function deleteCaches(
@@ -458,7 +458,7 @@ export function emitDebugSubCalls(
   onApiCall?: (call: BrowserSourceCallEvent) => void,
 ) {
   if (!onApiCall) return;
-  const debugCallsHeader = response?.headers?.get?.("x-flp-debug-calls");
+  const debugCallsHeader = response?.headers?.get?.("x-fla-debug-calls");
   if (!debugCallsHeader) return;
   try {
     const subCalls = JSON.parse(debugCallsHeader);
@@ -555,8 +555,8 @@ export type BrowserFileSource = FileSource & {
 
 export type DerivedFile = { byteLength: number; meta: string; bytes(): Promise<ArrayBuffer> };
 
-const DERIVED_BYTES_HEADER = "x-flp-derived-bytes";
-const DERIVED_META_HEADER = "x-flp-derived-meta";
+const DERIVED_BYTES_HEADER = "x-fla-derived-bytes";
+const DERIVED_META_HEADER = "x-fla-derived-meta";
 
 const DIRECT_CDN_PARQUET_KEY =
   /^(?:[A-Za-z0-9._=-]+\/)*processed\/(?:(?:request|rum|ops|summary|summary_bundle)\/[A-Za-z0-9._=/-]*year=\d{4}\/[A-Za-z0-9._=/-]+\.parquet|bloom\/[A-Za-z0-9._=/-]*year=\d{4}\/[A-Za-z0-9._=/-]+\.bf)$/;
@@ -897,7 +897,7 @@ export function browserSource(
         .then((cache) => {
           if (!cache || openEpoch !== cacheEpoch) return null;
           void cache
-            ?.delete?.(`${baseUrl}/__flp_rollup_snapshot?v=1`)
+            ?.delete?.(`${baseUrl}/__fla_rollup_snapshot?v=1`)
             .catch(() => {});
           return cache;
         });
@@ -1097,7 +1097,7 @@ export function browserSource(
   ) => JSON.stringify([baseUrl, fileScope(options) ?? null, key, etag ?? null]);
   const fileHeaders = (options?: BrowserSourceOptions, etag?: string, range?: string) =>
     buildRequestHeaders(options, {
-      ...(limits.foldFileTelemetry ? { "X-FLP-Fold-Telemetry": "1" } : {}),
+      ...(limits.foldFileTelemetry ? { "X-FLA-Fold-Telemetry": "1" } : {}),
       ...(etag ? { "If-Match": etag } : {}),
       ...(range ? { Range: range } : {}),
     });
@@ -1329,7 +1329,7 @@ export function browserSource(
           }
           if (probe.byteLength !== 1)
             throw new Error("Invalid HTTP Range response length");
-          const cdn = response.headers.get("x-flp-cdn-cache");
+          const cdn = response.headers.get("x-fla-cdn-cache");
           const cdnHit = isCdnHit(cdn);
           const vcpuMs = parseVcpuMsHeader(response.headers);
           options?.onApiCall?.({
@@ -1451,7 +1451,7 @@ export function browserSource(
         } finally {
           if (response && callEpoch === cacheEpoch) {
             const vcpuMs = parseVcpuMsHeader(response.headers);
-            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const directCdn = cdn !== null && vcpuMs === null;
             if (limits.foldFileTelemetry && !directCdn) {
@@ -1698,7 +1698,7 @@ export function browserSource(
               memoryRanges.set(rangeKey, bytes.slice(0));
               memoryRangeBytes += bytes.byteLength;
             }
-            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuMs = parseVcpuMsHeader(response.headers);
             const directCdn = cdn !== null && vcpuMs === null;
@@ -1886,7 +1886,7 @@ export function browserSource(
               typeof performance !== "undefined"
                 ? performance.now()
                 : Date.now();
-            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuMs = parseVcpuMsHeader(response.headers);
             const directCdn = cdn !== null && vcpuMs === null;

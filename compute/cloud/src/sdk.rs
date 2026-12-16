@@ -19,7 +19,7 @@ use std::{
 };
 
 const SECRET_BUNDLE_KEY: &str = "flp_bundle";
-const CONFIG_BUNDLE_KEY: &str = "flp_config_bundle";
+const CONFIG_BUNDLE_KEY: &str = "fla_config_bundle";
 const MAX_RAW_SECRET_READS: u32 = 24;
 pub struct FastlyRuntime {
     config: Option<ConfigStore>,
@@ -55,8 +55,8 @@ impl FastlyRuntime {
         self.budget.clone()
     }
     pub fn open() -> Result<Self, String> {
-        let secrets = SecretStore::open("flp_secrets").map_err(|_| "secret_store_unavailable")?;
-        let config = match ConfigStore::try_open("flp_config") {
+        let secrets = SecretStore::open("fla_secrets").map_err(|_| "secret_store_unavailable")?;
+        let config = match ConfigStore::try_open("fla_config") {
             Ok(store) => Some(store),
             Err(_) => {
                 println!(
@@ -66,7 +66,7 @@ impl FastlyRuntime {
                 None
             }
         };
-        let kv = KVStore::open("flp_state").map_err(|_| "kv_store_unavailable")?;
+        let kv = KVStore::open("fla_state").map_err(|_| "kv_store_unavailable")?;
         Ok(Self {
             config,
             secrets,
@@ -167,7 +167,7 @@ impl FastlyRuntime {
     }
 
     fn kv_coord_cache_key(key: &str) -> String {
-        format!("flp:kvcoord:v1:{key}")
+        format!("fla:kvcoord:v1:{key}")
     }
 
     fn kv_coord_get(&self, key: &str) -> Option<KvCoordState> {
@@ -210,7 +210,7 @@ impl FastlyRuntime {
         let cache_key = Self::kv_coord_cache_key(key);
         let _ = self.core_cache_replace(
             &cache_key,
-            &["flp-kvcoord"],
+            &["fla-kvcoord"],
             std::time::Duration::from_secs(300),
             &|_| (body.clone(), b"coord".to_vec()),
         );
@@ -231,7 +231,7 @@ impl FastlyRuntime {
     }
 
     fn kv_core_cache_key(key: &str) -> String {
-        format!("flp:kvcache:v1:{key}")
+        format!("fla:kvcache:v1:{key}")
     }
 
     fn kv_core_cache_get(&self, key: &str) -> Option<Option<crate::admin::Record>> {
@@ -267,7 +267,7 @@ impl FastlyRuntime {
         let cache_key = Self::kv_core_cache_key(key);
         let _ = self.core_cache_replace(
             &cache_key,
-            &["flp-kvcache"],
+            &["fla-kvcache"],
             std::time::Duration::from_secs(crate::shell::KV_READ_CACHE_TTL_S),
             &|_| (body.clone(), meta.clone()),
         );
@@ -283,7 +283,7 @@ impl FastlyRuntime {
         let cache_key = Self::kv_core_cache_key(key);
         let _ = self.core_cache_replace(
             &cache_key,
-            &["flp-kvcache"],
+            &["fla-kvcache"],
             std::time::Duration::from_secs(5),
             &|_| (Vec::new(), b"gone".to_vec()),
         );
@@ -712,7 +712,7 @@ impl Runtime for FastlyRuntime {
             front_rl,
             front_verified: true,
             front_service_id: self.required("front_service_id")?,
-            flp_service_id: self.required("flp_service_id")?,
+            fla_service_id: self.required("fla_service_id")?,
             worker_service_id: self.required("worker_service_id")?,
             config_store_id: self.required("config_store_id")?,
             secret_store_id: self.required("secret_store_id")?,
@@ -745,7 +745,7 @@ impl Runtime for FastlyRuntime {
         let mut rows = Vec::new();
         let name = self.required("install_name")?;
         for (resource, key) in [
-            (name.clone(), "flp_service_id"),
+            (name.clone(), "fla_service_id"),
             (format!("{name}-worker"), "worker_service_id"),
         ] {
             let id = self.required(key)?;
@@ -760,15 +760,15 @@ impl Runtime for FastlyRuntime {
                 .find(|version| version["active"] == true)
                 .ok_or("active_version_missing")?;
             let version = active["number"].as_u64().ok_or("active_version_invalid")?;
-            let sha = if key == "flp_service_id" {
-                env!("FLP_BUILD_SHA").to_owned()
+            let sha = if key == "fla_service_id" {
+                env!("FLA_BUILD_SHA").to_owned()
             } else {
                 let host = self.required("worker_host")?;
                 let worker_key = self.secret("worker_secret")?.ok_or("missing_worker_key")?;
                 let mut response = bounded_send_with_timeout(
                     Request::get(format!("https://{host}/version"))
-                        .with_header("x-flp-worker-key", worker_key),
-                    "flp_worker",
+                        .with_header("x-fla-worker-key", worker_key),
+                    "fla_worker",
                     PEER_TIMEOUT,
                 )
                 .map_err(|_| "worker_version_unavailable")?;
@@ -1450,7 +1450,7 @@ impl Runtime for FastlyRuntime {
                         return Err("backend_deadline".into());
                     }
                     let request = self.cdn_request(service_id, key, cdn_key, range)?;
-                    let response = send_with_timeout(request, "flp_front", timeout, false)?;
+                    let response = send_with_timeout(request, "fla_front", timeout, false)?;
                     cdn_response(response, max_bytes)
                 })(),
             ),
@@ -1486,7 +1486,7 @@ impl Runtime for FastlyRuntime {
                 .cdn_request(service_id, first, cdn_key, None)
                 .and_then(|request| {
                     request
-                        .send_async("flp_front")
+                        .send_async("fla_front")
                         .map_err(|error| send_error_category(&error, "backend_send_failed").into())
                 });
             match sent {
@@ -1558,7 +1558,7 @@ impl Runtime for FastlyRuntime {
     fn compute_billing(&self, from: u64, to: u64) -> Result<Value, String> {
         let token = self.secret("fastly_token")?.ok_or("missing_api_token")?;
         let mut services = Vec::new();
-        for (role, key) in [("app", "flp_service_id"), ("worker", "worker_service_id")] {
+        for (role, key) in [("app", "fla_service_id"), ("worker", "worker_service_id")] {
             let id = self.required(key)?;
             let mut service = json!({"role": role, "service_id": id});
             let body = fetch_platform_metrics(
@@ -1662,7 +1662,7 @@ impl Runtime for FastlyRuntime {
                 Ok(response.body)
             };
             let scorer = crate::telemetry::usage::verify_scorer_account(
-                &self.required("flp_service_id")?,
+                &self.required("fla_service_id")?,
                 &scorer_id,
                 account,
             )
@@ -2009,10 +2009,10 @@ impl Runtime for FastlyRuntime {
         self.worker_sent.set(self.worker_sent.get() + 1);
         let mut response = bounded_send_with_timeout(
             Request::post(format!("https://{host}/_internal/delete"))
-                .with_header("x-flp-worker-key", key)
+                .with_header("x-fla-worker-key", key)
                 .with_header("content-type", "application/json")
                 .with_body(body.to_string()),
-            "flp_worker",
+            "fla_worker",
             PEER_TIMEOUT,
         )
         .map_err(|_| "worker_delete_unavailable")?;
@@ -2056,9 +2056,9 @@ impl Runtime for FastlyRuntime {
                 .collect();
         }
         let (host_name, backend) = if relaying {
-            ("compute_host", "flp_compute")
+            ("compute_host", "fla_compute")
         } else {
-            ("worker_host", "flp_worker")
+            ("worker_host", "fla_worker")
         };
         let target = self.required(host_name).and_then(|host| {
             let key = self.secret("worker_secret")?.ok_or("missing_worker_key")?;
@@ -2075,7 +2075,7 @@ impl Runtime for FastlyRuntime {
                 continue;
             }
             let sent = Request::post(format!("https://{host}{path}"))
-                .with_header("x-flp-worker-key", &key)
+                .with_header("x-fla-worker-key", &key)
                 .with_header("content-type", "application/json")
                 .with_body(body.to_string())
                 .with_pass(true)
@@ -2158,12 +2158,12 @@ impl Runtime for FastlyRuntime {
                 .and_then(|u| u.host_str().map(str::to_owned))
                 .ok_or("public_base_url_invalid")?;
             self.budget.charge()?;
-            // The front passes this past its tick cache on every hop (`x-flp-continue` with the
+            // The front passes this past its tick cache on every hop (`x-fla-continue` with the
             // CDN key); the next execution acknowledges at once and runs its turn after.
             let request = Request::get(format!("https://{host}{path}"))
                 .with_header("x-fastly-key", cdn_key)
-                .with_header("x-flp-continue", depth.to_string());
-            let response = send_with_timeout(request, "flp_front", CLOCK_CONTINUE_TIMEOUT, true)?;
+                .with_header("x-fla-continue", depth.to_string());
+            let response = send_with_timeout(request, "fla_front", CLOCK_CONTINUE_TIMEOUT, true)?;
             match response.get_status().as_u16() {
                 200 => Ok(()),
                 status => Err(format!("status_{status}")),
@@ -2205,7 +2205,7 @@ impl FastlyRuntime {
         }
         let mut response = send_with_timeout(
             request,
-            "flp_front",
+            "fla_front",
             std::time::Duration::from_secs(30),
             false,
         )?;
@@ -2270,7 +2270,7 @@ impl FastlyRuntime {
             let Ok(request) = self.cdn_request(service_id, key, cdn_key, None) else {
                 break;
             };
-            match request.send_async("flp_front") {
+            match request.send_async("fla_front") {
                 Ok(pending) => {
                     self.unread
                         .borrow_mut()
@@ -2315,7 +2315,7 @@ fn cdn_response(
     max_bytes: usize,
 ) -> Result<crate::admin::FosResponse, String> {
     let status = response.get_status().as_u16();
-    let cdn_cache = response.get_header_str("x-flp-fos-cache").map(|val| {
+    let cdn_cache = response.get_header_str("x-fla-fos-cache").map(|val| {
         if val == "MISS"
             && (response
                 .get_header_str("age")
@@ -2645,7 +2645,7 @@ fn send_error_category(
         SendErrorCause::IoError(_) => "backend_io_error",
         SendErrorCause::InternalError(detail) => {
             eprintln!(
-                "flp backend_internal_error backend={} detail={detail:?}",
+                "fla backend_internal_error backend={} detail={detail:?}",
                 error.backend_name()
             );
             "backend_internal_error"
@@ -2716,7 +2716,7 @@ impl CheckProbe for Probe<'_> {
             return crate::shell::unauthenticated_probe_status(self.runtime, || {
                 bounded_send_with_timeout(
                     Request::get(format!("https://{worker}/")),
-                    "flp_worker",
+                    "fla_worker",
                     PEER_TIMEOUT,
                 )
                 .map(|response| response.get_status().as_u16())
@@ -2743,7 +2743,7 @@ impl CheckProbe for Probe<'_> {
 /// Shard requests relayed to the main service by the worker service's `RELAY_PATH`.
 pub fn is_relayed_shard(request: &crate::http::Request) -> bool {
     request.method == "POST"
-        && request.header("x-flp-worker-key").is_some()
+        && request.header("x-fla-worker-key").is_some()
         && [
             crate::ingest::worker::PATH,
             crate::ingest::worker::RANGE_PATH,
@@ -2777,12 +2777,12 @@ pub fn worker(request: &crate::http::Request, runtime: &FastlyRuntime) -> crate:
     }
     let data = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/healthz") => json!({"healthy":true}),
-        ("GET", "/version") => json!({"build_sha":env!("FLP_BUILD_SHA")}),
+        ("GET", "/version") => json!({"build_sha":env!("FLA_BUILD_SHA")}),
         ("GET", "/_internal/probe") => {
             let result = runtime.required("compute_host").and_then(|host| {
                 bounded_send_with_timeout(
                     Request::get(format!("https://{host}/")),
-                    "flp_compute",
+                    "fla_compute",
                     PEER_TIMEOUT,
                 )
                 .map(|response| response.get_status().as_u16())

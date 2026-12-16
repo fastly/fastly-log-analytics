@@ -368,7 +368,7 @@ describe("readLogs request sharing", () => {
     await clientMod.syncOpsCacheForSession({ userId: "alice" });
     const aliceOps = clientMod.browserOpsSource("http://localhost");
     await aliceOps.fetchFile("processed/ops/audit_log/part-3.parquet");
-    expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:alice:admin"]);
+    expect([...bucketEntries.keys()]).toEqual(["fla-ops-parquet-v1:alice:admin"]);
 
     await setDashboardCacheIdentity("bob:analyst");
     expect([...bucketEntries.keys()]).toEqual([]);
@@ -376,7 +376,7 @@ describe("readLogs request sharing", () => {
     await clientMod.syncOpsCacheForSession({ userId: "alice" });
     const aliceOps2 = clientMod.browserOpsSource("http://localhost");
     await aliceOps2.fetchFile("processed/ops/audit_log/part-4.parquet");
-    expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:alice:analyst_masked"]);
+    expect([...bucketEntries.keys()]).toEqual(["fla-ops-parquet-v1:alice:analyst_masked"]);
     await clearDashboardData();
     expect([...bucketEntries.keys()]).toEqual([]);
   });
@@ -457,7 +457,7 @@ describe("readLogs request sharing", () => {
       user: "alice:admin",
     } as unknown as { user: string; role: string });
     await workerSrc.fetchFile("processed/ops/audit_log/part-worker.parquet");
-    expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:alice:admin"]);
+    expect([...bucketEntries.keys()]).toEqual(["fla-ops-parquet-v1:alice:admin"]);
 
     // 4. Colon-bearing user.id values must NOT collide, lose segments across hops, or drop -no-pii!
     bucketEntries.clear();
@@ -488,7 +488,7 @@ describe("readLogs request sharing", () => {
     });
     const bobColonSrc = clientMod.browserOpsSource("http://localhost", clientMod.currentOpsIdentity());
     await bobColonSrc.fetchFile("processed/ops/audit_log/part-bob.parquet");
-    expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:org:bob:analyst_masked"]);
+    expect([...bucketEntries.keys()]).toEqual(["fla-ops-parquet-v1:org:bob:analyst_masked"]);
 
     bucketEntries.clear();
     await setDashboardCacheIdentity("urn:fastly:user:alice:admin");
@@ -503,7 +503,7 @@ describe("readLogs request sharing", () => {
     expect(urnHop2).toEqual({ user: "urn:fastly:user:alice", role: "admin" });
     const urnSrc = clientMod.browserOpsSource("http://localhost", urnHop2);
     await urnSrc.fetchFile("processed/ops/audit_log/part-urn.parquet");
-    expect([...bucketEntries.keys()]).toEqual(["flp-ops-parquet-v1:urn:fastly:user:alice:admin"]);
+    expect([...bucketEntries.keys()]).toEqual(["fla-ops-parquet-v1:urn:fastly:user:alice:admin"]);
     await clientMod.clearOpsCaches({ user: "urn:fastly:user:alice" });
     expect([...bucketEntries.keys()]).toEqual([]);
 

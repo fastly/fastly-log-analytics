@@ -1,14 +1,14 @@
 /**
  * Bookkeeping for the persistent request Parquet store (CacheStorage
- * `flp-parquet-v1`): a last-used index for LRU eviction, a quota check before
+ * `fla-parquet-v1`): a last-used index for LRU eviction, a quota check before
  * every write, and the last write failure, which /cache shows.
  */
 
-export const STORE_META_CACHE = "flp-parquet-meta-v1";
+export const STORE_META_CACHE = "fla-parquet-meta-v1";
 /** The share of the origin quota the dashboard may fill before evicting. */
 export const STORE_QUOTA_FRACTION = 0.8;
-const INDEX_URL = "/__flp_store_index?v=1";
-const ERROR_URL = "/__flp_store_error?v=1";
+const INDEX_URL = "/__fla_store_index?v=1";
+const ERROR_URL = "/__fla_store_error?v=1";
 const INDEX_FLUSH_MS = 2_000;
 const MAX_EVICTIONS_PER_WRITE = 512;
 
@@ -106,7 +106,7 @@ export async function recordStoreError(
   try {
     await writeJson(ERROR_URL, error, callMetaEpoch);
   } catch {
-    console.warn("flp: browser cache write failed", error);
+    console.warn("fla: browser cache write failed", error);
   }
 }
 

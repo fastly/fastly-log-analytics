@@ -48,7 +48,7 @@ Without it, FOS storage would grow without bound. This retention sweep replaces 
 **Sweep** (`retention_sweep_from`)
 - A sweep that starts at dataset 0 (not a resumed one) first retires expired request-catalog entries (`catalog::retire_reserving`, needs `room(5)`). While retired entries are still in their grace period, the `request`, `summary:request` and `summary_bundle:request` datasets are skipped and the sweep stays unfinished.
 - After the first dataset that deleted something, the sweep stops once the execution has used 700 ms of vCPU (`VCPU_STOP_MS`).
-- Before its first delete the sweep writes the KV marker `retention:purge` (`PURGE_KEY`). At the end, while the marker is set, it purges the surrogate key `flp-fos-{sid}` on the front service (`purge_edge`) and deletes the marker, so no expired object is still served from the edge. A missing front service id or token is logged and not retried until the next sweep; an API error leaves the sweep unfinished.
+- Before its first delete the sweep writes the KV marker `retention:purge` (`PURGE_KEY`). At the end, while the marker is set, it purges the surrogate key `fla-fos-{sid}` on the front service (`purge_edge`) and deletes the marker, so no expired object is still served from the edge. A missing front service id or token is logged and not retried until the next sweep; an API error leaves the sweep unfinished.
 
 **Datasets** (`datasets`, `ingest/retention.rs`)
 - `request` and `rum`, then `ops:{kind}` for each `LogKind`, then `summary:request`, `summary_bundle:request`, `summary_bundle:cmcd_summary`, `summary:cmcd_summary` (all with `log_retention_days`) and `summary_bundle:rum` (`rum_retention_days`). The summary datasets come last so stored resume indexes keep naming the same datasets.

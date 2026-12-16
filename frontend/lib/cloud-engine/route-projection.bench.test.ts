@@ -2,7 +2,7 @@
 // Opt-in measurement of the bytes /origin, /fastly-value, /assets-shield, /network, /performance, the /insights detector
 // availability and a filtered /dashboard load per cold scan, whole files against their column projections, over 720k rows
 // of Cloud-shaped Parquet (40 ZSTD files over 24h, under the 64 MiB whole-file budget), and of the projected results'
-// exactness. Run with FLP_ROUTE_BENCH=1.
+// exactness. Run with FLA_ROUTE_BENCH=1.
 import { describe, expect, it } from "vitest";
 import { DuckDBAnalyticalEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { Aggregator } from "./dashboard/engine";
@@ -20,8 +20,8 @@ import { handleOriginRequest, originScanColumns } from "./origin";
 import { handlePerformanceRequest, performanceScanColumns } from "./performance";
 import { handleValueRequest, valueScanColumns } from "./value";
 
-const FILES = Number(process.env.FLP_ROUTE_BENCH_FILES ?? 40);
-const ROWS_PER_FILE = Number(process.env.FLP_ROUTE_BENCH_ROWS ?? 18_000);
+const FILES = Number(process.env.FLA_ROUTE_BENCH_FILES ?? 40);
+const ROWS_PER_FILE = Number(process.env.FLA_ROUTE_BENCH_ROWS ?? 18_000);
 const END_MS = Date.parse("2026-11-07T00:00:00.000Z");
 const START_MS = END_MS - 24 * 3_600_000;
 const RANGE = { start_time: new Date(START_MS).toISOString(), end_time: new Date(END_MS).toISOString() };
@@ -222,7 +222,7 @@ const benchFiles = () => (generated ??= generateFiles());
 
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`;
 
-describe.skipIf(!process.env.FLP_ROUTE_BENCH)("Cloud route projection benchmark", () => {
+describe.skipIf(!process.env.FLA_ROUTE_BENCH)("Cloud route projection benchmark", () => {
   it("measures whole against projected bytes per route, and the projected results' exactness", async () => {
     const files = await benchFiles();
     const whole = files.reduce((sum, file) => sum + file.byteLength, 0);

@@ -30,16 +30,16 @@ export interface BrowserCacheSnapshot {
 }
 
 const KNOWN_BUCKET_LABELS: Record<string, string> = {
-  "flp-parquet-v1": "Request Parquet Cache",
-  "flp-parquet-meta-v1": "Cache Metadata & LRU Index",
-  "flp-manifest-v1": "Manifest Snapshots",
-  "flp-filtered-v1": "Filtered Query Results",
+  "fla-parquet-v1": "Request Parquet Cache",
+  "fla-parquet-meta-v1": "Cache Metadata & LRU Index",
+  "fla-manifest-v1": "Manifest Snapshots",
+  "fla-filtered-v1": "Filtered Query Results",
 };
 
 export function labelForCacheBucket(name: string): string {
   if (KNOWN_BUCKET_LABELS[name]) return KNOWN_BUCKET_LABELS[name];
-  if (name.startsWith("flp-parquet-rollup-")) return "Pre-Aggregated Rollup Cache";
-  if (name.startsWith("flp-ops-")) return "Operational Telemetry Cache";
+  if (name.startsWith("fla-parquet-rollup-")) return "Pre-Aggregated Rollup Cache";
+  if (name.startsWith("fla-ops-")) return "Operational Telemetry Cache";
   return name;
 }
 

@@ -39,7 +39,7 @@ describe('CacheClient', () => {
       indexedBytes: 3 * 1024 * 1024,
       lastError: {
         at: 1700000000000,
-        cache: 'flp-parquet-v1',
+        cache: 'fla-parquet-v1',
         key: 'svc/part.parquet',
         bytes: 4096,
         usage: 90_000_000,
@@ -49,7 +49,7 @@ describe('CacheClient', () => {
       opfs: { available: true, files: 10, bytes: 3 * 1024 * 1024 },
       caches: [
         {
-          name: 'flp-parquet-v1',
+          name: 'fla-parquet-v1',
           label: 'Request Parquet Cache',
           entries: 4,
           bytes: 1024 * 1024,

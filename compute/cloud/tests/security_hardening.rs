@@ -240,7 +240,7 @@ fn bogus_worker_key_header_presence_cannot_amplify_body_limit() {
         let req = Request {
             method: "POST".into(),
             path: path.into(),
-            headers: [("x-flp-worker-key".into(), "bogus-unauthenticated".into())].into(),
+            headers: [("x-fla-worker-key".into(), "bogus-unauthenticated".into())].into(),
             body: Vec::new(),
         };
         assert_eq!(http::body_limit(&req), PUBLIC_BODY_LIMIT);
@@ -303,8 +303,8 @@ fn empty_worker_secret_fails_closed_for_body_limit_and_ingest() {
     for path in [ingest::worker::PATH, ingest::worker::RANGE_PATH] {
         for headers in [
             std::collections::BTreeMap::new(),
-            [("x-flp-worker-key".into(), String::new())].into(),
-            [("x-flp-worker-key".into(), "anything".into())].into(),
+            [("x-fla-worker-key".into(), String::new())].into(),
+            [("x-fla-worker-key".into(), "anything".into())].into(),
         ] {
             let req = Request {
                 method: "POST".into(),
@@ -332,7 +332,7 @@ fn empty_worker_secret_fails_closed_for_body_limit_and_ingest() {
     let valid_req = Request {
         method: "POST".into(),
         path: ingest::worker::PATH.into(),
-        headers: [("x-flp-worker-key".into(), "real-worker-secret".into())].into(),
+        headers: [("x-fla-worker-key".into(), "real-worker-secret".into())].into(),
         body: Vec::new(),
     };
     assert_eq!(
@@ -619,7 +619,7 @@ fn sign_session_cookie(user: &User, exp: u64) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(DEBUG_TEST_SESSION_KEY).unwrap();
     mac.update(claims.as_bytes());
     format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     )
 }
@@ -675,9 +675,9 @@ fn x_debug_responses_gated_by_api_call_debug_visibility_and_role() {
             );
             let shell = Shell::new(&rt, &store, &[]);
             let mut headers = BTreeMap::from([
-                ("x-flp-front-key".into(), "debug-front-key".into()),
+                ("x-fla-front-key".into(), "debug-front-key".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "1".into()),
+                ("x-fla-front-rl".into(), "1".into()),
                 ("x-debug-responses".into(), "1".into()),
                 ("traceparent".into(), traceparent.into()),
             ]);
@@ -697,22 +697,22 @@ fn x_debug_responses_gated_by_api_call_debug_visibility_and_role() {
             }
             if expected {
                 assert_eq!(
-                    res.headers.get("x-flp-trace-id").map(String::as_str),
+                    res.headers.get("x-fla-trace-id").map(String::as_str),
                     Some(expected_trace_id),
-                    "expected x-flp-trace-id for visibility={visibility} role={label}"
+                    "expected x-fla-trace-id for visibility={visibility} role={label}"
                 );
                 assert!(
-                    res.headers.contains_key("x-flp-debug-calls"),
-                    "expected x-flp-debug-calls for visibility={visibility} role={label}"
+                    res.headers.contains_key("x-fla-debug-calls"),
+                    "expected x-fla-debug-calls for visibility={visibility} role={label}"
                 );
             } else {
                 assert!(
-                    !res.headers.contains_key("x-flp-trace-id"),
-                    "x-flp-trace-id must be suppressed for visibility={visibility} role={label}"
+                    !res.headers.contains_key("x-fla-trace-id"),
+                    "x-fla-trace-id must be suppressed for visibility={visibility} role={label}"
                 );
                 assert!(
-                    !res.headers.contains_key("x-flp-debug-calls"),
-                    "x-flp-debug-calls must be suppressed for visibility={visibility} role={label}"
+                    !res.headers.contains_key("x-fla-debug-calls"),
+                    "x-fla-debug-calls must be suppressed for visibility={visibility} role={label}"
                 );
             }
         }

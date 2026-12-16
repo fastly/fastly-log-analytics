@@ -308,7 +308,7 @@ fn replace_failure_is_counted_and_queued_as_platform_error() {
     assert_eq!(outcome.dropped, 1);
     assert_eq!(
         outcome.header(),
-        Some(("x-flp-log-dropped", "1".to_string()))
+        Some(("x-fla-log-dropped", "1".to_string()))
     );
     let errors = rt.bucket_rows("platform_errors", NOW_MIN, shard_of("req-1"));
     assert_eq!(errors.len(), 1);

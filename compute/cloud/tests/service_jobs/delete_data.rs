@@ -56,7 +56,7 @@ fn shell_post(
         Hmac::<Sha256>::new_from_slice(b"fixture-session-signing-material-32-bytes").unwrap();
     mac.update(claims.as_bytes());
     let cookie = format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     );
     CALLS.with(|calls| calls.set(7));
@@ -65,9 +65,9 @@ fn shell_post(
         method: "POST".into(),
         path: path.into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("origin".into(), "https://logs.example.com".into()),
             ("content-type".into(), "application/json".into()),
             ("cookie".into(), cookie),
@@ -819,7 +819,7 @@ fn reset_state_purges_edge_and_status_cache_then_resumes_ingest() {
     assert_eq!(job["status"], "cleanup", "{job}");
     assert!(platform.adapter.calls().contains(&(
         "POST".into(),
-        "/service/fixtureFront/purge/flp-fos-fixtureService".into()
+        "/service/fixtureFront/purge/fla-fos-fixtureService".into()
     )));
     assert_eq!(
         CACHE_PURGES.with(|purges| purges.borrow().clone()),
@@ -964,7 +964,7 @@ fn a_persistent_purge_failure_after_the_reset_cas_enters_cleanup_at_the_bound() 
     for _ in 0..20 {
         platform.api_faults.lock().unwrap().push(ApiFault {
             method: "POST",
-            path: "/service/fixtureFront/purge/flp-fos-fixtureService",
+            path: "/service/fixtureFront/purge/fla-fos-fixtureService",
             name: None,
             status: 403,
             retry_after: None,
@@ -1352,7 +1352,7 @@ fn finish_reconciles_storage_clears_marker_and_audits() {
     );
     assert!(platform.adapter.calls().contains(&(
         "POST".into(),
-        "/service/fixtureFront/purge/flp-fos-fixtureService".into()
+        "/service/fixtureFront/purge/fla-fos-fixtureService".into()
     )));
     assert!(!CACHE_PURGES.with(|purges| purges.borrow().is_empty()));
     let service: admin::Service = serde_json::from_value(svc.clone()).unwrap();
@@ -1541,7 +1541,7 @@ fn a_purge_that_keeps_failing_gives_up_and_is_recorded() {
     for _ in 0..3 {
         platform.api_faults.lock().unwrap().push(ApiFault {
             method: "POST",
-            path: "/service/fixtureFront/purge/flp-fos-fixtureService",
+            path: "/service/fixtureFront/purge/fla-fos-fixtureService",
             name: None,
             status: 503,
             retry_after: None,

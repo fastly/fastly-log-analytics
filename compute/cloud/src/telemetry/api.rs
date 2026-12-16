@@ -266,7 +266,7 @@ pub fn is_exempt(method: &str, normalized_path: &str, status: u16) -> bool {
     }
 }
 
-/// A successful dashboard file read flagged `x-flp-fold-telemetry: 1` is counted in the page's
+/// A successful dashboard file read flagged `x-fla-fold-telemetry: 1` is counted in the page's
 /// query beacon instead of its own row. Failures still log per request.
 pub fn folds_into_beacon(
     method: &str,
@@ -383,7 +383,7 @@ pub fn sanitize_page_load_id(value: Option<&str>) -> Option<String> {
 
 const MAX_HARNESS_LABEL_BYTES: usize = 48;
 
-/// Validates a load-harness `X-FLP-Harness` label before it enters telemetry: a stage or page label
+/// Validates a load-harness `X-FLA-Harness` label before it enters telemetry: a stage or page label
 /// `<campaign>-p<period>-s<N>[-pg<NN>-<mode>]`, or `lt-<call>` for the harness's own API calls.
 /// Anything else is ignored, so it is never attributed to the harness.
 pub fn sanitize_harness_label(value: Option<&str>) -> Option<String> {
@@ -631,7 +631,7 @@ pub fn sanitize_beacon_with_page_load_id(
 /// Counts a beacon against the session's current minute. A cache failure allows the beacon,
 /// because the limit only protects best-effort telemetry.
 pub fn beacon_allowed(runtime: &impl Runtime, session_key: &str, now: u64) -> bool {
-    let key = format!("flp:beacon:v1:{session_key}:{}", now / 60);
+    let key = format!("fla:beacon:v1:{session_key}:{}", now / 60);
     let count = Cell::new(0u64);
     let update = |existing: Option<crate::shell::CoreCacheEntry>| {
         let previous = existing
@@ -643,7 +643,7 @@ pub fn beacon_allowed(runtime: &impl Runtime, session_key: &str, now: u64) -> bo
     };
     match runtime.core_cache_replace(
         &key,
-        &["flp-beacon"],
+        &["fla-beacon"],
         std::time::Duration::from_secs(120),
         &update,
     ) {

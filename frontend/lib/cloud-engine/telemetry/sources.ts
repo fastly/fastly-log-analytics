@@ -25,8 +25,8 @@ import {
   serializeIngestLifecycleFold,
 } from "./ingest-lifecycle";
 
-export const OPS_CACHE_PREFIX = "flp-ops-parquet-v1:";
-export const OPS_FOLD_CACHE_PREFIX = "flp-ops-fold-v1:";
+export const OPS_CACHE_PREFIX = "fla-ops-parquet-v1:";
+export const OPS_FOLD_CACHE_PREFIX = "fla-ops-fold-v1:";
 
 export const opsCacheName = (user: string, role: string) =>
   `${OPS_CACHE_PREFIX}${user}:${role}`;
@@ -347,9 +347,9 @@ export function browserOpsSource(
       : Promise.resolve(null);
   const fileUrl = (key: string) => `${baseUrl}${fileRequestPath(key)}`;
   const foldUrl = (key: string) =>
-    `${baseUrl}/__flp_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
+    `${baseUrl}/__fla_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
   const fosDeletionsFoldUrl = (key: string) =>
-    `${baseUrl}/__flp_fos_deletions_fold?${new URLSearchParams({ v: "1", key })}`;
+    `${baseUrl}/__fla_fos_deletions_fold?${new URLSearchParams({ v: "1", key })}`;
   const readPersistedFold = async <T>(
     url: string,
     deserialize: (bytes: ArrayBuffer) => T | null,
@@ -454,7 +454,7 @@ export function browserOpsSource(
         const end =
           typeof performance !== "undefined" ? performance.now() : Date.now();
         const endpoint = `GET ${url.split("?")[0]}`;
-        const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+        const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
         const vcpuMs =
           vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
         resolvedOptions?.onApiCall?.({
@@ -585,9 +585,9 @@ export function browserOpsSource(
             assertOpsActive(callEpoch, controller);
             const end =
               typeof performance !== "undefined" ? performance.now() : Date.now();
-            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
-            const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+            const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
             const vcpuMs =
               vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
             const directCdnMiss = cdn !== null && vcpuMs === null;
@@ -763,9 +763,9 @@ export function browserOpsSource(
             }
             const reqEnd =
               typeof performance !== "undefined" ? performance.now() : Date.now();
-            const cdn = response.headers.get("x-flp-cdn-cache");
+            const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
-            const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+            const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
             const vcpuMs =
               vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
             const directCdnMiss = cdn !== null && vcpuMs === null;

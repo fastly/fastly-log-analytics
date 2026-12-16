@@ -9,23 +9,23 @@ ratecounter auth_challenge_rc {}
 
 #EARLYHINTS_BEGIN
 # Release deploys replace this block with per-route Link hints from the frozen static export.
-sub flp_early_hints {
+sub fla_early_hints {
 }
 
-sub flp_hint_links {
+sub fla_hint_links {
 }
 #EARLYHINTS_END
 
 #BUILDKEY_BEGIN
 # Release deploys add the build SHA to the cache key so a new build never serves old HTML.
-sub flp_build_hash {
+sub fla_build_hash {
 }
 #BUILDKEY_END
 
 sub vcl_recv {
   if (!req.is_ssl && req.url.path !~ "^/_tick$|^/_flush$") {
-    unset req.http.x-flp-fos-service;
-    unset req.http.x-flp-api-file;
+    unset req.http.x-fla-fos-service;
+    unset req.http.x-fla-api-file;
     error 801 "Force TLS";
   }
   if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {
@@ -34,26 +34,26 @@ sub vcl_recv {
     if (req.url ~ "^//") {
       set req.url = regsub(req.url, "^/+", "/");
     }
-    unset req.http.x-flp-front-key;
-    unset req.http.x-flp-front-rl;
-    unset req.http.x-flp-clock-secret;
-    unset req.http.x-flp-worker-key;
-    unset req.http.x-flp-tick;
-    unset req.http.x-flp-tick-pass;
-    unset req.http.x-flp-auth-fail;
-    unset req.http.x-flp-api-file;
-    unset req.http.x-flp-fos-service;
-    unset req.http.x-flp-fos-bucket;
-    unset req.http.x-flp-fos-region;
-    unset req.http.x-flp-shell;
+    unset req.http.x-fla-front-key;
+    unset req.http.x-fla-front-rl;
+    unset req.http.x-fla-clock-secret;
+    unset req.http.x-fla-worker-key;
+    unset req.http.x-fla-tick;
+    unset req.http.x-fla-tick-pass;
+    unset req.http.x-fla-auth-fail;
+    unset req.http.x-fla-api-file;
+    unset req.http.x-fla-fos-service;
+    unset req.http.x-fla-fos-bucket;
+    unset req.http.x-fla-fos-region;
+    unset req.http.x-fla-shell;
     if (!req.is_ssl || (req.url.path != "/_tick" && req.url.path != "/_flush")) {
-      unset req.http.x-flp-continue;
+      unset req.http.x-fla-continue;
     }
-    set req.http.x-flp-front-key = table.lookup(flp_front_auth, "front_key", "");
-    if (req.http.x-flp-front-key == "") {
+    set req.http.x-fla-front-key = table.lookup(fla_front_auth, "front_key", "");
+    if (req.http.x-fla-front-key == "") {
       error 620 "Front not configured";
     }
-    set req.http.x-flp-front-rl = "1";
+    set req.http.x-fla-front-rl = "1";
     #RATELIMIT_BEGIN
     declare local var.rl_ip IP;
     declare local var.rl_key STRING;
@@ -90,13 +90,13 @@ sub vcl_recv {
       req.url.path !~ "^/+(api|auth|fos|_tick|_flush|_next|duckdb|geo)(/|$)" &&
       req.url.ext != "parquet"
     ) {
-      call flp_early_hints;
+      call fla_early_hints;
     }
     declare local var.cdn_cookie STRING;
-    if (req.http.Cookie:__Host-flp_cdn && req.http.Cookie:__Host-flp_cdn != "") {
-      set var.cdn_cookie = req.http.Cookie:__Host-flp_cdn;
-    } else if (req.http.Cookie:flp_cdn && req.http.Cookie:flp_cdn != "") {
-      set var.cdn_cookie = req.http.Cookie:flp_cdn;
+    if (req.http.Cookie:__Host-fla_cdn && req.http.Cookie:__Host-fla_cdn != "") {
+      set var.cdn_cookie = req.http.Cookie:__Host-fla_cdn;
+    } else if (req.http.Cookie:fla_cdn && req.http.Cookie:fla_cdn != "") {
+      set var.cdn_cookie = req.http.Cookie:fla_cdn;
     } else {
       set var.cdn_cookie = "";
     }
@@ -108,7 +108,7 @@ sub vcl_recv {
       req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" &&
       #ROUTES_ADMIN_1_END
       var.cdn_cookie != "" &&
-      req.http.Cookie:flp_session &&
+      req.http.Cookie:fla_session &&
       var.cdn_cookie ~ "^(([A-Za-z0-9]{22})~admin~([0-9]{10})~([0-9a-f]{16})(?:~([0-9]{1,20}))?~([A-Za-z0-9._/-]*))~([0-9a-f]{64})$"
     ) {
       declare local var.shell_payload STRING;
@@ -123,26 +123,26 @@ sub vcl_recv {
       set var.shell_exp = re.group.3;
       set var.shell_shash = re.group.4;
       set var.shell_epoch = if(re.group.5 && re.group.5 != "", re.group.5, "0");
-      set var.shell_msg = if(re.group.5 && re.group.5 != "", "flp-cdn-v2~" + var.shell_payload, "flp-cdn-v1~" + var.shell_payload);
+      set var.shell_msg = if(re.group.5 && re.group.5 != "", "fla-cdn-v2~" + var.shell_payload, "fla-cdn-v1~" + var.shell_payload);
       set var.shell_sig = re.group.7;
-      set var.shell_secret = table.lookup(flp_front_auth, "cdn_key", "");
-      set var.shell_auth_epoch = table.lookup(flp_front_auth, "auth_epoch", "0");
+      set var.shell_secret = table.lookup(fla_front_auth, "cdn_key", "");
+      set var.shell_auth_epoch = table.lookup(fla_front_auth, "auth_epoch", "0");
       if (var.shell_auth_epoch == "" || var.shell_auth_epoch !~ "^[0-9]{1,20}$") {
         set var.shell_auth_epoch = "0";
       }
       if (
         var.shell_secret != "" &&
         digest.secure_is_equal(digest.hmac_sha256(var.shell_secret, var.shell_msg), "0x" + var.shell_sig) &&
-        var.shell_shash == substr(digest.hash_sha256(req.http.Cookie:flp_session), 0, 16) &&
+        var.shell_shash == substr(digest.hash_sha256(req.http.Cookie:fla_session), 0, 16) &&
         var.shell_epoch == var.shell_auth_epoch &&
         std.atoi(var.shell_exp) > std.atoi(strftime({"%s"}, now))
       ) {
-        set req.http.x-flp-shell = "admin";
+        set req.http.x-fla-shell = "admin";
       }
     }
     declare local var.browser_file_key STRING;
     set var.browser_file_key = "";
-    if ((req.method == "GET" || req.method == "HEAD") && (var.cdn_cookie != "" || req.http.Cookie:flp_session)) {
+    if ((req.method == "GET" || req.method == "HEAD") && (var.cdn_cookie != "" || req.http.Cookie:fla_session)) {
       if (req.url.path == "/api/file") {
         set var.browser_file_key = regsuball(subfield(req.url.qs, "key", "&"), "\+", "%20");
       } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/pq/((?:[A-Za-z0-9._-]+/)*(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
@@ -156,8 +156,8 @@ sub vcl_recv {
     if ((req.url.path == "/api/file" || var.browser_file_key != "") && (req.method == "GET" || req.method == "HEAD") && var.cdn_cookie != "") {
       declare local var.cdn_secret STRING;
       declare local var.auth_epoch STRING;
-      set var.cdn_secret = table.lookup(flp_front_auth, "cdn_key", "");
-      set var.auth_epoch = table.lookup(flp_front_auth, "auth_epoch", "0");
+      set var.cdn_secret = table.lookup(fla_front_auth, "cdn_key", "");
+      set var.auth_epoch = table.lookup(fla_front_auth, "auth_epoch", "0");
       if (var.auth_epoch == "" || var.auth_epoch !~ "^[0-9]{1,20}$") {
         set var.auth_epoch = "0";
       }
@@ -180,18 +180,18 @@ sub vcl_recv {
           set var.cdn_epoch = if(re.group.6 && re.group.6 != "", re.group.6, "0");
           set var.cdn_scope = re.group.7;
           set var.cdn_sig = re.group.8;
-          set var.cdn_msg = if(re.group.6 && re.group.6 != "", "flp-cdn-v2~" + var.cdn_payload, "flp-cdn-v1~" + var.cdn_payload);
+          set var.cdn_msg = if(re.group.6 && re.group.6 != "", "fla-cdn-v2~" + var.cdn_payload, "fla-cdn-v1~" + var.cdn_payload);
           if (!digest.secure_is_equal(digest.hmac_sha256(var.cdn_secret, var.cdn_msg), "0x" + var.cdn_sig)) {
             error 629 "Forbidden";
           }
           if (
-            req.http.Cookie:flp_session &&
-            var.cdn_shash == substr(digest.hash_sha256(req.http.Cookie:flp_session), 0, 16) &&
+            req.http.Cookie:fla_session &&
+            var.cdn_shash == substr(digest.hash_sha256(req.http.Cookie:fla_session), 0, 16) &&
             var.cdn_epoch == var.auth_epoch &&
             std.atoi(var.cdn_exp) > std.atoi(strftime({"%s"}, now)) &&
-            table.lookup(flp_fos_buckets, var.cdn_sid, "") != "" &&
-            table.lookup(flp_fos_credentials, var.cdn_sid + ".ak", "") != "" &&
-            table.lookup(flp_fos_credentials, var.cdn_sid + ".sk", "") != ""
+            table.lookup(fla_fos_buckets, var.cdn_sid, "") != "" &&
+            table.lookup(fla_fos_credentials, var.cdn_sid + ".ak", "") != "" &&
+            table.lookup(fla_fos_credentials, var.cdn_sid + ".sk", "") != ""
           ) {
             if (var.cdn_role == "analyst_masked" || var.cdn_role == "analyst-no-pii" || var.cdn_role == "no_pii") {
               error 624 "Forbidden";
@@ -222,7 +222,7 @@ sub vcl_recv {
             if (var.rel_key ~ "^processed/ops/" && var.cdn_role != "admin") {
               error 624 "Forbidden";
             }
-            set req.http.x-flp-api-file = "1";
+            set req.http.x-fla-api-file = "1";
             set req.http.x-fastly-key = var.cdn_secret;
             set req.url = "/fos/" + var.cdn_sid + "/" + var.file_key;
           }
@@ -231,13 +231,13 @@ sub vcl_recv {
         }
       }
     }
-    if (!req.http.x-flp-api-file && req.url.path != "/api/file" && var.browser_file_key != "") {
+    if (!req.http.x-fla-api-file && req.url.path != "/api/file" && var.browser_file_key != "") {
       set req.url = "/api/file?key=" + urlencode(urldecode(var.browser_file_key));
     }
     if (req.url.path ~ "^/+fos(/|$)") {
       declare local var.cdn_key STRING;
       declare local var.registry STRING;
-      set var.cdn_key = table.lookup(flp_front_auth, "cdn_key", "");
+      set var.cdn_key = table.lookup(fla_front_auth, "cdn_key", "");
       if (var.cdn_key == "" || !req.http.x-fastly-key || !digest.secure_is_equal(var.cdn_key, req.http.x-fastly-key)) {
         error 622 "Forbidden";
       }
@@ -245,39 +245,39 @@ sub vcl_recv {
         error 405 "Method Not Allowed";
       }
       if (req.url.path ~ "^/fos/([A-Za-z0-9]{22})(/.*)$") {
-        set req.http.x-flp-fos-service = re.group.1;
+        set req.http.x-fla-fos-service = re.group.1;
       } else {
         error 621 "Not Found";
       }
-      set var.registry = table.lookup(flp_fos_buckets, req.http.x-flp-fos-service, "");
+      set var.registry = table.lookup(fla_fos_buckets, req.http.x-fla-fos-service, "");
       if (var.registry ~ "^([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\|([a-z0-9-]+)$") {
-        set req.http.x-flp-fos-bucket = re.group.1;
-        set req.http.x-flp-fos-region = re.group.2;
+        set req.http.x-fla-fos-bucket = re.group.1;
+        set req.http.x-fla-fos-region = re.group.2;
       } else {
         error 621 "Not Found";
       }
       #FOS_REGIONS_BEGIN
-      if (req.http.x-flp-fos-region !~ "^(us-east-1|us-west|us-central-1|eu-central-1|eu-south-1|eu-west-1|uk-east-1|jp-central-1|au-east-1)$") {
+      if (req.http.x-fla-fos-region !~ "^(us-east-1|us-west|us-central-1|eu-central-1|eu-south-1|eu-west-1|uk-east-1|jp-central-1|au-east-1)$") {
         error 621 "Not Found";
       }
       #FOS_REGIONS_END
       if (
-        table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".ak", "") == "" ||
-        table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".sk", "") == ""
+        table.lookup(fla_fos_credentials, req.http.x-fla-fos-service ".ak", "") == "" ||
+        table.lookup(fla_fos_credentials, req.http.x-fla-fos-service ".sk", "") == ""
       ) {
         error 621 "Not Found";
       }
       unset req.http.Cookie;
       unset req.http.Authorization;
       unset req.http.x-fastly-key;
-      unset req.http.x-flp-front-key;
-      unset req.http.x-flp-front-rl;
+      unset req.http.x-fla-front-key;
+      unset req.http.x-fla-front-rl;
       set req.url = querystring.filter_except(req.url, "list-type" + querystring.filtersep() + "prefix" + querystring.filtersep() + "delimiter" + querystring.filtersep() + "continuation-token" + querystring.filtersep() + "start-after" + querystring.filtersep() + "max-keys" + querystring.filtersep() + "encoding-type" + querystring.filtersep() + "fetch-owner" + querystring.filtersep() + "marker" + querystring.filtersep() + "versionId" + querystring.filtersep() + "partNumber" + querystring.filtersep() + "response-content-type" + querystring.filtersep() + "response-content-disposition" + querystring.filtersep() + "response-cache-control");
       set req.url = querystring.sort(req.url);
     }
   }
 
-  if (req.http.x-flp-fos-service) {
+  if (req.http.x-fla-fos-service) {
     if (req.restarts == 0) {
       set req.enable_segmented_caching = true;
       set segmented_caching.block_size = 20971520;
@@ -292,20 +292,20 @@ sub vcl_recv {
     if (req.method != "GET") {
       error 405 "Method Not Allowed";
     }
-    # Edge and shield cache across seconds for the sleep TTL Compute returns in x-flp-tick-ttl.
+    # Edge and shield cache across seconds for the sleep TTL Compute returns in x-fla-tick-ttl.
     set req.url = req.url.path;
-    set req.http.x-flp-tick = "1";
+    set req.http.x-fla-tick = "1";
     unset req.http.Cookie;
-    # flp continues a turn that stopped with work left by calling its own clock with the CDN
+    # fla continues a turn that stopped with work left by calling its own clock with the CDN
     # key, which only it holds; that call skips the cache on every hop so the next turn starts now.
-    unset req.http.x-flp-tick-pass;
-    if (req.http.x-flp-continue) {
+    unset req.http.x-fla-tick-pass;
+    if (req.http.x-fla-continue) {
       declare local var.continue_key STRING;
-      set var.continue_key = table.lookup(flp_front_auth, "cdn_key", "");
+      set var.continue_key = table.lookup(fla_front_auth, "cdn_key", "");
       if (req.is_ssl && var.continue_key != "" && req.http.x-fastly-key && digest.secure_is_equal(var.continue_key, req.http.x-fastly-key)) {
-        set req.http.x-flp-tick-pass = "1";
+        set req.http.x-fla-tick-pass = "1";
       } else {
-        unset req.http.x-flp-continue;
+        unset req.http.x-fla-continue;
       }
     }
   }
@@ -320,7 +320,7 @@ sub vcl_recv {
   ) {
     set req.url = req.url.path;
   }
-  if (!req.http.x-flp-fos-service) {
+  if (!req.http.x-fla-fos-service) {
     # Fastly normalizes to gzip unless the service enables Brotli; Compute holds br variants.
     declare local var.br STRING;
     declare local var.gzip STRING;
@@ -338,16 +338,16 @@ sub vcl_recv {
     # The shield only sees the edge-normalized value, so carry the client's gzip support.
     if (fastly.ff.visits_this_service == 0) {
       if (var.gzip == "gzip") {
-        set req.http.x-flp-gzip = "1";
+        set req.http.x-fla-gzip = "1";
       } else {
-        unset req.http.x-flp-gzip;
+        unset req.http.x-fla-gzip;
       }
     }
   }
-  if (req.http.x-flp-tick-pass == "1") {
+  if (req.http.x-fla-tick-pass == "1") {
     return(pass);
   }
-  if (req.http.x-flp-fos-service) {
+  if (req.http.x-fla-fos-service) {
     # Every FOS object key is written once; only bucket listings and 5xx retries bypass cache.
     if (req.restarts > 0 || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" || req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)=") {
       return(pass);
@@ -367,7 +367,7 @@ sub vcl_recv {
     return(lookup);
   }
   if (req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)") {
-    if (req.http.x-flp-shell == "admin") {
+    if (req.http.x-fla-shell == "admin") {
       set req.url = req.url.path;
       return(lookup);
     }
@@ -384,19 +384,19 @@ sub vcl_hash {
 #FASTLY hash
   set req.hash += req.url;
   set req.hash += req.http.host;
-  if (req.http.x-flp-fos-service) {
-    set req.hash += req.http.x-flp-fos-bucket;
-    set req.hash += req.http.x-flp-fos-region;
+  if (req.http.x-fla-fos-service) {
+    set req.hash += req.http.x-fla-fos-bucket;
+    set req.hash += req.http.x-fla-fos-region;
   } else if (
-    req.http.x-flp-tick != "1" &&
+    req.http.x-fla-tick != "1" &&
     req.url.path !~ "^/(_next/static|duckdb|geo)/" &&
     req.url.path !~ "^/maplibre-gl-"
   ) {
-    if (req.http.x-flp-shell) {
+    if (req.http.x-fla-shell) {
       set req.hash += "shell:";
-      set req.hash += req.http.x-flp-shell;
+      set req.hash += req.http.x-fla-shell;
     }
-    call flp_build_hash;
+    call fla_build_hash;
   }
   return(hash);
 }
@@ -408,23 +408,23 @@ sub vcl_hit {
 
 sub vcl_miss {
 #FASTLY miss
-  call flp_fos_sign;
+  call fla_fos_sign;
   return(fetch);
 }
 
 sub vcl_pass {
 #FASTLY pass
-  call flp_fos_sign;
+  call fla_fos_sign;
   return(pass);
 }
 
 sub vcl_fetch {
-  if (req.http.x-flp-fos-service) {
+  if (req.http.x-fla-fos-service) {
     unset beresp.http.x-amz-id-2;
     unset beresp.http.x-amz-request-id;
     unset beresp.http.x-amz-delete-marker;
     unset beresp.http.x-amz-version-id;
-    if (req.http.x-flp-api-file == "1") {
+    if (req.http.x-fla-api-file == "1") {
       if (beresp.status == 404) {
         error 627 "Not Found";
       }
@@ -434,7 +434,7 @@ sub vcl_fetch {
     }
     if (
       (beresp.status != 200 && beresp.status != 206) || beresp.http.Set-Cookie ||
-      (beresp.http.Cache-Control ~ "(?i)(private|no-store)" && req.http.x-flp-api-file != "1") ||
+      (beresp.http.Cache-Control ~ "(?i)(private|no-store)" && req.http.x-fla-api-file != "1") ||
       req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" ||
       req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)="
     ) {
@@ -444,22 +444,22 @@ sub vcl_fetch {
     unset beresp.http.Vary;
     set beresp.cacheable = true;
     declare local var.sid STRING;
-    set var.sid = req.http.x-flp-fos-service;
+    set var.sid = req.http.x-fla-fos-service;
     if (req.url.path ~ "^/fos/[A-Za-z0-9]{22}/(.+/)?processed/ops/([A-Za-z0-9_]+)/") {
-      set beresp.http.Surrogate-Key = "flp-fos flp-fos-" var.sid " flp-fos-ops-" re.group.2;
+      set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid " fla-fos-ops-" re.group.2;
     } else if (req.url.path ~ "^/fos/[A-Za-z0-9]{22}/(.+/)?processed/request/") {
-      set beresp.http.Surrogate-Key = "flp-fos flp-fos-" var.sid " flp-fos-request";
+      set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid " fla-fos-request";
     } else {
-      set beresp.http.Surrogate-Key = "flp-fos flp-fos-" var.sid;
+      set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid;
     }
     # One day never exceeds the shortest configurable retention; the retention sweep also
-    # purges flp-fos-<sid> after deleting, and nothing serves stale past that.
+    # purges fla-fos-<sid> after deleting, and nothing serves stale past that.
     set beresp.ttl = 86400s;
     set beresp.stale_if_error = 0s;
     set beresp.stale_while_revalidate = 0s;
     return(deliver);
   }
-  if (req.http.x-flp-tick == "1") {
+  if (req.http.x-fla-tick == "1") {
     unset beresp.http.Set-Cookie;
     unset beresp.http.Vary;
     unset beresp.http.content-security-policy;
@@ -470,11 +470,11 @@ sub vcl_fetch {
     set beresp.stale_if_error = 0s;
     set beresp.stale_while_revalidate = 0s;
     set beresp.cacheable = true;
-    set beresp.http.Surrogate-Key = "flp-clock";
+    set beresp.http.Surrogate-Key = "fla-clock";
     set beresp.ttl = 1s;
-    if (beresp.status == 200 && beresp.http.x-flp-tick-ttl) {
+    if (beresp.status == 200 && beresp.http.x-fla-tick-ttl) {
       declare local var.ttl INTEGER;
-      set var.ttl = std.atoi(beresp.http.x-flp-tick-ttl);
+      set var.ttl = std.atoi(beresp.http.x-fla-tick-ttl);
       if (beresp.http.Age) {
         set var.ttl -= std.atoi(beresp.http.Age);
       }
@@ -483,14 +483,14 @@ sub vcl_fetch {
       }
     }
     if (fastly.ff.visits_this_service == 0) {
-      unset beresp.http.x-flp-tick-ttl;
+      unset beresp.http.x-fla-tick-ttl;
     }
     return(deliver);
   }
   # Compute marks unencoded JSON of at least 1 KiB; the first node to see it compresses.
   if (beresp.http.x-compress-hint == "on") {
     if (
-      req.http.x-flp-gzip == "1" && !beresp.http.Content-Encoding &&
+      req.http.x-fla-gzip == "1" && !beresp.http.Content-Encoding &&
       beresp.http.Content-Type ~ "^application/json"
     ) {
       set beresp.gzip = true;
@@ -504,7 +504,7 @@ sub vcl_fetch {
   }
   # Compute marks admin shells private for browsers; only edge-verified admins share this copy.
   if (
-    req.http.x-flp-shell == "admin" &&
+    req.http.x-fla-shell == "admin" &&
     #ROUTES_ADMIN_2_BEGIN
     req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" &&
     #ROUTES_ADMIN_2_END
@@ -515,7 +515,7 @@ sub vcl_fetch {
     set beresp.cacheable = true;
     set beresp.ttl = 60s;
     set beresp.http.Vary = "Accept-Encoding";
-    set beresp.http.Surrogate-Key = "flp-html";
+    set beresp.http.Surrogate-Key = "fla-html";
     return(deliver);
   }
   if (
@@ -532,7 +532,7 @@ sub vcl_fetch {
     set beresp.cacheable = true;
     set beresp.ttl = 31536000s;
     set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
-    set beresp.http.Surrogate-Key = "flp-static";
+    set beresp.http.Surrogate-Key = "fla-static";
     return(deliver);
   }
   # DuckDB's worker and wasm live under the npm package version, so their bytes never change.
@@ -541,7 +541,7 @@ sub vcl_fetch {
     set beresp.cacheable = true;
     set beresp.ttl = 31536000s;
     set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
-    set beresp.http.Surrogate-Key = "flp-static";
+    set beresp.http.Surrogate-Key = "fla-static";
     return(deliver);
   }
   if ((req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") && beresp.status == 200) {
@@ -549,7 +549,7 @@ sub vcl_fetch {
     set beresp.cacheable = true;
     set beresp.ttl = 86400s;
     set beresp.http.Cache-Control = "public, max-age=86400, must-revalidate";
-    set beresp.http.Surrogate-Key = "flp-static";
+    set beresp.http.Surrogate-Key = "fla-static";
     return(deliver);
   }
   if (req.url.path ~ "^/_next/static/" || req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") {
@@ -564,7 +564,7 @@ sub vcl_fetch {
     set beresp.cacheable = true;
     set beresp.ttl = 60s;
     set beresp.http.Cache-Control = "public, max-age=60";
-    set beresp.http.Surrogate-Key = "flp-html";
+    set beresp.http.Surrogate-Key = "fla-html";
     return(deliver);
   }
   # Compute marks every shared static-export file (RSC .txt, icons, the 404 page) public.
@@ -573,7 +573,7 @@ sub vcl_fetch {
     set beresp.ttl = 60s;
     set beresp.http.Cache-Control = "public, max-age=60";
     if (!beresp.http.Surrogate-Key) {
-      set beresp.http.Surrogate-Key = "flp-html";
+      set beresp.http.Surrogate-Key = "fla-html";
     }
     return(deliver);
   }
@@ -585,7 +585,7 @@ sub vcl_fetch {
 sub vcl_deliver {
 #FASTLY deliver
   #RATELIMIT_BEGIN
-  if (fastly.ff.visits_this_service == 0 && resp.http.x-flp-auth-fail == "1") {
+  if (fastly.ff.visits_this_service == 0 && resp.http.x-fla-auth-fail == "1") {
     declare local var.rl_ip IP;
     declare local var.rl_key STRING;
     declare local var.failures INTEGER;
@@ -602,28 +602,28 @@ sub vcl_deliver {
   }
   #RATELIMIT_END
   if (fastly.ff.visits_this_service == 0) {
-    unset resp.http.x-flp-auth-fail;
+    unset resp.http.x-fla-auth-fail;
     unset resp.http.Surrogate-Key;
-    unset resp.http.x-flp-fos-bucket;
-    unset resp.http.x-flp-fos-region;
-    unset resp.http.x-flp-fos-service;
-    unset resp.http.x-flp-tick-ttl;
-    unset resp.http.x-flp-worker-key;
-    unset resp.http.x-flp-clock-secret;
-    unset resp.http.x-flp-shell;
-    unset resp.http.x-flp-log-dropped;
+    unset resp.http.x-fla-fos-bucket;
+    unset resp.http.x-fla-fos-region;
+    unset resp.http.x-fla-fos-service;
+    unset resp.http.x-fla-tick-ttl;
+    unset resp.http.x-fla-worker-key;
+    unset resp.http.x-fla-clock-secret;
+    unset resp.http.x-fla-shell;
+    unset resp.http.x-fla-log-dropped;
     unset resp.http.x-compress-hint;
-    if (req.http.x-flp-shell == "admin" && resp.status == 200 && resp.http.Content-Type ~ "^text/(html|plain)") {
+    if (req.http.x-fla-shell == "admin" && resp.status == 200 && resp.http.Content-Type ~ "^text/(html|plain)") {
       set resp.http.Vary = "Cookie";
     }
     # Same preloads as the 103, for clients that ignore Early Hints (Safari, HTTP/1.1).
-    if (req.method == "GET" && resp.status == 200 && resp.http.Content-Type ~ "^text/html" && !req.http.x-flp-fos-service) {
-      call flp_hint_links;
+    if (req.method == "GET" && resp.status == 200 && resp.http.Content-Type ~ "^text/html" && !req.http.x-fla-fos-service) {
+      call fla_hint_links;
     }
   }
-  unset resp.http.x-flp-front-key;
-  unset resp.http.x-flp-front-rl;
-  if (req.http.x-flp-fos-service) {
+  unset resp.http.x-fla-front-key;
+  unset resp.http.x-fla-front-rl;
+  if (req.http.x-fla-fos-service) {
     if (
       (req.method == "GET" || req.method == "HEAD") &&
       req.restarts < 1 &&
@@ -632,15 +632,15 @@ sub vcl_deliver {
       return(restart);
     }
     declare local var.shield_fos_cache STRING;
-    set var.shield_fos_cache = resp.http.x-flp-fos-cache;
-    set resp.http.x-flp-fos-cache = if(fastly_info.state ~ "^HIT" && fastly_info.state !~ "(SYNTH|PASS)", "HIT", "MISS");
+    set var.shield_fos_cache = resp.http.x-fla-fos-cache;
+    set resp.http.x-fla-fos-cache = if(fastly_info.state ~ "^HIT" && fastly_info.state !~ "(SYNTH|PASS)", "HIT", "MISS");
     if (var.shield_fos_cache == "HIT") {
-      set resp.http.x-flp-fos-cache = "HIT";
+      set resp.http.x-fla-fos-cache = "HIT";
     }
     unset resp.http.x-amz-id-2;
     unset resp.http.x-amz-request-id;
     unset resp.http.server;
-    if (req.http.x-flp-api-file == "1") {
+    if (req.http.x-fla-api-file == "1") {
       if (req.method == "HEAD" && req.http.Range == "bytes=0-" && resp.status == 200) {
         declare local var.len INTEGER;
         declare local var.last INTEGER;
@@ -657,12 +657,12 @@ sub vcl_deliver {
       set resp.http.Content-Type = if(req.url.path ~ "\.bf$", "application/octet-stream", "application/vnd.apache.parquet");
       set resp.http.Cache-Control = "private, max-age=31536000, immutable";
       set resp.http.Vary = "Cookie";
-      set resp.http.x-flp-cdn-cache = resp.http.x-flp-fos-cache;
+      set resp.http.x-fla-cdn-cache = resp.http.x-fla-fos-cache;
       set resp.http.Strict-Transport-Security = "max-age=31536000; includeSubDomains";
       set resp.http.X-Content-Type-Options = "nosniff";
       set resp.http.Referrer-Policy = "same-origin";
     } else if (fastly.ff.visits_this_service == 0 && (resp.status == 200 || resp.status == 206)) {
-      if (resp.http.x-flp-fos-cache == "HIT") {
+      if (resp.http.x-fla-fos-cache == "HIT") {
         set resp.http.Cache-Control = "public, max-age=86400";
       } else {
         set resp.http.Cache-Control = "no-cache";
@@ -683,8 +683,8 @@ sub vcl_deliver {
   if (fastly.ff.visits_this_service == 0) {
     declare local var.edge_timing STRING;
     set var.edge_timing = "edge;desc=" + fastly_info.state + ";dur=" + time.elapsed.msec;
-    if (req.http.x-flp-fos-service && resp.http.x-flp-fos-cache) {
-      set var.edge_timing = "cdn-cache;desc=" + resp.http.x-flp-fos-cache + ", " + var.edge_timing;
+    if (req.http.x-fla-fos-service && resp.http.x-fla-fos-cache) {
+      set var.edge_timing = "cdn-cache;desc=" + resp.http.x-fla-fos-cache + ", " + var.edge_timing;
     }
     if (resp.http.Server-Timing && obj.hits == 0 && fastly_info.state !~ "^HIT"
         && std.atoi(resp.http.Age) == 0) {
@@ -698,8 +698,8 @@ sub vcl_deliver {
 
 sub vcl_error {
   if (obj.status == 801) {
-    unset req.http.x-flp-fos-service;
-    unset req.http.x-flp-api-file;
+    unset req.http.x-fla-fos-service;
+    unset req.http.x-fla-api-file;
     if (!req.http.Host || req.http.Host !~ "^[A-Za-z0-9.-]+(:[0-9]{1,5})?$" || req.url !~ "^/") {
       set obj.status = 400;
       set obj.response = "Bad Request";
@@ -713,7 +713,7 @@ sub vcl_error {
     return(deliver);
   }
   if (
-    req.http.x-flp-fos-service &&
+    req.http.x-fla-fos-service &&
     (req.method == "GET" || req.method == "HEAD") &&
     req.restarts < 1 &&
     (obj.status == 628 || (obj.status >= 500 && obj.status < 600))
@@ -721,7 +721,7 @@ sub vcl_error {
     return(restart);
   }
   if (
-    !req.http.x-flp-fos-service &&
+    !req.http.x-fla-fos-service &&
     (req.method == "GET" || req.method == "HEAD") &&
     req.restarts < 1 &&
     req.url.path ~ "^/api/(files|log-extents|sync-status|header-badge|services|log-fields/catalog|rum/versions)$" &&
@@ -740,7 +740,7 @@ sub vcl_error {
     if (obj.status == 624) {
       set obj.status = 403;
       set obj.response = "Forbidden";
-      set obj.http.x-flp-auth-fail = "1";
+      set obj.http.x-fla-auth-fail = "1";
       synthetic {"{"error":"forbidden","detail":"Insufficient role." }"};
     } else if (obj.status == 625) {
       set obj.status = 400;
@@ -761,9 +761,9 @@ sub vcl_error {
     } else {
       set obj.status = 403;
       set obj.response = "Forbidden";
-      set obj.http.x-flp-auth-fail = "1";
-      set obj.http.Set-Cookie = "flp_cdn=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
-      add obj.http.Set-Cookie = "__Host-flp_cdn=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
+      set obj.http.x-fla-auth-fail = "1";
+      set obj.http.Set-Cookie = "fla_cdn=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
+      add obj.http.Set-Cookie = "__Host-fla_cdn=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax";
       synthetic {"{"error":"forbidden","detail":"Invalid CDN credential." }"};
     }
     return(deliver);
@@ -776,7 +776,7 @@ sub vcl_error {
       set obj.status = 403;
       set obj.response = "Forbidden";
     }
-    set obj.http.x-flp-auth-fail = "1";
+    set obj.http.x-fla-auth-fail = "1";
     set obj.http.Cache-Control = "private, no-store";
     synthetic {"Storage request denied"};
     return(deliver);
@@ -811,8 +811,8 @@ sub vcl_log {
 // Regional FOS backends (e.g. F_fos_us_east / us-east-1, eu-central-1) sign S3 requests
 // at the shield hop; Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy:
 // require-corp are preserved on cross-origin isolated responses.
-sub flp_fos_sign {
-  if (req.http.x-flp-fos-service &&!req.backend.is_shield) {
+sub fla_fos_sign {
+  if (req.http.x-fla-fos-service &&!req.backend.is_shield) {
     declare local var.fosAccessKey STRING;
     declare local var.fosSecretKey STRING;
     declare local var.fosRegion STRING;
@@ -826,11 +826,11 @@ sub flp_fos_sign {
     declare local var.signature STRING;
     declare local var.scope STRING;
 
-    set var.fosAccessKey = table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".ak", "");
-    set var.fosSecretKey = table.lookup(flp_fos_credentials, req.http.x-flp-fos-service ".sk", "");
-    set var.fosRegion = req.http.x-flp-fos-region;
+    set var.fosAccessKey = table.lookup(fla_fos_credentials, req.http.x-fla-fos-service ".ak", "");
+    set var.fosSecretKey = table.lookup(fla_fos_credentials, req.http.x-fla-fos-service ".sk", "");
+    set var.fosRegion = req.http.x-fla-fos-region;
     set bereq.http.host = var.fosRegion ".object.fastlystorage.app";
-    set bereq.url = "/" req.http.x-flp-fos-bucket regsub(bereq.url, "^/fos/[A-Za-z0-9]{22}", "");
+    set bereq.url = "/" req.http.x-fla-fos-bucket regsub(bereq.url, "^/fos/[A-Za-z0-9]{22}", "");
     set bereq.http.x-amz-content-sha256 = digest.hash_sha256("");
     set bereq.http.x-amz-date = strftime({"%Y%m%dT%H%M00Z"}, now);
     set var.canonicalQuery = querystring.sort(bereq.url.qs);
@@ -854,11 +854,11 @@ sub flp_fos_sign {
     unset bereq.http.Fastly-Client-IP;
     unset bereq.http.Cookie;
     unset bereq.http.x-fastly-key;
-    unset bereq.http.x-flp-front-key;
-    unset bereq.http.x-flp-front-rl;
-    unset bereq.http.x-flp-api-file;
-    unset bereq.http.x-flp-fos-service;
-    unset bereq.http.x-flp-fos-bucket;
-    unset bereq.http.x-flp-fos-region;
+    unset bereq.http.x-fla-front-key;
+    unset bereq.http.x-fla-front-rl;
+    unset bereq.http.x-fla-api-file;
+    unset bereq.http.x-fla-fos-service;
+    unset bereq.http.x-fla-fos-bucket;
+    unset bereq.http.x-fla-fos-region;
   }
 }

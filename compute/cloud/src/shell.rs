@@ -401,7 +401,7 @@ pub trait Runtime: SetupStores {
         false
     }
     /// Starts the next clock turn now, for a turn that stopped with work left: `GET path` on the
-    /// front with the CDN key and `x-flp-continue: depth`, which the front passes past its cache.
+    /// front with the CDN key and `x-fla-continue: depth`, which the front passes past its cache.
     /// Runtimes without a front do nothing.
     fn continue_clock(&self, _path: &str, _depth: u32) -> Result<(), String> {
         Ok(())
@@ -462,14 +462,14 @@ struct Trace {
 /// POP visits across edge+shield, staying within Fastly's loop-detection limit).
 pub const MAX_CLOCK_CONTINUATIONS: u32 = 3;
 
-/// The depth the continuation of a clock request carries (its `x-flp-continue` plus one), or
+/// The depth the continuation of a clock request carries (its `x-fla-continue` plus one), or
 /// `None` once the chain reaches [`MAX_CLOCK_CONTINUATIONS`].
-/// Defense-in-depth: only honor `x-flp-continue` when the front VCL authenticated the request and
-/// stamped `x-flp-tick-pass: 1`, so a spoofed header can never suppress clock self-continuation.
+/// Defense-in-depth: only honor `x-fla-continue` when the front VCL authenticated the request and
+/// stamped `x-fla-tick-pass: 1`, so a spoofed header can never suppress clock self-continuation.
 fn next_continuation(request: &Request) -> Option<u32> {
-    let depth = if request.header("x-flp-tick-pass") == Some("1") {
+    let depth = if request.header("x-fla-tick-pass") == Some("1") {
         request
-            .header("x-flp-continue")
+            .header("x-fla-continue")
             .and_then(|value| value.trim().parse::<u32>().ok())
             .unwrap_or(0)
     } else {
@@ -526,7 +526,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             Ok(Some(key)) if !key.is_empty() => key,
             _ => return false,
         };
-        let supplied = request.header("x-flp-front-key").unwrap_or("");
+        let supplied = request.header("x-fla-front-key").unwrap_or("");
         compute_common::crypto::constant_time_secret_eq(supplied, &front_key)
     }
 
@@ -535,7 +535,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         Response::new(200, r#"{"ok":true}"#)
             .header("content-type", "application/json")
             .header("cache-control", format!("public, max-age={ttl}"))
-            .header("x-flp-tick-ttl", ttl.to_string())
+            .header("x-fla-tick-ttl", ttl.to_string())
     }
 
     /// After a clock turn: when it left work (the record still wants a run and no lease is held),
@@ -576,7 +576,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             Err(failure) => auth_error(failure, &request.path),
         };
         if matches!(response.status, 401 | 403) {
-            if request.cookie("flp_cdn").is_some() {
+            if request.cookie("fla_cdn").is_some() {
                 response = response.cookie(auth::clear_cdn_cookie());
             }
             if request.cookie(auth::HOST_CDN_COOKIE_NAME).is_some() {
@@ -616,21 +616,21 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let harness = trace
             .actor
             .as_ref()
-            .and_then(|_| api::sanitize_harness_label(request.header("x-flp-harness")));
+            .and_then(|_| api::sanitize_harness_label(request.header("x-fla-harness")));
         if let Some(label) = harness.as_deref() {
             if let Some(usage) = self.runtime.usage_agg() {
                 usage.mark_harness(label);
             }
         }
         if trace.actor.is_some() {
-            response = response.header("x-flp-vcpu-ms", vcpu_ms.to_string());
+            response = response.header("x-fla-vcpu-ms", vcpu_ms.to_string());
         }
         let wants_debug_response = trace.actor.is_some()
             && trace.debug_calls_allowed
             && request.header("x-debug-responses") == Some("1");
         if wants_debug_response {
             if let Some(trace_id) = trace_id_from_parent(request.header("traceparent")) {
-                response = response.header("x-flp-trace-id", trace_id);
+                response = response.header("x-fla-trace-id", trace_id);
             }
         }
         let normalized = api::normalize_path(path);
@@ -639,7 +639,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 &request.method,
                 &normalized,
                 response.status,
-                request.header("x-flp-fold-telemetry"),
+                request.header("x-fla-fold-telemetry"),
             );
         self.runtime.release_unread();
         let runtime_rows = self.runtime.usage_agg().is_some_and(|u| !u.is_empty())
@@ -686,7 +686,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             drain_runtime_rows_with_page_load_id(self.runtime, &buffer, page_load_id.as_deref());
         if wants_debug_response && !debug_calls.is_empty() {
             if let Ok(encoded) = serde_json::to_string(&debug_calls) {
-                response = response.header("x-flp-debug-calls", encoded);
+                response = response.header("x-fla-debug-calls", encoded);
             }
         }
         let outcome = flush_request_buffer(self.runtime, &buffer);
@@ -708,7 +708,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         }
         let page_load_id = request.header("x-page-load-id");
         // Folded file reads are request accounting, so they are kept even with query telemetry off.
-        let harness = api::sanitize_harness_label(request.header("x-flp-harness"));
+        let harness = api::sanitize_harness_label(request.header("x-fla-harness"));
         let mut rows: Vec<Value> =
             api::folded_file_row(&request.body, page_load_id, harness.as_deref())
                 .into_iter()
@@ -723,7 +723,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         if rows.is_empty() || !crate::telemetry::effective_dev_telemetry(self.runtime) {
             return Response::new(204, Vec::new()).private();
         }
-        let session = request.cookie("flp_session").unwrap_or_default();
+        let session = request.cookie("fla_session").unwrap_or_default();
         let session_key = &compute_common::crypto::sha256_hex(session.as_bytes())[..16];
         let mut trace = self.trace.borrow_mut();
         if api::beacon_allowed(self.runtime, session_key, self.runtime.now()) {
@@ -769,7 +769,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             ));
         }
         if request.method == "GET" && path == "/version" {
-            return Ok(json_response(json!({"build_sha": env!("FLP_BUILD_SHA")})));
+            return Ok(json_response(json!({"build_sha": env!("FLA_BUILD_SHA")})));
         }
         if request.method == "GET" && path == "/_tick" {
             if request.path.split('?').next() != Some("/_tick") {
@@ -842,8 +842,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             return Err(AuthError::InvalidInput);
         }
         let now = self.runtime.now();
-        let front_rl = request.header("x-flp-front-rl") == Some("1");
-        let setup_grant = request.cookie("flp_setup");
+        let front_rl = request.header("x-fla-front-rl") == Some("1");
+        let setup_grant = request.cookie("fla_setup");
         let setup_grant = setup_grant.as_deref();
         if request.method != "GET" && request.method != "HEAD" {
             if request.header("origin") != Some(config.origin.as_str()) {
@@ -883,7 +883,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             now,
                         )?;
                     }
-                    let mut resp = auth_error(failure, path).header("x-flp-auth-fail", "1");
+                    let mut resp = auth_error(failure, path).header("x-fla-auth-fail", "1");
                     if clear_setup {
                         resp = resp.cookie(auth::clear_setup_cookie());
                     }
@@ -892,13 +892,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 other => other,
             };
         }
-        let had_session_cookie = request.cookie("flp_session").is_some();
+        let had_session_cookie = request.cookie("fla_session").is_some();
         let checks_route =
             path == "/api/admin/system-checks" && matches!(request.method.as_str(), "GET" | "POST");
         let had_checks_setup_cookie = checks_route && setup_grant.is_some();
         let result: Result<Response, AuthError> = (|| {
             let authenticated = request
-                .cookie("flp_session")
+                .cookie("fla_session")
                 .and_then(|cookie| match auth.authenticate_full(&cookie, now) {
                     Ok(triple) => Some(Ok(triple)),
                     Err(AuthError::Unauthorized) => None,
@@ -1354,7 +1354,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     auth.record_failure(ip, endpoint, "authentication_failure", now)?;
                 }
                 let mut response = auth_error(AuthError::Unauthorized, &request.path)
-                    .header("x-flp-auth-fail", "1");
+                    .header("x-fla-auth-fail", "1");
                 if had_session_cookie {
                     response = clear_session_and_cdn_cookies(response);
                 }
@@ -1375,14 +1375,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         auth_epoch: u64,
         now: u64,
     ) -> Vec<String> {
-        let Some(session) = request.cookie("flp_session") else {
+        let Some(session) = request.cookie("fla_session") else {
             return Vec::new();
         };
         if role == Role::AnalystNoPii {
             let has_cdn = request
                 .cookie(auth::HOST_CDN_COOKIE_NAME)
                 .is_some_and(|v| !v.is_empty())
-                || request.cookie("flp_cdn").is_some_and(|v| !v.is_empty());
+                || request.cookie("fla_cdn").is_some_and(|v| !v.is_empty());
             return if has_cdn {
                 vec![auth::clear_cdn_cookie(), auth::clear_host_cdn_cookie()]
             } else {
@@ -1402,7 +1402,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let existing = request
             .cookie(auth::HOST_CDN_COOKIE_NAME)
             .filter(|v| !v.is_empty())
-            .or_else(|| request.cookie("flp_cdn").filter(|v| !v.is_empty()));
+            .or_else(|| request.cookie("fla_cdn").filter(|v| !v.is_empty()));
         if let Some(existing) = existing {
             if auth::cdn_cookie_valid(
                 &existing,
@@ -1432,8 +1432,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             now,
             &cdn_key,
         ) {
-            Some((flp_cdn, host_flp_cdn)) if is_https => vec![flp_cdn, host_flp_cdn],
-            Some((flp_cdn, _)) => vec![flp_cdn],
+            Some((fla_cdn, host_fla_cdn)) if is_https => vec![fla_cdn, host_fla_cdn],
+            Some((fla_cdn, _)) => vec![fla_cdn],
             None => Vec::new(),
         }
     }
@@ -1671,7 +1671,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "active_log_field_ids": [],
                 "log_fields_catalog": null,
                 "views": [],
-                "build_sha": env!("FLP_BUILD_SHA"),
+                "build_sha": env!("FLA_BUILD_SHA"),
                 "ngwaf_configured": false,
                 "fastly_bots_available": true,
                 "settings": {
@@ -1698,7 +1698,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 }
             }))
         };
-        let (user, settings, stale_session) = match request.cookie("flp_session") {
+        let (user, settings, stale_session) = match request.cookie("fla_session") {
             Some(cookie) => match auth.authenticate_with_settings(&cookie, now) {
                 Ok((user, settings)) => (Some(user), Some(settings), false),
                 Err(AuthError::Unauthorized) => (None, None, true),
@@ -1822,7 +1822,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             "log_fields_catalog": catalog,
             "views": views,
             "header_badge": header_badge,
-            "build_sha": env!("FLP_BUILD_SHA"),
+            "build_sha": env!("FLA_BUILD_SHA"),
             "ngwaf_configured": ngwaf_configured,
             "fastly_bots_available": true,
             "settings": {
@@ -1886,7 +1886,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
             ("GET", "/api/auth/session") => {
                 let mut stale_session = false;
-                let (user, debug) = match request.cookie("flp_session") {
+                let (user, debug) = match request.cookie("fla_session") {
                     Some(cookie) => match auth.authenticate_with_settings(&cookie, now) {
                         Ok((user, settings)) => {
                             let debug_queries = auth::settings::allows_debug_role(
@@ -1954,7 +1954,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     auth.finish_login(&body.challenge_id, &body.credential, ip, now)?
                 };
                 let mut resp = signed_in_response(signed);
-                if path == "/api/auth/register/verify" && request.cookie("flp_setup").is_some() {
+                if path == "/api/auth/register/verify" && request.cookie("fla_setup").is_some() {
                     resp = resp.cookie(auth::clear_setup_cookie());
                 }
                 Ok(resp)
@@ -1969,7 +1969,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
             ("POST", "/api/auth/logout") => {
                 let _: Empty = parse(request)?;
-                if let Some(cookie) = request.cookie("flp_session") {
+                if let Some(cookie) = request.cookie("fla_session") {
                     if auth.logout(&cookie, ip, now)? {
                         self.sync_front_auth_epoch(auth);
                     }
@@ -2313,7 +2313,7 @@ pub fn fetch_upstream<R: Runtime>(runtime: &R, upstream: &crate::http::Upstream)
     response = response
         .header("accept-ranges", "bytes")
         .header("content-length", length)
-        .header("x-flp-cdn-cache", "MISS");
+        .header("x-fla-cdn-cache", "MISS");
     if upstream.head_only {
         response.body.clear();
     }
@@ -2713,8 +2713,8 @@ mod tests {
             headers: continue_header
                 .map(|v| {
                     BTreeMap::from([
-                        ("x-flp-tick-pass".into(), "1".into()),
-                        ("x-flp-continue".into(), v.into()),
+                        ("x-fla-tick-pass".into(), "1".into()),
+                        ("x-fla-continue".into(), v.into()),
                     ])
                 })
                 .unwrap_or_default(),
@@ -2726,11 +2726,11 @@ mod tests {
             Some(MAX_CLOCK_CONTINUATIONS)
         );
         assert_eq!(next_continuation(&tick(Some("3"))), None);
-        // Spoofed x-flp-continue without front-verified x-flp-tick-pass: 1 is ignored.
+        // Spoofed x-fla-continue without front-verified x-fla-tick-pass: 1 is ignored.
         let spoofed = Request {
             method: "GET".into(),
             path: "/_tick".into(),
-            headers: BTreeMap::from([("x-flp-continue".into(), "3".into())]),
+            headers: BTreeMap::from([("x-fla-continue".into(), "3".into())]),
             body: vec![],
         };
         assert_eq!(next_continuation(&spoofed), Some(1));
@@ -3056,8 +3056,8 @@ mod tests {
             method: "GET".into(),
             path: "/_tick".into(),
             headers: BTreeMap::from([
-                ("x-flp-tick-pass".into(), "1".into()),
-                ("x-flp-continue".into(), "2".into()),
+                ("x-fla-tick-pass".into(), "1".into()),
+                ("x-fla-continue".into(), "2".into()),
             ]),
             body: vec![],
         };
@@ -3256,7 +3256,7 @@ mod tests {
         Platform {
             config: BTreeMap::from([
                 ("public_base_url".into(), "https://example.invalid".into()),
-                ("flp_service_id".into(), "fixtureOwner".into()),
+                ("fla_service_id".into(), "fixtureOwner".into()),
             ]),
             secrets: BTreeMap::from([
                 ("front_key".into(), "front-test-key-never-real".into()),
@@ -3298,7 +3298,7 @@ mod tests {
                     "updated_at":2,
                     "config_version":1,
                     "logging_enabled":true,
-                    "logging_endpoint_name":"FLP Cloud Logs",
+                    "logging_endpoint_name":"FLA Cloud Logs",
                     "log_period":60,
                     "sample_rate":100,
                     "edge_only":false,
@@ -3360,9 +3360,9 @@ mod tests {
 
     fn bootstrap_request(path: &str, cookie: Option<&str>) -> Request {
         let mut headers = BTreeMap::from([
-            ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+            ("x-fla-front-key".into(), "front-test-key-never-real".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
         ]);
         if let Some(cookie) = cookie {
             headers.insert("cookie".into(), cookie.into());
@@ -3425,7 +3425,7 @@ mod tests {
         let state = MemoryStore::default();
         let shell = Shell::new(&platform, &state, &[]);
 
-        for cookie in [None, Some("flp_session=expired; flp_cdn=stale")] {
+        for cookie in [None, Some("fla_session=expired; fla_cdn=stale")] {
             let response = shell.handle(&bootstrap_request("/api/bootstrap", cookie));
             assert_eq!(response.status, 200);
             let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -3464,7 +3464,7 @@ mod tests {
         let shell = Shell::new(&platform, &state, &[]);
         let response = shell.handle(&bootstrap_request(
             "/api/bootstrap",
-            Some(&format!("flp_session={cookie}")),
+            Some(&format!("fla_session={cookie}")),
         ));
         assert_eq!(response.status, 200);
         let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -3517,7 +3517,7 @@ mod tests {
             let shell = Shell::new(&platform, &state, &[]);
             let response = shell.handle(&bootstrap_request(
                 "/api/bootstrap",
-                Some(&format!("flp_session={cookie}")),
+                Some(&format!("fla_session={cookie}")),
             ));
             assert_eq!(response.status, 200);
             let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -3560,7 +3560,7 @@ mod tests {
                 "/api/files",
                 "?dataset=request&start=2026-11-01T00:00:00Z&end=2026-11-01T01:00:00Z"
             ),
-            Some(&format!("flp_session={cookie}")),
+            Some(&format!("fla_session={cookie}")),
         ));
         let timing = files.headers.get("server-timing").expect("server-timing");
         assert!(timing.starts_with("app;dur="), "{timing}");
@@ -3583,7 +3583,7 @@ mod tests {
 
         for selected in ["fixtureService", "unknownService"] {
             let mut request =
-                bootstrap_request("/api/bootstrap", Some(&format!("flp_session={cookie}")));
+                bootstrap_request("/api/bootstrap", Some(&format!("fla_session={cookie}")));
             request
                 .headers
                 .insert("x-service-id".into(), selected.into());
@@ -3655,7 +3655,7 @@ mod tests {
             method: "GET".into(),
             path: "/api/auth/session".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
             ]),
             ..Default::default()
@@ -3699,11 +3699,11 @@ mod tests {
                 method: "POST".into(),
                 path: "/api/setup/accept".into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
                     ("origin".into(), "https://example.invalid".into()),
                     ("content-type".into(), "application/json".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                 ]),
                 body: serde_json::to_vec(&json!({"code":code})).unwrap(),
             };
@@ -3718,7 +3718,7 @@ mod tests {
             assert!(body["detail"].as_str().unwrap().contains("minute"));
             if failures == 0 && expires_at > 100 {
                 assert_eq!(
-                    response.headers.get("x-flp-auth-fail").map(String::as_str),
+                    response.headers.get("x-fla-auth-fail").map(String::as_str),
                     Some("1")
                 );
                 request.body = serde_json::to_vec(&json!({"code":"setup-test"})).unwrap();
@@ -3758,11 +3758,11 @@ mod tests {
             method: "POST".into(),
             path: "/api/setup/accept".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("x-flp-front-rl".into(), "1".into()),
+                ("x-fla-front-rl".into(), "1".into()),
             ]),
             body: serde_json::to_vec(&json!({"code":"setup-test"})).unwrap(),
         };
@@ -3835,7 +3835,7 @@ mod tests {
         };
         request
             .headers
-            .insert("x-flp-front-key".into(), "front-test-key-never-real".into());
+            .insert("x-fla-front-key".into(), "front-test-key-never-real".into());
         request
             .headers
             .insert("fastly-client-ip".into(), "192.0.2.1".into());
@@ -3925,15 +3925,15 @@ mod tests {
                         method: method.into(),
                         path: path.into(),
                         headers: BTreeMap::from([
-                            ("x-flp-front-key".into(), "front-test-key-never-real".into()),
-                            ("cookie".into(), "flp_session=invalid-session".into()),
+                            ("x-fla-front-key".into(), "front-test-key-never-real".into()),
+                            ("cookie".into(), "fla_session=invalid-session".into()),
                         ]),
                         ..Default::default()
                     };
                     let response = shell.handle(&request);
                     assert_eq!(response.status, 200, "{complete} {method} {path}");
                     assert!(!response.headers.contains_key("set-cookie"));
-                    request.headers.remove("x-flp-front-key");
+                    request.headers.remove("x-fla-front-key");
                     assert_eq!(shell.handle(&request).status, 403, "{method} {path}");
                 }
             }
@@ -3941,7 +3941,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/usage/private".into(),
                 headers: BTreeMap::from([(
-                    "x-flp-front-key".into(),
+                    "x-fla-front-key".into(),
                     "front-test-key-never-real".into(),
                 )]),
                 ..Default::default()
@@ -3992,7 +3992,7 @@ mod tests {
                 method: "GET".into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ]),
                 ..Default::default()
@@ -4015,9 +4015,9 @@ mod tests {
                 method: "GET".into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                 ]),
                 ..Default::default()
             };
@@ -4057,9 +4057,9 @@ mod tests {
                 method: "GET".into(),
                 path: path.into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                 ]),
                 ..Default::default()
             };
@@ -4085,7 +4085,7 @@ mod tests {
         };
         request
             .headers
-            .insert("x-flp-front-key".into(), "front-test-key-never-real".into());
+            .insert("x-fla-front-key".into(), "front-test-key-never-real".into());
         request
             .headers
             .insert("fastly-client-ip".into(), "192.0.2.1".into());
@@ -4166,9 +4166,9 @@ mod tests {
                         method: method.into(),
                         path: path.into(),
                         headers: BTreeMap::from([
-                            ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                            ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                             ("fastly-client-ip".into(), "192.0.2.1".into()),
-                            ("cookie".into(), "flp_session=expired-or-invalid".into()),
+                            ("cookie".into(), "fla_session=expired-or-invalid".into()),
                         ]),
                         ..Default::default()
                     };
@@ -4229,11 +4229,11 @@ mod tests {
             method: "POST".into(),
             path: "/api/auth/login/options".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("x-flp-front-rl".into(), "0".into()),
+                ("x-fla-front-rl".into(), "0".into()),
             ]),
             body: b"{}".to_vec(),
         };
@@ -4248,7 +4248,7 @@ mod tests {
         let mut platform = platform(true);
         platform
             .config
-            .insert("flp_service_id".into(), "svc-coordinator".into());
+            .insert("fla_service_id".into(), "svc-coordinator".into());
         platform
             .config
             .insert("worker_service_id".into(), "svc-worker".into());
@@ -4257,7 +4257,7 @@ mod tests {
             method: "GET".into(),
             path: "/_tick".into(),
             headers: BTreeMap::from([(
-                "x-flp-front-key".into(),
+                "x-fla-front-key".into(),
                 "front-test-key-never-real".into(),
             )]),
             ..Default::default()
@@ -4286,7 +4286,7 @@ mod tests {
             let request = Request {
                 method: method.into(),
                 path: path.into(),
-                headers: BTreeMap::from([("x-flp-front-key".into(), key.into())]),
+                headers: BTreeMap::from([("x-fla-front-key".into(), key.into())]),
                 ..Default::default()
             };
             assert!(coord_shell.clock_ack(&request).is_none(), "{method} {path}");
@@ -4330,7 +4330,7 @@ mod tests {
         let shell = Shell::new(&platform, &state, &assets);
         let request = |accept: Option<&str>| {
             let mut headers = BTreeMap::from([(
-                "x-flp-front-key".to_owned(),
+                "x-fla-front-key".to_owned(),
                 "front-test-key-never-real".to_owned(),
             )]);
             if let Some(accept) = accept {
@@ -4410,37 +4410,37 @@ mod tests {
             method: "GET".into(),
             path: "/api/files".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "0".into()),
+                ("x-fla-front-rl".into(), "0".into()),
             ]),
             ..Default::default()
         });
         assert_eq!(cookieless.status, 401);
-        assert!(!cookieless.headers.contains_key("x-flp-auth-fail"));
+        assert!(!cookieless.headers.contains_key("x-fla-auth-fail"));
         assert!(cookieless.cookies().is_empty());
 
         let stale_session = shell.handle(&Request {
             method: "GET".into(),
             path: "/api/auth/session".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 (
                     "cookie".into(),
-                    "flp_session=expired; flp_cdn=stale; __Host-flp_cdn=stale".into(),
+                    "fla_session=expired; fla_cdn=stale; __Host-fla_cdn=stale".into(),
                 ),
             ]),
             ..Default::default()
         });
         assert_eq!(stale_session.status, 200);
-        assert!(!stale_session.headers.contains_key("x-flp-auth-fail"));
+        assert!(!stale_session.headers.contains_key("x-fla-auth-fail"));
         let session_body: Value = serde_json::from_slice(&stale_session.body).unwrap();
         assert_eq!(session_body["user"], Value::Null);
         assert_eq!(stale_session.cookies().len(), 3);
-        assert!(stale_session.cookies()[0].starts_with("flp_session=;"));
-        assert!(stale_session.cookies()[1].starts_with("flp_cdn=;"));
-        assert!(stale_session.cookies()[2].starts_with("__Host-flp_cdn=;"));
+        assert!(stale_session.cookies()[0].starts_with("fla_session=;"));
+        assert!(stale_session.cookies()[1].starts_with("fla_cdn=;"));
+        assert!(stale_session.cookies()[2].starts_with("__Host-fla_cdn=;"));
 
         for i in 0..10 {
             let ip = if i < 5 {
@@ -4452,16 +4452,16 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/files".into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), ip.into()),
-                    ("x-flp-front-rl".into(), "0".into()),
-                    ("cookie".into(), "flp_session=forged".into()),
+                    ("x-fla-front-rl".into(), "0".into()),
+                    ("cookie".into(), "fla_session=forged".into()),
                 ]),
                 ..Default::default()
             });
             assert_eq!(forged.status, 401, "attempt {i}");
             assert_eq!(
-                forged.headers.get("x-flp-auth-fail").map(String::as_str),
+                forged.headers.get("x-fla-auth-fail").map(String::as_str),
                 Some("1")
             );
             assert_eq!(forged.cookies().len(), 3);
@@ -4471,10 +4471,10 @@ mod tests {
             method: "GET".into(),
             path: "/api/files".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "2001:db8:abcd:1234::99".into()),
-                ("x-flp-front-rl".into(), "0".into()),
-                ("cookie".into(), "flp_session=forged".into()),
+                ("x-fla-front-rl".into(), "0".into()),
+                ("cookie".into(), "fla_session=forged".into()),
             ]),
             ..Default::default()
         });
@@ -4485,9 +4485,9 @@ mod tests {
             method: "GET".into(),
             path: "/sign-in".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "2001:db8:abcd:1234::99".into()),
-                ("x-flp-front-rl".into(), "0".into()),
+                ("x-fla-front-rl".into(), "0".into()),
             ]),
             ..Default::default()
         });
@@ -4497,10 +4497,10 @@ mod tests {
             method: "GET".into(),
             path: "/api/files".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "2001:db8:abcd:1235::1".into()),
-                ("x-flp-front-rl".into(), "0".into()),
-                ("cookie".into(), "flp_session=forged".into()),
+                ("x-fla-front-rl".into(), "0".into()),
+                ("cookie".into(), "fla_session=forged".into()),
             ]),
             ..Default::default()
         });
@@ -4522,11 +4522,11 @@ mod tests {
             method: "POST".into(),
             path: "/api/setup/accept".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("x-flp-front-rl".into(), "1".into()),
+                ("x-fla-front-rl".into(), "1".into()),
             ]),
             body: serde_json::to_vec(&json!({"code": "setup-test"})).unwrap(),
         });
@@ -4537,40 +4537,40 @@ mod tests {
             method: "GET".into(),
             path: "/api/files".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "1".into()),
+                ("x-fla-front-rl".into(), "1".into()),
                 ("cookie".into(), setup_cookie_kv),
             ]),
             ..Default::default()
         });
         assert_eq!(unrelated_401.status, 401);
-        assert!(!unrelated_401.headers.contains_key("x-flp-auth-fail"));
+        assert!(!unrelated_401.headers.contains_key("x-fla-auth-fail"));
         assert!(unrelated_401.cookies().is_empty());
 
         let stale_get_setup = shell.handle(&Request {
             method: "GET".into(),
             path: "/api/setup".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "1".into()),
-                ("cookie".into(), "flp_setup=forged".into()),
+                ("x-fla-front-rl".into(), "1".into()),
+                ("cookie".into(), "fla_setup=forged".into()),
             ]),
             ..Default::default()
         });
         assert_eq!(stale_get_setup.status, 200);
-        assert!(!stale_get_setup.headers.contains_key("x-flp-auth-fail"));
-        assert!(stale_get_setup.cookies()[0].starts_with("flp_setup=;"));
+        assert!(!stale_get_setup.headers.contains_key("x-fla-auth-fail"));
+        assert!(stale_get_setup.cookies()[0].starts_with("fla_setup=;"));
 
         let forged_checks = shell.handle(&Request {
             method: "GET".into(),
             path: "/api/admin/system-checks".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "1".into()),
-                ("cookie".into(), "flp_setup=forged".into()),
+                ("x-fla-front-rl".into(), "1".into()),
+                ("cookie".into(), "fla_setup=forged".into()),
             ]),
             ..Default::default()
         });
@@ -4578,22 +4578,22 @@ mod tests {
         assert_eq!(
             forged_checks
                 .headers
-                .get("x-flp-auth-fail")
+                .get("x-fla-auth-fail")
                 .map(String::as_str),
             Some("1")
         );
-        assert!(forged_checks.cookies()[0].starts_with("flp_setup=;"));
+        assert!(forged_checks.cookies()[0].starts_with("fla_setup=;"));
 
         let forged_register = shell.handle(&Request {
             method: "POST".into(),
             path: "/api/auth/register/options".into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("x-flp-front-rl".into(), "1".into()),
-                ("cookie".into(), "flp_setup=forged".into()),
+                ("x-fla-front-rl".into(), "1".into()),
+                ("cookie".into(), "fla_setup=forged".into()),
             ]),
             body: serde_json::to_vec(&json!({"display_name": "Admin"})).unwrap(),
         });
@@ -4601,11 +4601,11 @@ mod tests {
         assert_eq!(
             forged_register
                 .headers
-                .get("x-flp-auth-fail")
+                .get("x-fla-auth-fail")
                 .map(String::as_str),
             Some("1")
         );
-        assert!(forged_register.cookies()[0].starts_with("flp_setup=;"));
+        assert!(forged_register.cookies()[0].starts_with("fla_setup=;"));
     }
 
     #[test]
@@ -4778,11 +4778,11 @@ mod tests {
             method: "POST".into(),
             path: revoke_path("analyst1"),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("cookie".into(), format!("flp_session={session_tok}")),
+                ("cookie".into(), format!("fla_session={session_tok}")),
             ]),
             body: b"{}".to_vec(),
         });
@@ -4800,11 +4800,11 @@ mod tests {
             method: "POST".into(),
             path: revoke_path("analyst2"),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
                 ("origin".into(), "https://example.invalid".into()),
                 ("content-type".into(), "application/json".into()),
-                ("cookie".into(), format!("flp_session={session_tok}")),
+                ("cookie".into(), format!("fla_session={session_tok}")),
             ]),
             body: b"{}".to_vec(),
         });
@@ -4938,13 +4938,13 @@ mod tests {
             path: "/api/auth/logout".into(),
             headers: {
                 let mut h = BTreeMap::from([
-                    ("x-flp-front-key".into(), "front-test-key-never-real".into()),
+                    ("x-fla-front-key".into(), "front-test-key-never-real".into()),
                     ("fastly-client-ip".into(), "192.0.2.1".into()),
                     ("origin".into(), "https://example.invalid".into()),
                     ("content-type".into(), "application/json".into()),
                 ]);
                 if let Some(c) = cookie {
-                    h.insert("cookie".into(), format!("flp_session={c}"));
+                    h.insert("cookie".into(), format!("fla_session={c}"));
                 }
                 h
             },
@@ -4978,7 +4978,7 @@ mod tests {
     }
 
     #[test]
-    fn analyst_no_pii_does_not_receive_flp_cdn_and_clears_stale_cdn() {
+    fn analyst_no_pii_does_not_receive_fla_cdn_and_clears_stale_cdn() {
         let mut platform = platform(true);
         platform.secrets.insert("cdn_key".into(), "c".repeat(48));
         seed_bootstrap_service(&platform);
@@ -4996,40 +4996,40 @@ mod tests {
         let analyst_shell = Shell::new(&platform, &analyst_state, &[]);
         let res_analyst = analyst_shell.handle(&bootstrap_request(
             "/api/ingest/events",
-            Some(&format!("flp_session={analyst_cookie}")),
+            Some(&format!("fla_session={analyst_cookie}")),
         ));
         assert_eq!(res_analyst.status, 200);
         assert!(res_analyst
             .cookies()
             .iter()
-            .any(|c| c.starts_with("flp_cdn=") && !c.starts_with("flp_cdn=;")));
+            .any(|c| c.starts_with("fla_cdn=") && !c.starts_with("fla_cdn=;")));
         assert!(res_analyst
             .cookies()
             .iter()
-            .any(|c| c.starts_with("__Host-flp_cdn=") && !c.starts_with("__Host-flp_cdn=;")));
+            .any(|c| c.starts_with("__Host-fla_cdn=") && !c.starts_with("__Host-fla_cdn=;")));
 
         let (state, cookie) = signed_bootstrap_state(Role::AnalystNoPii);
         let shell = Shell::new(&platform, &state, &[]);
 
         let res_clean = shell.handle(&bootstrap_request(
             "/api/ingest/events",
-            Some(&format!("flp_session={cookie}")),
+            Some(&format!("fla_session={cookie}")),
         ));
         assert_eq!(res_clean.status, 200);
         assert!(res_clean.cookies().is_empty());
 
         let res_stale = shell.handle(&bootstrap_request(
             "/api/ingest/events",
-            Some(&format!("flp_session={cookie}; flp_cdn=stale-val")),
+            Some(&format!("fla_session={cookie}; fla_cdn=stale-val")),
         ));
         assert_eq!(res_stale.status, 200);
         assert!(res_stale
             .cookies()
             .iter()
-            .any(|c| c.starts_with("flp_cdn=;") && c.contains("Max-Age=0")));
+            .any(|c| c.starts_with("fla_cdn=;") && c.contains("Max-Age=0")));
         assert!(res_stale
             .cookies()
             .iter()
-            .any(|c| c.starts_with("__Host-flp_cdn=;") && c.contains("Max-Age=0")));
+            .any(|c| c.starts_with("__Host-fla_cdn=;") && c.contains("Max-Age=0")));
     }
 }

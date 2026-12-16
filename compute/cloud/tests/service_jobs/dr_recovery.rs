@@ -1810,7 +1810,7 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
         ),
         (
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         ),
         (
             "condition",
@@ -1826,7 +1826,7 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
         ),
         (
             "logging/fos",
-            json!({"name": "FLP Cloud Logs", "bucket_name": "fla-000000000000000000000001", "region": "us-east-1", "path": "raw/", "response_condition": "flp_cloud_log_condition"}),
+            json!({"name": "FLA Cloud Logs", "bucket_name": "fla-000000000000000000000001", "region": "us-east-1", "path": "raw/", "response_condition": "fla_cloud_log_condition"}),
         ),
         (
             "logging/fos",
@@ -1845,9 +1845,9 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
         service: json!({
             "capture": "attached",
             "logging_enabled": true,
-            "logging_endpoint_name": "FLP Cloud Logs",
+            "logging_endpoint_name": "FLA Cloud Logs",
             "owned_endpoint_names": [
-                "FLP Cloud Logs",
+                "FLA Cloud Logs",
                 "Fastly Object Storage Logs",
                 "Fastly RUM Logs",
                 "Customer Production SIEM"
@@ -1877,7 +1877,7 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
     assert_eq!(recovered["ok"], true);
     assert_eq!(
         platform.adapter.records()["svc:fixtureService"].value["owned_endpoint_names"],
-        json!(["FLP Cloud Logs"])
+        json!(["FLA Cloud Logs"])
     );
 
     let gen = platform.service()["generation"].clone();
@@ -1897,7 +1897,7 @@ fn recover_overwrites_poisoned_owned_endpoint_names_and_scoring_protects_foreign
         .collect();
     assert!(fos_names.iter().any(|n| n == "Fastly Object Storage Logs"));
     assert!(fos_names.iter().any(|n| n == "Fastly RUM Logs"));
-    assert!(fos_names.iter().any(|n| n == "FLP Cloud Logs"));
+    assert!(fos_names.iter().any(|n| n == "FLA Cloud Logs"));
     assert!(fos_names.iter().any(|n| n == "Customer Production SIEM"));
 
     // 2. Defense-in-depth in scoring.rs: tampered scoring_config_store_id path traversal & foreign scoring_service_id rejected
@@ -2243,7 +2243,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
     p1.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     p1.adapter.seed_object_bytes(
         "fla-000000000000000000000001",
@@ -2516,7 +2516,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
             json!({
                 "capture": "attached",
                 "logging_enabled": true,
-                "logging_endpoint_name": "FLP Cloud Logs",
+                "logging_endpoint_name": "FLA Cloud Logs",
                 "rum": {"enabled": true, "endpoint_name": "Customer RUM FOS SIEM", "log_period": 60}
             }),
         ),
@@ -2597,7 +2597,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
             service: json!({
                 "capture": "attached",
                 "logging_enabled": true,
-                "logging_endpoint_name": "FLP Cloud Logs"
+                "logging_endpoint_name": "FLA Cloud Logs"
             }),
             views: vec![],
             catalog_head: None,
@@ -2646,7 +2646,7 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
     let ok_patch_body: Value = serde_json::from_slice(&ok_patch.body).unwrap();
     assert_eq!(
         ok_patch_body["service"]["rum"]["endpoint_name"],
-        "FLP Cloud RUM"
+        "FLA Cloud RUM"
     );
 
     for bad_view_id in [
@@ -2730,13 +2730,13 @@ fn recover_and_scoring_close_foreign_store_siem_attached_rum_and_view_id_confuse
 #[test]
 fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and_deactivated_siem()
 {
-    // Shared FOS bucket (via fos_prefix = "flp/") where customer has an unconditional
+    // Shared FOS bucket (via fos_prefix = "fla/") where customer has an unconditional
     // FOS SIEM endpoint ("Customer Audit FOS", response_condition: "") in the same bucket.
     let p_2a = Platform::new();
     p_2a.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     p_2a.adapter.seed_resource(
         "fixtureService",
@@ -2751,7 +2751,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
     );
     p_2a.adapter.seed_object_bytes(
         "fla-000000000000000000000001",
-        "flp/meta/cloud_dr_state.json",
+        "fla/meta/cloud_dr_state.json",
         serde_json::to_vec(&CloudDrState {
             schema_version: SCHEMA_VERSION,
             updated_at: 1_800_000_000,
@@ -2759,7 +2759,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
             service: json!({
                 "logging_enabled": true,
                 "logging_endpoint_name": "Customer Audit FOS",
-                "fos_prefix": "flp/"
+                "fos_prefix": "fla/"
             }),
             views: vec![],
             catalog_head: None,
@@ -2776,7 +2776,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
             "service_id": "fixtureService",
             "fos_bucket": "fla-000000000000000000000001",
             "fos_region": "us-east-1",
-            "fos_prefix": "flp/"
+            "fos_prefix": "fla/"
         }),
     );
     assert_eq!(
@@ -2795,7 +2795,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
     p_2a_td.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     p_2a_td.adapter.seed_resource(
         "fixtureService",
@@ -2815,13 +2815,13 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
             "name": "Fastly Object Storage Logs",
             "bucket_name": "fla-000000000000000000000001",
             "region": "us-east-1",
-            "path": "flp/raw/",
+            "path": "fla/raw/",
             "response_condition": "log_analytics_condition"
         }),
     );
     p_2a_td.adapter.seed_object_bytes(
         "fla-000000000000000000000001",
-        "flp/meta/cloud_dr_state.json",
+        "fla/meta/cloud_dr_state.json",
         serde_json::to_vec(&CloudDrState {
             schema_version: SCHEMA_VERSION,
             updated_at: 1_800_000_000,
@@ -2829,7 +2829,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
             service: json!({
                 "logging_enabled": true,
                 "logging_endpoint_name": "Fastly Object Storage Logs",
-                "fos_prefix": "flp/",
+                "fos_prefix": "fla/",
                 "owned_endpoint_names": ["Fastly Object Storage Logs", "Customer Audit FOS"]
             }),
             views: vec![],
@@ -2849,7 +2849,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
                     "service_id": "fixtureService",
                     "fos_bucket": "fla-000000000000000000000001",
                     "fos_region": "us-east-1",
-                    "fos_prefix": "flp/"
+                    "fos_prefix": "fla/"
                 }),
             )
             .status,
@@ -2887,7 +2887,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
         p_2b.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         p_2b.adapter.seed_resource(
             "fixtureService",
@@ -3006,7 +3006,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
     p_2c.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     p_2c.adapter.seed_object_bytes(
         "fla-000000000000000000000001",
@@ -3160,7 +3160,7 @@ fn dr_fail_closed_endpoint_verification_protects_shared_bucket_absent_non2xx_and
 
 #[test]
 fn dr_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_commit() {
-    // 1. Cold-start DR with scoring + pre-existing permanent FOS key ("flp-fixtureApp-fixtureService")
+    // 1. Cold-start DR with scoring + pre-existing permanent FOS key ("fla-fixtureApp-fixtureService")
     // + views + catalog_head + rum_stats fits cleanly in single 24-call budget with front_synced == true!
     let p = Platform::new();
     let (_, sc_svc) = p
@@ -3224,7 +3224,7 @@ fn dr_cold_start_scoring_fits_24_call_budget_and_heals_partial_svc_commit() {
             token: "fixture-token",
             body: Some(json!({
                 "permission": "read-write-objects",
-                "description": "flp-fixtureApp-fixtureService",
+                "description": "fla-fixtureApp-fixtureService",
                 "buckets": ["fla-000000000000000000000001"]
             })),
             timeout: std::time::Duration::from_secs(5),
@@ -3604,7 +3604,7 @@ fn seed_coexisting_gce_and_attached_cloud(p: &Platform) {
         ),
         (
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         ),
         (
             "condition",
@@ -3612,7 +3612,7 @@ fn seed_coexisting_gce_and_attached_cloud(p: &Platform) {
         ),
         (
             "condition",
-            json!({"name": "flp_cloud_log_condition", "type": "RESPONSE", "priority": "10", "statement": "!segmented_caching.is_inner_req"}),
+            json!({"name": "fla_cloud_log_condition", "type": "RESPONSE", "priority": "10", "statement": "!segmented_caching.is_inner_req"}),
         ),
         (
             "backend",
@@ -3628,7 +3628,7 @@ fn seed_coexisting_gce_and_attached_cloud(p: &Platform) {
         ),
         (
             "logging/fos",
-            json!({"name": "FLP Cloud Logs", "bucket_name": "fla-000000000000000000000001", "region": "us-east-1", "path": "raw/request/year=%Y/", "response_condition": "flp_cloud_log_condition"}),
+            json!({"name": "FLA Cloud Logs", "bucket_name": "fla-000000000000000000000001", "region": "us-east-1", "path": "raw/request/year=%Y/", "response_condition": "fla_cloud_log_condition"}),
         ),
     ] {
         p.adapter.seed_resource("fixtureService", resource, body);
@@ -3774,7 +3774,7 @@ fn dr_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
     );
 
     // Benign "minimal" DR (missing cloud_dr_state.json) on a Capture::Attached service
-    // must infer Capture::Attached, set FLP Cloud Logs / FLP Cloud RUM, verify owned_endpoint_names,
+    // must infer Capture::Attached, set FLA Cloud Logs / FLA Cloud RUM, verify owned_endpoint_names,
     // and preserve 100% of GCE VM VCL/backends/dictionaries/endpoints across teardown!
     let p_1f2 = Platform::new();
     seed_coexisting_gce_and_attached_cloud(&p_1f2);
@@ -3791,9 +3791,9 @@ fn dr_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
     assert_eq!(r_1f2.status, 200);
     let svc_1f2 = &p_1f2.adapter.records()["svc:fixtureService"].value;
     assert_eq!(svc_1f2["capture"], "attached");
-    assert_eq!(svc_1f2["logging_endpoint_name"], "FLP Cloud Logs");
-    assert_eq!(svc_1f2["rum"]["endpoint_name"], "FLP Cloud RUM");
-    assert_eq!(svc_1f2["owned_endpoint_names"], json!(["FLP Cloud Logs"]));
+    assert_eq!(svc_1f2["logging_endpoint_name"], "FLA Cloud Logs");
+    assert_eq!(svc_1f2["rum"]["endpoint_name"], "FLA Cloud RUM");
+    assert_eq!(svc_1f2["owned_endpoint_names"], json!(["FLA Cloud Logs"]));
 
     let td_1f2 = p_1f2.json(
         "POST",
@@ -3815,7 +3815,7 @@ fn dr_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
         .collect();
     assert!(rem_snippets.contains(&"Fastly Log Analytics - vcl_recv".to_owned()));
     assert!(rem_snippets.contains(&"Fastly Log Analytics - vcl_deliver".to_owned()));
-    assert!(!rem_snippets.contains(&"flp-owner-fixtureApp".to_owned()));
+    assert!(!rem_snippets.contains(&"fla-owner-fixtureApp".to_owned()));
     let rem_fos: Vec<String> = p_1f2
         .adapter
         .resources("fixtureService", "logging/fos")
@@ -3841,7 +3841,7 @@ fn dr_coexistence_and_shared_bucket_path_scope_protects_primary_install() {
     for (resource, body) in [
         (
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         ),
         (
             "logging/fos",
@@ -3953,7 +3953,7 @@ fn dr_post_recover_reconcile_self_heals_verified_endpoints_and_preseed_views_fit
                     token: "fixture-token",
                     body: Some(json!({
                         "permission": "read-write-objects",
-                        "description": "flp-fixtureApp-fixtureService",
+                        "description": "fla-fixtureApp-fixtureService",
                         "buckets": ["fla-000000000000000000000001"]
                     })),
                     timeout: std::time::Duration::from_secs(5),
@@ -3964,7 +3964,7 @@ fn dr_post_recover_reconcile_self_heals_verified_endpoints_and_preseed_views_fit
         p.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         p.adapter.seed_resource(
             "fixtureService",
@@ -4269,7 +4269,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
                     token: "fixture-token",
                     body: Some(json!({
                         "permission": "read-write-objects",
-                        "description": "flp-fixtureApp-fixtureService",
+                        "description": "fla-fixtureApp-fixtureService",
                         "buckets": ["fla-000000000000000000000001"]
                     })),
                     timeout: std::time::Duration::from_secs(5),
@@ -4793,7 +4793,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
             service_id: "fixtureService".into(),
             service: json!({
                 "capture": "attached",
-                "logging_endpoint_name": "FLP Cloud Logs",
+                "logging_endpoint_name": "FLA Cloud Logs",
                 "scoring": {
                     "enabled": true,
                     "scoring_service_id": att_sc_sid,
@@ -4836,7 +4836,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
     // Provision a legitimate Capture::Attached service and verify POST /scoring/{enable,disable,teardown} all return 409!
     let p_att_routes = Platform::new();
     seed_coexisting_gce_and_attached_cloud(&p_att_routes);
-    // Remove pre-seeded Cloud owner marker + FLP Cloud Logs so fresh attach provision succeeds
+    // Remove pre-seeded Cloud owner marker + FLA Cloud Logs so fresh attach provision succeeds
     let p_att_live = Platform::new();
     for (resource, body) in [
         (
@@ -4946,7 +4946,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
             ),
             (
                 "snippet",
-                json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+                json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
             ),
             (
                 "logging/fos",
@@ -4998,7 +4998,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
                     token: "fixture-token",
                     body: Some(json!({
                         "permission": "read-write-objects",
-                        "description": "flp-fixtureApp-fixtureService",
+                        "description": "fla-fixtureApp-fixtureService",
                         "buckets": ["fla-000000000000000000000001"]
                     })),
                     timeout: std::time::Duration::from_secs(5),
@@ -5027,8 +5027,8 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         );
         assert_eq!(
             svc_min["owned_endpoint_names"],
-            json!(["FLP Cloud Logs"]),
-            "[n_keys={n_keys}]: minimal DR must verify FLP Cloud Logs"
+            json!(["FLA Cloud Logs"]),
+            "[n_keys={n_keys}]: minimal DR must verify FLA Cloud Logs"
         );
         let rec_min = p_min.json(
             "POST",
@@ -5117,7 +5117,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
                             token: "fixture-token",
                             body: Some(json!({
                                 "permission": "read-write-objects",
-                                "description": "flp-fixtureApp-fixtureService",
+                                "description": "fla-fixtureApp-fixtureService",
                                 "buckets": ["fla-000000000000000000000001"]
                             })),
                             timeout: std::time::Duration::from_secs(5),
@@ -5127,7 +5127,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
                     p_b.adapter.seed_resource(
                         "fixtureService",
                         "snippet",
-                        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+                        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
                     );
                     p_b.adapter.seed_resource(
                         "fixtureService",
@@ -5457,7 +5457,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
                         token: "fixture-token",
                         body: Some(json!({
                             "permission": "read-write-objects",
-                            "description": "flp-fixtureApp-fixtureService",
+                            "description": "fla-fixtureApp-fixtureService",
                             "buckets": ["fla-000000000000000000000001"]
                         })),
                         timeout: std::time::Duration::from_secs(5),
@@ -5470,15 +5470,15 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
 
     let p_dr15 = Platform::new();
     let (sc15_sid, k15_id, c15_id, m15_id) = seed_gce_coexist_with_scoring(&p_dr15, 3);
-    // Also seed foreign owner marker `# flp-owner:otherApp:fixtureService` (`fn teardown` in mod.rs:1427-1451)
+    // Also seed foreign owner marker `# fla-owner:otherApp:fixtureService` (`fn teardown` in mod.rs:1427-1451)
     p_dr15.adapter.seed_resource(
         "fixtureService",
         "snippet",
         json!({
-            "name": "flp-owner-otherApp",
+            "name": "fla-owner-otherApp",
             "type": "recv",
             "priority": "0",
-            "content": "# flp-owner:otherApp:fixtureService"
+            "content": "# fla-owner:otherApp:fixtureService"
         }),
     );
     let head15 = Head {
@@ -5731,7 +5731,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
         "GCE trained Markov matrix must remain untouched!"
     );
 
-    // With foreign `# flp-owner:otherApp:fixtureService` present,
+    // With foreign `# fla-owner:otherApp:fixtureService` present,
     // local-only teardown(remove_logging=false, remove_snippets=false) bypasses preflight in `fn teardown` (mod.rs:1427-1451) and completes cleanly!
     let td_foreign_local = p_dr15.call(
         "POST",
@@ -5749,7 +5749,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
     assert_eq!(
         td_foreign_local.status,
         200,
-        "local-only teardown with foreign flp-owner-otherApp must pass fn teardown preflight bypass: {}",
+        "local-only teardown with foreign fla-owner-otherApp must pass fn teardown preflight bypass: {}",
         String::from_utf8_lossy(&td_foreign_local.body)
     );
     let td_foreign_job: Value = serde_json::from_slice(&td_foreign_local.body).unwrap();
@@ -5973,7 +5973,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
                             "fixtureService",
                             "condition",
                             json!({
-                                "name": "flp_cloud_log_condition",
+                                "name": "fla_cloud_log_condition",
                                 "type": "RESPONSE",
                                 "priority": "10",
                                 "statement": "!segmented_caching.is_inner_req"
@@ -5983,11 +5983,11 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
                             "fixtureService",
                             "logging/fos",
                             json!({
-                                "name": "FLP Cloud Logs",
+                                "name": "FLA Cloud Logs",
                                 "bucket_name": "fla-000000000000000000000001",
                                 "region": "us-east-1",
                                 "path": "raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/",
-                                "response_condition": "flp_cloud_log_condition"
+                                "response_condition": "fla_cloud_log_condition"
                             }),
                         );
                     }
@@ -6000,7 +6000,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
                                 token: "fixture-token",
                                 body: Some(json!({
                                     "permission": "read-write-objects",
-                                    "description": "flp-fixtureApp-fixtureService",
+                                    "description": "fla-fixtureApp-fixtureService",
                                     "buckets": ["fla-000000000000000000000001"]
                                 })),
                                 timeout: std::time::Duration::from_secs(5),
@@ -6094,7 +6094,7 @@ fn dr_coexistence_scoring_mutation_routes_catalog_scan_and_foreign_owner_local_t
                         svc_cat["capture"]
                     );
                     let expected_owned = if with_ep {
-                        json!(["FLP Cloud Logs"])
+                        json!(["FLA Cloud Logs"])
                     } else {
                         json!([])
                     };
@@ -6291,7 +6291,7 @@ fn dr_post_delete_data_dr_recovery_preserves_reset_manifest_floor_and_cleared_ru
         p_rec.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         MTIMES.with(|m| m.borrow_mut().clear());
         for (k, v) in &post_dd_objs {
@@ -6468,7 +6468,7 @@ fn dr_post_delete_data_dr_recovery_handles_none_head_and_post_reset_ingest_batch
         p_rec.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         MTIMES.with(|m| m.borrow_mut().clear());
         for (k, v) in &post_dd_objs {
@@ -6634,7 +6634,7 @@ fn dr_post_delete_data_dr_recovery_handles_none_head_and_post_reset_ingest_batch
             p_rec.adapter.seed_resource(
                 "fixtureService",
                 "snippet",
-                json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+                json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
             );
             MTIMES.with(|m| m.borrow_mut().clear());
             for (k, v) in &post_dd_objs {
@@ -6940,7 +6940,7 @@ fn dr_post_delete_data_3file_commits_day_filtering_and_rum_floor() {
             p_rec.adapter.seed_resource(
                 "fixtureService",
                 "snippet",
-                json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+                json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
             );
             MTIMES.with(|m| *m.borrow_mut() = sim_mtimes.clone());
             for (k, v) in &sim_objs {
@@ -7113,7 +7113,7 @@ fn dr_reconcile_reserve_preserves_front_dictionary_sync_across_budgets() {
         p_cold.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         MTIMES.with(|m| *m.borrow_mut() = seed_mtimes.clone());
         for (k, v) in &catalog_objs {
@@ -7248,7 +7248,7 @@ fn dr_shared_prefix_foreign_day_isolation() {
     p_mix.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = own_mtimes);
     for (k, v) in &own_objs {
@@ -7388,7 +7388,7 @@ fn dr_shared_prefix_foreign_day_isolation() {
     p_only_foreign.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| m.borrow_mut().clear());
     for i in 0..8u64 {
@@ -7603,7 +7603,7 @@ fn dr_paused_prepare_manifest_not_dangling_and_gen_sorted_manifests() {
     p_dr.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     for (k, v) in &all_objs {
         if k != "meta/cloud_dr_state.json" {
@@ -7758,7 +7758,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
     p_rec1.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = mtimes_norm);
     for (k, v) in &snap_objs {
@@ -7893,7 +7893,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
     p_rec2.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = mtimes_post);
     for (k, v) in &post_objs {
@@ -8035,7 +8035,7 @@ fn dr_reset_manifest_tie_exact_job_floor_and_rum_part_gate() {
     p_tie.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     for (k, v) in &objs {
         p_tie
@@ -8268,7 +8268,7 @@ fn dr_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_front_sync() {
     p_ret_dr.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = mtimes_ret);
     for (k, v) in &objs_ret {
@@ -8301,7 +8301,7 @@ fn dr_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_front_sync() {
     p_mix.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| m.borrow_mut().clear());
     let own_blk_key = "processed/_catalog/own_blk_legacy.json";
@@ -8427,7 +8427,7 @@ fn dr_retire_isolation_mixed_legacy_days_and_cold_catalog_scan_front_sync() {
         p_cold.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         MTIMES.with(|m| *m.borrow_mut() = seed_mtimes.clone());
         for (k, v) in &seed_objs {
@@ -8685,7 +8685,7 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     p_cold24.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = post_dd_mtimes.clone());
     for (k, v) in &post_dd_objs {
@@ -8725,7 +8725,7 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
         p_m1005.adapter.seed_resource(
             "fixtureService",
             "snippet",
-            json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+            json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
         );
         MTIMES.with(|m| m.borrow_mut().clear());
         for g in 1..=1005u64 {
@@ -8790,7 +8790,7 @@ fn dr_reverse_manifest_keys_scale_past_1000_hex_and_foreign_manifests() {
     p_shared.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     MTIMES.with(|m| *m.borrow_mut() = post_dd_mtimes);
     for (k, v) in &post_dd_objs {
@@ -8872,7 +8872,7 @@ fn dr_legacy_day_verifies_all_blocks_avoids_clobber_and_filters_retention() {
     p_splice.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     let own_b =
         "processed/_catalog/0000000000000000000000000000000000000000000000000000000000000001.json";
@@ -9264,7 +9264,7 @@ fn dr_recover_and_reprovision_preserve_audit_outbox_and_flush_continuity() {
     p_cold.adapter.seed_resource(
         "fixtureService",
         "snippet",
-        json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}),
+        json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}),
     );
     let cold_rec = p_cold.json(
         "POST",
@@ -9679,10 +9679,10 @@ fn dr_cold_start_inspected_active_reserve_sweep_20_to_32() {
             "fixtureService",
             "snippet",
             json!({
-                "name": "flp-owner-fixtureApp",
+                "name": "fla-owner-fixtureApp",
                 "type": "recv",
                 "priority": "0",
-                "content": "# flp-owner:fixtureApp:fixtureService"
+                "content": "# fla-owner:fixtureApp:fixtureService"
             }),
         );
         p.adapter.seed_object_bytes(
@@ -10114,10 +10114,10 @@ fn dr_outbox_provision_recover_compaction_and_outbox_limit() {
             "fixtureService",
             "snippet",
             json!({
-                "name": "flp-owner-fixtureApp",
+                "name": "fla-owner-fixtureApp",
                 "type": "recv",
                 "priority": "0",
-                "content": "# flp-owner:fixtureApp:fixtureService"
+                "content": "# fla-owner:fixtureApp:fixtureService"
             }),
         );
         let day_ts = 1_799_971_200i64;
@@ -10308,10 +10308,10 @@ fn dr_delete_data_saved_views_no_front_cursor_and_post_reset_4120_sweeps() {
             "fixtureService",
             "snippet",
             json!({
-                "name": "flp-owner-fixtureApp",
+                "name": "fla-owner-fixtureApp",
                 "type": "recv",
                 "priority": "0",
-                "content": "# flp-owner:fixtureApp:fixtureService"
+                "content": "# fla-owner:fixtureApp:fixtureService"
             }),
         );
         let d1 = Day {
@@ -10430,10 +10430,10 @@ fn dr_delete_data_saved_views_no_front_cursor_and_post_reset_4120_sweeps() {
                 "fixtureService",
                 "snippet",
                 json!({
-                    "name": "flp-owner-fixtureApp",
+                    "name": "fla-owner-fixtureApp",
                     "type": "recv",
                     "priority": "0",
-                    "content": "# flp-owner:fixtureApp:fixtureService"
+                    "content": "# fla-owner:fixtureApp:fixtureService"
                 }),
             );
             p.adapter.seed_object_bytes(
@@ -11837,7 +11837,7 @@ fn dr_outbox_monotonic_and_scoring_u3_monotonic() {
                 token: "fixture-token",
                 body: Some(json!({
                     "permission": "read-write-objects",
-                    "description": "flp-fixtureApp-fixtureService",
+                    "description": "fla-fixtureApp-fixtureService",
                     "buckets": ["fla-000000000000000000000001"]
                 })),
                 timeout: std::time::Duration::from_secs(5),
@@ -12360,7 +12360,7 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
                                 token: "fixture-token",
                                 body: Some(json!({
                                     "permission": "read-write-objects",
-                                    "description": "flp-fixtureApp-fixtureService",
+                                    "description": "fla-fixtureApp-fixtureService",
                                     "buckets": ["fla-000000000000000000000001"],
                                     "idx": i
                                 })),
@@ -12374,7 +12374,7 @@ fn dr_catalog_budget_monotonic_and_outbox_epoch() {
                             "fixtureService",
                             "condition",
                             json!({
-                                "name": "flp_cloud_log_condition",
+                                "name": "fla_cloud_log_condition",
                                 "type": "RESPONSE",
                                 "statement": "true"
                             }),
@@ -13357,7 +13357,7 @@ fn rt_d1_d2_d3_d4_cloud_dr_monotonic_fail_closed_catalog_and_outbox() {
                     "fixtureService",
                     "condition",
                     json!({
-                        "name": "flp_cloud_log_condition",
+                        "name": "fla_cloud_log_condition",
                         "type": "RESPONSE",
                         "statement": "true"
                     }),

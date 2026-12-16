@@ -248,7 +248,7 @@ fn metadata_status_fresh_bypasses_cache_and_reads_one_post_extents_cron_snapshot
         Hmac::<Sha256>::new_from_slice(b"fixture-session-signing-material-32-bytes").unwrap();
     mac.update(claims.as_bytes());
     let cookie = format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     );
     let fetch = |path: &str, cookie: Option<&str>| {
@@ -256,9 +256,9 @@ fn metadata_status_fresh_bypasses_cache_and_reads_one_post_extents_cron_snapshot
         SECRETS.with(|s| s.borrow_mut().clear());
         platform.metadata_reads.lock().unwrap().clear();
         let mut headers = BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
         ]);
         if let Some(cookie) = cookie {
             headers.insert("cookie".into(), cookie.into());
@@ -424,7 +424,7 @@ fn metadata_status_fresh_bypasses_cache_and_reads_one_post_extents_cron_snapshot
         Hmac::<Sha256>::new_from_slice(b"fixture-session-signing-material-32-bytes").unwrap();
     analyst_mac.update(analyst_claims.as_bytes());
     let analyst_cookie = format!(
-        "flp_session={analyst_claims}.{}",
+        "fla_session={analyst_claims}.{}",
         auth::encode(&analyst_mac.finalize().into_bytes())
     );
     assert_eq!(
@@ -481,14 +481,14 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         Hmac::<Sha256>::new_from_slice(b"fixture-session-signing-material-32-bytes").unwrap();
     mac.update(claims.as_bytes());
     let cookie = format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     );
 
     let tick_req = Request {
         method: "GET".into(),
         path: "/_tick".into(),
-        headers: BTreeMap::from([("x-flp-front-key".into(), "fixture-front-key".into())]),
+        headers: BTreeMap::from([("x-fla-front-key".into(), "fixture-front-key".into())]),
         body: vec![],
     };
 
@@ -506,9 +506,9 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         method: "GET".into(),
         path: "/api/sync-status".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("cookie".into(), cookie.clone()),
         ]),
         body: vec![],
@@ -525,9 +525,9 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         method: "POST".into(),
         path: "/api/cron-runs/trigger".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("origin".into(), "https://logs.example.com".into()),
             ("content-type".into(), "application/json".into()),
             ("cookie".into(), cookie.clone()),
@@ -555,7 +555,7 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         let resp = Shell::new(&platform, &store, &[]).handle(&tick_req);
         assert_eq!(resp.status, 200);
         assert_eq!(
-            resp.headers.get("x-flp-tick-ttl").map(String::as_str),
+            resp.headers.get("x-fla-tick-ttl").map(String::as_str),
             Some("1")
         );
     }
@@ -569,9 +569,9 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         method: "POST".into(),
         path: "/api/cron-runs/trigger".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("origin".into(), "https://logs.example.com".into()),
             ("content-type".into(), "application/json".into()),
             ("cookie".into(), cookie.clone()),
@@ -623,9 +623,9 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
                 ("fastly-client-ip".into(), "192.0.2.1".into()),
-                ("x-flp-front-rl".into(), "1".into()),
+                ("x-fla-front-rl".into(), "1".into()),
                 ("cookie".into(), cookie.clone()),
             ]),
             body: vec![],
@@ -690,9 +690,9 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
         method: "GET".into(),
         path: "/api/sync-status?fresh=true".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("cookie".into(), cookie),
         ]),
         body: vec![],
@@ -1198,15 +1198,15 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         continued: RefCell::new(Vec::new()),
     };
 
-    // 1. Spoofed x-flp-continue: 3 WITHOUT x-flp-tick-pass must NOT suppress self-continuation on /_tick or /_flush!
+    // 1. Spoofed x-fla-continue: 3 WITHOUT x-fla-tick-pass must NOT suppress self-continuation on /_tick or /_flush!
     for path in ["/_tick", "/_flush"] {
         rt.continued.borrow_mut().clear();
         let spoofed = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "3".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-continue".into(), "3".into()),
             ]),
             body: vec![],
         };
@@ -1215,18 +1215,18 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(
             *rt.continued.borrow(),
             vec![(path.to_owned(), 1)],
-            "spoofed x-flp-continue: 3 without x-flp-tick-pass suppressed continuation on {path}"
+            "spoofed x-fla-continue: 3 without x-fla-tick-pass suppressed continuation on {path}"
         );
 
-        // Wrong x-flp-tick-pass value ("0") must ALSO ignore spoofed x-flp-continue: 3:
+        // Wrong x-fla-tick-pass value ("0") must ALSO ignore spoofed x-fla-continue: 3:
         rt.continued.borrow_mut().clear();
         let bad_pass = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "3".into()),
-                ("x-flp-tick-pass".into(), "0".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-continue".into(), "3".into()),
+                ("x-fla-tick-pass".into(), "0".into()),
             ]),
             body: vec![],
         };
@@ -1234,15 +1234,15 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(resp_bad.status, 200, "path={path}");
         assert_eq!(*rt.continued.borrow(), vec![(path.to_owned(), 1)]);
 
-        // Authorized continuation (x-flp-tick-pass: 1 + x-flp-continue: 2) advances to depth 3:
+        // Authorized continuation (x-fla-tick-pass: 1 + x-fla-continue: 2) advances to depth 3:
         rt.continued.borrow_mut().clear();
         let auth_mid = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "2".into()),
-                ("x-flp-tick-pass".into(), "1".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-continue".into(), "2".into()),
+                ("x-fla-tick-pass".into(), "1".into()),
             ]),
             body: vec![],
         };
@@ -1250,15 +1250,15 @@ fn spoofed_continue_without_tick_pass_does_not_suppress_clock_continuation() {
         assert_eq!(resp_mid.status, 200, "path={path}");
         assert_eq!(*rt.continued.borrow(), vec![(path.to_owned(), 3)]);
 
-        // Authorized continuation at cap (x-flp-tick-pass: 1 + x-flp-continue: 3) stops chaining:
+        // Authorized continuation at cap (x-fla-tick-pass: 1 + x-fla-continue: 3) stops chaining:
         rt.continued.borrow_mut().clear();
         let auth_cap = Request {
             method: "GET".into(),
             path: path.into(),
             headers: BTreeMap::from([
-                ("x-flp-front-key".into(), "fixture-front-key".into()),
-                ("x-flp-continue".into(), "3".into()),
-                ("x-flp-tick-pass".into(), "1".into()),
+                ("x-fla-front-key".into(), "fixture-front-key".into()),
+                ("x-fla-continue".into(), "3".into()),
+                ("x-fla-tick-pass".into(), "1".into()),
             ]),
             body: vec![],
         };

@@ -188,10 +188,10 @@ fn stream(
             output.headers.insert(name.to_owned(), value.to_owned());
         }
     }
-    if let Some(value) = fetched.get_header_str("x-flp-fos-cache") {
+    if let Some(value) = fetched.get_header_str("x-fla-fos-cache") {
         output
             .headers
-            .insert("x-flp-cdn-cache".to_owned(), value.to_owned());
+            .insert("x-fla-cdn-cache".to_owned(), value.to_owned());
     }
     send(output, fetched.take_body())
 }
@@ -211,6 +211,6 @@ fn safe_path(path: &str) -> &str {
 
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn main() {
-    eprintln!("Build flp for wasm32-wasip1; use shell-test-server for native acceptance tests");
+    eprintln!("Build fla for wasm32-wasip1; use shell-test-server for native acceptance tests");
     std::process::exit(2);
 }

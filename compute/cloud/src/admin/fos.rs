@@ -2,10 +2,10 @@ use super::*;
 use compute_common::crypto::{hmac_sha256, hmac_sha256_hex, sha256_hex};
 
 fn temporary_description(service: &Service) -> String {
-    format!("flp-tmp-{}-{}", service.owner, service.service_id)
+    format!("fla-tmp-{}-{}", service.owner, service.service_id)
 }
 fn permanent_description(service: &Service) -> String {
-    format!("flp-{}-{}", service.owner, service.service_id)
+    format!("fla-{}-{}", service.owner, service.service_id)
 }
 fn temporary_refs(service: &Service) -> (String, String) {
     (

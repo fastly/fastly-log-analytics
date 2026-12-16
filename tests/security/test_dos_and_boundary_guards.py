@@ -547,20 +547,20 @@ def test_parquet_metadata_caps_in_read_manifest_rows(tmp_path: Path, monkeypatch
 def test_terraform_gen_escapes_cloud_domains() -> None:
     cfg = {
         "logging_service_id": "SU3xxxxxxxxxxxxxx0000",
-        "install_name": "flp-test",
+        "install_name": "fla-test",
         "cloud_compute_domain": "a.${var.leak}.edgecompute.app",
         "cloud_worker_domain": "b.%{if true}x%{endif}.edgecompute.app",
         "cloud_front_domain": "c.${local.secret}.global.ssl.fastly.net",
     }
     out = generate_cloud_terraform(cfg, "AKIATEST", "secrettest")
     parsed = json.loads(out["cloud_compute.tf.json"])
-    assert parsed["resource"]["fastly_service_compute"]["flp"]["domain"][0]["name"] == "a.$${var.leak}.edgecompute.app"
+    assert parsed["resource"]["fastly_service_compute"]["fla"]["domain"][0]["name"] == "a.$${var.leak}.edgecompute.app"
     assert (
-        parsed["resource"]["fastly_service_compute"]["flp_worker"]["domain"][0]["name"]
+        parsed["resource"]["fastly_service_compute"]["fla_worker"]["domain"][0]["name"]
         == "b.%%{if true}x%%{endif}.edgecompute.app"
     )
     assert (
-        parsed["resource"]["fastly_service_vcl"]["flp_front"]["domain"][0]["name"]
+        parsed["resource"]["fastly_service_vcl"]["fla_front"]["domain"][0]["name"]
         == "c.$${local.secret}.global.ssl.fastly.net"
     )
 

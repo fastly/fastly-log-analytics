@@ -1,7 +1,7 @@
 //! The `/_tick` dispatcher's schedule.
 //!
-//! The front service's `/_tick` health check probes `flp` every `1..=30` s (`clock_interval_ms`,
-//! shield-cached for `1` s or up to `60` s via `x-flp-tick-ttl`). Each
+//! The front service's `/_tick` health check probes `fla` every `1..=30` s (`clock_interval_ms`,
+//! shield-cached for `1` s or up to `60` s via `x-fla-tick-ttl`). Each
 //! tick claims the Core Cache schedule record with one serialized replace (`ReplaceStrategy::
 //! Wait` queues concurrent replaces of the key, so two ticks cannot both take the lease). The
 //! claim either records an idle tick (`last_seen` and the idle counters, nothing else: no
@@ -59,9 +59,9 @@ impl<T: crate::shell::Runtime + ?Sized> ScheduleStore for T {
 }
 
 /// One record per install (one install logs one service in its own account).
-pub const SCHED_KEY: &str = "flp-sched-v1";
+pub const SCHED_KEY: &str = "fla-sched-v1";
 /// The `/_flush` probe's own wake record.
-pub const FLUSH_SCHED_KEY: &str = "flp-flush-sched-v1";
+pub const FLUSH_SCHED_KEY: &str = "fla-flush-sched-v1";
 /// The holder's whole execution: the 40 s work guard, the telemetry and state tail, margin.
 pub const LEASE_S: u64 = 55;
 /// v3's `sync_interval = max(5, log_period)`.

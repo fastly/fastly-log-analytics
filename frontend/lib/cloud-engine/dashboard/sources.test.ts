@@ -142,13 +142,13 @@ describe("browserSource", () => {
     expect(getReader).not.toHaveBeenCalled();
   });
 
-  it("reads x-flp-cdn-cache on network fetches", async () => {
+  it("reads x-fla-cdn-cache on network fetches", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(
         async () =>
           new Response(new Uint8Array([1]), {
-            headers: { "x-flp-cdn-cache": "HIT" },
+            headers: { "x-fla-cdn-cache": "HIT" },
           }),
       ),
     );
@@ -174,7 +174,7 @@ describe("browserSource", () => {
           new Response(new Uint8Array([1]), {
             headers: {
               "server-timing": "app;dur=3.5, fos;dur=2.0, cdn-cache;desc=HIT, edge;desc=MISS;dur=9",
-              "x-flp-cdn-cache": "HIT",
+              "x-fla-cdn-cache": "HIT",
             },
           }),
       ),
@@ -198,15 +198,15 @@ describe("browserSource", () => {
     const body = new Uint8Array([7, 8, 9]);
     const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => new Response(body, {
       status: 206,
-      headers: { "content-range": "bytes 10-12/100", etag: "\"e1\"", "x-flp-cdn-cache": "HIT" },
+      headers: { "content-range": "bytes 10-12/100", etag: "\"e1\"", "x-fla-cdn-cache": "HIT" },
     }));
     vi.stubGlobal("fetch", fetcher);
     const calls: unknown[] = [];
     const source = browserSource("", { serviceId: "svc", onApiCall: (call) => calls.push(call) });
-    const file = { key: "flp/processed/request/year=2026/a.parquet", start: "", end: "", size: 100, rows: 1, etag: "\"e1\"" };
+    const file = { key: "fla/processed/request/year=2026/a.parquet", start: "", end: "", size: 100, rows: 1, etag: "\"e1\"" };
     expect(new Uint8Array(await source.fetchRange(file, 10, 13))).toEqual(body);
     const [url, init] = fetcher.mock.calls[0];
-    expect(url).toBe("/fos/flp/processed/request/year=2026/a.parquet");
+    expect(url).toBe("/fos/fla/processed/request/year=2026/a.parquet");
     expect(new Headers(init!.headers).get("range")).toBe("bytes=10-12");
     expect(new Headers(init!.headers).get("if-match")).toBe(file.etag);
     expect(new Headers(init!.headers).get("x-service-id")).toBe("svc");
@@ -235,7 +235,7 @@ describe("browserSource", () => {
   it("reports a listed file whose object is gone as missing, for range and whole reads", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("Not Found", { status: 404 })));
     const source = browserSource("");
-    const file = { key: "flp/processed/summary_bundle/request/year=2026/open_bundle=21.parquet", start: "", end: "", size: 100, rows: 1 };
+    const file = { key: "fla/processed/summary_bundle/request/year=2026/open_bundle=21.parquet", start: "", end: "", size: 100, rows: 1 };
     await expect(source.fetchRange(file, 10, 13)).rejects.toEqual(new MissingCloudFileError(file.key));
     await expect(source.fetchFile(file.key)).rejects.toEqual(new MissingCloudFileError(file.key));
   });
@@ -244,7 +244,7 @@ describe("browserSource", () => {
     const fetcher = vi.fn(async () => new Response("Not Found", { status: 404 }));
     vi.stubGlobal("fetch", fetcher);
     const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
-    const file = { key: "flp/processed/summary_bundle/request/year=2026/open_bundle=22-gone.parquet", start: "", end: "", size: 100, rows: 1 };
+    const file = { key: "fla/processed/summary_bundle/request/year=2026/open_bundle=22-gone.parquet", start: "", end: "", size: 100, rows: 1 };
     await expect(browserSource("", { serviceId: "svc" }).fetchFile(file.key)).rejects.toEqual(new MissingCloudFileError(file.key));
     expect(fetcher).toHaveBeenCalledTimes(1);
 
@@ -281,7 +281,7 @@ describe("browserSource", () => {
     const fetcher = vi.fn(async () => new Response("Not Found", { status: 404 }));
     vi.stubGlobal("fetch", fetcher);
 
-    const sharedKey = "flp/processed/summary_bundle/request/year=2026/open_bundle=scope-test.parquet";
+    const sharedKey = "fla/processed/summary_bundle/request/year=2026/open_bundle=scope-test.parquet";
     await expect(browserSource("").fetchFile(sharedKey)).rejects.toEqual(new MissingCloudFileError(sharedKey));
     expect(fetcher).toHaveBeenCalledTimes(1);
     await expect(browserSource("").fetchFile(sharedKey)).rejects.toEqual(new MissingCloudFileError(sharedKey));
@@ -295,17 +295,17 @@ describe("browserSource", () => {
     clearBrowserSourceMemoryCaches();
     fetcher.mockClear();
     for (let i = 0; i < 2049; i++) {
-      const k = `flp/processed/request/year=2026/missing-${i}.parquet`;
+      const k = `fla/processed/request/year=2026/missing-${i}.parquet`;
       await expect(browserSource("").fetchFile(k)).rejects.toEqual(new MissingCloudFileError(k));
     }
     expect(fetcher).toHaveBeenCalledTimes(2049);
 
-    await expect(browserSource("").fetchFile("flp/processed/request/year=2026/missing-2048.parquet")).rejects.toEqual(
-      new MissingCloudFileError("flp/processed/request/year=2026/missing-2048.parquet"),
+    await expect(browserSource("").fetchFile("fla/processed/request/year=2026/missing-2048.parquet")).rejects.toEqual(
+      new MissingCloudFileError("fla/processed/request/year=2026/missing-2048.parquet"),
     );
     expect(fetcher).toHaveBeenCalledTimes(2049);
-    await expect(browserSource("").fetchFile("flp/processed/request/year=2026/missing-0.parquet")).rejects.toEqual(
-      new MissingCloudFileError("flp/processed/request/year=2026/missing-0.parquet"),
+    await expect(browserSource("").fetchFile("fla/processed/request/year=2026/missing-0.parquet")).rejects.toEqual(
+      new MissingCloudFileError("fla/processed/request/year=2026/missing-0.parquet"),
     );
     expect(fetcher).toHaveBeenCalledTimes(2050);
     clearBrowserSourceMemoryCaches();
@@ -319,7 +319,7 @@ describe("browserSource", () => {
     }));
     vi.stubGlobal("fetch", fetcher);
     const source = browserSource("");
-    const listed = { key: "flp/processed/request/year=2026/a.parquet", start: "", end: "", size: 100, rows: 1 };
+    const listed = { key: "fla/processed/request/year=2026/a.parquet", start: "", end: "", size: 100, rows: 1 };
     expect(await source.openParquet!(listed)).toMatchObject({ kind: "http", cached: false });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await source.openParquet!({ ...listed, size: 0 })).toMatchObject({ kind: "http" });
@@ -795,7 +795,7 @@ describe("browserSource", () => {
     vi.stubGlobal("caches", { open });
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const key = "flp/processed/request/year=2026/a.parquet";
+    const key = "fla/processed/request/year=2026/a.parquet";
     const first = browserSource("");
     expect(await first.readDerivedFile(key, "projection-a")).toBeNull();
     await first.writeDerivedFile(key, "projection-a", new Uint8Array([1, 2, 3]).buffer, "[\"url\",\"ua\"]");
@@ -837,7 +837,7 @@ describe("browserSource", () => {
         ? new Response("", { status: 404 })
         : url.includes("/api/file")
           ? new Response(new Uint8Array([1]), {
-              headers: { "x-flp-vcpu-ms": "4" },
+              headers: { "x-fla-vcpu-ms": "4" },
             })
           : new Response(null, { status: 204 }),
     );
@@ -852,7 +852,7 @@ describe("browserSource", () => {
       .filter(([url]) => url.includes("/api/file"))
       .map(
         ([, init]) =>
-          (init?.headers as Record<string, string>)["X-FLP-Fold-Telemetry"],
+          (init?.headers as Record<string, string>)["X-FLA-Fold-Telemetry"],
       );
     expect(fold).toEqual(["1", "1", "1"]);
     await run.beacon!({ files_fetched: 2 });
@@ -958,7 +958,7 @@ describe("browserSource", () => {
     const key = "pq/json.parquet";
     const { cacheFor } = fakeCacheStorage({});
     await cacheFor(ROLLUP_CACHE_NAME).put(
-      `/__flp_rollup?${new URLSearchParams({ v: ROLLUP_CACHE_VERSION, key })}`,
+      `/__fla_rollup?${new URLSearchParams({ v: ROLLUP_CACHE_VERSION, key })}`,
       new Response(
         JSON.stringify({ version: 1, key, counts: {}, nonNull: {} }),
       ),
@@ -987,7 +987,7 @@ describe("browserSource", () => {
     encoded[3] = 2;
     const { cacheFor } = fakeCacheStorage({});
     await cacheFor(ROLLUP_CACHE_NAME).put(
-      `/__flp_rollup?${new URLSearchParams({ v: ROLLUP_CACHE_VERSION, key })}`,
+      `/__fla_rollup?${new URLSearchParams({ v: ROLLUP_CACHE_VERSION, key })}`,
       new Response(new Blob([encoded as BlobPart])),
     );
     expect(await browserSource("").readRollup!(key)).toBeNull();
@@ -995,7 +995,7 @@ describe("browserSource", () => {
 
   it("stores per-file rollups in CacheStorage and bounds in-memory rollups by estimated bytes", async () => {
     const store = new Map<string, Response>();
-    store.set("/__flp_rollup_snapshot?v=1", new Response("{}"));
+    store.set("/__fla_rollup_snapshot?v=1", new Response("{}"));
     const matchMock = vi.fn(async (req: string) => store.get(req)?.clone());
     const deleteMock = vi.fn(async (req: string) => store.delete(req));
     const openMock = vi.fn(async () => ({
@@ -1044,8 +1044,8 @@ describe("browserSource", () => {
         makeRollup("pq/3.parquet", 2_000_000),
       ),
     ]);
-    expect(deleteMock).toHaveBeenCalledWith("/__flp_rollup_snapshot?v=1");
-    expect(store.has("/__flp_rollup_snapshot?v=1")).toBe(false);
+    expect(deleteMock).toHaveBeenCalledWith("/__fla_rollup_snapshot?v=1");
+    expect(store.has("/__fla_rollup_snapshot?v=1")).toBe(false);
     expect(store.size).toBe(3);
     expect(openMock).toHaveBeenCalledTimes(1);
 
@@ -1305,7 +1305,7 @@ describe("rollup cache versioning", () => {
 
   it("derives the version from the card fields and aggregation semantics", () => {
     const current = rollupCacheVersion(CARD_FIELDS, ROLLUP_SEMANTICS);
-    expect(ROLLUP_CACHE_NAME).toBe(`flp-parquet-rollup-${current}`);
+    expect(ROLLUP_CACHE_NAME).toBe(`fla-parquet-rollup-${current}`);
     expect(rollupCacheVersion([...CARD_FIELDS], ROLLUP_SEMANTICS)).toBe(
       current,
     );
@@ -1323,13 +1323,13 @@ describe("rollup cache versioning", () => {
   it("deletes stale rollup caches on open and ignores rollups keyed by another version", async () => {
     const key = "pq/1.parquet";
     const { stores } = fakeCacheStorage({
-      "flp-parquet-rollup-v1": [
-        `/__flp_rollup?${new URLSearchParams({ v: "1", key })}`,
+      "fla-parquet-rollup-v1": [
+        `/__fla_rollup?${new URLSearchParams({ v: "1", key })}`,
       ],
-      "flp-parquet-rollup-deadbeef": [],
+      "fla-parquet-rollup-deadbeef": [],
       [CACHE_NAME]: [],
       [ROLLUP_CACHE_NAME]: [
-        `/__flp_rollup?${new URLSearchParams({ v: "1", key })}`,
+        `/__fla_rollup?${new URLSearchParams({ v: "1", key })}`,
       ],
     });
     expect(await browserSource("").readRollup!(key)).toBeNull();
@@ -1343,9 +1343,9 @@ describe("clearRequestLogCaches", () => {
   it("removes every request Parquet and rollup cache and keeps unrelated caches", async () => {
     const { stores } = fakeCacheStorage({
       [CACHE_NAME]: ["/api/file?key=a"],
-      [ROLLUP_CACHE_NAME]: ["/__flp_rollup?key=a"],
-      "flp-parquet-rollup-v1": ["/__flp_rollup?key=a"],
-      [FILTERED_CACHE_NAME]: ["/__flp_filtered?id=a"],
+      [ROLLUP_CACHE_NAME]: ["/__fla_rollup?key=a"],
+      "fla-parquet-rollup-v1": ["/__fla_rollup?key=a"],
+      [FILTERED_CACHE_NAME]: ["/__fla_filtered?id=a"],
       "next-static": [],
     });
     await clearRequestLogCaches();
@@ -1561,7 +1561,7 @@ describe("pruneRequestCache", () => {
     vi.setSystemTime(Date.parse("2026-10-29T13:00:00Z"));
     try {
       const rollupUrl = (k: string) =>
-        `/__flp_rollup?${new URLSearchParams({ v: rollupCacheVersion(CARD_FIELDS, ROLLUP_SEMANTICS), key: k })}`;
+        `/__fla_rollup?${new URLSearchParams({ v: rollupCacheVersion(CARD_FIELDS, ROLLUP_SEMANTICS), key: k })}`;
       const { stores } = fakeCacheStorage({
         [CACHE_NAME]: [live, superseded].map(fileUrl),
         [ROLLUP_CACHE_NAME]: [live, superseded].map(rollupUrl),
@@ -1712,7 +1712,7 @@ describe("persistent Parquet store", () => {
     const { MANIFEST_SNAPSHOT_CACHE } = await import("./manifest-store");
     const manifestCache = await caches.open(MANIFEST_SNAPSHOT_CACHE);
     await manifestCache.put(
-      "/__flp_manifest_snapshot?v=1&scope=test",
+      "/__fla_manifest_snapshot?v=1&scope=test",
       new Response("{}"),
     );
     expect(stores.has(STORE_META_CACHE)).toBe(true);
@@ -1740,7 +1740,7 @@ describe("persistent Parquet store", () => {
     updateDashboardCacheIdentity("alice-corp:admin");
     expect(dashboardCacheScope()).toContain("alice-corp:admin");
     const mCache = await caches.open(MANIFEST_SNAPSHOT_CACHE);
-    await mCache.put("/__flp_manifest_snapshot?v=1&scope=alice", new Response("{}"));
+    await mCache.put("/__fla_manifest_snapshot?v=1&scope=alice", new Response("{}"));
 
     const requestedUrls: string[] = [];
     vi.stubGlobal(
@@ -1769,8 +1769,8 @@ describe("persistent Parquet store", () => {
 
     await clearDashboardData();
     expect(dashboardCacheIdentity()).toBeNull();
-    expect(ls.has("flp-dashboard-cache-identity")).toBe(false);
-    expect(ls.has("flp-dashboard-cache-session")).toBe(false);
+    expect(ls.has("fla-dashboard-cache-identity")).toBe(false);
+    expect(ls.has("fla-dashboard-cache-session")).toBe(false);
     expect(stores.has(MANIFEST_SNAPSHOT_CACHE)).toBe(false);
   }, 45_000);
 
@@ -1786,7 +1786,7 @@ describe("persistent Parquet store", () => {
         fetchedUrls.push(String(input));
         return new Response(new Uint8Array([1, 2, 3, 4]), {
           status: 200,
-          headers: { "x-flp-cdn-cache": "HIT" },
+          headers: { "x-fla-cdn-cache": "HIT" },
         });
       }),
     );
@@ -2614,7 +2614,7 @@ describe("persistent Parquet store", () => {
     expect(await globalThis.caches.keys()).toEqual([]);
     expect([...stores.keys()]).toEqual([]);
 
-    // 3. writeRollup with OPFS mock in flight across clearDashboardData() must NOT recordStoreError into flp-parquet-meta-v1!
+    // 3. writeRollup with OPFS mock in flight across clearDashboardData() must NOT recordStoreError into fla-parquet-meta-v1!
     await setDashboardCacheIdentity("alice:admin");
     const rollupSrc = browserSource("", { serviceId: "svc-alice" }, { cacheScope: "alice-scope" });
     const fakeRollup = {
@@ -2641,7 +2641,7 @@ describe("persistent Parquet store", () => {
     expect([...opfsRootTree.keys()]).toEqual([]);
     expect(await globalThis.caches.keys()).toEqual([]);
 
-    // 4. S3: ensureCloudRange paused in readDerivedFile(scopedKey) across clearDashboardData() must NOT re-create flp-parquet-v1!
+    // 4. S3: ensureCloudRange paused in readDerivedFile(scopedKey) across clearDashboardData() must NOT re-create fla-parquet-v1!
     await setDashboardCacheIdentity("alice:admin");
     pauseNextDerivedMatch = true;
     const derivedPaused = new Promise<void>((r) => {
@@ -2937,7 +2937,7 @@ describe("persistent Parquet store", () => {
             },
           };
         }
-        if (name === "flp-manifest-v1" || name.startsWith("flp-manifest-v1:")) {
+        if (name === "fla-manifest-v1" || name.startsWith("fla-manifest-v1:")) {
           return {
             ...rawCache,
             keys: () => rawCache.keys(),
@@ -3110,7 +3110,7 @@ describe("persistent Parquet store", () => {
     expect(openParquetCalls).toBe(0);
     expect(listOpfsFiles()).toEqual([]);
 
-    // 2. persistFile 401 paused in storageEstimate() across clearDashboardData() must NOT re-create flp-parquet-meta-v1!
+    // 2. persistFile 401 paused in storageEstimate() across clearDashboardData() must NOT re-create fla-parquet-meta-v1!
     await setDashboardCacheIdentity("alice:admin");
     return401OnFile = true;
     pauseStorageEstimate = true;

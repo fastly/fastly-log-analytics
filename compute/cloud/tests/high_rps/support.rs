@@ -577,7 +577,7 @@ impl Runtime for Fake {
                 let request = fastly_log_analytics::http::Request {
                     method: "POST".into(),
                     path: path.clone(),
-                    headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+                    headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
                     body: body.to_string().into_bytes(),
                 };
                 let (_, response) = self.execution(|| {
@@ -605,7 +605,7 @@ impl Runtime for Fake {
             let request = fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: path.clone(),
-                headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
                 body: body.to_string().into_bytes(),
             };
             let (_, response) = self.execution(|| {
@@ -824,7 +824,7 @@ pub(super) fn run_worker(fake: &Fake, shard: &worker::ShardRequest, path: &str) 
     let request = fastly_log_analytics::http::Request {
         method: "POST".into(),
         path: path.into(),
-        headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+        headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
         body: serde_json::to_vec(shard).unwrap(),
     };
     fake.new_request();
@@ -852,7 +852,7 @@ pub(super) fn relay_request(fake: &Fake, requests: Value) -> fastly_log_analytic
     let request = fastly_log_analytics::http::Request {
         method: "POST".into(),
         path: worker::RELAY_PATH.into(),
-        headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+        headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
         body: json!({"deadline_ms": 20_000, "requests": requests})
             .to_string()
             .into_bytes(),

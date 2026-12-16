@@ -18,7 +18,7 @@ const MAX_SPAN_MS = 31 * 86_400_000;
 const CACHE_TTL_MS = 300_000;
 /** How long a summaries answer waits on a slower Stats read before it goes without the comparison. */
 const STATS_GRACE_MS = 5_000;
-const SESSION_STORAGE_PREFIX = "flp:value-stats:v1:";
+const SESSION_STORAGE_PREFIX = "fla:value-stats:v1:";
 
 let statsCacheEpoch = 0;
 const cache = new Map<string, { at: number; stats: Promise<ServiceStats | null> }>();

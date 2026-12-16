@@ -856,7 +856,7 @@ describe("summary readers", () => {
         summaryFiles: 0,
       });
       expect(warn).toHaveBeenCalledWith(
-        "flp: summary listing failed; reading raw Parquet",
+        "fla: summary listing failed; reading raw Parquet",
         expect.any(Error),
       );
     } finally {
@@ -895,7 +895,7 @@ describe("summary readers", () => {
         summaryFiles: 0,
       });
       expect(warn).toHaveBeenCalledWith(
-        "flp: summary listing incomplete; reading raw Parquet",
+        "fla: summary listing incomplete; reading raw Parquet",
       );
     } finally {
       warn.mockRestore();

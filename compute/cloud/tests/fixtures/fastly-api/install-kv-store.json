@@ -10,7 +10,7 @@
   "redaction": "IDs consistently pseudonymized; fixed resource aliases preserved; identifying hosts/names/credentials removed; dictionary values never fetched",
   "response": {
     "id": "STORE_KV_ID",
-    "name": "flp_state",
+    "name": "fla_state",
     "created_at": "2026-10-28 23:19:37",
     "updated_at": "2026-10-28 23:19:37"
   }

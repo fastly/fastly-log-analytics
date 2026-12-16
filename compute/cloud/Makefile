@@ -1,6 +1,6 @@
 .PHONY: test soak lint format scan build deploy admin-reset trim-target
 
-NAME ?= flp
+NAME ?= fla
 VERBOSE ?= 0
 CARGO_BUILD_JOBS ?= 8
 export CARGO_BUILD_JOBS

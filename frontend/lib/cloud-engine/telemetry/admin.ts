@@ -50,7 +50,7 @@ const MESSAGES: Record<string, string> = {
   settings_conflict:
     "These settings were changed by someone else. Reload the current values and try again.",
   dev_telemetry_unavailable:
-    "Developer telemetry is disabled in this environment (set FLP_DEV_TELEMETRY=1 to enable).",
+    "Developer telemetry is disabled in this environment (set FLA_DEV_TELEMETRY=1 to enable).",
   flush_in_progress: "A flush is already running. Try again shortly.",
   scan_behind:
     "The log scan is behind, so the cache cannot be cleared safely yet. Try again after the next tick.",
@@ -92,7 +92,7 @@ export async function adminRequest<T>(
       const debugState = useDebugStore.getState();
       if (debugState.apiCallsEnabled) {
         const endPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
-        const vcpuHeader = response?.headers?.get?.("x-flp-vcpu-ms");
+        const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
         const vcpuMs = vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
         const pathOnly = path.split("?")[0] ?? path;
         debugState.addApiCall({

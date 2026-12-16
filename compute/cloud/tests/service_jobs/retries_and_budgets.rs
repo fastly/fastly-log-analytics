@@ -1359,7 +1359,7 @@ fn an_idle_tick_is_read_dominated_and_over_reports_its_kv_ops() {
     let tick_req = Request {
         method: "GET".into(),
         path: "/_tick".into(),
-        headers: BTreeMap::from([("x-flp-front-key".into(), "fixture-front-key".into())]),
+        headers: BTreeMap::from([("x-fla-front-key".into(), "fixture-front-key".into())]),
         body: vec![],
     };
 

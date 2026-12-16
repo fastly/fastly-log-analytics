@@ -21,7 +21,7 @@
       "path": "/_tick",
       "threshold": 1,
       "http_version": "1.1",
-      "name": "flp_clock",
+      "name": "fla_clock",
       "comment": "",
       "deleted_at": null,
       "host": "front.example",

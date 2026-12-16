@@ -137,7 +137,7 @@ impl EpochTestRuntime {
             .collect();
         config.insert("public_base_url".into(), origin.into());
         for (k, v) in [
-            ("flp_service_id", "fixtureApp"),
+            ("fla_service_id", "fixtureApp"),
             ("worker_service_id", "fixtureWorker"),
             ("front_service_id", "fixtureFront"),
             ("secret_store_id", "fixtureSecrets"),
@@ -509,8 +509,8 @@ fn shell_req(
     body: Value,
 ) -> Request {
     let mut headers = BTreeMap::from([
-        ("x-flp-front-key".into(), front_key.into()),
-        ("x-flp-front-rl".into(), "1".into()),
+        ("x-fla-front-key".into(), front_key.into()),
+        ("x-fla-front-rl".into(), "1".into()),
         ("fastly-client-ip".into(), "198.51.100.10".into()),
     ]);
     if method != "GET" && method != "HEAD" {
@@ -749,12 +749,12 @@ fn main() {
                 method: "PATCH".into(),
                 path: "/api/admin/users/analyst-1".into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), front_key.into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-key".into(), front_key.into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                     ("fastly-client-ip".into(), "198.51.100.10".into()),
                     ("origin".into(), origin.into()),
                     ("content-type".into(), "application/json".into()),
-                    ("cookie".into(), format!("flp_session={}", signed.cookie)),
+                    ("cookie".into(), format!("fla_session={}", signed.cookie)),
                 ]),
                 body: serde_json::to_vec(&json!({"role": "analyst-no-pii"})).unwrap(),
             });
@@ -770,12 +770,12 @@ fn main() {
                 method: "POST".into(),
                 path: "/api/admin/users/analyst-2/revoke".into(),
                 headers: BTreeMap::from([
-                    ("x-flp-front-key".into(), front_key.into()),
-                    ("x-flp-front-rl".into(), "1".into()),
+                    ("x-fla-front-key".into(), front_key.into()),
+                    ("x-fla-front-rl".into(), "1".into()),
                     ("fastly-client-ip".into(), "198.51.100.10".into()),
                     ("origin".into(), origin.into()),
                     ("content-type".into(), "application/json".into()),
-                    ("cookie".into(), format!("flp_session={}", signed.cookie)),
+                    ("cookie".into(), format!("fla_session={}", signed.cookie)),
                 ]),
                 body: b"{}".to_vec(),
             });
@@ -866,15 +866,15 @@ fn main() {
             );
             assert!(store.compare_and_swap(None, &initial).unwrap());
             let admin_cookie = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("admin-1", "admin", 0, now, now + 3600, "jti-admin-sc")
             );
             let analyst_cookie = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("analyst-1", "analyst", 0, now, now + 3600, "jti-analyst-sc")
             );
             let nopii_cookie = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("nopii-1", "analyst-no-pii", 0, now, now + 3600, "jti-nopii-sc")
             );
 
@@ -1516,7 +1516,7 @@ fn main() {
                     "/api/auth/logout",
                     front_key,
                     origin,
-                    Some(&format!("flp_session={tok}")),
+                    Some(&format!("fla_session={tok}")),
                     json!({}),
                 ));
                 assert_eq!(r_lo.status, 200);
@@ -1529,7 +1529,7 @@ fn main() {
                 "/api/auth/logout",
                 front_key,
                 origin,
-                Some(&format!("flp_session={early_s}")),
+                Some(&format!("fla_session={early_s}")),
                 json!({}),
             ));
             assert_eq!(r_early.status, 200);
@@ -1547,7 +1547,7 @@ fn main() {
                 .copied()
                 .unwrap_or(0);
 
-            // Verify all 69 logged-out tokens return 401 + x-flp-auth-fail: 1
+            // Verify all 69 logged-out tokens return 401 + x-fla-auth-fail: 1
             runtime.now_secs.store(base_t + 70, Ordering::SeqCst);
             let mut all_401 = true;
             let mut all_auth_fail = true;
@@ -1557,13 +1557,13 @@ fn main() {
                     "/api/admin/users",
                     front_key,
                     origin,
-                    Some(&format!("flp_session={tok}")),
+                    Some(&format!("fla_session={tok}")),
                     json!({}),
                 ));
                 if r.status != 401 {
                     all_401 = false;
                 }
-                if r.headers.get("x-flp-auth-fail").map(String::as_str) != Some("1") {
+                if r.headers.get("x-fla-auth-fail").map(String::as_str) != Some("1") {
                     all_auth_fail = false;
                 }
             }
@@ -1582,7 +1582,7 @@ fn main() {
                 "/api/admin/users",
                 front_key,
                 origin,
-                Some(&format!("flp_session={fresh_tok}")),
+                Some(&format!("fla_session={fresh_tok}")),
                 json!({}),
             ));
 
@@ -1602,7 +1602,7 @@ fn main() {
                     "/api/auth/logout",
                     front_key,
                     origin,
-                    Some(&format!("flp_session={atok}")),
+                    Some(&format!("fla_session={atok}")),
                     json!({}),
                 ));
             }
@@ -1612,7 +1612,7 @@ fn main() {
                     "/api/auth/logout",
                     front_key,
                     origin,
-                    Some(&format!("flp_session=forged-garbage-{idx}")),
+                    Some(&format!("fla_session=forged-garbage-{idx}")),
                     json!({}),
                 ));
             }
@@ -1622,7 +1622,7 @@ fn main() {
                 "/api/admin/users",
                 front_key,
                 origin,
-                Some(&format!("flp_session={fresh_tok}")),
+                Some(&format!("fla_session={fresh_tok}")),
                 json!({}),
             ));
             let st_final = store.load().unwrap().state;
@@ -1664,7 +1664,7 @@ fn main() {
             let store = MemoryStore::default();
             let now = runtime.now();
 
-            // Provision fixtureService so /api/log-extents issues flp_cdn + __Host-flp_cdn
+            // Provision fixtureService so /api/log-extents issues fla_cdn + __Host-fla_cdn
             let (p_st, p_body) = runtime.admin_call(
                 "POST",
                 "/api/admin/provision/execute",
@@ -1682,7 +1682,7 @@ fn main() {
             );
             assert_eq!(p_st, 200);
             assert_eq!(runtime.run_admin_job(p_body["job"].clone())["status"], "complete");
-            // Alias provisioned service under 22-char Fastly service ID AAAAAAAAAAAAAAAAAAAAAA for flp_cdn cookie signing
+            // Alias provisioned service under 22-char Fastly service ID AAAAAAAAAAAAAAAAAAAAAA for fla_cdn cookie signing
             let sid22 = "AAAAAAAAAAAAAAAAAAAAAA";
             let mut svc22 = runtime.admin_get("svc:fixtureService").unwrap().unwrap().value;
             svc22["service_id"] = json!(sid22);
@@ -1752,7 +1752,7 @@ fn main() {
             let analyst_sess = seal_test_session("analyst-1", "analyst", 0, now, now + 3600, "jti-pk-an");
             let shell = Shell::new(&runtime, &store, &[]);
 
-            // Issue epoch=1 flp_cdn for analyst-1
+            // Issue epoch=1 fla_cdn for analyst-1
             let stale_cdn_hdr = auth::issue_cdn_cookie(
                 sid22,
                 &svc22_scope,
@@ -1764,7 +1764,7 @@ fn main() {
             )
             .expect("epoch=1 cookie");
             let stale_cdn_val = stale_cdn_hdr
-                .strip_prefix("flp_cdn=")
+                .strip_prefix("fla_cdn=")
                 .unwrap()
                 .split(';')
                 .next()
@@ -1798,7 +1798,7 @@ fn main() {
                 "/api/admin/users/analyst-1/passkeys/cred-pk-1/revoke",
                 front_key,
                 origin,
-                Some(&format!("flp_session={admin_sess}")),
+                Some(&format!("fla_session={admin_sess}")),
                 json!({}),
             ));
             let dict_put_attempts_429_200 = runtime.dict_put_calls.borrow().len();
@@ -1810,18 +1810,18 @@ fn main() {
                 .unwrap_or_default();
             let kv_epoch_after_pk_rev = store.load().unwrap().state.auth_epoch;
 
-            // Calling GET /api/log-extents with valid flp_session + stale epoch=1 flp_cdn re-issues BOTH flp_cdn and __Host-flp_cdn at epoch=2
+            // Calling GET /api/log-extents with valid fla_session + stale epoch=1 fla_cdn re-issues BOTH fla_cdn and __Host-fla_cdn at epoch=2
             let r_reissue = shell.handle(&shell_req(
                 "GET",
                 "/api/log-extents",
                 front_key,
                 origin,
-                Some(&format!("flp_session={analyst_sess}; flp_cdn={stale_cdn_val}")),
+                Some(&format!("fla_session={analyst_sess}; fla_cdn={stale_cdn_val}")),
                 json!({}),
             ));
             let reissued_cookies = r_reissue.cookies().to_vec();
 
-            // Calling GET /api/log-extents with tossed garbage flp_cdn + valid epoch=2 __Host-flp_cdn does NOT reissue
+            // Calling GET /api/log-extents with tossed garbage fla_cdn + valid epoch=2 __Host-fla_cdn does NOT reissue
             let valid_e2_hdr = auth::issue_cdn_cookie(
                 sid22,
                 &svc22_scope,
@@ -1833,7 +1833,7 @@ fn main() {
             )
             .unwrap();
             let valid_e2_val = valid_e2_hdr
-                .strip_prefix("flp_cdn=")
+                .strip_prefix("fla_cdn=")
                 .unwrap()
                 .split(';')
                 .next()
@@ -1845,7 +1845,7 @@ fn main() {
                 front_key,
                 origin,
                 Some(&format!(
-                    "flp_session={analyst_sess}; flp_cdn=tossed_garbage_invalid; __Host-flp_cdn={valid_e2_val}"
+                    "fla_session={analyst_sess}; fla_cdn=tossed_garbage_invalid; __Host-fla_cdn={valid_e2_val}"
                 )),
                 json!({}),
             ));
@@ -1858,12 +1858,12 @@ fn main() {
                 "/api/admin/users/analyst-1",
                 front_key,
                 origin,
-                Some(&format!("flp_session={admin_sess}")),
+                Some(&format!("fla_session={admin_sess}")),
                 json!({"role": "analyst-no-pii"}),
             ));
             let admin_events = runtime.admin_events.borrow().clone();
 
-            // Bump policy_version in AuthState -> existing flp_session immediately invalidated (401)
+            // Bump policy_version in AuthState -> existing fla_session immediately invalidated (401)
             let loaded = store.load().unwrap();
             let mut bumped = loaded.state.clone();
             bumped.policy_version += 1;
@@ -1873,7 +1873,7 @@ fn main() {
                 "/api/admin/users",
                 front_key,
                 origin,
-                Some(&format!("flp_session={admin_sess}")),
+                Some(&format!("fla_session={admin_sess}")),
                 json!({}),
             ));
 
@@ -2131,7 +2131,7 @@ fn main() {
             let packed_corrupt_deleted = !mini.bucket.borrow().contains_key(&corrupt_key_1);
             let day_bundle_written = mini.bucket.borrow().keys().any(|k| k.contains("day_bundle="));
 
-            // 3. Worker x-flp-worker-key gates + query-bearing /api/file & /api/files RBAC/traversal/cursor + telemetry::redact
+            // 3. Worker x-fla-worker-key gates + query-bearing /api/file & /api/files RBAC/traversal/cursor + telemetry::redact
             let origin = "https://logs.example.test";
             let setup_code = "test-sentinel-setup-code-0001";
             let front_val = "f".repeat(28);
@@ -2166,7 +2166,7 @@ fn main() {
                 &Request {
                     method: "POST".into(),
                     path: "/_internal/ingest/run".into(),
-                    headers: BTreeMap::from([("x-flp-worker-key".into(), "wrong-secret".into())]),
+                    headers: BTreeMap::from([("x-fla-worker-key".into(), "wrong-secret".into())]),
                     body: b"{}".to_vec(),
                 },
             )
@@ -2177,7 +2177,7 @@ fn main() {
                     method: "POST".into(),
                     path: "/_internal/ingest/run".into(),
                     headers: BTreeMap::from([(
-                        "x-flp-worker-key".into(),
+                        "x-fla-worker-key".into(),
                         "test-sentinel-worker-key-0001".into(),
                     )]),
                     body: b"{}".to_vec(),
@@ -2189,7 +2189,7 @@ fn main() {
                 &Request {
                     method: "POST".into(),
                     path: "/_internal/admin/step".into(),
-                    headers: BTreeMap::from([("x-flp-worker-key".into(), "wrong-secret".into())]),
+                    headers: BTreeMap::from([("x-fla-worker-key".into(), "wrong-secret".into())]),
                     body: b"{}".to_vec(),
                 },
             )
@@ -2244,15 +2244,15 @@ fn main() {
             }
             assert!(auth_store.compare_and_swap(None, &st).unwrap());
             let c_adm = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("adm", "admin", 0, now, now + 3600, "j-adm")
             );
             let c_an = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("an", "analyst", 0, now, now + 3600, "j-an")
             );
             let c_np = format!(
-                "flp_session={}",
+                "fla_session={}",
                 seal_test_session("np", "analyst-no-pii", 0, now, now + 3600, "j-np")
             );
             let shell = Shell::new(&runtime, &auth_store, &[]);
@@ -2372,7 +2372,7 @@ fn main() {
             // Telemetry redaction check
             let redacted = telemetry::redact(json!({
                 "fastly_token": "super-secret-token-value",
-                "cookie": "flp_session=secret-cookie",
+                "cookie": "fla_session=secret-cookie",
                 "nested": "{\"secret_key\":\"top-secret-fos-sk\",\"url\":\"/api/file?key=abc&token=xyz\"}",
                 "path": "/api/files?cursor=secret-cursor-123"
             }));
@@ -2428,11 +2428,11 @@ def _b64url(data: bytes) -> str:
 
 
 def _stage_synthetic_web_out() -> None:
-    """Create synthetic Next.js static export + nested RSC .txt files for FLP_WEB_OUT."""
+    """Create synthetic Next.js static export + nested RSC .txt files for FLA_WEB_OUT."""
     WEB_OUT_DIR.mkdir(parents=True, exist_ok=True)
     html_pages = {
-        "index.html": "<!doctype html><html><body>FLP Cloud Root</body></html>",
-        "dashboard.html": "<!doctype html><html><body>FLP Dashboard</body></html>",
+        "index.html": "<!doctype html><html><body>FLA Cloud Root</body></html>",
+        "dashboard.html": "<!doctype html><html><body>FLA Dashboard</body></html>",
         "sign-in.html": "<!doctype html><html><body>Sign In</body></html>",
         "share-login.html": "<!doctype html><html><body>Share Login</body></html>",
         "setup.html": "<!doctype html><html><body>Admin Setup</body></html>",
@@ -2446,7 +2446,7 @@ def _stage_synthetic_web_out() -> None:
         "admin/users/__next.page.txt": '0:["$","div",null,{"children":"ADMIN_USERS_RSC_PAYLOAD"}]\n',
         "logs/__next.logs.txt": '0:["$","div",null,{"children":"LOGS_RSC_SECRET_PAYLOAD"}]\n',
         "dashboard/__next.dashboard.txt": '0:["$","div",null,{"children":"DASHBOARD_RSC_PAYLOAD"}]\n',
-        "_next/static/chunks/app.js": "console.log('synthetic-flp-chunk');\n",
+        "_next/static/chunks/app.js": "console.log('synthetic-fla-chunk');\n",
     }
     for rel, content in {**html_pages, **rsc_files}.items():
         target = WEB_OUT_DIR / rel
@@ -2503,9 +2503,9 @@ def ensure_cloud_binaries() -> tuple[Path, Path]:
 
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
-        env["FLP_WEB_OUT"] = str(web_out_dir)
-        env["FLP_SCORER_PACKAGE"] = "/nonexistent"
-        env["FLP_SCORER_MATRIX_RS"] = str(SCORER_MATRIX_RS)
+        env["FLA_WEB_OUT"] = str(web_out_dir)
+        env["FLA_SCORER_PACKAGE"] = "/nonexistent"
+        env["FLA_SCORER_MATRIX_RS"] = str(SCORER_MATRIX_RS)
 
         wanted_libs = {"fastly_log_analytics", "serde_json", "compute_common", "fastly", "zstd", "url"}
         cargo_stamp_file = cargo_target_dir / "e2e-cloud-cargo.stamp.json"
@@ -2927,10 +2927,10 @@ class CloudTestServer:
     def start(self) -> None:
         server_bin, _ = ensure_cloud_binaries()
         env = os.environ.copy()
-        env["FLP_TEST_LISTEN"] = f"127.0.0.1:{self.port}"
-        env["FLP_TEST_ORIGIN"] = self.origin
-        env["FLP_TEST_SETUP_CODE"] = self.setup_code
-        env["FLP_TEST_FRONT_KEY"] = self.front_key
+        env["FLA_TEST_LISTEN"] = f"127.0.0.1:{self.port}"
+        env["FLA_TEST_ORIGIN"] = self.origin
+        env["FLA_TEST_SETUP_CODE"] = self.setup_code
+        env["FLA_TEST_FRONT_KEY"] = self.front_key
 
         self._proc = subprocess.Popen(
             [str(server_bin)],
@@ -3002,24 +3002,24 @@ class CloudTestServer:
         assert self._client is not None, "CloudTestServer not started"
         headers: dict[str, str] = {"fastly-client-ip": client_ip}
         if front_key is not None:
-            headers["x-flp-front-key"] = front_key
+            headers["x-fla-front-key"] = front_key
         if front_rl is not None:
-            headers["x-flp-front-rl"] = front_rl
+            headers["x-fla-front-rl"] = front_rl
         if method.upper() not in {"GET", "HEAD"}:
             if origin is not None:
                 headers["origin"] = origin
             headers.setdefault("content-type", "application/json")
         if harness_header:
-            headers["x-flp-harness"] = "e2e-security"
+            headers["x-fla-harness"] = "e2e-security"
 
         cookies_parts: list[str] = []
         if raw_cookie is not None:
             cookies_parts.append(raw_cookie)
         else:
             if session_cookie is not None:
-                cookies_parts.append(f"flp_session={session_cookie}")
+                cookies_parts.append(f"fla_session={session_cookie}")
             if setup_cookie is not None:
-                cookies_parts.append(f"flp_setup={setup_cookie}")
+                cookies_parts.append(f"fla_setup={setup_cookie}")
         if cookies_parts:
             headers["cookie"] = "; ".join(cookies_parts)
 
@@ -3046,8 +3046,8 @@ class CloudTestServer:
             json_body={"code": self.setup_code},
         )
         assert r_setup.status_code == 200, f"setup accept failed: {r_setup.status_code} {r_setup.text}"
-        setup_cookie = extract_cookie_value(r_setup, "flp_setup")
-        assert setup_cookie, "missing flp_setup cookie"
+        setup_cookie = extract_cookie_value(r_setup, "fla_setup")
+        assert setup_cookie, "missing fla_setup cookie"
 
         r_opts = self.request(
             "POST",
@@ -3074,8 +3074,8 @@ class CloudTestServer:
             json_body={"challenge_id": challenge_id, "credential": cred_payload},
         )
         assert r_ver.status_code == 200, f"register verify failed: {r_ver.status_code} {r_ver.text}"
-        sess_cookie = extract_cookie_value(r_ver, "flp_session")
-        assert sess_cookie, "missing flp_session cookie"
+        sess_cookie = extract_cookie_value(r_ver, "fla_session")
+        assert sess_cookie, "missing fla_session cookie"
         return PasskeyIdentity(
             display_name=display_name,
             role="admin",
@@ -3127,8 +3127,8 @@ class CloudTestServer:
             json_body={"challenge_id": challenge_id, "credential": cred_payload},
         )
         assert r_ver.status_code == 200, f"invite register verify failed: {r_ver.status_code} {r_ver.text}"
-        sess_cookie = extract_cookie_value(r_ver, "flp_session")
-        assert sess_cookie, "missing flp_session cookie"
+        sess_cookie = extract_cookie_value(r_ver, "fla_session")
+        assert sess_cookie, "missing fla_session cookie"
         return PasskeyIdentity(
             display_name=display_name,
             role=role,
@@ -3161,8 +3161,8 @@ class CloudTestServer:
             json_body={"challenge_id": challenge_id, "credential": assertion},
         )
         assert r_ver.status_code == 200, f"login verify failed: {r_ver.status_code} {r_ver.text}"
-        sess_cookie = extract_cookie_value(r_ver, "flp_session")
-        assert sess_cookie, "missing flp_session cookie"
+        sess_cookie = extract_cookie_value(r_ver, "fla_session")
+        assert sess_cookie, "missing fla_session cookie"
         identity.session_cookie = sess_cookie
         return sess_cookie
 
@@ -3213,7 +3213,7 @@ class CloudTestServer:
             "GET",
             "/_tick",
             front_key=self.front_key,
-            extra_headers={"x-flp-tick": "1"},
+            extra_headers={"x-fla-tick": "1"},
         )
         return "fixtureService"
 
@@ -3257,7 +3257,7 @@ class CloudTestServer:
             "GET",
             "/_tick",
             front_key=self.front_key,
-            extra_headers={"x-flp-tick": "1"},
+            extra_headers={"x-fla-tick": "1"},
         )
         assert tick.status_code == 200, f"GET /_tick failed: {tick.status_code} {tick.text}"
         flush = self.request(
@@ -3287,15 +3287,15 @@ def build_front_vcl_wrapper(
     wrapper = f"""backend F_compute {{ .host = "127.0.0.1"; .port = "443"; }}
 backend F_fos_us_east_1 {{ .host = "us-east-1.object.fastlystorage.app"; .port = "443"; }}
 
-table flp_front_auth {{
+table fla_front_auth {{
 {auth_lines}
 }}
 
-table flp_fos_buckets {{
+table fla_fos_buckets {{
   "{sid}": "{bucket_entry}",
 }}
 
-table flp_fos_credentials {{
+table fla_fos_credentials {{
   "{sid}.ak": "test-sentinel-fos-ak-0001",
   "{sid}.sk": "test-sentinel-fos-sk-0001",
 }}
@@ -3312,7 +3312,7 @@ include "front_main.vcl";
     }
 
 
-def make_flp_cdn_cookie(
+def make_fla_cdn_cookie(
     *,
     session_cookie: str,
     cdn_key: str = DEFAULT_CDN_KEY,
@@ -3323,17 +3323,17 @@ def make_flp_cdn_cookie(
     epoch: str = "0",
     tamper_sig: bool = False,
 ) -> str:
-    """Mint a valid or tampered flp_cdn cookie matching front/main.vcl's HMAC format."""
+    """Mint a valid or tampered fla_cdn cookie matching front/main.vcl's HMAC format."""
     if exp is None:
         exp = int(time.time()) + 240
     shash = hashlib.sha256(session_cookie.encode("utf-8")).hexdigest()[:16]
     vcl_src = FRONT_MAIN_VCL.read_text(encoding="utf-8")
 
-    if "flp-cdn-v2~" in vcl_src and epoch != "":
-        prefix = "flp-cdn-v2"
+    if "fla-cdn-v2~" in vcl_src and epoch != "":
+        prefix = "fla-cdn-v2"
         payload = f"{sid}~{role}~{exp:010d}~{shash}~{epoch}~{scope}"
     else:
-        prefix = "flp-cdn-v1"
+        prefix = "fla-cdn-v1"
         payload = f"{sid}~{role}~{exp:010d}~{shash}~{scope}"
 
     sig = hmac.new(

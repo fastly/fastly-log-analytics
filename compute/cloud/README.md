@@ -1,6 +1,6 @@
 # Fastly Log Analytics — Cloud Edition (`compute/cloud/`)
 
-Serverless Fastly Compute implementation of Fastly Log Analytics: two Rust/Wasm services (`flp` shell + `flp-worker` ingest/maintenance worker), a Fastly VCL front service (`vcl/front/`), and the browser-side Next.js static export + DuckDB-WASM analytical engine (`../../frontend/lib/cloud-engine/`).
+Serverless Fastly Compute implementation of Fastly Log Analytics: two Rust/Wasm services (`fla` shell + `fla-worker` ingest/maintenance worker), a Fastly VCL front service (`vcl/front/`), and the browser-side Next.js static export + DuckDB-WASM analytical engine (`../../frontend/lib/cloud-engine/`).
 
 ## Layout
 

@@ -72,7 +72,7 @@ export interface UnitCosts {
   appVcpuMsPerDay: number;
   frontRequestsPerDay: number;
   deliveryGbPerDay: number;
-  /** Fastly POPs that run the front clock health checks (`flp_clock`, `flp_flush`). */
+  /** Fastly POPs that run the front clock health checks (`fla_clock`, `fla_flush`). */
   clockProbeSources: number;
   /** Response bytes per clock probe. */
   clockProbeBytes: number;

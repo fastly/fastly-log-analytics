@@ -358,16 +358,16 @@ def build(root: Path, crate: str = "cloud") -> str:
         os.environ,
         STATIC_EXPORT="1",
         NEXT_PUBLIC_DEPLOYMENT_MODE="cloud",
-        FLP_BUILD_SHA=sha,
+        FLA_BUILD_SHA=sha,
         CARGO_TARGET_DIR=str(cargo_target),
-        FLP_ASSET_CACHE_DIR=str(asset_cache),
+        FLA_ASSET_CACHE_DIR=str(asset_cache),
     )
     environment.setdefault("CARGO_BUILD_JOBS", str(min(8, os.cpu_count() or 4)))
     if crate == "scorer":
         pkg_rel = "compute/scorer/pkg/session-scorer.tar.gz"
         crate_rel = "compute/scorer"
     else:
-        pkg_rel = f"{runtime_rel}/pkg/flp.tar.gz"
+        pkg_rel = f"{runtime_rel}/pkg/fla.tar.gz"
         crate_rel = runtime_rel
     package = root / pkg_rel
     snapshot = cache_dir / "work"
@@ -469,17 +469,17 @@ def main(file_path: str | None = None) -> None:
 
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["build", "verify", "deploy"])
-    parser.add_argument("--name", default="flp")
+    parser.add_argument("--name", default="fla")
     parser.add_argument("--crate", choices=["cloud", "scorer"], default="cloud")
     args = parser.parse_args()
     root = _resolve_root_from_file(file_path or __file__)
     runtime_rel = _runtime_dir(root)
-    with Path("/tmp/flp-deploy.lock").open("a") as lock:
+    with Path("/tmp/fla-deploy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.command == "build":
             build(root, crate=args.crate)
         if args.command in {"verify", "deploy"}:
-            package = root / f"{runtime_rel}/pkg/flp.tar.gz"
+            package = root / f"{runtime_rel}/pkg/fla.tar.gz"
             for artifact in (package, package.parent / "provenance.json"):
                 if not artifact.is_file():
                     raise RuntimeError(

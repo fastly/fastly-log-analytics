@@ -2897,7 +2897,7 @@ mod tests {
             fastly_token_ref: "SENTINEL_FASTLY_TOKEN_REF".into(),
             fos_access_key_ref: "SENTINEL_FOS_AK_REF".into(),
             fos_secret_key_ref: "SENTINEL_FOS_SK_REF".into(),
-            owner: "flpApp".into(),
+            owner: "flaApp".into(),
             bucket_adopted: true,
             bucket_checked: true,
             bucket_generated: false,

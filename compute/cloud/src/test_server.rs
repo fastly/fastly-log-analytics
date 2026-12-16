@@ -30,16 +30,16 @@ struct NativeRuntime {
 
 impl NativeRuntime {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let origin = std::env::var("FLP_TEST_ORIGIN")?;
-        let code = std::env::var("FLP_TEST_SETUP_CODE")?;
-        let front = std::env::var("FLP_TEST_FRONT_KEY")?;
+        let origin = std::env::var("FLA_TEST_ORIGIN")?;
+        let code = std::env::var("FLA_TEST_SETUP_CODE")?;
+        let front = std::env::var("FLA_TEST_FRONT_KEY")?;
         let mut config: BTreeMap<String, String> = CONFIG_KEYS
             .iter()
             .map(|name| ((*name).into(), "native-test".into()))
             .collect();
         config.insert("public_base_url".into(), origin);
         for (key, value) in [
-            ("flp_service_id", "fixtureApp"),
+            ("fla_service_id", "fixtureApp"),
             ("worker_service_id", "fixtureWorker"),
             ("front_service_id", "fixtureFront"),
             ("secret_store_id", "fixtureSecrets"),
@@ -73,7 +73,7 @@ impl NativeRuntime {
         let mut random = [0u8; 48];
         getrandom::getrandom(&mut random).map_err(|_| "native random unavailable")?;
         secrets.insert("session_key".into(), auth::encode(&random));
-        if let Ok(name) = std::env::var("FLP_TEST_MISSING") {
+        if let Ok(name) = std::env::var("FLA_TEST_MISSING") {
             let trimmed = name
                 .strip_prefix("secret:")
                 .or_else(|| name.strip_prefix("config:"))
@@ -81,7 +81,7 @@ impl NativeRuntime {
             config.remove(trimmed);
             secrets.remove(trimmed);
         }
-        if let Ok(dev) = std::env::var("FLP_DEV_TELEMETRY") {
+        if let Ok(dev) = std::env::var("FLA_DEV_TELEMETRY") {
             config.insert("dev_telemetry".into(), dev);
         }
         Ok(Self {
@@ -193,7 +193,7 @@ impl Runtime for NativeRuntime {
                 let request = Request {
                     method: "POST".into(),
                     path: path.clone(),
-                    headers: [("x-flp-worker-key".to_owned(), worker_key.clone())].into(),
+                    headers: [("x-fla-worker-key".to_owned(), worker_key.clone())].into(),
                     body: body.to_string().into_bytes(),
                 };
                 let response = if path == fastly_log_analytics::admin::stage::PATH {
@@ -450,7 +450,7 @@ fn to_response(response: Response) -> tiny_http::ResponseBox {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = NativeRuntime::new()?;
     let mut state = MemoryStore::default();
-    let address = std::env::var("FLP_TEST_LISTEN").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let address = std::env::var("FLA_TEST_LISTEN").unwrap_or_else(|_| "127.0.0.1:8787".into());
     let server =
         tiny_http::Server::http(&address).map_err(|err| std::io::Error::other(err.to_string()))?;
     println!("Native acceptance backend listening on {address}");

@@ -1114,7 +1114,7 @@ def _s3(name: str) -> LoggingEndpoint:
 
 class TestEndpointOwnership:
     def test_reconcile_leaves_foreign_endpoints_alone(self):
-        endpoints = [_s3("Customer Archive"), _s3("FLP Cloud Logs")]
+        endpoints = [_s3("Customer Archive"), _s3("FLA Cloud Logs")]
         with _reconcile_env(endpoints=endpoints) as m, _mock_cfg_file():
             reconcile_vcl_state("srv_test", "token", dry_run=False)
         diff = m["apply"].call_args.args[3]

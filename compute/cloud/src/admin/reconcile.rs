@@ -17,7 +17,7 @@ pub fn managed_name(name: &str) -> bool {
                 | "fos_credentials"
                 | "session_scorer"
         )
-        || name.starts_with("flp-owner-")
+        || name.starts_with("fla-owner-")
 }
 /// Whether the active version holds another install's capture VCL for attach mode to log.
 pub fn capture_present(snippets: &[Value]) -> bool {
@@ -115,7 +115,7 @@ pub(super) fn verify_managed_customer_vcl_ownership(
     if snippets.iter().any(|v| {
         v["name"]
             .as_str()
-            .is_some_and(|s| s.starts_with("flp-owner-") && s != marker(service))
+            .is_some_and(|s| s.starts_with("fla-owner-") && s != marker(service))
     }) {
         return Err(Error::new(409, "managed_resources_not_owned"));
     }
@@ -199,7 +199,7 @@ pub fn active_version(
         .ok_or_else(|| Error::new(409, "active_version_required"))
 }
 fn marker(service: &Service) -> String {
-    format!("flp-owner-{}", service.owner)
+    format!("fla-owner-{}", service.owner)
 }
 
 fn desired(
@@ -669,7 +669,7 @@ fn discover(
     if snippets.iter().any(|v| {
         v["name"]
             .as_str()
-            .is_some_and(|s| s.starts_with("flp-owner-") && s != marker(service))
+            .is_some_and(|s| s.starts_with("fla-owner-") && s != marker(service))
     }) {
         return Err(Error::new(409, "service_managed_by_other_install"));
     }
@@ -836,7 +836,7 @@ fn discover(
             let desired = resource_body(resource, value, service);
             let found = current[resource].iter().find(|v| v["name"] == name);
             if let Some(existing) = found {
-                if !own_marker && !name.starts_with("flp-owner-") {
+                if !own_marker && !name.starts_with("fla-owner-") {
                     return Err(Error::new(409, "resource_name_collision"));
                 }
                 if resource.starts_with("logging/") {
@@ -1073,7 +1073,7 @@ fn clone(
         None,
     )?;
     let versions = list(&versions)?;
-    let tag = format!("flp-job:{}", job.id);
+    let tag = format!("fla-job:{}", job.id);
     if let Some(draft) = versions
         .iter()
         .filter(|v| v["comment"] == tag && v["active"] != true && v["locked"] != true)
@@ -1292,7 +1292,7 @@ fn upsert(
     }
 }
 
-/// The front clock health checks' interval (`flp_clock` on `/_tick`, `flp_flush` on `/_flush`):
+/// The front clock health checks' interval (`fla_clock` on `/_tick`, `fla_flush` on `/_flush`):
 /// half the shortest log period the clock serves (request, and RUM when enabled, whose
 /// ingest runs at least every 5 s), between 1 s and 30 s. Every Fastly POP sends both probes at
 /// this interval and each is a billed front request, so a 1 s clock costs ~9M requests a day.
@@ -1330,7 +1330,7 @@ fn clock_changes(
         None,
     )?;
     let checks = list(&checks)?;
-    Ok(["flp_clock", "flp_flush"]
+    Ok(["fla_clock", "fla_flush"]
         .into_iter()
         .filter_map(|name| {
             let found = checks.iter().find(|v| v["name"] == name)?;
@@ -1396,14 +1396,14 @@ pub fn front(
         0 => {
             let active = active_version(context, &sid, token)?;
             let name = format!("fos_{}", service.fos_region.replace('-', "_"));
-            let condition = format!("flp_{name}");
+            let condition = format!("fla_{name}");
             let host = &service.fos_endpoint;
             let desired = [
                 Change {
                     resource: "condition".into(),
                     name: condition.clone(),
                     action: "upsert".into(),
-                    body: json!({"name":condition,"type":"REQUEST","priority":5,"statement":format!("req.http.x-flp-fos-region == \"{}\"",service.fos_region)}),
+                    body: json!({"name":condition,"type":"REQUEST","priority":5,"statement":format!("req.http.x-fla-fos-region == \"{}\"",service.fos_region)}),
                 },
                 Change {
                     resource: "backend".into(),
@@ -1450,7 +1450,7 @@ pub fn front(
                 .front_source_version
                 .ok_or_else(|| Error::new(409, "front_source_missing"))?;
             let versions = context.api("GET", &format!("/service/{sid}/version"), token, None)?;
-            let tag = format!("flp-front-job:{}", job.id);
+            let tag = format!("fla-front-job:{}", job.id);
             if let Some(number) = list(&versions)?
                 .iter()
                 .filter(|v| v["comment"] == tag && v["locked"] != true && v["active"] != true)

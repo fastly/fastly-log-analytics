@@ -2632,7 +2632,7 @@ async function runRollup(
       }
       if (missingInPass.length > 0) {
         if (manifest?.summaryFirst) {
-          console.warn(`flp: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
+          console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
           return null;
         }
         shouldReplan = true;
@@ -2711,7 +2711,7 @@ async function runRollup(
     const result = await raceAbort(pending);
     if (shouldReplan) {
       for (const key of missingInPass) {
-        console.warn(`flp: summary ${key} is listed but missing; planning without it`);
+        console.warn(`fla: summary ${key} is listed but missing; planning without it`);
         missing.add(key);
       }
       for (const key of rejectedInPass) {

@@ -76,7 +76,7 @@ describe("cloudScoringControlBridge", () => {
           enabled: true,
           scoring: {
             scoring_service_id: "scorer-123",
-            scoring_service_name: "flp-scorer-svc-1",
+            scoring_service_name: "fla-scorer-svc-1",
             scoring_domain: "scorer.example.com",
             matrix_version: "2026-11-27-01",
             enabled_at: "2026-11-27T10:00:00Z",
@@ -92,7 +92,7 @@ describe("cloudScoringControlBridge", () => {
     expect(await res?.json()).toMatchObject({
       enabled: true,
       scoring_service_id: "scorer-123",
-      scoring_service_name: "flp-scorer-svc-1",
+      scoring_service_name: "fla-scorer-svc-1",
       scoring_domain: "scorer.example.com",
       matrix_version: "2026-11-27-01",
       enabled_at: "2026-11-27T10:00:00Z",

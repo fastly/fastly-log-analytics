@@ -10,7 +10,7 @@ import {
 
 // Cloud's attach mode logs a service whose capture VCL another install
 // manages; Cloud then owns only its marker, this endpoint and its condition.
-export const ATTACH_ENDPOINT_NAME = "FLP Cloud Logs"
+export const ATTACH_ENDPOINT_NAME = "FLA Cloud Logs"
 
 const ATTACHABLE_ERRORS = new Set(["service_managed_by_other_install", "managed_resources_not_owned"])
 

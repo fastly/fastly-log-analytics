@@ -2,7 +2,7 @@
 sub http_requests_redirect_to_https {
   testing.inject_variable("req.is_ssl", false);
   set req.url = "/usage?service=fixture";
-  set req.http.Host = "flp.example";
+  set req.http.Host = "fla.example";
   testing.call_subroutine("vcl_recv");
   assert.error(801);
 }
@@ -12,10 +12,10 @@ sub http_requests_redirect_to_https {
 sub https_redirect_preserves_host_path_and_query {
   set obj.status = 801;
   set req.url = "/usage?service=fixture";
-  set req.http.Host = "flp.example";
+  set req.http.Host = "fla.example";
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 308);
-  assert.equal(obj.http.Location, "https://flp.example/usage?service=fixture");
+  assert.equal(obj.http.Location, "https://fla.example/usage?service=fixture");
   assert.state(deliver);
 }
 
@@ -100,12 +100,12 @@ sub https_redirect_normalizes_leading_slashes_and_rejects_malformed_host {
   set obj.status = 801;
   set req.url = "/dashboard";
   set req.http.Host = "logs.example.com";
-  set req.http.x-flp-fos-service = "spoofed";
-  set req.http.x-flp-api-file = "1";
+  set req.http.x-fla-fos-service = "spoofed";
+  set req.http.x-fla-api-file = "1";
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 308);
-  assert.is_notset(req.http.x-flp-fos-service);
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-fos-service);
+  assert.is_notset(req.http.x-fla-api-file);
   assert.state(deliver);
 }
 
@@ -114,12 +114,12 @@ sub https_redirect_normalizes_leading_slashes_and_rejects_malformed_host {
 sub http_redirect_scrubs_spoofed_fos_headers_before_error_801 {
   testing.inject_variable("req.is_ssl", false);
   set req.url = "/usage?service=fixture";
-  set req.http.Host = "flp.example";
-  set req.http.x-flp-fos-service = "spoofed";
-  set req.http.x-flp-api-file = "1";
+  set req.http.Host = "fla.example";
+  set req.http.x-fla-fos-service = "spoofed";
+  set req.http.x-fla-api-file = "1";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-fos-service);
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-fos-service);
+  assert.is_notset(req.http.x-fla-api-file);
   assert.error(801);
 }
 
@@ -167,14 +167,14 @@ sub private_api_queries_keep_the_complete_cache_key {
 // @scope: recv
 sub overwrites_untrusted_front_key_and_client_ip {
   testing.inject_variable("req.is_ssl", true);
-  set req.http.x-flp-front-key = "attacker";
-  set req.http.x-flp-front-rl = "attacker";
+  set req.http.x-fla-front-key = "attacker";
+  set req.http.x-fla-front-rl = "attacker";
   set req.http.Fastly-Client-IP = "192.0.2.99";
   testing.inject_variable("client.ip", "192.0.2.10");
   set req.url = "/api/admin/users";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.http.x-flp-front-key, "test-front-key-not-a-live-secret");
-  assert.equal(req.http.x-flp-front-rl, "1");
+  assert.equal(req.http.x-fla-front-key, "test-front-key-not-a-live-secret");
+  assert.equal(req.http.x-fla-front-rl, "1");
   assert.equal(req.http.Fastly-Client-IP, "192.0.2.10");
   assert.state(pass);
 }
@@ -184,7 +184,7 @@ sub overwrites_untrusted_front_key_and_client_ip {
 sub static_assets_drop_cookies {
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_next/static/chunks/abc123.js";
-  set req.http.Cookie = "flp_session=private";
+  set req.http.Cookie = "fla_session=private";
   testing.call_subroutine("vcl_recv");
   assert.is_notset(req.http.Cookie);
   assert.state(lookup);
@@ -206,7 +206,7 @@ sub clock_normalizes_query_string_for_sleep_ttl_caching {
   set req.url = "/_tick?b=7";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.url, "/_tick");
-  assert.equal(req.http.x-flp-tick, "1");
+  assert.equal(req.http.x-fla-tick, "1");
   assert.state(lookup);
 }
 
@@ -215,10 +215,10 @@ sub clock_normalizes_query_string_for_sleep_ttl_caching {
 sub clock_continue_with_the_cdn_key_skips_the_cache {
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "1";
+  set req.http.x-fla-continue = "1";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.http.x-flp-tick, "1");
+  assert.equal(req.http.x-fla-tick, "1");
   assert.state(pass);
 }
 
@@ -227,7 +227,7 @@ sub clock_continue_with_the_cdn_key_skips_the_cache {
 sub clock_continue_without_the_cdn_key_stays_cached {
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "1";
+  set req.http.x-fla-continue = "1";
   set req.http.x-fastly-key = "wrong";
   testing.call_subroutine("vcl_recv");
   assert.state(lookup);
@@ -238,7 +238,7 @@ sub clock_continue_without_the_cdn_key_stays_cached {
 sub clock_ignores_a_client_sent_pass_marker {
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_tick";
-  set req.http.x-flp-tick-pass = "1";
+  set req.http.x-fla-tick-pass = "1";
   testing.call_subroutine("vcl_recv");
   assert.state(lookup);
 }
@@ -250,7 +250,7 @@ sub flush_clock_normalizes_query_string_for_sleep_ttl_caching {
   set req.url = "/_flush?b=7";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.url, "/_flush");
-  assert.equal(req.http.x-flp-tick, "1");
+  assert.equal(req.http.x-fla-tick, "1");
   assert.state(lookup);
 }
 
@@ -268,7 +268,7 @@ sub flush_clock_rejects_other_methods {
 // @scope: fetch
 sub flush_success_is_cached_for_the_one_second_bucket_with_zero_grace {
   set req.url = "/_flush?b=1";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 200;
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
@@ -287,7 +287,7 @@ sub static_has_year_ttl_and_surrogate_key {
   assert.equal(beresp.ttl, 31536000s);
   assert.equal(beresp.http.Cache-Control, "public, max-age=31536000, immutable");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
 }
 
 
@@ -310,7 +310,7 @@ sub public_html_has_minute_ttl_and_surrogate_key {
   set beresp.http.Content-Type = "text/html; charset=utf-8";
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.ttl, 60s);
-  assert.equal(beresp.http.Surrogate-Key, "flp-html");
+  assert.equal(beresp.http.Surrogate-Key, "fla-html");
 }
 
 
@@ -320,11 +320,11 @@ sub public_static_assets_are_cached_like_html {
   set beresp.status = 200;
   set beresp.http.Content-Type = "text/x-component";
   set beresp.http.Cache-Control = "public, max-age=60";
-  set beresp.http.Surrogate-Key = "flp-html";
+  set beresp.http.Surrogate-Key = "fla-html";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 60s);
-  assert.equal(beresp.http.Surrogate-Key, "flp-html");
+  assert.equal(beresp.http.Surrogate-Key, "fla-html");
   assert.state(deliver);
 }
 
@@ -355,9 +355,9 @@ sub undeclared_non_html_responses_are_not_cached {
 
 // @scope: deliver
 sub strips_internal_auth_failure_marker {
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
-  assert.is_notset(resp.http.x-flp-auth-fail);
+  assert.is_notset(resp.http.x-fla-auth-fail);
 }
 
 
@@ -432,9 +432,9 @@ sub trailing_slash_challenge_is_rate_limited {
 sub edge_hop_strips_marker_and_counts_failure() {
   set req.http.Fastly-Client-IP = "192.0.2.57";
   testing.inject_variable("fastly.ff.visits_this_service", "0");
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
-  assert.is_notset(resp.http.x-flp-auth-fail);
+  assert.is_notset(resp.http.x-fla-auth-fail);
   declare local var.count INTEGER;
   set var.count = ratelimit.ratecounter_increment(auth_fail_rc, "192.0.2.57", 0);
   assert.equal(var.count, 1);
@@ -446,7 +446,7 @@ sub nine_failures_do_not_box_client {
   set req.http.Fastly-Client-IP = "192.0.2.55";
   declare local var.count INTEGER;
   set var.count = ratelimit.ratecounter_increment(auth_fail_rc, "192.0.2.55", 8);
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
   assert.false(ratelimit.penaltybox_has(auth_fail_pb, "192.0.2.55"));
 }
@@ -457,7 +457,7 @@ sub tenth_failure_boxes_client {
   set req.http.Fastly-Client-IP = "192.0.2.55";
   declare local var.count INTEGER;
   set var.count = ratelimit.ratecounter_increment(auth_fail_rc, "192.0.2.55", 9);
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
   assert.true(ratelimit.penaltybox_has(auth_fail_pb, "192.0.2.55"));
 }
@@ -476,8 +476,8 @@ sub successful_auth_does_not_increment_failure_counter {
 // @scope: recv
 sub absent_dictionary_key_fails_closed {
   testing.inject_variable("req.is_ssl", true);
-  testing.table_set(flp_front_auth, "front_key", "");
-  set req.http.x-flp-front-key = "attacker";
+  testing.table_set(fla_front_auth, "front_key", "");
+  set req.http.x-fla-front-key = "attacker";
   testing.call_subroutine("vcl_recv");
   assert.error(620);
 }
@@ -499,7 +499,7 @@ sub cookie_setting_html_never_becomes_public {
   set req.url = "/sign-in";
   set beresp.status = 200;
   set beresp.http.Content-Type = "text/html";
-  set beresp.http.Set-Cookie = "flp_session=private";
+  set beresp.http.Set-Cookie = "fla_session=private";
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.cacheable);
   assert.state(pass);
@@ -509,9 +509,9 @@ sub cookie_setting_html_never_becomes_public {
 // @scope: fetch
 sub tick_success_is_cached_for_the_one_second_bucket_with_zero_grace {
   set req.url = "/_tick?b=1";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 200;
-  set beresp.http.Set-Cookie = "flp_session=unexpected";
+  set beresp.http.Set-Cookie = "fla_session=unexpected";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 1s);
@@ -524,9 +524,9 @@ sub tick_success_is_cached_for_the_one_second_bucket_with_zero_grace {
 // @scope: fetch
 sub tick_honors_compute_sleep_ttl_and_strips_internal_and_security_headers {
   set req.url = "/_tick";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 200;
-  set beresp.http.x-flp-tick-ttl = "47";
+  set beresp.http.x-fla-tick-ttl = "47";
   set beresp.http.Vary = "Cookie";
   set beresp.http.content-security-policy = "default-src 'self'";
   set beresp.http.strict-transport-security = "max-age=31536000; includeSubDomains";
@@ -536,11 +536,11 @@ sub tick_honors_compute_sleep_ttl_and_strips_internal_and_security_headers {
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 47s);
   assert.equal(beresp.grace, 0s);
-  assert.equal(beresp.http.Surrogate-Key, "flp-clock");
+  assert.equal(beresp.http.Surrogate-Key, "fla-clock");
   // Falco 2.0.1 hardcodes fastly.ff.visits_this_service = 1 in vcl_fetch (shield hop),
-  // where x-flp-tick-ttl is preserved for the edge POP; visits_this_service == 0 edge
+  // where x-fla-tick-ttl is preserved for the edge POP; visits_this_service == 0 edge
   // stripping is verified in test_shield_safe_vcl_contracts_falco_cannot_inject.
-  assert.equal(beresp.http.x-flp-tick-ttl, "47");
+  assert.equal(beresp.http.x-fla-tick-ttl, "47");
   assert.is_notset(beresp.http.Vary);
   assert.is_notset(beresp.http.content-security-policy);
   assert.is_notset(beresp.http.strict-transport-security);
@@ -553,14 +553,14 @@ sub tick_honors_compute_sleep_ttl_and_strips_internal_and_security_headers {
 // @scope: fetch
 sub tick_subtracts_shield_age_from_edge_sleep_ttl {
   set req.url = "/_tick";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 200;
-  set beresp.http.x-flp-tick-ttl = "47";
+  set beresp.http.x-fla-tick-ttl = "47";
   set beresp.http.Age = "12";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 35s);
-  assert.equal(beresp.http.x-flp-tick-ttl, "47");
+  assert.equal(beresp.http.x-fla-tick-ttl, "47");
   assert.state(deliver);
 }
 
@@ -568,14 +568,14 @@ sub tick_subtracts_shield_age_from_edge_sleep_ttl {
 // @scope: fetch
 sub tick_clamps_nonpositive_sleep_ttl_to_one_second {
   set req.url = "/_tick";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 200;
-  set beresp.http.x-flp-tick-ttl = "0";
+  set beresp.http.x-fla-tick-ttl = "0";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 1s);
   assert.equal(beresp.grace, 0s);
-  assert.equal(beresp.http.x-flp-tick-ttl, "0");
+  assert.equal(beresp.http.x-fla-tick-ttl, "0");
   assert.state(deliver);
 }
 
@@ -583,7 +583,7 @@ sub tick_clamps_nonpositive_sleep_ttl_to_one_second {
 // @scope: fetch
 sub tick_failures_are_collapsed_for_the_bucket {
   set req.url = "/_tick?b=1";
-  set req.http.x-flp-tick = "1";
+  set req.http.x-fla-tick = "1";
   set beresp.status = 500;
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
@@ -621,7 +621,7 @@ sub static_export_protected_variants_are_never_cached {
 sub duckdb_assets_drop_cookies_and_are_looked_up {
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
-  set req.http.Cookie = "flp_session=private";
+  set req.http.Cookie = "fla_session=private";
   testing.call_subroutine("vcl_recv");
   assert.is_notset(req.http.Cookie);
   assert.state(lookup);
@@ -636,7 +636,7 @@ sub accept_encoding_prefers_brotli_then_gzip_for_precompressed_assets {
   set req.http.Accept-Encoding = "gzip";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "br, gzip");
-  assert.equal(req.http.x-flp-gzip, "1");
+  assert.equal(req.http.x-fla-gzip, "1");
   set req.http.Fastly-Orig-Accept-Encoding = "br";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "br");
@@ -644,10 +644,10 @@ sub accept_encoding_prefers_brotli_then_gzip_for_precompressed_assets {
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "gzip");
   set req.http.Fastly-Orig-Accept-Encoding = "deflate";
-  set req.http.x-flp-gzip = "1";
+  set req.http.x-fla-gzip = "1";
   testing.call_subroutine("vcl_recv");
   assert.is_notset(req.http.Accept-Encoding);
-  assert.is_notset(req.http.x-flp-gzip);
+  assert.is_notset(req.http.x-fla-gzip);
 }
 
 
@@ -675,7 +675,7 @@ sub duckdb_versioned_core_is_immutable_for_a_year {
   assert.equal(beresp.http.Cache-Control, "public, max-age=31536000, immutable");
   assert.equal(beresp.http.Content-Type, "application/wasm");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
   assert.state(deliver);
 
   set req.url = "/duckdb/1.33.1-dev57.0/duckdb-browser-eh.worker.js";
@@ -708,7 +708,7 @@ sub duckdb_has_day_ttl_and_revalidates {
     "public, max-age=86400, must-revalidate"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
   assert.state(deliver);
 }
 
@@ -725,14 +725,14 @@ sub geo_has_day_ttl_and_revalidates {
     "public, max-age=86400, must-revalidate"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
 }
 
 
 // @scope: recv
 sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
   testing.inject_variable("req.is_ssl", true);
-  set req.http.Cookie = "flp_session=user-session";
+  set req.http.Cookie = "fla_session=user-session";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br";
   set req.url = "/geo/asn-names.tsv?v=1";
   testing.call_subroutine("vcl_recv");
@@ -760,7 +760,7 @@ sub geo_asn_names_from_compute_is_cached_in_vcl {
   );
   assert.equal(beresp.http.Vary, "Accept-Encoding");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
   assert.state(deliver);
 }
 
@@ -777,14 +777,14 @@ sub maplibre_worker_has_day_ttl_and_revalidates {
     "public, max-age=86400, must-revalidate"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "flp-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
 }
 
 
 // @scope: fetch
 sub large_json_api_responses_are_gzipped_but_still_passed {
   set req.url = "/api/dashboard/summary";
-  set req.http.x-flp-gzip = "1";
+  set req.http.x-fla-gzip = "1";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/json";
   set beresp.http.x-compress-hint = "on";
@@ -801,13 +801,13 @@ sub large_json_api_responses_are_gzipped_but_still_passed {
 // @scope: fetch
 sub unhinted_json_and_non_gzip_clients_are_not_compressed {
   set req.url = "/api/me";
-  set req.http.x-flp-gzip = "1";
+  set req.http.x-fla-gzip = "1";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/json";
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.gzip);
   set beresp.http.x-compress-hint = "on";
-  unset req.http.x-flp-gzip;
+  unset req.http.x-fla-gzip;
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.gzip);
 }
@@ -816,7 +816,7 @@ sub unhinted_json_and_non_gzip_clients_are_not_compressed {
 // @scope: fetch
 sub parquet_and_encoded_responses_are_never_compressed {
   set req.url = "/api/query/file";
-  set req.http.x-flp-gzip = "1";
+  set req.http.x-fla-gzip = "1";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/vnd.apache.parquet";
   set beresp.http.x-compress-hint = "on";
@@ -833,8 +833,8 @@ sub parquet_and_encoded_responses_are_never_compressed {
 // @scope: fetch
 sub fos_parquet_is_never_compressed {
   set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/request/a.parquet";
-  set req.http.x-flp-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
-  set req.http.x-flp-gzip = "1";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-gzip = "1";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/octet-stream";
   set beresp.http.x-compress-hint = "on";
@@ -848,13 +848,13 @@ sub ipv6_same_64_subnet_shares_failure_counter_and_penalty_box {
   testing.inject_variable("fastly.ff.visits_this_service", "0");
   declare local var.i INTEGER;
   set req.http.Fastly-Client-IP = "2001:db8:abcd:1234::1";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
   set var.i = ratelimit.ratecounter_increment(auth_fail_rc, "v6:536939960:2882343476", 8);
   assert.false(ratelimit.penaltybox_has(auth_fail_pb, "v6:536939960:2882343476"));
 
   set req.http.Fastly-Client-IP = "2001:0db8:abcd:1234:ffff:eeee:dddd:cccc";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");
   assert.true(ratelimit.penaltybox_has(auth_fail_pb, "v6:536939960:2882343476"));
   assert.false(ratelimit.penaltybox_has(auth_fail_pb, "v6:536939960:2882343477"));
@@ -885,7 +885,7 @@ sub penalty_box_blocks_fos_parquet_and_signin_before_rewrites_while_keeping_publ
   assert.error(618);
 
   unset req.http.x-fastly-key;
-  set req.http.Cookie = "flp_session=test-session";
+  set req.http.Cookie = "fla_session=test-session";
   set req.url = "/fos/pq/fixture-scope/processed/request/a.parquet";
   testing.call_subroutine("vcl_recv");
   assert.error(618);
@@ -957,147 +957,147 @@ sub edge_auth_denials_emit_auth_fail_marker_and_clear_bad_cdn_cookies {
   set obj.status = 621;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 404);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 
-  unset obj.http.x-flp-auth-fail;
+  unset obj.http.x-fla-auth-fail;
   set obj.status = 622;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 403);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 
-  unset obj.http.x-flp-auth-fail;
+  unset obj.http.x-fla-auth-fail;
   set obj.status = 624;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 403);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 
-  unset obj.http.x-flp-auth-fail;
+  unset obj.http.x-fla-auth-fail;
   set obj.status = 629;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 403);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
   assert.true(obj.http.Set-Cookie ~ "Max-Age=0");
 
-  unset obj.http.x-flp-auth-fail;
+  unset obj.http.x-fla-auth-fail;
   unset obj.http.Set-Cookie;
   set obj.status = 626;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 400);
-  assert.is_notset(obj.http.x-flp-auth-fail);
+  assert.is_notset(obj.http.x-fla-auth-fail);
 }
 
 
 // @scope: recv
 sub strips_unauthenticated_clock_continue_on_tick_and_flush {
-  // Unauthenticated HTTPS /_tick with spoofed x-flp-continue: 20
+  // Unauthenticated HTTPS /_tick with spoofed x-fla-continue: 20
   testing.inject_variable("req.is_ssl", true);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
-  // Unauthenticated HTTPS /_flush with spoofed x-flp-continue: 20
+  // Unauthenticated HTTPS /_flush with spoofed x-fla-continue: 20
   set req.url = "/_flush";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
   // Wrong x-fastly-key on /_tick and /_flush over HTTPS
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   set req.http.x-fastly-key = "wrong-cdn-key";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
   set req.url = "/_flush";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   set req.http.x-fastly-key = "wrong-cdn-key";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
-  // Plain HTTP (!req.is_ssl) must NEVER honor x-flp-continue even with valid cdn_key
+  // Plain HTTP (!req.is_ssl) must NEVER honor x-fla-continue even with valid cdn_key
   testing.inject_variable("req.is_ssl", false);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
   set req.url = "/_flush";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
-  // Non-clock GET / must strip x-flp-continue even over HTTPS with valid cdn_key
+  // Non-clock GET / must strip x-fla-continue even over HTTPS with valid cdn_key
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/";
-  set req.http.x-flp-continue = "20";
+  set req.http.x-fla-continue = "20";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 }
 
 
 // @scope: recv
 sub shield_hop_strips_unauth_continue_and_preserves_auth_continue {
-  // Shield hop (visits_this_service == 1) without valid x-fastly-key must strip x-flp-continue & x-flp-tick-pass
+  // Shield hop (visits_this_service == 1) without valid x-fastly-key must strip x-fla-continue & x-fla-tick-pass
   testing.inject_variable("req.is_ssl", true);
   testing.inject_variable("fastly.ff.visits_this_service", 1);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "20";
-  set req.http.x-flp-tick-pass = "1";
+  set req.http.x-fla-continue = "20";
+  set req.http.x-fla-tick-pass = "1";
   unset req.http.x-fastly-key;
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
-  // Shield hop over plain HTTP must strip x-flp-continue even with valid x-fastly-key
+  // Shield hop over plain HTTP must strip x-fla-continue even with valid x-fastly-key
   testing.inject_variable("req.is_ssl", false);
   set req.url = "/_flush";
-  set req.http.x-flp-continue = "20";
-  set req.http.x-flp-tick-pass = "1";
+  set req.http.x-fla-continue = "20";
+  set req.http.x-fla-tick-pass = "1";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-continue);
-  assert.is_notset(req.http.x-flp-tick-pass);
+  assert.is_notset(req.http.x-fla-continue);
+  assert.is_notset(req.http.x-fla-tick-pass);
   assert.state(lookup);
 
-  // Authenticated HTTPS control at edge (visits_this_service == 0) preserves x-flp-continue & sets x-flp-tick-pass
+  // Authenticated HTTPS control at edge (visits_this_service == 0) preserves x-fla-continue & sets x-fla-tick-pass
   testing.inject_variable("req.is_ssl", true);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.url = "/_tick";
-  set req.http.x-flp-continue = "2";
+  set req.http.x-fla-continue = "2";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.http.x-flp-continue, "2");
-  assert.equal(req.http.x-flp-tick-pass, "1");
+  assert.equal(req.http.x-fla-continue, "2");
+  assert.equal(req.http.x-fla-tick-pass, "1");
   assert.state(pass);
 
-  // Authenticated HTTPS control at shield (visits_this_service == 1) on /_flush preserves x-flp-continue & x-flp-tick-pass
+  // Authenticated HTTPS control at shield (visits_this_service == 1) on /_flush preserves x-fla-continue & x-fla-tick-pass
   testing.inject_variable("fastly.ff.visits_this_service", 1);
   set req.url = "/_flush";
-  set req.http.x-flp-continue = "2";
+  set req.http.x-fla-continue = "2";
   set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.http.x-flp-continue, "2");
-  assert.equal(req.http.x-flp-tick-pass, "1");
+  assert.equal(req.http.x-fla-continue, "2");
+  assert.equal(req.http.x-fla-tick-pass, "1");
   assert.state(pass);
 }
 
@@ -1106,28 +1106,28 @@ sub shield_hop_strips_unauth_continue_and_preserves_auth_continue {
 sub edge_deliver_strips_internal_headers_and_surrogate_key {
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set resp.status = 200;
-  set resp.http.Surrogate-Key = "flp-html svc-123";
-  set resp.http.x-flp-auth-fail = "1";
-  set resp.http.x-flp-fos-bucket = "fla-0123456789abcdef01234567";
-  set resp.http.x-flp-fos-region = "us-east-1";
-  set resp.http.x-flp-fos-service = "svc123";
-  set resp.http.x-flp-tick-ttl = "10";
-  set resp.http.x-flp-worker-key = "internal-key";
-  set resp.http.x-flp-clock-secret = "internal-clock";
-  set resp.http.x-flp-shell = "admin";
-  set resp.http.x-flp-log-dropped = "3";
+  set resp.http.Surrogate-Key = "fla-html svc-123";
+  set resp.http.x-fla-auth-fail = "1";
+  set resp.http.x-fla-fos-bucket = "fla-0123456789abcdef01234567";
+  set resp.http.x-fla-fos-region = "us-east-1";
+  set resp.http.x-fla-fos-service = "svc123";
+  set resp.http.x-fla-tick-ttl = "10";
+  set resp.http.x-fla-worker-key = "internal-key";
+  set resp.http.x-fla-clock-secret = "internal-clock";
+  set resp.http.x-fla-shell = "admin";
+  set resp.http.x-fla-log-dropped = "3";
   set resp.http.x-compress-hint = "on";
   testing.call_subroutine("vcl_deliver");
   assert.is_notset(resp.http.Surrogate-Key);
-  assert.is_notset(resp.http.x-flp-auth-fail);
-  assert.is_notset(resp.http.x-flp-fos-bucket);
-  assert.is_notset(resp.http.x-flp-fos-region);
-  assert.is_notset(resp.http.x-flp-fos-service);
-  assert.is_notset(resp.http.x-flp-tick-ttl);
-  assert.is_notset(resp.http.x-flp-worker-key);
-  assert.is_notset(resp.http.x-flp-clock-secret);
-  assert.is_notset(resp.http.x-flp-shell);
-  assert.is_notset(resp.http.x-flp-log-dropped);
+  assert.is_notset(resp.http.x-fla-auth-fail);
+  assert.is_notset(resp.http.x-fla-fos-bucket);
+  assert.is_notset(resp.http.x-fla-fos-region);
+  assert.is_notset(resp.http.x-fla-fos-service);
+  assert.is_notset(resp.http.x-fla-tick-ttl);
+  assert.is_notset(resp.http.x-fla-worker-key);
+  assert.is_notset(resp.http.x-fla-clock-secret);
+  assert.is_notset(resp.http.x-fla-shell);
+  assert.is_notset(resp.http.x-fla-log-dropped);
   assert.is_notset(resp.http.x-compress-hint);
 }
 
@@ -1135,7 +1135,7 @@ sub edge_deliver_strips_internal_headers_and_surrogate_key {
 // @scope: deliver
 sub idempotent_read_api_deliver_restarts_once_on_5xx_only {
   set req.method = "GET";
-  unset req.http.x-flp-fos-service;
+  unset req.http.x-fla-fos-service;
   set req.url = "/api/files?from=a&to=b&view=summary&fork=1";
   set resp.status = 503;
   testing.call_subroutine("vcl_deliver");
@@ -1170,7 +1170,7 @@ sub idempotent_read_api_deliver_restarts_once_on_5xx_only {
 // @scope: error
 sub idempotent_read_api_error_restarts_once_on_5xx_excluding_620 {
   set req.method = "GET";
-  unset req.http.x-flp-fos-service;
+  unset req.http.x-fla-fos-service;
   set req.url = "/api/files?from=a&to=b&view=summary&fork=1";
   set obj.status = 503;
   testing.call_subroutine("vcl_error");

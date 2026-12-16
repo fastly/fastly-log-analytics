@@ -400,7 +400,7 @@ export async function createNodeBackend(): Promise<DuckDBBackend> {
       rejectWasm = reject;
     });
     wasmFailure.catch(() => {});
-    const cacheSym = Symbol.for("flp.duckdb.nodeWasmModuleCache");
+    const cacheSym = Symbol.for("fla.duckdb.nodeWasmModuleCache");
     const globalHolder = globalThis as unknown as Record<
       symbol,
       Map<string, Promise<WebAssembly.Module>> | undefined
@@ -1708,8 +1708,8 @@ type ParquetGroup = {
   tsType: string;
 };
 
-const FILE_COLUMN = `"__flp_file"`;
-const FILENAME_COLUMN = "__flp_filename";
+const FILE_COLUMN = `"__fla_file"`;
+const FILENAME_COLUMN = "__fla_filename";
 const FIELD_GROUP = 6;
 /** Filtered rows above which a statement rescans rather than materializes. */
 const MATERIALIZE_ROWS = 500_000;

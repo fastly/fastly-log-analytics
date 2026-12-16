@@ -633,7 +633,7 @@ export interface CronRunRow {
   /** `<root>-<cron_kind>`: every stage row of one clock, flush or manual root shares `<root>`. */
   run_id?: string;
   trigger?: string;
-  /** flp-worker executions the clock execution that wrote this row dispatched. */
+  /** fla-worker executions the clock execution that wrote this row dispatched. */
   worker_executions?: number;
   listed_files?: number;
   converted_files?: number;
@@ -844,7 +844,7 @@ function workerVcpuMs(run: CronRunRow): number {
   return detailNumber(run, "worker_vcpu_ms");
 }
 
-/** Stages that run in their own flp-worker execution, so their `vcpu_ms` is the worker's. */
+/** Stages that run in their own fla-worker execution, so their `vcpu_ms` is the worker's. */
 const WORKER_CRON_KINDS = new Set([
   "retention_sweep",
   "log_compact",

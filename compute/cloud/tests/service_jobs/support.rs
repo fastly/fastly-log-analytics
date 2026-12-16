@@ -320,7 +320,7 @@ impl Runtime for Platform {
     fn config(&self, key: &str) -> Result<Option<String>, String> {
         Ok(Some(
             match key {
-                "flp_service_id" => "fixtureApp",
+                "fla_service_id" => "fixtureApp",
                 "worker_service_id" => "fixtureWorker",
                 "front_service_id" => "fixtureFront",
                 "install_name" => "fixture",
@@ -653,7 +653,7 @@ impl Runtime for Platform {
         fastly_log_analytics::shell::CoreCacheError,
     > {
         self.metadata_reads.lock().unwrap().push(key.to_owned());
-        if !self.enable_status_cache.load(Ordering::SeqCst) || !key.starts_with("flp-status-") {
+        if !self.enable_status_cache.load(Ordering::SeqCst) || !key.starts_with("fla-status-") {
             return Err(fastly_log_analytics::shell::CoreCacheError::Unsupported);
         }
         Ok(self.status_cache.lock().unwrap().get(key).cloned())
@@ -667,7 +667,7 @@ impl Runtime for Platform {
             Option<fastly_log_analytics::shell::CoreCacheEntry>,
         ) -> fastly_log_analytics::shell::CoreCacheEntry,
     ) -> Result<(), fastly_log_analytics::shell::CoreCacheError> {
-        if !self.enable_status_cache.load(Ordering::SeqCst) || !key.starts_with("flp-status-") {
+        if !self.enable_status_cache.load(Ordering::SeqCst) || !key.starts_with("fla-status-") {
             return Err(fastly_log_analytics::shell::CoreCacheError::Unsupported);
         }
         let old = self.status_cache.lock().unwrap().get(key).cloned();

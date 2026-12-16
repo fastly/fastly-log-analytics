@@ -206,7 +206,7 @@ fn pending_source_request(fake: &Fake, svc: &Service) -> fastly_log_analytics::h
     fastly_log_analytics::http::Request {
         method: "POST".into(),
         path: ingest::worker::PATH.into(),
-        headers: [("x-flp-worker-key".into(), "fos-secret".into())].into(),
+        headers: [("x-fla-worker-key".into(), "fos-secret".into())].into(),
         body: body.to_string().into_bytes(),
     }
 }
@@ -583,7 +583,7 @@ fn internal_worker_requests_are_read_past_the_public_body_cap() {
         method: "POST".into(),
         path: path.into(),
         headers: key
-            .map(|k| [("x-flp-worker-key".into(), k.into())].into())
+            .map(|k| [("x-fla-worker-key".into(), k.into())].into())
             .unwrap_or_default(),
         body: Vec::new(),
     };

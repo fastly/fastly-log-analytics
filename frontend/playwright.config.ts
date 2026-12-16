@@ -17,7 +17,7 @@ export const E2E_BACKEND_PORT = BACKEND_PORT
 export const E2E_FRONTEND_PORT = FRONTEND_PORT
 
 const isCI = !!process.env.CI
-const IS_CLOUD_NATIVE = process.env.FLP_E2E_NATIVE === '1'
+const IS_CLOUD_NATIVE = process.env.FLA_E2E_NATIVE === '1'
 
 export default defineConfig({
   testDir: './e2e',

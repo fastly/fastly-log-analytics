@@ -1,6 +1,6 @@
 # delete_data
 
-Admin-initiated, fenced background job that clears a service's ingested request and RUM Parquet datasets, summary bundles, NGWAF bot summaries, and KV watermarks/state cleanly across multiple `flp-worker` executions (`reset:delete_data`).
+Admin-initiated, fenced background job that clears a service's ingested request and RUM Parquet datasets, summary bundles, NGWAF bot summaries, and KV watermarks/state cleanly across multiple `fla-worker` executions (`reset:delete_data`).
 
 > **High-Scale Edition:** Deleting service data in High-Scale runs synchronously with SSE streaming via `POST /api/admin/reset-logs` (`reset-rum`), truncating ClickHouse partitions and removing PostgreSQL metadata / FOS Archive objects (`docs/pages/admin/overview.md`).
 

@@ -1,6 +1,6 @@
 # Cloud Serverless Crons (`compute/cloud`)
 
-`flp`'s tick-driven background jobs for the **Cloud Serverless** edition (`compute/cloud/`). Two health-check probes run from every Fastly POP at the clock interval: half the shortest log period, clamped to 1–30 s (`clock_interval_ms`), so **30 s** for every saved Cloud install (log periods are at least 60 s). The IAD shield caches each answer for the sleep TTL Compute returns (up to 60 s while idle, dropping to a 1 s floor only while active/due), and a turn that stops with work left starts the next one itself. On `/_tick` a dispatcher decides from a Core Cache schedule whether ingest (`request_ingest`, `rum_ingest`), `raw_delete`, `flp-worker` compaction, or a maintenance stage on `flp-worker` is due; on `/_flush` it decides whether the operational-log flush is due. Idle probes do nothing and write nothing.
+`fla`'s tick-driven background jobs for the **Cloud Serverless** edition (`compute/cloud/`). Two health-check probes run from every Fastly POP at the clock interval: half the shortest log period, clamped to 1–30 s (`clock_interval_ms`), so **30 s** for every saved Cloud install (log periods are at least 60 s). The IAD shield caches each answer for the sleep TTL Compute returns (up to 60 s while idle, dropping to a 1 s floor only while active/due), and a turn that stops with work left starts the next one itself. On `/_tick` a dispatcher decides from a Core Cache schedule whether ingest (`request_ingest`, `rum_ingest`), `raw_delete`, `fla-worker` compaction, or a maintenance stage on `fla-worker` is due; on `/_flush` it decides whether the operational-log flush is due. Idle probes do nothing and write nothing.
 
 > **High-Scale Edition:** High-Scale deployments schedule background jobs in FastAPI APScheduler (`docs/cron/README.md`) + stateless ingest workers (`python -m backend.high_scale.worker`); see [`docs/cron/README.md`](../../cron/README.md).
 >
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-`flp` has no server, no scheduler process, and no state that survives between requests. Each "cron" here is one stage run during a single Compute execution: in `crate::admin::record_tick`, in `crate::admin::record_flush`, or in a `flp-worker` execution the tick dispatches. All state lives in KV, Core Cache and FOS.
+`fla` has no server, no scheduler process, and no state that survives between requests. Each "cron" here is one stage run during a single Compute execution: in `crate::admin::record_tick`, in `crate::admin::record_flush`, or in a `fla-worker` execution the tick dispatches. All state lives in KV, Core Cache and FOS.
 
 ## Why it exists
 
@@ -18,13 +18,13 @@ Compute only runs when a request arrives. The front VCL service supplies that re
 
 The clock and the tick orchestration are documented in [clock.md](clock.md). In summary:
 - A VCL health check probes `/_tick` from every POP at the clock interval (30 s on Cloud), which every reconcile sets on both clock checks (`clock_interval_ms`, `compute/cloud/src/admin/reconcile.rs`); VCL caches the answer at the IAD shield for 1 s, or for the sleep TTL Compute returns while nothing is due (up to 60 s), so at most about one probe a second reaches Compute. Compute answers 200 at once, then calls `crate::admin::record_tick` (`compute/cloud/src/shell.rs`). A turn that leaves work starts the next one by calling its own `/_tick` with the CDN key, which the front passes past its cache (up to `MAX_CLOCK_CONTINUATIONS` = 3 in a row; [clock.md](clock.md)).
-- `record_tick` claims the Core Cache schedule record `flp-sched-v1` with one atomic replace (`compute/cloud/src/admin/schedule.rs`). Off-shield, idle and busy ticks stop there with no backend call (steady-state idle dispatches are batched in Core Cache via `IDLE_WRITE_BATCH = 6` / `deferred_idle`). A due tick takes a 55 s lease and runs `request_ingest` (plus `rum_ingest` when RUM is enabled, dispatching one maintenance stage request and optional compact-only `StageRequest` beside the shards) → `raw_delete` → rows → `cron:state` save → lease release.
+- `record_tick` claims the Core Cache schedule record `fla-sched-v1` with one atomic replace (`compute/cloud/src/admin/schedule.rs`). Off-shield, idle and busy ticks stop there with no backend call (steady-state idle dispatches are batched in Core Cache via `IDLE_WRITE_BATCH = 6` / `deferred_idle`). A due tick takes a 55 s lease and runs `request_ingest` (plus `rum_ingest` when RUM is enabled, dispatching one maintenance stage request and optional compact-only `StageRequest` beside the shards) → `raw_delete` → rows → `cron:state` save → lease release.
 - Request ingest is due once per `log_period` (at least 60 s) after `INGEST_GRACE_S` (`12` s), and on every tick while `more_pending` remains. RUM ingest uses `rum_grace_s = 12` (with no 120 s `SETTLE_S` holdback: newly listed immutable `raw/rum/` objects convert immediately on close, deduplicated via `rum_recent_candidates` / `RUM_RECENT_DONE_FIELD` in `ingest/mod.rs`). Maintenance is due every `MAINT_INTERVAL_S` (`120` s), or `MAINT_CATCHUP_S` (`2` s) while `summary_bundle` has work; compaction runs as its own job every `COMPACT_INTERVAL_S` (`30` s), or `COMPACT_CATCHUP_S` (`2` s) while behind; while `jobs.ingest.more_pending` is set the catch-up cadence yields and compaction waits its full interval (`compact_at`, `admin/schedule.rs`). The Config Store keys `grace_s` and `run_interval_s` are written at provisioning for setup-check compatibility but ignored. Durable per-job state is in KV `cron:state.jobs`; the cache record mirrors it and is rebuilt after an eviction.
-- The maintenance stage runs on `flp-worker` (`/_internal/stage`): a pending Delete Data job first, then the first of the 8 `MAINT_STAGES` (`retention_sweep` → `log_compact` → `delete_history` → `storage_reconcile` → `summary_bundle` → `request_compact` [always skipped; runs in its own compaction job] → `delete_data` → `ngwaf_bots`) from `cron:state.maint_next` that has work ([stage-worker.md](stage-worker.md)).
-- A second health check probes `/_flush` the same way. `crate::admin::record_flush` claims its own record `flp-flush-sched-v1` and runs log_flush, alone in its execution, at most once a minute when idle and on the next probe while work remains.
+- The maintenance stage runs on `fla-worker` (`/_internal/stage`): a pending Delete Data job first, then the first of the 8 `MAINT_STAGES` (`retention_sweep` → `log_compact` → `delete_history` → `storage_reconcile` → `summary_bundle` → `request_compact` [always skipped; runs in its own compaction job] → `delete_data` → `ngwaf_bots`) from `cron:state.maint_next` that has work ([stage-worker.md](stage-worker.md)).
+- A second health check probes `/_flush` the same way. `crate::admin::record_flush` claims its own record `fla-flush-sched-v1` and runs log_flush, alone in its execution, at most once a minute when idle and on the next probe while work remains.
 - Each execution has 32 backend calls, and KV operations charge the budget too (`BackendBudget`, `admin/transport.rs`). Each also has 64 Core Cache operations (`CACHE_OP_BUDGET`, `shell.rs`).
   - A stage is admitted only if its call need fits the remaining budget.
-  - Stage loops stop starting new work 40 s into the execution (`WALL_STOP`); the maintenance stage on `flp-worker` stops at 20 s (`STAGE_STOP`, `admin/stage.rs`).
+  - Stage loops stop starting new work 40 s into the execution (`WALL_STOP`); the maintenance stage on `fla-worker` stops at 20 s (`STAGE_STOP`, `admin/stage.rs`).
   - Unfinished work resumes from KV on the next tick.
 
 | Cron | `cron_kind` | Runs when | File |
@@ -32,11 +32,11 @@ The clock and the tick orchestration are documented in [clock.md](clock.md). In 
 | The clock (`/_tick`) | none (idle ticks counted on the next `cron_runs` row) | Probes every 30 s from each POP; shield-cached up to 60 s when idle (1 s floor while active/due), and self-continues at once after a turn that left work; decides what is due from `log_period` & maintenance intervals | [clock.md](clock.md) |
 | Request ingest | `request_ingest` | Once per `log_period` after `INGEST_GRACE_S` (`12` s), and every tick while a backlog remains | [request-ingest.md](request-ingest.md) |
 | RUM ingest | `rum_ingest` | Once per `rum.log_period` after `rum_grace_s` (`12` s), converting newly available `raw/rum/` objects immediately without 120 s settle holdback | [rum-ingest.md](rum-ingest.md) |
-| Ingest worker (`/_internal/ingest`) | none (reported by `request_ingest` / `rum_ingest`) | Per ingest shard, dispatched by the coordinator to `flp-worker` | [ingest-worker.md](ingest-worker.md) |
+| Ingest worker (`/_internal/ingest`) | none (reported by `request_ingest` / `rum_ingest`) | Per ingest shard, dispatched by the coordinator to `fla-worker` | [ingest-worker.md](ingest-worker.md) |
 | Raw delete | `raw_delete` | After a successful request/RUM ingest (when `delete_after` is on), and every tick while deletes remain queued | [raw-delete.md](raw-delete.md) |
 | The flush probe (`/_flush`) → log flush | `log_flush` | Probes every 30 s from each POP (shield-cached up to 60 s when idle); flushes at most once a minute when idle, back to back via continuation while work remains | [log-flush.md](log-flush.md) |
-| Stage worker (`/_internal/stage`) | none (each stage writes its own row) | Every `MAINT_INTERVAL_S` (`120` s) or `MAINT_CATCHUP_S` (`2` s) while bundles/delete need catch-up, dispatched to `flp-worker` | [stage-worker.md](stage-worker.md) |
-| Request and RUM compaction | `request_compact`, `rum_compact` | Every `COMPACT_INTERVAL_S` (`30` s) or `COMPACT_CATCHUP_S` (`2` s) on its own `flp-worker` execution when `compaction` is on (only every `COMPACT_INTERVAL_S` during ingest catch-up) | [compaction.md](compaction.md) |
+| Stage worker (`/_internal/stage`) | none (each stage writes its own row) | Every `MAINT_INTERVAL_S` (`120` s) or `MAINT_CATCHUP_S` (`2` s) while bundles/delete need catch-up, dispatched to `fla-worker` | [stage-worker.md](stage-worker.md) |
+| Request and RUM compaction | `request_compact`, `rum_compact` | Every `COMPACT_INTERVAL_S` (`30` s) or `COMPACT_CATCHUP_S` (`2` s) on its own `fla-worker` execution when `compaction` is on (only every `COMPACT_INTERVAL_S` during ingest catch-up) | [compaction.md](compaction.md) |
 | Summary bundle | `summary_bundle` | Its round-robin turn (and catch-up every `2` s) on the stage worker across `request`, `cmcd_summary`, and `rum` | [summary-bundle.md](summary-bundle.md) |
 | NGWAF verified bots sync | `ngwaf_bots` | Its round-robin turn on the stage worker (`SYNC_INTERVAL_S = 120` s) when NGWAF workspace + token exist | [ngwaf-bots.md](ngwaf-bots.md) |
 | Delete Data | `delete_data` | Before rotation + on its turn while an admin-started Delete Data job runs | [delete-data.md](delete-data.md) |
@@ -59,7 +59,7 @@ Provisioning, reconcile and teardown jobs (`job:<id>`) are not tick stages. They
 
 Runs are recorded in:
 - `cron:state.runs` (the last 50 runs, in KV);
-- `cron_runs` (one row per stage that ran, with `idle_ticks` and `idle_vcpu_ms` counting the idle probes before it, and `worker_executions` counting the flp-worker requests this execution sent, plus the peer executions its ingest relays started).
+- `cron_runs` (one row per stage that ran, with `idle_ticks` and `idle_vcpu_ms` counting the idle probes before it, and `worker_executions` counting the fla-worker requests this execution sent, plus the peer executions its ingest relays started).
 
 Idle probes write nothing. `cron_ticks` is retired.
 

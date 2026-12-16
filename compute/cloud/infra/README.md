@@ -3,12 +3,12 @@
 Run from the repository root. Planning needs no token and makes no requests:
 
 ```sh
-uv run compute/cloud/infra/provision.py bootstrap --name flp
+uv run compute/cloud/infra/provision.py bootstrap --name fla
 ```
 
-`--name` defaults to `flp`. It namespaces the three services and physical stores.
-Both Compute services use fixed resource-link aliases: `flp_config`,
-`flp_secrets` and `flp_state`.
+`--name` defaults to `fla`. It namespaces the three services and physical stores.
+Both Compute services use fixed resource-link aliases: `fla_config`,
+`fla_secrets` and `fla_state`.
 
 ## Create drafts
 
@@ -17,9 +17,9 @@ Only run this after approving resource creation in the target account:
 ```sh
 mkdir -p compute/cloud/pkg
 uv run compute/cloud/infra/provision.py bootstrap \
-  --name flp \
+  --name fla \
   --erl-service-id <existing-active-vcl-service-id> \
-  --inventory compute/cloud/pkg/flp-resources.local.json \
+  --inventory compute/cloud/pkg/fla-resources.local.json \
   --apply
 ```
 
@@ -46,7 +46,7 @@ The CLI falco-lints the selected VCL variant, refuses existing same-name service
 or stores, checkpoints IDs without secrets, links stores to both Compute drafts,
 and creates static TLS backends and the front's dictionaries, routes and clock.
 It validates the front draft but **does not upload packages or activate anything**.
-Deploy through `make cloud-build` and `make cloud-deploy NAME=<install>` from the repository root, which own frozen-source provenance, paired Compute activation and the `flp-html` purge.
+Deploy through `make cloud-build` and `make cloud-deploy NAME=<install>` from the repository root, which own frozen-source provenance, paired Compute activation and the `fla-html` purge.
 
 The default public origin is `https://fla-<24hex>.global.ssl.fastly.net` (generated opaque service label per install unless `--public-host` is set).
 `--public-host`, `--compute-host` and `--worker-host` override the domains.
@@ -66,8 +66,8 @@ without that override stops before creation.
 Both names run the same operation:
 
 ```sh
-uv run compute/cloud/infra/provision.py admin-setup-code --name flp --apply
-uv run compute/cloud/infra/provision.py admin-reset --name flp --apply
+uv run compute/cloud/infra/provision.py admin-setup-code --name fla --apply
+uv run compute/cloud/infra/provision.py admin-reset --name fla --apply
 ```
 
 Use `--secret-store-id` instead of name discovery when needed. Without `--apply`,
@@ -87,16 +87,16 @@ Both commands default to dry-run (`"writes": false`) and read credentials only f
 
 ```sh
 uv run compute/cloud/infra/provision.py front \
-  --inventory compute/cloud/pkg/flp-resources.local.json --apply
+  --inventory compute/cloud/pkg/fla-resources.local.json --apply
 ```
 
 This prepares and validates an unactivated draft. The release wrapper can call
 `prepare_front(api, inventory_path)` directly, then activate after its package
 and provenance checks.
 
-The root Makefile calls `deploy --name <name> --package pkg/flp.tar.gz` from `compute/cloud/`.
+The root Makefile calls `deploy --name <name> --package pkg/fla.tar.gz` from `compute/cloud/`.
 It reads `pkg/provenance.json` and defaults to `pkg/<name>-resources.local.json`;
-`FLP_INVENTORY` or `--inventory` selects another inventory. It checks the package
+`FLA_INVENTORY` or `--inventory` selects another inventory. It checks the package
 digest, the embedded build SHA and the committed app tree before uploads and
 again before every activation. Front VCL comes from that same build commit, not
 the mutable working tree. Both remote package-file hashes must match.
@@ -111,11 +111,11 @@ that step without uploading packages or activating versions again:
 
 ```sh
 uv run compute/cloud/infra/provision.py purge-html \
-  --inventory compute/cloud/pkg/flp-resources.local.json
+  --inventory compute/cloud/pkg/fla-resources.local.json
 ```
 
 This verifies the front's identity and deployed SHA before using the documented
-`POST /service/{service_id}/purge/flp-html` endpoint. A purge error remains an
+`POST /service/{service_id}/purge/fla-html` endpoint. A purge error remains an
 error; it never becomes a successful release or an implicit full redeploy.
 
 ## Early Hints
@@ -143,9 +143,9 @@ Deploy also writes the build SHA into the front VCL's `#BUILDKEY` block. Every
 cached page and RSC file is keyed by build as well as by path and host, so a new
 front version never serves an older build's HTML. Hashed `_next/static`,
 `/duckdb`, `/geo` and FOS objects keep their build-independent keys. The
-`flp-html` purge after readiness covers POPs that got the new VCL before the new
+`fla-html` purge after readiness covers POPs that got the new VCL before the new
 Compute. Analytics page shells are cached at the edge like `/`. Admin page
-shells come from cache only for an edge-verified admin `flp_cdn` credential.
+shells come from cache only for an edge-verified admin `fla_cdn` credential.
 See `docs/cloud/security-route-access.md`. A frozen front source without the
 block keeps passing app pages to Compute.
 
@@ -165,15 +165,15 @@ edge-to-shield forwarding. That remains a live acceptance check.
 
 ## Shielding
 
-`build_front_plan` gives the `flp` and `flp_tick` backends `shield = iad-va-us`,
-so every `flp` execution runs at the shield and Core Cache log buckets are shared.
+`build_front_plan` gives the `fla` and `fla_tick` backends `shield = iad-va-us`,
+so every `fla` execution runs at the shield and Core Cache log buckets are shared.
 `running_on()` may report a nearby POP when Fastly relocates shield traffic, so
 code does not require a literal IAD POP; it records the actual `pop` on telemetry
 rows and warns only on a persistent unexpected POP. Shielding adds a Virginia
-round trip to every `/api/*` call. `x-flp-auth-fail` must survive the shield hop
+round trip to every `/api/*` call. `x-fla-auth-fail` must survive the shield hop
 (`unset` only on `fastly.ff.visits_this_service == 0`), and falco cannot prove the
 real edge-to-shield behavior: confirm it live (`/api/*` rate limiting still
-triggers once shielded). `flp-worker` never writes operational logs.
+triggers once shielded). `fla-worker` never writes operational logs.
 
 Lint and test both VCL variants with the `falco lint` / `falco test` commands
 above (the no-ERL `tests-no-erl` variant is exercised by the pytest run).
@@ -184,16 +184,16 @@ full generated VCL are never recorded. The write-adapter tests verify 404 error
 handling against recorded fixtures; 409, 422 and 429 write-error responses remain
 unverified rather than fabricated. The `install-*` fixtures are actual readbacks from the bootstrap CLI, including store links, static TLS backends, write-only dictionaries and the clock.
 
-Run `FLP_LIVE=1 uv run --with pytest pytest -q compute/cloud/infra/test_contracts.py` to
+Run `FLA_LIVE=1 uv run --with pytest pytest -q compute/cloud/infra/test_contracts.py` to
 re-fetch the recorded GETs and fail on status or schema drift. This needs the
 account token in the environment or the gitignored `.env`. It makes no writes.
-Set `FLP_INVENTORY` to the corresponding install inventory to also re-fetch its
+Set `FLA_INVENTORY` to the corresponding install inventory to also re-fetch its
 resource readbacks. Schema matching checks observed fields/types and list
 variants; a recorded null does not establish a non-null primitive's type.
 
 ## Front VCL and storage routing
 
-Bootstrap prepares `flp_front` on both Compute services, pointing to the front's
+Bootstrap prepares `fla_front` on both Compute services, pointing to the front's
 public domain rather than the Compute service itself. It also prepares fixed
 regional FOS backends for the nine regions in Fastly's Shield/Object Storage map (`SHIELD_MAP`). Every backend
 uses the domain as its address, override host, SNI and certificate hostname,
@@ -202,14 +202,14 @@ adds missing backends to existing installs' drafts before validation. It refuses
 to replace a backend whose domain identity differs.
 
 The front has one registry item per service: `<sid>` -> `<bucket>|<region>` in
-`flp_fos_buckets`. The write-only `flp_fos_credentials` dictionary holds
-`<sid>.ak` and `<sid>.sk`; `flp_front_auth` holds the app-level `cdn_key`.
+`fla_fos_buckets`. The write-only `fla_fos_credentials` dictionary holds
+`<sid>.ak` and `<sid>.sk`; `fla_front_auth` holds the app-level `cdn_key`.
 Bootstrap seeds the CDN key; provisioning synchronizes it for existing installs.
 No key values belong in inventory or evidence.
 
 Provisioning adds the selected region's backend and request condition to the
 existing front, using a config-only draft when needed. The condition reads the
-front's internally generated `x-flp-fos-region`; customer headers cannot select
+front's internally generated `x-fla-fos-region`; customer headers cannot select
 it. The app backend condition excludes `/fos/`. No per-service CDN or Compute
 package deployment is part of provisioning.
 

@@ -91,7 +91,7 @@ fn folded_file_row_carries_the_beacon_harness_label() {
         json!({"compute_requests": 3, "vcpu_ms": 12})
             .to_string()
             .as_bytes(),
-        &[("x-flp-harness", "camp-p10-s1")],
+        &[("x-fla-harness", "camp-p10-s1")],
     );
     assert_eq!(response.status, 204);
     let rows = harness.rows("api_telemetry");
@@ -127,11 +127,11 @@ fn a_file_response_streams_from_the_cdn_with_the_clients_range() {
     let harness = Harness::new();
     let headers = BTreeMap::from([
         (
-            "x-flp-front-key".to_string(),
+            "x-fla-front-key".to_string(),
             "fixture-front-key".to_string(),
         ),
         ("fastly-client-ip".into(), "192.0.2.1".into()),
-        ("x-flp-front-rl".into(), "1".into()),
+        ("x-fla-front-rl".into(), "1".into()),
         ("range".into(), "bytes=0-9".into()),
         (
             "cookie".into(),
@@ -163,9 +163,9 @@ fn duckdb_file_head_is_authenticated_and_forwards_its_open_range() {
         method: "HEAD".into(),
         path: "/api/file?key=processed/request/x.parquet".into(),
         headers: BTreeMap::from([
-            ("x-flp-front-key".into(), "fixture-front-key".into()),
+            ("x-fla-front-key".into(), "fixture-front-key".into()),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("range".into(), "bytes=0-".into()),
             (
                 "cookie".into(),
@@ -188,12 +188,12 @@ fn flagged_file_read_failures_still_record_their_own_row() {
     let harness = Harness::new();
     let mut headers = BTreeMap::from([
         (
-            "x-flp-front-key".to_string(),
+            "x-fla-front-key".to_string(),
             "fixture-front-key".to_string(),
         ),
         ("fastly-client-ip".into(), "192.0.2.1".into()),
-        ("x-flp-front-rl".into(), "1".into()),
-        ("x-flp-fold-telemetry".into(), "1".into()),
+        ("x-fla-front-rl".into(), "1".into()),
+        ("x-fla-fold-telemetry".into(), "1".into()),
     ]);
     headers.insert(
         "cookie".into(),
@@ -246,7 +246,7 @@ fn beacons_over_sixty_per_minute_are_dropped_with_204_then_recover() {
     let over = harness.beacon("analyst", json!({"files_listed": 1}));
     assert_eq!(over.status, 204);
     assert_eq!(
-        over.headers.get("x-flp-log-dropped").map(String::as_str),
+        over.headers.get("x-fla-log-dropped").map(String::as_str),
         Some("1")
     );
     let browser = |h: &Harness| {

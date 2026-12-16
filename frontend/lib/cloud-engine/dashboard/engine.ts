@@ -1662,7 +1662,7 @@ async function collectAggregator(
         if (error instanceof IncompleteManifestError) {
           return { files: [], complete: false };
         }
-        console.warn("flp: summary listing failed; reading raw Parquet", error);
+        console.warn("fla: summary listing failed; reading raw Parquet", error);
         return null;
       }));
     assertActive();
@@ -1674,7 +1674,7 @@ async function collectAggregator(
           ? "inline"
           : "listed";
     if (listing && !listing.complete) {
-      console.warn("flp: summary listing incomplete; reading raw Parquet");
+      console.warn("fla: summary listing incomplete; reading raw Parquet");
     }
     if (listing?.complete) {
       for (const file of listing.files) {
@@ -2804,7 +2804,7 @@ async function collectAggregator(
           await source.writeFilteredResult!(filteredId(file), filtered).catch(
             (error: unknown) => {
               assertActive();
-              console.warn("flp: filtered result cache write failed", error);
+              console.warn("fla: filtered result cache write failed", error);
             },
           );
           assertActive();

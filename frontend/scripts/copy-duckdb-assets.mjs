@@ -21,7 +21,7 @@ export const DUCKDB_LEGACY_WORKER_SHIM = 'importScripts("./duckdb-browser-eh.v2.
  * verbatim as the worker preamble without closing over module imports.
  *
  * @param {{
- *   __flpDuckdbWorkerHardened?: boolean;
+ *   __flaDuckdbWorkerHardened?: boolean;
  *   location?: { origin?: string; href?: string };
  *   fetch?: typeof fetch;
  *   addEventListener?: (
@@ -32,8 +32,8 @@ export const DUCKDB_LEGACY_WORKER_SHIM = 'importScripts("./duckdb-browser-eh.v2.
  * @returns {void}
  */
 export function installDuckdbWorkerHardening(scope = globalThis) {
-  if (!scope || scope.__flpDuckdbWorkerHardened) return;
-  scope.__flpDuckdbWorkerHardened = true;
+  if (!scope || scope.__flaDuckdbWorkerHardened) return;
+  scope.__flaDuckdbWorkerHardened = true;
 
   if (typeof scope.addEventListener === "function") {
     scope.addEventListener("unhandledrejection", (event) => {

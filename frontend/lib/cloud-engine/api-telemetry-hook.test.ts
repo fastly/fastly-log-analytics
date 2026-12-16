@@ -57,7 +57,7 @@ describe("API telemetry hook", () => {
     }
   });
 
-  it("records vcpu_ms from the x-flp-vcpu-ms response header on openapi-fetch calls", async () => {
+  it("records vcpu_ms from the x-fla-vcpu-ms response header on openapi-fetch calls", async () => {
     useServiceStore.setState({ activeServiceId: "svc-1" });
     useDebugStore.setState({ apiCallsEnabled: true, apiCalls: [] });
     vi.stubGlobal(
@@ -67,7 +67,7 @@ describe("API telemetry hook", () => {
           status: 200,
           headers: {
             "content-type": "application/json",
-            "x-flp-vcpu-ms": "17",
+            "x-fla-vcpu-ms": "17",
           },
         }),
       ),
@@ -110,7 +110,7 @@ describe("API telemetry hook", () => {
           status: 200,
           headers: {
             "content-type": "application/json",
-            "x-flp-vcpu-ms": "12.5",
+            "x-fla-vcpu-ms": "12.5",
           },
         }),
       ),

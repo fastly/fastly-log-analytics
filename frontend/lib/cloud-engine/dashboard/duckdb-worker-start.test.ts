@@ -23,14 +23,14 @@ vi.mock("@duckdb/duckdb-wasm", async () => {
 
 it("starts the DuckDB worker while the module import is still loading", async () => {
   const workers: string[] = [];
-  vi.stubGlobal("self", { location: new URL("https://flp.test/") });
+  vi.stubGlobal("self", { location: new URL("https://fla.test/") });
   vi.stubGlobal("Worker", class extends EventTarget {
     constructor(url: string) { super(); workers.push(url); }
     terminate() {}
   });
   const backend = createBrowserBackend();
   await vi.waitFor(() => expect(workers).toEqual([
-    `https://flp.test/duckdb/${DUCKDB_WASM_VERSION}/duckdb-browser-eh.v2.worker.js`,
+    `https://fla.test/duckdb/${DUCKDB_WASM_VERSION}/duckdb-browser-eh.v2.worker.js`,
   ]));
   gate.release();
   await (await backend).dispose();

@@ -44,9 +44,9 @@ def test_plan_is_deterministic_isolated_and_contains_no_credentials() -> None:
         first["links"]
         == second["links"]
         == {
-            "secret": "flp_secrets",
-            "config": "flp_config",
-            "kv": "flp_state",
+            "secret": "fla_secrets",
+            "config": "fla_config",
+            "kv": "fla_state",
         }
     )
     assert first["public_base_url"] == "https://" + first["domains"]["front"]
@@ -67,7 +67,7 @@ def test_plan_is_deterministic_isolated_and_contains_no_credentials() -> None:
     assert first != provision.resource_plan("team-b")
 
 
-@pytest.mark.parametrize("name", ["", "../flp", "Team", "a_b", "-flp", "flp\nx"])
+@pytest.mark.parametrize("name", ["", "../fla", "Team", "a_b", "-fla", "fla\nx"])
 def test_unsafe_install_names_are_rejected(name: str) -> None:
     with pytest.raises(ValueError, match="name"):
         provision.resource_plan(name)
@@ -79,12 +79,12 @@ def test_unsafe_install_names_are_rejected(name: str) -> None:
 )
 def test_backend_rejects_non_domain_origins(host: str) -> None:
     with pytest.raises(ValueError, match="domain"):
-        provision.backend("flp", host)
+        provision.backend("fla", host)
 
 
 def test_static_tls_backend_has_matching_hostnames() -> None:
-    assert provision.backend("flp_tick", "team-a.edgecompute.app", shield=True) == {
-        "name": "flp_tick",
+    assert provision.backend("fla_tick", "team-a.edgecompute.app", shield=True) == {
+        "name": "fla_tick",
         "address": "team-a.edgecompute.app",
         "override_host": "team-a.edgecompute.app",
         "ssl_sni_hostname": "team-a.edgecompute.app",
@@ -106,7 +106,7 @@ def test_storage_backends_use_the_shared_front_peer_and_fixed_regional_hosts() -
         backends = {item["name"]: item for item in plan["backends"][role]}
         assert backends["api_fastly"]["address"] == "api.fastly.com"
         assert backends["rt_fastly"]["address"] == "rt.fastly.com"
-        assert backends["flp_front"]["address"] == plan["domains"]["front"]
+        assert backends["fla_front"]["address"] == plan["domains"]["front"]
         assert backends["fos_eu_central_1"]["address"] == ("eu-central-1.object.fastlystorage.app")
         assert all(
             item["address"] == item["override_host"] == item["ssl_cert_hostname"] == item["ssl_sni_hostname"]
@@ -116,26 +116,26 @@ def test_storage_backends_use_the_shared_front_peer_and_fixed_regional_hosts() -
 
 def test_front_app_and_tick_backends_are_shielded() -> None:
     front = {item["name"]: item for item in provision.resource_plan("team-a")["backends"]["front"]}
-    assert front["flp"]["shield"] == "iad-va-us"
-    assert front["flp_tick"]["shield"] == "iad-va-us"
-    assert "shield" not in front["flp_clock"]
-    assert "shield" not in front["flp_flush_clock"]
+    assert front["fla"]["shield"] == "iad-va-us"
+    assert front["fla_tick"]["shield"] == "iad-va-us"
+    assert "shield" not in front["fla_clock"]
+    assert "shield" not in front["fla_flush_clock"]
 
 
 def test_front_has_separate_tick_and_flush_clocks_routed_to_the_shielded_tick_backend() -> None:
     plan = provision.resource_plan("team-a")
     front = {item["name"]: item for item in plan["backends"]["front"]}
     assert (plan["healthcheck"]["name"], plan["healthcheck"]["path"]) == (
-        "flp_clock",
+        "fla_clock",
         "/_tick",
     )
     flush = plan["flush_healthcheck"]
-    assert (flush["name"], flush["path"]) == ("flp_flush", "/_flush")
+    assert (flush["name"], flush["path"]) == ("fla_flush", "/_flush")
     assert {k: v for k, v in flush.items() if k not in ("name", "path")} == {
         k: v for k, v in plan["healthcheck"].items() if k not in ("name", "path")
     }
-    assert front["flp_flush_clock"]["healthcheck"] == "flp_flush"
-    assert front["flp_flush_clock"]["request_condition"] == "flp_clock_never"
+    assert front["fla_flush_clock"]["healthcheck"] == "fla_flush"
+    assert front["fla_flush_clock"]["request_condition"] == "fla_clock_never"
     assert provision.TICK_CONDITION == ('req.url.path == "/_tick" || req.url.path == "/_flush"')
     assert '"/_flush"' in provision.APP_CONDITION
 
@@ -145,7 +145,7 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
     vcl = (Path(__file__).parents[1] / "vcl/front/main.vcl").read_text()
     recv = vcl[: vcl.index("sub vcl_hash")]
     assert re.search(
-        r"# Edge and shield cache across seconds for the sleep TTL Compute returns in x-flp-tick-ttl\.\s+"
+        r"# Edge and shield cache across seconds for the sleep TTL Compute returns in x-fla-tick-ttl\.\s+"
         r"set req\.url = req\.url\.path;",
         recv,
     )
@@ -161,17 +161,17 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
     fetch = vcl[vcl.index("sub vcl_fetch") : vcl.index("sub vcl_deliver")]
     assert re.search(
         r"if \(fastly\.ff\.visits_this_service == 0\) \{\s+"
-        r"unset beresp\.http\.x-flp-tick-ttl;\s+\}",
+        r"unset beresp\.http\.x-fla-tick-ttl;\s+\}",
         fetch,
     )
     deliver = vcl[vcl.index("sub vcl_deliver") : vcl.index("sub vcl_error")]
     assert re.search(
         r"#RATELIMIT_END\s+if \(fastly\.ff\.visits_this_service == 0\) \{\s+"
-        r"unset resp\.http\.x-flp-auth-fail;",
+        r"unset resp\.http\.x-fla-auth-fail;",
         deliver,
     )
     assert (
-        'set resp.http.x-flp-fos-cache = if(fastly_info.state ~ "^HIT" '
+        'set resp.http.x-fla-fos-cache = if(fastly_info.state ~ "^HIT" '
         '&& fastly_info.state !~ "(SYNTH|PASS)", "HIT", "MISS");'
     ) in deliver
     assert re.search(
@@ -183,7 +183,7 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
     )
     error = vcl[vcl.index("sub vcl_error") :]
     assert re.search(
-        r"req\.http\.x-flp-fos-service &&\s+"
+        r"req\.http\.x-fla-fos-service &&\s+"
         r"\(req\.method == \"GET\" \|\| req\.method == \"HEAD\"\) &&\s+"
         r"req\.restarts < 1 &&\s+"
         r"\(obj\.status == 628 \|\| \(obj\.status >= 500 && obj\.status < 600\)\)\s+"
@@ -248,9 +248,9 @@ def test_no_erl_render_strips_all_marked_declarations_and_calls() -> None:
     assert "ratelimit." not in vcl
     assert "ratecounter " not in vcl
     assert "penaltybox " not in vcl
-    assert 'set req.http.x-flp-front-rl = "0";' in vcl
-    assert "unset resp.http.x-flp-auth-fail;" in vcl
-    assert 'table.lookup(flp_front_auth, "front_key", "")' in vcl
+    assert 'set req.http.x-fla-front-rl = "0";' in vcl
+    assert "unset resp.http.x-fla-auth-fail;" in vcl
+    assert 'table.lookup(fla_front_auth, "front_key", "")' in vcl
 
 
 class SyntheticAPI:
@@ -388,7 +388,7 @@ def test_cli_prints_setup_code_once_with_expiry_and_replacement_guidance(
     api = SyntheticBootstrapAPI()
     monkeypatch.setattr(provision, "FastlyAPI", lambda token: api)
     monkeypatch.setenv("FASTLY_API_TOKEN", "synthetic-deploy-token")
-    monkeypatch.delenv("FLP_APP_TOKEN", raising=False)
+    monkeypatch.delenv("FLA_APP_TOKEN", raising=False)
 
     def unexpected_prompt(message):
         pytest.fail("No additional app credential should be requested")
@@ -431,9 +431,9 @@ def test_bootstrap_prompts_only_for_the_deploy_token(inventory_path, monkeypatch
     api = SyntheticBootstrapAPI()
     monkeypatch.delenv("FASTLY_API_TOKEN", raising=False)
     if legacy_app_token is None:
-        monkeypatch.delenv("FLP_APP_TOKEN", raising=False)
+        monkeypatch.delenv("FLA_APP_TOKEN", raising=False)
     else:
-        monkeypatch.setenv("FLP_APP_TOKEN", legacy_app_token)
+        monkeypatch.setenv("FLA_APP_TOKEN", legacy_app_token)
     prompts = []
     credentials = {
         "Local deploy token: ": "synthetic-deploy-token",
@@ -476,20 +476,20 @@ def test_deploy_token_falls_back_to_the_products_fastly_api_key(monkeypatch) -> 
 def test_load_dotenv_skips_repo_dotenv_under_pytest_and_loads_explicit_file(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("FASTLY_API_TOKEN", raising=False)
     monkeypatch.delenv("FASTLY_API_KEY", raising=False)
-    monkeypatch.delenv("TEST_FLP_DOTENV_KEY", raising=False)
-    monkeypatch.setenv("TEST_FLP_PRESET", "already-set")
+    monkeypatch.delenv("TEST_FLA_DOTENV_KEY", raising=False)
+    monkeypatch.setenv("TEST_FLA_PRESET", "already-set")
 
     provision._load_dotenv()
     assert "FASTLY_API_KEY" not in os.environ
 
     custom_env = tmp_path / "custom.env"
     custom_env.write_text(
-        '# comment\nexport TEST_FLP_DOTENV_KEY="explicit-val"\nTEST_FLP_PRESET=overwritten\n',
+        '# comment\nexport TEST_FLA_DOTENV_KEY="explicit-val"\nTEST_FLA_PRESET=overwritten\n',
         encoding="utf-8",
     )
     provision._load_dotenv(custom_env)
-    assert os.environ["TEST_FLP_DOTENV_KEY"] == "explicit-val"
-    assert os.environ["TEST_FLP_PRESET"] == "already-set"
+    assert os.environ["TEST_FLA_DOTENV_KEY"] == "explicit-val"
+    assert os.environ["TEST_FLA_PRESET"] == "already-set"
 
 
 def test_admin_reset_securely_prompts_without_environment_token(monkeypatch, capsys) -> None:
@@ -540,7 +540,7 @@ def reset_http(monkeypatch):
             return httpx.Response(403, content=b"synthetic-token-never-real")
         if request.method == "GET":
             assert str(request.url) == ("https://api.fastly.com/resources/stores/secret")
-            return httpx.Response(200, json=[{"id": "test-store", "name": "flp_secrets"}])
+            return httpx.Response(200, json=[{"id": "test-store", "name": "fla_secrets"}])
         assert request.method == "PUT"
         assert str(request.url).endswith("/secret/test-store/secrets")
         return httpx.Response(200, json={})
@@ -729,7 +729,7 @@ def test_make_admin_reset_uses_project_env_without_exposing_credentials(
             "infra/provision.py",
             "admin-reset",
             "--name",
-            name or "flp",
+            name or "fla",
             "--apply",
             *(["--verbose"] if verbose else []),
         ],
@@ -827,16 +827,16 @@ def test_bootstrap_drafts_wire_isolated_resources_and_never_activate(
             for path, entry in links
             if path == f"/service/{role}-id/version/1/resource"
         } == {
-            "flp_secrets": "team-a_secrets-id",
-            "flp_config": "team-a_config-id",
-            "flp_state": "team-a_state-id",
+            "fla_secrets": "team-a_secrets-id",
+            "fla_config": "team-a_config-id",
+            "fla_state": "team-a_state-id",
         }
     backends = [fields for _, path, fields, _ in api.calls if path.endswith("/backend")]
     assert len(backends) == 30
     assert all(fields["prefer_ipv6"] == "0" for fields in backends)
-    tick = next(fields for fields in backends if fields["name"] == "flp_tick")
+    tick = next(fields for fields in backends if fields["name"] == "fla_tick")
     assert tick["shield"] == "iad-va-us"
-    assert tick["request_condition"] == "flp_tick"
+    assert tick["request_condition"] == "fla_tick"
     assert all(
         fields["address"] == fields["override_host"] == fields["ssl_sni_hostname"] == fields["ssl_cert_hostname"]
         for fields in backends
@@ -880,7 +880,7 @@ def test_bootstrap_failure_retains_nonsecret_inventory_for_cleanup(
         )
     saved = json.loads(inventory_path.read_text())
     assert saved["services"]["front"]["id"] == "team-a-front-id"
-    assert saved["dictionaries"]["credentials"]["id"] == "flp_fos_credentials-id"
+    assert saved["dictionaries"]["credentials"]["id"] == "fla_fos_credentials-id"
     assert saved["activated"] is False
     assert "configured" not in saved
 
@@ -961,8 +961,8 @@ def test_falco_executes_no_erl_variant_and_auth_failure_stripping() -> None:
     path = provision.VCL / "tests-no-erl" / f".main-{uuid.uuid4()}.vcl"
     try:
         path.write_text(
-            'table flp_front_auth {\n  "front_key": "test-front-key-not-a-live-secret",\n}\n'
-            "table flp_fos_buckets {}\ntable flp_fos_credentials {}\n" + provision.load_vcl(False)
+            'table fla_front_auth {\n  "front_key": "test-front-key-not-a-live-secret",\n}\n'
+            "table fla_fos_buckets {}\ntable fla_fos_credentials {}\n" + provision.load_vcl(False)
         )
         result = subprocess.run(
             ["falco", "test", "-f", "*.no-erl.vcl", str(path)],
@@ -995,14 +995,14 @@ class SyntheticFrontAPI:
             return {"status": "ok" if self.valid else "error"}
         if path.endswith("/vcl/main"):
             return {}
-        if path.endswith("/condition/flp_app") and method == "PUT":
+        if path.endswith("/condition/fla_app") and method == "PUT":
             return {}
-        if path.endswith("/condition/flp_tick") and method == "PUT":
+        if path.endswith("/condition/fla_tick") and method == "PUT":
             return {}
         if path.endswith("/healthcheck") and method == "GET":
-            return [{"name": "flp_clock", "host": "team-a.global.ssl.fastly.net"}]
+            return [{"name": "fla_clock", "host": "team-a.global.ssl.fastly.net"}]
         if path.endswith("/backend") and method == "GET":
-            return [{"name": name} for name in ("flp", "flp_tick", "flp_clock")]
+            return [{"name": name} for name in ("fla", "fla_tick", "fla_clock")]
         if method == "POST" and path.endswith(("/healthcheck", "/backend")):
             return {}
         raise AssertionError("Unexpected synthetic front request")
@@ -1027,7 +1027,7 @@ def test_front_update_validates_new_draft_without_activation(inventory_path) -> 
     assert result["activated"] is False
     assert result["configured"] is True
     uploaded = next(fields for _, path, fields, _ in api.calls if path.endswith("/vcl/main"))
-    assert 'set req.http.x-flp-front-rl = "0";' in uploaded["content"]
+    assert 'set req.http.x-fla-front-rl = "0";' in uploaded["content"]
     assert not any("/activate" in path for _, path, *_ in api.calls)
     assert json.loads(inventory_path.read_text()) == result
     posted = {
@@ -1035,11 +1035,11 @@ def test_front_update_validates_new_draft_without_activation(inventory_path) -> 
         for method, path, fields, _ in api.calls
         if method == "POST" and path.startswith("/service/front-id/version/3/")
     }
-    assert posted["flp_flush"]["path"] == "/_flush"
-    assert posted["flp_flush"]["host"] == "team-a.global.ssl.fastly.net"
-    assert posted["flp_flush_clock"]["healthcheck"] == "flp_flush"
+    assert posted["fla_flush"]["path"] == "/_flush"
+    assert posted["fla_flush"]["host"] == "team-a.global.ssl.fastly.net"
+    assert posted["fla_flush_clock"]["healthcheck"] == "fla_flush"
     tick = next(
-        fields for method, path, fields, _ in api.calls if method == "PUT" and path.endswith("/condition/flp_tick")
+        fields for method, path, fields, _ in api.calls if method == "PUT" and path.endswith("/condition/fla_tick")
     )
     assert tick["statement"] == provision.TICK_CONDITION
 
@@ -1053,12 +1053,12 @@ def test_front_update_keeps_an_existing_flush_clock(inventory_path) -> None:
         if method == "GET" and path.endswith("/healthcheck"):
             api.calls.append((method, path, payload, form))
             return [
-                {"name": "flp_clock", "host": "team-a.global.ssl.fastly.net"},
-                {"name": "flp_flush", "host": "team-a.global.ssl.fastly.net"},
+                {"name": "fla_clock", "host": "team-a.global.ssl.fastly.net"},
+                {"name": "fla_flush", "host": "team-a.global.ssl.fastly.net"},
             ]
         if method == "GET" and path.endswith("/backend"):
             api.calls.append((method, path, payload, form))
-            return [{"name": "flp_clock"}, {"name": "flp_flush_clock"}]
+            return [{"name": "fla_clock"}, {"name": "fla_flush_clock"}]
         return original(method, path, payload, form=form)
 
     api.request = request
@@ -1093,11 +1093,11 @@ def test_front_update_refuses_mismatched_inventory_before_writes(
 def package(monkeypatch):
     directory = Path(__file__).parent / f".package-{uuid.uuid4()}"
     directory.mkdir()
-    path = directory / "flp.tar.gz"
+    path = directory / "fla.tar.gz"
     sha = "a" * 40
     wasm = b"\x00asm\x01\x00\x00\x00" + sha.encode()
     with tarfile.open(path, "w:gz") as archive:
-        entry = tarfile.TarInfo("bin/flp.wasm")
+        entry = tarfile.TarInfo("bin/fla.wasm")
         entry.size = len(wasm)
         archive.addfile(entry, io.BytesIO(wasm))
     (directory / "provenance.json").write_text(
@@ -1154,7 +1154,7 @@ def test_deploy_provenance_requires_embedded_built_sha_not_current_head(
 ) -> None:
     wasm = b"\x00asm\x01\x00\x00\x00" + b"b" * 40
     with tarfile.open(package, "w:gz") as archive:
-        entry = tarfile.TarInfo("bin/flp.wasm")
+        entry = tarfile.TarInfo("bin/fla.wasm")
         entry.size = len(wasm)
         archive.addfile(entry, io.BytesIO(wasm))
     metadata = json.loads((package.parent / "provenance.json").read_text())
@@ -1198,7 +1198,7 @@ class SyntheticDeployAPI(SyntheticFrontAPI):
         if method == "GET" and "/version/" in path and path.count("/") == 4:
             self.calls.append((method, path, payload, form))
             return {"active": path in self.active, "locked": path in self.active}
-        if path.endswith(("/purge/flp-html", "/secrets")):
+        if path.endswith(("/purge/fla-html", "/secrets")):
             self.calls.append((method, path, payload, form))
             return {"status": "ok"}
         if path.endswith("/generated_vcl"):
@@ -1240,7 +1240,7 @@ def test_deploy_uploads_identical_artifact_before_paired_activation_and_html_pur
         "/service/compute-id/version/3/activate",
         "/service/front-id/version/3/activate",
     ]
-    assert api.calls[-1][:2] == ("POST", "/service/front-id/purge/flp-html")
+    assert api.calls[-1][:2] == ("POST", "/service/front-id/purge/fla-html")
     assert result["build_sha"] == "a" * 40
     assert result["activated"] is True
     front_vcl = next(fields["content"] for _, path, fields, _ in api.calls if path.endswith("/vcl/main"))
@@ -1275,16 +1275,16 @@ def add_early_hints(package: Path, hints: dict = EARLY_HINTS) -> bytes:
 
 def test_early_hints_render_one_link_per_argument_on_normalized_routes() -> None:
     block = provision.early_hints_vcl(EARLY_HINTS)
-    early, final = block.split("sub flp_hint_links {")
+    early, final = block.split("sub fla_hint_links {")
 
-    assert early.count('set var.flp_hint_route = regsub(req.url.path, "(\\.html|/)$", "");') == 1
+    assert early.count('set var.fla_hint_route = regsub(req.url.path, "(\\.html|/)$", "");') == 1
     assert (
-        '  if (var.flp_hint_route == "/") {\n'
+        '  if (var.fla_hint_route == "/") {\n'
         "    early_hints(\n"
         '      {"link: </_next/static/chunks/a.css>; rel=preload; as=style"},\n'
         '      {"link: </_next/static/chunks/b.js>; rel=preload; as=script"}\n'
         "    );\n"
-        '  } else if (var.flp_hint_route == "/admin/rum") {\n'
+        '  } else if (var.fla_hint_route == "/admin/rum") {\n'
         "    early_hints(\n"
         '      {"link: </_next/static/chunks/a.css>; rel=preload; as=style"},\n'
         '      {"link: </_next/static/chunks/c.js>; rel=preload; as=script"}\n'
@@ -1294,7 +1294,7 @@ def test_early_hints_render_one_link_per_argument_on_normalized_routes() -> None
     assert "rel=prefetch" not in early
     assert "Cookie" not in block
     assert (
-        '  } else if (var.flp_hint_route == "/admin/rum") {\n'
+        '  } else if (var.fla_hint_route == "/admin/rum") {\n'
         '    set resp.http.Link = {"</_next/static/chunks/a.css>; rel=preload; as=style, '
         "</_next/static/chunks/c.js>; rel=preload; as=script, "
         '</duckdb/1.2.3/duckdb-eh.wasm>; rel=prefetch"};\n'
@@ -1305,8 +1305,8 @@ def test_front_vcl_without_hints_keeps_an_empty_hint_sub() -> None:
     plain = provision.load_vcl(True)
     hinted = provision.load_vcl(True, early_hints=EARLY_HINTS)
 
-    assert "sub flp_early_hints {\n}\n" in plain
-    assert "sub flp_hint_links {\n}\n" in plain
+    assert "sub fla_early_hints {\n}\n" in plain
+    assert "sub fla_hint_links {\n}\n" in plain
     assert "early_hints(" not in plain
     assert provision._EARLY_HINTS_BLOCK.sub("", hinted) == provision._EARLY_HINTS_BLOCK.sub("", plain)
     with pytest.raises(ValueError, match="no early hints block"):
@@ -1318,7 +1318,7 @@ def test_front_vcl_keys_app_shells_by_the_release_build() -> None:
     plain = provision.load_vcl(True)
     keyed = provision.load_vcl(True, build_sha=sha)
 
-    assert "sub flp_build_hash {\n}\n" in plain
+    assert "sub fla_build_hash {\n}\n" in plain
     assert keyed.count(f'set req.hash += "build:{sha}";') == 1
     assert provision._BUILD_KEY_BLOCK.sub("", keyed) == provision._BUILD_KEY_BLOCK.sub("", plain)
     legacy = "sub vcl_recv {\n}\n"
@@ -1475,7 +1475,7 @@ def test_package_upload_uses_multipart_binary_without_token_arguments(package, m
     assert request.headers.get("Content-Type", "").startswith("multipart/form-data; boundary=")
     assert package.read_bytes() in request.content
     assert b"deploy-token" not in request.content
-    assert b'name="package"; filename="flp.tar.gz"' in request.content
+    assert b'name="package"; filename="fla.tar.gz"' in request.content
 
 
 def test_package_upload_retries_one_transient_transport_failure(package, monkeypatch) -> None:
@@ -1612,7 +1612,7 @@ def test_deploy_waits_for_matching_front_sha_before_purging(package, inventory_p
 
     class GuardedPurge(SyntheticDeployAPI):
         def request(self, method, path, payload=None, *, form=False):
-            if path.endswith("/purge/flp-html"):
+            if path.endswith("/purge/fla-html"):
                 assert len(probe_calls) == 3, "Purge raced first-activation propagation"
             return super().request(method, path, payload, form=form)
 
@@ -1652,7 +1652,7 @@ def test_purge_only_never_uploads_or_activates_services(package, inventory_path)
     result = provision.purge_html(api, inventory_path)
     assert [(method, path) for method, path, *_ in api.calls] == [
         ("GET", "/service/front-id"),
-        ("POST", "/service/front-id/purge/flp-html"),
+        ("POST", "/service/front-id/purge/fla-html"),
     ]
     assert api.uploads == []
     assert result["html_purged"] is True
@@ -1703,7 +1703,7 @@ def test_bootstrap_seeds_auth_epoch_zero_and_deploy_leaves_epoch_untouched(packa
         if path.endswith("/item/auth_epoch")
     ]
     assert epoch_writes == [
-        ("PUT", "/service/team-a-front-id/dictionary/flp_front_auth-id/item/auth_epoch", {"item_value": "0"}, True)
+        ("PUT", "/service/team-a-front-id/dictionary/fla_front_auth-id/item/auth_epoch", {"item_value": "0"}, True)
     ]
 
     _deploy_inventory(inventory_path)
@@ -1821,7 +1821,7 @@ def test_recover_dry_run_requires_no_credentials_and_makes_no_writes(
 ) -> None:
     monkeypatch.delenv("FASTLY_API_TOKEN", raising=False)
     monkeypatch.delenv("FASTLY_API_KEY", raising=False)
-    monkeypatch.delenv("FLP_ADMIN_COOKIE", raising=False)
+    monkeypatch.delenv("FLA_ADMIN_COOKIE", raising=False)
     monkeypatch.setattr(provision.getpass, "getpass", lambda _prompt="": pytest.fail("must not prompt on dry-run"))
     monkeypatch.setattr(
         provision,
@@ -1867,9 +1867,9 @@ def test_recover_relink_recreates_deleted_compute_and_worker_preserving_front_an
         versions={"front-surviving": [{"number": 4, "active": True}]},
         dictionaries={
             ("front-surviving", 4): [
-                {"id": "dict-auth-old", "name": "flp_front_auth"},
-                {"id": "dict-buckets-old", "name": "flp_fos_buckets"},
-                {"id": "dict-creds-old", "name": "flp_fos_credentials"},
+                {"id": "dict-auth-old", "name": "fla_front_auth"},
+                {"id": "dict-buckets-old", "name": "fla_fos_buckets"},
+                {"id": "dict-creds-old", "name": "fla_fos_credentials"},
             ]
         },
         config_items=[{"item_key": "window_s", "item_value": "300"}],
@@ -1914,7 +1914,7 @@ def test_recover_relink_recreates_deleted_compute_and_worker_preserving_front_an
         for method, path, payload, _ in api.calls
         if method == "PUT" and "/resources/stores/config/" in path and "/item/" in path
     }
-    assert config_puts["flp_service_id"] == inv["services"]["compute"]["id"]
+    assert config_puts["fla_service_id"] == inv["services"]["compute"]["id"]
     assert config_puts["worker_service_id"] == inv["services"]["worker"]["id"]
     assert config_puts["front_service_id"] == "front-surviving"
     assert config_puts["front_auth_dictionary_id"] == "dict-auth-old"
@@ -1930,9 +1930,9 @@ def test_recover_relink_recreates_deleted_front_and_rotates_front_keys_only(
 ) -> None:
     stores = _surviving_stores("team-a")
     full_links = [
-        {"id": "l1", "name": "flp_secrets", "resource_id": stores["secret"][0]["id"]},
-        {"id": "l2", "name": "flp_config", "resource_id": stores["config"][0]["id"]},
-        {"id": "l3", "name": "flp_state", "resource_id": stores["kv"][0]["id"]},
+        {"id": "l1", "name": "fla_secrets", "resource_id": stores["secret"][0]["id"]},
+        {"id": "l2", "name": "fla_config", "resource_id": stores["config"][0]["id"]},
+        {"id": "l3", "name": "fla_state", "resource_id": stores["kv"][0]["id"]},
     ]
     api = SyntheticRecoverAPI(
         services=[
@@ -2000,21 +2000,21 @@ def test_recover_relink_repairs_broken_store_links_on_surviving_compute_service(
         },
         resources={
             ("compute-surviving", 5): [
-                {"id": "l1", "name": "flp_secrets", "resource_id": stores["secret"][0]["id"]},
-                {"id": "l2", "name": "flp_config", "resource_id": stores["config"][0]["id"]},
-                # flp_state missing!
+                {"id": "l1", "name": "fla_secrets", "resource_id": stores["secret"][0]["id"]},
+                {"id": "l2", "name": "fla_config", "resource_id": stores["config"][0]["id"]},
+                # fla_state missing!
             ],
             ("worker-surviving", 2): [
-                {"id": "l1", "name": "flp_secrets", "resource_id": stores["secret"][0]["id"]},
-                {"id": "l2", "name": "flp_config", "resource_id": stores["config"][0]["id"]},
-                {"id": "l3", "name": "flp_state", "resource_id": stores["kv"][0]["id"]},
+                {"id": "l1", "name": "fla_secrets", "resource_id": stores["secret"][0]["id"]},
+                {"id": "l2", "name": "fla_config", "resource_id": stores["config"][0]["id"]},
+                {"id": "l3", "name": "fla_state", "resource_id": stores["kv"][0]["id"]},
             ],
         },
         dictionaries={
             ("front-surviving", 3): [
-                {"id": "d1", "name": "flp_front_auth"},
-                {"id": "d2", "name": "flp_fos_buckets"},
-                {"id": "d3", "name": "flp_fos_credentials"},
+                {"id": "d1", "name": "fla_front_auth"},
+                {"id": "d2", "name": "fla_fos_buckets"},
+                {"id": "d3", "name": "fla_fos_credentials"},
             ]
         },
     )
@@ -2031,7 +2031,7 @@ def test_recover_relink_repairs_broken_store_links_on_surviving_compute_service(
     assert any(
         method == "POST"
         and path == "/service/compute-surviving/version/6/resource"
-        and payload == {"name": "flp_state", "resource_id": stores["kv"][0]["id"]}
+        and payload == {"name": "fla_state", "resource_id": stores["kv"][0]["id"]}
         for method, path, payload, _ in api.calls
     )
 
@@ -2091,7 +2091,7 @@ def test_recover_fos_posts_with_origin_json_cookie_and_returns_response(
 
     monkeypatch.setattr(provision, "HTTP_TRANSPORT", httpx.MockTransport(handler))
     monkeypatch.setenv("FASTLY_API_TOKEN", "sentinel-fastly-token")
-    monkeypatch.setenv("FLP_ADMIN_COOKIE", "flp_session=sentinel-session-cookie")
+    monkeypatch.setenv("FLA_ADMIN_COOKIE", "fla_session=sentinel-session-cookie")
 
     rc = provision.main(
         [
@@ -2118,7 +2118,7 @@ def test_recover_fos_posts_with_origin_json_cookie_and_returns_response(
     assert str(req.url) == "https://team-a.global.ssl.fastly.net/api/admin/provision/recover"
     assert req.headers["origin"] == "https://team-a.global.ssl.fastly.net"
     assert req.headers["content-type"].startswith("application/json")
-    assert req.headers["cookie"] == "flp_session=sentinel-session-cookie"
+    assert req.headers["cookie"] == "fla_session=sentinel-session-cookie"
     body = json.loads(req.content)
     assert body == {
         "token": "sentinel-fastly-token",
@@ -2149,7 +2149,7 @@ def test_recover_fos_error_redacts_body_token_and_cookie(
 
     monkeypatch.setattr(provision, "HTTP_TRANSPORT", httpx.MockTransport(failing))
     monkeypatch.setenv("FASTLY_API_TOKEN", "sentinel-fastly-token")
-    monkeypatch.setenv("FLP_ADMIN_COOKIE", "sentinel-session-cookie")
+    monkeypatch.setenv("FLA_ADMIN_COOKIE", "sentinel-session-cookie")
 
     rc = provision.main(
         [
@@ -2257,13 +2257,13 @@ def test_recover_relink_missing_front_dictionary_fails_before_any_mutations(
         versions={"front-surviving": [{"number": 3, "active": True, "locked": True}]},
         dictionaries={
             ("front-surviving", 3): [
-                {"id": "d-auth", "name": "flp_front_auth"},
-                {"id": "d-buckets", "name": "flp_fos_buckets"},
-                # Missing flp_fos_credentials
+                {"id": "d-auth", "name": "fla_front_auth"},
+                {"id": "d-buckets", "name": "fla_fos_buckets"},
+                # Missing fla_fos_credentials
             ]
         },
     )
-    with pytest.raises(ValueError, match="flp_fos_credentials"):
+    with pytest.raises(ValueError, match="fla_fos_credentials"):
         provision.recover_relink(
             api,
             provision.resource_plan("team-a"),
@@ -2285,9 +2285,9 @@ def test_recover_latest_version_and_normalize_origin_edge_cases() -> None:
     assert immutable is False
 
     for bad_url in (
-        "https://@flp.example.com",
-        "https://flp.example.com?",
-        "https://flp.example.com#",
+        "https://@fla.example.com",
+        "https://fla.example.com?",
+        "https://fla.example.com#",
     ):
         with pytest.raises(ValueError, match="without credentials, query, or fragment"):
             provision._normalize_origin(bad_url)
@@ -2399,7 +2399,7 @@ def test_bootstrap_retries_409_domain_collision_and_persists_winner(
     front_backend_puts = [
         payload
         for method, path, payload, _form in api.calls
-        if method == "POST" and path.endswith("/version/1/backend") and payload.get("name") == "flp"
+        if method == "POST" and path.endswith("/version/1/backend") and payload.get("name") == "fla"
     ]
     assert front_backend_puts[-1]["address"] == winning_compute
     config_puts = {
@@ -2422,9 +2422,9 @@ def test_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
         versions={"front-surviving": [{"number": 3, "active": True, "locked": True}]},
         dictionaries={
             ("front-surviving", 3): [
-                {"id": "d-auth", "name": "flp_front_auth"},
-                {"id": "d-buckets", "name": "flp_fos_buckets"},
-                {"id": "d-creds", "name": "flp_fos_credentials"},
+                {"id": "d-auth", "name": "fla_front_auth"},
+                {"id": "d-buckets", "name": "fla_fos_buckets"},
+                {"id": "d-creds", "name": "fla_fos_credentials"},
             ]
         },
         config_items=[

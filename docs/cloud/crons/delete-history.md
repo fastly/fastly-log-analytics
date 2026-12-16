@@ -25,7 +25,7 @@ Scheduled retention only removes data once it ages past the configured cutoff. D
 1. **`deleting`**, if `room(3)`: run `retention::history_sweep(store, kind, cutoff_ts, …)` (`ingest/retention.rs`).
    - This is the retention core with fixed state key `history:{kind}` and generation `history:{kind}@{cutoff}`. It lists, persists pending keys, then deletes via DeleteObjects or the fallback.
    - When nothing is pending, `kv_delete history:{kind}` and set status `purging`.
-2. **`purging`**, if `room(3)`: read config `front_service_id` and the Fastly token secret named by `service.fastly_token_ref`. Then POST `/service/{front}/purge/flp-fos-ops-{kind}` to the Fastly API.
+2. **`purging`**, if `room(3)`: read config `front_service_id` and the Fastly token secret named by `service.fastly_token_ref`. Then POST `/service/{front}/purge/fla-fos-ops-{kind}` to the Fastly API.
    - 2xx sets status `complete`.
    - Any other status sets `error = purge_status_N` and leaves the job in `purging`.
 3. CAS the job only if status, `deleted` or `error` changed.

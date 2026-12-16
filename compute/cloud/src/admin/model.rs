@@ -167,10 +167,10 @@ impl Capture {
     }
 }
 
-pub const ATTACH_ENDPOINT: &str = "FLP Cloud Logs";
-pub const ATTACH_CONDITION: &str = "flp_cloud_log_condition";
-pub const ATTACH_RUM_ENDPOINT: &str = "FLP Cloud RUM";
-pub const ATTACH_RUM_CONDITION: &str = "flp_cloud_rum_condition";
+pub const ATTACH_ENDPOINT: &str = "FLA Cloud Logs";
+pub const ATTACH_CONDITION: &str = "fla_cloud_log_condition";
+pub const ATTACH_RUM_ENDPOINT: &str = "FLA Cloud RUM";
+pub const ATTACH_RUM_CONDITION: &str = "fla_cloud_rum_condition";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

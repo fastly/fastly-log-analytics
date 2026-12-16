@@ -77,7 +77,7 @@ export async function provisionNative(page: Page, afterProvision?: () => Promise
       fos_region: "us-east-1",
       fos_prefix: "",
       logging_enabled: true,
-      logging_endpoint_name: "flp-s3-logs",
+      logging_endpoint_name: "fla-s3-logs",
       log_period: 60,
       sample_rate: 100,
       edge_only: false,

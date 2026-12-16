@@ -39,7 +39,7 @@ from tests.e2e_security.cloud_harness import (
     cloud_desired_snippets,
     cloud_issue_cdn_cookie,
     cloud_rum_tracker_js,
-    make_flp_cdn_cookie,
+    make_fla_cdn_cookie,
 )
 from tests.e2e_security.conftest import (
     make_client,
@@ -784,14 +784,14 @@ sub test_secure_is_equal_accepts_valid_and_rejects_wrong_x_fastly_key {{
 def test_f5_cloud_front_vcl_enforces_penaltybox_on_fos_sign_in_and_fos_pq_before_rewrites() -> None:
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "valid-session-after-lockout"
-    valid_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240)
-    scoped_cdn = make_flp_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240, scope="logs/")
+    valid_cdn = make_fla_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240)
+    scoped_cdn = make_fla_cdn_cookie(session_cookie=sess, exp=int(time.time()) + 240, scope="logs/")
 
     deliver_fails = "\n  ".join(
         [
             """testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "198.51.100.91";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
         ]
         * 10
@@ -837,12 +837,12 @@ sub test_penaltybox_covers_fos_signin_and_fos_pq {{
   testing.call_subroutine("vcl_recv");
   assert.error(618);
 
-  // 3. /fos/pq/* with VALID flp_cdn must error 618 BEFORE rewrite
+  // 3. /fos/pq/* with VALID fla_cdn must error 618 BEFORE rewrite
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={valid_cdn}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={valid_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(618);
 }}
@@ -868,7 +868,7 @@ sub test_penaltybox_covers_non_fos_scoped_processed_path_before_rewrite {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/logs/processed/request/p.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={scoped_cdn}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={scoped_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(618);
 }}
@@ -892,7 +892,7 @@ def test_f5_cloud_front_vcl_normalizes_ipv6_64_subnet_for_penaltybox_lockout() -
         [
             f"""testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "2001:db8:abcd:5678::{i + 1}";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
             for i in range(10)
         ]
@@ -944,13 +944,13 @@ sub test_cloud_ipv6_64_recv_blocks_rotated_host_only {{
 
 
 def test_f5_cloud_front_vcl_emits_auth_fail_and_penalizes_621_622_and_624() -> None:
-    """621, 622, and 624 errors set obj.http.x-flp-auth-fail = '1' and feed auth_fail_pb via vcl_deliver."""
+    """621, 622, and 624 errors set obj.http.x-fla-auth-fail = '1' and feed auth_fail_pb via vcl_deliver."""
     main_vcl, extra = build_front_vcl_wrapper()
     deliver_10 = "\n  ".join(
         [
             """testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "198.51.100.95";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
         ]
         * 10
@@ -962,7 +962,7 @@ sub test_code_{code}_sets_auth_fail_marker {{
   set obj.status = {code};
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, {expected_http});
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 }}
 
 // @scope: deliver
@@ -987,10 +987,10 @@ sub test_code_{code}_penaltybox_blocks_recv {{
         assert res.returncode == 0, f"Error {code} did not feed auth_fail_pb:\n{res.stdout}\n{res.stderr}"
 
 
-def test_f5_cloud_front_vcl_tampered_flp_cdn_hmac_triggers_auth_fail_and_penaltybox() -> None:
+def test_f5_cloud_front_vcl_tampered_fla_cdn_hmac_triggers_auth_fail_and_penaltybox() -> None:
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "victim-browser-session"
-    tampered_cdn = make_flp_cdn_cookie(
+    tampered_cdn = make_fla_cdn_cookie(
         session_cookie=sess,
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
@@ -1002,20 +1002,20 @@ def test_f5_cloud_front_vcl_tampered_flp_cdn_hmac_triggers_auth_fail_and_penalty
         [
             """testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.http.Fastly-Client-IP = "198.51.100.96";
-  set resp.http.x-flp-auth-fail = "1";
+  set resp.http.x-fla-auth-fail = "1";
   testing.call_subroutine("vcl_deliver");"""
         ]
         * 10
     )
     test_vcl = f"""
 // @scope: recv
-sub test_tampered_flp_cdn_raises_629 {{
+sub test_tampered_fla_cdn_raises_629 {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.96", "127.0.0.1"));
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={tampered_cdn}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={tampered_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(629);
 }}
@@ -1025,18 +1025,18 @@ sub test_error_629_sets_auth_fail_and_clears_cookies {{
   set obj.status = 629;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 403);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
   assert.true(obj.http.Set-Cookie ~ "Max-Age=0");
 }}
 
 // @scope: deliver
-sub test_tampered_flp_cdn_deliver_penalizes_ip {{
+sub test_tampered_fla_cdn_deliver_penalizes_ip {{
   {deliver_10}
   assert.true(ratelimit.penaltybox_has(auth_fail_pb, "198.51.100.96"));
 }}
 
 // @scope: recv
-sub test_tampered_flp_cdn_recv_enforces_618 {{
+sub test_tampered_fla_cdn_recv_enforces_618 {{
   ratelimit.penaltybox_add(auth_fail_pb, "198.51.100.96", 15m);
   testing.inject_variable("client.ip", std.str2ip("198.51.100.96", "127.0.0.1"));
   testing.inject_variable("req.restarts", 0);
@@ -1048,10 +1048,10 @@ sub test_tampered_flp_cdn_recv_enforces_618 {{
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
-    assert res.returncode == 0, f"Tampered flp_cdn 629->auth-fail->618 failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"Tampered fla_cdn 629->auth-fail->618 failed:\n{res.stdout}\n{res.stderr}"
 
 
-def test_f5_cloud_shell_invalid_non_empty_flp_session_clears_cookie_and_sets_auth_fail(
+def test_f5_cloud_shell_invalid_non_empty_fla_session_clears_cookie_and_sets_auth_fail(
     cloud_server: CloudTestServer,
 ) -> None:
     resp = cloud_server.request(
@@ -1060,16 +1060,16 @@ def test_f5_cloud_shell_invalid_non_empty_flp_session_clears_cookie_and_sets_aut
         session_cookie="forged-invalid-session-token-value",
     )
     assert resp.status_code == 401
-    assert resp.headers.get("x-flp-auth-fail") == "1", (
-        f"Missing x-flp-auth-fail: 1 on forged flp_session (headers={dict(resp.headers)})"
+    assert resp.headers.get("x-fla-auth-fail") == "1", (
+        f"Missing x-fla-auth-fail: 1 on forged fla_session (headers={dict(resp.headers)})"
     )
     set_cookies = resp.headers.get_list("set-cookie")
-    assert any("flp_session=;" in sc or "Max-Age=0" in sc for sc in set_cookies), (
-        f"Stale forged flp_session cookie was not cleared on 401: {set_cookies}"
+    assert any("fla_session=;" in sc or "Max-Age=0" in sc for sc in set_cookies), (
+        f"Stale forged fla_session cookie was not cleared on 401: {set_cookies}"
     )
 
 
-def test_f5_cloud_shell_invalid_non_empty_flp_setup_cookie_sets_auth_fail(
+def test_f5_cloud_shell_invalid_non_empty_fla_setup_cookie_sets_auth_fail(
     cloud_server: CloudTestServer,
 ) -> None:
     resp = cloud_server.request(
@@ -1078,8 +1078,8 @@ def test_f5_cloud_shell_invalid_non_empty_flp_setup_cookie_sets_auth_fail(
         setup_cookie="forged-invalid-setup-grant-value",
     )
     assert resp.status_code in {401, 403}
-    assert resp.headers.get("x-flp-auth-fail") == "1", (
-        f"Missing x-flp-auth-fail: 1 on forged flp_setup (headers={dict(resp.headers)})"
+    assert resp.headers.get("x-fla-auth-fail") == "1", (
+        f"Missing x-fla-auth-fail: 1 on forged fla_setup (headers={dict(resp.headers)})"
     )
 
 
@@ -1097,16 +1097,16 @@ def test_f6_cloud_logout_clears_all_three_cookies_and_revokes_session_server_sid
     )
     assert r_logout.status_code == 200
     set_cookies = r_logout.headers.get_list("set-cookie")
-    for expected_cookie in ("flp_session=", "flp_cdn=", "__Host-flp_cdn="):
+    for expected_cookie in ("fla_session=", "fla_cdn=", "__Host-fla_cdn="):
         assert any(sc.startswith(expected_cookie) and "Max-Age=0" in sc for sc in set_cookies), (
             f"Logout did not clear {expected_cookie}: {set_cookies}"
         )
 
     r_replay = cloud_server.request("GET", "/api/services", session_cookie=old_session)
-    assert r_replay.status_code == 401, f"Replayed flp_session after logout was accepted ({r_replay.status_code})!"
+    assert r_replay.status_code == 401, f"Replayed fla_session after logout was accepted ({r_replay.status_code})!"
 
 
-def test_f6_cloud_flp_cdn_enforces_short_ttl_window(
+def test_f6_cloud_fla_cdn_enforces_short_ttl_window(
     cloud_server: CloudTestServer,
 ) -> None:
     admin = cloud_server.register_admin()
@@ -1117,17 +1117,17 @@ def test_f6_cloud_flp_cdn_enforces_short_ttl_window(
 
     issued = cloud_issue_cdn_cookie(session_cookie=admin.session_cookie, role="admin")
     set_cookie = issued["set_cookie"]
-    assert set_cookie is not None and set_cookie.startswith("flp_cdn=")
+    assert set_cookie is not None and set_cookie.startswith("fla_cdn=")
     assert "HttpOnly" in set_cookie and "Secure" in set_cookie
     m_age = re.search(r"Max-Age=(\d+)", set_cookie, re.IGNORECASE)
-    assert m_age is not None, f"Missing Max-Age on flp_cdn Set-Cookie: {set_cookie}"
+    assert m_age is not None, f"Missing Max-Age on fla_cdn Set-Cookie: {set_cookie}"
     ttl = int(m_age.group(1))
     assert issued["ttl"] == ttl
     assert 180 <= ttl <= 300, f"Expected tightened CDN_COOKIE_TTL in 180..300s, got Max-Age={ttl}"
 
     now_ts = int(time.time()) + 240
     sess_owner = admin.session_cookie
-    stale_epoch_cdn = make_flp_cdn_cookie(
+    stale_epoch_cdn = make_fla_cdn_cookie(
         session_cookie=sess_owner,
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
@@ -1135,7 +1135,7 @@ def test_f6_cloud_flp_cdn_enforces_short_ttl_window(
         exp=now_ts,
         epoch="1",
     )
-    current_epoch_cdn = make_flp_cdn_cookie(
+    current_epoch_cdn = make_fla_cdn_cookie(
         session_cookie=sess_owner,
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
@@ -1152,27 +1152,27 @@ sub test_stale_auth_epoch_refused_direct_fos_rewrite {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session={sess_owner}; flp_cdn={stale_epoch_cdn}";
+  set req.http.Cookie = "fla_session={sess_owner}; fla_cdn={stale_epoch_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.backend, F_compute);
   assert.contains(req.url, "/api/file?key=");
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-api-file);
 }}
 
 // @scope: recv
-sub test_mismatched_flp_session_hash_refused_direct_fos_rewrite {{
+sub test_mismatched_fla_session_hash_refused_direct_fos_rewrite {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.141", "127.0.0.1"));
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session=attacker-different-session-token; flp_cdn={current_epoch_cdn}";
+  set req.http.Cookie = "fla_session=attacker-different-session-token; fla_cdn={current_epoch_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.backend, F_compute);
   assert.contains(req.url, "/api/file?key=");
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-api-file);
 }}
 
 // @scope: recv
@@ -1182,7 +1182,7 @@ sub test_matching_epoch_and_session_authorizes_fos_lookup {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session={sess_owner}; flp_cdn={current_epoch_cdn}";
+  set req.http.Cookie = "fla_session={sess_owner}; fla_cdn={current_epoch_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(lookup);
@@ -1196,7 +1196,7 @@ sub test_matching_epoch_and_session_authorizes_fos_lookup {{
 
     # Backwards-compat rollout window: unset auth_epoch dictionary item defaults to "0" and accepts v1/epoch=0 cookie
     v1_issued = cloud_issue_cdn_cookie(session_cookie=sess_owner, role="admin", scope="", auth_epoch=0)
-    m_v1 = re.search(r"flp_cdn=([^;]+)", v1_issued["set_cookie"] or "")
+    m_v1 = re.search(r"fla_cdn=([^;]+)", v1_issued["set_cookie"] or "")
     assert m_v1 is not None
     v1_cookie_val = m_v1.group(1)
     unset_epoch_vcl, unset_epoch_extra = build_front_vcl_wrapper(extra_front_auth=None)
@@ -1210,7 +1210,7 @@ sub test_unset_auth_epoch_backwards_compat_v1_cookie {{
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session={sess_owner}; flp_cdn={v1_cookie_val}";
+  set req.http.Cookie = "fla_session={sess_owner}; fla_cdn={v1_cookie_val}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(lookup);
@@ -1349,7 +1349,7 @@ def test_f6_cloud_rejects_vcl_breakout_and_dictionary_exfiltration_in_conditions
     sid = cloud_server.provision_fixture_service(admin)
 
     for bad_cond in (
-        'table.lookup(flp_fos_credentials, "sk", "") != ""',
+        'table.lookup(fla_fos_credentials, "sk", "") != ""',
         'req.http.Host == "a") { set resp.http.X = "1"; } if (true',
         'req.http.Host == "unclosed',
         'req.url ~ "a") )',
@@ -1382,10 +1382,10 @@ def test_f6_cloud_rejects_vcl_breakout_and_dictionary_exfiltration_in_conditions
         )
 
     for bad_expr in (
-        '}V " + table.lookup(flp_fos_credentials, "sk", "") + {"',
-        'table.lookup(flp_front_auth, "front_key", "")',
-        "req.http.x-flp-front-key",
-        "req.http.x-flp-worker-key",
+        '}V " + table.lookup(fla_fos_credentials, "sk", "") + {"',
+        'table.lookup(fla_front_auth, "front_key", "")',
+        "req.http.x-fla-front-key",
+        "req.http.x-fla-worker-key",
         "req.http.x-fastly-key",
         'req.http.User-Agent\rset resp.http.X = "1"',
         'regsub(req.url, "a", "b") )',
@@ -1416,7 +1416,7 @@ def test_f6_cloud_rejects_vcl_breakout_and_dictionary_exfiltration_in_conditions
 
 @pytest.mark.parametrize(
     "secret_hdr",
-    ("x-fastly-key", "x-flp-front-key", "x-flp-worker-key"),
+    ("x-fastly-key", "x-fla-front-key", "x-fla-worker-key"),
 )
 def test_f6_cloud_rejects_secret_headers_in_vcl_conditions_and_rum_conditions(
     cloud_server: CloudTestServer,

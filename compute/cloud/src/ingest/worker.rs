@@ -162,7 +162,7 @@ pub(crate) fn authorized<R: Runtime>(runtime: &R, request: &http::Request) -> bo
     else {
         return false;
     };
-    let Some(given) = request.header("x-flp-worker-key").filter(|v| !v.is_empty()) else {
+    let Some(given) = request.header("x-fla-worker-key").filter(|v| !v.is_empty()) else {
         return false;
     };
     compute_common::crypto::constant_time_secret_eq(given, &secret)

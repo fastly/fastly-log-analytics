@@ -1042,7 +1042,7 @@ fn purges_each_flushed_hour_once_after_it_closes_and_retries_on_failure() {
     }
     assert_eq!(
         *rt.purges.borrow(),
-        vec![format!("flp-log-api_telemetry-svc1-h{hour}")]
+        vec![format!("fla-log-api_telemetry-svc1-h{hour}")]
     );
     assert!(rt.cursor().purge_due.is_empty());
     assert_eq!(rt.cursor().purged_hour, hour);
@@ -1100,12 +1100,12 @@ fn clear_cache_is_busy_during_a_transaction_and_scan_behind_for_one_kind() {
     assert_eq!(cursor.pending.nonempty[0].0, "fos_usage");
     assert_eq!(
         *rt.purges.borrow(),
-        vec!["flp-log-api_telemetry".to_string()]
+        vec!["fla-log-api_telemetry".to_string()]
     );
 
     clear_cache(&rt, SID, None).unwrap();
     assert!(rt.cursor().pending.nonempty.is_empty());
-    assert_eq!(rt.purges.borrow().last().unwrap(), "flp-logs-all");
+    assert_eq!(rt.purges.borrow().last().unwrap(), "fla-logs-all");
 }
 
 fn cron_line(id: &str) -> Value {

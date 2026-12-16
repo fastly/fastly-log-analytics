@@ -164,7 +164,7 @@ impl LogKind {
     }
 
     pub fn surrogate_key(self) -> String {
-        format!("flp-log-{}", self.as_str())
+        format!("fla-log-{}", self.as_str())
     }
 
     pub fn default_retention_days(self) -> u32 {
@@ -189,7 +189,7 @@ pub fn shard_of(request_id: &str) -> u32 {
 }
 
 pub fn bucket_key(kind: LogKind, sid: &str, epoch_min: u64, shard: u32) -> String {
-    format!("flp:log:v1:{}:{sid}:{epoch_min}:{shard}", kind.as_str())
+    format!("fla:log:v1:{}:{sid}:{epoch_min}:{shard}", kind.as_str())
 }
 
 /// Stable per logical source event, so re-archiving or retries deduplicate.
@@ -332,8 +332,8 @@ pub fn write_log(
     write_log_inner(runtime, buffer, kind, row, None)
 }
 
-/// Whether developer telemetry controls are unlocked in this deployment via `flp_config`
-/// (`dev_telemetry = "1"` / `"true"`) or build-time `FLP_DEV_TELEMETRY=1`.
+/// Whether developer telemetry controls are unlocked in this deployment via `fla_config`
+/// (`dev_telemetry = "1"` / `"true"`) or build-time `FLA_DEV_TELEMETRY=1`.
 pub fn dev_telemetry_available(runtime: &impl Runtime) -> bool {
     if let Ok(Some(v)) = runtime.config("dev_telemetry") {
         let trimmed = v.trim();
@@ -344,7 +344,7 @@ pub fn dev_telemetry_available(runtime: &impl Runtime) -> bool {
             return false;
         }
     }
-    if let Some(v) = option_env!("FLP_DEV_TELEMETRY") {
+    if let Some(v) = option_env!("FLA_DEV_TELEMETRY") {
         return matches!(v.trim(), "1" | "true" | "TRUE");
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -431,7 +431,7 @@ pub struct FlushOutcome {
 
 impl FlushOutcome {
     pub fn header(&self) -> Option<(&'static str, String)> {
-        (self.dropped > 0).then(|| ("x-flp-log-dropped", self.dropped.to_string()))
+        (self.dropped > 0).then(|| ("x-fla-log-dropped", self.dropped.to_string()))
     }
 }
 
@@ -469,7 +469,7 @@ fn append_bucket(
     runtime
         .core_cache_replace(
             &bucket_key(kind, sid, epoch_min, shard),
-            &["flp-logs-all", &surrogate_kind, &surrogate_hour],
+            &["fla-logs-all", &surrogate_kind, &surrogate_hour],
             BUCKET_TTL,
             &update,
         )

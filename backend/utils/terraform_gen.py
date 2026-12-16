@@ -587,8 +587,8 @@ provider "aws" {{
 4. Run `terraform init` and `terraform apply` to deploy the changes.
 """
     if not service_only and cfg.get("deployment_mode") == "cloud":
-        raw_install = str(cfg.get("install_name", "flp")).replace("\x00", "").replace("\r", "").replace("\n", "")
-        install_name = _terraform_template_escape(re.sub(r"[^a-zA-Z0-9_-]", "-", raw_install).strip("-") or "flp")
+        raw_install = str(cfg.get("install_name", "fla")).replace("\x00", "").replace("\r", "").replace("\n", "")
+        install_name = _terraform_template_escape(re.sub(r"[^a-zA-Z0-9_-]", "-", raw_install).strip("-") or "fla")
         compute_domain = (
             _tf_str(cfg.get("cloud_compute_domain"), "cloud_compute_domain", default="").strip()
             or f"{generate_opaque_label('fla')}.edgecompute.app"
@@ -606,19 +606,19 @@ provider "aws" {{
             {
                 "resource": {
                     "fastly_service_compute": {
-                        "flp": {
+                        "fla": {
                             "name": install_name,
                             "domain": [{"name": _terraform_template_escape(compute_domain)}],
                             **({"force_destroy": True} if force_destroy else {}),
                         },
-                        "flp_worker": {
+                        "fla_worker": {
                             "name": f"{install_name}-worker",
                             "domain": [{"name": _terraform_template_escape(worker_domain)}],
                             **({"force_destroy": True} if force_destroy else {}),
                         },
                     },
                     "fastly_service_vcl": {
-                        "flp_front": {
+                        "fla_front": {
                             "name": f"{install_name}-front",
                             "domain": [{"name": _terraform_template_escape(front_domain)}],
                             **({"force_destroy": True} if force_destroy else {}),
@@ -631,7 +631,7 @@ provider "aws" {{
 
 
 def generate_cloud_terraform(cfg: dict[str, Any], fos_access_key: str, fos_secret_key: str) -> dict[str, str]:
-    """Generate Terraform .tf.json including Cloud flp-front + flp/flp-worker resources."""
+    """Generate Terraform .tf.json including Cloud fla-front + fla/fla-worker resources."""
     return generate_terraform({**cfg, "deployment_mode": "cloud"}, fos_access_key, fos_secret_key)
 
 

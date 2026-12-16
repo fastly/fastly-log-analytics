@@ -15,13 +15,13 @@ mod tests {
     #[test]
     fn extracts_named_cookie_and_skips_empty_values() {
         assert_eq!(
-            extract_cookie_value("foo=bar; flp_session=abc.def; baz=1", "flp_session"),
+            extract_cookie_value("foo=bar; fla_session=abc.def; baz=1", "fla_session"),
             Some("abc.def")
         );
         assert_eq!(
-            extract_cookie_value("flp_session=; foo=bar", "flp_session"),
+            extract_cookie_value("fla_session=; foo=bar", "fla_session"),
             None
         );
-        assert_eq!(extract_cookie_value("foo=bar", "flp_session"), None);
+        assert_eq!(extract_cookie_value("foo=bar", "fla_session"), None);
     }
 }

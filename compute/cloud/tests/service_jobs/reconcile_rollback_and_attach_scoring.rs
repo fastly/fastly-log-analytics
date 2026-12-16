@@ -24,7 +24,7 @@ fn seed_other_install_for_attach(platform: &Platform, with_scoring: bool) {
         for value in other.adapter.resources("fixtureService", resource) {
             if value["name"]
                 .as_str()
-                .is_some_and(|n| n.starts_with("flp-owner-"))
+                .is_some_and(|n| n.starts_with("fla-owner-"))
             {
                 continue;
             }
@@ -72,7 +72,7 @@ fn reconcile_accepts_all_patchable_settings_and_dry_run_leaves_service_untouched
         .is_none());
     assert!(initial["service"]["active_log_field_ids"].is_array());
 
-    for hc_name in ["flp_clock", "flp_flush"] {
+    for hc_name in ["fla_clock", "fla_flush"] {
         platform.adapter.seed_resource(
             "fixtureFront",
             "healthcheck",

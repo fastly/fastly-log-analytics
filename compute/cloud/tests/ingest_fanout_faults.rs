@@ -482,7 +482,7 @@ impl Runtime for Fake {
             let request = fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: path.clone(),
-                headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
                 body: body.to_string().into_bytes(),
             };
             // A fresh execution: its own 32-call budget and Secret Store reads.
@@ -534,7 +534,7 @@ impl Runtime for Fake {
         let request = fastly_log_analytics::http::Request {
             method: "POST".into(),
             path: "/_internal/delete".into(),
-            headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+            headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
             body: body.to_string().into_bytes(),
         };
         let spent = self.calls.replace(0);
@@ -836,7 +836,7 @@ fn worker_delete_signs_with_the_secret_key_unwrapped_from_its_envelope() {
         &fastly_log_analytics::http::Request {
             method: "POST".into(),
             path: "/_internal/delete".into(),
-            headers: [("x-flp-worker-key".to_owned(), "wk".to_owned())].into(),
+            headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
             body: json!({"service_id": SID, "region": "us-east-1",
                 "bucket": "fos-abcdefghijklmnopqrst12-logs", "prefix": "p/", "keys": [key]})
             .to_string()

@@ -1,6 +1,6 @@
 # raw_delete
 
-Deletes raw `.zst`/`.zstd` (and legacy `.gz`) objects only after ingest has queued them as converted. Uses S3 `DeleteObjects`, with an optional `flp-worker` fan-out fallback.
+Deletes raw `.zst`/`.zstd` (and legacy `.gz`) objects only after ingest has queued them as converted. Uses S3 `DeleteObjects`, with an optional `fla-worker` fan-out fallback.
 
 ## Purpose
 
@@ -29,7 +29,7 @@ The ingest watermark only proves that a key was listed. It does not prove the ke
 5. Record the queued sizes in the usage aggregator, then make one `delete_keys` call over the raw keys (only when `delete_after` is on) and `inflight_keys` of every loaded queue. It needs room for the DeleteObjects POSTs, one KV write per inline queue and 2 calls per queue with held objects; otherwise it deletes nothing and sets `more_pending`:
    - **DeleteObjects:** one POST `?delete` per 1,000 keys (`Store::delete_objects`, `DELETE_BATCH`). A key counts as deleted only if the response confirms it in `<Deleted>`; any other key counts as failed. An error on the first chunk makes the whole call fail. An error on a later chunk marks the remaining keys as failed.
    - **Fallback:** only when DeleteObjects itself errors and `settings.worker_delete_fallback` is true (the default, `OperationalLogSettings`).
-     - `fan_out` sends up to `retention_fanout` calls (default 8, range 1–16), each carrying up to 28 keys (`WORKER_KEYS`), to `flp-worker` at `POST /_internal/delete` with `x-flp-worker-key` (`fan_out`; `worker_delete` in `sdk.rs`). If the first call fails the whole call fails; a later failure, or keys beyond the fan-out, count as failed.
+     - `fan_out` sends up to `retention_fanout` calls (default 8, range 1–16), each carrying up to 28 keys (`WORKER_KEYS`), to `fla-worker` at `POST /_internal/delete` with `x-fla-worker-key` (`fan_out`; `worker_delete` in `sdk.rs`). If the first call fails the whole call fails; a later failure, or keys beyond the fan-out, count as failed.
      - The worker checks the key in constant time and limits deletion to `processed/` or `raw/` under the service prefix. It issues single DELETEs, treats 404 as deleted, and counts keys left after 40 s of wall time as failed (`worker` in `sdk.rs`, `handle_worker_delete`, `safe_scope`, `safe_key`).
 6. For each deleted key, write an `ingest_files` row with `state_version = 2`, `raw_deleted = true` and `raw_deleted_at`.
 7. Update each queue:

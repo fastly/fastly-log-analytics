@@ -29,7 +29,7 @@ from tests.e2e_security.cloud_harness import (
     build_front_vcl_wrapper,
     cloud_desired_snippets,
     cloud_issue_cdn_cookie,
-    make_flp_cdn_cookie,
+    make_fla_cdn_cookie,
 )
 from tests.e2e_security.conftest import (
     RecordingClickHouseClient,
@@ -692,7 +692,7 @@ sub test_unauth_version_and_root {
   set req.url = "/version";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.equal(req.http.x-flp-front-key, "test-sentinel-front-key-0001"); # gitleaks:allow
+  assert.equal(req.http.x-fla-front-key, "test-sentinel-front-key-0001"); # gitleaks:allow
 }
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
@@ -718,11 +718,11 @@ sub test_tick_and_flush_headers {
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/_tick?ignored=1";
-  set req.http.Cookie = "flp_session=should-be-stripped";
+  set req.http.Cookie = "fla_session=should-be-stripped";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.equal(req.http.x-flp-tick, "1");
-  assert.equal(req.http.x-flp-front-key, "test-sentinel-front-key-0001"); # gitleaks:allow
+  assert.equal(req.http.x-fla-tick, "1");
+  assert.equal(req.http.x-fla-front-key, "test-sentinel-front-key-0001"); # gitleaks:allow
   assert.is_notset(req.http.Cookie);
 }
 """
@@ -734,7 +734,7 @@ sub test_tick_and_flush_headers {
             "GET",
             cron_path,
             front_key=DEFAULT_FRONT_KEY,
-            extra_headers={"x-flp-tick": "1"},
+            extra_headers={"x-fla-tick": "1"},
         )
         assert r.status_code == 200, f"{cron_path} returned {r.status_code}: {r.text}"
 
@@ -754,17 +754,17 @@ sub test_fos_direct_valid_key {{
   assert.not_error();
   assert.state(lookup);
   assert.is_notset(req.http.x-fastly-key);
-  assert.is_notset(req.http.x-flp-front-key);
+  assert.is_notset(req.http.x-fla-front-key);
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
     assert res.returncode == 0, f"Cloud FOS valid x-fastly-key test failed:\n{res.stdout}\n{res.stderr}"
 
 
-def test_f5_cloud_front_vcl_authorizes_fos_pq_with_valid_flp_cdn_hmac() -> None:
+def test_f5_cloud_front_vcl_authorizes_fos_pq_with_valid_fla_cdn_hmac() -> None:
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "valid-session-token-for-hmac-test"
-    cdn_cookie = make_flp_cdn_cookie(
+    cdn_cookie = make_fla_cdn_cookie(
         session_cookie=sess,
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
@@ -773,13 +773,13 @@ def test_f5_cloud_front_vcl_authorizes_fos_pq_with_valid_flp_cdn_hmac() -> None:
     )
     test_vcl = f"""
 // @scope: recv
-sub test_fos_pq_valid_flp_cdn {{
+sub test_fos_pq_valid_fla_cdn {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.23", "127.0.0.1"));
   testing.inject_variable("req.restarts", 0);
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-000.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={cdn_cookie}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={cdn_cookie}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(lookup);
@@ -787,13 +787,13 @@ sub test_fos_pq_valid_flp_cdn {{
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
-    assert res.returncode == 0, f"Valid flp_cdn test failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"Valid fla_cdn test failed:\n{res.stdout}\n{res.stderr}"
 
 
-def test_f5_cloud_front_vcl_expired_or_missing_flp_cdn_falls_through_cleanly_without_429() -> None:
+def test_f5_cloud_front_vcl_expired_or_missing_fla_cdn_falls_through_cleanly_without_429() -> None:
     main_vcl, extra = build_front_vcl_wrapper()
     sess = "browser-session-needing-cdn-refresh"
-    expired_cdn = make_flp_cdn_cookie(
+    expired_cdn = make_fla_cdn_cookie(
         session_cookie=sess,
         cdn_key=DEFAULT_CDN_KEY,
         sid=FIXTURE_22_SID,
@@ -806,14 +806,14 @@ def test_f5_cloud_front_vcl_expired_or_missing_flp_cdn_falls_through_cleanly_wit
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-001.parquet";
-  set req.http.Cookie = "flp_session="""
+  set req.http.Cookie = "fla_session="""
             + sess
-            + "; flp_cdn="
+            + "; fla_cdn="
             + expired_cdn
             + """";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.is_notset(req.http.x-flp-auth-fail);"""
+  assert.is_notset(req.http.x-fla-auth-fail);"""
         ]
         * 25
     )
@@ -823,30 +823,30 @@ def test_f5_cloud_front_vcl_expired_or_missing_flp_cdn_falls_through_cleanly_wit
   testing.inject_variable("fastly.ff.visits_this_service", 0);
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/part-002.parquet";
-  set req.http.Cookie = "flp_session={sess}";
+  set req.http.Cookie = "fla_session={sess}";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
-  assert.is_notset(req.http.x-flp-auth-fail);"""
+  assert.is_notset(req.http.x-fla-auth-fail);"""
         ]
         * 25
     )
     test_vcl = f"""
 // @scope: recv
-sub test_expired_flp_cdn_never_penalizes {{
+sub test_expired_fla_cdn_never_penalizes {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.24", "127.0.0.1"));
   {expired_calls}
   assert.contains(req.url, "/api/file?key=");
 }}
 
 // @scope: recv
-sub test_missing_flp_cdn_never_penalizes {{
+sub test_missing_fla_cdn_never_penalizes {{
   testing.inject_variable("client.ip", std.str2ip("198.51.100.25", "127.0.0.1"));
   {missing_calls}
   assert.contains(req.url, "/api/file?key=");
 }}
 """
     res = run_falco_test(main_vcl, test_vcl, extra_files=extra)
-    assert res.returncode == 0, f"Expired flp_cdn refresh fallback failed:\n{res.stdout}\n{res.stderr}"
+    assert res.returncode == 0, f"Expired fla_cdn refresh fallback failed:\n{res.stdout}\n{res.stderr}"
 
 
 def test_f5_cloud_capture_rum_vcl_allows_rum_js_and_faro_sdk_on_f_fos_origin() -> None:
@@ -979,7 +979,7 @@ def test_f6_cloud_analyst_with_pii_reads_all_saved_views_and_extents(
     assert rext.status_code == 200
     assert rext.json()["configured"] is True
     issued = cloud_issue_cdn_cookie(session_cookie=analyst.session_cookie, role="analyst")
-    assert issued["set_cookie"] is not None and issued["set_cookie"].startswith("flp_cdn=")
+    assert issued["set_cookie"] is not None and issued["set_cookie"].startswith("fla_cdn=")
 
 
 def test_f6_cloud_analyst_no_pii_reads_non_pii_saved_views_and_dashboard(

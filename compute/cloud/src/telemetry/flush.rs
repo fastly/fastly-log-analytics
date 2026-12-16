@@ -1804,7 +1804,7 @@ fn purge_ready(runtime: &impl Runtime, cursor: &mut Cursor) -> u32 {
             remaining.push(entry);
             continue;
         }
-        let key = format!("flp-log-{kind}-{bucket_sid}-h{hour}");
+        let key = format!("fla-log-{kind}-{bucket_sid}-h{hour}");
         match runtime.core_cache_purge(&key) {
             Ok(()) => {
                 purged += 1;
@@ -2404,7 +2404,7 @@ fn clear_cache_leased(
     if !committed {
         return Err(ClearError::Busy);
     }
-    let surrogate = kind.map_or("flp-logs-all".to_string(), LogKind::surrogate_key);
+    let surrogate = kind.map_or("fla-logs-all".to_string(), LogKind::surrogate_key);
     runtime
         .core_cache_purge(&surrogate)
         .map_err(|error| ClearError::Failed(format!("{error:?}")))

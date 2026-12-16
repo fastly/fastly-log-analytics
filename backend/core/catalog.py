@@ -1434,10 +1434,10 @@ _VCL_FORBIDDEN_HEADER_COOKIE_FN_RE = re.compile(
 _FORBIDDEN_VCL_IDENTIFIERS_RE = re.compile(
     r"("
     rf"{_VCL_ID_BOUNDARY}(?:fos_credentials|session_scoring_secrets|cdn_auth|auth_fail_rc|auth_fail_pb"
-    r"|flp_fos_credentials|flp_fos_buckets|flp_front_auth|fastly-key|authorization)\b"
+    r"|fla_fos_credentials|fla_fos_buckets|fla_front_auth|fastly-key|authorization)\b"
     r"|x-edge-scorer-auth"
     r"|x-fastly-key"
-    r"|x-flp-"
+    r"|x-fla-(?!sample-prob(?![\w-]))"
     r"|(?:req|bereq|resp|beresp|obj)\.http\.(?:cookie|set-cookie)(?=\b|:)"
     r")",
     re.IGNORECASE,
@@ -1445,10 +1445,10 @@ _FORBIDDEN_VCL_IDENTIFIERS_RE = re.compile(
 _FORBIDDEN_VCL_CONDITION_IDENTIFIERS_RE = re.compile(
     r"("
     rf"{_VCL_ID_BOUNDARY}(?:fos_credentials|session_scoring_secrets|cdn_auth|auth_fail_rc|auth_fail_pb"
-    r"|flp_fos_credentials|flp_fos_buckets|flp_front_auth|fastly-key|authorization)\b"
+    r"|fla_fos_credentials|fla_fos_buckets|fla_front_auth|fastly-key|authorization)\b"
     r"|x-edge-scorer-auth"
     r"|x-fastly-key"
-    r"|x-flp-"
+    r"|x-fla-(?!sample-prob(?![\w-]))"
     r"|(?:req|bereq|resp|beresp|obj)\.http\.cookie(?=\b|:)"
     r"|(?:resp|beresp|obj)\.http\.set-cookie(?=\b|:)"
     r")",

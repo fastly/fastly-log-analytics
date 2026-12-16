@@ -11,21 +11,21 @@
   "response": {
     "status": "ok",
     "warnings": [
-      "Warning: Unused table `flp_fos_buckets`\nat: (input Line 120 Pos 7)\ntable flp_fos_buckets {\n------###############--\n\nWarning: Unused table `flp_fos_credentials`\nat: (input Line 123 Pos 7)\ntable flp_fos_credentials {\n------###################--\n\n"
+      "Warning: Unused table `fla_fos_buckets`\nat: (input Line 120 Pos 7)\ntable fla_fos_buckets {\n------###############--\n\nWarning: Unused table `fla_fos_credentials`\nat: (input Line 123 Pos 7)\ntable fla_fos_credentials {\n------###################--\n\n"
     ],
     "messages": [
       {
         "type": "warning",
         "warning": true,
-        "message": "Unused table `flp_fos_buckets`"
+        "message": "Unused table `fla_fos_buckets`"
       },
       {
-        "message": "Unused table `flp_fos_credentials`",
+        "message": "Unused table `fla_fos_credentials`",
         "type": "warning",
         "warning": true
       }
     ],
     "errors": [],
-    "msg": "Warning: Unused table `flp_fos_buckets`\nat: (input Line 120 Pos 7)\ntable flp_fos_buckets {\n------###############--\n\nWarning: Unused table `flp_fos_credentials`\nat: (input Line 123 Pos 7)\ntable flp_fos_credentials {\n------###################--"
+    "msg": "Warning: Unused table `fla_fos_buckets`\nat: (input Line 120 Pos 7)\ntable fla_fos_buckets {\n------###############--\n\nWarning: Unused table `fla_fos_credentials`\nat: (input Line 123 Pos 7)\ntable fla_fos_credentials {\n------###################--"
   }
 }

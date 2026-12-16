@@ -29,9 +29,9 @@ impl Asset {
 
     pub fn surrogate_key(&self) -> &'static str {
         if self.is_hashed_bundle() || self.is_bounded_static() {
-            "flp-static"
+            "fla-static"
         } else {
-            "flp-html"
+            "fla-html"
         }
     }
 
@@ -156,13 +156,13 @@ mod tests {
     fn html_and_hashed_assets_have_distinct_caching() {
         let html = resolve(ASSETS, "/admin").unwrap();
         assert_eq!(html.cache_control(), "public, max-age=60");
-        assert_eq!(html.surrogate_key(), "flp-html");
+        assert_eq!(html.surrogate_key(), "fla-html");
         let script = resolve(ASSETS, "/_next/static/chunk-abc.js").unwrap();
         assert_eq!(
             script.cache_control(),
             "public, max-age=31536000, immutable"
         );
-        assert_eq!(script.surrogate_key(), "flp-static");
+        assert_eq!(script.surrogate_key(), "fla-static");
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
                 br: Some(b"br"),
             };
             assert_eq!(asset.cache_control(), "public, max-age=31536000, immutable");
-            assert_eq!(asset.surrogate_key(), "flp-static");
+            assert_eq!(asset.surrogate_key(), "fla-static");
         }
     }
 
@@ -202,7 +202,7 @@ mod tests {
                 asset.cache_control(),
                 "public, max-age=86400, must-revalidate"
             );
-            assert_eq!(asset.surrogate_key(), "flp-static");
+            assert_eq!(asset.surrogate_key(), "fla-static");
         }
     }
 
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(WASM.negotiate(None), None);
         assert_eq!(WASM.negotiate(Some("deflate")), None);
         assert_eq!(WASM.cache_control(), "public, max-age=31536000, immutable");
-        assert_eq!(WASM.surrogate_key(), "flp-static");
+        assert_eq!(WASM.surrogate_key(), "fla-static");
 
         let plain = &ASSETS[0];
         assert_eq!(

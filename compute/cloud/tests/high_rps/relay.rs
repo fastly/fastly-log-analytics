@@ -165,7 +165,7 @@ fn a_relay_forwards_only_shard_requests_within_its_bounds() {
     );
     unauthorized
         .headers
-        .insert("x-flp-worker-key".into(), "wk".into());
+        .insert("x-fla-worker-key".into(), "wk".into());
     assert_eq!(
         worker::handle_worker_relay(&fake, &unauthorized).status,
         400

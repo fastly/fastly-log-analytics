@@ -46,7 +46,7 @@ ALLOWED_SKIPS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"live RBAC probes|^share-login (probe failed|returned)|^no scoring labels (configured|exist)"),
         "live probes need a deployed install and FLA_PROBE_* credentials",
     ),
-    (re.compile(r"^Explicit read-only live (gate|install gate and inventory)$"), "FLP_LIVE probes a live service"),
+    (re.compile(r"^Explicit read-only live (gate|install gate and inventory)$"), "FLA_LIVE probes a live service"),
     (re.compile(r"^opt-in live network test against the real npm registry"), "reaches the public npm registry"),
     (re.compile(r"^OAuth not configured in this environment"), "no OAuth secrets exist to scan for"),
     (re.compile(r"^site is always keyed$"), "the parametrized site has no unkeyed branch"),

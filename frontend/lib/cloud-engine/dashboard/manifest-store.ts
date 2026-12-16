@@ -13,7 +13,7 @@ import {
 } from "./file-store";
 import type { Manifest, ManifestFile } from "./manifest";
 
-export const MANIFEST_SNAPSHOT_CACHE = "flp-manifest-v1";
+export const MANIFEST_SNAPSHOT_CACHE = "fla-manifest-v1";
 
 export function manifestSnapshotCacheName(
   metaEpoch = currentStoreMetaEpoch(),
@@ -47,7 +47,7 @@ type PersistedManifest = {
 };
 
 export function manifestSnapshotUrl(cacheKey: string): string {
-  return `/__flp_manifest_snapshot?v=${FORMAT_VERSION}&scope=${encodeURIComponent(cacheKey)}`;
+  return `/__fla_manifest_snapshot?v=${FORMAT_VERSION}&scope=${encodeURIComponent(cacheKey)}`;
 }
 
 function validIso(value: unknown): value is string {
@@ -268,7 +268,7 @@ async function report(
     await recordStoreError(detail, callMetaEpoch);
   } catch (telemetryError) {
     console.warn(
-      "flp: browser cache error telemetry failed",
+      "fla: browser cache error telemetry failed",
       describeError(telemetryError),
     );
   }

@@ -240,12 +240,12 @@ fn main() {
     println!("cargo:rerun-if-changed=web/out");
     println!("cargo:rerun-if-changed=src/csp.rs");
     println!("cargo:rerun-if-changed=../scorer/pkg/session-scorer.tar.gz");
-    println!("cargo:rerun-if-env-changed=FLP_BUILD_SHA");
-    println!("cargo:rerun-if-env-changed=FLP_ASSET_CACHE_DIR");
-    println!("cargo:rerun-if-env-changed=FLP_WEB_OUT");
-    println!("cargo:rerun-if-env-changed=FLP_SCORER_PACKAGE");
+    println!("cargo:rerun-if-env-changed=FLA_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=FLA_ASSET_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=FLA_WEB_OUT");
+    println!("cargo:rerun-if-env-changed=FLA_SCORER_PACKAGE");
     let out_dir = Path::new(&env::var("OUT_DIR").expect("build output")).to_path_buf();
-    let scorer_pkg = env::var_os("FLP_SCORER_PACKAGE")
+    let scorer_pkg = env::var_os("FLA_SCORER_PACKAGE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("../scorer/pkg/session-scorer.tar.gz"));
     let scorer_rs = if scorer_pkg.is_file() {
@@ -260,10 +260,10 @@ fn main() {
     };
     let scorer_dest = out_dir.join("scorer.rs");
     fs::write(&scorer_dest, scorer_rs).expect("write scorer package index");
-    let cache_dir = env::var_os("FLP_ASSET_CACHE_DIR")
+    let cache_dir = env::var_os("FLA_ASSET_CACHE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| out_dir.join("precompressed"));
-    let root = env::var_os("FLP_WEB_OUT")
+    let root = env::var_os("FLA_WEB_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let frontend_out = PathBuf::from("../../frontend/out");
@@ -292,6 +292,6 @@ fn main() {
     if fs::read_to_string(&destination).ok().as_deref() != Some(rendered.as_str()) {
         fs::write(destination, rendered).expect("write static asset index");
     }
-    let sha = env::var("FLP_BUILD_SHA").unwrap_or_else(|_| "uncommitted".to_owned());
-    println!("cargo:rustc-env=FLP_BUILD_SHA={sha}");
+    let sha = env::var("FLA_BUILD_SHA").unwrap_or_else(|_| "uncommitted".to_owned());
+    println!("cargo:rustc-env=FLA_BUILD_SHA={sha}");
 }

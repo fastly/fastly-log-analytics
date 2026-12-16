@@ -388,7 +388,7 @@ fn step_history<R: Runtime>(
             .secret(&store.service.fastly_token_ref)?
             .ok_or("fastly_token_missing")?;
         let path = format!(
-            "/service/{}/purge/flp-fos-ops-{}",
+            "/service/{}/purge/fla-fos-ops-{}",
             transport::encode(&front),
             job.kind
         );

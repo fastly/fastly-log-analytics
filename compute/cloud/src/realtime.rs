@@ -643,15 +643,15 @@ fn resolve_service_token(runtime: &impl Runtime, service: &Service) -> Option<St
 }
 
 fn seed_cache_key(service_id: &str) -> String {
-    format!("flp:rt:seed:v1:{service_id}")
+    format!("fla:rt:seed:v1:{service_id}")
 }
 
 fn tick_cache_key(service_id: &str, cursor: u64) -> String {
-    format!("flp:rt:tick:v1:{service_id}:{cursor}")
+    format!("fla:rt:tick:v1:{service_id}:{cursor}")
 }
 
 fn last_good_cache_key(service_id: &str) -> String {
-    format!("flp:rt:lastgood:v1:{service_id}")
+    format!("fla:rt:lastgood:v1:{service_id}")
 }
 
 pub fn seed_response(runtime: &impl Runtime, service: &Service, now: u64) -> Value {
@@ -858,7 +858,7 @@ mod tests {
             Ok(json!({}))
         }
         fn compute_service_id(&self) -> Option<String> {
-            Some("flp-app".into())
+            Some("fla-app".into())
         }
         fn compute_service_version(&self) -> Option<String> {
             Some("1".into())
@@ -917,7 +917,7 @@ mod tests {
             "fastly_token_ref": "svc_token_1",
             "fos_access_key_ref": "ak",
             "fos_secret_key_ref": "sk",
-            "owner": "flp-app",
+            "owner": "fla-app",
             "bucket_adopted": true,
             "bucket_checked": true,
             "last_activated_version": 1,

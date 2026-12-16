@@ -17,7 +17,7 @@ HMAC-checked and the role is reloaded from the store on every request.
 | No-PII denied | `/api/file` | 401 | 403 | yes | yes |
 | Admin | `/api/sync-status`, `/api/cron-runs*`, `/api/admin/*` (including `/api/admin/operational-logging`, `/api/admin/logs/*`, `/api/admin/usage/*`), `/api/logs/:kind/live`, `/api/provision/*` | 401 | 403 | 403 | yes |
 | Front key | `/fos/<service>/<key>` | needs `x-fastly-key` | n/a | n/a | n/a |
-| Tick | `/_tick`, `/_flush` (exact paths only; `/_tick/` and `/_flush/` return 403) | VCL-bucketed; a continuation with the CDN key (`x-flp-continue` + `x-fastly-key`, which only `flp` holds) passes the cache | n/a | n/a | n/a |
+| Tick | `/_tick`, `/_flush` (exact paths only; `/_tick/` and `/_flush/` return 403) | VCL-bucketed; a continuation with the CDN key (`x-fla-continue` + `x-fastly-key`, which only `fla` holds) passes the cache | n/a | n/a | n/a |
 
 `/api/admin/audit-logs` and `/api/sync-status` `audit_logs` return Service History only (service and infrastructure changes). User and admin actions are read from `/api/logs/admin_audit/live` and the archived `admin_audit` dataset.
 
@@ -38,7 +38,7 @@ cached body reaches an unauthorized caller.
 Page HTML and RSC `.txt` files are the build's static export: no nonces, no
 per-user, per-session or per-install data. The front VCL caches them for 60
 seconds, keyed by path (query dropped), host and the deployed build SHA. Deploy
-also purges `flp-html`. A response with `Set-Cookie`, a redirect or any
+also purges `fla-html`. A response with `Set-Cookie`, a redirect or any
 non-200 status is never cached.
 
 - Analytics pages (`/dashboard`, `/origin`, `/sessions`, `/query` and the rest)
@@ -46,9 +46,9 @@ non-200 status is never cached.
   changes nothing about exposure. Their data stays behind the APIs above, and the
   app sends signed-out visitors to `/share-login`.
 - Admin pages (`/admin*`, `/logs*`, `/provision*`, `/log-fields*`, `/services*`)
-  come from cache only when the edge verifies the request's `flp_cdn` credential.
+  come from cache only when the edge verifies the request's `fla_cdn` credential.
   The credential must have a valid HMAC, the admin role, an unexpired time, the
-  current `auth_epoch`, and a binding to the presented `flp_session`. That is the
+  current `auth_epoch`, and a binding to the presented `fla_session`. That is the
   same check that already admits ops parquet. Every other request reaches
   Compute, which still returns the 303, 403 and cookie clearing. Cached admin
   copies are kept apart in the cache key and keep `private, no-store` and

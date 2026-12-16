@@ -1,6 +1,6 @@
 """Generalized Compute service Wasm deployment & package provenance verification.
 
-Supports both `compute/cloud` (`flp` / `flp-worker`) and `compute/scorer` (`session-scorer`).
+Supports both `compute/cloud` (`fla` / `fla-worker`) and `compute/scorer` (`session-scorer`).
 Re-exports session-scoring deployment helpers for backwards compatibility.
 """
 
@@ -132,7 +132,7 @@ def upload_wasm_package(
 ) -> dict[str, Any]:
     """Upload a `.tar.gz` Wasm package to a Fastly Compute service version."""
     pkg_bytes = package.read_bytes()
-    boundary = "flp-" + uuid.uuid4().hex
+    boundary = "fla-" + uuid.uuid4().hex
     pkg_name = filename or package.name
     body = (
         (

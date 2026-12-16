@@ -118,7 +118,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
                     from,
                     before,
                     namespace: hex::encode(&digest[..8]),
-                    surrogate: format!("flp-manifest-{}", service.service_id),
+                    surrogate: format!("fla-manifest-{}", service.service_id),
                 })
             })
             .flatten();
@@ -143,7 +143,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         let cache = self.cache.as_ref()?;
         (hour >= cache.from && hour < cache.before).then(|| {
             format!(
-                "flp-manifest:{}:g{}:{hour}",
+                "fla-manifest:{}:g{}:{hour}",
                 cache.namespace, cache.generation
             )
         })

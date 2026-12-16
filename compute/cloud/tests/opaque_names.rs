@@ -133,7 +133,7 @@ impl Runtime for OpaqueNamesPlatform {
     fn config(&self, key: &str) -> Result<Option<String>, String> {
         Ok(Some(
             match key {
-                "flp_service_id" => "fixtureApp",
+                "fla_service_id" => "fixtureApp",
                 "worker_service_id" => "fixtureWorker",
                 "front_service_id" => "fixtureFront",
                 "install_name" => "fixture",
@@ -760,7 +760,7 @@ fn public_and_non_admin_endpoints_never_leak_bucket_or_internal_domains() {
     let mut mac = Hmac::<Sha256>::new_from_slice(b"0123456789abcdef0123456789abcdef").unwrap();
     mac.update(claims.as_bytes());
     let analyst_cookie = format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     );
 
@@ -774,7 +774,7 @@ fn public_and_non_admin_endpoints_never_leak_bucket_or_internal_domains() {
         ("GET", "/api/nonexistent"),
     ] {
         let mut headers = BTreeMap::new();
-        headers.insert("x-flp-front-key".into(), "fixture-front-key".into());
+        headers.insert("x-fla-front-key".into(), "fixture-front-key".into());
         let resp = shell.handle(&Request {
             method: method.into(),
             path: path.into(),
@@ -804,9 +804,9 @@ fn public_and_non_admin_endpoints_never_leak_bucket_or_internal_domains() {
 
     for path in ["/api/services", "/api/bootstrap"] {
         let mut headers = BTreeMap::new();
-        headers.insert("x-flp-front-key".into(), "fixture-front-key".into());
+        headers.insert("x-fla-front-key".into(), "fixture-front-key".into());
         headers.insert("fastly-client-ip".into(), "192.0.2.1".into());
-        headers.insert("x-flp-front-rl".into(), "1".into());
+        headers.insert("x-fla-front-rl".into(), "1".into());
         headers.insert("cookie".into(), analyst_cookie.clone());
         let resp = shell.handle(&Request {
             method: "GET".into(),

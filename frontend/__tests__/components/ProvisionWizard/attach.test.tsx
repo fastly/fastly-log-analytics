@@ -264,7 +264,7 @@ describe('attach UI', () => {
     await user.click(await screen.findByRole('button', { name: 'Attach alongside the existing install' }))
 
     expect(await screen.findByTestId('provision-bucket-readonly')).toHaveTextContent('fos-svc-1-logs')
-    expect(screen.getByDisplayValue('FLP Cloud Logs')).toBeInTheDocument()
+    expect(screen.getByDisplayValue('FLA Cloud Logs')).toBeInTheDocument()
     expect(screen.getByText(REGION_LABELS['eu-central-1'])).toBeInTheDocument()
     expect(screen.queryByText(/Select features to deploy/i)).toBeNull()
 
@@ -283,7 +283,7 @@ describe('attach UI', () => {
       '/api/provision/execute',
       expect.objectContaining({
         capture: 'attached',
-        endpoint_name: 'FLP Cloud Logs',
+        endpoint_name: 'FLA Cloud Logs',
         fos_bucket_name: 'fos-svc-1-logs',
         fos_region: 'eu-central-1',
         fos_prefix: 'logs/',

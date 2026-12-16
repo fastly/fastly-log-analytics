@@ -9,12 +9,12 @@ test("direct requests without the front key are rejected", async ({
   request,
 }) => {
   const direct =
-    process.env.FLP_E2E_NATIVE === "1"
-      ? `http://127.0.0.1:${process.env.FLP_E2E_NATIVE_BACKEND_PORT || "8787"}`
+    process.env.FLA_E2E_NATIVE === "1"
+      ? `http://127.0.0.1:${process.env.FLA_E2E_NATIVE_BACKEND_PORT || "8787"}`
       : undefined;
   test.skip(
     !direct,
-    "Requires FLP_E2E_NATIVE to verify direct Compute denial",
+    "Requires FLA_E2E_NATIVE to verify direct Compute denial",
   );
   const response = await request.get(new URL("/api/setup", direct!).toString());
   expect(response.status()).toBe(403);
@@ -24,11 +24,11 @@ test("native missing-store setup exposes only key names and CLI instructions and
   browser,
 }) => {
   test.skip(
-    process.env.FLP_E2E_NATIVE !== "1",
+    process.env.FLA_E2E_NATIVE !== "1",
     "Requires the isolated missing-store runtime",
   );
   const context = await browser.newContext({
-    baseURL: `https://localhost:${Number(process.env.FLP_E2E_NATIVE_TLS_PORT || "8443") + 1}`,
+    baseURL: `https://localhost:${Number(process.env.FLA_E2E_NATIVE_TLS_PORT || "8443") + 1}`,
     ignoreHTTPSErrors: true,
   });
   try {
@@ -80,11 +80,11 @@ test("runtime-backed setup, passkeys, invites, role changes, revocation and logo
   const adminName = `Browser acceptance admin ${runId}`;
   const analystName = `Browser acceptance analyst ${runId}`;
   const setupCode =
-    process.env.FLP_TEST_SETUP_CODE ||
-    (process.env.FLP_E2E_NATIVE === "1" ? "fixture-owner-code" : undefined);
+    process.env.FLA_TEST_SETUP_CODE ||
+    (process.env.FLA_E2E_NATIVE === "1" ? "fixture-owner-code" : undefined);
   expect(
     setupCode,
-    "Set FLP_TEST_SETUP_CODE or FLP_E2E_NATIVE=1 for an isolated runtime",
+    "Set FLA_TEST_SETUP_CODE or FLA_E2E_NATIVE=1 for an isolated runtime",
   ).toBeTruthy();
   const ignoreHTTPSErrors =
     !!baseURL && new URL(baseURL).hostname === "localhost";
@@ -113,10 +113,10 @@ test("runtime-backed setup, passkeys, invites, role changes, revocation and logo
     "/api/admin/system-checks",
   );
   expect(checksResponse.status()).toBe(
-    process.env.FLP_E2E_NATIVE === "1" ? 503 : 200,
+    process.env.FLA_E2E_NATIVE === "1" ? 503 : 200,
   );
 
-  if (process.env.FLP_E2E_NATIVE === "1") {
+  if (process.env.FLA_E2E_NATIVE === "1") {
     await test.step("rendered Cloud provisioning, fields, reconcile and teardown against native Rust", () =>
       provisionNative(page, async () => {
         await page.goto("/usage?service=fixtureService");

@@ -113,7 +113,7 @@ impl Runtime for Platform {
     fn config(&self, key: &str) -> Result<Option<String>, String> {
         Ok(Some(
             match key {
-                "flp_service_id" => "fixtureApp",
+                "fla_service_id" => "fixtureApp",
                 "worker_service_id" => "fixtureWorker",
                 "front_service_id" => "fixtureFront",
                 "install_name" => "fixture",
@@ -272,7 +272,7 @@ pub(super) fn cookie(user: &User, exp: u64) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(SESSION_KEY).unwrap();
     mac.update(claims.as_bytes());
     format!(
-        "flp_session={claims}.{}",
+        "fla_session={claims}.{}",
         auth::encode(&mac.finalize().into_bytes())
     )
 }
@@ -322,11 +322,11 @@ impl Harness {
     pub(super) fn send(&self, method: &str, path: &str, session: &str) -> Response {
         let mut headers = BTreeMap::from([
             (
-                "x-flp-front-key".to_string(),
+                "x-fla-front-key".to_string(),
                 "fixture-front-key".to_string(),
             ),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
         ]);
         if let Some(cookie) = &self.sessions[session] {
             headers.insert("cookie".into(), cookie.clone());
@@ -369,11 +369,11 @@ impl Harness {
     ) -> Response {
         let mut headers = BTreeMap::from([
             (
-                "x-flp-front-key".to_string(),
+                "x-fla-front-key".to_string(),
                 "fixture-front-key".to_string(),
             ),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
             ("content-type".into(), "application/json".into()),
         ]);
         if let Some(cookie) = &self.sessions[session] {
@@ -404,7 +404,7 @@ impl Harness {
     }
 
     pub(super) fn rows(&self, kind: &str) -> Vec<Value> {
-        let prefix = format!("flp:log:v1:{kind}:");
+        let prefix = format!("fla:log:v1:{kind}:");
         self.platform
             .cache
             .borrow()
@@ -737,7 +737,7 @@ pub(super) fn status_entries(h: &Harness) -> usize {
         .cache
         .borrow()
         .keys()
-        .filter(|k| k.starts_with("flp-status-"))
+        .filter(|k| k.starts_with("fla-status-"))
         .count()
 }
 
@@ -755,7 +755,7 @@ pub(super) fn harness_request(path: &str, headers: &[(&str, &str)], with_cookie:
     let shell = Shell::new(&h.platform, &h.store, &[]);
     let mut map = BTreeMap::from([
         (
-            "x-flp-front-key".to_string(),
+            "x-fla-front-key".to_string(),
             "fixture-front-key".to_string(),
         ),
         ("fastly-client-ip".to_string(), "192.0.2.1".to_string()),

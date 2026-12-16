@@ -168,7 +168,7 @@ describe("tab cache identity", () => {
     expect(buckets.get(bob.CACHE_NAME)?.size ?? 0).toBe(0);
 
     await seed();
-    localStorage.removeItem("flp-dashboard-cache-ready");
+    localStorage.removeItem("fla-dashboard-cache-ready");
     const tab = await freshTab();
     await tab.setDashboardCacheIdentity("alice:admin");
     expect(buckets.get(tab.CACHE_NAME)?.size ?? 0).toBe(0);

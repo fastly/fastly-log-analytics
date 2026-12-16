@@ -6,8 +6,8 @@ import {
   storageEstimate,
 } from "./file-store";
 
-export const OPFS_DIRECTORY = "flp-parquet-opfs-v1";
-const LOCK = "flp-parquet-opfs-v1";
+export const OPFS_DIRECTORY = "fla-parquet-opfs-v1";
+const LOCK = "fla-parquet-opfs-v1";
 const DEFAULT_BUDGET = 256 * 1024 * 1024;
 const DEFAULT_FILE_BUDGET = 64 * 1024 * 1024;
 const MAX_FILES = 128;
@@ -399,7 +399,7 @@ export class OPFSParquetStore {
   private async clearRedundantCache(key: string) {
     if (typeof caches === "undefined") return;
     try {
-      const cache = await caches.open("flp-parquet-v1");
+      const cache = await caches.open("fla-parquet-v1");
       for (const req of await cache.keys()) {
         const u = new URL(req.url, "http://x");
         const reqKey =

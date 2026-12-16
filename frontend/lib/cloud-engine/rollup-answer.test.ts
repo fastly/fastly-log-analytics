@@ -138,7 +138,7 @@ describe("dashboard engine worker rollup message", () => {
     const scoped = vi.fn(() => fixture);
     vi.mocked(browserSource).mockReturnValue({ ...fixture, withOptions: scoped, clearMemoryCache: vi.fn() } as never);
     const host = { onmessage: null as ((event: { data: unknown }) => void) | null, postMessage: vi.fn() };
-    vi.stubGlobal("self", Object.assign(host, { location: { origin: "https://flp.example" } }));
+    vi.stubGlobal("self", Object.assign(host, { location: { origin: "https://fla.example" } }));
     await import("./dashboard/engine.worker");
 
     host.onmessage!({ data: {

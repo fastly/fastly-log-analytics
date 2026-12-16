@@ -42,7 +42,7 @@ from tests.e2e_security.cloud_harness import (
     cloud_desired_snippets,
     cloud_run_helper,
     extract_cookie_value,
-    make_flp_cdn_cookie,
+    make_fla_cdn_cookie,
 )
 from tests.e2e_security.conftest import (
     REPO_ROOT,
@@ -246,7 +246,7 @@ impl ProbeRt {
             .collect();
         for (k, v) in [
             ("public_base_url", "https://logs.example.test"),
-            ("flp_service_id", "fixtureApp"),
+            ("fla_service_id", "fixtureApp"),
             ("worker_service_id", "fixtureWorker"),
             ("front_service_id", "fixtureFront"),
             ("secret_store_id", "fixtureSecrets"),
@@ -488,11 +488,11 @@ fn main() {
         "fixtureService",
         "logging/fos",
         json!({
-            "name": "FLP Cloud Logs",
+            "name": "FLA Cloud Logs",
             "bucket_name": "fos-fixture-logs",
             "region": "us-east-1",
             "path": "raw/",
-            "response_condition": "flp_cloud_log_condition"
+            "response_condition": "fla_cloud_log_condition"
         }),
     );
     rt.admin.seed_object_bytes(
@@ -505,8 +505,8 @@ fn main() {
             service: json!({
                 "capture": "attached",
                 "logging_enabled": true,
-                "logging_endpoint_name": "FLP Cloud Logs",
-                "owned_endpoint_names": ["FLP Cloud Logs", "Fastly Object Storage Logs", "Customer SIEM"]
+                "logging_endpoint_name": "FLA Cloud Logs",
+                "owned_endpoint_names": ["FLA Cloud Logs", "Fastly Object Storage Logs", "Customer SIEM"]
             }),
             views: vec![],
             catalog_head: None,
@@ -679,7 +679,7 @@ fn main() {
     );
     rt_2a.admin.seed_object_bytes(
         "fos-fixture-logs",
-        "flp/meta/cloud_dr_state.json",
+        "fla/meta/cloud_dr_state.json",
         serde_json::to_vec(&CloudDrState {
             schema_version: SCHEMA_VERSION,
             updated_at: 1_800_000_000,
@@ -687,7 +687,7 @@ fn main() {
             service: json!({
                 "logging_enabled": true,
                 "logging_endpoint_name": "Customer Audit FOS",
-                "fos_prefix": "flp/"
+                "fos_prefix": "fla/"
             }),
             views: vec![],
             catalog_head: None,
@@ -703,7 +703,7 @@ fn main() {
             "service_id": "fixtureService",
             "fos_bucket": "fos-fixture-logs",
             "fos_region": "us-east-1",
-            "fos_prefix": "flp/"
+            "fos_prefix": "fla/"
         }),
     );
 
@@ -777,7 +777,7 @@ fn main() {
         token: "fixture-token",
         body: Some(json!({
             "permission": "read-write-objects",
-            "description": "flp-fixtureApp-fixtureService",
+            "description": "fla-fixtureApp-fixtureService",
             "buckets": ["fos-fixture-logs"]
         })),
         timeout: std::time::Duration::from_secs(5),
@@ -941,11 +941,11 @@ fn main() {
         for (res, body) in [
             ("snippet", json!({"name": "Fastly Log Analytics - vcl_recv", "type": "recv", "priority": "10", "content": "# gce-recv"})),
             ("snippet", json!({"name": "Fastly Log Analytics - vcl_deliver", "type": "deliver", "priority": "10", "content": "# gce-deliver"})),
-            ("snippet", json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"})),
+            ("snippet", json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"})),
             ("condition", json!({"name": "log_analytics_condition", "type": "RESPONSE", "priority": "10", "statement": "!segmented_caching.is_inner_req"})),
-            ("condition", json!({"name": "flp_cloud_log_condition", "type": "RESPONSE", "priority": "10", "statement": "!segmented_caching.is_inner_req"})),
+            ("condition", json!({"name": "fla_cloud_log_condition", "type": "RESPONSE", "priority": "10", "statement": "!segmented_caching.is_inner_req"})),
             ("logging/fos", json!({"name": "Fastly Object Storage Logs", "bucket_name": "fos-gce-logs", "region": "us-east-1", "path": "raw/", "response_condition": "log_analytics_condition"})),
-            ("logging/fos", json!({"name": "FLP Cloud Logs", "bucket_name": "fos-fixture-logs", "region": "us-east-1", "path": "raw/request/year=%Y/", "response_condition": "flp_cloud_log_condition"})),
+            ("logging/fos", json!({"name": "FLA Cloud Logs", "bucket_name": "fos-fixture-logs", "region": "us-east-1", "path": "raw/request/year=%Y/", "response_condition": "fla_cloud_log_condition"})),
         ] {
             p.admin.seed_resource("fixtureService", res, body);
         }
@@ -1025,11 +1025,11 @@ fn main() {
     }).unwrap();
     let _ = rt_pre.admin.api(ApiRequest {
         method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-        body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+        body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
         timeout: std::time::Duration::from_secs(5), query: "",
     }).unwrap();
     let _ = rt_pre.admin.cas("views:fixtureService", None, &json!({"views": [], "updated_at": 1}));
-    rt_pre.admin.seed_resource("fixtureService", "snippet", json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"}));
+    rt_pre.admin.seed_resource("fixtureService", "snippet", json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"}));
     rt_pre.admin.seed_resource("fixtureService", "logging/fos", json!({
         "name": "Fastly Object Storage Logs", "bucket_name": "fos-fixture-logs", "region": "us-east-1",
         "path": "raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/", "response_condition": "log_analytics_condition"
@@ -1118,7 +1118,7 @@ fn main() {
     for _ in 0..3 {
         let _ = rt_dr12.admin.api(ApiRequest {
             method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-            body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+            body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
             timeout: std::time::Duration::from_secs(5), query: "",
         }).unwrap();
     }
@@ -1231,7 +1231,7 @@ fn main() {
         "fos-fixture-logs", "meta/cloud_dr_state.json",
         serde_json::to_vec(&CloudDrState {
             schema_version: SCHEMA_VERSION, updated_at: 1_800_000_000, service_id: "fixtureService".into(),
-            service: json!({"capture": "attached", "logging_endpoint_name": "FLP Cloud Logs", "scoring": att_sc_cfg}),
+            service: json!({"capture": "attached", "logging_endpoint_name": "FLA Cloud Logs", "scoring": att_sc_cfg}),
             views: vec![], catalog_head: None, floor_key: None, rum_stats: None,
         }).unwrap(),
     );
@@ -1243,7 +1243,7 @@ fn main() {
     for (res, body) in [
         ("snippet", json!({"name": "Fastly Log Analytics - vcl_recv", "type": "recv", "priority": "10", "content": "# gce-recv"})),
         ("snippet", json!({"name": "Fastly Log Analytics - vcl_deliver", "type": "deliver", "priority": "10", "content": "# gce-deliver"})),
-        ("snippet", json!({"name": "flp-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# flp-owner:fixtureApp:fixtureService"})),
+        ("snippet", json!({"name": "fla-owner-fixtureApp", "type": "recv", "priority": "0", "content": "# fla-owner:fixtureApp:fixtureService"})),
         ("logging/fos", json!({"name": "Fastly Log Analytics", "bucket_name": "fos-gce-logs", "region": "us-east-1", "path": "raw/", "response_condition": "log_analytics_condition"})),
     ] {
         rt_leg.admin.seed_resource("fixtureService", res, body);
@@ -1265,7 +1265,7 @@ fn main() {
     seed_coexist(&rt_dr13);
     let _ = rt_dr13.admin.api(ApiRequest {
         method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-        body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+        body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
         timeout: std::time::Duration::from_secs(5), query: "",
     }).unwrap();
     let (st_dr13_min_1key, _) = rt_dr13.call("POST", "/api/admin/provision/recover", json!({
@@ -1299,7 +1299,7 @@ fn main() {
     }).unwrap();
     let _ = rt_dr14_all3.admin.api(ApiRequest {
         method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-        body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+        body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
         timeout: std::time::Duration::from_secs(5), query: "",
     }).unwrap();
     let _ = rt_dr14_all3.admin.cas("views:fixtureService", None, &json!({"views": [], "updated_at": 1}));
@@ -1374,7 +1374,7 @@ fn main() {
     for _ in 0..3 {
         let _ = rt_dr15.admin.api(ApiRequest {
             method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-            body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+            body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
             timeout: std::time::Duration::from_secs(5), query: "",
         }).unwrap();
     }
@@ -1463,7 +1463,7 @@ fn main() {
     for _ in 0..8 {
         let _ = rt_dr15_en.admin.api(ApiRequest {
             method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-            body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+            body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
             timeout: std::time::Duration::from_secs(5), query: "",
         }).unwrap();
     }
@@ -1519,7 +1519,7 @@ fn main() {
         for _ in 0..3 {
             let _ = rt_dr16.admin.api(ApiRequest {
                 method: "POST", path: "/resources/object-storage/access-keys", token: "fixture-token",
-                body: Some(json!({"permission": "read-write-objects", "description": "flp-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
+                body: Some(json!({"permission": "read-write-objects", "description": "fla-fixtureApp-fixtureService", "buckets": ["fos-fixture-logs"]})),
                 timeout: std::time::Duration::from_secs(5), query: "",
             }).unwrap();
         }
@@ -2100,7 +2100,7 @@ fn main() {
     assert dr14["st_slash_view"] == 400
     assert dr14["st_ctrl_name"] == 400
     assert dr14["att_st"] == 200
-    assert dr14["owned_eps"] == ["FLP Cloud Logs"]
+    assert dr14["owned_eps"] == ["FLA Cloud Logs"]
     assert dr14["att_bad_rum_patch"] == 400
     assert dr14["att_ok_rum_patch"] == 200
     assert dr14["st_foreign_store_dr"] == 400
@@ -2122,7 +2122,7 @@ fn main() {
     assert dr14["st_1f1_dr"] == 409
     assert dr14["st_1f2_min"] == 200
     assert dr14["min_1f2_capture"] == "attached"
-    assert dr14["min_1f2_owned"] == ["FLP Cloud Logs"]
+    assert dr14["min_1f2_owned"] == ["FLA Cloud Logs"]
     assert dr14["st_1f3_prefix"] == 409
     assert dr14["st_preseed_views_dr"] == 200
     assert dr14["reconcile_self_heal_status"] == "complete"
@@ -2136,7 +2136,7 @@ fn main() {
     assert dr14["st_leg_ep_dr"] == 409
     assert dr14["st_dr13_min_1key"] == 200
     assert dr14["dr13_capture"] == "attached"
-    assert dr14["dr13_owned"] == ["FLP Cloud Logs"]
+    assert dr14["dr13_owned"] == ["FLA Cloud Logs"]
     assert dr14["st_dr14_all3"] == 200
     assert dr14["dr15_statuses"] == [409, 409, 409, 409, 409, 409, 409, 409]
     assert dr14["dr15_gce_matrix_intact"] is True
@@ -2251,12 +2251,12 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     assert stored_rec["rum_status"] == 400
     assert stored_rec["rum_error"] == "invalid_rum_settings"
 
-    # RFC 6265 cookie parsing: empty flp_cdn= + whitespace around '=' + duplicate-cookie first-match authenticates cleanly,
-    # while literal double-quoted cookie token fails closed without panic and clears stale flp_session.
+    # RFC 6265 cookie parsing: empty fla_cdn= + whitespace around '=' + duplicate-cookie first-match authenticates cleanly,
+    # while literal double-quoted cookie token fails closed without panic and clears stale fla_session.
     r_cookie = cloud_server.request(
         "GET",
         "/api/auth/session",
-        raw_cookie=f"flp_cdn=;   flp_session = {admin.session_cookie} ; flp_session=second_ignored; theme=dark",
+        raw_cookie=f"fla_cdn=;   fla_session = {admin.session_cookie} ; fla_session=second_ignored; theme=dark",
     )
     assert r_cookie.status_code == 200
     assert r_cookie.json()["user"]["role"] == "admin"
@@ -2264,11 +2264,11 @@ def test_t5_c04_c12_cloud_disabled_rum_faro_cdn_shield_reconcile_cookie_and_fos_
     r_cookie_quoted = cloud_server.request(
         "GET",
         "/api/auth/session",
-        raw_cookie=f'flp_session="{admin.session_cookie}"',
+        raw_cookie=f'fla_session="{admin.session_cookie}"',
     )
     assert r_cookie_quoted.status_code == 200
     assert r_cookie_quoted.json()["user"] is None
-    assert any("flp_session=;" in sc for sc in r_cookie_quoted.headers.get_list("set-cookie"))
+    assert any("fla_session=;" in sc for sc in r_cookie_quoted.headers.get_list("set-cookie"))
 
     # fos_region / fos_bucket SSRF & traversal rejected before SigV4
     cloud_server.reset()
@@ -2305,9 +2305,9 @@ def test_t5_c05_cloud_vcl_validator_rtime_escapes_quotes_and_set_cookie_scope_ma
         'now + 0.5wsetcookie.delete_by_name(beresp, "a") != ""',
         'now + 100msheader.get(req, "Cookie") != ""',
         'now + 0msfos_credentials != ""',
-        '-table.lookup_integer(flp_front_auth, "auth_epoch") > 0',
+        '-table.lookup_integer(fla_front_auth, "auth_epoch") > 0',
         'TABLE . LOOKUP(fos_credentials, "secret_key") != ""',
-        'req . http . Cookie:flp_session != ""',
+        'req . http . Cookie:fla_session != ""',
         r'req.http.X == "foo\" || true || req.http.Y == \"bar"',
         'req.http.X == "foo\\"',
         'req.http.X == "%00"',
@@ -2418,9 +2418,9 @@ def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and
     assert res["reissue_status"] == 200
     reissued = res["reissued_cookies"]
     assert len(reissued) == 2
-    assert reissued[0].startswith("flp_cdn=AAAAAAAAAAAAAAAAAAAAAA~analyst~")
+    assert reissued[0].startswith("fla_cdn=AAAAAAAAAAAAAAAAAAAAAA~analyst~")
     assert "~2~" in reissued[0]
-    assert reissued[1].startswith("__Host-flp_cdn=AAAAAAAAAAAAAAAAAAAAAA~analyst~")
+    assert reissued[1].startswith("__Host-fla_cdn=AAAAAAAAAAAAAAAAAAAAAA~analyst~")
     assert "~2~" in reissued[1]
 
     assert res["host_prec_status"] == 200
@@ -2432,10 +2432,10 @@ def test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and
     assert res["after_policy_bump_status"] == 401
 
     sess = "analyst-front-vcl-sess"
-    stale_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="1")
-    valid_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="2")
-    epoch0_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="0")
-    tampered_v2 = make_flp_cdn_cookie(session_cookie=sess, role="analyst", epoch="2", tamper_sig=True)
+    stale_v2 = make_fla_cdn_cookie(session_cookie=sess, role="analyst", epoch="1")
+    valid_v2 = make_fla_cdn_cookie(session_cookie=sess, role="analyst", epoch="2")
+    epoch0_v2 = make_fla_cdn_cookie(session_cookie=sess, role="analyst", epoch="0")
+    tampered_v2 = make_fla_cdn_cookie(session_cookie=sess, role="analyst", epoch="2", tamper_sig=True)
 
     main_vcl, extras = build_front_vcl_wrapper(extra_front_auth={"auth_epoch": "2"})
     test_vcl = f"""
@@ -2444,18 +2444,18 @@ sub test_stale_epoch_falls_back_to_compute_pass {{
   testing.inject_variable("client.ip", "198.51.100.40");
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn={stale_v2}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn={stale_v2}";
   testing.call_subroutine("vcl_recv");
   assert.state(pass);
   assert.equal(req.url, {{"/api/file?key=processed%2Frequest%2Fa.parquet"}});
 }}
 
 // @scope: recv
-sub test_host_flp_cdn_precedence_over_tossed_flp_cdn {{
+sub test_host_fla_cdn_precedence_over_tossed_fla_cdn {{
   testing.inject_variable("client.ip", "198.51.100.41");
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; flp_cdn=tossed_subdomain_garbage; __Host-flp_cdn={valid_v2}";
+  set req.http.Cookie = "fla_session={sess}; fla_cdn=tossed_subdomain_garbage; __Host-fla_cdn={valid_v2}";
   testing.call_subroutine("vcl_recv");
   assert.state(lookup);
 }}
@@ -2465,7 +2465,7 @@ sub test_epoch_zero_v2_falls_back_to_compute_when_dict_epoch_is_nonzero {{
   testing.inject_variable("client.ip", "198.51.100.42");
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={epoch0_v2}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={epoch0_v2}";
   testing.call_subroutine("vcl_recv");
   assert.state(pass);
 }}
@@ -2475,7 +2475,7 @@ sub test_tampered_v2_rejected_with_629 {{
   testing.inject_variable("client.ip", "198.51.100.43");
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={tampered_v2}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={tampered_v2}";
   testing.call_subroutine("vcl_recv");
   assert.error(629);
 }}
@@ -2490,7 +2490,7 @@ sub test_corrupt_dict_epoch_never_authorizes_v2_cookie_from_cache {{
   testing.inject_variable("client.ip", "198.51.100.44");
   set req.method = "GET";
   set req.url = "/fos/pq/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={valid_v2}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={valid_v2}";
   testing.call_subroutine("vcl_recv");
   assert.state(pass);
 }}
@@ -3663,7 +3663,7 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
 ) -> None:
     r_setup = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_setup.status_code == 200
-    valid_setup = extract_cookie_value(r_setup, "flp_setup")
+    valid_setup = extract_cookie_value(r_setup, "fla_setup")
     assert valid_setup
 
     r_malformed = cloud_server._client.request(  # type: ignore[union-attr]
@@ -3671,15 +3671,15 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
         "/api/auth/login/verify",
         headers={
             "fastly-client-ip": "198.51.100.55",
-            "x-flp-front-key": DEFAULT_FRONT_KEY,
-            "x-flp-front-rl": "1",
+            "x-fla-front-key": DEFAULT_FRONT_KEY,
+            "x-fla-front-rl": "1",
             "origin": DEFAULT_CLOUD_ORIGIN,
             "content-type": "application/json",
         },
         content=b"{not-valid-json",
     )
     assert r_malformed.status_code == 422
-    assert r_malformed.headers.get("x-flp-auth-fail") is None
+    assert r_malformed.headers.get("x-fla-auth-fail") is None
 
     r_no_inv = cloud_server.request(
         "POST",
@@ -3687,12 +3687,12 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
         json_body={"display_name": "Anon", "invite_token": None},
     )
     assert r_no_inv.status_code == 401
-    assert r_no_inv.headers.get("x-flp-auth-fail") is None
+    assert r_no_inv.headers.get("x-fla-auth-fail") is None
 
     r_setup_on_files = cloud_server.request("GET", "/api/files", setup_cookie=valid_setup)
     assert r_setup_on_files.status_code == 401
-    assert r_setup_on_files.headers.get("x-flp-auth-fail") is None
-    assert not any("flp_setup=;" in sc for sc in r_setup_on_files.headers.get_list("set-cookie"))
+    assert r_setup_on_files.headers.get("x-fla-auth-fail") is None
+    assert not any("fla_setup=;" in sc for sc in r_setup_on_files.headers.get_list("set-cookie"))
 
     r_bad_inv = cloud_server.request(
         "POST",
@@ -3700,12 +3700,12 @@ def test_t5_c09_b08_cloud_auth_fail_precision_and_service_scoring_telemetry_reda
         json_body={"display_name": "Attacker", "invite_token": "forged-invite-token-0001"},
     )
     assert r_bad_inv.status_code == 401
-    assert r_bad_inv.headers.get("x-flp-auth-fail") == "1"
+    assert r_bad_inv.headers.get("x-fla-auth-fail") == "1"
 
     r_forged_setup = cloud_server.request("GET", "/api/admin/system-checks", setup_cookie="forged-setup-grant")
     assert r_forged_setup.status_code == 401
-    assert r_forged_setup.headers.get("x-flp-auth-fail") == "1"
-    assert any("flp_setup=;" in sc for sc in r_forged_setup.headers.get_list("set-cookie"))
+    assert r_forged_setup.headers.get("x-fla-auth-fail") == "1"
+    assert any("fla_setup=;" in sc for sc in r_forged_setup.headers.get_list("set-cookie"))
 
     sc = _tier5_helper_cache["scoring"]
     for role_key in ("analyst_services", "nopii_services"):
@@ -3738,8 +3738,8 @@ def test_t5_c10_c11_front_vcl_ops_rbac_626_ipv6_and_rust_scorer_tls_cookie_scrub
     _tier5_helper_cache: dict[str, dict[str, Any]],
 ) -> None:
     sess = "sess-c10"
-    analyst_cdn = make_flp_cdn_cookie(session_cookie=sess, role="analyst", scope="tenant/logs/", epoch="1")
-    admin_scoped_cdn = make_flp_cdn_cookie(session_cookie=sess, role="admin", scope="scope-a/", epoch="1")
+    analyst_cdn = make_fla_cdn_cookie(session_cookie=sess, role="analyst", scope="tenant/logs/", epoch="1")
+    admin_scoped_cdn = make_fla_cdn_cookie(session_cookie=sess, role="admin", scope="scope-a/", epoch="1")
 
     main_vcl, extras = build_front_vcl_wrapper(extra_front_auth={"auth_epoch": "1"})
     front_test_vcl = f"""
@@ -3748,7 +3748,7 @@ sub test_analyst_allowed_request_parquet_but_blocked_624_on_ops {{
   testing.inject_variable("client.ip", "198.51.100.60");
   set req.method = "GET";
   set req.url = "/fos/pq/tenant/logs/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={analyst_cdn}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={analyst_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.state(lookup);
 }}
@@ -3758,7 +3758,7 @@ sub test_analyst_ops_triggers_624 {{
   testing.inject_variable("client.ip", "198.51.100.61");
   set req.method = "GET";
   set req.url = "/fos/pq/tenant/logs/processed/ops/api_telemetry/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={analyst_cdn}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={analyst_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(624);
 }}
@@ -3768,16 +3768,16 @@ sub test_624_sets_403_and_auth_fail_whereas_626_sets_400_without_auth_fail {{
   set obj.status = 624;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 403);
-  assert.equal(obj.http.x-flp-auth-fail, "1");
+  assert.equal(obj.http.x-fla-auth-fail, "1");
 }}
 
 // @scope: error
 sub test_626_does_not_set_auth_fail {{
-  unset obj.http.x-flp-auth-fail;
+  unset obj.http.x-fla-auth-fail;
   set obj.status = 626;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 400);
-  assert.is_notset(obj.http.x-flp-auth-fail);
+  assert.is_notset(obj.http.x-fla-auth-fail);
 }}
 
 // @scope: recv
@@ -3785,7 +3785,7 @@ sub test_scope_mismatch_and_traversal_trigger_626 {{
   testing.inject_variable("client.ip", "198.51.100.62");
   set req.method = "GET";
   set req.url = "/fos/pq/scope-b/processed/request/a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={admin_scoped_cdn}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={admin_scoped_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(626);
 }}
@@ -3795,7 +3795,7 @@ sub test_double_slash_triggers_626 {{
   testing.inject_variable("client.ip", "198.51.100.63");
   set req.method = "GET";
   set req.url = "/fos/pq/scope-a/processed/request/sub//a.parquet";
-  set req.http.Cookie = "flp_session={sess}; __Host-flp_cdn={admin_scoped_cdn}";
+  set req.http.Cookie = "fla_session={sess}; __Host-fla_cdn={admin_scoped_cdn}";
   testing.call_subroutine("vcl_recv");
   assert.error(626);
 }}
@@ -3852,11 +3852,11 @@ sub test_plain_http_recv_triggers_error_801_and_scrubs_fos_headers {
   testing.inject_variable("req.is_ssl", false);
   set req.method = "GET";
   set req.url = "/dashboard";
-  set req.http.x-flp-fos-service = "spoofed";
-  set req.http.x-flp-api-file = "1";
+  set req.http.x-fla-fos-service = "spoofed";
+  set req.http.x-fla-api-file = "1";
   testing.call_subroutine("vcl_recv");
-  assert.is_notset(req.http.x-flp-fos-service);
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-fos-service);
+  assert.is_notset(req.http.x-fla-api-file);
   assert.error(801);
 }
 
@@ -3865,13 +3865,13 @@ sub test_plain_http_801_error_collapses_backslashes_rejects_non_slash_and_scrubs
   set obj.status = 801;
   set req.url = "/\\evil.example/path";
   set req.http.Host = "logs.example.com";
-  set req.http.x-flp-fos-service = "spoofed";
-  set req.http.x-flp-api-file = "1";
+  set req.http.x-fla-fos-service = "spoofed";
+  set req.http.x-fla-api-file = "1";
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 308);
   assert.equal(obj.http.Location, "https://logs.example.com/evil.example/path");
-  assert.is_notset(req.http.x-flp-fos-service);
-  assert.is_notset(req.http.x-flp-api-file);
+  assert.is_notset(req.http.x-fla-fos-service);
+  assert.is_notset(req.http.x-fla-api-file);
   assert.state(deliver);
 
   unset obj.http.Location;
@@ -3948,13 +3948,13 @@ sub test_scorer_recv_scrubs_spoofed_client_scoring_headers {
 sub test_scorer_pass_strips_customer_cookies_and_preserves_session_anchor {
   set req.backend = F_session_scorer;
   set req.http.X-Edge-Scoring-Pass = "1";
-  set req.http.Cookie = "flp_session=topsecret; session=cust_tok; _ess=anchor1";
+  set req.http.Cookie = "fla_session=topsecret; session=cust_tok; _ess=anchor1";
   set bereq.http.Cookie = req.http.Cookie;
   testing.call_subroutine("vcl_pass");
   assert.equal(bereq.http.Cookie, "_ess=anchor1");
   assert.equal(bereq.http.X-Edge-Scorer-Auth, "test-scorer-req-secret-0001");
 
-  set req.http.Cookie = "flp_session=topsecret; session=cust_tok";
+  set req.http.Cookie = "fla_session=topsecret; session=cust_tok";
   set bereq.http.Cookie = req.http.Cookie;
   testing.call_subroutine("vcl_pass");
   assert.is_notset(bereq.http.Cookie);
@@ -4013,19 +4013,19 @@ def test_t5_b01_b07_b09_cloud_file_rbac_worker_gates_and_fsm1_bundle_oom_guards(
         assert cloud_server.request("GET", path, front_key=None).status_code == 403
         assert cloud_server.request("GET", path, front_key="wrong-front-key").status_code == 403
 
-    assert cloud_server.request("GET", "/_tick/", extra_headers={"x-flp-tick": "1"}).status_code in {403, 404}
-    assert cloud_server.request("POST", "/_tick", extra_headers={"x-flp-tick": "1"}, json_body={}).status_code in {
+    assert cloud_server.request("GET", "/_tick/", extra_headers={"x-fla-tick": "1"}).status_code in {403, 404}
+    assert cloud_server.request("POST", "/_tick", extra_headers={"x-fla-tick": "1"}, json_body={}).status_code in {
         403,
         404,
         405,
     }
-    assert cloud_server.request("POST", "/_flush", extra_headers={"x-flp-tick": "1"}, json_body={}).status_code in {
+    assert cloud_server.request("POST", "/_flush", extra_headers={"x-fla-tick": "1"}, json_body={}).status_code in {
         403,
         404,
         405,
     }
-    assert cloud_server.request("GET", "/_tick", extra_headers={"x-flp-tick": "1"}).status_code == 200
-    assert cloud_server.request("GET", "/_flush", extra_headers={"x-flp-tick": "1"}).status_code == 200
+    assert cloud_server.request("GET", "/_tick", extra_headers={"x-fla-tick": "1"}).status_code == 200
+    assert cloud_server.request("GET", "/_flush", extra_headers={"x-fla-tick": "1"}).status_code == 200
 
 
 def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and_csrf(
@@ -4041,7 +4041,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
     cloud_server.reset()
     r_accept = cloud_server.request("POST", "/api/setup/accept", json_body={"code": cloud_server.setup_code})
     assert r_accept.status_code == 200
-    stale_setup = extract_cookie_value(r_accept, "flp_setup")
+    stale_setup = extract_cookie_value(r_accept, "fla_setup")
     assert stale_setup
     cloud_server.reset()
 
@@ -4098,7 +4098,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         "POST", "/api/auth/login/verify", json_body={"challenge_id": cid2, "credential": valid_assertion}
     )
     assert r_replay.status_code == 401
-    assert r_replay.headers.get("x-flp-auth-fail") == "1"
+    assert r_replay.headers.get("x-fla-auth-fail") == "1"
 
     r_lo3 = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     o3 = r_lo3.json()
@@ -4112,7 +4112,7 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
         "POST", "/api/auth/login/verify", json_body={"challenge_id": cid3, "credential": rollback_assertion}
     )
     assert r_rb.status_code == 401
-    assert r_rb.headers.get("x-flp-auth-fail") == "1"
+    assert r_rb.headers.get("x-fla-auth-fail") == "1"
 
     r_lo4 = cloud_server.request("POST", "/api/auth/login/options", json_body={})
     o4 = r_lo4.json()
@@ -4208,11 +4208,11 @@ def test_t5_b02_b03_b04_b06_cloud_webauthn_ceremony_setup_lockout_last_admin_and
             "/api/admin/invites",
             headers={
                 "fastly-client-ip": "198.51.100.10",
-                "x-flp-front-key": DEFAULT_FRONT_KEY,
-                "x-flp-front-rl": "1",
+                "x-fla-front-key": DEFAULT_FRONT_KEY,
+                "x-fla-front-rl": "1",
                 "origin": DEFAULT_CLOUD_ORIGIN,
                 "content-type": bad_ct,
-                "cookie": f"flp_session={admin2.session_cookie}",
+                "cookie": f"fla_session={admin2.session_cookie}",
             },
             content=b'{"display_name":"X","role":"analyst"}',
         )

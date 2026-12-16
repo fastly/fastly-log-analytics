@@ -386,7 +386,7 @@ fn worker_rejects_custom_columns_that_do_not_match_the_schema_hash() {
             &fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: ingest::worker::PATH.into(),
-                headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+                headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
                 body: body.to_string().into_bytes(),
             },
         );
@@ -3955,7 +3955,7 @@ mod request_compaction {
         let request = fastly_log_analytics::http::Request {
             method: "POST".into(),
             path: ingest::worker::PATH.into(),
-            headers: [("x-flp-worker-key".into(), "fos-secret".into())].into(),
+            headers: [("x-fla-worker-key".into(), "fos-secret".into())].into(),
             body: json!({"maintenance": "request_compact", "service": svc})
                 .to_string()
                 .into_bytes(),
@@ -3986,7 +3986,7 @@ mod request_compaction {
             let request = fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: ingest::worker::PATH.into(),
-                headers: [("x-flp-worker-key".into(), "fos-secret".into())].into(),
+                headers: [("x-fla-worker-key".into(), "fos-secret".into())].into(),
                 body: json!({"maintenance": "request_compact", "service": svc})
                     .to_string()
                     .into_bytes(),

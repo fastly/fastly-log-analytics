@@ -1,14 +1,14 @@
 // @vitest-environment node
 // Opt-in benchmark of the Cloud /network page's scans over ~1M rows of
 // Cloud-shaped Parquet (40 files over 24h, ZSTD like the Cloud writer), on the same DuckDB-WASM Node
-// binding the tests use. Run with FLP_NETWORK_BENCH=1; set
-// FLP_NETWORK_BENCH_OUT=<file> to write the page's results for an exactness diff.
+// binding the tests use. Run with FLA_NETWORK_BENCH=1; set
+// FLA_NETWORK_BENCH_OUT=<file> to write the page's results for an exactness diff.
 import { describe, expect, it } from "vitest";
 import { DuckDBAnalyticalEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { handleNetworkRequest, type NetworkQueryParams } from "./network";
 
-const FILES = Number(process.env.FLP_NETWORK_BENCH_FILES ?? 40);
-const ROWS_PER_FILE = Number(process.env.FLP_NETWORK_BENCH_ROWS ?? 25_000);
+const FILES = Number(process.env.FLA_NETWORK_BENCH_FILES ?? 40);
+const ROWS_PER_FILE = Number(process.env.FLA_NETWORK_BENCH_ROWS ?? 25_000);
 const END_MS = Date.parse("2026-11-07T00:00:00.000Z");
 const START_MS = END_MS - 24 * 3_600_000;
 
@@ -99,13 +99,13 @@ async function generateFiles(): Promise<ArrayBuffer[]> {
         FROM shaped
       ) TO '${name}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 65536)`);
       const bytes = fs.readFileSync(name);
-      if (!process.env.FLP_NETWORK_BENCH_KEEP) fs.rmSync(name);
+      if (!process.env.FLA_NETWORK_BENCH_KEEP) fs.rmSync(name);
       files.push(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
     }
   } finally {
     conn.close();
     await db.reset();
-    if (!process.env.FLP_NETWORK_BENCH_KEEP) fs.rmSync(scratch, { recursive: true, force: true });
+    if (!process.env.FLA_NETWORK_BENCH_KEEP) fs.rmSync(scratch, { recursive: true, force: true });
   }
   return files;
 }
@@ -135,7 +135,7 @@ const PAGE_REQUESTS: [string, string, NetworkQueryParams][] = [
   ["transport", "/api/network/bundle", { sections: ["transport"], bucket_seconds: 300, top_n: 30, map_asn: "all", region_country: "US" }],
 ];
 
-describe.skipIf(!process.env.FLP_NETWORK_BENCH)("Cloud /network benchmark", () => {
+describe.skipIf(!process.env.FLA_NETWORK_BENCH)("Cloud /network benchmark", () => {
   it("times every page request and query over Cloud-shaped Parquet", async () => {
     const generationStarted = performance.now();
     const files = await generateFiles();
@@ -151,7 +151,7 @@ describe.skipIf(!process.env.FLP_NETWORK_BENCH)("Cloud /network benchmark", () =
       await lease.publishView();
       const read = lease.readContext();
       const results: Record<string, unknown> = {};
-      const rounds = Number(process.env.FLP_NETWORK_BENCH_ROUNDS ?? 2);
+      const rounds = Number(process.env.FLA_NETWORK_BENCH_ROUNDS ?? 2);
       for (let round = 0; round < rounds; round++) {
         let pageMs = 0;
         for (const [name, path, params] of PAGE_REQUESTS) {
@@ -174,7 +174,7 @@ describe.skipIf(!process.env.FLP_NETWORK_BENCH)("Cloud /network benchmark", () =
         console.log(`[round ${round}] page total: ${Math.round(pageMs)} ms`);
       }
       expect(results.core).toHaveProperty("summary.total_requests", FILES * ROWS_PER_FILE);
-      const out = process.env.FLP_NETWORK_BENCH_OUT;
+      const out = process.env.FLA_NETWORK_BENCH_OUT;
       if (out) {
         const fs = (process as unknown as { getBuiltinModule: (id: string) => unknown })
           .getBuiltinModule("fs") as { writeFileSync(path: string, data: string): void };

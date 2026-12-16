@@ -17,7 +17,7 @@ type Listener = (event: { reason?: unknown; preventDefault?: () => void }) => vo
 function makeWorkerScope(fetchImpl: typeof fetch) {
   const listeners = new Map<string, Listener[]>();
   const scope = {
-    location: { origin: "https://flp.test", href: "https://flp.test/duckdb/1.33.1-dev57.0/duckdb-browser-eh.v2.worker.js" },
+    location: { origin: "https://fla.test", href: "https://fla.test/duckdb/1.33.1-dev57.0/duckdb-browser-eh.v2.worker.js" },
     fetch: fetchImpl,
     addEventListener(type: string, listener: Listener) {
       const existing = listeners.get(type) ?? [];
@@ -66,7 +66,7 @@ describe("DuckDB worker preamble hardening", () => {
     expect(scope.fetch).toBe(wrappedFetch);
     expect(listeners.get("unhandledrejection")).toHaveLength(1);
 
-    const res1 = await scope.fetch(new Request("https://flp.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm"));
+    const res1 = await scope.fetch(new Request("https://fla.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm"));
     expect(res1.status).toBe(200);
     expect(res1.headers.get("content-type")).toBe("application/wasm");
     expect(res1.headers.get("content-length")).toBe(String(wasmBytes.byteLength));
@@ -113,13 +113,13 @@ describe("DuckDB worker preamble hardening", () => {
       const { scope } = makeWorkerScope(origFetch);
       installDuckdbWorkerHardening(scope);
 
-      const response = await scope.fetch("https://flp.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm");
+      const response = await scope.fetch("https://fla.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm");
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("application/wasm");
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(wasmBytes);
       expect(seen).toHaveLength(2);
       expect(seen[1]).toEqual({
-        input: "https://flp.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm",
+        input: "https://fla.test/duckdb/1.33.1-dev57.0/duckdb-eh.wasm",
         init: { method: "GET", cache: "no-store", credentials: "same-origin" },
       });
     }
@@ -137,17 +137,17 @@ describe("DuckDB worker preamble hardening", () => {
     const { scope } = makeWorkerScope(origFetch);
     installDuckdbWorkerHardening(scope);
 
-    const notFound = await scope.fetch("https://flp.test/duckdb/1.33.1-dev57.0/missing.wasm");
+    const notFound = await scope.fetch("https://fla.test/duckdb/1.33.1-dev57.0/missing.wasm");
     expect(notFound.status).toBe(404);
     expect(origFetch).toHaveBeenCalledTimes(1);
 
     const rangeInit: RequestInit = { headers: { Range: "bytes=0-15" } };
-    await scope.fetch("https://flp.test/fos/svc/a.parquet", rangeInit);
-    await scope.fetch("https://flp.test/api/files", { method: "POST", body: "{}" });
+    await scope.fetch("https://fla.test/fos/svc/a.parquet", rangeInit);
+    await scope.fetch("https://fla.test/api/files", { method: "POST", body: "{}" });
     await scope.fetch("https://other.example/x.wasm");
     expect(origFetch).toHaveBeenCalledTimes(4);
-    expect(origFetch).toHaveBeenNthCalledWith(2, "https://flp.test/fos/svc/a.parquet", rangeInit);
-    expect(origFetch).toHaveBeenNthCalledWith(3, "https://flp.test/api/files", { method: "POST", body: "{}" });
+    expect(origFetch).toHaveBeenNthCalledWith(2, "https://fla.test/fos/svc/a.parquet", rangeInit);
+    expect(origFetch).toHaveBeenNthCalledWith(3, "https://fla.test/api/files", { method: "POST", body: "{}" });
     expect(origFetch).toHaveBeenNthCalledWith(4, "https://other.example/x.wasm", undefined);
   });
 

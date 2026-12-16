@@ -66,7 +66,7 @@ describe("engine.worker cache scope", () => {
       return source;
     });
     host = { postMessage: vi.fn() };
-    vi.stubGlobal("self", Object.assign(host, { location: { origin: "https://flp.example" } }));
+    vi.stubGlobal("self", Object.assign(host, { location: { origin: "https://fla.example" } }));
   });
 
   afterEach(() => vi.unstubAllGlobals());

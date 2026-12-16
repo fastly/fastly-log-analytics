@@ -154,7 +154,7 @@ fn sweep_purges_the_service_edge_cache_only_after_deleting() {
         *fake.api_calls.borrow(),
         vec![(
             "POST".to_string(),
-            format!("/service/v/purge/flp-fos-{SID}")
+            format!("/service/v/purge/fla-fos-{SID}")
         )]
     );
     assert!(!fake.kv.borrow().contains_key("retention:purge"));
@@ -323,7 +323,7 @@ fn worker_delete_authenticates_bounds_and_scopes_keys() {
     let call = |key: Option<&str>, body: Value| {
         let mut headers = BTreeMap::new();
         if let Some(key) = key {
-            headers.insert("x-flp-worker-key".to_owned(), key.to_owned());
+            headers.insert("x-fla-worker-key".to_owned(), key.to_owned());
         }
         ingest::retention::handle_worker_delete(
             &fake,
@@ -1386,7 +1386,7 @@ fn delete_history_runs_as_a_resumable_job_ending_in_one_front_purge() {
         *fake.api_calls.borrow(),
         vec![(
             "POST".to_string(),
-            "/service/v/purge/flp-fos-ops-cron_ticks".to_string()
+            "/service/v/purge/fla-fos-ops-cron_ticks".to_string()
         )]
     );
     let (_, again, _) = logs_call(
@@ -1464,7 +1464,7 @@ fn delete_history_refuses_a_second_job_and_resumes_from_the_tick() {
     assert_eq!(
         purges
             .iter()
-            .filter(|(_, p)| p.contains("/purge/flp-fos-ops-"))
+            .filter(|(_, p)| p.contains("/purge/fla-fos-ops-"))
             .count(),
         1
     );
@@ -2545,7 +2545,7 @@ fn worker_delete_stops_at_the_wall_and_reports_the_rest_failed() {
     let request = fastly_log_analytics::http::Request {
         method: "POST".into(),
         path: "/_internal/delete".into(),
-        headers: [("x-flp-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+        headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
         body: json!({
             "service_id": svc.service_id, "region": svc.fos_region,
             "bucket": svc.fos_bucket, "prefix": ingest::scope(&svc), "keys": keys,

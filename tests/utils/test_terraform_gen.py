@@ -535,7 +535,7 @@ def test_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
         "fos_region": 'us-east-1"\n}\nresource "evil" "r" {\n  x = "${file(\\"/etc/passwd\\")}',
         "logging_service_id": 'svc"\n${pwn}',
         "deployment_mode": "cloud",
-        "install_name": 'flp"\n../evil${x}',
+        "install_name": 'fla"\n../evil${x}',
     }
     out = generate_terraform(cfg, "AKIA", "sec")
     assert all(".." not in fname and not fname.startswith("/") for fname in out)
@@ -545,8 +545,8 @@ def test_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
     assert 'resource "evil" "r"' not in out["instructions"]
     assert "${file(" not in out["instructions"] or "$${file(" in out["instructions"]
     cloud_tf = json.loads(out["cloud_compute.tf.json"])
-    assert '"' not in cloud_tf["resource"]["fastly_service_compute"]["flp"]["name"]
-    assert "\n" not in cloud_tf["resource"]["fastly_service_compute"]["flp"]["name"]
+    assert '"' not in cloud_tf["resource"]["fastly_service_compute"]["fla"]["name"]
+    assert "\n" not in cloud_tf["resource"]["fastly_service_compute"]["fla"]["name"]
 
 
 @pytest.mark.security_regression

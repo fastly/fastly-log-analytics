@@ -47,7 +47,7 @@ const quoteDuckIdent = (s: string): string => {
   return `"${s.replace(/"/g, '""')}"`;
 };
 // Pseudo-column naming the file each row came from in a multi-file scan.
-const SOURCE_FILE_COLUMN = "__flp_source_file";
+const SOURCE_FILE_COLUMN = "__fla_source_file";
 // Custom-field identifiers cannot shadow this metric-only derived column.
 export const RETRANS_COUNTER_COLUMN = "!fla_retrans_counter_v1";
 const CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;

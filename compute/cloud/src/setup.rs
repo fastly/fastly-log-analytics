@@ -1,6 +1,6 @@
 pub const CONFIG_KEYS: &[&str] = &[
     "public_base_url",
-    "flp_service_id",
+    "fla_service_id",
     "worker_service_id",
     "front_service_id",
     "worker_host",
@@ -90,8 +90,8 @@ pub fn missing_entries(stores: &impl SetupStores) -> Result<Vec<MissingEntry>, S
     if !stores.state_linked()? {
         missing.push(MissingEntry {
             store: "KV",
-            name: "flp_state",
-            command: "fastly service resource-link create --service-id=<compute-service-id> --version=latest --name=flp_state --resource-id=<kv-store-id>".to_owned(),
+            name: "fla_state",
+            command: "fastly service resource-link create --service-id=<compute-service-id> --version=latest --name=fla_state --resource-id=<kv-store-id>".to_owned(),
         });
     }
     Ok(missing)
@@ -132,7 +132,7 @@ mod tests {
         assert!(missing.iter().any(|entry| entry.name == "public_base_url"));
         assert!(missing
             .iter()
-            .any(|entry| entry.store == "KV" && entry.name == "flp_state"));
+            .any(|entry| entry.store == "KV" && entry.name == "fla_state"));
         assert!(missing
             .iter()
             .all(|entry| !entry.command.contains("--value=")));

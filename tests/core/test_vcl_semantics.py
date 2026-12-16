@@ -1010,11 +1010,11 @@ def _assert_recorded_schema(recorded: object, current: object) -> None:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FLP_LIVE") != "1" or not os.environ.get("FLP_TEST_SERVICE_ID"),
+    os.environ.get("FLA_LIVE") != "1" or not os.environ.get("FLA_TEST_SERVICE_ID"),
     reason="Explicit read-only live gate",
 )
 def test_live_recorded_get_contracts_have_not_drifted() -> None:
-    service_id = os.environ["FLP_TEST_SERVICE_ID"]
+    service_id = os.environ["FLA_TEST_SERVICE_ID"]
     for path in sorted(RECORDED_FASTLY_API_FIXTURES.glob("*.json")):
         fixture = json.loads(path.read_text())
         if fixture.get("recording_group") == "install":
@@ -1033,11 +1033,11 @@ def test_live_recorded_get_contracts_have_not_drifted() -> None:
 
 
 @pytest.mark.skipif(
-    os.environ.get("FLP_LIVE") != "1" or not os.environ.get("FLP_INVENTORY"),
+    os.environ.get("FLA_LIVE") != "1" or not os.environ.get("FLA_INVENTORY"),
     reason="Explicit read-only live install gate and inventory",
 )
 def test_live_created_install_get_contracts_have_not_drifted() -> None:
-    inventory = json.loads(Path(os.environ["FLP_INVENTORY"]).read_text())
+    inventory = json.loads(Path(os.environ["FLA_INVENTORY"]).read_text())
     identifiers = install_identifiers(inventory)
     for path in sorted(RECORDED_FASTLY_API_FIXTURES.glob("install-*.json")):
         fixture = json.loads(path.read_text())
@@ -1057,9 +1057,9 @@ def test_recorded_created_services_have_correct_isolated_store_links() -> None:
         fixture = json.loads((RECORDED_FASTLY_API_FIXTURES / f"install-{role}-resource-links.json").read_text())
         assert fixture["status"] == 200
         assert {entry["name"]: (entry["resource_id"], entry["resource_type"]) for entry in fixture["response"]} == {
-            "flp_config": ("STORE_CONFIG_ID", "config"),
-            "flp_secrets": ("STORE_SECRET_ID", "secret-store"),
-            "flp_state": ("STORE_KV_ID", "kv-store"),
+            "fla_config": ("STORE_CONFIG_ID", "config"),
+            "fla_secrets": ("STORE_SECRET_ID", "secret-store"),
+            "fla_state": ("STORE_KV_ID", "kv-store"),
         }
         assert all(entry["service_id"] == expected_service for entry in fixture["response"])
 
@@ -1077,7 +1077,7 @@ def test_recorded_backend_readbacks_have_matching_tls_and_only_tick_is_shielded(
                 == origin["ssl_sni_hostname"]
                 == origin["ssl_cert_hostname"]
             )
-            assert origin["shield"] == ("iad-va-us" if origin["name"] == "flp_tick" else None)
+            assert origin["shield"] == ("iad-va-us" if origin["name"] == "fla_tick" else None)
 
 
 def test_recorded_front_clock_and_write_only_dictionary_configuration() -> None:
@@ -1085,9 +1085,9 @@ def test_recorded_front_clock_and_write_only_dictionary_configuration() -> None:
         "response"
     ]
     assert {item["name"]: item["write_only"] for item in dictionaries} == {
-        "flp_front_auth": True,
-        "flp_fos_buckets": False,
-        "flp_fos_credentials": True,
+        "fla_front_auth": True,
+        "fla_fos_buckets": False,
+        "fla_fos_credentials": True,
     }
     clock = json.loads((RECORDED_FASTLY_API_FIXTURES / "install-front-healthchecks.json").read_text())["response"]
     assert len(clock) == 1
@@ -1525,16 +1525,18 @@ sub test_strips_all_cookies_when_no_scorer_cookie_present {{
         "req.http.X-Edge-Scorer-Auth",
         "req.http.x-fastly-key",
         "req.http.Fastly-Key",
-        "req.http.x-flp-secret",
+        "req.http.x-fla-secret",
+        "req.http.x-fla-sample-prob-x",
+        "req.http.x-fla-sample-probe",
         "req.http.Authorization",
         "req.http.Cookie",
         "bereq.http.Cookie",
         "resp.http.Set-Cookie",
         'subfield(req.http.Cookie, "session_id", ";")',
         '"session_scoring_secrets"',
-        '"flp_fos_credentials"',
-        '"flp_fos_buckets"',
-        '"flp_front_auth"',
+        '"fla_fos_credentials"',
+        '"fla_fos_buckets"',
+        '"fla_front_auth"',
         r'req.http.X-A == "\") || true || (req.http.X-B == "x" && req.http.X-C == "y\"',
         r'(req.http.X-A == "\") || true || (req.http.X-B == "y\"',
         r'req.http.X-A == "\""',
@@ -2021,7 +2023,7 @@ def test_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
         "now + 0msreq.http.x-fastly-key",
         "now + 0mscdn_auth",
         "now + 0.msfos_credentials",
-        "now + 0msflp_fos_buckets",
+        "now + 0msfla_fos_buckets",
         "now + 0msauth_fail_rc",
         "now + 0msauth_fail_pb",
     ]
@@ -2065,6 +2067,7 @@ def test_vcl_rtime_adjacent_functions_and_identifiers_blocked() -> None:
         "req.http.X-Table-Lookup",
         "req.http.X-Table.Lookup",
         "req.http.x-edge-cookie-compliance",
+        "req.http.x-fla-sample-prob",
     ):
         assert validate_vcl_log_expression(benign) == [], f"Unexpected false positive on {benign}"
         assert validate_vcl_custom_condition(f'{benign} == "1"') is None

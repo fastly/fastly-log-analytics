@@ -392,7 +392,7 @@ export async function cmcdFromRollup(
         if (signal?.aborted || !(retryError instanceof MissingCloudFileError)) throw retryError;
       }
     }
-    console.warn(`flp: CMCD bundle ${error.key} is listed but missing; reading its windows`);
+    console.warn(`fla: CMCD bundle ${error.key} is listed but missing; reading its windows`);
     const windows = await listCmcdSummaryFiles(
       source.fetchJson,
       fromIso,

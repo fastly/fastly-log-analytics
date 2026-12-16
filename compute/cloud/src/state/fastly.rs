@@ -22,7 +22,7 @@ impl FastlyState {
     }
     pub fn open_with_budget(budget: crate::admin::BackendBudget) -> Result<Self, StateError> {
         let store =
-            KVStore::open("flp_state").map_err(|_| StateError("KV store link failed".into()))?;
+            KVStore::open("fla_state").map_err(|_| StateError("KV store link failed".into()))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| StateError("clock unavailable".into()))?
@@ -42,7 +42,7 @@ impl Kv for SdkKv {
         let store = self
             .store
             .as_ref()
-            .ok_or_else(|| StateError("flp_state is not linked".into()))?;
+            .ok_or_else(|| StateError("fla_state is not linked".into()))?;
         for attempt in 0..2 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -87,7 +87,7 @@ impl Kv for SdkKv {
         let store = self
             .store
             .as_ref()
-            .ok_or_else(|| StateError("flp_state is not linked".into()))?;
+            .ok_or_else(|| StateError("fla_state is not linked".into()))?;
         let parsed_gen = match expected {
             Some(generation) => Some(
                 generation

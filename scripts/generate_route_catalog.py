@@ -369,7 +369,7 @@ def render_vcl_routes_block(data: dict[str, Any]) -> str:
             "    return(lookup);",
             "  }",
             f'  if (req.url.path ~ "^/({"|".join(admin_shell)})(\\.(html|txt)|/|$)") {{',
-            '    if (req.http.x-flp-shell == "admin") {',
+            '    if (req.http.x-fla-shell == "admin") {',
             "      set req.url = req.url.path;",
             "      return(lookup);",
             "    }",
@@ -461,7 +461,7 @@ def render_vcl_file(data: dict[str, Any], vcl_text: str) -> str:
             "\n".join(
                 [
                     "      #FOS_REGIONS_BEGIN",
-                    f'      if (req.http.x-flp-fos-region !~ "^({"|".join(fos_regions)})$") {{',
+                    f'      if (req.http.x-fla-fos-region !~ "^({"|".join(fos_regions)})$") {{',
                     '        error 621 "Not Found";',
                     "      }",
                     "      #FOS_REGIONS_END",

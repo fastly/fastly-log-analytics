@@ -412,7 +412,7 @@ client.use({
       if (debugState.apiCallsEnabled) {
         const parsedUrl = new URL(String(request.url), "http://localhost");
         const path = `${parsedUrl.pathname}${parsedUrl.search}`;
-        const vcpuMs = parseVcpuMsHeader(response.headers.get("x-flp-vcpu-ms"));
+        const vcpuMs = parseVcpuMsHeader(response.headers.get("x-fla-vcpu-ms"));
         const startMs = requestStarts.get(request);
         const endMs = performance.timeOrigin + performance.now();
         debugState.addApiCall({

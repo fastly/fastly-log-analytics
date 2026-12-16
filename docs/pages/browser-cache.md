@@ -8,15 +8,15 @@ Source: [`frontend/app/cache/`](../../frontend/app/cache/) (`page.tsx`, `CacheCl
 
 - **Cached Data:** total bytes and item count across the Origin Private File System (OPFS) Parquet store and Cache Storage buckets.
 - **Origin Storage Quota:** browser-reported origin usage and quota from `navigator.storage.estimate()`, percentage used, and persistence badge (`Persistent` / `Best-effort` from `navigator.storage.persisted()`).
-- **OPFS Parquet Store:** file count and total bytes inside `flp-parquet-opfs-v1` (used by DuckDB-WASM).
-- **Cache Storage:** entry count and total bytes across non-empty browser Cache Storage buckets (`flp-parquet-v1`, `flp-parquet-meta-v1`, `flp-manifest-v1`, `flp-filtered-v1`, `flp-parquet-rollup-*`, `flp-ops-*`).
+- **OPFS Parquet Store:** file count and total bytes inside `fla-parquet-opfs-v1` (used by DuckDB-WASM).
+- **Cache Storage:** entry count and total bytes across non-empty browser Cache Storage buckets (`fla-parquet-v1`, `fla-parquet-meta-v1`, `fla-manifest-v1`, `fla-filtered-v1`, `fla-parquet-rollup-*`, `fla-ops-*`).
 - **Last Cache Write Warning:** shown when `readStoreError()` (`file-store.ts`) has recorded a recent write or quota error, displaying the store name, error message, object key, size, and timestamp.
 - **Storage Breakdown:** per-store table listing each local store's human-readable label, raw identifier, item count, and size.
 
 ## Actions
 
 - **Refresh:** re-scans OPFS, Cache Storage, and `navigator.storage` estimates on demand.
-- **Clear Browser Cache:** clears in-memory manifest/source caches (`clearManifestCache`, `clearDashboardBrowserCaches`), deletes OPFS (`flp-parquet-opfs-v1`) and Cache Storage buckets (including `clearOpsCaches`), and immediately refreshes the displayed totals. Server-side data in Fastly Object Storage is never modified.
+- **Clear Browser Cache:** clears in-memory manifest/source caches (`clearManifestCache`, `clearDashboardBrowserCaches`), deletes OPFS (`fla-parquet-opfs-v1`) and Cache Storage buckets (including `clearOpsCaches`), and immediately refreshes the displayed totals. Server-side data in Fastly Object Storage is never modified.
 
 ## Revision-bound rollup reads
 

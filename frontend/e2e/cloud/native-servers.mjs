@@ -11,26 +11,26 @@ const targetDir = process.env.CARGO_TARGET_DIR
   ? resolve(process.env.CARGO_TARGET_DIR)
   : resolve(repoRoot, "compute/target");
 
-const frontKey = process.env.FLP_TEST_FRONT_KEY || "test-front-key";
-const setupCode = process.env.FLP_TEST_SETUP_CODE || "fixture-owner-code";
-process.env.FLP_TEST_FRONT_KEY = frontKey;
-process.env.FLP_TEST_SETUP_CODE = setupCode;
+const frontKey = process.env.FLA_TEST_FRONT_KEY || "test-front-key";
+const setupCode = process.env.FLA_TEST_SETUP_CODE || "fixture-owner-code";
+process.env.FLA_TEST_FRONT_KEY = frontKey;
+process.env.FLA_TEST_SETUP_CODE = setupCode;
 
-const tlsPort = Number(process.env.FLP_E2E_NATIVE_TLS_PORT || "8443");
+const tlsPort = Number(process.env.FLA_E2E_NATIVE_TLS_PORT || "8443");
 const missingTlsPort = tlsPort + 1;
-const backendPort = Number(process.env.FLP_E2E_NATIVE_BACKEND_PORT || "8787");
+const backendPort = Number(process.env.FLA_E2E_NATIVE_BACKEND_PORT || "8787");
 
 import { existsSync } from "node:fs";
 
 const buildOnly = process.argv.includes("--build-only");
-const webOut = process.env.FLP_WEB_OUT
-  ? resolve(process.env.FLP_WEB_OUT)
+const webOut = process.env.FLA_WEB_OUT
+  ? resolve(process.env.FLA_WEB_OUT)
   : resolve(repoRoot, "target/cloud-e2e/web-out");
 const assetCacheDir = resolve(repoRoot, "target/release-cache/precompressed");
 
 const buildSteps = [];
 if (
-  process.env.FLP_SKIP_NEXT_BUILD !== "1" &&
+  process.env.FLA_SKIP_NEXT_BUILD !== "1" &&
   (buildOnly || !existsSync(resolve(webOut, "dashboard.html")))
 ) {
   buildSteps.push([
@@ -59,8 +59,8 @@ buildSteps.push([
     cwd: resolve(repoRoot, "compute"),
     env: {
       ...process.env,
-      FLP_WEB_OUT: webOut,
-      FLP_ASSET_CACHE_DIR: assetCacheDir,
+      FLA_WEB_OUT: webOut,
+      FLA_ASSET_CACHE_DIR: assetCacheDir,
     },
   },
 ]);
@@ -105,7 +105,7 @@ async function ready(port) {
   for (let attempt = 0; attempt < 100; attempt++) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/healthz`, {
-        headers: { "x-flp-front-key": frontKey },
+        headers: { "x-fla-front-key": frontKey },
         signal: AbortSignal.timeout(1_000),
       });
       if (response.ok) return;
@@ -120,14 +120,14 @@ async function ready(port) {
 try {
   const binary = resolve(targetDir, "debug/shell-test-server");
   start(binary, [], {
-    FLP_TEST_ORIGIN: `https://localhost:${tlsPort}`,
-    FLP_TEST_LISTEN: `127.0.0.1:${backendPort}`,
-    FLP_TEST_MISSING: "",
+    FLA_TEST_ORIGIN: `https://localhost:${tlsPort}`,
+    FLA_TEST_LISTEN: `127.0.0.1:${backendPort}`,
+    FLA_TEST_MISSING: "",
   });
   start(binary, [], {
-    FLP_TEST_ORIGIN: `https://localhost:${missingTlsPort}`,
-    FLP_TEST_LISTEN: `127.0.0.1:${backendPort + 1}`,
-    FLP_TEST_MISSING: "fastly_token",
+    FLA_TEST_ORIGIN: `https://localhost:${missingTlsPort}`,
+    FLA_TEST_LISTEN: `127.0.0.1:${backendPort + 1}`,
+    FLA_TEST_MISSING: "fastly_token",
   });
   await Promise.all([ready(backendPort), ready(backendPort + 1)]);
   await new Promise((resolveReady) => {
@@ -135,16 +135,16 @@ try {
       process.execPath,
       ["e2e/cloud/native-proxy.mjs"],
       {
-        FLP_E2E_NATIVE_BACKEND: `http://127.0.0.1:${backendPort + 1}`,
-        FLP_E2E_NATIVE_TLS_PORT: String(missingTlsPort),
+        FLA_E2E_NATIVE_BACKEND: `http://127.0.0.1:${backendPort + 1}`,
+        FLA_E2E_NATIVE_TLS_PORT: String(missingTlsPort),
       },
       true,
     );
     missingProxy.once("message", resolveReady);
   });
   start(process.execPath, ["e2e/cloud/native-proxy.mjs"], {
-    FLP_E2E_NATIVE_BACKEND: `http://127.0.0.1:${backendPort}`,
-    FLP_E2E_NATIVE_TLS_PORT: String(tlsPort),
+    FLA_E2E_NATIVE_BACKEND: `http://127.0.0.1:${backendPort}`,
+    FLA_E2E_NATIVE_TLS_PORT: String(tlsPort),
   });
 } catch (error) {
   console.error(error.message);

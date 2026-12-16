@@ -279,12 +279,12 @@ describe("owned browser backend initialization", () => {
 describe("DuckDB module URL", () => {
   it("instantiates from the same-origin versioned module URL, never a Cache Storage blob: copy", async () => {
     const open = vi.fn();
-    vi.stubGlobal("self", { location: { origin: "https://flp.test" } });
+    vi.stubGlobal("self", { location: { origin: "https://fla.test" } });
     vi.stubGlobal("caches", { open, keys: vi.fn(), delete: vi.fn() });
     const createObjectURL = vi.spyOn(URL, "createObjectURL");
     try {
       await (await createBrowserBackend()).dispose();
-      expect(state.modules).toEqual([`https://flp.test/duckdb/${DUCKDB_WASM_VERSION}/duckdb-eh.wasm`]);
+      expect(state.modules).toEqual([`https://fla.test/duckdb/${DUCKDB_WASM_VERSION}/duckdb-eh.wasm`]);
       expect(open).not.toHaveBeenCalled();
       expect(createObjectURL).not.toHaveBeenCalled();
     } finally {

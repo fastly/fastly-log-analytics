@@ -1,6 +1,6 @@
 # request_compact & rum_compact
 
-Dedicated compact-only `flp-worker` execution (`StageRequest { compact_only: true }`) that merges small settled `window=` Parquet files into `compact=` files (`<= MAX_COMPACT_BYTES = 3 MiB`, `<= MAX_SOURCES = 32`) inside each hour folder without decoding column chunks when possible, reducing browser read latency and FOS LIST/GET operations.
+Dedicated compact-only `fla-worker` execution (`StageRequest { compact_only: true }`) that merges small settled `window=` Parquet files into `compact=` files (`<= MAX_COMPACT_BYTES = 3 MiB`, `<= MAX_SOURCES = 32`) inside each hour folder without decoding column chunks when possible, reducing browser read latency and FOS LIST/GET operations.
 
 > **High-Scale Edition:** ClickHouse performs background MergeTree part merges automatically, so no request/RUM compaction cron exists on High-Scale.
 

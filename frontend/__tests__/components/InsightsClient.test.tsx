@@ -65,7 +65,7 @@ describe('InsightsClient first load', () => {
       })),
       http.post(`${getApiBase()}/api/insights`, async ({ request }) => {
         const body = (await request.json()) as { baseline_hours: number }
-        calls.push({ baseline: body.baseline_hours, prefetch: request.headers.get('x-flp-cloud-prefetch') })
+        calls.push({ baseline: body.baseline_hours, prefetch: request.headers.get('x-fla-cloud-prefetch') })
         return HttpResponse.json({ insights: [], next_cursor: null })
       }),
     )
@@ -285,7 +285,7 @@ describe('InsightsClient deferred baseline follow-up', () => {
       http.post(`${getApiBase()}/api/insights`, async ({ request }) => {
         const body = (await request.json()) as Body
         if (!body.detectors) return HttpResponse.json(first)
-        followUps.push({ body, prefetch: request.headers.get('x-flp-cloud-prefetch') })
+        followUps.push({ body, prefetch: request.headers.get('x-fla-cloud-prefetch') })
         return followUp()
       }),
     )

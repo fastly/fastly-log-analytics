@@ -57,11 +57,11 @@ afterEach(() => {
 
 describe("browser-cache-stats", () => {
   it("labels known and dynamic cache buckets", () => {
-    expect(labelForCacheBucket("flp-parquet-v1")).toBe("Request Parquet Cache");
-    expect(labelForCacheBucket("flp-parquet-rollup-v4")).toBe(
+    expect(labelForCacheBucket("fla-parquet-v1")).toBe("Request Parquet Cache");
+    expect(labelForCacheBucket("fla-parquet-rollup-v4")).toBe(
       "Pre-Aggregated Rollup Cache",
     );
-    expect(labelForCacheBucket("flp-ops-parquet-v1")).toBe(
+    expect(labelForCacheBucket("fla-ops-parquet-v1")).toBe(
       "Operational Telemetry Cache",
     );
     expect(labelForCacheBucket("custom-cache")).toBe("custom-cache");
@@ -73,7 +73,7 @@ describe("browser-cache-stats", () => {
     });
     const errorPayload = JSON.stringify({
       at: 1700000001000,
-      cache: "flp-parquet-v1",
+      cache: "fla-parquet-v1",
       key: "svc/b.parquet",
       bytes: 8192,
       usage: 900_000,
@@ -82,17 +82,17 @@ describe("browser-cache-stats", () => {
     });
 
     const fakeCaches = makeFakeCaches({
-      "flp-parquet-v1": {
+      "fla-parquet-v1": {
         "http://localhost/fos/a.parquet": new Response("12345678", {
           headers: { "content-length": "4096" },
         }),
       },
-      "flp-parquet-meta-v1": {
-        "/__flp_store_index?v=1": new Response(metaPayload),
-        "/__flp_store_error?v=1": new Response(errorPayload),
+      "fla-parquet-meta-v1": {
+        "/__fla_store_index?v=1": new Response(metaPayload),
+        "/__fla_store_error?v=1": new Response(errorPayload),
       },
-      "flp-manifest-v1": {
-        "http://localhost/__flp_manifest/svc1": new Response("abcdef"),
+      "fla-manifest-v1": {
+        "http://localhost/__fla_manifest/svc1": new Response("abcdef"),
       },
     });
     vi.stubGlobal("caches", fakeCaches.api);
@@ -156,12 +156,12 @@ describe("browser-cache-stats", () => {
     expect(snapshot.lastError?.message).toContain("QuotaExceededError");
     expect(snapshot.opfs).toEqual({ available: true, files: 2, bytes: 12_625 });
     expect(snapshot.caches.map((b) => b.name)).toEqual([
-      "flp-manifest-v1",
-      "flp-parquet-meta-v1",
-      "flp-parquet-v1",
+      "fla-manifest-v1",
+      "fla-parquet-meta-v1",
+      "fla-parquet-v1",
     ]);
     expect(
-      snapshot.caches.find((b) => b.name === "flp-parquet-v1"),
+      snapshot.caches.find((b) => b.name === "fla-parquet-v1"),
     ).toMatchObject({
       entries: 1,
       bytes: 4096,
@@ -175,13 +175,13 @@ describe("browser-cache-stats", () => {
 
   it("clears browser caches and returns an empty refreshed snapshot", async () => {
     const fakeCaches = makeFakeCaches({
-      "flp-parquet-v1": {
+      "fla-parquet-v1": {
         "http://localhost/fos/a.parquet": new Response("1234", {
           headers: { "content-length": "1024" },
         }),
       },
-      "flp-manifest-v1": {
-        "http://localhost/__flp_manifest/svc1": new Response("ok"),
+      "fla-manifest-v1": {
+        "http://localhost/__fla_manifest/svc1": new Response("ok"),
       },
     });
     vi.stubGlobal("caches", fakeCaches.api);

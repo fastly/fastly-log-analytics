@@ -2,7 +2,7 @@ export const DUCKDB_HARDENED_WORKER_FILE: string;
 export const DUCKDB_LEGACY_WORKER_SHIM: string;
 
 export interface DuckdbWorkerScopeLike {
-  __flpDuckdbWorkerHardened?: boolean;
+  __flaDuckdbWorkerHardened?: boolean;
   location?: { origin?: string; href?: string };
   fetch?: typeof fetch;
   addEventListener?: (

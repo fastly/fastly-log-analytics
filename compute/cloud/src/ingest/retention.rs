@@ -749,7 +749,7 @@ pub(crate) fn purge_edge<R: Runtime>(store: &Store<'_, R>) -> Result<(), (String
         .map_err(fault)?
         .ok_or_else(|| fault("fastly_token_missing".into()))?;
     let path = format!(
-        "/service/{}/purge/flp-fos-{}",
+        "/service/{}/purge/fla-fos-{}",
         transport::encode(&front),
         transport::encode(&store.service.service_id)
     );

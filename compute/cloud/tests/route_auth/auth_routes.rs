@@ -17,18 +17,18 @@ fn anonymous_expired_and_tampered_sessions_get_401_everywhere() {
             assert_eq!(res.status, 401, "{method} {path} ({class:?}) as {session}");
             if session == "anonymous" {
                 assert!(
-                    !res.headers.contains_key("x-flp-auth-fail"),
-                    "{method} {path} as anonymous must not set x-flp-auth-fail"
+                    !res.headers.contains_key("x-fla-auth-fail"),
+                    "{method} {path} as anonymous must not set x-fla-auth-fail"
                 );
             } else {
                 assert_eq!(
-                    res.headers.get("x-flp-auth-fail").map(String::as_str),
+                    res.headers.get("x-fla-auth-fail").map(String::as_str),
                     Some("1"),
-                    "{method} {path} as {session} must set x-flp-auth-fail"
+                    "{method} {path} as {session} must set x-fla-auth-fail"
                 );
                 assert!(
-                    res.cookies().iter().any(|c| c.starts_with("flp_session=;")),
-                    "{method} {path} as {session} must clear flp_session"
+                    res.cookies().iter().any(|c| c.starts_with("fla_session=;")),
+                    "{method} {path} as {session} must clear fla_session"
                 );
             }
         }
@@ -610,11 +610,11 @@ fn nested_admin_and_logs_rsc_subpaths_enforce_admin_gate_without_affecting_api_l
     let send_asset = |path: &str, session: &str| {
         let mut headers = BTreeMap::from([
             (
-                "x-flp-front-key".to_string(),
+                "x-fla-front-key".to_string(),
                 "fixture-front-key".to_string(),
             ),
             ("fastly-client-ip".into(), "192.0.2.1".into()),
-            ("x-flp-front-rl".into(), "1".into()),
+            ("x-fla-front-rl".into(), "1".into()),
         ]);
         if let Some(cookie) = &h.sessions[session] {
             headers.insert("cookie".into(), cookie.clone());
@@ -678,26 +678,26 @@ fn logout_clears_all_three_cookies_and_revokes_session_across_protected_routes()
     assert!(
         cookies
             .iter()
-            .any(|c| c.starts_with("flp_session=;") && c.contains("Max-Age=0")),
-        "expected flp_session clear cookie: {cookies:?}"
+            .any(|c| c.starts_with("fla_session=;") && c.contains("Max-Age=0")),
+        "expected fla_session clear cookie: {cookies:?}"
     );
     assert!(
         cookies
             .iter()
-            .any(|c| c.starts_with("flp_cdn=;") && c.contains("Max-Age=0")),
-        "expected flp_cdn clear cookie: {cookies:?}"
+            .any(|c| c.starts_with("fla_cdn=;") && c.contains("Max-Age=0")),
+        "expected fla_cdn clear cookie: {cookies:?}"
     );
     assert!(
         cookies
             .iter()
-            .any(|c| c.starts_with("__Host-flp_cdn=;") && c.contains("Max-Age=0")),
-        "expected __Host-flp_cdn clear cookie: {cookies:?}"
+            .any(|c| c.starts_with("__Host-fla_cdn=;") && c.contains("Max-Age=0")),
+        "expected __Host-fla_cdn clear cookie: {cookies:?}"
     );
 
     let replay = h.send("GET", "/api/services", "analyst");
     assert_eq!(replay.status, 401);
     assert_eq!(
-        replay.headers.get("x-flp-auth-fail").map(String::as_str),
+        replay.headers.get("x-fla-auth-fail").map(String::as_str),
         Some("1")
     );
 
@@ -739,11 +739,11 @@ fn admin_user_revoke_and_role_change_advance_front_auth_epoch_and_reissue_v2_cdn
     let v1_cookie = files0
         .cookies()
         .iter()
-        .find(|c| c.starts_with("flp_cdn="))
-        .expect("initial flp_cdn cookie")
+        .find(|c| c.starts_with("fla_cdn="))
+        .expect("initial fla_cdn cookie")
         .clone();
     let v1_kv = v1_cookie.split(';').next().unwrap().to_owned();
-    let v1_val = v1_kv.strip_prefix("flp_cdn=").unwrap();
+    let v1_val = v1_kv.strip_prefix("fla_cdn=").unwrap();
     assert_eq!(
         v1_val.split('~').count(),
         6,
@@ -775,13 +775,13 @@ fn admin_user_revoke_and_role_change_advance_front_auth_epoch_and_reissue_v2_cdn
     let v2_cookie = files1
         .cookies()
         .iter()
-        .find(|c| c.starts_with("flp_cdn="))
-        .expect("epoch-bumped request must reissue v2 flp_cdn cookie");
+        .find(|c| c.starts_with("fla_cdn="))
+        .expect("epoch-bumped request must reissue v2 fla_cdn cookie");
     let v2_val = v2_cookie
         .split(';')
         .next()
         .unwrap()
-        .strip_prefix("flp_cdn=")
+        .strip_prefix("fla_cdn=")
         .unwrap();
     let v2_fields: Vec<&str> = v2_val.split('~').collect();
     assert_eq!(
@@ -817,11 +817,11 @@ fn admin_user_revoke_and_role_change_advance_front_auth_epoch_and_reissue_v2_cdn
     assert!(file_denied
         .cookies()
         .iter()
-        .any(|cookie| cookie.starts_with("flp_session=;")));
+        .any(|cookie| cookie.starts_with("fla_session=;")));
 }
 
 #[test]
-fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_has_no_fail_header()
+fn host_fla_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_has_no_fail_header()
 {
     let h = Harness::new();
     let sid22 = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -849,27 +849,27 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
 
     let res = h.send("GET", "/api/log-extents", "analyst");
     assert_eq!(res.status, 200);
-    let flp_cdn = res
+    let fla_cdn = res
         .cookies()
         .iter()
-        .find(|c| c.starts_with("flp_cdn="))
-        .expect("flp_cdn Set-Cookie")
+        .find(|c| c.starts_with("fla_cdn="))
+        .expect("fla_cdn Set-Cookie")
         .clone();
     let host_cdn = res
         .cookies()
         .iter()
-        .find(|c| c.starts_with("__Host-flp_cdn="))
-        .expect("__Host-flp_cdn Set-Cookie on HTTPS origin")
+        .find(|c| c.starts_with("__Host-fla_cdn="))
+        .expect("__Host-fla_cdn Set-Cookie on HTTPS origin")
         .clone();
     let host_kv = host_cdn.split(';').next().unwrap();
     assert_eq!(
-        flp_cdn.split(';').next().unwrap().strip_prefix("flp_cdn="),
-        host_kv.strip_prefix("__Host-flp_cdn=")
+        fla_cdn.split(';').next().unwrap().strip_prefix("fla_cdn="),
+        host_kv.strip_prefix("__Host-fla_cdn=")
     );
 
-    // Tossed bad flp_cdn alongside valid __Host-flp_cdn is ignored because __Host-flp_cdn wins
+    // Tossed bad fla_cdn alongside valid __Host-fla_cdn is ignored because __Host-fla_cdn wins
     let tossed = format!(
-        "{}; flp_cdn=forged-subdomain-tossed; {host_kv}",
+        "{}; fla_cdn=forged-subdomain-tossed; {host_kv}",
         h.sessions["analyst"].as_ref().unwrap()
     );
     let res2 = h.send_with_headers(
@@ -883,10 +883,10 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
     assert_eq!(res2.status, 200);
     assert!(
         res2.cookies().is_empty(),
-        "valid __Host-flp_cdn must take precedence over tossed flp_cdn"
+        "valid __Host-fla_cdn must take precedence over tossed fla_cdn"
     );
 
-    // 422 malformed JSON on auth route must NOT emit x-flp-auth-fail
+    // 422 malformed JSON on auth route must NOT emit x-fla-auth-fail
     let bad_json = h.send_with(
         "POST",
         "/api/auth/login/verify",
@@ -895,9 +895,9 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
         b"{not-json",
     );
     assert_eq!(bad_json.status, 422);
-    assert!(!bad_json.headers.contains_key("x-flp-auth-fail"));
+    assert!(!bad_json.headers.contains_key("x-fla-auth-fail"));
 
-    // Cookie-less and invite-less register/options must NOT emit x-flp-auth-fail
+    // Cookie-less and invite-less register/options must NOT emit x-fla-auth-fail
     let cookieless_reg = h.send_with(
         "POST",
         "/api/auth/register/options",
@@ -906,9 +906,9 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
         br#"{"display_name":"Probe"}"#,
     );
     assert_eq!(cookieless_reg.status, 401);
-    assert!(!cookieless_reg.headers.contains_key("x-flp-auth-fail"));
+    assert!(!cookieless_reg.headers.contains_key("x-fla-auth-fail"));
 
-    // Invalid invite_token on register/options MUST still emit x-flp-auth-fail
+    // Invalid invite_token on register/options MUST still emit x-fla-auth-fail
     let bad_invite_reg = h.send_with(
         "POST",
         "/api/auth/register/options",
@@ -920,7 +920,7 @@ fn host_flp_cdn_cookie_issued_with_precedence_and_malformed_or_cookieless_auth_h
     assert_eq!(
         bad_invite_reg
             .headers
-            .get("x-flp-auth-fail")
+            .get("x-fla-auth-fail")
             .map(String::as_str),
         Some("1")
     );

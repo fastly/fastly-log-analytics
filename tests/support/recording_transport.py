@@ -45,22 +45,22 @@ def _redact(value: Any, *, key: str = "", identifiers: dict[str, str] | None = N
     if key == "services" and isinstance(value, list):
         return ["REDACTED_ID" for _ in value]
     if key == "name" and value in {
-        "flp",
-        "flp-worker",
-        "flp-front",
-        "flp_config",
-        "flp_secrets",
-        "flp_state",
-        "flp_front_auth",
-        "flp_fos_buckets",
-        "flp_fos_credentials",
+        "fla",
+        "fla-worker",
+        "fla-front",
+        "fla_config",
+        "fla_secrets",
+        "fla_state",
+        "fla_front_auth",
+        "fla_fos_buckets",
+        "fla_fos_credentials",
         "api_fastly",
-        "flp_compute",
-        "flp_worker",
-        "flp_tick",
-        "flp_clock",
-        "flp_flush",
-        "flp_flush_clock",
+        "fla_compute",
+        "fla_worker",
+        "fla_tick",
+        "fla_clock",
+        "fla_flush",
+        "fla_flush_clock",
         "fos_us_east_1",
     }:
         return value
@@ -194,7 +194,7 @@ def record(service_id: str, output: Path) -> list[str]:
         get("test-service-generated-vcl", base + "/generated_vcl", projection="vcl")
         get("test-service-resource-links", base + "/resource")
         get("test-service-dictionaries", base + "/dictionary")
-    get("missing-service", "/service/flp-contract-nonexistent-service/version")
+    get("missing-service", "/service/fla-contract-nonexistent-service/version")
     for kind in ("config", "secret", "kv"):
         get(f"{kind}-stores", f"/resources/stores/{kind}")
     return filenames

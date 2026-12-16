@@ -15,7 +15,7 @@ it("serializes the real browser credential and preserves challenge ID", async ()
           challenge_id: "one-use",
           public_key: {
             challenge: "AQID",
-            rp: { id: "localhost", name: "FLP" },
+            rp: { id: "localhost", name: "FLA" },
             user: { id: "BAUG", name: "Admin", displayName: "Admin" },
             pubKeyCredParams: [{ type: "public-key", alg: -7 }],
           },

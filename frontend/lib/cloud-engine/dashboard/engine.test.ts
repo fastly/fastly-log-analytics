@@ -832,7 +832,7 @@ describe("runDashboard", () => {
           ...source,
           openParquet: async (file) => ({
             kind: "http",
-            url: `https://flp.example/api/file/${file.key}`,
+            url: `https://fla.example/api/file/${file.key}`,
             cached: false,
           }),
         },
@@ -877,7 +877,7 @@ describe("runDashboard", () => {
         ...source,
         openParquet: async (file) => ({
           kind: "http",
-          url: `https://flp.example/api/file/${file.key}`,
+          url: `https://fla.example/api/file/${file.key}`,
           cached: false,
         }),
       }, {
@@ -927,7 +927,7 @@ describe("runDashboard", () => {
     }));
     const page = { files, next_cursor: null, complete: true };
     const http = async (file: { key: string }) => ({
-      kind: "http" as const, url: `https://flp.example/api/file/${file.key}`, cached: false,
+      kind: "http" as const, url: `https://fla.example/api/file/${file.key}`, cached: false,
     });
     const options = {
       from: "2026-10-29T10:00:00Z",
@@ -1010,7 +1010,7 @@ describe("runDashboard", () => {
       complete: true,
     };
     const http = async (file: { key: string }) => ({
-      kind: "http" as const, url: `https://flp.example/api/file/${file.key}`, cached: false,
+      kind: "http" as const, url: `https://fla.example/api/file/${file.key}`, cached: false,
     });
     // Starts 70 rows into the last row group.
     const options = { from: "2026-10-29T10:53:30Z", to: "2026-10-29T11:30:00Z", concurrency: 1 };
@@ -1070,7 +1070,7 @@ describe("runDashboard", () => {
       ...source,
       openParquet: async (file) => ({
         kind: "http" as const,
-        url: `https://flp.example/api/file/${file.key}`,
+        url: `https://fla.example/api/file/${file.key}`,
         cached: false,
       }),
       fetchRange: async (_file, start, end) => hour.slice(start, end),
@@ -1116,7 +1116,7 @@ describe("runDashboard", () => {
         ...source,
         openParquet: async (file) => ({
           kind: "http" as const,
-          url: `https://flp.example/api/file/${file.key}`,
+          url: `https://fla.example/api/file/${file.key}`,
           cached: false,
         }),
         hasPersistentFile: async () => false,
@@ -1168,7 +1168,7 @@ describe("runDashboard", () => {
     const result = await runDashboard({
       ...source,
       openParquet: async (file) => ({
-        kind: "http" as const, url: `https://flp.example/api/file/${file.key}`, cached: false,
+        kind: "http" as const, url: `https://fla.example/api/file/${file.key}`, cached: false,
       }),
       fetchFile: async (key, signal, mode) => {
         order.push(key);
@@ -1219,7 +1219,7 @@ describe("runDashboard", () => {
         },
         openParquet: async (file) => ({
           kind: "http",
-          url: `https://flp.example/api/file/${file.key}`,
+          url: `https://fla.example/api/file/${file.key}`,
           cached: false,
         }),
       }, {

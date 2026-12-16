@@ -1,4 +1,4 @@
-//! The maintenance stage worker: `POST /_internal/stage` on flp-worker.
+//! The maintenance stage worker: `POST /_internal/stage` on fla-worker.
 //!
 //! Each clock tick sends one stage request in its ingest dispatch batch, so maintenance costs
 //! the tick one backend call and runs with the worker execution's own call budget, wall time

@@ -12,11 +12,11 @@ Fastly delivers logs only as raw zstd NDJSON. Analytics needs typed, windowed Pa
 
 ## How it works
 
-Ingest is split between a **coordinator**, which runs inside the tick and owns all KV state, and up to 8 **workers**: peer `flp-worker` executions that each convert one shard. The worker contract is in [ingest-worker.md](ingest-worker.md).
+Ingest is split between a **coordinator**, which runs inside the tick and owns all KV state, and up to 8 **workers**: peer `fla-worker` executions that each convert one shard. The worker contract is in [ingest-worker.md](ingest-worker.md).
 
 **Trigger**
 - Stage 1 of every non-busy tick (clock or manual) for an installed service with FOS credentials (`admin/mod.rs`, `dispatch`, called from `record_tick`).
-- `dispatch` calls `ingest::coordinator::coordinate_reporting` with `Options::request` (`stream` and `table` = `request`), `reserve = INGEST_RESERVE` so raw delete still finds `RAW_DELETE_CALLS` (5) above the tick's tail, and the tick's `extra` requests: its maintenance stage and compaction job for `flp-worker` ([stage-worker.md](stage-worker.md)), sent in the same dispatch batch as the shards (`dispatch`, `admin/mod.rs`). Usage is tagged `cron:ingest`.
+- `dispatch` calls `ingest::coordinator::coordinate_reporting` with `Options::request` (`stream` and `table` = `request`), `reserve = INGEST_RESERVE` so raw delete still finds `RAW_DELETE_CALLS` (5) above the tick's tail, and the tick's `extra` requests: its maintenance stage and compaction job for `fla-worker` ([stage-worker.md](stage-worker.md)), sent in the same dispatch batch as the shards (`dispatch`, `admin/mod.rs`). Usage is tagged `cron:ingest`.
 - Ingest never yields a tick to the flush or to maintenance: the flush runs on its own `/_flush` probe ([log-flush.md](log-flush.md)).
 
 **Plan v2** (`ingest:plan`, `coordinator.rs` `Plan`)
@@ -107,7 +107,7 @@ pub fn coordinate<R: Runtime>(runtime: &R, service: &Service, access_key: &str, 
 
 ## Roles and permissions
 
-There are no direct public endpoints. The stage runs from `/_tick` or from the admin-only `POST /api/cron-runs/trigger`. The worker routes `POST /_internal/ingest` and `POST /_internal/ingest-range` are served by the worker service and require `x-flp-worker-key`. The main service also accepts them with that key, only so a worker relay (`POST /_internal/relay` on the worker service) can reach a second worker through the peer; the relay forwards only those two paths, so the chain stops after two hops.
+There are no direct public endpoints. The stage runs from `/_tick` or from the admin-only `POST /api/cron-runs/trigger`. The worker routes `POST /_internal/ingest` and `POST /_internal/ingest-range` are served by the worker service and require `x-fla-worker-key`. The main service also accepts them with that key, only so a worker relay (`POST /_internal/relay` on the worker service) can reach a second worker through the peer; the relay forwards only those two paths, so the chain stops after two hops.
 
 ## Manual triggers and admin controls
 

@@ -159,7 +159,7 @@ impl Runtime for Platform {
     fn config(&self, key: &str) -> Result<Option<String>, String> {
         Ok(Some(
             match key {
-                "flp_service_id" => "fixtureApp",
+                "fla_service_id" => "fixtureApp",
                 "worker_service_id" => "fixtureWorker",
                 "front_service_id" => "fixtureFront",
                 "install_name" => "fixture",
@@ -2051,7 +2051,7 @@ fn dr_retry_ignores_stale_job_tagged_draft_after_customer_activates_newer_versio
     assert_eq!(job["status"], "failed", "{job}");
     assert_eq!(job["error"], "draft_validation_failed", "{job}");
 
-    // Customer clones active v2 -> v4, adds a critical snippet, and activates v4 while v3 stays unlocked with flp-job:{job_id}:
+    // Customer clones active v2 -> v4, adds a critical snippet, and activates v4 while v3 stays unlocked with fla-job:{job_id}:
     let (_, cloned_v4) = p
         .adapter
         .api(ApiRequest {
@@ -2387,7 +2387,7 @@ fn dr_post_recover_reconcile_backfills_missing_scoring_request_secret() {
         .expect("Session Scoring - Pass snippet must exist on active customer VCL");
     let content = pass_snip["content"].as_str().unwrap_or("");
     assert!(
-        content.contains(&expected_secret) && !content.contains("__FLP_SCORING_REQUEST_SECRET__"),
+        content.contains(&expected_secret) && !content.contains("__FLA_SCORING_REQUEST_SECRET__"),
         "Session Scoring - Pass must embed recovered request_secret without placeholder: {content}"
     );
 

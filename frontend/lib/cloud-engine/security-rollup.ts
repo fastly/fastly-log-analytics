@@ -761,7 +761,7 @@ async function executeSecurityRollupQuery(
         assertActive();
         if (!(error instanceof MissingCloudFileError) || missing.has(error.key)
           || !plan.files.some((use) => use.file.key === error.key)) throw error;
-        console.warn(`flp: summary ${error.key} is listed but missing; planning without it`);
+        console.warn(`fla: summary ${error.key} is listed but missing; planning without it`);
         missing.add(error.key);
         continue;
       }

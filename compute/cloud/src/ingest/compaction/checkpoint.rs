@@ -531,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_round_trip_preserves_flp3_bloom_hashes() {
+    fn checkpoint_round_trip_preserves_fla3_bloom_hashes() {
         let (bytes, metadata) = source(7);
         let mut writer = Writer::new(&metadata);
         let mut hashes = std::collections::BTreeMap::new();
@@ -547,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_legacy_flp2_bloom_hashes() {
+    fn restores_legacy_fla2_bloom_hashes() {
         let (bytes, metadata) = source(7);
         let mut writer = Writer::new(&metadata);
         let mut hashes = std::collections::BTreeMap::new();
@@ -557,15 +557,15 @@ mod tests {
             .unwrap();
         let footer = writer.footer().unwrap();
         let bf = serde_json::to_vec(&writer.bloom_hashes).unwrap();
-        let mut flp2 = Vec::new();
-        flp2.extend_from_slice(b"FLP2");
-        flp2.extend_from_slice(&writer.flushed.to_le_bytes());
-        flp2.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-        flp2.extend_from_slice(&footer);
-        flp2.extend_from_slice(&(bf.len() as u32).to_le_bytes());
-        flp2.extend_from_slice(&bf);
-        flp2.extend_from_slice(&writer.buffer);
-        let restored = Writer::restore(&flp2).unwrap();
+        let mut fla2 = Vec::new();
+        fla2.extend_from_slice(b"FLP2");
+        fla2.extend_from_slice(&writer.flushed.to_le_bytes());
+        fla2.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        fla2.extend_from_slice(&footer);
+        fla2.extend_from_slice(&(bf.len() as u32).to_le_bytes());
+        fla2.extend_from_slice(&bf);
+        fla2.extend_from_slice(&writer.buffer);
+        let restored = Writer::restore(&fla2).unwrap();
         assert_eq!(restored.bloom_hashes, vec![hashes]);
         assert_eq!(restored.buffer, writer.buffer);
     }

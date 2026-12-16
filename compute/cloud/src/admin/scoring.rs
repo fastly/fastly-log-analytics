@@ -52,7 +52,7 @@ const KEYS_RESOURCE_LINK_NAME: &str = "scoring_keys";
 const CONFIG_RESOURCE_LINK_NAME: &str = "scoring_config";
 const MATRIX_RESOURCE_LINK_NAME: &str = "scoring_matrix";
 const MATRIX_KEY_NAME: &str = "matrix";
-pub const REQUEST_SECRET_PLACEHOLDER: &str = "__FLP_SCORING_REQUEST_SECRET__";
+pub const REQUEST_SECRET_PLACEHOLDER: &str = "__FLA_SCORING_REQUEST_SECRET__";
 const SCORING_ENABLED_AT_KEY: &str = "scoring_enabled_at";
 const L2_ENABLED_AT_KEY: &str = "l2_enabled_at";
 const L2_ENFORCE_ENABLED_KEY: &str = "l2_enforce_enabled";
@@ -2181,7 +2181,7 @@ fn deploy_scorer_step(
         if context.remaining_calls() < 11 {
             return budget_yield(progressed);
         }
-        let boundary = "----flp-scorer-package-boundary";
+        let boundary = "----fla-scorer-package-boundary";
         let mut body = Vec::new();
         body.extend_from_slice(
             format!(
@@ -2358,7 +2358,7 @@ fn strip_logging_vcl_step(
         None,
     )?;
     let versions = list(&versions)?;
-    let tag = format!("flp-job:{}", job.id);
+    let tag = format!("fla-job:{}", job.id);
     if versions
         .iter()
         .any(|v| v["comment"] == tag && v["active"] == true && v["number"].as_u64() == Some(active))

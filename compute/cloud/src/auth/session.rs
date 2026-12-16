@@ -67,21 +67,21 @@ fn build_cookie(name: &str, value: &str, max_age_secs: u64) -> String {
 }
 
 pub fn cookie_header(value: &str) -> String {
-    build_cookie("flp_session", value, SESSION_TTL)
+    build_cookie("fla_session", value, SESSION_TTL)
 }
 pub fn logout_cookie() -> String {
-    build_cookie("flp_session", "", 0)
+    build_cookie("fla_session", "", 0)
 }
 pub fn setup_cookie(value: &str) -> String {
-    build_cookie("flp_setup", value, GRANT_TTL)
+    build_cookie("fla_setup", value, GRANT_TTL)
 }
 pub fn clear_setup_cookie() -> String {
-    build_cookie("flp_setup", "", 0)
+    build_cookie("fla_setup", "", 0)
 }
 
 pub const CDN_COOKIE_TTL: u64 = 180;
 pub const CDN_COOKIE_MIN_REMAINING: u64 = 120;
-pub const HOST_CDN_COOKIE_NAME: &str = "__Host-flp_cdn";
+pub const HOST_CDN_COOKIE_NAME: &str = "__Host-fla_cdn";
 
 fn cdn_role_matches(value: &str, role: Role) -> bool {
     value == role.variant()
@@ -89,7 +89,7 @@ fn cdn_role_matches(value: &str, role: Role) -> bool {
 }
 
 pub fn clear_cdn_cookie() -> String {
-    build_cookie("flp_cdn", "", 0)
+    build_cookie("fla_cdn", "", 0)
 }
 
 pub fn clear_host_cdn_cookie() -> String {
@@ -126,7 +126,7 @@ fn sign_cdn_cookie_value(
                 "{service_id}~{}~{exp:010}~{session_hash}~{scope}",
                 role.variant()
             ),
-            "flp-cdn-v1",
+            "fla-cdn-v1",
         )
     } else {
         (
@@ -134,7 +134,7 @@ fn sign_cdn_cookie_value(
                 "{service_id}~{}~{exp:010}~{session_hash}~{auth_epoch}~{scope}",
                 role.variant()
             ),
-            "flp-cdn-v2",
+            "fla-cdn-v2",
         )
     };
     let sig = compute_common::crypto::hmac_sha256_hex(
@@ -163,7 +163,7 @@ pub fn issue_cdn_cookie(
         now,
         cdn_key,
     )?;
-    Some(build_cookie("flp_cdn", &val, CDN_COOKIE_TTL))
+    Some(build_cookie("fla_cdn", &val, CDN_COOKIE_TTL))
 }
 
 pub fn issue_cdn_cookies(
@@ -185,7 +185,7 @@ pub fn issue_cdn_cookies(
         cdn_key,
     )?;
     Some((
-        build_cookie("flp_cdn", &val, CDN_COOKIE_TTL),
+        build_cookie("fla_cdn", &val, CDN_COOKIE_TTL),
         build_cookie(HOST_CDN_COOKIE_NAME, &val, CDN_COOKIE_TTL),
     ))
 }
@@ -206,7 +206,7 @@ pub fn cdn_cookie_valid(
     };
     let parts: Vec<&str> = payload.split('~').collect();
     let (sid, r, exp_str, shash, parsed_epoch, sc, msg_prefix) = match parts.as_slice() {
-        [sid, r, exp_str, shash, sc] => (*sid, *r, *exp_str, *shash, 0u64, *sc, "flp-cdn-v1"),
+        [sid, r, exp_str, shash, sc] => (*sid, *r, *exp_str, *shash, 0u64, *sc, "fla-cdn-v1"),
         [sid, r, exp_str, shash, epoch_str, sc] => {
             let Ok(parsed_epoch) = epoch_str.parse::<u64>() else {
                 return false;
@@ -214,7 +214,7 @@ pub fn cdn_cookie_valid(
             if parsed_epoch == 0 {
                 return false;
             }
-            (*sid, *r, *exp_str, *shash, parsed_epoch, *sc, "flp-cdn-v2")
+            (*sid, *r, *exp_str, *shash, parsed_epoch, *sc, "fla-cdn-v2")
         }
         _ => return false,
     };
@@ -269,7 +269,7 @@ mod tests {
             issue_cdn_cookie(sid, scope, Role::Admin, session, 0, now, cdn_key).expect("issued");
         assert!(header.contains("Max-Age=180"));
         let parsed = Cookie::parse(header).expect("cookie");
-        assert_eq!(parsed.name(), "flp_cdn");
+        assert_eq!(parsed.name(), "fla_cdn");
         let value = parsed.value();
         assert_eq!(value.split('~').count(), 6);
         assert!(cdn_cookie_valid(
@@ -371,7 +371,7 @@ mod tests {
         );
         let legacy_sig = compute_common::crypto::hmac_sha256_hex(
             cdn_key.as_bytes(),
-            format!("flp-cdn-v2~{legacy_payload}").as_bytes(),
+            format!("fla-cdn-v2~{legacy_payload}").as_bytes(),
         )
         .unwrap();
         assert!(cdn_cookie_valid(
@@ -387,10 +387,10 @@ mod tests {
 
         assert!(clear_cdn_cookie().contains("Max-Age=0"));
         let host_clear = clear_host_cdn_cookie();
-        assert!(host_clear.starts_with("__Host-flp_cdn=;"));
+        assert!(host_clear.starts_with("__Host-fla_cdn=;"));
         assert!(host_clear.contains("Max-Age=0"));
         let setup_clear = clear_setup_cookie();
-        assert!(setup_clear.starts_with("flp_setup=;"));
+        assert!(setup_clear.starts_with("fla_setup=;"));
         assert!(setup_clear.contains("Max-Age=0"));
     }
 

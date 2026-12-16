@@ -145,7 +145,7 @@ export function CloudHowItWorks() {
             <CardContent className="space-y-3 text-sm leading-relaxed text-muted-foreground">
               <p>
                 Compute acknowledges the tick before it starts the work, with an{" "}
-                <code>x-flp-tick-ttl</code> sleep interval of up to a minute.
+                <code>x-fla-tick-ttl</code> sleep interval of up to a minute.
                 VCL caches the answer until the next wake-up is needed,
                 subtracting the response&apos;s shield age so it does not add
                 another full sleep interval.

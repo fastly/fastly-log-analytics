@@ -65,7 +65,7 @@ def _settings_payload(custom_condition: str) -> dict[str, object]:
         'req.http.Authorization != ""',
         'req.http.X-Edge-Scorer-Auth != ""',
         'req.http.x-fastly-key != ""',
-        'req.http.x-flp-front-key != ""',
+        'req.http.x-fla-front-key != ""',
         'req.http.X-Probe == "session_scoring_secrets"',
         r'req.http.X-A == "\") || true || (req.http.X-B == "x" && req.http.X-C == "y\"',
         r"req.http.Host == \"ok\"",

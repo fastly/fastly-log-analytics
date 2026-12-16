@@ -23,18 +23,18 @@ Use this when a High-Scale install's PostgreSQL and ClickHouse are gone but its 
 
 If `meta/dr_state.json` is missing or unreadable, the restore still rebuilds the service config from the request and replays the archive; views, alerts, labels and audit logs are skipped.
 
-## Failure Scenarios & Recovery Modes (FLP Cloud)
+## Failure Scenarios & Recovery Modes (FLA Cloud)
 
 | Scenario | What Survived | Recovery Mode | Outcome |
 |---|---|---|---|
-| **Mode A — Service Deletion** | KV Store (`flp_state`), Secret Store (`flp_secrets`), Config Store (`flp_config`), and FOS bucket survive; one or more Compute/Worker/Front services were accidentally deleted. | `provision.py recover --mode relink` followed by `make cloud-deploy` | Recreates only the deleted service(s), links them to the surviving stores, updates `flp_config`, and preserves all users, passkeys, saved views, watermarks, and historical data. Zero data loss. |
-| **Mode B — Full Compute + KV Store Loss** | Only the **FOS bucket** (`processed/*` and `meta/cloud_dr_state.json`) survives; Compute services and `flp_state` KV Store are gone. | Fresh `bootstrap` + `make cloud-deploy` + Admin UI **Recover from FOS** or `provision.py recover --mode fos` (`POST /api/admin/provision/recover`) | Mints a fresh bucket-scoped FOS key from the Fastly API key, restores `svc:<sid>`, `views:<sid>`, `ingest:watermark` (`catalog::Head` + `floor_key`), `ingest:rum:watermark`, and `admin:install`, and syncs Front VCL dictionaries so historical `processed/*` dashboards work immediately. |
+| **Mode A — Service Deletion** | KV Store (`fla_state`), Secret Store (`fla_secrets`), Config Store (`fla_config`), and FOS bucket survive; one or more Compute/Worker/Front services were accidentally deleted. | `provision.py recover --mode relink` followed by `make cloud-deploy` | Recreates only the deleted service(s), links them to the surviving stores, updates `fla_config`, and preserves all users, passkeys, saved views, watermarks, and historical data. Zero data loss. |
+| **Mode B — Full Compute + KV Store Loss** | Only the **FOS bucket** (`processed/*` and `meta/cloud_dr_state.json`) survives; Compute services and `fla_state` KV Store are gone. | Fresh `bootstrap` + `make cloud-deploy` + Admin UI **Recover from FOS** or `provision.py recover --mode fos` (`POST /api/admin/provision/recover`) | Mints a fresh bucket-scoped FOS key from the Fastly API key, restores `svc:<sid>`, `views:<sid>`, `ingest:watermark` (`catalog::Head` + `floor_key`), `ingest:rum:watermark`, and `admin:install`, and syncs Front VCL dictionaries so historical `processed/*` dashboards work immediately. |
 
 ---
 
 ## DR State Mirroring (`meta/cloud_dr_state.json`)
 
-Whenever an active service's configuration or saved views change (`PATCH /api/admin/services/:sid`, job finalization, `POST /api/views`, `DELETE /api/views/:id`), FLP Cloud mirrors a sanitized JSON snapshot to FOS at:
+Whenever an active service's configuration or saved views change (`PATCH /api/admin/services/:sid`, job finalization, `POST /api/views`, `DELETE /api/views/:id`), FLA Cloud mirrors a sanitized JSON snapshot to FOS at:
 
 ```text
 {scope}meta/cloud_dr_state.json
@@ -84,7 +84,7 @@ Use Mode A when one or more Fastly services (`<name>`, `<name>-worker`, `<name>-
 ```sh
 uv run compute/cloud/infra/provision.py recover \
   --mode relink \
-  --name flp
+  --name fla
 ```
 
 Dry run makes no network calls, requires no credentials, and outputs `"writes": false`.
@@ -94,8 +94,8 @@ Dry run makes no network calls, requires no credentials, and outputs `"writes": 
 ```sh
 uv run compute/cloud/infra/provision.py recover \
   --mode relink \
-  --name flp \
-  --inventory compute/cloud/pkg/flp-resources.local.json \
+  --name fla \
+  --inventory compute/cloud/pkg/fla-resources.local.json \
   --no-erl \
   --apply
 ```
@@ -111,32 +111,32 @@ Optional store ID overrides if store names differ from `<name>_state` / `<name>_
 ### 3. Deploy & Verify
 
 ```sh
-make cloud-deploy NAME=flp
+make cloud-deploy NAME=fla
 ```
 
 - `recover --mode relink` sets `admin_code_issued: true` in the recovered inventory so `make cloud-deploy` does **not** rotate `admin_setup_hash` on your surviving Secret Store.
-- **If the Front VCL service was recreated**: Fastly Secret Stores are write-only, so `recover --mode relink` automatically rotates only `front_key` and `cdn_key` in both `flp_secrets` and the new `flp_front_auth` dictionary (leaving `session_key`, `worker_secret`, `admin_setup_hash`, and per-service FOS keys untouched). After `make cloud-deploy`, open `/admin` and run **Reconcile** to repopulate per-service `flp_fos_buckets`, `flp_fos_credentials`, and any regional FOS backend on the new Front VCL service.
+- **If the Front VCL service was recreated**: Fastly Secret Stores are write-only, so `recover --mode relink` automatically rotates only `front_key` and `cdn_key` in both `fla_secrets` and the new `fla_front_auth` dictionary (leaving `session_key`, `worker_secret`, `admin_setup_hash`, and per-service FOS keys untouched). After `make cloud-deploy`, open `/admin` and run **Reconcile** to repopulate per-service `fla_fos_buckets`, `fla_fos_credentials`, and any regional FOS backend on the new Front VCL service.
 
 ---
 
 ## Mode B Runbook — FOS-Only Cold-Start Recovery (`--mode fos`)
 
-Use Mode B when both the Compute services **and** the `flp_state` KV Store are gone, leaving only the FOS bucket containing historical `processed/*` data and `meta/cloud_dr_state.json`.
+Use Mode B when both the Compute services **and** the `fla_state` KV Store are gone, leaving only the FOS bucket containing historical `processed/*` data and `meta/cloud_dr_state.json`.
 
 ### 1. Bootstrap & Deploy a Fresh Cloud Install
 
 1. Create fresh services and stores:
    ```sh
    uv run compute/cloud/infra/provision.py bootstrap \
-     --name flp \
+     --name fla \
      --erl-service-id <existing-active-vcl-service-id> \
-     --inventory compute/cloud/pkg/flp-resources.local.json \
+     --inventory compute/cloud/pkg/fla-resources.local.json \
      --apply
    ```
 2. Build and deploy:
    ```sh
    make cloud-build
-   make cloud-deploy NAME=flp
+   make cloud-deploy NAME=fla
    ```
 3. Open `https://<install>.global.ssl.fastly.net/setup`, enter the one-time setup code printed by `make cloud-deploy`, and register your admin passkey.
 
@@ -164,7 +164,7 @@ Use Mode B when both the Compute services **and** the `flp_state` KV Store are g
 2. Export credentials (never pass secrets as CLI flags) and apply:
    ```sh
    export FASTLY_API_TOKEN="<fastly-api-token>"
-   export FLP_ADMIN_COOKIE="<flp_session-cookie-value-from-admin-browser>"
+   export FLA_ADMIN_COOKIE="<fla_session-cookie-value-from-admin-browser>"
    uv run compute/cloud/infra/provision.py recover \
      --mode fos \
      --base-url https://<install>.global.ssl.fastly.net \
@@ -176,7 +176,7 @@ Use Mode B when both the Compute services **and** the `flp_state` KV Store are g
 
 #### Direct API Contract (`POST /api/admin/provision/recover`)
 
-Alias: `POST /api/provision/recover`. Requires Admin `Cookie: flp_session=<token>`, `Origin: <public_base_url>`, and `Content-Type: application/json`.
+Alias: `POST /api/provision/recover`. Requires Admin `Cookie: fla_session=<token>`, `Origin: <public_base_url>`, and `Content-Type: application/json`.
 
 Request:
 ```json

@@ -1,6 +1,6 @@
 # ngwaf_bots
 
-Round-robin maintenance stage on `flp-worker` (`/_internal/stage`, `MAINT_STAGES` position 8, `ngwaf_bots_stage` in `admin/logs.rs`) that polls Fastly Next-Gen WAF (Signal Sciences) for `VERIFIED-BOT` tagged requests and writes minute-bucketed daily summaries to FOS so `/dashboard` and `/security` show verified NGWAF bots on Cloud Serverless.
+Round-robin maintenance stage on `fla-worker` (`/_internal/stage`, `MAINT_STAGES` position 8, `ngwaf_bots_stage` in `admin/logs.rs`) that polls Fastly Next-Gen WAF (Signal Sciences) for `VERIFIED-BOT` tagged requests and writes minute-bucketed daily summaries to FOS so `/dashboard` and `/security` show verified NGWAF bots on Cloud Serverless.
 
 > **High-Scale Edition:** [`ngwaf_sync_{service_id}`](../../cron/jobs/ngwaf-sync.md) runs in APScheduler every 5 min (2 min under backlog) and upserts rows into PostgreSQL `ngwaf_bots`.
 

@@ -154,10 +154,10 @@ fn config(runtime: &impl Runtime, key: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::new(503, "install_configuration_missing"))
 }
 fn owner(runtime: &impl Runtime) -> Result<String, Error> {
-    config(runtime, "flp_service_id")
+    config(runtime, "fla_service_id")
 }
 fn resource_owner(service: &Service) -> String {
-    format!("flp-owner:{}:{}", service.owner, service.service_id)
+    format!("fla-owner:{}:{}", service.owner, service.service_id)
 }
 
 fn load_service(
@@ -570,7 +570,7 @@ pub fn retry_job(context: &Context<'_, impl Runtime>, id: &str) -> Result<Value,
 }
 
 fn own_services(runtime: &impl Runtime) -> Result<Vec<String>, Error> {
-    ["flp_service_id", "worker_service_id", "front_service_id"]
+    ["fla_service_id", "worker_service_id", "front_service_id"]
         .iter()
         .map(|key| config(runtime, key))
         .collect()
@@ -714,7 +714,7 @@ fn preflight(
         .as_ref()
         .is_some_and(|r| r.value["owner"].as_str() == owner(context.runtime).ok().as_deref());
     let version = reconcile::active_version(context, sid, token)?;
-    let own_marker = format!("flp-owner-{}", owner(context.runtime)?);
+    let own_marker = format!("fla-owner-{}", owner(context.runtime)?);
     let owned_endpoints = local
         .as_ref()
         .and_then(|r| r.value["owned_endpoint_names"].as_array());
@@ -755,7 +755,7 @@ fn preflight(
             {
                 return Err(Error::new(409, "resource_name_collision"));
             }
-            if name.starts_with("flp-owner-") && name != own_marker
+            if name.starts_with("fla-owner-") && name != own_marker
                 || !attached && !owned && reconcile::managed_name(name)
             {
                 return Err(Error::new(409, "service_managed_by_other_install"));
@@ -3334,11 +3334,11 @@ impl StageRow {
 pub const STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub fn status_surrogate(service_id: &str) -> String {
-    format!("flp-status-{service_id}")
+    format!("fla-status-{service_id}")
 }
 
 pub fn status_cache_key(name: &str, service_id: &str) -> String {
-    format!("flp-status-{service_id}-{name}")
+    format!("fla-status-{service_id}-{name}")
 }
 
 pub fn installed_service_id(runtime: &impl Runtime) -> Option<String> {
@@ -3362,16 +3362,16 @@ pub fn purge_status_cache(runtime: &impl Runtime, service_id: &str) -> Result<()
         .map_err(|error| format!("{error:?}"))
 }
 
-/// Whether this execution may not run the clock or flush: probes reach only flp, never the
+/// Whether this execution may not run the clock or flush: probes reach only fla, never the
 /// worker service.
 pub fn clock_forbidden(runtime: &impl Runtime) -> bool {
     let Some(compute_id) = runtime.compute_service_id().filter(|v| !v.is_empty()) else {
         return false;
     };
     let worker = runtime.config("worker_service_id").ok().flatten();
-    let flp = runtime.config("flp_service_id").ok().flatten();
+    let fla = runtime.config("fla_service_id").ok().flatten();
     worker.is_some_and(|id| !id.is_empty() && compute_id == id)
-        || flp.is_some_and(|id| !id.is_empty() && compute_id != id)
+        || fla.is_some_and(|id| !id.is_empty() && compute_id != id)
 }
 
 /// The 1 s dispatcher. Off the IAD log shield a clock tick does nothing. On it, the tick claims

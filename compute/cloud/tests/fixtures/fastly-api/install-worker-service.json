@@ -33,7 +33,7 @@
     ],
     "deleted_at": null,
     "id": "INSTALL_WORKER_ID",
-    "name": "flp-worker",
+    "name": "fla-worker",
     "environments": []
   }
 }

@@ -24,7 +24,7 @@ pub struct Environment {
     pub front_rl: bool,
     pub front_verified: bool,
     pub front_service_id: String,
-    pub flp_service_id: String,
+    pub fla_service_id: String,
     pub worker_service_id: String,
     pub config_store_id: String,
     pub secret_store_id: String,
@@ -218,22 +218,22 @@ pub fn run_checks(
             .and_then(Value::as_str);
         match content.filter(|v| !v.is_empty()) {
             Some(content) if content.split_whitespace().zip(content.split_whitespace().skip(1)).any(|(key, value)| key == "ratelimit_opt_in" && value.trim_end_matches(';') == "true") => {
-                report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Edge Rate Limiting is available but the authenticated front does not report it deployed.", "Redeploy flp-front with Edge Rate Limiting enabled: make -C app deploy.");
+                report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Edge Rate Limiting is available but the authenticated front does not report it deployed.", "Redeploy fla-front with Edge Rate Limiting enabled: make -C app deploy.");
             }
-            Some(_) => report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Edge Rate Limiting is unavailable; sign-in limits use KV in Compute.", "KV fallback remains required. Enable Edge Rate Limiting on the account before redeploying flp-front."),
-            None => report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Could not verify Edge Rate Limiting availability; KV fallback remains required.", "Check fastly_token access and flp-front's active generated VCL."),
+            Some(_) => report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Edge Rate Limiting is unavailable; sign-in limits use KV in Compute.", "KV fallback remains required. Enable Edge Rate Limiting on the account before redeploying fla-front."),
+            None => report.add("edge_rate_limiting", "Edge Rate Limiting", Warn, "Could not verify Edge Rate Limiting availability; KV fallback remains required.", "Check fastly_token access and fla-front's active generated VCL."),
         }
     }
 
     for (id, name, dictionary_id) in [
         (
             "dictionary_buckets",
-            "flp_fos_buckets",
+            "fla_fos_buckets",
             &env.buckets_dictionary_id,
         ),
         (
             "dictionary_credentials",
-            "flp_fos_credentials",
+            "fla_fos_credentials",
             &env.credentials_dictionary_id,
         ),
     ] {
@@ -252,7 +252,7 @@ pub fn run_checks(
         match count {
             Some(count) if count < 1000 => report.add(id, name, Pass, &format!("{count} items against the documented default 1,000-item limit; one logged service uses 1 bucket item and 2 credential items across both dictionaries. Raised account limits are not reported by the API."), ""),
             Some(count) => report.add(id, name, Warn, &format!("{count} items meets or exceeds the documented default 1,000-item limit. A raised account limit cannot be verified through this API."), "Remove unused dictionary items or confirm a raised limit with Fastly; provisioning reports any actual write rejection."),
-            None => report.add(id, name, Fail, "Dictionary item count could not be verified.", "Check the dictionary ID, flp-front's active version and fastly_token access."),
+            None => report.add(id, name, Fail, "Dictionary item count could not be verified.", "Check the dictionary ID, fla-front's active version and fastly_token access."),
         }
     }
 
@@ -268,7 +268,7 @@ pub fn run_checks(
         if env.front_verified {
             ""
         } else {
-            "Access the app through flp-front and configure matching front_key values."
+            "Access the app through fla-front and configure matching front_key values."
         },
     );
     let valid_host = env.compute_host.ends_with(".edgecompute.app")
@@ -296,10 +296,10 @@ pub fn run_checks(
     );
 
     for (id, name, service_id) in [
-        ("flp_stores", "flp store links", &env.flp_service_id),
+        ("fla_stores", "fla store links", &env.fla_service_id),
         (
             "worker_stores",
-            "flp-worker store links",
+            "fla-worker store links",
             &env.worker_service_id,
         ),
     ] {
@@ -310,9 +310,9 @@ pub fn run_checks(
             )
         });
         let required = [
-            ("flp_config", &env.config_store_id),
-            ("flp_secrets", &env.secret_store_id),
-            ("flp_state", &env.kv_store_id),
+            ("fla_config", &env.config_store_id),
+            ("fla_secrets", &env.secret_store_id),
+            ("fla_state", &env.kv_store_id),
         ];
         let missing: Vec<_> = required
             .iter()
@@ -389,7 +389,7 @@ pub fn run_checks(
             report.json(
                 api,
                 &format!(
-                    "/service/{}/version/{version}/healthcheck/flp_clock",
+                    "/service/{}/version/{version}/healthcheck/fla_clock",
                     env.front_service_id
                 ),
             )
@@ -416,7 +416,7 @@ pub fn run_checks(
         (true, false) => (Warn, "Schedule unavailable (off-shield): a scheduled job ran recently, but this check cannot see individual ticks."),
         (false, _) => (Fail, "No recent tick or scheduled run was recorded."),
     };
-    report.add("clock", "Ingestion clock", status, detail, if status == Pass { "" } else { "Verify flp-front's health checks, the IAD shield and clock_interval_s; inspect /_tick delivery." });
+    report.add("clock", "Ingestion clock", status, detail, if status == Pass { "" } else { "Verify fla-front's health checks, the IAD shield and clock_interval_s; inspect /_tick delivery." });
     report
 }
 
@@ -462,7 +462,7 @@ mod tests {
             front_rl: false,
             front_verified: true,
             front_service_id: "front".into(),
-            flp_service_id: "app".into(),
+            fla_service_id: "app".into(),
             worker_service_id: "worker".into(),
             config_store_id: "config".into(),
             secret_store_id: "secret".into(),
@@ -503,9 +503,9 @@ mod tests {
             api.0.insert(
                 format!("/service/{id}/version/4/resource"),
                 Ok((200, json!([
-                    {"name":"flp_config","resource_id":"config","resource_type":"config_store"},
-                    {"name":"flp_secrets","resource_id":"secret","resource_type":"secret_store"},
-                    {"name":"flp_state","resource_id":"state","resource_type":"kv_store"}
+                    {"name":"fla_config","resource_id":"config","resource_type":"config_store"},
+                    {"name":"fla_secrets","resource_id":"secret","resource_type":"secret_store"},
+                    {"name":"fla_state","resource_id":"state","resource_type":"kv_store"}
                 ]))),
             );
         }
@@ -527,7 +527,7 @@ mod tests {
         let report = run_checks(&mut api, &mut Probe(403), &environment());
         assert!(!api.2.iter().any(|path| path == "/tokens/self"));
         assert!(!report.checks.iter().any(|check| check.id == "admin_token"));
-        assert_eq!(status(&report, "flp_stores"), CheckStatus::Pass);
+        assert_eq!(status(&report, "fla_stores"), CheckStatus::Pass);
         assert_eq!(status(&report, "object_storage"), CheckStatus::Pass);
     }
 
@@ -561,9 +561,9 @@ mod tests {
             Ok((
                 200,
                 json!([
-                    {"name":"flp_config","resource_id":"wrong","resource_type":"config_store"},
-                    {"name":"flp_secrets","resource_id":"secret","resource_type":"secret_store"},
-                    {"name":"flp_state","resource_id":"state","resource_type":"kv_store"}
+                    {"name":"fla_config","resource_id":"wrong","resource_type":"config_store"},
+                    {"name":"fla_secrets","resource_id":"secret","resource_type":"secret_store"},
+                    {"name":"fla_state","resource_id":"state","resource_type":"kv_store"}
                 ]),
             )),
         );
@@ -589,8 +589,8 @@ mod tests {
         let mut env = environment();
         let mut api = api();
         api.0.insert(
-            "/service/front/version/4/healthcheck/flp_clock".into(),
-            Ok((200, json!({"name": "flp_clock", "check_interval": 15000}))),
+            "/service/front/version/4/healthcheck/fla_clock".into(),
+            Ok((200, json!({"name": "fla_clock", "check_interval": 15000}))),
         );
         for (age, expected) in [(29, CheckStatus::Pass), (30, CheckStatus::Fail)] {
             env.last_tick = Some(env.now - age);
@@ -663,7 +663,7 @@ mod tests {
         let report = run_checks(&mut api, &mut Probe(403), &env);
         for id in [
             "edge_rate_limiting",
-            "flp_stores",
+            "fla_stores",
             "worker_stores",
             "object_storage",
             "fos_region_0",
@@ -698,7 +698,7 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .replace("TEST_SERVICE", "front")
-                .replace("flp-contract-nonexistent-service", "missing");
+                .replace("fla-contract-nonexistent-service", "missing");
             api.0.insert(
                 path,
                 Ok((
@@ -709,7 +709,7 @@ mod tests {
         }
         let mut env = environment();
         env.now = 1_793_145_600;
-        env.flp_service_id = "missing".into();
+        env.fla_service_id = "missing".into();
         let report = run_checks(&mut api, &mut Probe(403), &env);
         assert_eq!(status(&report, "object_storage"), CheckStatus::Pass);
         assert_eq!(status(&report, "edge_rate_limiting"), CheckStatus::Warn);
@@ -718,7 +718,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("make -C app deploy"));
-        assert_eq!(status(&report, "flp_stores"), CheckStatus::Fail);
+        assert_eq!(status(&report, "fla_stores"), CheckStatus::Fail);
         let output = serde_json::to_string(&report).unwrap();
         assert!(!output.contains("REDACTED_ID"));
         assert!(!output.contains("Record not found"));
@@ -794,7 +794,7 @@ mod tests {
         let env = environment();
         let draft_report = run_checks(&mut api, &mut Probe(403), &env);
         for id in [
-            "flp_stores",
+            "fla_stores",
             "worker_stores",
             "dictionary_buckets",
             "dictionary_credentials",
@@ -810,7 +810,7 @@ mod tests {
         }
         let report = run_checks(&mut api, &mut Probe(403), &env);
         for id in [
-            "flp_stores",
+            "fla_stores",
             "worker_stores",
             "dictionary_buckets",
             "dictionary_credentials",
