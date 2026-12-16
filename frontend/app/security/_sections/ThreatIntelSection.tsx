@@ -25,7 +25,6 @@ import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 
 type TopIpHeader = components['schemas']['TopIpHeaderRow']
 type ThreatIntelItem = components['schemas']['ThreatIntelItem']
-type ThreatIntelRow = ThreatIntelItem & { proxyFieldActive: boolean }
 type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
 
 const TOP_IP_COLUMN_IDS = ['ip', 'max_header']
@@ -42,8 +41,6 @@ export function ThreatIntelPanel({
   filterPayload?: SecurityFilters
 }) {
   const [isHelpOpen, setIsHelpOpen] = React.useState(false)
-  const { ready: activeFieldsReady, isFieldActive } = useActiveLogFields()
-  const proxyFieldActive = activeFieldsReady && areCatalogRequirementsMet('security_proxy_breakdown', isFieldActive)
   const hasFilters = hasFilterValues(filterPayload)
 
   const { data: response, isLoading, error } = useServiceQuery<{ data?: ThreatIntelItem[] } | undefined>(
@@ -66,16 +63,11 @@ export function ThreatIntelPanel({
     },
     { enabled: !!serviceId },
   )
-  const data = response?.data
-  const tableData = React.useMemo<ThreatIntelRow[]>(
-    () => data?.map((row) => ({ ...row, proxyFieldActive })) ?? [],
-    [data, proxyFieldActive],
-  )
   const rollup = readRollupMeta(response)
   const requestsMark = boundMark(rollup, 'threat_intel.requests')
   const countryMark = approxMark(rollup, 'threat_intel.top_country')
 
-  const columns = React.useMemo<ColumnDef<ThreatIntelRow>[]>(
+  const columns = React.useMemo<ColumnDef<ThreatIntelItem>[]>(
     () => [
       {
         accessorKey: 'tls_fingerprint',
@@ -133,7 +125,9 @@ export function ThreatIntelPanel({
         accessorKey: 'bot_percentage',
         header: 'Bot Percentage',
         cell: ({ row }) =>
-          row.original.bot_percentage > 0 ? (
+          row.original.bot_percentage == null ? (
+            <span className="text-xs text-muted-foreground font-medium">Unavailable</span>
+          ) : row.original.bot_percentage > 0 ? (
             <div className="flex items-center gap-1.5">
               <Cpu className="h-3.5 w-3.5 text-orange-500" />
               <span className="font-mono font-bold text-xs text-orange-500">
@@ -155,14 +149,14 @@ export function ThreatIntelPanel({
             >
               VPN / Proxy / Tor
             </Badge>
-          ) : !row.original.proxyFieldActive ? (
+          ) : row.original.is_anonymized_proxy == null ? (
             <span className="text-xs text-muted-foreground font-medium">Unknown</span>
           ) : (
             <Badge
               variant="secondary"
               className="font-semibold text-[10px] uppercase tracking-wider px-2 py-0.5 bg-emerald-500/10 text-emerald-500 border-emerald-500/20 hover:bg-emerald-500/15 border shadow-none"
             >
-              Residential
+              No proxy detected
             </Badge>
           ),
       },
@@ -218,7 +212,7 @@ export function ThreatIntelPanel({
       <Card className="col-span-12 border-muted/40 shadow-sm bg-card p-0">
         <DataTable
           columns={columns}
-          data={tableData}
+          data={response?.data ?? []}
           isLoading={isLoading}
           searchKey="tls_fingerprint"
           initialSorting={[{ id: 'requests', desc: true }]}
@@ -292,11 +286,10 @@ export function ThreatIntelPanel({
                   variant="secondary"
                   className="font-semibold text-[9px] uppercase tracking-wider px-1.5 py-0.5 bg-emerald-500/10 text-emerald-500 border-emerald-500/20 shrink-0 select-none shadow-none mt-0.5"
                 >
-                  Residential
+                  No proxy detected
                 </Badge>
                 <div>
-                  <strong className="text-foreground font-medium block text-xs">Residential Broadband & Mobile</strong>
-                  Indicates standard consumer broadband, home Wi-Fi, or cellular networks.
+                  No proxy was identified. This does not establish that the network is residential.
                 </div>
               </li>
             </ul>

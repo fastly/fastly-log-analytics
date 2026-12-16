@@ -70,8 +70,10 @@ _INSIGHT_FIELDS_V1 = (
     "tls_ciphers_sha",
     "transport",
     "waf_sig",
+    None,  # Bit 21: Threat Intel needs a non-null proxy type, not just the key.
 )
-_INSIGHT_BITS = {name: 1 << index for index, name in enumerate(_INSIGHT_FIELDS_V1)}
+_INSIGHT_BITS = {name: 1 << index for index, name in enumerate(_INSIGHT_FIELDS_V1) if name is not None}
+PROXY_TYPE_OBSERVED = 1 << 21
 ALL_CAPTURED = (1 << len(_FIELDS_V1)) - 1
 _WIRE_COUNTERS = json.JSONDecoder(parse_float=str, parse_int=str)
 _COUNTER = re.compile(r" *0*([0-9]{1,19})(?:\.0+)? *")
@@ -82,7 +84,8 @@ def capture_mask(*fields: str) -> int:
 
 
 def insight_capture_mask(keys: Iterable[str]) -> int:
-    return sum(_INSIGHT_BITS[name] for name in _INSIGHT_BITS.keys() & keys)
+    present = _INSIGHT_BITS.keys() & keys
+    return sum(_INSIGHT_BITS[name] for name in present) | (PROXY_TYPE_OBSERVED if "p_type" in present else 0)
 
 
 def captured_fields(mask: int, insight_mask: int) -> set[str]:
@@ -134,6 +137,8 @@ def capture_masks(row: Mapping[str, Any], *, verify_retrans: bool = False) -> tu
         return 0, 0
     mask = sum(bit for name, bit in _PRESENCE_BITS.items() if name in row or name in nested)
     insight_mask = sum(bit for name, bit in _INSIGHT_BITS.items() if name in row or name in nested)
+    if isinstance(row.get("p_type", nested.get("p_type")), str):
+        insight_mask |= PROXY_TYPE_OBSERVED
     if insight_mask:
         mask |= _BITS["map_verified"]
     # A null WAF list is unknown, unlike a captured empty list. Legacy maps collapsed both to ''.

@@ -466,6 +466,11 @@ def _per_ip_outlier(column: str, window_floor: int, extra_having: str, order: st
 
 _CITY_LABEL = "concat(city, ', ', region, ', ', country) AS label, city, region, country"
 
+# Each gap's last occurrence has its full frequency. Negating the gap breaks ties in favour of shorter intervals.
+_BEACON_MODE = (
+    "arrayReduce('argMax', gaps_arr, arrayMap((gap, n) -> tuple(n, -gap), gaps_arr, arrayEnumerateUniq(gaps_arr)))"
+)
+
 
 def _beaconing(entity: str, diversity: str) -> str:
     """Regular-cadence (beaconing) detection per ``entity``: gap statistics over distinct active seconds."""
@@ -475,8 +480,7 @@ def _beaconing(entity: str, diversity: str) -> str:
     agg AS (SELECT {entity}, diversity, n_events, span_s,
             length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap,
             arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap,
-            arrayDistinct(gaps_arr) AS u_gaps,
-            arrayReduce('argMax', u_gaps, arrayMap(x -> tuple(countEqual(gaps_arr, x), -x), u_gaps)) AS mode_gap,
+            {_BEACON_MODE} AS mode_gap,
             arrayAvg(x -> if(abs(x - mode_gap) <= 1, 1.0, 0.0), gaps_arr) AS modal_frac
         FROM meta)
     SELECT a.{entity}, a.n_gaps, a.n_events, round(a.mean_gap, 2) AS avg_interval, round(a.sd_gap, 2) AS stddev_interval,

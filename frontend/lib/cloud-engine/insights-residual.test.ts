@@ -44,6 +44,26 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("uses only the captured ASN health measurements, not custom network aliases", async () => {
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1000), new Date(2000)] },
+        { name: "asn", type: "INT64", data: [64500, 64500].map(BigInt) },
+        { name: "ploss", type: "DOUBLE", data: [0.1, null] },
+        { name: "rtt_var", type: "INT64", data: [BigInt(50000), null] },
+        { name: "retrans", type: "INT64", data: [BigInt(0), null] },
+        { name: "client_ploss", type: "DOUBLE", data: [0.9, 0.5] },
+        { name: "client_tcpi_rttvar", type: "DOUBLE", data: [10, null] },
+        { name: "tcpi_rtt_var", type: "DOUBLE", data: [null, 30] },
+        { name: "client_tcpi_delta_retrans", type: "DOUBLE", data: [20, 99] },
+      ],
+    });
+    const result = await residualOf([raw]);
+    expect(result.groups?.get("ins_asn")?.get("health")?.get("64500")).toMatchObject({
+      requests: 2, plossSum: 0.1, plossCount: 1, rttvarSum: 50000, rttvarCount: 1, retransSum: 0, retrans: 1,
+    });
+  });
+
   it("keeps covered string method counters eligible and rejects numeric impostors", async () => {
     const marker = fixtureSourceMarker(["method"], { completeProbability: true });
     const raw = (numeric: boolean) => parquetWriteBuffer({

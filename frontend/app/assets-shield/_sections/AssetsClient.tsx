@@ -17,6 +17,8 @@ import {
   type AssetsSection,
 } from '@/lib/cloud-engine/rollup-sections'
 import { cn, type RangeWire, type RangeWireArgs } from '@/lib/utils'
+import { DEFAULT_RANGE_TOKEN } from '@/lib/urlFilter'
+import { useFilterStore } from '@/stores/filterStore'
 import type { components, FiltersPayload } from '@/types/api'
 import {
   AssetsHotspotsSection,
@@ -142,17 +144,26 @@ export function AssetsReportContent({
   const data = rollupFirst ? { ...bundle.data, ...rollupQuery.data } as AssetsAggregates : bundle.data
   const rollup = rollupFirst ? readRollupMeta(rollupQuery.data) : undefined
 
+  const edgeOnly = useFilterStore(s => s.edgeOnly)
+  const drillFilters = React.useMemo(() => {
+    if (!edgeOnly) return filterPayload
+    const filters = { ...filterPayload }
+    delete filters.edge
+    return filters
+  }, [filterPayload, edgeOnly])
   const getTimeQueryString = React.useCallback(() => {
-    if (relativeRange) {
-      return `&range=${encodeURIComponent(relativeRange)}`
+    const edge = edgeOnly ? '&edge=true' : ''
+    const token = relativeRange ?? (isAutoRange ? DEFAULT_RANGE_TOKEN : null)
+    if (token) {
+      return `${edge}&range=${encodeURIComponent(token)}`
     }
     if (startTime && endTime) {
-      return `&start_time=${encodeURIComponent(startTime)}&end_time=${encodeURIComponent(endTime)}`
+      return `${edge}&start_time=${encodeURIComponent(startTime)}&end_time=${encodeURIComponent(endTime)}`
     }
-    return ''
-  }, [relativeRange, startTime, endTime])
+    return edge
+  }, [relativeRange, isAutoRange, startTime, endTime, edgeOnly])
 
-  const getFilterQueryString = React.useCallback((assetType: string) => buildAssetFilterQueryString(assetType), [])
+  const getFilterQueryString = React.useCallback((assetType: string) => buildAssetFilterQueryString(assetType, drillFilters), [drillFilters])
 
   const [activeHelp, setActiveHelp] = React.useState<AssetHelpContent | null>(null)
 
@@ -177,7 +188,7 @@ export function AssetsReportContent({
   const compPerf = data?.compression_performance || []
   const largeUncompressed = data?.large_uncompressed_assets || []
   const lowTtl = data?.low_ttl_assets || []
-  const urlFilterHrefPrefix = `/dashboard?service=${activeServiceId}${getTimeQueryString()}&filter_url=`
+  const urlFilterHrefPrefix = `/dashboard?service=${activeServiceId}${getTimeQueryString()}`
 
   return (
     <div className={cn('space-y-8 transition-opacity duration-150', !embedded && 'py-6', isFetching && !isLoading && 'opacity-60 pointer-events-none')}>
@@ -216,6 +227,7 @@ export function AssetsReportContent({
           isLoading={hotspotsEnabled ? !bundle.data : false}
           isDeferred={!hotspotsEnabled && !bundle.data}
           urlFilterHrefPrefix={urlFilterHrefPrefix}
+          filters={drillFilters}
           onSelectHelp={setActiveHelp}
         />
       </div>

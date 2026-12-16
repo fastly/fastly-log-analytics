@@ -383,24 +383,56 @@ describe("security cloud-engine module (F20)", () => {
     }
   });
 
-  it("does not turn a missing WAF chunk into a proven zero", async () => {
+  it("requires complete observations for fingerprint rates and negative proxy verdicts", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ja3, is_bot, p_type)
+        VALUES
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'unknown', NULL, NULL),
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'negative', FALSE, ''),
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'mixed', FALSE, ''),
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'mixed', NULL, NULL),
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'detected', TRUE, 'vpn'),
+          ('signals', 1700000000000, epoch_ms(1700000000000), 'detected', FALSE, NULL)
+      `);
+      const req = { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z" };
+      const raw = await executeSecurityThreatIntel(req);
+      const chunked = await executeSecurityThreatIntelChunked(req, async (onChunk) => onChunk(engine.readContext()));
+      for (const { data } of [raw, chunked]) {
+        expect(Object.fromEntries(data.map((r) => [r.tls_fingerprint, [r.bot_percentage, r.is_anonymized_proxy]])))
+          .toEqual({ unknown: [null, null], negative: [0, false], mixed: [null, null], detected: [50, true] });
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("does not turn a missing fingerprint chunk into a proven zero", async () => {
     const empty = new DuckDBAnalyticalEngine();
     const missing = new DuckDBAnalyticalEngine();
     try {
       await empty.executeSql(`
-        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ja3, waf_logged_rules, waf_blocked_rules)
-        VALUES ('empty', 1700000000000, epoch_ms(1700000000000), 'mixed', '', '')
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ja3, waf_logged_rules, waf_blocked_rules, is_bot, p_type)
+        VALUES ('empty', 1700000000000, epoch_ms(1700000000000), 'mixed', '', '', FALSE, ''),
+               ('empty', 1700000000000, epoch_ms(1700000000000), 'positive', '', '', TRUE, 'vpn')
       `);
       await missing.executeSql(`
         INSERT INTO requests (scoped_key, ts_ms, "timestamp", ja3)
-        VALUES ('missing', 1700000001000, epoch_ms(1700000001000), 'mixed')
+        VALUES ('missing', 1700000001000, epoch_ms(1700000001000), 'mixed'),
+               ('missing', 1700000001000, epoch_ms(1700000001000), 'positive')
       `);
       const req = { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z" };
       for (const chunks of [[empty, missing], [missing, empty]]) {
         const { data } = await executeSecurityThreatIntelChunked(req, async (onChunk) => {
           for (const chunk of chunks) await onChunk(chunk.readContext());
         });
-        expect(data).toMatchObject([{ requests: 2, matched_waf_rules_count: null }]);
+        expect(data.find((r) => r.tls_fingerprint === "mixed")).toMatchObject({
+          requests: 2, matched_waf_rules_count: null, bot_percentage: null, is_anonymized_proxy: null,
+        });
+        expect(data.find((r) => r.tls_fingerprint === "positive")).toMatchObject({
+          requests: 2, bot_percentage: null, is_anonymized_proxy: true,
+        });
       }
     } finally {
       await empty.reset();

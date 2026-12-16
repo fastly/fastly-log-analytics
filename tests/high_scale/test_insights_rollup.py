@@ -24,6 +24,8 @@ from backend.high_scale._common import (
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
 )
+from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+from backend.high_scale.capture import capture_masks
 from backend.high_scale.insights import rollup_backfill
 from backend.high_scale.insights.rollup import (
     ROLLUP_BASE_TABLE,
@@ -579,7 +581,7 @@ def _request(rng: random.Random, when: datetime, batch: str, service: str = SERV
         ),
         "elapsed": str(rng.randint(1000, 90000)),
     }
-    return {
+    row: dict[str, Any] = {
         "service_id": service,
         "event_id": str(uuid.UUID(int=rng.getrandbits(128))),
         "event_timestamp": when.isoformat(),
@@ -596,6 +598,10 @@ def _request(rng: random.Random, when: datetime, batch: str, service: str = SERV
         "custom_fields": fields,
         "cmcd": {},
     }
+    masks = capture_masks(row)
+    row["capture_v1"] = masks[0]
+    row["custom_fields"] = _extract_custom_fields({"custom_fields": fields}, masks=masks)
+    return row
 
 
 def _batches() -> dict[str, list[dict[str, Any]]]:

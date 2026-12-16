@@ -1346,7 +1346,7 @@ test.each(['attached', 'managed'])('LogSettingsModal preserves scoring fields an
     if (url.includes('/api/log-fields/catalog')) {
       return getOk({
         groups: [{ id: 'core', label: 'Core', fields: ['ip'] }],
-        fields: [{ id: 'ip', label: 'IP Address', group: 'core', is_custom: false }],
+        fields: [{ id: 'ip', label: 'IP Address', group: 'core', is_custom: false, typical_bytes: 24 }],
         presets: {},
       })
     }
@@ -1373,6 +1373,7 @@ test.each(['attached', 'managed'])('LogSettingsModal preserves scoring fields an
   )
 
   await waitFor(() => expect(screen.getByText('Session Scoring Fields')).toBeInTheDocument())
+  expect(screen.getByText(/Est\. ~28 B \/ line/)).toBeInTheDocument()
   const heading = screen.getByText('Session Scoring Fields')
   const toggle = heading.closest('div')!.querySelector('[role="checkbox"]')
   await user.click(heading)
@@ -1380,6 +1381,7 @@ test.each(['attached', 'managed'])('LogSettingsModal preserves scoring fields an
   if (capture === 'attached') {
     await user.click(field)
     expect(toggle).not.toBeChecked()
+    expect(screen.getByText(/Est\. ~24 B \/ line/)).toBeInTheDocument()
   } else {
     expect(toggle).toHaveAttribute('aria-disabled', 'true')
     expect(field).toHaveAttribute('aria-disabled', 'true')
@@ -1388,6 +1390,7 @@ test.each(['attached', 'managed'])('LogSettingsModal preserves scoring fields an
   await waitFor(() => expect(screen.getAllByText('Define Custom Log Fields').length).toBeGreaterThan(0))
   await user.click(screen.getAllByRole('button', { name: /Next Step/i })[0])
   await waitFor(() => expect(screen.getAllByText('Review Log Configuration Changes').length).toBeGreaterThan(0))
+  expect(screen.getByText(capture === 'attached' ? /~24 B \/ line/ : /~28 B \/ line/)).toBeInTheDocument()
   await user.click(screen.getAllByRole('button', { name: /Deploy to Fastly/i })[0])
 
   await waitFor(() => expect(sseState.start).toHaveBeenCalledTimes(1))

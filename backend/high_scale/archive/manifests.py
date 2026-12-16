@@ -607,6 +607,31 @@ def event_digest(events: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> s
     return f"sha256:{digest.hexdigest()}"
 
 
+def _restore_sparse_maps(rows: tuple[dict[str, Any], ...]) -> bool:
+    # Arrow widens nested structs after the checkpoint digest is sealed. A wire
+    # null is different from an absent member, especially for capture evidence.
+    changed = False
+    for row in rows:
+        wire = None
+        for field in ("cmcd", "custom_fields"):
+            values = row.get(field)
+            if not isinstance(values, dict) or None not in values.values():
+                continue
+            if wire is None:
+                raw = row.get("raw_json")
+                wire = json_compat.loads(raw) if isinstance(raw, str) else {}
+            original = wire.get(field) if isinstance(wire, dict) else None
+            restored = {
+                key: value
+                for key, value in values.items()
+                if value is not None or (isinstance(original, dict) and key in original)
+            }
+            if len(restored) != len(values):
+                row[field] = restored
+                changed = True
+    return changed
+
+
 def write_batch_archive_checkpoint(
     root: str | Path,
     *,

@@ -67,6 +67,7 @@ from backend.repositories.utils.response_shaping import (
 )
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.date_utils import parse_iso_utc
 
 from .batches import DetectionBatch, plan_execution
 from .rollup import ROLLUP_DETECTIONS, baseline_hours_span, coverage_sql, covered_span, hour_totals, rollup_base_sql
@@ -312,10 +313,17 @@ def _evaluate(
         in_range_expr = in_range
 
     insight_mask = "toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))"
+    # The range scan cannot prove the start of a sparse baseline unless a request lands exactly on its boundary.
+    prior_scope = f"{scope} AND event_timestamp < {{baseline_start:DateTime64(3)}}"
+    history_floor = parse_iso_utc(clamp_start)
+    if history_floor:
+        params["history_floor"] = history_floor
+        prior_scope += " AND event_timestamp >= {history_floor:DateTime64(3)}"
+    prior = f"EXISTS (SELECT 1 FROM request_facts PREWHERE {prior_scope} LIMIT 1) AS has_prior, "
     if use_rollup:
         # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
         history_sql = (
-            "/* insight:history */ SELECT min(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
+            f"/* insight:history */ SELECT {prior}minOrNull(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
             "min(h_min_prob) AS min_sample_prob, "
             "groupBitAnd(h_captured) AS captured, groupArray(h_captured) AS hour_captured, "
             "groupBitAndIf(h_win_captured, h_win_total > 0) AS window_captured, "
@@ -351,7 +359,7 @@ def _evaluate(
         )
     else:
         history_sql = (
-            "/* insight:history */ SELECT min(event_timestamp) AS earliest, "
+            f"/* insight:history */ SELECT {prior}minOrNull(event_timestamp) AS earliest, "
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
             f"min({sample_prob}) AS min_sample_prob, "
             "groupBitAnd(capture_v1) AS captured, "
@@ -482,6 +490,7 @@ def _evaluate(
         return [
             {
                 "earliest": earliest_val,
+                "has_prior": row.get("has_prior"),
                 "window_total": window_total_val,
                 "min_sample_prob": min_prob_val,
                 "window_invalid_status": window_invalid,
@@ -529,6 +538,7 @@ def _evaluate(
         use_rollup,
         filter_clause,
         tuple(sorted((k, str(v)) for k, v in filter_params.items())),
+        history_floor,
         baseline_start,
         window_start,
         now,
@@ -558,7 +568,11 @@ def _evaluate(
             if min_sample_prob < 1.0
             else {}
         )
-        history_hours = compute_available_history_hours(now, earliest)
+        first = _parse_dt(earliest)
+        history_hours = 0.0
+        if first and first < window_start:
+            start = baseline_start if int(history[0].get("has_prior") or 0) else max(first, baseline_start)
+            history_hours = compute_available_history_hours(window_start, start)
         if use_rollup and coverage_start < coverage_end and history_hours >= baseline_hours and history[0].get("hours"):
             cov_start_ts = int(coverage_start.timestamp())
             cov_end_ts = int(coverage_end.timestamp())
@@ -596,7 +610,7 @@ def _evaluate(
     window_captured = captured | captured_fields(
         int(proof.get("window_captured") or 0), int(proof.get("window_mask") or 0)
     )
-    if not (first := _parse_dt(earliest)) or first >= window_start:
+    if not first or first >= window_start:
         captured = set()
     enabled_set = set(enabled_fields)
 
@@ -1063,6 +1077,19 @@ def _evaluate(
                 group_sampling = unit_sampling
         return out, group_sampling
 
+    def _insufficient_history(definition: InsightDefinition) -> dict[str, Any]:
+        card = build_insufficient_baseline_card(
+            definition.id,
+            definition.title,
+            definition.description,
+            str(definition.category),
+            baseline_hours,
+            history_hours,
+        )
+        if history_hours == 0:
+            card["not_evaluated"] = {"reason": "source_coverage"}
+        return card
+
     candidates: list[tuple[InsightDefinition, Detection]] = []
     for definition in registry.get_all():
         detection = _detection_for(definition.id, _recipe_inputs(definition.id))
@@ -1070,14 +1097,7 @@ def _evaluate(
             candidates.append((definition, detection))
     if on_meta is not None:
         pending_cards = [
-            build_insufficient_baseline_card(
-                definition.id,
-                definition.title,
-                definition.description,
-                str(definition.category),
-                baseline_hours,
-                history_hours,
-            )
+            _insufficient_history(definition)
             if not detection.window_only and history_hours < baseline_hours
             else build_insight_card(
                 insight_id=definition.id,
@@ -1125,14 +1145,7 @@ def _evaluate(
 
     for definition, detection in candidates:
         if not detection.window_only and history_hours < baseline_hours:
-            cards_by_id[definition.id] = build_insufficient_baseline_card(
-                definition.id,
-                definition.title,
-                definition.description,
-                str(definition.category),
-                baseline_hours,
-                history_hours,
-            )
+            cards_by_id[definition.id] = _insufficient_history(definition)
         elif not _sources_complete(definition, detection):
             period = "window" if detection.window_only else "window and baseline"
             cards_by_id[definition.id] = build_insight_card(

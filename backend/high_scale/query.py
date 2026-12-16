@@ -7651,10 +7651,10 @@ def canonicalize_request_star_rows(
             cf_sql_type = str(cf.get("sql_type") or "").upper()
             cf_val_type = str(cf.get("value_type") or "").lower()
             if cf_val is not None:
-                if cf_sql_type in {"BIGINT", "INTEGER"}:
-                    try:
-                        cf_val = int(cf_val)
-                    except (TypeError, ValueError):
+                if cf_sql_type in integer_types:
+                    match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,18}))(?:\.0+)?", str(cf_val).strip())
+                    cf_val = int(match[1]) if match else None
+                    if cf_val is not None and not -(2**63) <= cf_val < 2**63:
                         cf_val = None
                 elif cf_sql_type in {"DOUBLE", "FLOAT"} or cf_val_type == "numeric":
                     try:
@@ -7662,11 +7662,8 @@ def canonicalize_request_star_rows(
                     except (TypeError, ValueError):
                         cf_val = None
                 elif cf_sql_type == "BOOLEAN" or cf_val_type == "boolean":
-                    if isinstance(cf_val, str):
-                        low = cf_val.strip().lower()
-                        cf_val = True if low in {"true", "1"} else False if low in {"false", "0"} else cf_val
-                    elif isinstance(cf_val, (int, bool)):
-                        cf_val = bool(cf_val)
+                    low = str(cf_val).strip().lower()
+                    cf_val = True if low in {"true", "1"} else False if low in {"false", "0"} else None
             projected[cf_name] = cf_val
         canonical.append(projected)
     return canonical

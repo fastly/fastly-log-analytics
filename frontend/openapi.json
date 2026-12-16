@@ -79284,11 +79284,25 @@
             "title": "Matched Waf Rules Count"
           },
           "bot_percentage": {
-            "type": "number",
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Bot Percentage"
           },
           "is_anonymized_proxy": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Is Anonymized Proxy"
           }
         },

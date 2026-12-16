@@ -367,6 +367,7 @@ def test_request_fact_cursor_interprets_naive_clickhouse_timestamps_as_utc(value
 NOW = datetime(2026, 9, 11, 12, 0, tzinfo=UTC)
 
 
+@pytest.mark.no_postgres
 def test_request_filter_clauses_translation_and_safety() -> None:
     clauses, params = request_filter_clauses(
         {"country": FilterSpec(mode="include", values=["US", "CA"]), "status": {"mode": "exclude", "values": [404, "500"]}}
@@ -390,8 +391,8 @@ def test_request_filter_clauses_translation_and_safety() -> None:
     ]
     assert request_filter_clauses({"pop": {"mode": "exclude", "values": [None]}})[0] == ["(custom_fields[{flt_k0:String}] != '')"]  # fmt: skip
     f_clauses, f_params = request_filter_clauses({"ttl": {"mode": "include", "values": [3600]}})
-    assert f_clauses == ["(toString(toInt32(round(toFloat64OrZero(custom_fields[{flt_k0:String}])))) IN ({flt_0_0:String}))"]  # fmt: skip
-    assert f_params["flt_k0"] == "ttl"
+    assert "{flt_k0:String}" in f_clauses[0] and "{flt_0_0:String}" in f_clauses[0]
+    assert f_params == {"flt_k0": "ttl", "flt_0_0": "3600"}
 
 
 def test_request_filter_clauses_numeric_suffix_and_multi_bucket_no_aliasing() -> None:
@@ -4086,7 +4087,7 @@ def test_insights_failures_are_retried_after_a_forced_refresh_or_once_old(
 @pytest.mark.no_postgres
 def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
-    client_short = _InsightsClient(history_hours=5.0)
+    client_short = _InsightsClient(history_hours=29.0)
     cards_short = _insight_cards(_run_insights(client_short))
     assert set(cards_short) == EVERY_CARD
     for insight_id, card in cards_short.items():

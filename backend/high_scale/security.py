@@ -37,7 +37,7 @@ from backend.high_scale.breakdowns import (
     shape_coalesced_breakdown_rows,
     shape_standalone_breakdown_rows,
 )
-from backend.high_scale.capture import WAF_RULE_FIELDS, covers
+from backend.high_scale.capture import PROXY_TYPE_OBSERVED, WAF_RULE_FIELDS, covers
 from backend.models.analytics import SecurityAggregatesResponse, SecurityTopBotsResponse
 from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT, classify_ua_counts, summarize_wellknown_bot_rows
 from backend.repositories.utils.response_cache import (
@@ -88,6 +88,7 @@ _POP_DEFAULT = (38.0, -97.0)
 _IS_IPV6 = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes')"
 _IPV6_OBSERVED = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
 _IS_BOT = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes')"
+_BOT_OBSERVED = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
 
 
 def _pop_coord(index: int, default: float) -> str:
@@ -1739,7 +1740,9 @@ def get_security_threat_intel(
             "groupBitAnd(capture_v1) AS captured, "
             "countIf(custom_fields['waf_logged_rules'] != '' OR custom_fields['waf_blocked_rules'] != '') "
             "AS matched_waf_rules_count, "
-            f"round(countIf({_IS_BOT}) * 100.0 / count(), 2) AS bot_percentage, "
+            f"if(countIf({_BOT_OBSERVED}) = count(), round(countIf({_IS_BOT}) * 100.0 / count(), 2), NULL) "
+            "AS bot_percentage, "
+            "groupBitAnd(toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))) AS insight_mask, "
             "max(custom_fields['p_type'] != '') AS is_anonymized_proxy FROM request_facts "
             "WHERE __WHERE__ AND tls_fingerprint != '' GROUP BY tls_fingerprint ORDER BY requests DESC LIMIT 50",
         )
@@ -1754,7 +1757,13 @@ def get_security_threat_intel(
                     or covers(int(r.get("captured") or 0), *WAF_RULE_FIELDS)
                     else None,
                     r["bot_percentage"],
-                    r["is_anonymized_proxy"],
+                    r["is_anonymized_proxy"]
+                    if int(r["is_anonymized_proxy"] or 0)
+                    or (
+                        covers(int(r.get("captured") or 0), "map_verified")
+                        and int(r.get("insight_mask") or 0) & PROXY_TYPE_OBSERVED
+                    )
+                    else None,
                 )
                 for r in rows
             ]

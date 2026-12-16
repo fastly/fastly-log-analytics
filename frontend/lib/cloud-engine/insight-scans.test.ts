@@ -853,7 +853,7 @@ describe("local Parquet insight scans", () => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;
     const marker = sourceMarker(["timestamp", "url", "status", "oretries", "elapsed", "ip", "ua", "ja3", "sample_prob"]);
-    settings.ids = new Set(["url", "status", "oretries", "elapsed", "ip", "ua", "ja3"]);
+    settings.ids = new Set(["timestamp", "url", "status", "oretries", "elapsed", "ip", "ua", "ja3"]);
     await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, oretries, elapsed, ip, ua, ja3, sample_prob, _fla_source_fields_v1)
       SELECT epoch_ms(${baseline}), ${baseline}, '/ok', 200, 0, 100000, '192.0.2.1', 'agent', 'fp', 0.1, '${marker}'
       UNION ALL SELECT epoch_ms(${current} + range * 1000), ${current} + range * 1000, '/ok', 200, 0,
@@ -973,7 +973,7 @@ describe("local Parquet insight scans", () => {
 
   it("weights sampled detector counts across a near-threshold boundary", async () => {
     await engine.reset();
-    const baseline = endMs - 12.5 * 3_600_000;
+    const baseline = endMs - 13 * 3_600_000;
     const current = endMs - 30 * 60_000;
     const marker = sourceMarker(["timestamp", "country", "sample_prob"]);
     await engine.executeSql(`INSERT INTO requests
@@ -998,7 +998,7 @@ describe("local Parquet insight scans", () => {
   });
 
   it("keeps fractional sampled country counts below the detector threshold", async () => {
-    const baseline = endMs - 12.5 * 3_600_000;
+    const baseline = endMs - 13 * 3_600_000;
     const current = endMs - 30 * 60_000;
     const marker = sourceMarker(["timestamp", "country", "sample_prob"]);
     await engine.executeSql(`INSERT INTO requests
@@ -1015,7 +1015,7 @@ describe("local Parquet insight scans", () => {
   });
 
   it("uses fractional request totals when comparing ASN traffic shares", async () => {
-    const baseline = endMs - 12.5 * 3_600_000;
+    const baseline = endMs - 13 * 3_600_000;
     const current = endMs - 30 * 60_000;
     const marker = sourceMarker(["timestamp", "asn", "sample_prob"]);
     await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, asn, sample_prob, _fla_source_fields_v1)
@@ -1124,6 +1124,19 @@ describe("local Parquet insight scans", () => {
     settings.ids = new Set(["timestamp", "ua", "ip"]);
     const result = await queryCloudInsights({ ...body, detectors: ["stale_browser_version"] }, options);
     expect(result.insights[0].items[0]).toMatchObject({ label: "Chrome 118", current_val: 600 });
+  });
+
+  it("applies the 50 ms jitter floor to microsecond wire values", async () => {
+    const baseline = endMs - 26 * 3_600_000;
+    const current = endMs - 1800_000;
+    await insertCovered(`INSERT INTO requests (timestamp, ts_ms, asn, rtt_var)
+      SELECT epoch_ms(${baseline}), ${baseline}, 64500 + range % 2, 10000 FROM range(100)`);
+    await insertCovered(`INSERT INTO requests (timestamp, ts_ms, asn, rtt_var)
+      SELECT epoch_ms(${current}), ${current}, 64500 + range % 2, 50000 - range % 2 FROM range(20)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["network_asn_health"] }, options);
+    expect(result.insights[0].items).toMatchObject([
+      { current_val: 50, baseline_val: 10, unit: "ms RTT variance", meta: { asn: 64500 } },
+    ]);
   });
 
   it("weights numerator and denominator of sampled network-health averages", async () => {
@@ -1333,6 +1346,8 @@ describe("local Parquet insight scans", () => {
       SELECT 'baseline', epoch_ms(${baselineTs}), ${baselineTs}, '/hot', 'HIT' FROM range(200)`);
     await insertCovered(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, cache)
       SELECT 'current', epoch_ms(${currentTs}), ${currentTs}, '/hot', 'MISS' FROM range(50)`);
+    const recent = await queryCloudInsights({ ...w24Body, detectors: ["cache_collapse"] }, options);
+    expect(recent.insights[0].summary).toContain("23h available. Not evaluated.");
     const result = await queryCloudInsights(w24Body, {
       ...options,
       earliestLogAtMs: endMs - 58 * 3_600_000,

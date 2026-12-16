@@ -56,7 +56,6 @@ import {
   ValueThreatsBlockedHelp,
   VerifiedBotsHelp,
   WafPassedHelp,
-  WafSignalsHelp,
 } from './FastlyValueHelp'
 
 export type ValueData = components['schemas']['ValueSummaryResponse']
@@ -448,9 +447,9 @@ export function SecurityValueTab({ data, rollup }: { data?: SecurityData | null;
         <StatCard
           title="WAF Signals"
           icon={AlertTriangle}
-          value={data.top_waf_signals?.length ?? 0}
-          sub="distinct signal types detected"
-          helpContent={<WafSignalsHelp />}
+          value={data.top_waf_signals?.length ?? '—'}
+          sub="signal types shown (up to 10)"
+          helpContent={<TopWafSignalsHelp />}
         />
       </div>
       <div className="grid gap-4 grid-cols-1 lg:grid-cols-2">

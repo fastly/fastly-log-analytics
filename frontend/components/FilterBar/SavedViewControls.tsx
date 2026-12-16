@@ -51,6 +51,7 @@ export interface SavedViewStoreSnapshot {
   toggleEdgeOnly: () => void
   toggleCompareMode: () => void
   setCompareRange: (start: string, end: string) => void
+  setComparePreset?: ReturnType<typeof useFilterStore.getState>['setComparePreset']
 }
 
 export function applySavedViewToStore(
@@ -81,23 +82,30 @@ export function applySavedViewToStore(
 
   if (extras?.edgeOnly != null && extras.edgeOnly !== store.edgeOnly) store.toggleEdgeOnly()
 
-  // Compare-mode toggle + range MUST run BEFORE setRelativeRange / setRange
-  // because toggleCompareMode() snaps startTime/endTime and clears relativeRange.
+  // Toggling snaps the primary times, so restore the saved window afterwards.
   if (extras?.compareMode != null && extras.compareMode !== store.compareMode) {
     store.toggleCompareMode()
   }
-  if (extras?.compareStartTime && extras?.compareEndTime) {
-    store.setCompareRange(extras.compareStartTime, extras.compareEndTime)
-  }
-
   const label = typeof extras?.relativeRange === 'string' ? extras.relativeRange : null
   const hours = label ? rangeLabelToHours(label) : null
   const now = new Date()
   const start = hours === null ? null : new Date(now.getTime() - hours * 3_600_000)
   if (label && start && Number.isFinite(start.getTime())) {
     store.setRelativeRange(label, start.toISOString(), now.toISOString())
+    if (extras.compareMode) {
+      // Legacy rolling saves have no primary anchor for their old comparison timestamps.
+      const preset = extras.comparePreset
+      if (preset === 'custom' && extras.compareStartTime && extras.compareEndTime) {
+        store.setCompareRange(extras.compareStartTime, extras.compareEndTime)
+      } else {
+        store.setComparePreset?.(preset ?? 'previous')
+      }
+    }
   } else if (view.start_time && view.end_time) {
     store.setRange(view.start_time, view.end_time)
+    if (extras?.compareStartTime && extras?.compareEndTime) {
+      store.setCompareRange(extras.compareStartTime, extras.compareEndTime)
+    }
   }
 
   store.clearFilters()
@@ -120,6 +128,7 @@ export function SaveViewDialog() {
     filters,
     edgeOnly,
     compareMode,
+    comparePreset,
     compareStartTime,
     compareEndTime,
     relativeRange,
@@ -130,6 +139,7 @@ export function SaveViewDialog() {
       filters: s.filters,
       edgeOnly: s.edgeOnly,
       compareMode: s.compareMode,
+      comparePreset: s.comparePreset,
       compareStartTime: s.compareStartTime,
       compareEndTime: s.compareEndTime,
       relativeRange: s.relativeRange ?? (s.isAutoRange ? DEFAULT_RANGE_TOKEN : null),
@@ -148,7 +158,11 @@ export function SaveViewDialog() {
       // still restore unchanged — the keys default to the store-init values.
       const filterPayload = {
         filters,
-        _view_extras: { edgeOnly, compareMode, compareStartTime, compareEndTime, relativeRange },
+        _view_extras: {
+          edgeOnly, compareMode, relativeRange,
+          ...(compareMode && { comparePreset }),
+          ...(compareMode && (!relativeRange || comparePreset === 'custom') && { compareStartTime, compareEndTime }),
+        },
       }
       await unwrapClient(
         client.POST('/api/views/', {

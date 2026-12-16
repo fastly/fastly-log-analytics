@@ -212,11 +212,11 @@ export function securitySummarySpec(sections: readonly string[] | null | undefin
 
 /** The summary groups and columns a threat-intel read uses: `field_totals` names the WAF and bot columns it can't answer. */
 export const SECURITY_THREAT_INTEL_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["tls_fp", "dim_totals", "field_totals"],
+  groups: ["overview", "tls_fp", "dim_totals", "field_totals"],
   columns: ["count", "requests"],
   only: {
     count: ["tls_fp", "field_totals"],
-    requests: ["tls_fp"],
+    requests: ["overview", "tls_fp"],
   },
 });
 
@@ -249,7 +249,7 @@ export type SecuritySummary = {
   /** `bot_ua`: bytes, requests and requests with an IP per user agent. */
   botUa: Map<string, { bytes: number; requests: number; withIp: number }>;
   /** `tls_fp` `fp`: requests and proxied requests per fingerprint. */
-  fp: Map<string, { requests: number; proxied: number }>;
+  fp: Map<string, { requests: number; proxied: number; proxyUnknown?: boolean }>;
   /** `tls_fp` `fp_country`: requests per JSON `[fp, country]`. */
   fpCountry: Map<string, number>;
   /** `proxy` `sample`: rows by sample key, shaped as `buildSecurityProxiesSql` reads them. */
@@ -318,7 +318,8 @@ export async function decodeSecuritySummary(
         if (name === "fp") {
           const into = out.fp.get(key) ?? { requests: 0, proxied: 0 };
           into.requests += num(requests[i]);
-          into.proxied += num(count[i]);
+          if (count[i] == null) into.proxyUnknown = true;
+          else into.proxied += num(count[i]);
           out.fp.set(key, into);
         } else if (name === "fp_country") {
           out.fpCountry.set(key, (out.fpCountry.get(key) ?? 0) + num(requests[i]));
@@ -1242,12 +1243,15 @@ export function threatIntelFromRollup(
   if (!everyGroup(rollup, "tls_fp/fp") || !everyGroup(rollup, "tls_fp/fp_country")) return null;
   const custom = ["waf_logged_rules", "waf_blocked_rules", "is_bot"];
   if (rollup.files.some(({ summary }) => custom.some((field) => summary.totals.has(field)))) return null;
-  const fps = new Map<string, { requests: number; proxied: number }>();
+  const cut = groupCut(rollup, "tls_fp/fp");
+  const fps = new Map<string, { requests: number; proxied: number; proxyComplete: boolean }>();
   for (const { summary } of rollup.files) {
+    const proxyComplete = summary.requests > 0 && summary.totals.get("p_type")?.count === summary.requests;
     for (const [fp, t] of summary.fp) {
-      const into = fps.get(fp) ?? { requests: 0, proxied: 0 };
+      const into = fps.get(fp) ?? { requests: 0, proxied: 0, proxyComplete: !cut };
       into.requests += t.requests;
       into.proxied += t.proxied;
+      into.proxyComplete &&= proxyComplete && !t.proxyUnknown;
       fps.set(fp, into);
     }
   }
@@ -1269,8 +1273,8 @@ export function threatIntelFromRollup(
       requests: t.requests,
       top_country: top.get(fp)?.[0] ?? null,
       matched_waf_rules_count: null,
-      bot_percentage: 0,
-      is_anonymized_proxy: t.proxied > 0,
+      bot_percentage: null,
+      is_anonymized_proxy: t.proxied > 0 ? true : t.proxyComplete ? false : null,
     }));
   return {
     ...shapeSecurityThreatIntelRows(rows),
@@ -1278,7 +1282,7 @@ export function threatIntelFromRollup(
       data_from: new Date(rollup.dataFromMs).toISOString(),
       data_through: new Date(rollup.dataThroughMs).toISOString(),
       approximate: groupCut(rollup, "tls_fp/fp_country") ? ["threat_intel.top_country"] : [],
-      lower_bound: groupCut(rollup, "tls_fp/fp") ? ["threat_intel.requests"] : [],
+      lower_bound: cut ? ["threat_intel.requests"] : [],
     },
   };
 }

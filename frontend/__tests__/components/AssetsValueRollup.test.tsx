@@ -9,7 +9,9 @@ import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase, queryKeys } from '@/lib/api'
 import { createTestQueryClient } from '@/__tests__/helpers/page-smoke'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
-import AssetsClient from '@/app/assets-shield/_sections/AssetsClient'
+import AssetsClient, { buildAssetFilterQueryString } from '@/app/assets-shield/_sections/AssetsClient'
+import { compileFilters } from '@/lib/cloud-engine/dashboard/filters'
+import { filtersPayloadToPredicates } from '@/lib/cloud-engine/query-params'
 import FastlyValueClient from '@/app/fastly-value/_sections/FastlyValueClient'
 import { useFilterStore, useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 
@@ -93,6 +95,67 @@ afterEach(() => {
 })
 
 describe('AssetsClient on Cloud', () => {
+  it.each([
+    ['Images', '/app/p.JpG?size=2#first', '/api?image=p.jpg'],
+    ['Documents', '/invoice.XlsX#page-1', '/file.docx/path'],
+    ['JavaScript/CSS', '/chunks/app.Mjs?v=1', '/fonts#file.js'],
+    ['Fonts', '/font.WoFf2?x=1', '/fontwoff2'],
+    ['Video', '/file.m4S#1', '/file.mp4.json'],
+    ['API/Dynamic', '/api?image=p.jpg', '/app/p.JpG?size=2#first'],
+  ])('drills into %s by the URL path, ignoring query and fragment', (category, yes, no) => {
+    const filters = new URLSearchParams(buildAssetFilterQueryString(category)).get('filters')
+    const predicate = compileFilters(filtersPayloadToPredicates(filters))
+    expect([yes, no].filter(url => predicate?.accepts(() => url))).toEqual([yes])
+  })
+
+  it('preserves edge scope, typed pills and exclusions in category and URL drilldowns', async () => {
+    setCloudModeRuntime(true)
+    const url = '/app/a.jpg?x=42&z=3'
+    const status = { mode: '>=', values: ['400'] }
+    const blocked = { mode: 'exclude', values: ['/blocked.jpg'] }
+    layout.filterPayload = { status, url: blocked, edge: { mode: 'include', values: ['true'] } }
+    act(() => useFilterStore.setState({ edgeOnly: true }))
+    try {
+      recordPosts('/api/assets/aggregates', () => ({
+        ...assetsSummary, low_ttl_assets: [{ url, requests: 1, avg_ttl: 6, asset_type: 'Images' }],
+      }))
+      renderBootstrapped(<AssetsClient />)
+      for (const name of ['4,321 reqs', url]) {
+        const link = await screen.findByRole('link', { name })
+        const params = new URL(link.getAttribute('href')!, window.location.href).searchParams
+        expect(params.get('service')).toBe('svc-1')
+        expect(params.get('edge')).toBe('true')
+        const payload = JSON.parse(params.get('filters')!)
+        expect(payload.status).toEqual(status)
+        expect(payload.url).toContainEqual(blocked)
+        const predicate = compileFilters(filtersPayloadToPredicates({ url: payload.url }))
+        const urls = [url, '/other.jpg', '/blocked.jpg', '/api']
+        expect(urls.filter(u => predicate?.accepts(() => u))).toEqual(name === url ? [url] : [url, '/other.jpg'])
+      }
+    } finally {
+      act(() => useFilterStore.setState({ edgeOnly: false }))
+    }
+  })
+
+  it('narrows exact URL choices instead of widening them with an OR', async () => {
+    setCloudModeRuntime(true)
+    layout.filterPayload = { url: { mode: 'include', values: ['/one.JPG?v=1', '/two.js'] } }
+    recordPosts('/api/assets/aggregates', () => assetsSummary)
+    renderBootstrapped(<AssetsClient />)
+    const link = await screen.findByRole('link', { name: '4,321 reqs' })
+    const params = new URL(link.getAttribute('href')!, window.location.href).searchParams
+    expect(JSON.parse(params.get('filters')!).url).toEqual({ mode: 'include', values: ['/one.JPG?v=1'] })
+  })
+
+  it('does not offer a broader category link when a URL regex cannot be intersected', async () => {
+    setCloudModeRuntime(true)
+    layout.filterPayload = { url: { mode: '~', values: ['^/subdir/'] } }
+    recordPosts('/api/assets/aggregates', () => assetsSummary)
+    renderBootstrapped(<AssetsClient />)
+    expect(await screen.findByText('4,321 reqs')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: '4,321 reqs' })).not.toBeInTheDocument()
+  })
+
   it('does not report a clean scan or run URL queries without TTL and encoding capture', async () => {
     setCloudModeRuntime(true)
     const sections = recordPosts('/api/assets/aggregates', () => ({

@@ -36,6 +36,7 @@ import {
   fingerprintInputForInsight,
   handleInsightAvailability,
   handleInsights,
+  insightSourceFields,
   INSIGHT_DEFINITIONS,
   IP_DETECTOR_MIN_HITS,
   isExcludedWafSignal,
@@ -115,8 +116,9 @@ function hasSummaryCoverage(
     return rollupGroup(rollup, group, field) !== null;
   };
   const hasSource = (field: string) => rollup.present?.has(`ins_source/${field}`) === true;
-  const groups = [...requirement.all ?? [], ...(range === "window" ? requirement.window_all ?? [] : [])];
-  return groups.every(hasGroup)
+  return (requirement.all?.every(hasGroup) ?? true)
+    && (range !== "window" || !requirement.window_all || requirement.window_all.every((key) =>
+      hasGroup(key) && !rollup.truncated.has(key)))
     && requirement.required_fields.every(hasSource)
     && (!requirement.required_fields.includes("status") || rollup.present?.has(POSITIVE_STATUS_COVERAGE) === true)
     && (requirement.any?.some(({ group, field }) => (!fingerprint || field === fingerprint) && hasGroup(group) && hasSource(field)) ?? true)
@@ -125,13 +127,15 @@ function hasSummaryCoverage(
 
 function hasRequiredSourceFields(
   rollup: Rollup,
-  requirement: GeneratedInsightSummaryRequirement,
+  id: string,
   fingerprint?: "ja3" | "ja4",
 ): boolean {
   const hasSource = (field: string) => rollup.present?.has(`ins_source/${field}`) === true;
-  return requirement.required_fields.every(hasSource)
-    && (!requirement.required_fields.includes("status") || rollup.present?.has(POSITIVE_STATUS_COVERAGE) === true)
-    && (requirement.any?.some(({ field }) => (!fingerprint || field === fingerprint) && hasSource(field)) ?? true);
+  const fields = insightSourceFields(id);
+  return fields.every(hasSource)
+    && (!fields.includes("status") || rollup.present?.has(POSITIVE_STATUS_COVERAGE) === true)
+    && (GENERATED_INSIGHT_SUMMARY_CONTRACT[id].any?.some(({ field }) =>
+      (!fingerprint || field === fingerprint) && hasSource(field)) ?? true);
 }
 
 /** Detectors whose rollup fields are missing from legacy summaries and cannot run from summaries alone. */
@@ -143,7 +147,7 @@ export function insightsSchemaUnevaluatedDetectors(rollup: Rollup, fingerprint?:
   }
   if (
     !hasSummaryCoverage(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, "baseline", fingerprint)
-    && (!completeCoverage || hasRequiredSourceFields(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, fingerprint))
+    && (!completeCoverage || hasRequiredSourceFields(rollup, "botnet_grouping", fingerprint))
   ) {
     out.add("botnet_grouping");
   }
@@ -194,29 +198,6 @@ export function insightsDeferredDetectors(
     for (const id of URL_CACHE_DETECTORS) out.add(id);
   }
   return out;
-}
-
-function botnetGroupingRuledOut(
-  window: Rollup,
-  fpCol: "ja4" | "ja3",
-): { ruledOut: boolean; approximate: boolean } {
-  if (!window.present?.has("ins_source/ip") || !window.present.has(`ins_source/${fpCol}`)) {
-    return { ruledOut: false, approximate: false };
-  }
-  if (window.truncated.has(`all_fields/${fpCol}`) || sumTotalRequests(window) <= 0) {
-    return { ruledOut: false, approximate: false };
-  }
-  const wCounts = window.fields.get(fpCol);
-  if ([...(wCounts ?? [])].every(([fp, reqs]) => !fp || reqs < BOTNET_MIN_WINDOW_IPS)) {
-    return { ruledOut: true, approximate: false };
-  }
-  if (window.present?.has(`all_fields_ip/${fpCol}`)) {
-    const wSketches = window.fieldIpSketches?.get(fpCol);
-    if ([...(wSketches ?? [])].every(([fp, hll]) => !fp || hll.count() < BOTNET_MIN_WINDOW_IPS)) {
-      return { ruledOut: true, approximate: true };
-    }
-  }
-  return { ruledOut: false, approximate: false };
 }
 
 function insightShieldRoutes(rollup: Rollup, range: "baseline" | "window") {
@@ -1514,9 +1495,15 @@ export function rawDetectorsRuledOut(
     const map = window.fields.get(field);
     if (!windowCovered(field) || !map || !map.size || window.truncated.has(`all_fields/${field}`)) return null;
     let max = 0;
+    let counted = 0;
     for (const [k, v] of map) {
-      if (k && v > max) max = v;
+      if (!k) continue;
+      if (field === fpCol && !k.trim()) return null;
+      counted += v;
+      if (v > max) max = v;
     }
+    const captured = window.groups?.get("ins_ip")?.get("fp_cov")?.get(field)?.requests;
+    if (captured != null && captured !== counted) return null;
     return max;
   };
 
@@ -1530,6 +1517,7 @@ export function rawDetectorsRuledOut(
   const maxFp = maxCount(fpCol);
   if (maxFp !== null) {
     if (maxFp < 2) ruled.add("impossible_distance");
+    if (maxFp < BOTNET_MIN_WINDOW_IPS) ruled.add("botnet_grouping");
     if (maxFp < 13) ruled.add("repeated_patterns_fp");
   }
   if (maxFp !== null && maxFp < 30) {
@@ -2127,8 +2115,8 @@ export async function insightsFromRollup(
   const wIpSh = rollupGroup(wRollup, "ins_ip", "ip_sh");
   const bIpSh = rollupGroup(bRollup, "ins_ip", "ip_sh");
   const hasTier1IpWin = wInsIpWin !== null && bInsIp !== null
-    && !insightsDeferredDetectors(wRollup, "window").has("credential_enumeration")
-    && !insightsDeferredDetectors(bRollup).has("credential_enumeration");
+    && hasSummaryCoverage(wRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.credential_enumeration, "window")
+    && hasSummaryCoverage(bRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.credential_enumeration, "baseline");
   const hasRsa = Boolean(wIpRsa && bIpRsa);
   const hasLs = Boolean(wIpLs && bIpLs);
   const hasOdc = Boolean(wIpOdc && bIpOdc);
@@ -2211,10 +2199,15 @@ export async function insightsFromRollup(
   const fpCol = enabled.has("ja4") ? "ja4" : "ja3";
   const wFpCov = rollupGroup(wRollup, "ins_ip", "fp_cov");
   const bFpCov = rollupGroup(bRollup, "ins_ip", "fp_cov");
-  const hasTier1FpCov = Boolean(
+  const hasWindowFpCov = Boolean(
     (wFpCov?.get(fpCol)?.requests ?? 0) > 0
+    && wRollup.present?.has(`ins_source/${fpCol}`)
+    && !wRollup.truncated.has("ins_ip/fp_cov"),
+  );
+  const hasTier1FpCov = Boolean(
+    hasWindowFpCov
     && (bFpCov?.get(fpCol)?.requests ?? 0) > 0
-    && !wRollup.truncated.has("ins_ip/fp_cov")
+    && bRollup.present?.has(`ins_source/${fpCol}`)
     && !bRollup.truncated.has("ins_ip/fp_cov"),
   );
   const canBotnet = hasTier1FpCov
@@ -2465,16 +2458,8 @@ export async function insightsFromRollup(
     ? new Set<string>(INS_IP_DETECTORS)
     : ipDetectorsRuledOut(wRollup, bRollup, windowHours, baselineHours);
   const rawRuledOut = rawDetectorsRuledOut(wRollup, bRollup, fpCol);
-  const botnetCheck = canBotnet ? { ruledOut: false, approximate: true } : botnetGroupingRuledOut(wRollup, fpCol);
   const hasShieldRoutes = Boolean(wShield && bShield);
-  const completeSource = wRollup.present?.has(COMPLETE_SOURCE_COVERAGE) === true
-    && bRollup.present?.has(COMPLETE_SOURCE_COVERAGE) === true;
-  const botnetSourcePresent = !completeSource || (
-    hasRequiredSourceFields(wRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, fpCol)
-    && hasRequiredSourceFields(bRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, fpCol)
-  );
   const notEvaluated = new Set<string>([
-    ...(!canBotnet && !botnetCheck.ruledOut && botnetSourcePresent ? ["botnet_grouping"] : []),
     ...(!hasShieldRoutes && !edgeOnly ? ["shield_path_degradation"] : []),
   ]);
   const windowDeferred = insightsDeferredDetectors(wRollup, "window", fpCol);
@@ -2501,8 +2486,11 @@ export async function insightsFromRollup(
       deferred.delete(definition.id);
       continue;
     }
+    const requirement = GENERATED_INSIGHT_SUMMARY_CONTRACT[definition.id];
+    if (rawRuledOut.has(definition.id) && hasWindowFpCov
+      && hasRequiredSourceFields(wRollup, definition.id, fpCol)
+      && (requirement.window_only || (hasTier1FpCov && hasRequiredSourceFields(bRollup, definition.id, fpCol)))) continue;
     deferred.add(definition.id);
-    notEvaluated.delete(definition.id);
   }
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     if (requirement.required_fields.includes("status")
@@ -2532,7 +2520,7 @@ export async function insightsFromRollup(
   ]) {
     if (!deferred.has(id) && !notEvaluated.has(id)) approximate.add(id);
   }
-  if (canBotnet || (botnetCheck.ruledOut && botnetCheck.approximate)) approximate.add("botnet_grouping");
+  if (canBotnet) approximate.add("botnet_grouping");
   if (hasShieldRoutes) approximate.add("shield_path_degradation");
   const lowerBound = new Set<string>();
   for (const [id, group] of Object.entries(BASELINE_FIELDS)) {
@@ -2545,7 +2533,8 @@ export async function insightsFromRollup(
   const effectiveFirstMs = baselineRequests > 0 && Number.isFinite(earliestLogMs)
     ? Math.min(baselineResult.dataFromMs, earliestLogMs)
     : baselineRequests > 0 ? baselineResult.dataFromMs : null;
-  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (effectiveEnd - effectiveFirstMs) / HOUR_MS);
+  const effectiveWindowStart = effectiveEnd - windowHours * HOUR_MS;
+  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (effectiveWindowStart - effectiveFirstMs) / HOUR_MS);
   const effectiveBody = effectiveEnd === end ? body : { ...body, clamp_end: new Date(effectiveEnd).toISOString() };
   const envelope = await handleInsights(effectiveBody, {
     now: new Date(effectiveEnd),

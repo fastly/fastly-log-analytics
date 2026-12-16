@@ -91,7 +91,12 @@ describe("cloud-engine insights module", () => {
     ["request_size_anomaly", ["ip", "req_header_bytes"], "ip"],
     ["connection_abuse", ["ip", "conn_requests"], "ip"],
     ["image_optimization_opportunities", ["url", "ua", "resp_bytes", "status"], "status"],
-    ["cache_ttl_mismatch", ["ttl", "age", "hits"], "ttl"],
+    ["cache_ttl_mismatch", ["ttl", "age", "hits", "url"], "ttl"],
+    ["cache_ttl_mismatch", ["ttl", "age", "hits", "url"], "url"],
+    ["origin_retries", ["oretries", "url"], "url"],
+    ["repeated_patterns", ["ip", "ua", "timestamp"], "ua"],
+    ["repeated_patterns_fp", ["ip", "ja3", "ua", "timestamp"], "ua"],
+    ["repeated_patterns_fp", ["ip", "ja4", "ua", "timestamp"], "timestamp"],
     ["waf_signal_spikes", ["waf_sig"], "waf_sig"],
     ["region_latency", ["server_region", "elapsed"], "server_region"],
   ] as const)("requires the measured inputs for %s", (id, fields, missing) => {

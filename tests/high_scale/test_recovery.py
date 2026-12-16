@@ -402,6 +402,82 @@ def test_replay_rebuilds_visibility_from_archive_only() -> None:
     assert result.rows_read == 2 and result.publication.rows_visible == 2
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (
+            {"cmcd_sid": "abc", "custom_fields": {"tenant": "ab", "referer": None}},
+            {"cmcd_br": "1100", "custom_fields": {"channel": "live"}},
+        ),
+        ({"url": "/one"}, {"country": "US"}),
+        ({"country": "CA"}, {"url": "/two"}),
+    ],
+    ids=["sparse-maps", "padded-country", "padded-url"],
+)
+def test_mixed_request_archive_replays_original_facts(tmp_path: Path, first: dict, second: dict) -> None:
+    from backend.high_scale.archive.clickhouse_batch import _rows_for_domain
+    from backend.high_scale.query import decode_source_object
+
+    source = ArchiveSourceObject("svc", "request", "raw/request/mixed.gz", "sha256:source", 100, "v1")
+    payload = "\n".join(
+        json.dumps({"timestamp": NOW.isoformat(), "ip": "192.0.2.1", **fields}) for fields in (first, second)
+    )
+    decoded = decode_source_object(source, gzip.compress(payload.encode()), transform_version="normalize.v1")
+    assert decoded.accepted_rows == 2
+    expected = _rows_for_domain(HighScaleBatch("b", "svc", "request", "1", decoded.events), "b")
+    manifest = write_batch_archive_checkpoint(
+        tmp_path,
+        service_id="svc",
+        domain="request",
+        source_batches=[(source, [dict(row, _record_kind="event") for row in decoded.events])],
+        archive_epoch=1,
+        schema_version="request.v1",
+        transform_version="normalize.v1",
+        coverage_start=NOW,
+        coverage_end=NOW,
+    )
+    artifact = Path(manifest.artifact.uri.removeprefix("file://")).read_bytes()
+    _, archive, publication, client = _pub_env((manifest, artifact), client=_RecordingReplayClient())
+    assert replay_manifest(manifest, archive, publication).rows_read == 2
+    (batch,) = client.batches
+    assert _rows_for_domain(batch, "b") == expected
+    assert replay_manifest(manifest, archive, publication).publication.duplicate
+
+
+@pytest.mark.no_postgres
+def test_legacy_sparse_map_replay_still_checks_canonical_digest() -> None:
+    rows = ({"event_id": "one", "cmcd": {"sid": "s"}}, {"event_id": "two", "cmcd": {"br": "0"}})
+    manifest, artifact = _manifest("sparse", NOW, NOW, rows)
+    _, archive, publication, client = _pub_env((manifest, artifact), client=_RecordingReplayClient())
+    assert replay_manifest(manifest, archive, publication).rows_read == 2
+    assert client.batches[0].rows == rows
+    bad = replace(manifest, artifact=replace(manifest.artifact, canonical_digest=_event_digest(rows[::-1])))
+    with pytest.raises(ValueError, match="event digest"):
+        replay_manifest(bad, archive, publication)
+
+
+@pytest.mark.no_postgres
+def test_already_padded_cmcd_archive_only_inserts_strings() -> None:
+    from backend.high_scale.archive.clickhouse_batch import _rows_for_domain
+
+    rows = tuple(
+        dict(
+            row,
+            ip="192.0.2.1",
+            source_object_key="raw/mixed",
+            source_object_version="v1",
+            line_ordinal=i,
+            transform_version="v1",
+        )
+        for i, row in enumerate(_cmcd_events())
+    )
+    manifest, artifact = _manifest("padded", NOW, NOW, rows)
+    _, archive, publication, client = _pub_env((manifest, artifact), client=_RecordingReplayClient())
+    assert replay_manifest(manifest, archive, publication).rows_read == 3
+    assert [row[-1] for row in _rows_for_domain(client.batches[0], "b")] == [{"sid": "s-1", "br": "1200"}, {}, {}]
+
+
 def test_replay_with_a_custom_batch_id_reinserts_after_a_prior_replay_is_marked_visible() -> None:
     manifest, archive = _make_archive_manifest(
         "manifest-1", "request", "raw/request/a.gz", ({"event_id": "event-1", "status": 200},)

@@ -61,7 +61,7 @@ function SessionsBody({
 }) {
   const [selectedSession, setSelectedSession] = useState<Session | null>(null)
   const [flaggedOnly, setFlaggedOnly] = useQueryState('flagged', parseAsBoolean.withDefault(false))
-  const [streamingOnly, setStreamingOnly] = useQueryState('streaming', parseAsBoolean.withDefault(false))
+  const [streamingParam, setStreamingOnly] = useQueryState('streaming', parseAsBoolean.withDefault(false))
   const [minReqsParam, setMinReqsParam] = useQueryState('min_reqs', parseAsInteger)
   const [min4xxPctParam, setMin4xxPctParam] = useQueryState('min_4xx_pct', parseAsInteger)
   const [pageParam, setPageParam] = useQueryState('page', parseAsInteger.withDefault(1))
@@ -84,6 +84,7 @@ function SessionsBody({
   const { relativeRange, isAutoRange, anchor } = useReportRangeAnchor()
   const { rangeToken } = resolveRangeWire({ relativeRange, isAutoRange, startTime, endTime, anchor })
   const cmcdEnabled = useActiveServiceCmcdEnabled(activeServiceId)
+  const streamingOnly = cmcdEnabled && streamingParam
   const qc = useQueryClient()
 
   useReportCancelQueries(SESSIONS_CANCEL_KEYS)

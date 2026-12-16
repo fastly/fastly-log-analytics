@@ -377,7 +377,31 @@ def test_dashboard_custom_integer_filters_match_exactly(monkeypatch: pytest.Monk
     assert params["flt_2_0"] == params["flt_3_0"] == params["flt_4_0"] == params["flt_5_0"] == "42.0"
 
 
-def test_request_filter_clauses_supports_conn_requests_buckets_and_ttl_zero_guard() -> None:
+@pytest.mark.parametrize("field", ["ttl", "age"])
+def test_rounded_filters_distinguish_missing_from_zero(field: str) -> None:
+    import chdb
+
+    def matches(mode: str, values: list[int | str | None]) -> list[str]:
+        clauses, params = request_filter_clauses({field: {"mode": mode, "values": values}})
+        sql = f"""
+            SELECT id FROM (
+                SELECT id, map(k, v) AS custom_fields FROM values('id String, k String, v String',
+                    ('absent', 'other', '1'), ('empty', '{field}', ''), ('invalid', '{field}', '-'),
+                    ('rounded', '{field}', '0.4'), ('two', '{field}', '1.9'), ('zero', '{field}', '0'))
+            ) WHERE {clauses[0]} ORDER BY id
+        """
+        return str(chdb.query(sql, "TSV", params=params)).splitlines()
+
+    assert matches("include", [None]) == ["absent", "empty", "invalid"]
+    assert matches("exclude", [None]) == ["rounded", "two", "zero"]
+    assert matches("include", [0]) == ["rounded", "zero"]
+    assert matches("exclude", [0]) == ["absent", "empty", "invalid", "two"]
+    assert matches("include", [None, 0]) == ["absent", "empty", "invalid", "rounded", "zero"]
+    assert matches("exclude", [None, 0]) == ["two"]
+    assert matches("~", [None, "^2$"]) == ["absent", "empty", "invalid", "two"]
+
+
+def test_request_filter_clauses_supports_conn_requests_buckets() -> None:
     inc_clauses, inc_params = request_filter_clauses(
         {"conn_requests": {"mode": "include", "values": ["2\u20135", "21+"]}}
     )
@@ -388,9 +412,6 @@ def test_request_filter_clauses_supports_conn_requests_buckets_and_ttl_zero_guar
     exc_clauses, _ = request_filter_clauses({"conn_requests": {"mode": "exclude", "values": ["6-20"]}})
     assert len(exc_clauses) == 1
     assert "BETWEEN 6 AND 20" in exc_clauses[0] and "NOT" in exc_clauses[0]
-
-    ttl0_clauses, _ = request_filter_clauses({"ttl": {"mode": "include", "values": [0]}})
-    assert len(ttl0_clauses) == 1 and "!= ''" in ttl0_clauses[0]
 
 
 def _normalize_sql_shape(sql: str) -> str:

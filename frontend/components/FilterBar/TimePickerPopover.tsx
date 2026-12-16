@@ -45,7 +45,7 @@ export interface TimePickerPopoverProps {
   compareMode: boolean
   onToggleEdgeOnly: (checked: boolean) => void
   onToggleCompareMode: (checked: boolean) => void
-  onApplyComparePreset: (days: number) => void
+  onApplyComparePreset: (preset: '1w' | '4w' | '1y') => void
   onApplyCustomDate: () => void
   onReset: () => void
 }
@@ -148,16 +148,16 @@ export function TimePickerPopover({
             >
               {(
                 [
-                  ['1w', 7, 'Same window, 7 days earlier'],
-                  ['4w', 28, 'Same window, 28 days earlier'],
-                  ['1y', 365, 'Same window, 1 year earlier'],
+                  ['1w', 'Same window, 7 days earlier'],
+                  ['4w', 'Same window, 28 days earlier'],
+                  ['1y', 'Same window, 1 year earlier'],
                 ] as const
-              ).map(([label, days, title]) => (
+              ).map(([label, title]) => (
                 <Button
                   key={label}
                   variant="ghost"
                   size="sm"
-                  onClick={() => onApplyComparePreset(days)}
+                  onClick={() => onApplyComparePreset(label)}
                   title={title}
                   className="h-7 sm:h-6 px-1.5 text-[10px] font-medium text-orange-700 dark:text-orange-300 hover:bg-orange-500/20"
                 >

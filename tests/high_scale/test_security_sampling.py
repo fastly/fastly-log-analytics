@@ -78,6 +78,45 @@ def test_threat_intel_distinguishes_unobserved_waf_rules_from_zero() -> None:
     }
 
 
+def test_threat_intel_requires_observed_bot_and_proxy_evidence_per_fingerprint() -> None:
+    from chdb.session import Session
+
+    from backend.models.analytics import ThreatIntelListResponse
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import NOW, SERVICE, _Fixture
+
+    fx = _Fixture()
+    legacy = fx.request(NOW, ja3="legacy", p_type="")
+    del legacy["capture_v1"]
+    fx.insert(
+        "request_facts",
+        "request",
+        [
+            legacy,
+            fx.request(NOW, ja3="negative", is_bot=False, p_type=""),
+            fx.request(NOW, ja3="mixed", is_bot=False, p_type=""),
+            fx.request(NOW, ja3="mixed"),
+            fx.request(NOW, ja3="detected", is_bot=True, p_type="vpn"),
+            fx.request(NOW, ja3="detected", is_bot=False),
+            fx.request(NOW, ja3="invalid", is_bot="invalid", p_type=None),
+        ],
+    )
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        result = hs_security.get_security_threat_intel(
+            _service(EmbeddedInsightClient(db), SERVICE), NOW.isoformat(), (NOW + timedelta(hours=1)).isoformat()
+        )
+    response = ThreatIntelListResponse.model_validate(result)
+    assert {r.tls_fingerprint: (r.bot_percentage, r.is_anonymized_proxy) for r in response.data} == {
+        "legacy": (None, None),
+        "negative": (0, False),
+        "mixed": (None, None),
+        "detected": (50, True),
+        "invalid": (None, None),
+    }
+
+
 def test_security_ipv6_omits_unobserved_hours_but_keeps_ipv4_only() -> None:
     client = _FakeRealCHClient(
         [
@@ -172,9 +211,10 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert 1 <= len(_RANGE_RE.findall(ips_part)) <= 16
 
     proxies_sql = next(q for q, _ in client.calls if "/* hs_security:proxies_combined */" in q)
-    q_total_part, outer_part = proxies_sql.split("AS q_total", 1)
-    assert 1 <= len(_RANGE_RE.findall(q_total_part)) <= 16
-    assert 1 <= len(_RANGE_RE.findall(outer_part)) <= 16
+    assert proxies_sql.count("FROM request_facts") == 1
+    assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
+    _, proxy_scan = proxies_sql.split("FROM request_facts PREWHERE", 1)
+    assert _RANGE_RE.findall(proxy_scan) == _RANGE_RE.findall(fps_part) == _RANGE_RE.findall(ips_part)
 
     assert res_30d["ipv6_adoption"] == [
         {"time": "2026-09-21T15:00:00Z", "pct": 50.0},

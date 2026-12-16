@@ -31,6 +31,7 @@ from backend.high_scale.archive.manifests import (
     ArchiveManifest,
     ArchivePublication,
     PublicationResult,
+    _restore_sparse_maps,
     event_digest,
 )
 
@@ -181,7 +182,10 @@ def _read_manifest_rows(manifest: ArchiveManifest, archive: ArchivePublication) 
     )
     if len(rows) != manifest.artifact.row_count:
         raise ValueError("replay row count does not match archive manifest")
-    if event_digest(rows) != manifest.artifact.canonical_digest:
+    expected = manifest.artifact.canonical_digest
+    if event_digest(rows) == expected:
+        return rows
+    if not _restore_sparse_maps(rows) or event_digest(rows) != expected:
         raise ValueError("replay event digest does not match archive manifest")
     return rows
 

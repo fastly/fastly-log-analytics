@@ -759,6 +759,35 @@ describe("threat intel from summaries", () => {
     }
   });
 
+  it("never invents bot counts or a clean proxy verdict for incomplete fingerprint summaries", async () => {
+    const result = await rollupOf(SV_LISTS[0][1], SV.buffers);
+    for (const { summary } of result.files) {
+      summary.totals.set("p_type", { count: summary.requests, truncated: false });
+      summary.fp = new Map([["negative", { requests: 1, proxied: 0 }], ["positive", { requests: 1, proxied: 1 }]]);
+    }
+    const signals = (rollup: SecurityRollup) => Object.fromEntries(threatIntelFromRollup(rollup)!.data
+      .map((r) => [r.tls_fingerprint, [r.bot_percentage, r.is_anonymized_proxy]]));
+    expect(signals(result)).toEqual({ negative: [null, false], positive: [null, true] });
+    for (const partial of [
+      patchFirst(result, (s) => s.totals.delete("p_type")),
+      patchFirst(result, (s) => s.totals.set("p_type", { count: s.requests - 1, truncated: false })),
+      patchFirst(result, (s) => s.groupsCut.add("tls_fp/fp")),
+    ]) {
+      expect(signals(partial)).toEqual({ negative: [null, null], positive: [null, true] });
+    }
+  });
+
+  it("does not read a missing fingerprint proxy count as zero even when p_type covered the file", async () => {
+    const file = SV_LISTS[0][1][0];
+    const bytes = await editSummaryRows(SV.buffers[file.key], (rows) => rows.map((r) =>
+      r.bundle === "tls_fp" && r.field === "fp" ? { ...r, count: null } : r));
+    const summary = (await decodeSecuritySummary(bytes))!;
+    summary.totals.set("p_type", { count: summary.requests, truncated: false });
+    const result = threatIntelFromRollup({ files: [{ key: file.key, summary }], dataFromMs: T0, dataThroughMs: T1 })!;
+    expect(result.data.length).toBeGreaterThan(0);
+    expect(result.data.every((r) => r.is_anonymized_proxy === null)).toBe(true);
+  });
+
   it("marks cut fingerprints and countries, and leaves WAF rule, bot columns and older summaries to the raw scan", async () => {
     const result = await rollupOf(SV_LISTS[0][1], SV.buffers);
     const first = (patch: (summary: Summary) => void) => patchFirst(result, patch);

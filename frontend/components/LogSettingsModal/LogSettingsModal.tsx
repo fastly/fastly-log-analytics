@@ -180,7 +180,13 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     onOpenChange(newOpen)
   }
 
-  const estimatedBytes = useMemo(() => estimateLogFieldBytesPerLine(config, catalog), [catalog, config])
+  const estimatedBytes = useMemo(() => {
+    const customBytes = (config.custom_fields ?? []).reduce(
+      (sum, field) => field.enabled === false ? sum : sum + (Number(field.bytes_estimate) || 0),
+      0,
+    )
+    return estimateLogFieldBytesPerLine(config, catalog) + customBytes
+  }, [catalog, config])
   if (!service) return null
 
   const isPending = status === 'streaming'

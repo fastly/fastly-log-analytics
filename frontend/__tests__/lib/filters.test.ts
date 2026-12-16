@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { applyShare, applySyncStatus, applySystemMetrics, makeCronRunsApplier } from '@/hooks/useSSE'
-import { buildFiltersPayload } from '@/types/api'
+import { buildFiltersPayload, type FilterMode } from '@/types/api'
 import { compileFilters } from '@/lib/cloud-engine/dashboard/filters'
 import { filtersPayloadToPredicates } from '@/lib/cloud-engine/query-params'
 import { applyUrlFiltersJsonToStore } from '@/lib/urlFilter'
@@ -63,6 +63,21 @@ it('restores a saved rolling view against the current time, not the original sav
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('reanchors legacy rolling comparisons but leaves explicitly dated comparisons fixed', () => {
+  const original = { compareStartTime: '2026-05-01T00:00:00Z', compareEndTime: '2026-05-01T00:15:00Z' }
+  const restore = (relativeRange: string | null) => applySavedViewToStore({
+    id: 'compare', name: 'Compare', service_id: 'svc-1',
+    filters_json: JSON.stringify({ filters: [], _view_extras: { relativeRange, compareMode: true, ...original } }),
+    start_time: '2026-05-01T00:15:00Z', end_time: '2026-05-01T00:30:00Z',
+  })
+  restore('15m')
+  const state = useFilterStore.getState()
+  expect(state.compareEndTime).toBe(state.startTime)
+  expect(Date.parse(state.compareEndTime!) - Date.parse(state.compareStartTime!)).toBe(900_000)
+  restore(null)
+  expect(useFilterStore.getState()).toMatchObject(original)
 })
 
 describe('buildFiltersPayload', () => {
@@ -574,6 +589,20 @@ describe('filterStore actions (setRange, resetRange, addFilter, removeFilter, to
       ['response', 'ok', 'include'],
       ['field_42', 'bar', 'exclude'],
     ])
+  })
+
+  it.each<[FilterMode, FilterMode, string]>([
+    ['~', '!~', '^/v[0-9]+/'],
+    ['>', '<=', '500'],
+    ['>=', '<', '0'],
+  ])('negates %s without converting it to exact match', (mode, inverse, value) => {
+    const { addFilter, toggleFilterMode } = useFilterStore.getState()
+    addFilter(mode === '~' ? 'url' : 'status', value, mode)
+    const [pill] = useFilterStore.getState().filters
+    toggleFilterMode(pill.id)
+    expect(useFilterStore.getState().filters).toEqual([{ ...pill, mode: inverse }])
+    toggleFilterMode(pill.id)
+    expect(useFilterStore.getState().filters).toEqual([pill])
   })
 
   it('toggleFilterMode flips include <-> exclude only for the matching id and toggleEdgeOnly flips boolean', () => {

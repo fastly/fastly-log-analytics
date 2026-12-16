@@ -1,5 +1,5 @@
 import React from 'react'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createTestQueryClient } from '@/__tests__/helpers/page-smoke'
 import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
@@ -72,13 +72,14 @@ vi.mock('@/lib/api', async (importOriginal) => {
 
 import SessionsPage from '@/app/sessions/page'
 import { SessionsClient } from '@/app/sessions/_sections/SessionsClient'
+import { client } from '@/lib/api'
 import { useServiceStore } from '@/stores/filterStore'
 
-function wrap(ui: React.ReactNode) {
+function wrap(ui: React.ReactNode, searchParams = '') {
   const queryClient = createTestQueryClient()
   return (
     <QueryClientProvider client={queryClient}>
-      <NuqsTestingAdapter>{ui}</NuqsTestingAdapter>
+      <NuqsTestingAdapter searchParams={searchParams}>{ui}</NuqsTestingAdapter>
     </QueryClientProvider>
   )
 }
@@ -132,6 +133,21 @@ describe('SessionsPage header stability across Suspense', () => {
     expect(
       screen.getByText('Track IP addresses and JA4 fingerprints generating high request volumes or errors.'),
     ).toBeInTheDocument()
+  })
+
+  it.each([false, true])('applies the streaming URL filter only when the switch is available (CMCD: %s)', async (cmcdEnabled) => {
+    useServiceStore.setState({ services: useServiceStore.getState().services.map(s => ({ ...s, cmcdEnabled })) })
+    vi.mocked(client.POST).mockClear()
+    render(wrap(<SessionsClient />, '?streaming=true'))
+    await waitFor(() => expect(client.POST).toHaveBeenCalledWith('/api/sessions', expect.objectContaining({
+      body: expect.objectContaining({ streaming_only: cmcdEnabled }),
+    })))
+    if (cmcdEnabled) {
+      expect(screen.getByTestId('streaming-only-switch')).toBeChecked()
+    } else {
+      expect(screen.queryByTestId('streaming-only-switch')).toBeNull()
+      expect(screen.queryByText('Clear filters')).toBeNull()
+    }
   })
 
   it('dispatches fla:cloud-query provenance events for sessions.list in Cloud mode', async () => {

@@ -17,6 +17,7 @@ import { loadWellKnownBots } from "./bots/classify";
 import { createBotDisplayResolver } from "./bots/summarize";
 import { maskIp } from "./pii-mask";
 import { cacheOutcomeInSql, cacheRatio, cacheRatioCounts } from "./cache-state";
+import { GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
 import popCoordinates from "../../../catalog_data/pop_locations.json";
 import catalogData from "../../../catalog_data/catalogs.json";
 
@@ -87,6 +88,11 @@ export function fingerprintInputForInsight(
 ): "ja3" | "ja4" | null {
   const required = definition.required_fields.find((field): field is "ja3" | "ja4" => field === "ja3" || field === "ja4");
   return required ?? (SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id) ? preferred : null);
+}
+
+export function insightSourceFields(id: string): string[] {
+  const fields = GENERATED_INSIGHT_SUMMARY_CONTRACT[id].required_fields;
+  return id === "impossible_distance" ? fields.filter((field) => field !== "is_shield") : fields;
 }
 
 export const CURRENT_WINDOW_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
@@ -1170,7 +1176,10 @@ export function handleInsightAvailability(
   const colSet = new Set(actualColumns);
 
   const insights: InsightAvailabilityEntry[] = INSIGHT_DEFINITIONS.map((d) => {
-    const missing = d.required_fields.filter((f) => !colSet.has(f));
+    const requiredFields = ["repeated_patterns", "repeated_patterns_fp", "origin_retries", "cache_ttl_mismatch"].includes(d.id)
+      ? insightSourceFields(d.id)
+      : d.required_fields;
+    const missing = requiredFields.filter((f) => !colSet.has(f));
     if (d.required_any_fields?.length && !d.required_any_fields.some((field) => colSet.has(field))) {
       missing.push(...d.required_any_fields);
     }
@@ -1179,6 +1188,7 @@ export function handleInsightAvailability(
     const available = supported && !edgeBlocked && missing.length === 0;
     return {
       ...d,
+      required_fields: requiredFields,
       available,
       missing_fields: available || (edgeBlocked && missing.length === 0) ? null : missing,
       ...(!available
@@ -1658,8 +1668,8 @@ export async function handleInsights(
             }
             const wRttVarCnt = n(r, "w_rttvar_count"), bRttVarCnt = n(r, "b_rttvar_count");
             if (wRttVarCnt >= 10 && bRttVarCnt >= 50) {
-              const wRttVar = n(r, "w_rttvar_sum") / wRttVarCnt;
-              const bRttVar = n(r, "b_rttvar_sum") / bRttVarCnt;
+              const wRttVar = n(r, "w_rttvar_sum") / wRttVarCnt / 1000;
+              const bRttVar = n(r, "b_rttvar_sum") / bRttVarCnt / 1000;
               if (wRttVar >= 50 && bRttVar > 0 && wRttVar >= bRttVar * 3) {
                 add(label, wRttVar, bRttVar, "ms RTT variance",
                   { ...meta, rttvar_samples: wRttVarCnt }, "warning");

@@ -274,7 +274,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const coreIsFetching = bundleQuery.isFetching
   const rollup = readRollupMeta(data)
   const mapFromCore = mapAsn === 'all' && !mapBucketChanged && Array.isArray(data?.cities)
-  const rawMapData = mapFromCore ? data : (mapQuery.data ?? (rollupFirst ? undefined : data))
+  const rawMapData = mapFromCore ? data : mapQuery.isPlaceholderData ? undefined : mapQuery.data
   const mapData = rawMapData && !rawMapData.buckets?.length && data?.buckets?.length
     ? { ...rawMapData, buckets: data.buckets }
     : rawMapData
@@ -284,7 +284,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const qualityError = qualityFromBundleActive ? bundleQuery.error : qualityQuery.error
   const qualityIsFetching = qualityFromBundleActive ? bundleQuery.isFetching : qualityQuery.isFetching
   const isCoreLoadingInitial = bundleQuery.isLoading || (bundleQuery.isFetching && !bundleQuery.data)
-  const isMapLoadingInitial = !mapData && (mapFromCore ? isCoreLoadingInitial : mapQuery.isLoading || (mapQuery.isFetching && !mapQuery.data))
+  const isMapLoadingInitial = !mapData && (isCoreLoadingInitial || mapQuery.isLoading || mapQuery.isFetching)
   const isShieldingLoadingInitial = highScaleBundle
     ? isCoreLoadingInitial
     : (!shieldingEnabled || shieldingQuery.isLoading || (shieldingQuery.isFetching && !shieldingQuery.data))

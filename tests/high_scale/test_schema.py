@@ -2058,16 +2058,26 @@ def test_filtered_origin_with_no_matching_rows_reports_no_data_without_error(
 
 @_CH_SKIP
 @pytest.mark.no_postgres
-def test_filtered_origin_exclude_mode_and_oip_health(traffic: _Fixture, service: SimpleNamespace) -> None:
-    mixed = _filtered_origin(service, {"country": FilterSpec(mode="exclude", values=["NZ"])})
-    assert not mixed["summary"]["has_data"] and not mixed["slow_urls"]["rows"]
-    result = _filtered_origin(
-        service,
-        {"country": FilterSpec(mode="exclude", values=["NZ"]), "url": FilterSpec(mode="include", values=["/ok"])},
-    )
+def test_filtered_origin_exclude_mode_and_oip_health(fixture: _Fixture) -> None:
+    rows = [fixture.request(NOW, "/ok", ost=200, ottfb=50000, oip="192.0.2.99") for _ in range(10)]
+    rows.extend([fixture.request(NOW, "/partial"), fixture.request(NOW, "/ok", country="NZ")])
+    fixture.insert("request_facts", "request", rows)
+    client = _make_client(fixture.seed)
+    try:
+        service = SimpleNamespace(service_id=SERVICE, client=client)
+        exclude_nz = {"country": FilterSpec(mode="exclude", values=["NZ"])}
+        mixed = _filtered_origin(service, exclude_nz)
+        assert not mixed["summary"]["has_data"] and not mixed["slow_urls"]["rows"]
+        assert not mixed["ip_health"]["rows"]
+        result = _filtered_origin(service, {**exclude_nz, "url": FilterSpec(mode="include", values=["/ok"])})
+    finally:
+        client.close()
     assert result["summary"]["has_data"] is True
-    assert {row["url"] for row in result["slow_urls"]["rows"]} >= {"/ok"}
-    assert 200 in {row["status"] for row in result["status_codes"]["rows"]}
+    assert [(row["url"], row["requests"]) for row in result["slow_urls"]["rows"]] == [("/ok", 10)]
+    assert result["status_codes"]["rows"] == [{"status": 200, "count": 10, "pct": 100.0}]
+    assert result["ip_health"]["rows"] == [
+        {"oip": "192.0.2.99", "requests": 10, "p50_ms": 50.0, "p95_ms": 50.0, "error_pct": 0.0}
+    ]
 
 
 @pytest.fixture

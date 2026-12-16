@@ -104,7 +104,7 @@ const COLUMNS = [
   "region", "pop", "server_region", "asn", "p_type", "method", "referer", "ua", "transport", "protocol", "proto",
   "oip", "ost", "waf_sig", "tls_ciphers_sha", "ja4", "ja3", "rid", "prid", "edge", "ottfb", "oconnect_ms", "ttfb",
   "c_type", "c_speed", "metro", "conn_requests", "edge_sid", "delivery_rate", "tcpi_delivery_rate", "tcp_rtt",
-  "ploss", "client_ploss", "rtt_var", "tcpi_rtt_var", "client_tcpi_rttvar", "retrans", "client_tcpi_delta_retrans",
+  "ploss", "rtt_var", "retrans",
   "resp_bytes", "resp_header_content_encoding", "content_encoding", "req_header_bytes",
   "_fla_source_fields_v1",
 ];
@@ -296,12 +296,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const deliveryRateCol = columns.get("delivery_rate") ?? empty;
         const tcpiDeliveryRateCol = columns.get("tcpi_delivery_rate") ?? empty;
         const plossCol = columns.get("ploss") ?? empty;
-        const clientPlossCol = columns.get("client_ploss") ?? empty;
         const rttvarCol = columns.get("rtt_var") ?? empty;
-        const tcpiRttvarCol = columns.get("tcpi_rtt_var") ?? empty;
-        const clientRttvarCol = columns.get("client_tcpi_rttvar") ?? empty;
         const retransCol = columns.get("retrans") ?? empty;
-        const clientRetransCol = columns.get("client_tcpi_delta_retrans") ?? empty;
         const metroCol = columns.get("metro") ?? empty;
         const respBytesCol = int("resp_bytes");
         const encCol = str("content_encoding");
@@ -619,17 +615,17 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             }
             const h = aggOf(insAsnHealth, asnKey);
             h.requests += weight;
-            const ploss = toFiniteNumber(clientPlossCol[i]) ?? toFiniteNumber(plossCol[i]);
+            const ploss = toFiniteNumber(plossCol[i]);
             if (ploss !== null) {
               h.plossSum += ploss * weight;
               h.plossCount += weight;
             }
-            const rttvar = toFiniteNumber(clientRttvarCol[i]) ?? toFiniteNumber(rttvarCol[i]) ?? toFiniteNumber(tcpiRttvarCol[i]);
+            const rttvar = toFiniteNumber(rttvarCol[i]);
             if (rttvar !== null) {
               h.rttvarSum += rttvar * weight;
               h.rttvarCount += weight;
             }
-            const retrans = toFiniteNumber(clientRetransCol[i]) ?? toFiniteNumber(retransCol[i]);
+            const retrans = toFiniteNumber(retransCol[i]);
             if (retrans !== null) {
               h.retransSum += retrans * weight;
               h.retrans += weight;

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
 import { adminFetch } from "@/lib/api";
 import { useFilterStore } from "@/stores/filterStore";
-import { buildFiltersPayload, type Schema } from "@/types/api";
+import { useFilterPayload } from "@/hooks/useBootstrap";
+import type { Schema } from "@/types/api";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 
@@ -47,11 +48,8 @@ export function BubbleUpPanel({
     data: BubbleUpData | null;
     error: string | null;
   }>({ key: "", data: null, error: null });
-  const { filters, addFilter } = useFilterStore();
-  const filterPayload = React.useMemo(
-    () => (Array.isArray(filters) ? buildFiltersPayload(filters) : filters),
-    [filters],
-  );
+  const addFilter = useFilterStore((s) => s.addFilter);
+  const filterPayload = useFilterPayload(true);
   const requestKey = JSON.stringify({
     startTime: bounds.startTime,
     endTime: bounds.endTime,

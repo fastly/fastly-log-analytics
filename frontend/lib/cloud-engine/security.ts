@@ -238,14 +238,7 @@ export interface SecurityAggregatesResponse extends Partial<SecurityProxiesData>
   _approx_note?: string;
 }
 
-export interface ThreatIntelRow {
-  tls_fingerprint: string;
-  requests: number;
-  top_country: string;
-  matched_waf_rules_count: number | null;
-  bot_percentage: number;
-  is_anonymized_proxy: boolean;
-}
+export type ThreatIntelRow = components["schemas"]["ThreatIntelItem"];
 
 export interface ThreatIntelListResponse {
   data: ThreatIntelRow[];
@@ -607,9 +600,9 @@ export function buildSecurityConnReuseDistSql(
   return { sql, params };
 }
 
-function ipv6FlagSql(columns?: ReadonlySet<string>): string {
-  if (!columns?.has("is_ipv6")) return "CAST(NULL AS INTEGER)";
-  const value = "LOWER(CAST(is_ipv6 AS VARCHAR))";
+function observedFlagSql(field: "is_ipv6" | "is_bot", columns?: ReadonlySet<string>): string {
+  if (!columns?.has(field)) return "CAST(NULL AS INTEGER)";
+  const value = `LOWER(CAST(${field} AS VARCHAR))`;
   return `CASE WHEN ${value} IN ('1', 'true', 't', 'yes') THEN 1
                WHEN ${value} IN ('0', 'false', 'f', 'no') THEN 0 END`;
 }
@@ -622,7 +615,7 @@ export function buildSecurityIpv6AdoptionSql(
   const sql = `
     SELECT
       date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS bucket_ts,
-      AVG(${ipv6FlagSql(availableColumns)}) * 100.0 AS pct
+      AVG(${observedFlagSql("is_ipv6", availableColumns)}) * 100.0 AS pct
     FROM logs
     WHERE (${whereSql})
     GROUP BY bucket_ts
@@ -716,6 +709,7 @@ function matchedWafRulesSql(columns?: ReadonlySet<string>): string {
 export function buildSecurityThreatIntelSql(
   req: SecurityAggregatesRequest,
   availableColumns?: ReadonlySet<string>,
+  chunked = false,
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
   const hasJa3 = !availableColumns || availableColumns.has("ja3");
@@ -728,26 +722,24 @@ export function buildSecurityThreatIntelSql(
         : hasJa4
           ? "NULLIF(CAST(ja4 AS VARCHAR), '')"
           : "NULL";
-  const isBotExpr = !availableColumns || availableColumns.has("is_bot")
-    ? "LOWER(CAST(is_bot AS VARCHAR)) IN ('1', 'true', 't', 'yes')"
-    : "FALSE";
+  const flag = observedFlagSql("is_bot", availableColumns);
+  const botCount = `CASE WHEN COUNT(${flag}) = COUNT(*) THEN SUM(${flag})::BIGINT END`;
   const pTypeExpr = !availableColumns || availableColumns.has("p_type")
-    ? "MAX(CASE WHEN p_type IS NOT NULL AND CAST(p_type AS VARCHAR) != '' THEN 1 ELSE 0 END)"
-    : "0";
+    ? "CASE WHEN BOOL_OR(CAST(p_type AS VARCHAR) != '') THEN 1 WHEN COUNT(p_type) = COUNT(*) THEN 0 END"
+    : "NULL";
   const sql = `
     SELECT
       ${fpExpr} AS tls_fingerprint,
       COUNT(*) AS requests,
       MODE(CAST(country AS VARCHAR)) AS top_country,
       ${matchedWafRulesSql(availableColumns)} AS matched_waf_rules_count,
-      ROUND(COUNT(*) FILTER (WHERE ${isBotExpr}) * 100.0 / NULLIF(COUNT(*), 0), 2) AS bot_percentage,
+      ${chunked ? `${botCount} AS bot_count` : `ROUND((${botCount}) * 100.0 / COUNT(*), 2) AS bot_percentage`},
       ${pTypeExpr} AS is_anonymized_proxy
     FROM logs
     WHERE (${whereSql})
       AND ${fpExpr} IS NOT NULL
     GROUP BY tls_fingerprint
-    ORDER BY requests DESC
-    LIMIT 50
+    ${chunked ? "" : "ORDER BY requests DESC LIMIT 50"}
   `.trim();
   return { sql, params };
 }
@@ -923,8 +915,8 @@ export function shapeSecurityThreatIntelRows(
       requests: Math.trunc(toNum(r.requests)),
       top_country: String(r.top_country || "Unknown"),
       matched_waf_rules_count: r.matched_waf_rules_count == null ? null : Math.trunc(toNum(r.matched_waf_rules_count)),
-      bot_percentage: roundTo(toNum(r.bot_percentage), 2),
-      is_anonymized_proxy: Boolean(r.is_anonymized_proxy),
+      bot_percentage: r.bot_percentage == null ? null : roundTo(toNum(r.bot_percentage), 2),
+      is_anonymized_proxy: r.is_anonymized_proxy == null ? null : Boolean(r.is_anonymized_proxy),
     })),
   };
 }
@@ -1150,7 +1142,7 @@ async function runCoalescedSecurityDists(
   if (wantIpv6) {
     baseCols.push(
       "date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS ipv6_ts",
-      `${ipv6FlagSql(availableColumns)} AS is_ipv6_flag`,
+      `${observedFlagSql("is_ipv6", availableColumns)} AS is_ipv6_flag`,
     );
     selectCols.push(
       "ipv6_ts",
@@ -1841,7 +1833,7 @@ export async function executeSecurityAggregatesChunked(
       const rows = await client.query(
         `SELECT date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS bucket_ts,
           COUNT(is_ipv6_flag) AS total, COUNT(*) FILTER (WHERE is_ipv6_flag = 1) AS ipv6_cnt
-         FROM (SELECT ts_ms, ${ipv6FlagSql(availableColumns)} AS is_ipv6_flag FROM logs WHERE (${whereSql}))
+         FROM (SELECT ts_ms, ${observedFlagSql("is_ipv6", availableColumns)} AS is_ipv6_flag FROM logs WHERE (${whereSql}))
          GROUP BY 1`,
         params,
         req.signal,
@@ -2017,37 +2009,19 @@ export async function executeSecurityThreatIntelChunked(
 ): Promise<ThreatIntelListResponse> {
   req = withResolvedSecurityWindow(req);
   const byFp = new Map<string, {
-    requests: number; countries: Map<string, number>; wafCount: number; wafUnknown: boolean; botCount: number; isProxy: number;
+    requests: number; countries: Map<string, number>; wafCount: number; wafUnknown: boolean;
+    botCount: number | null; isProxy: boolean | null;
   }>();
   await streamChunks(async (read) => {
     const chunkReq: SecurityAggregatesRequest = { ...req, customColumnTypes: read.getCustomColumnTypes() };
     const client = await getSecurityEngineClient(read);
     const availableColumns = await client.getAvailableColumns();
-    const { whereSql, params } = buildBaseWhere(chunkReq, availableColumns);
-    const hasJa3 = !availableColumns || availableColumns.has("ja3");
-    const hasJa4 = !availableColumns || availableColumns.has("ja4");
-    const fpExpr =
-      hasJa3 && hasJa4
-        ? "COALESCE(NULLIF(CAST(ja3 AS VARCHAR), ''), NULLIF(CAST(ja4 AS VARCHAR), ''))"
-        : hasJa3 ? "NULLIF(CAST(ja3 AS VARCHAR), '')" : hasJa4 ? "NULLIF(CAST(ja4 AS VARCHAR), '')" : "NULL";
-    const isBotExpr = !availableColumns || availableColumns.has("is_bot")
-      ? "LOWER(CAST(is_bot AS VARCHAR)) IN ('1', 'true', 't', 'yes')" : "FALSE";
-    const pTypeExpr = !availableColumns || availableColumns.has("p_type")
-      ? "MAX(CASE WHEN p_type IS NOT NULL AND CAST(p_type AS VARCHAR) != '' THEN 1 ELSE 0 END)" : "0";
-    const rows = await client.query(
-      `SELECT ${fpExpr} AS tls_fingerprint, COUNT(*) AS requests,
-        MODE(CAST(country AS VARCHAR)) AS top_country,
-        ${matchedWafRulesSql(availableColumns)} AS matched_waf_rules_count,
-        COUNT(*) FILTER (WHERE ${isBotExpr}) AS bot_count,
-        ${pTypeExpr} AS is_anonymized_proxy
-       FROM logs WHERE (${whereSql}) AND ${fpExpr} IS NOT NULL GROUP BY tls_fingerprint`,
-      params,
-      req.signal,
-    );
+    const { sql, params } = buildSecurityThreatIntelSql(chunkReq, availableColumns, true);
+    const rows = await client.query(sql, params, req.signal);
     for (const r of rows) {
       const fp = String(r.tls_fingerprint ?? "");
       const reqs = Math.trunc(toNum(r.requests));
-      const cur = byFp.get(fp) ?? { requests: 0, countries: new Map(), wafCount: 0, wafUnknown: false, botCount: 0, isProxy: 0 };
+      const cur = byFp.get(fp) ?? { requests: 0, countries: new Map(), wafCount: 0, wafUnknown: false, botCount: 0, isProxy: false };
       cur.requests += reqs;
       if (r.top_country != null) {
         const c = String(r.top_country);
@@ -2055,8 +2029,10 @@ export async function executeSecurityThreatIntelChunked(
       }
       if (r.matched_waf_rules_count == null) cur.wafUnknown = true;
       else cur.wafCount += Math.trunc(toNum(r.matched_waf_rules_count));
-      cur.botCount += Math.trunc(toNum(r.bot_count));
-      cur.isProxy = Math.max(cur.isProxy, Math.trunc(toNum(r.is_anonymized_proxy)));
+      if (r.bot_count == null) cur.botCount = null;
+      else if (cur.botCount !== null) cur.botCount += Math.trunc(toNum(r.bot_count));
+      if (r.is_anonymized_proxy) cur.isProxy = true;
+      else if (r.is_anonymized_proxy == null && !cur.isProxy) cur.isProxy = null;
       byFp.set(fp, cur);
     }
   });
@@ -2070,7 +2046,7 @@ export async function executeSecurityThreatIntelChunked(
         requests: v.requests,
         top_country: topCountry,
         matched_waf_rules_count: v.wafUnknown && v.wafCount === 0 ? null : v.wafCount,
-        bot_percentage: v.requests > 0 ? roundTo((v.botCount * 100) / v.requests, 2) : 0,
+        bot_percentage: v.botCount !== null && v.requests > 0 ? roundTo((v.botCount * 100) / v.requests, 2) : null,
         is_anonymized_proxy: v.isProxy,
       };
     });

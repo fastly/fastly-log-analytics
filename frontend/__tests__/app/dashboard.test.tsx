@@ -24,7 +24,7 @@ import FastlyValueClient from '@/app/fastly-value/page'
 import { IOValueTab } from '@/app/fastly-value/_sections/FastlyValueClient'
 import type { components } from '@/types/api.generated'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
-import { SaveViewDialog } from '@/components/FilterBar/SavedViewControls'
+import { applySavedViewToStore, SaveViewDialog } from '@/components/FilterBar/SavedViewControls'
 import { ReviewCard, ReviewHeader, ReviewContent, ReviewItem, SectionHeader, StatCard } from '@/components/ui/confirm-dialog'
 import { SkeletonGrid } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -317,7 +317,7 @@ describe('Dashboard page & chart helpers', () => {
   })
 
   test.each([
-    ['ttfb', 'TTFB'],
+    ['ttfb_ms', 'TTFB'],
     ['req_size', 'Req Size'],
   ])('settles an uncaptured historical %s chart after the field is restored', async (metric, label) => {
     useFilterStore.setState({ edgeOnly: false, relativeRange: null })
@@ -346,7 +346,8 @@ describe('Dashboard page & chart helpers', () => {
     expect(await screen.findByText('Crunching logs...')).toBeInTheDocument()
     expect(screen.queryByText('No logs found for this period.')).not.toBeInTheDocument()
     finish()
-    expect(await screen.findByText('No logs found for this period.')).toBeInTheDocument()
+    expect(await screen.findByText('No measurements for this metric in the selected period.')).toBeInTheDocument()
+    expect(screen.queryByText('No logs found for this period.')).not.toBeInTheDocument()
     expect(screen.queryByText('Crunching logs...')).not.toBeInTheDocument()
     expect(screen.queryByTestId('timeseries-chart')).not.toBeInTheDocument()
     const charts = mockPost.mock.calls.filter(([url]) => url === '/api/dashboard/aggregates')
@@ -932,6 +933,7 @@ describe('Query Explorer page', () => {
     const user = userEvent.setup()
     mockPost.mockResolvedValue({ data: { id: 'rolling' } })
     useFilterStore.getState().setRelativeRange('15m', '2026-05-01T00:00:00Z', '2026-05-01T00:15:00Z')
+    useFilterStore.getState().setComparePreset('4w')
     renderWithNuqs(<SaveViewDialog />)
     await user.click(screen.getByRole('button', { name: 'Save View' }))
     const dialog = within(await screen.findByRole('dialog'))
@@ -942,6 +944,15 @@ describe('Query Explorer page', () => {
     expect(JSON.parse(body.filters_json)._view_extras.relativeRange).toBe('15m')
     expect(body).not.toHaveProperty('start_time')
     expect(body).not.toHaveProperty('end_time')
+    expect(body.filters_json).not.toContain('2026-04-03')
+    act(() => {
+      useFilterStore.getState().resetAll()
+      applySavedViewToStore(body)
+    })
+    const restored = useFilterStore.getState()
+    expect(restored.compareMode).toBe(true)
+    expect(Date.parse(restored.endTime) - Date.parse(restored.compareEndTime!)).toBe(28 * 86_400_000)
+    expect(Date.parse(restored.compareEndTime!) - Date.parse(restored.compareStartTime!)).toBe(900_000)
   })
 
   test('applies a selected saved view to Query Explorer', async () => {

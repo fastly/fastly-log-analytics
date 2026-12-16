@@ -3,7 +3,7 @@
  */
 import { cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
-import { SummaryValueTab, type ValueData } from '@/app/fastly-value/_sections/ValueDomainTabs'
+import { SecurityValueTab, SummaryValueTab, type ValueData } from '@/app/fastly-value/_sections/ValueDomainTabs'
 import { formatBytes, formatCompactCount } from '@/lib/utils'
 
 afterEach(cleanup)
@@ -36,6 +36,13 @@ const data = (fastly_reported: ValueData['fastly_reported']): ValueData => ({
 const card = (title: string) => screen.getByText(title).closest('[data-slot="card"]') as HTMLElement
 
 describe('Fastly Value summary cards', () => {
+  it('labels the capped WAF list as a ranking rather than a distinct total', () => {
+    const signals = Array.from({ length: 10 }, (_, index) => ({ signal: `signal-${index}`, count: 20 - index }))
+    render(<SecurityValueTab data={{ top_waf_signals: signals, threat_time_series: [] }} />)
+    expect(within(card('WAF Signals')).getByText('10')).toBeInTheDocument()
+    expect(within(card('WAF Signals')).getByText('signal types shown (up to 10)')).toBeInTheDocument()
+  })
+
   it("shows Fastly's reported totals beside the logged ones, with how far the logs are off", () => {
     render(<SummaryValueTab data={data(reported)} />)
     expect(within(card('Total Requests')).getByText(`Fastly reported ${formatCompactCount(200)} · logs −7.5%`)).toBeInTheDocument()

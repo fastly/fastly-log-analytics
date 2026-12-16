@@ -559,33 +559,60 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       }
     })
 
-    it.each([false, true])('distinguishes missing WAF and proxy data from observed negatives (cloud=%s)', async (cloud) => {
+    it.each([false, true])('distinguishes missing WAF, bot and proxy data from observed negatives (cloud=%s)', async (cloud) => {
       setCloudModeRuntime(cloud)
       useInteractiveDataTableMock = false
       mockIsDataReady = true
       mockGet.mockResolvedValue({
         data: { data: [
-          { tls_fingerprint: 'ja3-a', requests: 2, top_country: 'US', matched_waf_rules_count: null, bot_percentage: 0, is_anonymized_proxy: false },
-          { tls_fingerprint: 'ja3-b', requests: 1, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: 0, is_anonymized_proxy: true },
+          { tls_fingerprint: 'ja3-a', requests: 2, top_country: 'US', matched_waf_rules_count: null, bot_percentage: null, is_anonymized_proxy: null },
+          { tls_fingerprint: 'ja3-b', requests: 1, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: 100, is_anonymized_proxy: true },
+          { tls_fingerprint: 'ja3-c', requests: 3, top_country: 'US', matched_waf_rules_count: 1, bot_percentage: 0, is_anonymized_proxy: false },
         ] },
       })
       try {
         const props = { serviceId: 'test-svc', startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }
         const { rerender } = renderWithQuery(<ThreatIntelPanel {...props} />, { queryClient })
         await screen.findByText('ja3-a')
-        expect(screen.getByText('Unavailable')).toBeInTheDocument()
+        expect(screen.getAllByText('Unavailable')).toHaveLength(2)
+        expect(screen.getByText('0.0%')).toBeInTheDocument()
+        expect(screen.getByText('No proxy detected')).toBeInTheDocument()
+        expect(screen.getByText('100.0%')).toBeInTheDocument()
         expect(screen.getByText('None')).toBeInTheDocument()
         expect(screen.queryByText('Residential')).toBeNull()
         expect(screen.getByText('Unknown')).toBeInTheDocument()
         expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
 
         securityActiveFields.add('p_type')
+        securityActiveFields.add('is_bot')
         rerender(<ThreatIntelPanel {...props} />)
-        expect(screen.getByText('Residential')).toBeInTheDocument()
+        expect(screen.getAllByText('Unavailable')).toHaveLength(2)
+        expect(screen.getByText('Unknown')).toBeInTheDocument()
+        expect(screen.getByText('0.0%')).toBeInTheDocument()
+        expect(screen.getByText('No proxy detected')).toBeInTheDocument()
+        expect(screen.queryByText('Residential')).toBeNull()
         expect(screen.getByText('VPN / Proxy / Tor')).toBeInTheDocument()
       } finally {
         setCloudModeRuntime(false)
       }
+    })
+
+    it('does not infer bot coverage from current settings for historical fingerprint summaries', async () => {
+      useInteractiveDataTableMock = false
+      mockIsDataReady = true
+      securityActiveFields.add('p_type')
+      securityActiveFields.add('is_bot')
+      mockGet.mockResolvedValue({
+        data: {
+          data: [{ tls_fingerprint: 'ja3-c', requests: 5, top_country: 'US', matched_waf_rules_count: 0, bot_percentage: null, is_anonymized_proxy: null }],
+          rollup: { data_from: '2026-01-01T00:00:00Z', data_through: '2026-01-01T01:00:00Z', approximate: [], lower_bound: [] },
+        },
+      })
+      renderWithQuery(<ThreatIntelPanel serviceId="test-svc" startTime="2026-01-01T00:00:00Z" endTime="2026-01-01T01:00:00Z" />, { queryClient })
+      await screen.findByText('ja3-c')
+      expect(screen.getByText('Unknown')).toBeInTheDocument()
+      expect(screen.getByText('Unavailable')).toBeInTheDocument()
+      expect(screen.queryByText('0.0%')).toBeNull()
     })
 
     it('hides NGWAF cards entirely when ngwaf_configured=false or bootstrap ngwaf_configured=false while loading', () => {

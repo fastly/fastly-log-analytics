@@ -606,7 +606,7 @@ def _column(key: str, params: dict[str, Any], param: str) -> str:
     params[param] = key
     lookup = f"custom_fields[{{{param}:String}}]"
     if key in _ROUNDED:
-        return f"toString(toInt32(round(toFloat64OrZero({lookup}))))"
+        return f"ifNull(toString(toInt64(round(toFloat64OrNull({lookup})))), '')"
     if key in _BOOLEAN:
         return f"if(lower({lookup}) IN ('true', '1'), 'true', if(lower({lookup}) IN ('false', '0'), 'false', {lookup}))"
     return lookup
@@ -780,7 +780,6 @@ def request_filter_clauses(
             clauses.append(f"({joiner.join(parts)})")
             continue
         names = []
-        has_zero = False
         column = _column(key, params, f"{prefix}_k{i}")
         parts = []
         for j, value in enumerate(concrete):
@@ -817,20 +816,11 @@ def request_filter_clauses(
                     str_val = "true"
                 elif lowered in ("false", "0"):
                     str_val = "false"
-            if key in _ROUNDED and str_val == "0":
-                has_zero = True
             params[name] = str_val
             names.append(f"{{{name}:String}}")
         if names:
             op = "IN" if include else "NOT IN"
-            if key in _ROUNDED and has_zero:
-                raw_col = f"custom_fields[{{{prefix}_k{i}:String}}]"
-                if include:
-                    parts.append(f"({column} IN ({', '.join(names)}) AND {raw_col} != '')")
-                else:
-                    parts.append(f"({column} NOT IN ({', '.join(names)}) OR {raw_col} = '')")
-            else:
-                parts.append(f"{column} {op} ({', '.join(names)})")
+            parts.append(f"{column} {op} ({', '.join(names)})")
         if len(concrete) != len(values):
             eq_op = "=" if include else "!="
             parts.append(f"{column} {eq_op} ''")

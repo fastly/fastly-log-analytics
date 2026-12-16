@@ -200,8 +200,8 @@ class ThreatIntelItem(WireSafeModel):
     requests: int
     top_country: str
     matched_waf_rules_count: int | None
-    bot_percentage: float
-    is_anonymized_proxy: bool
+    bot_percentage: float | None
+    is_anonymized_proxy: bool | None
 
 
 class ThreatIntelListResponse(BaseResponse):

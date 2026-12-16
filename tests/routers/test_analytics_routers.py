@@ -897,11 +897,14 @@ def test_value_summary_tls_and_verified_bots_fallbacks(client, test_service_sour
                     "waf_logged": 0,
                     "waf_passed": 0,
                     "waf_sig_cnt": 1,
+                    "proto_sample_cnt": 2,
                     "http3_cnt": 0,
                     "h2_cnt": 2,
                     "h11_cnt": 0,
                     "other_proto_cnt": 0,
+                    "tls_sample_cnt": 2,
                     "tls_cnt": 1,
+                    "ipv6_sample_cnt": 2,
                     "ipv6_cnt": 0,
                 }
             ]
@@ -963,11 +966,14 @@ def test_value_summary_populated_buckets(client, test_service_source, monkeypatc
                     "waf_logged": 0,
                     "waf_passed": 0,
                     "waf_sig_cnt": 0,
+                    "proto_sample_cnt": 12,
                     "http3_cnt": 7,
                     "h2_cnt": 4,
                     "h11_cnt": 1,
                     "other_proto_cnt": 0,
+                    "tls_sample_cnt": 12,
                     "tls_cnt": 12,
+                    "ipv6_sample_cnt": 12,
                     "ipv6_cnt": 6,
                 }
             ]
@@ -995,7 +1001,13 @@ def test_value_summary_populated_buckets(client, test_service_source, monkeypatc
     assert resp.status_code == 200, resp.text
     body = resp.json()
     vals = (body["overview"]["total_requests"], body["caching"]["hit_requests"], body["network"]["total_requests"])
-    assert vals == (12, 9, 12) and len(body["network"]["protocol_time_series"]) > 0
+    assert vals == (12, 9, 12)
+    assert {p["category"]: p["value"] for p in body["network"]["protocol_time_series"]} == {
+        "HTTP/1.1": 1,
+        "HTTP/2": 4,
+        "HTTP/3": 7,
+    }
+    assert (body["network"]["tls_pct"], body["network"]["ipv6_pct"]) == (100.0, 50.0)
 
 
 def test_value_summary_fastly_reported_only_when_unfiltered(client, test_service_source, monkeypatch):

@@ -207,6 +207,50 @@ def test_uncaptured_history_cannot_report_new_traffic_or_a_clean_baseline(monkey
     assert "groupBitAnd(capture_v1)" in client.queries()["history"][0]
 
 
+def test_beacon_mode_uses_smaller_tied_gap_without_rescanning_per_distinct_gap() -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    start = datetime(2025, 1, 9, tzinfo=UTC)
+    fx = _Fixture()
+    rows = [
+        fx.request(start + timedelta(seconds=s), ua="Browser", ja4="fp")
+        for s in (0, 6, 11, 17, 22, 28, 33, 39, 44, 50, 55, 61, 66)
+    ]
+    rows.extend(
+        fx.request(start + timedelta(seconds=s), ip="203.0.113.2", ua="Browser", ja4="fp2")
+        for s in (0, 5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65, 71)
+    )
+    fx.insert("request_facts", "request", rows)
+    batch, _ = batches._build_beaconing(
+        {"repeated_patterns", "repeated_patterns_fp"}, present={"ja4"}, rollup_span=None, filter_clause=""
+    )
+    params = {
+        "service_id": SERVICE,
+        "window_start": start,
+        "window_end": start + timedelta(hours=1),
+        "bot_ua_regex": "Bot",
+    }
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+        for sql, entity, expected in (
+            (batch, "entity", {"203.0.113.1": 5, "203.0.113.2": 6, "fp": 5, "fp2": 6}),
+            (
+                sql_queries._base_sql(sql_queries.DETECTIONS["repeated_patterns"], "repeated_patterns"),
+                "ip",
+                {"203.0.113.1": 5, "203.0.113.2": 6},
+            ),
+        ):
+            result = client.execute(sql, params)
+            assert {row[entity]: int(row["mode_gap"]) for row in result} == expected
+            assert all(float(row["modal_frac"]) == 1 for row in result)
+            assert "countEqual(gaps_arr" not in sql
+
+
 def test_window_only_checks_use_window_evidence_even_without_baseline() -> None:
     class RecentClient(_BatchFakeClient):
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -270,6 +314,7 @@ def test_window_rows_alone_cannot_prove_an_equal_length_baseline() -> None:
 
     client = WindowOnly()
     cards = _cards(_run(client, baseline=24))
+    assert "Requires 24h" in cards["new_country_traffic"]["summary"]
     assert cards["new_country_traffic"]["not_evaluated"] == {"reason": "source_coverage"}
     assert cards["tail_latency"]["severity"] == "clean"
 

@@ -379,6 +379,12 @@ it("requires the IP window group only for window coverage", async () => {
   };
   expect(insightsDeferredDetectors(covered).has("credential_enumeration")).toBe(false);
   expect(insightsDeferredDetectors(covered, "window").has("credential_enumeration")).toBe(true);
+  covered.present.add("ins_ip/ip_win");
+  const cut = { ...covered, truncated: new Set(["ins_ip/ip_win"]) };
+  for (const id of ["credential_enumeration", "content_discovery"]) {
+    expect(insightsDeferredDetectors(cut, "window").has(id)).toBe(true);
+    expect(insightsDeferredDetectors(cut, "baseline").has(id)).toBe(false);
+  }
 });
 
 it("keeps the shield schema fallback when source fields are not covered", async () => {
@@ -1608,6 +1614,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
   it("answers an end inside a summarized window by rolling up the edge raw files, matching raw", async () => {
     rangedReadsOnly();
     const end = T1 - 7 * 60_000;
+    const earliestLogAtMs = end - 2 * HOUR;
     const cut = { ...body, clamp_end: new Date(end).toISOString() };
     vi.useFakeTimers({ toFake: ["Date"], now: T1 });
     try {
@@ -1617,8 +1624,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         BUFFERS,
       );
       const [raw, rolled] = await Promise.all([
-        queryCloudInsights(cut, { signal, maskIps: false, filters: [], engine: read }),
-        insightsFromRollup(withSettings(cut), [], src, signal),
+        queryCloudInsights(cut, { signal, maskIps: false, filters: [], engine: read, earliestLogAtMs }),
+        insightsFromRollup(withSettings({ ...cut, earliest_log_at: new Date(earliestLogAtMs).toISOString() }), [], src, signal),
       ]);
       expect(plain.fetchRange).toBeUndefined();
       expect(rolled).not.toBeNull();
@@ -3550,6 +3557,54 @@ describe("P2-5 summary-backed Insights detectors", () => {
   const exactStaleBrowser: SummaryRow = {
     bundle: "dim_totals", bucket: null, field: "!stale_browser:exact_v1", value: "ins_source",
   };
+
+  it.each(["cut IP window", "quiet fingerprint", "missing fingerprint", "partial fingerprint", "short history"])(
+    "respects the evidence for each summary detector: %s", async (scenario) => {
+      const buffers: Record<string, ArrayBuffer> = {};
+      const files = [W0, W1].map((bucket, index) => {
+        const key = `processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=0${index}-c1-n100-hproof${index}.parquet`;
+        const rows = basePresenceRows(100).filter((row) =>
+          row.field !== "is_shield" && row.field !== "rfd_ja4" && !(row.bundle === "field_ip_totals" && row.field === "ja4"));
+        if (index && scenario === "cut IP window") {
+          rows.find((row) => row.field === "ip_win")!.truncated = true;
+          rows.push(
+            { bundle: "ins_ip", bucket, field: "ip", value: "192.0.2.1", count: 30, errors: 20, requests: 50 },
+            { bundle: "ins_ip", bucket, field: "ip_win", value: "192.0.2.1", count: 0, errors: 0, requests: 0, ip_total_reqs: 10 },
+          );
+        }
+        if (scenario !== "missing fingerprint") {
+          const requests = index && scenario === "partial fingerprint" ? 100 : 1;
+          rows.push(
+            { bundle: "dim_totals", bucket, field: "fp_cov", value: "ins_ip", truncated: false, requests },
+            { bundle: "ins_ip", bucket, field: "fp_cov", value: "ja4", requests },
+            { bundle: "field_totals", bucket, field: "ja4", value: null, count: requests, truncated: false },
+            { bundle: "all_fields", bucket, field: "ja4", value: "browser", count: 1 },
+          );
+        }
+        const bytes = writeSummaryParquet(rows);
+        buffers[key] = bytes;
+        return { key, start: new Date(bucket).toISOString(), end: new Date(bucket + HOUR).toISOString(),
+          size: bytes.byteLength, rows: 100, kind: "hour" as const, sources: 1 };
+      });
+      const src = { ...fixtureSource([], buffers, { json: [], files: [] }, [fixturePage(files)]), cacheScope: scenario };
+      vi.useFakeTimers({ toFake: ["Date"], now: END });
+      const result = await insightsFromRollup(withSettings({
+        ...body, baseline_hours: scenario === "short history" ? 2 : 1,
+        clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+      }), [], src, signal).finally(() => vi.useRealTimers());
+      const card = (id: string) => result!.insights.find((entry) => entry.id === id)!;
+      if (scenario === "cut IP window") {
+        expect(result!.deferred_detectors).toEqual(expect.arrayContaining(["content_discovery", "credential_enumeration"]));
+      } else if (scenario === "short history") {
+        expect(card("credential_enumeration").summary).toContain("1h available. Not evaluated.");
+      } else {
+        for (const id of ["repeated_patterns_fp", "impossible_distance", "residential_fingerprint_dispersion", "botnet_grouping"]) {
+          expect(card(id), id).toMatchObject(scenario === "quiet fingerprint"
+            ? { severity: "clean", items: [] } : { placeholder: true, items: [] });
+        }
+      }
+    },
+  );
 
   it.each(["complete", "missing one baseline day's connect evidence"] as const)(
     "evaluates a 24h window over 168h of daily summaries: %s",

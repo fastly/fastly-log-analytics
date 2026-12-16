@@ -17112,9 +17112,9 @@ export interface components {
             /** Matched Waf Rules Count */
             matched_waf_rules_count: number | null;
             /** Bot Percentage */
-            bot_percentage: number;
+            bot_percentage: number | null;
             /** Is Anonymized Proxy */
-            is_anonymized_proxy: boolean;
+            is_anonymized_proxy: boolean | null;
         } & {
             [key: string]: unknown;
         };

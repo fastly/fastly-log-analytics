@@ -73,13 +73,10 @@ def test_dashboard_half_open_window_excludes_exact_end_everywhere() -> None:
             return [{"chart_bucket": "2026-10-23T16:00:00Z", "value": 5}]
         if "FROM request_aggregates" in sql and "GROUP BY dimension, value" in sql:
             return [
-                {"dimension": "url", "value": "/a", "aggregate_count": 5},
-                {"dimension": "country", "value": "US", "aggregate_count": 5},
+                {"dimension": "url", "value": "/a", "aggregate_count": 4, "dim_total": 4},
+                {"dimension": "country", "value": "US", "aggregate_count": 5, "dim_total": 5},
+                {"dimension": "cache", "value": "HIT", "aggregate_count": 5, "dim_total": 5},
             ]
-        if "FROM request_aggregates" in sql and "GROUP BY dimension" in sql:
-            return [{"dimension": "url", "total_count": 5}, {"dimension": "country", "total_count": 5}]
-        if "FROM request_aggregates" in sql:
-            return [{"value": "/a", "aggregate_count": 5, "total_count": 5}]
         return []
 
     client = _PredicateClient(_handle)
@@ -93,7 +90,12 @@ def test_dashboard_half_open_window_excludes_exact_end_everywhere() -> None:
         end.isoformat(),
     )
     assert res.total_rows == 5
+    assert res.data["url"].total == 4
     assert not any("end_exact" in (p or {}) for _, p in client.calls)
+    for sql, params in client.calls:
+        if "FROM request_aggregates" in sql:
+            assert "bucket_start < {end:DateTime64(3)}" in sql
+            assert params and params["end"] == end
 
     client.calls.clear()
     hs_dashboard.dashboard_aggregates(

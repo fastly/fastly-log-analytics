@@ -25,6 +25,11 @@ interface DashboardBounds {
   anchorMs: number
 }
 
+const inverseFilterMode: Record<FilterMode, FilterMode> = {
+  include: 'exclude', exclude: 'include', '~': '!~', '!~': '~',
+  '>': '<=', '<=': '>', '<': '>=', '>=': '<',
+}
+
 function computeCompareRange(
   startTime: string,
   endTime: string,
@@ -98,7 +103,7 @@ interface FilterState {
   toggleFilterMode: (id: string) => void
   toggleCompareMode: () => void
   setCompareRange: (start: string | null, end: string | null) => void
-  setComparePreset: (preset: ComparePreset) => void
+  setComparePreset: (preset: ComparePreset, start?: string, end?: string) => void
   setDashboardContext: (ctx: {
     bounds: DashboardBounds | null
     availability: Partial<Record<string, boolean>> | null
@@ -149,7 +154,13 @@ export const useFilterStore = create<FilterState>((set, get) => ({
   // Preset pill click. Records the label so the URL persists as
   // ?range=<label> and reload re-derives [now-duration, now].
   setRelativeRange: (relativeRange, startTime, endTime) =>
-    set({ startTime, endTime, isAutoRange: false, relativeRange }),
+    set((state) => {
+      const compare = state.compareMode && computeCompareRange(startTime, endTime, state.comparePreset)
+      return {
+        startTime, endTime, isAutoRange: false, relativeRange,
+        ...(compare ? { compareStartTime: compare.start, compareEndTime: compare.end } : {}),
+      }
+    }),
 
   resetRange: () => set({ isAutoRange: true, relativeRange: null }),
 
@@ -171,6 +182,7 @@ export const useFilterStore = create<FilterState>((set, get) => ({
         startTime: s.toISOString(),
         endTime: e.toISOString(),
         compareMode: nextMode,
+        comparePreset: 'previous',
         compareStartTime: compStart.toISOString(),
         compareEndTime: compEnd.toISOString()
       }
@@ -178,12 +190,12 @@ export const useFilterStore = create<FilterState>((set, get) => ({
     return { compareMode: nextMode }
   }),
 
-  setCompareRange: (startTime, endTime) => set({ compareStartTime: startTime, compareEndTime: endTime }),
+  setCompareRange: (startTime, endTime) =>
+    set({ comparePreset: 'custom', compareStartTime: startTime, compareEndTime: endTime }),
 
-  setComparePreset: (preset) => {
-    const state = get()
-    if (preset !== 'custom' && preset !== 'off' && state.startTime && state.endTime) {
-      const comp = computeCompareRange(state.startTime, state.endTime, preset)
+  setComparePreset: (preset, start = get().startTime, end = get().endTime) => {
+    if (preset !== 'custom' && preset !== 'off' && start && end) {
+      const comp = computeCompareRange(start, end, preset)
       if (comp) {
         set({
           comparePreset: preset,
@@ -235,7 +247,7 @@ export const useFilterStore = create<FilterState>((set, get) => ({
   toggleFilterMode: (id) => set((state) => ({
     filters: state.filters.map(f =>
       f.id === id
-        ? { ...f, mode: f.mode === 'include' ? 'exclude' : 'include' }
+        ? { ...f, mode: inverseFilterMode[f.mode] }
         : f
     )
   })),

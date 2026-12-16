@@ -8,6 +8,7 @@ import type { ColumnDef } from '@/lib/table'
 import type { DataTableReadonly as DataTableReadonlyType } from '@/components/DataTable'
 import { formatBytes, formatCount } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
+import { asFilterSpecs, type FiltersPayload } from '@/types/api'
 import type { AssetHelpContent } from './AssetsSummaryAndHelp'
 
 const DataTableReadonly = dynamic(
@@ -23,8 +24,21 @@ export interface AssetsTableProps<T> {
   rows: T[]
   isLoading: boolean
   isDeferred?: boolean
-  /** Dashboard deep link up to and including `filter_url=`; the asset URL is appended encoded. */
   urlHrefPrefix: string
+  filters?: FiltersPayload
+}
+
+function assetUrlHref(prefix: string, url: string, filters?: FiltersPayload): string {
+  if (!url.includes('*') && (!filters || Object.keys(filters).length === 0)) {
+    return `${prefix}&filter_url=${encodeURIComponent(url)}`
+  }
+  // The clicked row already satisfies the positive URL filters. Adding another positive would OR them.
+  const exclusions = asFilterSpecs(filters?.url).filter(s => s.mode === 'exclude' || s.mode === '!~')
+  const exact = url.includes('*')
+    ? { mode: '~', values: [`^${url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`] }
+    : { mode: 'include', values: [url] }
+  const payload = { ...filters, url: exclusions.length ? [...exclusions, exact] : exact }
+  return `${prefix}&filters=${encodeURIComponent(JSON.stringify(payload))}`
 }
 
 export function UrlCell({ url, href }: { url: string; href: string }) {
@@ -61,7 +75,7 @@ function DeferredBlock({ message }: { message: string }) {
   )
 }
 
-export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, urlHrefPrefix }: AssetsTableProps<LargeUncompressedRow>) {
+export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, urlHrefPrefix, filters }: AssetsTableProps<LargeUncompressedRow>) {
   const columns = React.useMemo<ColumnDef<LargeUncompressedRow>[]>(
     () => [
       {
@@ -69,7 +83,7 @@ export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, ur
         header: 'Static Asset URL',
         accessorFn: (r) => r.url,
         size: 320,
-        cell: ({ row }) => <UrlCell url={row.original.url} href={`${urlHrefPrefix}${encodeURIComponent(row.original.url)}`} />,
+        cell: ({ row }) => <UrlCell url={row.original.url} href={assetUrlHref(urlHrefPrefix, row.original.url, filters)} />,
       },
       {
         id: 'requests',
@@ -103,7 +117,7 @@ export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, ur
         ),
       },
     ],
-    [urlHrefPrefix],
+    [urlHrefPrefix, filters],
   )
 
   if (isLoading) return <LoadingBlock message="Scanning uncompressed static assets..." />
@@ -120,7 +134,7 @@ export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, ur
   )
 }
 
-export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix }: AssetsTableProps<LowTtlRow>) {
+export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix, filters }: AssetsTableProps<LowTtlRow>) {
   const columns = React.useMemo<ColumnDef<LowTtlRow>[]>(
     () => [
       {
@@ -128,7 +142,7 @@ export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix
         header: 'Static Asset URL',
         accessorFn: (r) => r.url,
         size: 320,
-        cell: ({ row }) => <UrlCell url={row.original.url} href={`${urlHrefPrefix}${encodeURIComponent(row.original.url)}`} />,
+        cell: ({ row }) => <UrlCell url={row.original.url} href={assetUrlHref(urlHrefPrefix, row.original.url, filters)} />,
       },
       {
         id: 'asset_type',
@@ -162,7 +176,7 @@ export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix
         ),
       },
     ],
-    [urlHrefPrefix],
+    [urlHrefPrefix, filters],
   )
 
   if (isLoading) return <LoadingBlock message="Detecting low cache-TTL hotspots..." />
@@ -187,6 +201,7 @@ export function AssetsHotspotsSection({
   isLoading,
   isDeferred = false,
   urlFilterHrefPrefix,
+  filters,
   onSelectHelp,
 }: {
   largeUncompressed: LargeUncompressedRow[]
@@ -196,6 +211,7 @@ export function AssetsHotspotsSection({
   isLoading: boolean
   isDeferred?: boolean
   urlFilterHrefPrefix: string
+  filters: FiltersPayload
   onSelectHelp: (help: AssetHelpContent) => void
 }) {
   return (
@@ -225,7 +241,7 @@ export function AssetsHotspotsSection({
         </p>
         {encodingUnavailable
           ? <DeferredBlock message="Scan unavailable. The selected range is missing resp_header_content_encoding." />
-          : <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />}
+          : <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
       </div>
 
       <div
@@ -253,7 +269,7 @@ export function AssetsHotspotsSection({
         </p>
         {ttlUnavailable
           ? <DeferredBlock message="Scan unavailable. The selected range is missing ttl." />
-          : <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />}
+          : <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
       </div>
     </div>
   )

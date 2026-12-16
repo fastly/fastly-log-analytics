@@ -83,7 +83,7 @@ interface TrafficChartProps {
   trend: string; setTrend: (t: string) => void; config: ReportConfiguration; intervalButtons: React.ReactNode
   trafficData: PlotlyTrace[]; chartLayout: PlotlyLayout; hiddenCategories: ReadonlySet<string>
   toggleCategory: (cat: string) => void; isReady: boolean; isLoadingAggs: boolean; isFetchingAggs: boolean
-  transformPending: boolean; aggregates: DashboardAggregates | null | undefined
+  transformPending: boolean; aggregates: (DashboardAggregates & { total_rows?: number }) | null | undefined
   onChartRelayout: (event: PlotlyRelayoutEvent) => void; startTime: string | null; endTime: string | null; timezone: string
 }
 
@@ -139,12 +139,14 @@ export function TrafficChart({
     return elements
   })()
 
-  const emptyMessage =
-    (metric === 'ttfb' || metric === 'ttfb_ms') && !areCatalogRequirementsMet('dashboard_metric_ttfb', isFieldActive)
-      ? (GENERATED_WIDGET_PREREQS.dashboard_metric_ttfb.prereq_message ?? 'No logs found for this period.')
-      : metric === 'req_size' && !areCatalogRequirementsMet('dashboard_metric_req_size', isFieldActive)
-        ? (GENERATED_WIDGET_PREREQS.dashboard_metric_req_size.prereq_message ?? 'No logs found for this period.')
-        : 'No logs found for this period.'
+  const prerequisite = metric === 'ttfb' || metric === 'ttfb_ms'
+    ? 'dashboard_metric_ttfb'
+    : metric === 'req_size' ? 'dashboard_metric_req_size' : null
+  const emptyMessage = prerequisite && !areCatalogRequirementsMet(prerequisite, isFieldActive)
+    ? GENERATED_WIDGET_PREREQS[prerequisite].prereq_message
+    : (aggregates?.total_rows ?? 0) > 0
+      ? 'No measurements for this metric in the selected period.'
+      : 'No logs found for this period.'
 
   return (
     <div className="border rounded-lg p-4 flex flex-col relative overflow-hidden">

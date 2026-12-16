@@ -7,7 +7,7 @@ import { HelpDialog } from '@/components/ui/confirm-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatBytes, formatCount, formatPercent } from '@/lib/utils'
-import type { FiltersPayload } from '@/types/api'
+import { asFilterSpecs, type FiltersPayload } from '@/types/api'
 import { cacheOutcome, type CacheOutcome } from '@/lib/cloud-engine/cache-state'
 import type { AssetsAggregates } from './AssetsTables'
 
@@ -45,33 +45,45 @@ export const COMPRESSION_COLORS: Record<string, string> = {
   uncompressed: 'bg-slate-300 dark:bg-slate-700',
 }
 
-export function buildAssetFilterQueryString(assetType: string): string {
-  const images = ['*.png', '*.jpg', '*.jpeg', '*.gif', '*.svg', '*.webp', '*.ico']
-  const documents = ['*.pdf', '*.doc', '*.docx', '*.xls', '*.xlsx', '*.ppt', '*.pptx', '*.txt', '*.csv', '*.zip', '*.tar', '*.gz', '*.tgz', '*.rar', '*.7z']
-  const jscss = ['*.js', '*.mjs', '*.css']
-  const fonts = ['*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot']
-  const video = ['*.m3u8', '*.ts', '*.mp4', '*.m4s', '*.webm']
+const assetExtensions: Record<string, string[]> = {
+  Images: ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico'],
+  Documents: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'zip', 'tar', 'gz', 'tgz', 'rar', '7z'],
+  'JavaScript/CSS': ['js', 'mjs', 'css'],
+  Fonts: ['woff', 'woff2', 'ttf', 'otf', 'eot'],
+  Video: ['m3u8', 'ts', 'mp4', 'm4s', 'webm'],
+}
 
-  let filterPayload: FiltersPayload = {}
-
-  if (assetType === 'Images') {
-    filterPayload = { url: { mode: 'include', values: images } }
-  } else if (assetType === 'Documents') {
-    filterPayload = { url: { mode: 'include', values: documents } }
-  } else if (assetType === 'JavaScript/CSS') {
-    filterPayload = { url: { mode: 'include', values: jscss } }
-  } else if (assetType === 'Fonts') {
-    filterPayload = { url: { mode: 'include', values: fonts } }
-  } else if (assetType === 'Video') {
-    filterPayload = { url: { mode: 'include', values: video } }
-  } else if (assetType === 'API/Dynamic') {
-    const allStatic = [...images, ...documents, ...jscss, ...fonts, ...video]
-    filterPayload = { url: { mode: 'exclude', values: allStatic } }
+export function buildAssetFilterQueryString(assetType: string, filters: FiltersPayload = {}): string {
+  const dynamic = assetType === 'API/Dynamic'
+  const extensions = dynamic ? Object.values(assetExtensions).flat() : assetExtensions[assetType]
+  if (!Array.isArray(extensions)) return ''
+  // Inline (?i) isn't portable between the browser and RE2.
+  const suffix = extensions.join('|').replace(/[a-z]/g, c => `[${c}${c.toUpperCase()}]`)
+  const pattern = `^[^?#]*[.](${suffix})([?#]|$)`
+  const specs = asFilterSpecs(filters.url)
+  const positives = specs.filter(s => s.mode !== 'exclude' && s.mode !== '!~')
+  let url: FiltersPayload[string]
+  if (!dynamic && positives.length > 0) {
+    // Cloud ORs positive URL pills. Intersect literal choices locally, never widen a pattern.
+    if (positives.some(s => s.mode !== 'include' || s.values?.some(v => String(v).includes('*')))) return ''
+    const matches = new RegExp(pattern)
+    const values = positives.flatMap(s => s.values ?? []).filter(v => matches.test(String(v)))
+    if (!values.length) return ''
+    url = [...specs.filter(s => s.mode !== 'include'), { mode: 'include', values }]
   } else {
-    return ''
+    url = [...specs, { mode: dynamic ? '!~' : '~', values: [pattern] }]
   }
+  return `&filters=${encodeURIComponent(JSON.stringify({ ...filters, url: url.length === 1 ? url[0] : url }))}`
+}
 
-  return `&filters=${encodeURIComponent(JSON.stringify(filterPayload))}`
+function AssetDashboardLink({ href, className, children }: { href: string; className: string; children: React.ReactNode }) {
+  if (!href) return <span className="text-xs text-muted-foreground">{children}</span>
+  return (
+    <Link href={href} prefetch={false} target="_blank" rel="noopener noreferrer" className={className}
+      title="Click to view these requests on the Dashboard">
+      {children}
+    </Link>
+  )
 }
 
 export function MissingAssetFieldsBanner({
@@ -166,6 +178,7 @@ export function AssetsOverviewGrid({
           else if (row.asset_type === 'Fonts') icon = Database
 
           const IconComponent = icon
+          const query = getFilterQueryString(row.asset_type)
 
           return (
             <div
@@ -189,16 +202,12 @@ export function AssetsOverviewGrid({
                     <HelpCircle className="h-4 w-4" />
                   </button>
                 </h4>
-                <Link
-                  href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(row.asset_type)}`}
-                  prefetch={false}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <AssetDashboardLink
+                  href={query && `/dashboard?service=${activeServiceId}${getTimeQueryString()}${query}`}
                   className="text-xs font-medium text-muted-foreground px-2.5 py-1 bg-muted hover:bg-primary hover:text-primary-foreground hover:shadow-sm cursor-pointer transition-all rounded-full"
-                  title="Click to view these requests on the Dashboard"
                 >
                   {formatCount(row.requests)} reqs
-                </Link>
+                </AssetDashboardLink>
               </div>
 
               <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border">
@@ -282,22 +291,19 @@ export function AssetsEfficiencySection({
                 {breakdown.map((row) => {
                   const type = row.asset_type
                   const typeStatuses = cachePerf.filter((c) => c.asset_type === type)
+                  const query = getFilterQueryString(type)
                   const totalRequests = typeStatuses.reduce((acc, curr) => acc + curr.requests, 0)
 
                   return (
                     <div key={type} className="space-y-2">
                       <div className="flex justify-between items-center text-sm">
                         <span className="font-semibold">{type}</span>
-                        <Link
-                          href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(type)}`}
-                          prefetch={false}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <AssetDashboardLink
+                          href={query && `/dashboard?service=${activeServiceId}${getTimeQueryString()}${query}`}
                           className="text-muted-foreground text-xs hover:text-primary hover:underline transition-colors cursor-pointer font-medium"
-                          title="Click to view these requests on the Dashboard"
                         >
                           {formatCount(totalRequests)} requests
-                        </Link>
+                        </AssetDashboardLink>
                       </div>
                       <div className="h-6 w-full bg-muted rounded-md overflow-hidden flex">
                         {typeStatuses.map((statusRow) => {
@@ -379,22 +385,19 @@ export function AssetsEfficiencySection({
                 {breakdown.map((row) => {
                   const type = row.asset_type
                   const typeComp = compPerf.filter((c) => c.asset_type === type)
+                  const query = getFilterQueryString(type)
                   const totalRequests = typeComp.reduce((acc, curr) => acc + curr.requests, 0)
 
                   return (
                     <div key={type} className="space-y-2">
                       <div className="flex justify-between items-center text-sm">
                         <span className="font-semibold">{type}</span>
-                        <Link
-                          href={`/dashboard?service=${activeServiceId}${getTimeQueryString()}${getFilterQueryString(type)}`}
-                          prefetch={false}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <AssetDashboardLink
+                          href={query && `/dashboard?service=${activeServiceId}${getTimeQueryString()}${query}`}
                           className="text-muted-foreground text-xs hover:text-primary hover:underline transition-colors cursor-pointer font-medium"
-                          title="Click to view these requests on the Dashboard"
                         >
                           {formatCount(totalRequests)} requests
-                        </Link>
+                        </AssetDashboardLink>
                       </div>
                       <div className="h-6 w-full bg-muted rounded-md overflow-hidden flex">
                         {typeComp.map((compRow) => {

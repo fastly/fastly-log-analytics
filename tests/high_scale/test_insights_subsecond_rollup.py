@@ -622,7 +622,7 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     second_sql = seen_history_sqls[-1]
     oldest_cached_hour = int((now - timedelta(hours=36)).timestamp())
     assert f"toDateTime({oldest_cached_hour}" not in second_sql
-    assert "min(h_earliest) AS earliest" in second_sql
+    assert "minOrNull(h_earliest) AS earliest" in second_sql
     assert "groupArray(h_earliest) AS hour_earliest" in second_sql
     assert "groupArray(h_min_prob) AS hour_min_probs" in second_sql
     assert "groupArray(earliest)" not in second_sql
@@ -854,6 +854,54 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
     assert "countIf(has_tls) AS tls_populated" in outer_select
     assert "countIf(is_v6) AS ipv6_rows" in outer_select
     assert res.model_dump()["fingerprint_coverage"]["tls_ciphers_sha"] == 0.4
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_baseline_history_excludes_the_evaluation_window(monkeypatch: pytest.MonkeyPatch, filtered: bool) -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    end = datetime(2025, 1, 9, 12, 30, tzinfo=UTC)
+    split = end - timedelta(hours=2)
+    fx = _Fixture()
+    rows = [fx.request(split - timedelta(hours=h), elapsed=1000) for h in (3, 1, 0)]
+    unrelated = fx.request(split - timedelta(hours=5), url="/other")
+    if not filtered:
+        unrelated["service_id"] = "other"
+    fx.insert("request_facts", "request", [*rows, unrelated])
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        service = make_ch_test_service(EmbeddedInsightClient(db), SERVICE, b"")
+        for baseline, clamp, expected in ((4, None, "3.0h"), (2, None, None), (2, 2.5, "1.0h"), (2, 1, "1.0h")):
+            pending = []
+            payload, partial = evaluator._evaluate(
+                service,
+                2,
+                baseline,
+                (split - timedelta(hours=clamp)).isoformat() if clamp else None,
+                end.isoformat(),
+                False,
+                "url = '/ok'" if filtered else "",
+                {},
+                frozenset({"timestamp", "country", "url", "elapsed"}),
+                on_meta=pending.append,
+                max_workers=1,
+            )
+            assert not partial
+            cards = {card["id"]: card for card in payload["insights"]}
+            assert cards["tail_latency"]["severity"] == "clean"
+            current = cards["new_country_traffic"]
+            interim = next(card for card in pending[0]["insights"] if card["id"] == "new_country_traffic")
+            if expected:
+                assert f"only {expected} available" in current["summary"] == interim["summary"]
+                assert current["severity"] == "info"
+            else:
+                assert current["severity"] == "clean"
+                assert interim["placeholder"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])

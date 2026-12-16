@@ -1462,6 +1462,16 @@ describe('FilterBar, ActiveFiltersBanner, AddFilterDialogContent & FilterValueCe
   })
 
   describe('FilterBar — filter chip rendering', () => {
+    it('keeps the selected comparison offset when switching rolling ranges', () => {
+      useFilterStore.getState().toggleCompareMode()
+      render(<FilterBar />)
+      fireEvent.click(screen.getByTitle('Same window, 7 days earlier'))
+      fireEvent.click(screen.getByRole('button', { name: '3h' }))
+      const current = useFilterStore.getState()
+      expect(Date.parse(current.startTime) - Date.parse(current.compareStartTime!)).toBe(7 * 86_400_000)
+      expect(Date.parse(current.endTime) - Date.parse(current.compareEndTime!)).toBe(7 * 86_400_000)
+    })
+
     it('preserves date drafts until the committed range changes', () => {
       act(() => {
         useFilterStore.getState().setRange('2026-01-02T01:00:00Z', '2026-01-02T02:00:00Z')
@@ -1660,6 +1670,17 @@ describe('FilterBar, ActiveFiltersBanner, AddFilterDialogContent & FilterValueCe
   })
 
   describe('ActiveFiltersBanner', () => {
+    it('distinguishes filters applied to Insights from filters carried to Alerts', () => {
+      useFilterStore.getState().toggleEdgeOnly()
+      vi.mocked(usePathname).mockReturnValue('/insights/')
+      const { rerender } = render(<ActiveFiltersBanner />)
+      expect(screen.getByRole('region')).toHaveTextContent(/applied to insights/i)
+      expect(screen.getByRole('region')).not.toHaveTextContent(/don't affect/i)
+      vi.mocked(usePathname).mockReturnValue('/alerts')
+      rerender(<ActiveFiltersBanner />)
+      expect(screen.getByRole('region')).toHaveTextContent(/don't affect this page/i)
+    })
+
     it('renders nothing when no filters and edgeOnly is off', () => {
       const { container } = render(<ActiveFiltersBanner />)
       expect(container.firstChild).toBeNull()
@@ -2310,8 +2331,8 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
       ['loading skeleton when aggregates undefined', { isReady: false, aggregates: undefined }, 'Initializing...', false],
       ['worker transform pending skeleton', { aggregates: { time_series: [{ time: '2026-01-01T00:00:00Z', value: 1 }] }, trafficData: [], transformPending: true }, 'Crunching logs...', false],
       ['empty state when trafficData is empty', { aggregates: { time_series: [] }, trafficData: [] }, 'No logs found for this period.', false],
-      ['Group C hint when ttfb is not active', { metric: 'ttfb_client', aggregates: { time_series: [] }, trafficData: [] }, 'Requires Infrastructure (Group C) fields to be enabled in Fastly logging.', false],
-      ['neutral no-logs copy when ttfb IS active', { metric: 'ttfb_client', aggregates: { time_series: [] }, trafficData: [] }, 'No logs found for this period.', true],
+      ['Group C hint when ttfb is not active', { metric: 'ttfb_ms', aggregates: { time_series: [] }, trafficData: [] }, 'Requires Infrastructure (Group C) fields to be enabled in Fastly logging.', false],
+      ['neutral no-logs copy when ttfb IS active', { metric: 'ttfb_ms', aggregates: { total_rows: 0, time_series: [] }, trafficData: [] }, 'No logs found for this period.', true],
     ])('renders %s', (_label, overrides, expectedText, activateTtfb) => {
       if (activateTtfb) mocks.activeFields.add('ttfb')
       renderChart(overrides)

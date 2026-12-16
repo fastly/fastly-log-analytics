@@ -36,7 +36,15 @@ vi.mock('@tanstack/react-virtual', async () => (await import('@/__tests__/helper
 vi.mock('@/lib/cloud-engine/adapter', () => ({ handleCloudAnalyticalRequest: async () => null }))
 
 vi.mock('@/components/Map/NetworkMap', () => ({
-  NetworkMap: ({ data }: { data?: { cities?: unknown[] } }) => <div data-testid="map">{data?.cities?.length ?? 0} cities</div>,
+  NetworkMap: ({ data, error, isLoading, onAsnChange }: {
+    data?: { cities?: unknown[] }; error?: unknown; isLoading: boolean; onAsnChange: (asn: string) => void
+  }) => (
+    <>
+      <div data-testid="map">{data ? `${data.cities?.length ?? 0} cities` : isLoading ? 'Loading' : error ? 'Failed' : 'Empty'}</div>
+      <button onClick={() => onAsnChange('64500')}>Select AS64500</button>
+      <button onClick={() => onAsnChange('64501')}>Select AS64501</button>
+    </>
+  ),
 }))
 
 vi.mock('@/components/PlotlyChart', () => ({
@@ -123,6 +131,25 @@ afterEach(() => {
 })
 
 describe('NetworkClient on Cloud', () => {
+  it('does not show global cities or the last ASN while a selected ASN is loading or fails', async () => {
+    setCloudModeRuntime(false)
+    recordNetworkBundle(coreResponse())
+    server.use(http.post(`${getApiBase()}/api/network-health`, async ({ request }) => {
+      const body = await request.json() as { map_asn: string }
+      return body.map_asn === '64500'
+        ? HttpResponse.json({ ...coreResponse(), cities: [{ name: 'Lisbon' }, { name: 'Porto' }] })
+        : HttpResponse.json({ detail: 'Map unavailable' }, { status: 503 })
+    }))
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    await screen.findByText('1 cities')
+    fireEvent.click(screen.getByText('Select AS64500'))
+    expect(screen.getByTestId('map')).toHaveTextContent('Loading')
+    await screen.findByText('2 cities')
+    fireEvent.click(screen.getByText('Select AS64501'))
+    expect(screen.getByTestId('map')).toHaveTextContent('Loading')
+    await waitFor(() => expect(screen.getByTestId('map')).toHaveTextContent('Failed'))
+  })
+
   it.each([true, false])('does not present an empty response as zero network health (Cloud: %s)', async (cloud) => {
     setCloudModeRuntime(cloud)
     recordNetworkBundle({

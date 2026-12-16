@@ -1246,8 +1246,8 @@ def shape_security_threat_intel_row(
         "requests": int(requests or 0),
         "top_country": top_country or "Unknown",
         "matched_waf_rules_count": int(matched_waf_rules_count) if matched_waf_rules_count is not None else None,
-        "bot_percentage": float(bot_percentage or 0.0),
-        "is_anonymized_proxy": bool(int(is_anonymized_proxy)) if is_anonymized_proxy is not None else False,
+        "bot_percentage": float(bot_percentage) if bot_percentage is not None else None,
+        "is_anonymized_proxy": bool(int(is_anonymized_proxy)) if is_anonymized_proxy is not None else None,
     }
 
 

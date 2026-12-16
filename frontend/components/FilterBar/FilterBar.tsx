@@ -76,6 +76,7 @@ export const FilterBar = React.memo(function FilterBar() {
     compareEndTime,
     toggleCompareMode,
     setCompareRange,
+    setComparePreset,
   } = useFilterStore(
     useShallow((state) => ({
       startTime: state.startTime,
@@ -95,6 +96,7 @@ export const FilterBar = React.memo(function FilterBar() {
       compareEndTime: state.compareEndTime,
       toggleCompareMode: state.toggleCompareMode,
       setCompareRange: state.setCompareRange,
+      setComparePreset: state.setComparePreset,
     }))
   )
 
@@ -173,17 +175,14 @@ export const FilterBar = React.memo(function FilterBar() {
   ])
 
   const applyComparePreset = React.useCallback(
-    (offsetDays: number) => {
+    (preset: '1w' | '4w' | '1y') => {
       const primaryStartIso = parseFromInput(localStart, timezone) ?? startTime
       const primaryEndIso = parseFromInput(localEnd, timezone) ?? endTime
-      const offsetMs = offsetDays * 24 * 60 * 60 * 1000
-      const start = new Date(new Date(primaryStartIso).getTime() - offsetMs).toISOString()
-      const end = new Date(new Date(primaryEndIso).getTime() - offsetMs).toISOString()
       React.startTransition(() => {
-        setCompareRange(start, end)
+        setComparePreset(preset, primaryStartIso, primaryEndIso)
       })
     },
-    [localStart, localEnd, startTime, endTime, timezone, setCompareRange]
+    [localStart, localEnd, startTime, endTime, timezone, setComparePreset]
   )
 
   const handleReset = React.useCallback(() => {

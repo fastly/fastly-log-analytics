@@ -25,6 +25,7 @@ import {
   handleCacheCollapseDetail,
   CURRENT_WINDOW_INSIGHT_DETECTORS,
   fingerprintInputForInsight,
+  insightSourceFields,
   INSIGHT_DEFINITIONS,
   SELECTABLE_FINGERPRINT_INPUT_DETECTORS,
   build_insights_envelope,
@@ -452,7 +453,7 @@ export async function queryCloudInsights(
     : options.earliestLogAtMs != null && Number.isFinite(options.earliestLogAtMs)
       ? Math.min(Number(firstMs), options.earliestLogAtMs)
       : Number(firstMs);
-  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (end - effectiveFirstMs) / 3_600_000);
+  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (windowStartMs - effectiveFirstMs) / 3_600_000);
   const sourceRequirements = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
     ...requirement.required_fields,
     ...requirement.any?.map(({ field }) => field) ?? [],
@@ -562,10 +563,7 @@ export async function queryCloudInsights(
   const missingCoverage = new Set<string>();
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
-    const inputs = id === "impossible_distance"
-      ? requirement.required_fields.filter((field) => field !== "is_shield")
-      : requirement.required_fields;
-    const fields = [...inputs, ...filterFields];
+    const fields = [...insightSourceFields(id), ...filterFields];
     if (requirement.any?.length || SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(id)) {
       fields.push(selectedInputs[id] ?? coveredInputs[id] ?? fpCol);
     }

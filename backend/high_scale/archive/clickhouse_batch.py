@@ -597,7 +597,9 @@ def _event_uuid(value: Any, *, field: str) -> str:
 
 
 def _required_string(row: Mapping[str, Any], field: str, *, default: str | None = None) -> str:
-    value = row.get(field, default)
+    value = row.get(field)
+    if value is None and default is not None:
+        return default
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string")
     return value
@@ -645,6 +647,8 @@ def _string_map(row: Mapping[str, Any], field: str) -> dict[str, str]:
         raise ValueError(f"{field} must be a mapping")
     result: dict[str, str] = {}
     for key, item in value.items():
+        if item is None and isinstance(key, str):
+            continue
         if not isinstance(key, str) or not isinstance(item, str):
             raise ValueError(f"{field} keys and values must be strings")
         result[key] = item

@@ -26,6 +26,7 @@ from backend.repositories.insights.shaping import AUTH_PATHS
 
 from .rollup import ROLLUP_TABLE, _rollup_hour_sample_clause_and_weight, _to_rollup
 from .sql_queries import (
+    _BEACON_MODE,
     _CACHEABLE,
     _HIT,
     _P95,
@@ -2628,8 +2629,7 @@ def _build_beaconing(
         "agg AS (SELECT g_ip, entity, diversity, n_events, span_s, "
         "length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap, "
         "arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap, "
-        "arrayDistinct(gaps_arr) AS u_gaps, "
-        "arrayReduce('argMax', u_gaps, arrayMap(x -> tuple(countEqual(gaps_arr, x), -x), u_gaps)) AS mode_gap, "
+        f"{_BEACON_MODE} AS mode_gap, "
         "arrayAvg(x -> if(abs(x - mode_gap) <= 1, 1.0, 0.0), gaps_arr) AS modal_frac FROM meta) "
         "SELECT a.g_ip, a.entity, a.n_gaps, a.n_events, round(a.mean_gap, 2) AS avg_interval, "
         "round(a.sd_gap, 2) AS stddev_interval, "
