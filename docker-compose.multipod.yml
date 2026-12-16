@@ -155,6 +155,7 @@ services:
     - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
     volumes:
     - clickhouse-data:/var/lib/clickhouse
+    - ./clickhouse/config.d/resource_limits.xml:/etc/clickhouse-server/config.d/resource_limits.xml:ro
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
       interval: 10s

@@ -3,6 +3,7 @@
 import React, { useMemo, useState } from 'react'
 import { flexRender, useTable } from '@tanstack/react-table'
 import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
+import { sanitizeCsvCell } from '@/lib/exportCsv'
 import { DashboardTableData } from '@/types/api'
 import { useFilterStore, usePopGeoStore } from '@/stores/filterStore'
 import { Copy, Check, EyeOff, TrendingUp, TrendingDown, Search, Loader2, X } from 'lucide-react'
@@ -417,19 +418,10 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
 
   const handleCopyCSV = (e: React.MouseEvent) => {
     e.stopPropagation()
-    const header = `${field},count\n`
-    const rows = topItems.map(item => {
-      // CSV/formula-injection hardening: log fields are attacker-controlled
-      // (User-Agent, URL, Referer…). Prefix formula-leading values with a
-      // single quote so spreadsheets treat them as text, and double any
-      // embedded quotes so the value can't break out of its quoted column.
-      let val = String(item.label || item.value)
-      if (/^[=+\-@\t\r]/.test(val)) {
-        val = "'" + val
-      }
-      val = val.replace(/"/g, '""')
-      return `"${val}",${item.count}`
-    }).join('\n')
+    const header = `${sanitizeCsvCell(field)},count\n`
+    const rows = topItems.map(item =>
+      `${sanitizeCsvCell(item.label || item.value, true)},${sanitizeCsvCell(item.count)}`,
+    ).join('\n')
     copy(header + rows)
   }
 

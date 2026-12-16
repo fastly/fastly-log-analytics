@@ -120,7 +120,10 @@ export function ShareLoginForm() {
   const claimQuery = useQuery<{ expired: boolean; data: ClaimResponse | null }>({
     queryKey: queryKeys.shareInviteClaim(inviteToken),
     enabled: !IS_CLOUD_MODE && Boolean(inviteToken),
+    // A second POST consumes an already-claimed token and replaces the verified invite with a 404.
+    staleTime: 'static',
     retry: false,
+    retryOnMount: false,
     queryFn: async () => {
       const res = await analystFetch(`/api/share/claim/${encodeURIComponent(inviteToken!)}`, {
         method: 'POST',

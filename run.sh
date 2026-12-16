@@ -169,9 +169,6 @@ if [ "$DEV_MODE" = true ] && [ "$NO_RELOAD" = false ]; then
         --reload-exclude "node_modules" \
         --reload-exclude ".venv" \
         --reload-exclude ".git" \
-        --reload-exclude "*.db-wal" \
-        --reload-exclude "*.db-shm" \
-        --reload-exclude "*.sqlite*" \
         --reload-exclude "*.log" \
         --reload-exclude ".aider*" \
         --reload-exclude ".mypy_cache" \

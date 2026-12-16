@@ -10,7 +10,6 @@ import { GENERATED_WIDGET_PREREQS } from "@/lib/generated/catalogMeta.generated"
 import { productRoleIsAnalyst } from "@/types/product-role";
 import { getLatestBootstrapActiveServiceId } from "@/lib/cloud-engine/bootstrap-scope";
 
-export * from "./apiSsrProxy";
 export * from "./apiQueryKeys";
 export * from "./apiLogFields";
 

@@ -29,6 +29,17 @@ check_ratchet_counts() {
   echo "$ok_message"
 }
 
+# git_grep_matches <git grep args...>: print matches; no match (exit 1) is an empty success,
+# any other failure (invalid regex, git error) returns 2 so a guard can never pass open.
+git_grep_matches() {
+  local rc=0
+  git grep "$@" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "ERROR: git grep failed (exit $rc)" >&2
+    return 2
+  fi
+}
+
 # run_regex_ratchet <pattern> <baseline_table> <error_suffix> <remediation_hint> <ok_message> <pathspecs...>
 run_regex_ratchet() {
   local pattern="$1"
@@ -37,9 +48,12 @@ run_regex_ratchet() {
   local remediation_hint="$4"
   local ok_message="$5"
   shift 5
-  local counts
-  counts=$(git grep -nE "$pattern" -- "$@" 2>/dev/null \
-    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | cut -d: -f1 | sort | uniq -c || true)
+  local matches counts=""
+  matches=$(git_grep_matches -nE "$pattern" -- "$@") || exit 2
+  if [ -n "$matches" ]; then
+    counts=$(printf '%s\n' "$matches" \
+      | { grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || [ $? -eq 1 ]; } | cut -d: -f1 | sort | uniq -c) || exit 2
+  fi
   check_ratchet_counts "$counts" "$baseline" "$error_suffix" "$remediation_hint" "$ok_message"
 }
 
@@ -51,7 +65,7 @@ run_regex_ban() {
   local ok_message="$4"
   shift 4
   local matches
-  matches=$(git grep -nE "$pattern" -- "$@" 2>/dev/null || true)
+  matches=$(git_grep_matches -nE "$pattern" -- "$@") || exit 2
   if [ -n "$matches" ]; then
     echo "$error_header" >&2
     echo "$matches" >&2

@@ -24,7 +24,8 @@ if (ref.name =~ buildRefPattern) {
   cache = true
   buildContainers = true
 }
-if (ref.name =~ '^(origin/|refs/tags/)?v[0-9]+') {
+// Only immutable Git tags should move release image tags, never version branches.
+if (ref.name =~ '^refs/tags/v[0-9]+') {
   makeRelease = true
 }
 
@@ -94,7 +95,7 @@ fastlyPipeline(script: this) {
     }
     stage('Tag Release') {
       def commitTag = env.GIT_COMMIT ? env.GIT_COMMIT.take(12) : (env.BUILD_NUMBER ?: 'latest')
-      def releaseTag = ref.name.replaceFirst('^(origin/|refs/tags/)', '')
+      def releaseTag = ref.name.replaceFirst('^refs/tags/', '')
       if (!(releaseTag ==~ /^[A-Za-z0-9._-]+$/)) {
         error("Invalid tag ref: ${releaseTag}")
       }

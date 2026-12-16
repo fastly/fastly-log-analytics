@@ -5,7 +5,9 @@ import os
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _KNOWN_DEV_SECRETS = {
     "HIGH_SCALE_CURSOR_SECRET": "fla_local_dev_cursor_secret",
+    "CURSOR_SECRET": "fla_local_dev_cursor_secret",
     "SESSION_TOKEN_SECRET": "fla_local_dev_session_secret",
+    "CLICKHOUSE_PASSWORD": "fla_local_dev",
 }
 
 

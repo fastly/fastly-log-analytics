@@ -24,7 +24,7 @@ Template-time coherence gates for the deployment topology.
 {{- end -}}
 {{- if .Values.secrets.metadataDsn -}}
 {{- if not (or (hasPrefix "postgres://" .Values.secrets.metadataDsn) (hasPrefix "postgresql://" .Values.secrets.metadataDsn)) -}}
-{{- fail (printf "secrets.metadataDsn must be a Postgres DSN (postgres:// or postgresql://) per ADR-22; got %q." .Values.secrets.metadataDsn) -}}
+{{- fail "secrets.metadataDsn must be a Postgres DSN (postgres:// or postgresql://) per ADR-22." -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.adminGateway.enabled }}

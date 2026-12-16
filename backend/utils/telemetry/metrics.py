@@ -272,7 +272,7 @@ def record_sqlite_query(entry: dict) -> None:
     if entries is not None:
         entries.append(entry)
     record_telemetry_query(
-        engine="sqlite",
+        engine="postgres",
         sql=entry.get("sql", ""),
         duration_ms=entry.get("time_ms", 0.0),
     )

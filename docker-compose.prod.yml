@@ -110,11 +110,6 @@ services:
       - UVICORN_FORWARDED_ALLOW_IPS=127.0.0.1
       # Pass through DEBUG_RESPONSES from the host environment (defaults to false).
       - DEBUG_RESPONSES=${DEBUG_RESPONSES:-false}
-      # Graceful self-restart before the 12g cgroup OOM-SIGKILL: when RSS
-      # crosses 9000MB (~3GB headroom for the graceful drain) the backend
-      # SIGTERMs itself, uvicorn exits 0, and restart:unless-stopped brings up
-      # a fresh process. Set to 0 to disable.
-      - BACKEND_GRACEFUL_RESTART_RSS_MB=9000
       # Allocator tuning passthrough. The Dockerfile bakes the production
       # default (jemalloc background purge + 5s decay). Keep this default
       # byte-for-byte in sync with backend/Dockerfile's MALLOC_CONF; an empty
@@ -322,6 +317,7 @@ services:
     volumes: !override
       - /mnt/app-data/clickhouse:/var/lib/clickhouse
       - ./deploy/clickhouse/listen-loopback.xml:/etc/clickhouse-server/config.d/listen-loopback.xml:ro
+      - ./clickhouse/config.d/resource_limits.xml:/etc/clickhouse-server/config.d/resource_limits.xml:ro
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
       interval: 10s

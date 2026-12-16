@@ -22,7 +22,7 @@ ALLOWLIST=(
 )
 
 PATTERN='urllib\.request|urllib\.error|\burlopen\('
-offenders=$(git grep -lE "$PATTERN" -- 'backend/**/*.py' 'compute/cloud/' ':(exclude)backend/**/test_*.py' 2>/dev/null || true)
+offenders=$(git_grep_matches -lE "$PATTERN" -- 'backend/**/*.py' 'compute/cloud/' ':(exclude)backend/**/test_*.py') || exit 2
 
 check_allowlist_offenders \
   "$offenders" \

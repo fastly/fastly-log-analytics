@@ -86,7 +86,7 @@ function getNodeRequestFn(protocol: string) {
 }
 
 function apiProxyTarget(): string {
-  return (process.env.API_PROXY_URL || process.env.NEXT_PUBLIC_API_PROXY_URL || "http://caddy:80").replace(/\/+$/, "");
+  return (process.env.API_PROXY_URL || "http://caddy:80").replace(/\/+$/, "");
 }
 
 function isBenignDisconnectError(err: unknown): boolean {
@@ -108,7 +108,7 @@ function refusalToResponse(refusal: string): Response {
   if (refusal === "invalid admin gateway credential") {
     return Response.json({ error: "admin_gateway_invalid", detail: refusal }, { status: 401, headers });
   }
-  if (refusal === "cross-origin admin gateway request") {
+  if (refusal === "cross-origin admin gateway request" || refusal === "cross-origin local admin request") {
     return Response.json({ error: "admin_origin_not_allowed", detail: refusal }, { status: 403, headers });
   }
   if (refusal === "authenticated admin gateway required") {
@@ -159,7 +159,23 @@ function buildUpstreamHeaders(
     out["x-remote-analyst"] = "1";
     out["host"] = effectiveHost || targetUrl.host;
   } else {
+    const method = (request.method || "GET").toUpperCase();
+    const mutating = !IDEMPOTENT_METHODS.has(method);
+    const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+    const origin = request.headers.get("origin");
+    const expectedOrigin = `${reqUrl.protocol}//${effectiveHost.toLowerCase()}`;
+    const wrongOrigin = origin !== null && origin.toLowerCase() !== expectedOrigin;
+    if (mutating && (fetchSite === "cross-site" || fetchSite === "same-site" || wrongOrigin)) {
+      return { headers: {}, isAdmin: false, refusal: "cross-origin local admin request" };
+    }
     out["host"] = targetUrl.host;
+    // Rewrite verified same-origin browser headers to the upstream origin so the backend's local CSRF check accepts the proxied hop.
+    delete out["sec-fetch-site"];
+    if (origin !== null) {
+      out["origin"] = targetUrl.origin;
+    } else {
+      delete out["origin"];
+    }
   }
   out["connection"] = "close";
   return { headers: out, isAdmin: admin, refusal: null };

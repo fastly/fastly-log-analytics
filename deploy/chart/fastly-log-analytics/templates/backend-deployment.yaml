@@ -75,8 +75,6 @@ spec:
               value: {{ .Values.config.highScaleProfile | default "local" | quote }}
             - name: CORS_ORIGINS
               value: {{ .Values.config.corsOrigins | default "" | quote }}
-            - name: BACKEND_GRACEFUL_RESTART_RSS_MB
-              value: {{ .Values.config.backendGracefulRestartRssMb | quote }}
             - name: INSIGHTS_V2_MIGRATION_MAX_HOURS
               value: {{ .Values.config.insightsV2MigrationMaxHours | quote }}
             - name: INSIGHTS_V2_MIGRATION_INTERVAL_SECONDS

@@ -148,7 +148,6 @@ config:
   # Additional comma-separated hostnames to permit in LOCAL_HOSTS (e.g.
   # "backend-svc,frontend-svc" when service names differ from the release name).
   localHosts: ""
-  backendGracefulRestartRssMb: "9000"
   clickhouseUrl: "http://clickhouse:8123"
   clickhouseHost: "clickhouse"
   clickhousePort: "8123"

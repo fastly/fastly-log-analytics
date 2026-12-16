@@ -1,4 +1,4 @@
-import { proxyUpstreamRequest } from '@/lib/api'
+import { proxyUpstreamRequest } from '@/lib/apiSsrProxy'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'

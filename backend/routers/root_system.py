@@ -619,16 +619,25 @@ def health_check(
             overall_ok = False
         services_report.append(svc_state)
 
+    ch_client = None
     try:
         from backend.core.clickhouse import get_clickhouse_client
 
         ch_client = get_clickhouse_client()
-        if ch_client is not None and hasattr(ch_client, "health"):
+    except Exception:
+        logger.debug("deep health ClickHouse client lookup skipped/failed", exc_info=True)
+
+    if ch_client is not None and hasattr(ch_client, "health"):
+        try:
             ch_health = ch_client.health()
             if isinstance(ch_health, dict) and ch_health.get("ok") is False:
                 overall_ok = False
-    except Exception:
-        logger.debug("deep health ClickHouse probe skipped/failed", exc_info=True)
+                payload["clickhouse"] = {"status": "degraded"}
+        except Exception as e:
+            overall_ok = False
+            reason = redact_error_text(e)
+            payload["clickhouse"] = {"status": "degraded", "reason": reason}
+            logger.warning("deep health ClickHouse probe failed: %s", reason)
 
     payload["services"] = services_report
     payload["status"] = "ok" if overall_ok else "degraded"

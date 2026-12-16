@@ -54,6 +54,11 @@ def close_all_connections() -> None:
     close_all_pg_connections()
 
 
+def _transaction(con: Any) -> Any:
+    # Pooled Postgres connections are autocommit, so their `with con:` is a no-op.
+    return con.transaction() if hasattr(con, "transaction") else con
+
+
 def _exec_rowcount(sql: str, params: tuple[Any, ...], *, con: Any = None) -> bool:
     c = con or get_global_share_con()
     cur = c.execute(sql, params)
@@ -1482,7 +1487,7 @@ def create_remote_invite(
     parse_ip_whitelist(ip_whitelist)
     invite_id = str(uuid.uuid4())
     con = con or get_global_share_con()
-    with con:
+    with _transaction(con):
         con.execute(
             """INSERT INTO remote_invites
                 (id, name, email, passcode, expires_at, ip_whitelist, pii_policy, role,
@@ -1602,7 +1607,7 @@ def bind_invite_oauth_subject(invite_id: str, subject: str, *, con: Any = None) 
     con = con or get_global_share_con()
     if not subject:
         return False
-    with con:
+    with _transaction(con):
         con.execute(
             "UPDATE remote_invites SET oauth_subject=? WHERE id=? AND oauth_subject IS NULL", (subject, invite_id)
         )
@@ -1614,7 +1619,7 @@ def bind_invite_oauth_subject(invite_id: str, subject: str, *, con: Any = None) 
 
 def update_remote_invite_services(invite_id: str, service_ids: list[str], *, con: Any = None) -> None:
     con = con or get_global_share_con()
-    with con:
+    with _transaction(con):
         con.execute("DELETE FROM invite_services WHERE invite_id=?", (invite_id,))
         for sid in service_ids:
             con.execute("INSERT OR IGNORE INTO invite_services(invite_id, service_id) VALUES(?, ?)", (invite_id, sid))
@@ -1653,7 +1658,7 @@ def delete_remote_invite(invite_id: str, *, con: Any = None) -> bool:
 
 def mark_tos_accepted(invite_id: str, version: str, *, con: Any = None) -> None:
     con = con or get_global_share_con()
-    with con:
+    with _transaction(con):
         con.execute(
             "UPDATE remote_invites SET tos_accepted_at=?, tos_version=? WHERE id=?", (iso_z_now(), version, invite_id)
         )
@@ -1688,7 +1693,7 @@ def claim_token(
 ) -> dict | None:
     con = con or get_global_share_con()
     now = iso_z_now()
-    with con:
+    with _transaction(con):
         if check_ip_whitelist:
             pending = con.execute(
                 """SELECT t.invite_id, i.email, i.ip_whitelist, i.revoked
@@ -1813,7 +1818,7 @@ def import_backup(blob: bytes, passphrase: str, *, mode: str = "skip-collisions"
     existing_ids = {r["id"]: r["email"] for r in all_existing}
     existing_by_email = {r["email"].lower(): r["id"] for r in all_existing if not r["revoked"]}
     inserted = skipped = merged = 0
-    with con:
+    with _transaction(con):
         for inv in payload.invites:
             if not inv.id or not inv.id.strip():
                 raise ValueError("invite id is required in backup payload")
@@ -1888,7 +1893,7 @@ def gdpr_erase(email: str, reason: str, *, admin_actor: str = "admin", con: Any 
     if not email_lc:
         raise ValueError("email is required")
     recent_cutoff = iso_z(datetime.now(UTC) - timedelta(hours=24))
-    with con:
+    with _transaction(con):
         deleted = con.execute("DELETE FROM remote_invites WHERE lower(email)=?", (email_lc,)).rowcount or 0
         redacted = (
             con.execute(

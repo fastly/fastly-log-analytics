@@ -5,7 +5,7 @@ import { historyHoursFromExtents, pickInsightsDefault, quantizeAnchor, DEBUG_RES
 import type { Schema } from '@/types/api'
 import type { components } from '@/types/api.generated'
 
-import { classifySsrRequest, parseSsrJson, registerSsrHeaders, ssrUpstreamGet } from '@/lib/api'
+import { classifySsrRequest, parseSsrJson, registerSsrHeaders, ssrUpstreamGet } from '@/lib/apiSsrProxy'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { analyticsReportQueryKey } from '@/lib/report-query-key'
 import {

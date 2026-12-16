@@ -1195,16 +1195,14 @@ class RemoteAccessMiddleware(BaseHTTPMiddleware):
             not is_remote and host_header and not _local_host_allowed(host_header)
         ):
             return _harden(_error_json(400, "host_not_allowed", host=host_header))
-        if gateway_authenticated:
+        mutating = method not in ("GET", "HEAD", "OPTIONS")
+        if not is_remote and (mutating or gateway_authenticated):
+            fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
             origin = request.headers.get("origin")
-            cross_site = request.headers.get("sec-fetch-site") == "cross-site"
-            unsafe_origin = (
-                method not in ("GET", "HEAD", "OPTIONS")
-                and origin is not None
-                and origin.lower() != f"https://{host_header.lower()}"
-            )
-            if cross_site or unsafe_origin:
-                logger.warning("[remote_access] rejected cross-origin admin gateway request")
+            scheme = "https" if gateway_authenticated else request.url.scheme
+            wrong_origin = origin is not None and origin.lower() != f"{scheme}://{host_header.lower()}"
+            if fetch_site == "cross-site" or (mutating and (fetch_site == "same-site" or wrong_origin)):
+                logger.warning("[remote_access] rejected cross-origin admin request")
                 return _harden(_error_json(403, "admin_origin_not_allowed"))
         content_len = _parse_content_length(request)
         if content_len is None:
