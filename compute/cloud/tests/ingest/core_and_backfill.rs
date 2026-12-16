@@ -1383,8 +1383,11 @@ fn an_object_spanning_too_many_windows_is_quarantined_without_blocking_others() 
 #[test]
 fn cumulative_decompressed_bytes_per_tick_are_capped_and_the_rest_defers() {
     let fake = Fake::new(BASE + 7200);
+    fake.config_overrides
+        .borrow_mut()
+        .insert("ingest_segment_kib".into(), Some("24576".into()));
     let big = |at: i64, tag: &str| -> Vec<String> {
-        (0..130)
+        (0..75)
             .map(|i| line(at, &format!("{tag}{i}-{}", "x".repeat(200_000))))
             .collect()
     };

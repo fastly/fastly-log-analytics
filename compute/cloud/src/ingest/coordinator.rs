@@ -39,16 +39,17 @@ use std::{
 pub const PLAN_VERSION: u64 = 2;
 /// A plan with segment shards; releases without segments see it as another release's plan.
 pub const SEGMENT_PLAN_VERSION: u64 = 3;
-/// Default and largest decompressed bytes per segment (config `ingest_segment_kib`).
-pub const DEFAULT_SEGMENT_BYTES: u64 = worker::MAX_SEGMENT_BYTES;
+/// Default decompressed bytes per segment (config `ingest_segment_kib`).
+pub const DEFAULT_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 /// Assumed gzip/zstd ratio of NDJSON logs when pre-cutting an object by its compressed size. A
 /// higher real ratio leaves the open last segment to measure and re-cut the rest.
 const ESTIMATED_RATIO: u64 = 8;
-/// Most segments one object is cut into at a time: the largest object that can be measured, in
-/// default-size segments. A smaller `ingest_segment_kib` is raised to keep within it.
+/// Most segments one object is cut into at a time: bounded by the largest segment size so even
+/// worst-case per-shard metadata reserves fit `PLAN_BYTES`. A smaller `ingest_segment_kib` is
+/// raised to keep within it.
 pub const MAX_OBJECT_SEGMENTS: u64 =
-    convert::MAX_OBJECT_DECOMPRESSED_BYTES.div_ceil(DEFAULT_SEGMENT_BYTES);
+    convert::MAX_OBJECT_DECOMPRESSED_BYTES.div_ceil(worker::MAX_SEGMENT_BYTES);
 /// The SDK reads at most this much of a KV value, so a saved plan, with every result its
 /// pending shards may still add, stays within it.
 pub const PLAN_BYTES: usize = 2_097_152;
@@ -159,7 +160,7 @@ pub fn fanout_width(runtime: &impl Runtime) -> usize {
         .clamp(1, MAX_FANOUT)
 }
 
-/// Config `ingest_segment_kib` in bytes, clamped to `MIN_SEGMENT_BYTES..=DEFAULT_SEGMENT_BYTES`.
+/// Config `ingest_segment_kib` in bytes, clamped to `MIN_SEGMENT_BYTES..=worker::MAX_SEGMENT_BYTES`.
 pub fn segment_bytes(runtime: &impl Runtime) -> u64 {
     runtime
         .config("ingest_segment_kib")
@@ -167,7 +168,7 @@ pub fn segment_bytes(runtime: &impl Runtime) -> u64 {
         .flatten()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(DEFAULT_SEGMENT_BYTES, |kib| kib.saturating_mul(1024))
-        .clamp(MIN_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES)
+        .clamp(MIN_SEGMENT_BYTES, worker::MAX_SEGMENT_BYTES)
 }
 
 /// Config `ingest_relay`, clamped to `0..=worker::MAX_RELAY_SHARDS`; off by default.
@@ -204,6 +205,9 @@ pub struct Plan {
     /// Shards that failed with `worker_budget_stopped` in this plan.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub budget_stopped: BTreeSet<String>,
+    /// Last non-transient error recorded for each failing shard in this plan.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_errors: BTreeMap<String, String>,
     pub attempt: u32,
     pub lease_until: u64,
     #[serde(default)]
@@ -1900,6 +1904,7 @@ fn failure<R: Runtime>(ctx: &Ctx<'_, '_, R>, plan: &mut Plan, shard: &str, error
         plan.budget_stopped.insert(shard.to_owned());
     }
     let exhausted = !super::storage::transient_error(error) && {
+        plan.shard_errors.insert(shard.to_owned(), error.to_owned());
         let count = plan.failures.entry(shard.to_owned()).or_default();
         *count += 1;
         *count >= MAX_SHARD_FAILURES
@@ -1943,6 +1948,7 @@ fn hold_shard<R: Runtime>(
         .collect();
     plan.failures.remove(id);
     plan.budget_stopped.remove(id);
+    plan.shard_errors.remove(id);
     plan.results.insert(
         id.to_owned(),
         ShardResult {
@@ -1974,6 +1980,7 @@ fn fit_or_hold<R: Runtime>(
 ) {
     if projected_bytes(&next, json_len(scope)) <= PLAN_BYTES {
         next.budget_stopped.remove(id);
+        next.shard_errors.remove(id);
         *plan = next;
         return;
     }
@@ -1990,31 +1997,126 @@ fn fit_or_hold<R: Runtime>(
     );
 }
 
-/// Refines or holds shards whose keys exhausted `MAX_SHARD_FAILURES` with `worker_budget_stopped`
-/// in `old`: multi-key shards are split to single-key shards when they fit `PLAN_BYTES`, and keys
-/// whose shards were already a single object or segment (and cannot be subdivided further) are
-/// held with `worker_budget_stopped` so the rest of the plan can commit.
-fn replan_budget_stopped<R: Runtime>(
+fn shard_exhausted(plan: &Plan, id: &str) -> bool {
+    let stopped_code = convert::ConvertError::Stopped.code();
+    plan.failures.get(id).copied().unwrap_or(0) >= MAX_SHARD_FAILURES
+        && (plan.abandoning.as_deref() == Some("shard_failures")
+            || plan.budget_stopped.contains(id)
+            || plan.abandoning.as_deref() == Some(stopped_code)
+            || plan.shard_errors.contains_key(id))
+}
+
+fn shard_error_code(plan: &Plan, id: &str) -> String {
+    if let Some(code) = plan.shard_errors.get(id) {
+        return code.clone();
+    }
+    let stopped_code = convert::ConvertError::Stopped.code();
+    if plan.budget_stopped.contains(id) || plan.abandoning.as_deref() == Some(stopped_code) {
+        return stopped_code.to_owned();
+    }
+    plan.abandoning
+        .clone()
+        .unwrap_or_else(|| "shard_failures".to_owned())
+}
+
+fn subdividable_crash(code: &str, segment_bytes: u64) -> bool {
+    code != convert::ConvertError::Stopped.code()
+        && (code.starts_with("worker_") || code == "shard_failures")
+        && segment_bytes > MIN_SEGMENT_BYTES
+}
+
+fn cut_range(start: u64, end: Option<u64>, segment_bytes: u64) -> Vec<convert::Segment> {
+    match end {
+        Some(end) => {
+            let count = end.saturating_sub(start).div_ceil(segment_bytes).max(2);
+            (0..count)
+                .map(|i| convert::Segment {
+                    start: start + i * segment_bytes,
+                    end: if i + 1 < count {
+                        Some((start + (i + 1) * segment_bytes).min(end))
+                    } else {
+                        Some(end)
+                    },
+                })
+                .collect()
+        }
+        None => cut(start, 2, segment_bytes).collect(),
+    }
+}
+
+fn replace_shard_with_segments<R: Runtime>(
+    ctx: &Ctx<'_, '_, R>,
+    plan: &mut Plan,
+    id: &str,
+    segments: Vec<convert::Segment>,
+    scope: &str,
+    hold_reason: &str,
+) {
+    let count = segments.len();
+    if count < 2 || id.len() + 1 + (count - 1).to_string().len() > 16 {
+        hold_shard(
+            ctx,
+            plan,
+            id,
+            scope,
+            hold_reason,
+            format!(
+                "plan {} shard {id}: held after {MAX_SHARD_FAILURES} {hold_reason} failures",
+                plan.plan_id
+            ),
+        );
+        return;
+    }
+    let mut next = plan.clone();
+    let keys = next.shards.remove(id).unwrap_or_default();
+    next.segments.remove(id);
+    for (i, segment) in segments.into_iter().enumerate() {
+        let child = format!("{id}r{i}");
+        next.shards.insert(child.clone(), keys.clone());
+        next.segments.insert(child, segment);
+    }
+    fit_or_hold(ctx, plan, next, id, scope);
+}
+
+/// Refines or holds shards whose keys exhausted `MAX_SHARD_FAILURES` in `old`: multi-key shards
+/// are split to single-key shards when they fit `PLAN_BYTES`; single-key shards that crashed
+/// with a `worker_*` error above `MIN_SEGMENT_BYTES` are cut into smaller segments (`segment_bytes`
+/// halved in `cleanup_and_replan`); single-key shards that cannot subdivide further (`worker_budget_stopped`,
+/// `segment_bytes <= MIN_SEGMENT_BYTES`, or non-worker failures) are held so one poison object
+/// cannot trap the pipeline.
+fn replan_shard_failures<R: Runtime>(
     ctx: &Ctx<'_, '_, R>,
     old: &Plan,
     replanned: &mut Plan,
     scope: &str,
 ) {
+    let mut failed_keys = BTreeSet::new();
+    let mut single_split_keys = BTreeSet::new();
+    let mut subdivide: BTreeMap<String, Vec<(Option<convert::Segment>, String)>> = BTreeMap::new();
+    let mut hold_keys: BTreeMap<String, String> = BTreeMap::new();
     let stopped_code = convert::ConvertError::Stopped.code();
-    let mut stopped_keys = BTreeSet::new();
-    let mut unsplit_keys = BTreeSet::new();
     for (id, keys) in &old.shards {
-        let exhausted = old.failures.get(id).copied().unwrap_or(0) >= MAX_SHARD_FAILURES
-            && (old.budget_stopped.contains(id) || old.abandoning.as_deref() == Some(stopped_code));
-        if !exhausted {
+        if !shard_exhausted(old, id) {
             continue;
         }
-        stopped_keys.extend(keys.iter().cloned());
-        if keys.len() <= 1 {
-            unsplit_keys.extend(keys.iter().cloned());
+        let code = shard_error_code(old, id);
+        failed_keys.extend(keys.iter().cloned());
+        if code == stopped_code {
+            single_split_keys.extend(keys.iter().cloned());
+        }
+        if keys.len() == 1 {
+            let key = &keys[0];
+            if subdividable_crash(&code, old.segment_bytes) {
+                subdivide
+                    .entry(key.clone())
+                    .or_default()
+                    .push((old.segments.get(id).copied(), code));
+            } else {
+                hold_keys.entry(key.clone()).or_insert(code);
+            }
         }
     }
-    if stopped_keys.is_empty() {
+    if failed_keys.is_empty() {
         return;
     }
     let scope_json = json_len(scope);
@@ -2023,36 +2125,100 @@ fn replan_budget_stopped<R: Runtime>(
         let Some(keys) = replanned.shards.get(&id).cloned() else {
             continue;
         };
-        if keys.len() <= 1 || !keys.iter().any(|k| stopped_keys.contains(k)) {
+        if keys.len() <= 1 || !keys.iter().any(|k| failed_keys.contains(k)) {
             continue;
         }
+        let needs_single = keys
+            .iter()
+            .any(|k| hold_keys.contains_key(k) || single_split_keys.contains(k));
         let mut next = replanned.clone();
         next.shards.remove(&id);
-        for (i, key) in keys.iter().enumerate() {
-            next.shards
-                .insert(format!("{id}s{i:02}"), vec![key.clone()]);
+        if needs_single {
+            for (i, key) in keys.iter().enumerate() {
+                next.shards
+                    .insert(format!("{id}s{i:02}"), vec![key.clone()]);
+            }
+        } else {
+            let (left, right) = keys.split_at(keys.len() / 2);
+            next.shards.insert(format!("{id}a"), left.to_vec());
+            next.shards.insert(format!("{id}b"), right.to_vec());
         }
         if projected_bytes(&next, scope_json) <= PLAN_BYTES {
             *replanned = next;
         } else {
-            unsplit_keys.extend(keys);
+            for key in keys {
+                hold_keys
+                    .entry(key)
+                    .or_insert_with(|| "plan_too_large".to_owned());
+            }
         }
     }
-    let hold_ids: Vec<String> = replanned
+    let step_bytes = replanned.segment_bytes;
+    if step_bytes > 0 {
+        for (key, entries) in subdivide {
+            if hold_keys.contains_key(&key) {
+                continue;
+            }
+            let zstd_bytes = replanned
+                .raw_keys
+                .iter()
+                .position(|k| k == &key)
+                .and_then(|i| replanned.sizes.get(i).copied())
+                .unwrap_or(0);
+            let estimate = zstd_bytes.saturating_mul(ESTIMATED_RATIO);
+            for (old_seg, code) in entries {
+                let matching: Vec<String> = replanned
+                    .shards
+                    .iter()
+                    .filter(|(_, keys)| keys.len() == 1 && keys[0] == key)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for rid in matching {
+                    match (old_seg, replanned.segments.get(&rid).copied()) {
+                        (_, None) => {
+                            let count = estimate.div_ceil(step_bytes).max(2);
+                            let segs: Vec<_> = cut(0, count, step_bytes).collect();
+                            replace_shard_with_segments(ctx, replanned, &rid, segs, scope, &code);
+                        }
+                        (Some(old_s), Some(seg))
+                            if seg.start <= old_s.start
+                                && seg.end.is_none_or(|e| e > old_s.start) =>
+                        {
+                            let needs_split = match seg.end {
+                                Some(end) => end.saturating_sub(seg.start) > step_bytes,
+                                None => old_s.end.is_none() && seg.start == old_s.start,
+                            };
+                            if needs_split {
+                                let segs = cut_range(seg.start, seg.end, step_bytes);
+                                replace_shard_with_segments(
+                                    ctx, replanned, &rid, segs, scope, &code,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let hold_ids: Vec<(String, String)> = replanned
         .shards
         .iter()
-        .filter(|(_, keys)| keys.iter().any(|k| unsplit_keys.contains(k)))
-        .map(|(id, _)| id.clone())
+        .filter_map(|(id, keys)| {
+            keys.iter()
+                .find_map(|k| hold_keys.get(k))
+                .map(|reason| (id.clone(), reason.clone()))
+        })
         .collect();
-    for id in hold_ids {
+    for (id, reason) in hold_ids {
         hold_shard(
             ctx,
             replanned,
             &id,
             scope,
-            stopped_code,
+            &reason,
             format!(
-                "plan {} shard {id}: held after {MAX_SHARD_FAILURES} {stopped_code} failures",
+                "plan {} shard {id}: held after {MAX_SHARD_FAILURES} {reason} failures",
                 replanned.plan_id
             ),
         );
@@ -2279,6 +2445,7 @@ fn dispatch<R: Runtime>(
                     }
                     Ok(result) if valid_result(&plan, id, &keys, &result, &processed, &scope) => {
                         plan.failures.remove(id);
+                        plan.shard_errors.remove(id);
                         plan.results.insert(id.clone(), result);
                     }
                     _ => failure(ctx, &mut plan, id, "worker_result_invalid"),
@@ -2291,6 +2458,7 @@ fn dispatch<R: Runtime>(
                 next.shards.insert(format!("{id}a"), left.to_vec());
                 next.shards.insert(format!("{id}b"), right.to_vec());
                 next.failures.remove(id);
+                next.shard_errors.remove(id);
                 fit_or_hold(ctx, &mut plan, next, id, &scope);
             }
             "segment" | "windows" => {
@@ -2303,6 +2471,7 @@ fn dispatch<R: Runtime>(
                 match split {
                     Ok(()) => {
                         next.failures.remove(id);
+                        next.shard_errors.remove(id);
                         fit_or_hold(ctx, &mut plan, next, id, &scope);
                     }
                     Err("segment_id_too_long") => hold_shard(
@@ -2404,8 +2573,15 @@ fn resegment(plan: &mut Plan, id: &str, total: Option<u64>) -> Result<(), &'stat
     if plan.segment_bytes == 0 {
         return Err("worker_status_invalid");
     }
-    plan.segment_bytes = capped_segment_bytes(plan.segment_bytes, total.saturating_sub(start));
-    let count = total.saturating_sub(start).div_ceil(plan.segment_bytes);
+    let remaining = total.saturating_sub(start);
+    if remaining <= plan.segment_bytes.saturating_mul(2) && plan.segment_bytes > MIN_SEGMENT_BYTES {
+        plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
+    }
+    while remaining <= plan.segment_bytes && plan.segment_bytes > MIN_SEGMENT_BYTES {
+        plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
+    }
+    plan.segment_bytes = capped_segment_bytes(plan.segment_bytes, remaining);
+    let count = remaining.div_ceil(plan.segment_bytes);
     if count < 2 {
         return Err("worker_status_invalid");
     }
@@ -3060,6 +3236,28 @@ fn cleanup_and_replan<R: Runtime>(
         .zip(plan.sizes.iter().copied().chain(std::iter::repeat(0)))
         .collect();
     let replans = plan.replans + 1;
+    let halve = plan.shards.iter().any(|(id, keys)| {
+        keys.len() == 1
+            && shard_exhausted(&plan, id)
+            && subdividable_crash(&shard_error_code(&plan, id), plan.segment_bytes)
+    });
+    let next_segment_bytes = if halve {
+        (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES)
+    } else {
+        plan.segment_bytes
+    };
+    let layout_segment_bytes = match next_segment_bytes {
+        0 => 0,
+        bytes => {
+            let largest = objects
+                .iter()
+                .filter(|o| o.1 <= super::SEGMENT_READ_LIMIT as u64)
+                .map(|o| o.1.saturating_mul(ESTIMATED_RATIO))
+                .max()
+                .unwrap_or(0);
+            capped_segment_bytes(bytes, largest)
+        }
+    };
     let laid = layout(
         &objects,
         usize::MAX,
@@ -3068,7 +3266,7 @@ fn cleanup_and_replan<R: Runtime>(
         plan.window_s,
         ctx.period_s(),
         false,
-        plan.segment_bytes,
+        layout_segment_bytes,
     );
     let nonce = new_nonce(runtime)?;
     let schema = ctx.schema_hash.clone();
@@ -3084,12 +3282,14 @@ fn cleanup_and_replan<R: Runtime>(
         window_splits: BTreeMap::new(),
         failures: BTreeMap::new(),
         budget_stopped: BTreeSet::new(),
+        shard_errors: BTreeMap::new(),
         attempt,
         lease_until: 0,
         abandoning: None,
         replans,
         sweep_after: None,
         swept: false,
+        segment_bytes: next_segment_bytes,
         ..plan
     };
     let scope = scope(ctx.store.service);
@@ -3109,7 +3309,7 @@ fn cleanup_and_replan<R: Runtime>(
         &replanned.raw_keys,
         &replanned.nonce,
     );
-    replan_budget_stopped(ctx, &old, &mut replanned, &scope);
+    replan_shard_failures(ctx, &old, &mut replanned, &scope);
     replanned.version = plan_version(&replanned.segments);
     if save_fenced(ctx, &old_id, attempt, &replanned)? {
         write_log(

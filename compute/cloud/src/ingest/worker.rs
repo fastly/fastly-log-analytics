@@ -534,11 +534,15 @@ fn convert_shard<R: Runtime>(
             );
         }
         loaded.push(item);
-        if shard.keys.len() > 1
-            && (arrow_bytes > MAX_BATCH_ARROW_BYTES
-                || runtime.heap_mib().is_some_and(|mib| mib >= HEAP_SPLIT_MIB))
+        if arrow_bytes > MAX_BATCH_ARROW_BYTES
+            || runtime.heap_mib().is_some_and(|mib| mib >= HEAP_SPLIT_MIB)
         {
-            return Ok(Done::Split);
+            if shard.keys.len() > 1 {
+                return Ok(Done::Split);
+            }
+            if segmenting && segment.end.is_none() {
+                return Ok(Done::Segment(segment.start.saturating_add(decompressed)));
+            }
         }
     }
     // Each window owns its batches, so they are freed as soon as its files are written.

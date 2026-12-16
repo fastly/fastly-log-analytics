@@ -214,3 +214,171 @@ fn persistently_budget_stopping_single_segment_shard_is_held_on_replan_and_other
         .collect();
     assert_eq!(held_reasons, vec!["worker_budget_stopped".to_owned()]);
 }
+
+#[test]
+fn default_segment_bytes_pre_segments_above_eight_mib_estimated_and_allows_higher_override() {
+    assert_eq!(ingest::coordinator::DEFAULT_SEGMENT_BYTES, 4 * 1024 * 1024);
+    assert_eq!(ingest::worker::MAX_SEGMENT_BYTES, 24 * 1024 * 1024);
+
+    let fake = Fake::new();
+    let mut seed = 17u64;
+    let mut text = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..16_000 {
+        let id = format!("seg-{i:06}");
+        let url = format!("/{}", random_text(&mut seed, 100));
+        text.extend_from_slice(
+            json!({"timestamp": iso(BASE + (i % 60)), "ip": id, "status": 200, "url": url})
+                .to_string()
+                .as_bytes(),
+        );
+        text.push(b'\n');
+        expected.push(id);
+    }
+    let key = raw_key(BASE, "medium-zst", "zst");
+    let body = gz(&text);
+    // ~1.4 MiB zstd (~11 MiB estimated at 8:1): > 2 * 4 MiB default, <= 2 * 24 MiB max.
+    assert!(body.len() as u64 * 8 > 2 * ingest::coordinator::DEFAULT_SEGMENT_BYTES);
+    assert!(body.len() as u64 * 8 <= 2 * ingest::worker::MAX_SEGMENT_BYTES);
+    fake.bucket.borrow_mut().insert(key.clone(), body.clone());
+
+    tick(&fake).unwrap();
+    let first = plan(&fake);
+    assert_eq!(first["version"], 3, "{first}");
+    assert_eq!(
+        first["segment_bytes"],
+        ingest::coordinator::DEFAULT_SEGMENT_BYTES
+    );
+    assert!(first["segments"].as_object().unwrap().len() >= 3, "{first}");
+    drain(&fake, 20);
+    assert!(committed(&fake));
+    assert_eq!(processed_ips(&fake), sorted(expected.clone()));
+    assert_eq!(deleteq_keys(&fake), vec![key.clone()]);
+
+    // Explicit `ingest_segment_kib = 24576` (24 MiB) overrides upward to MAX_SEGMENT_BYTES.
+    let fake_hi = Fake::new();
+    fake_hi.set("ingest_segment_kib", "24576");
+    fake_hi.bucket.borrow_mut().insert(key, body);
+    tick(&fake_hi).unwrap();
+    let hi_plan = plan(&fake_hi);
+    assert_eq!(hi_plan["version"], 2, "{hi_plan}");
+    assert_eq!(hi_plan["segment_bytes"], ingest::worker::MAX_SEGMENT_BYTES);
+    assert!(hi_plan.get("segments").is_none());
+    assert_eq!(processed_ips(&fake_hi), sorted(expected));
+}
+
+#[test]
+fn single_file_heap_guard_returns_segment_and_resegment_halves_small_objects() {
+    let fake = Fake::new();
+    let (text, expected) = ndjson(1_200);
+    assert!(text.len() > 100 * 1024);
+    assert!(text.len() < 4 * 1024 * 1024);
+    let key = raw_key(BASE, "heap-single", "zst");
+    let body = gz(&text);
+    fake.bucket.borrow_mut().insert(key.clone(), body);
+
+    // Worker returns `segment` before Parquet encoding when heap >= HEAP_SPLIT_MIB on a lone
+    // unsegmented object with segmenting enabled.
+    fake.heap_mib.set(Some(worker::HEAP_SPLIT_MIB));
+    let mut shard = shard_request(std::slice::from_ref(&key));
+    shard.segment_bytes = ingest::coordinator::DEFAULT_SEGMENT_BYTES;
+    let reply = run_worker(&fake, &shard, worker::PATH);
+    assert_eq!(reply["status"], "segment", "{reply}");
+    assert_eq!(reply["total"], text.len() as u64);
+    assert!(fake.keys("processed/").is_empty());
+
+    // End-to-end: coordinator receives `segment` with total <= segment_bytes, halves
+    // segment_bytes, cuts into >= 2 segments, and drains without loss or duplicates.
+    fake.heap_mib.set(None);
+    fake.heap_once_whole.set(Some(worker::HEAP_SPLIT_MIB));
+    tick(&fake).unwrap();
+    let after = plan(&fake);
+    assert_eq!(after["version"], 3, "{after}");
+    let seg_bytes = after["segment_bytes"].as_u64().unwrap();
+    assert!(
+        seg_bytes < ingest::coordinator::DEFAULT_SEGMENT_BYTES,
+        "expected halved segment_bytes, got {seg_bytes}"
+    );
+    assert!(after["segments"].as_object().unwrap().len() >= 2, "{after}");
+    drain(&fake, 15);
+    assert!(committed(&fake));
+    assert_eq!(processed_ips(&fake), sorted(expected));
+    assert_eq!(deleteq_keys(&fake), vec![key]);
+}
+
+#[test]
+fn repeated_worker_missing_halves_segment_bytes_until_segments_succeed() {
+    let fake = Fake::new();
+    let mut seed = 29u64;
+    let mut text = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..14_000 {
+        let id = format!("oom-{i:06}");
+        let url = format!("/{}", random_text(&mut seed, 100));
+        text.extend_from_slice(
+            json!({"timestamp": iso(BASE + (i % 60)), "ip": id, "status": 200, "url": url})
+                .to_string()
+                .as_bytes(),
+        );
+        text.push(b'\n');
+        expected.push(id);
+    }
+    let big_key = raw_key(BASE, "a-big", "zst");
+    let big_body = gz(&text);
+    assert!(big_body.len() as u64 * 8 > 2 * ingest::coordinator::DEFAULT_SEGMENT_BYTES);
+    fake.bucket.borrow_mut().insert(big_key.clone(), big_body);
+    let small_ids = put_object(&fake, BASE + 60, "b-small", 20, 10, false);
+    let small_key = raw_key(BASE + 60, "b-small", "zst");
+    expected.extend(small_ids);
+
+    // Segments larger than 1 MiB crash with `worker_missing`. Replans halve 4 MiB -> 2 MiB -> 1 MiB.
+    fake.missing_segment_bytes_above.set(Some(1024 * 1024));
+    drain(&fake, 40);
+    assert!(committed(&fake));
+    assert_eq!(processed_ips(&fake), sorted(expected));
+    let mut dq = deleteq_keys(&fake);
+    dq.sort();
+    assert_eq!(dq, vec![big_key, small_key]);
+    assert!(held_keys(&fake).is_empty());
+}
+
+#[test]
+fn persistent_worker_missing_on_unsegmented_or_segmented_poison_object_holds_at_min_segment() {
+    let fake = Fake::new();
+    let (bad_text, _) = ndjson(800);
+    let bad_key = raw_key(BASE, "a-poison", "zst");
+    let bad_body = gz(&bad_text);
+    // Small enough to start unsegmented (estimate <= 8 MiB at default 4 MiB).
+    assert!(bad_body.len() as u64 * 8 <= 2 * ingest::coordinator::DEFAULT_SEGMENT_BYTES);
+    fake.bucket
+        .borrow_mut()
+        .insert(bad_key.clone(), bad_body.clone());
+    let good_ids = put_object(&fake, BASE + 60, "b-good", 30, 10, false);
+    let good_key = raw_key(BASE + 60, "b-good", "zst");
+    fake.missing_keys.borrow_mut().insert(bad_key.clone());
+
+    // Replan 1 must subdivide the unsegmented poison object into >= 2 segments (2 MiB), then
+    // keep halving down to 64 KiB (MIN_SEGMENT_BYTES), and finally hold it with `worker_missing`
+    // while `b-good` converts and commits.
+    drain(&fake, 80);
+    assert!(committed(&fake));
+    assert_eq!(processed_ips(&fake), sorted(good_ids));
+    assert_eq!(deleteq_keys(&fake), vec![good_key]);
+    assert_eq!(held_keys(&fake), vec![bad_key.clone()]);
+    assert_eq!(fake.bucket.borrow()[&bad_key], bad_body);
+    let held_reasons: Vec<String> = fake
+        .kv
+        .borrow()
+        .iter()
+        .filter(|(k, _)| k.starts_with(ingest::DELETEQ_PREFIX))
+        .flat_map(|(_, (_, v))| {
+            v["held"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["reason"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(held_reasons, vec!["worker_missing".to_owned()]);
+}

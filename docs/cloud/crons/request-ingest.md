@@ -56,7 +56,7 @@ Ingest is split between a **coordinator**, which runs inside the tick and owns a
      - `split` → the shard is replaced by halves `<id>a` and `<id>b`. A single-key shard cannot split, so it counts as a failure.
      - `segment` with the object's measured decompressed `total` → a whole or open-segment shard is replaced by segments `<id>r<i>` from its start, the last one open-ended, and the plan becomes `version: 3`.
      - `schema_mismatch` → held for a later tick.
-     - error, timeout, or HTTP failure → a failure, with a `platform_errors` row. After 3 failures (`MAX_SHARD_FAILURES`) the plan is marked `abandoning = "shard_failures"`.
+     - error, timeout, or HTTP failure → a failure, with a `platform_errors` row. After 3 non-transient failures (`MAX_SHARD_FAILURES`) the plan is marked `abandoning = "shard_failures"`. On replan, multi-key failed shards split to single-key shards, and single-key shards that crashed with a `worker_*` error above `MIN_SEGMENT_BYTES` halve `segment_bytes` and subdivide into smaller segments; shards that still fail at `MIN_SEGMENT_BYTES` (or with `worker_budget_stopped` / `segment_bytes == 0`) are held (`hold_shard`) so one poison object cannot trap the pipeline.
 5. **Commit** (`commit`), once every shard has a result:
    - Fence: re-read `ingest:plan` and require the same `plan_id` and `attempt` with no `abandoning`. A tick that outlived its lease reports `busy` and writes nothing. A record of the same plan at a *lower* attempt is a stale read (KV answered from before this tick's own write; takeovers only raise the attempt): the tick re-reads once if it has budget and proceeds, since the watermark CAS still guards the commit. `save_fenced` re-reads on a stale answer the same way.
    - Add-CAS `ingest:deleteq:<plan_id>` = `{run_id, keys, sizes, inflight_keys, at}`. It lists converted raw keys and the shard manifests.
@@ -115,7 +115,7 @@ There are no direct public endpoints. The stage runs from `/_tick` or from the a
 - `GET /api/sync-status` (admin) reports the `earliest_log_at`/`latest_log_at` extents and the tick times. Its v3-shaped ingestion fields (`active_run`, `latest_ingested_file_at`) are always `null`.
 - Config `ingest_fanout` (1–8, default 8) caps the worker width.
 - Config `ingest_relay` (0–16, default 0) sends up to that many shards through each worker call as a relay; 0 or 1 dispatches directly.
-- Config `ingest_segment_kib` (64–24576, default 24576) sets the decompressed segment size for request ingest. RUM is never segmented.
+- Config `ingest_segment_kib` (64–24576, default 4096) sets the decompressed segment size for request ingest (4 MiB default, 24 MiB max). RUM is never segmented.
 
 ## Telemetry
 

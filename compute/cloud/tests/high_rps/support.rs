@@ -141,6 +141,10 @@ pub(super) struct Fake {
     pub(super) vcpu: Cell<u64>,
     pub(super) vcpu_after_get: Cell<u64>,
     pub(super) stall_keys: RefCell<BTreeSet<String>>,
+    pub(super) heap_mib: Cell<Option<u32>>,
+    pub(super) missing_keys: RefCell<BTreeSet<String>>,
+    pub(super) missing_segment_bytes_above: Cell<Option<u64>>,
+    pub(super) heap_once_whole: Cell<Option<u32>>,
 }
 
 impl Fake {
@@ -499,6 +503,9 @@ impl Runtime for Fake {
     fn execution_vcpu_ms(&self) -> Option<u64> {
         Some(self.vcpu_ms())
     }
+    fn heap_mib(&self) -> Option<u32> {
+        self.heap_mib.get()
+    }
     fn admin_elapsed(&self, _: Instant) -> std::time::Duration {
         if self.stall_after_get.get() && !self.cdn_gets.borrow().is_empty() {
             return std::time::Duration::from_secs(59);
@@ -602,6 +609,37 @@ impl Runtime for Fake {
                 out.push(Err("worker_deadline".into()));
                 continue;
             }
+            let is_shard = body["maintenance"].is_null();
+            let keys_hit_missing = is_shard
+                && body["keys"].as_array().is_some_and(|ks| {
+                    ks.iter()
+                        .filter_map(|k| k.as_str())
+                        .any(|k| self.missing_keys.borrow().contains(k))
+                });
+            let seg_too_large = is_shard
+                && self.missing_segment_bytes_above.get().is_some_and(|limit| {
+                    let seg = &body["segment"];
+                    let seg_bytes = body["segment_bytes"].as_u64().unwrap_or(0);
+                    if seg.is_object() {
+                        match (seg["start"].as_u64(), seg["end"].as_u64()) {
+                            (Some(start), Some(end)) => end.saturating_sub(start) > limit,
+                            _ => seg_bytes > limit,
+                        }
+                    } else {
+                        seg_bytes == 0 || seg_bytes > limit
+                    }
+                });
+            if keys_hit_missing || seg_too_large {
+                out.push(Err("worker_missing".into()));
+                continue;
+            }
+            let saved_heap = if is_shard && path == worker::PATH {
+                self.heap_once_whole
+                    .take()
+                    .map(|mib| self.heap_mib.replace(Some(mib)))
+            } else {
+                None
+            };
             let request = fastly_log_analytics::http::Request {
                 method: "POST".into(),
                 path: path.clone(),
@@ -612,6 +650,9 @@ impl Runtime for Fake {
                 self.worker_runs.set(self.worker_runs.get() + 1);
                 worker::handle_worker_ingest(self, &request)
             });
+            if let Some(prev) = saved_heap {
+                self.heap_mib.set(prev);
+            }
             if fault == Fault::LostReply {
                 out.push(Err("worker_deadline".into()));
             } else if response.status != 200 {
