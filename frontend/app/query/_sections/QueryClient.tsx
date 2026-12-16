@@ -1,6 +1,6 @@
 'use client'
 
-import React, { Suspense, useState, useEffect, useEffectEvent, useMemo, useCallback } from 'react'
+import React, { Suspense, useState, useEffect, useEffectEvent, useMemo, useCallback, useRef } from 'react'
 import dynamic from 'next/dynamic'
 import { parseAsString, parseAsStringLiteral, useQueryStates } from 'nuqs'
 import { useQuery, useMutation } from '@tanstack/react-query'
@@ -20,11 +20,9 @@ import { useDateFormat, useDerivedState, useLocalStorageString } from '@/hooks/u
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Play, Search, AlertCircle, Database, Terminal } from 'lucide-react'
-import { NoServiceSelected } from '@/components/ReportLayout'
+import { NoServiceSelected, useViewMetricUrlSync } from '@/components/ReportLayout'
 import { CardHelpButton, PageHeader } from '@/components/ui/confirm-dialog'
 import { QueryEditorHelp, QueryResultsHelp } from './QueryHelp'
-import { Badge } from '@/components/ui/badge'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -132,8 +130,9 @@ function QueryPageInner() {
   )
   const filterPayload = useDebouncedFilterPayload(true)
   useFilterUrlWriteback()
+  useViewMetricUrlSync()
 
-  const [hasUserRun, setHasUserRun] = useState(deepLinked)
+  const hasUserRun = useRef(deepLinked)
   type Dataset = components['schemas']['QueryRequest']['dataset']
   const [dataset, setDataset] = useState<Dataset>('logs')
   const [rawSql, setRawSql] = useState(() => urlQueryParam || 'SELECT * FROM logs LIMIT 100')
@@ -316,9 +315,10 @@ function QueryPageInner() {
   })
 
   const [lastQueryKind, setLastQueryKind] = useState<'sql' | 'pipe'>('sql')
-  const activeResult = lastQueryKind === 'pipe' && pipeMutation.data ? pipeMutation.data : queryMutation.data
-  const activeError = lastQueryKind === 'pipe' && pipeMutation.error ? pipeMutation.error : queryMutation.error
-  const activePending = lastQueryKind === 'pipe' ? pipeMutation.isPending : queryMutation.isPending
+  const activeMutation = lastQueryKind === 'pipe' ? pipeMutation : queryMutation
+  const activeResult = activeMutation.isSuccess ? activeMutation.data : undefined
+  const activeError = activeMutation.error
+  const activePending = activeMutation.isPending
 
   const pushHistory = useCallback(
     (sqlToRun: string) => {
@@ -333,7 +333,7 @@ function QueryPageInner() {
       const trimmed = pipe.trim()
       if (!trimmed) return
       setLastQueryKind('pipe')
-      setHasUserRun(true)
+      hasUserRun.current = true
       pushHistory(trimmed)
       pipeMutation.mutate(trimmed)
     },
@@ -349,30 +349,19 @@ function QueryPageInner() {
     const sqlToRun = effectiveSql.trim()
     if (!sqlToRun) return
     setLastQueryKind('sql')
-    setHasUserRun(true)
+    hasUserRun.current = true
     pushHistory(sqlToRun)
     queryMutation.mutate({ sql: sqlToRun, max_rows: maxRows, explain, dataset })
   }, [mode, pipeExpr, handleRunPipe, effectiveSql, maxRows, explain, dataset, pushHistory, queryMutation])
 
-  const runStructured = useEffectEvent(() => {
-    const trimmedPipe = pipeExpr.trim()
-    if (trimmedPipe) {
-      setLastQueryKind('pipe')
-      pushHistory(trimmedPipe)
-      pipeMutation.mutate(trimmedPipe)
-      return
-    }
-    setLastQueryKind('sql')
-    pushHistory(structuredSql)
-    queryMutation.mutate({ sql: structuredSql, max_rows: maxRows, explain, dataset })
-  })
+  const runStructured = useEffectEvent(handleRun)
   useEffect(() => {
-    if (mode !== 'structured' || !activeServiceId || !hasUserRun) return
+    if (mode !== 'structured' || !activeServiceId || !hasUserRun.current) return
     const timer = setTimeout(() => {
       runStructured()
     }, 0)
     return () => clearTimeout(timer)
-  }, [structuredSql, mode, activeServiceId, hasUserRun, maxRows, explain, dataset])
+  }, [structuredSql, mode, activeServiceId, maxRows, explain, dataset])
 
   const handleExportCSV = useCallback(() => {
     if (!activeResult?.data?.length) return
@@ -553,7 +542,7 @@ function QueryPageInner() {
         </Alert>
       )}
 
-      {!activeResult && !activePending && (
+      {!activeResult && !activePending && !activeError && (
         <div
           className="flex flex-col items-center justify-center rounded-lg border border-dashed p-8 text-center min-h-[380px] bg-muted/10 [contain-intrinsic-size:auto_380px] [content-visibility:auto]"
           data-testid="query-results-placeholder"
@@ -605,11 +594,6 @@ function QueryPageInner() {
           <div className="flex items-center justify-between px-3 py-2 border border-b-0 rounded-t-lg bg-muted/20">
             <span className="text-xs font-medium text-muted-foreground flex items-center gap-2">
               Query Results
-              {!isCloudMode() && lastQueryKind === 'sql' && !/\b(?:event_)?timestamp\b/i.test(effectiveSql) && (
-                <Badge variant="outline" className="text-[10px] font-medium text-amber-700 dark:text-amber-300 border-amber-500/40 bg-amber-500/10">
-                  Unbounded (all stored history)
-                </Badge>
-              )}
               {activeResult && (
                 <QueryAccelerationBadge
                   accelerated={(activeResult as { accelerated?: unknown }).accelerated === true}

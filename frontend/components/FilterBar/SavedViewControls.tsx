@@ -6,6 +6,7 @@ import { usePathname, useRouter } from 'next/navigation'
 import { Bookmark, ChevronsUpDown, Trash2 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { client, queryKeys, unwrapClient } from '@/lib/api'
+import { DEFAULT_RANGE_TOKEN, rangeLabelToHours } from '@/lib/urlFilter'
 import { useBootstrapPending } from '@/hooks/useBootstrap'
 import { useDeferredDeleteWithUndo } from '@/hooks/useSSE'
 import { useFilterStore, useServiceStore } from '@/stores/filterStore'
@@ -89,16 +90,14 @@ export function applySavedViewToStore(
     store.setCompareRange(extras.compareStartTime, extras.compareEndTime)
   }
 
-  // Range — prefer relativeRange when extras carry one (rolling window
-  // re-derived from now), else fall back to the saved absolute range.
-  if (view.start_time && view.end_time) {
-    if (extras?.relativeRange) {
-      // setRelativeRange records the label so the URL-sync round-trips
-      // as ?range=<label> and reload re-derives [now-duration, now].
-      store.setRelativeRange(extras.relativeRange, view.start_time, view.end_time)
-    } else {
-      store.setRange(view.start_time, view.end_time)
-    }
+  const label = typeof extras?.relativeRange === 'string' ? extras.relativeRange : null
+  const hours = label ? rangeLabelToHours(label) : null
+  const now = new Date()
+  const start = hours === null ? null : new Date(now.getTime() - hours * 3_600_000)
+  if (label && start && Number.isFinite(start.getTime())) {
+    store.setRelativeRange(label, start.toISOString(), now.toISOString())
+  } else if (view.start_time && view.end_time) {
+    store.setRange(view.start_time, view.end_time)
   }
 
   store.clearFilters()
@@ -133,7 +132,7 @@ export function SaveViewDialog() {
       compareMode: s.compareMode,
       compareStartTime: s.compareStartTime,
       compareEndTime: s.compareEndTime,
-      relativeRange: s.relativeRange,
+      relativeRange: s.relativeRange ?? (s.isAutoRange ? DEFAULT_RANGE_TOKEN : null),
     }))
   )
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
@@ -157,8 +156,7 @@ export function SaveViewDialog() {
             service_id: activeServiceId,
             name,
             filters_json: JSON.stringify(filterPayload),
-            start_time: startTime,
-            end_time: endTime,
+            ...(relativeRange ? { time_range_type: 'relative' } : { start_time: startTime, end_time: endTime }),
             page: pathname || '/dashboard',
           },
         })

@@ -396,24 +396,6 @@ export class OPFSParquetStore {
     });
   }
 
-  private async clearRedundantCache(key: string) {
-    if (typeof caches === "undefined") return;
-    try {
-      const cache = await caches.open("fla-parquet-v1");
-      for (const req of await cache.keys()) {
-        const u = new URL(req.url, "http://x");
-        const reqKey =
-          u.searchParams.get("key") ??
-          (u.pathname.startsWith("/fos/")
-            ? decodeURIComponent(u.pathname.slice(5))
-            : null);
-        if (reqKey === key) {
-          await cache.delete(req);
-        }
-      }
-    } catch {}
-  }
-
   async persist(
     key: string,
     bytes: number,
@@ -453,7 +435,6 @@ export class OPFSParquetStore {
           ensureCurrent();
           const existingRoot = await this.readOnlyRoot!();
           if (existingRoot && (await completeFile(existingRoot, id, bytes))) {
-            await this.clearRedundantCache(key);
             return;
           }
           ensureCurrent();
@@ -576,7 +557,6 @@ export class OPFSParquetStore {
                   closed = true;
                   ensureCurrent();
                   await writeMetadata(root, id, { bytes, used: Date.now() });
-                  await this.clearRedundantCache(key);
                 } catch (error) {
                   const cleanup = await Promise.allSettled([
                     reader.cancel(),

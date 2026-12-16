@@ -406,6 +406,7 @@ export type ReportSearchParams = {
   start_time?: string | string[]
   end_time?: string | string[]
   range?: string | string[]
+  edge?: string | string[]
   filters?: string | string[]
   metric?: string | string[]
   percentile?: string | string[]
@@ -424,6 +425,7 @@ export async function resolveReportPageParams(
     !params.start_time &&
     !params.end_time &&
     !params.range &&
+    firstParam(params.edge) !== 'true' &&
     !params.filters &&
     !params.metric &&
     !params.percentile &&

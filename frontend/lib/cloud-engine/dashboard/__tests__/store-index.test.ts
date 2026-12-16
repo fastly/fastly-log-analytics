@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { OPFSParquetStore, bumpOpfsEpoch } from "../store-index";
+import { browserSource } from "../sources";
+import { wholeFileIdentity } from "../projected-read";
 
 describe("store-index", () => {
   beforeEach(() => {
@@ -12,11 +14,46 @@ describe("store-index", () => {
     });
   });
 
+  afterEach(() => vi.unstubAllGlobals());
+
   it("should request navigator.storage.persist on instantiation without blocking", async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const store = new OPFSParquetStore("test");
     await Promise.resolve();
     expect(navigator.storage.persist).toHaveBeenCalled();
+  });
+
+  it("evicts only the promoted scoped revision without listing CacheStorage", async () => {
+    const key = "processed/part.parquet";
+    const file = { key, size: 100, etag: '"current"', start: "", end: "", rows: 1 };
+    const urls = new Set<string>();
+    const keys = vi.fn(async () => [...urls].map((url) => new Request(new URL(url, "http://localhost"))));
+    vi.stubGlobal("caches", { open: async () => ({
+      keys, delete: async (url: string) => urls.delete(url), match: async () => undefined,
+      put: async (url: string) => { urls.add(url); },
+    }) });
+    vi.stubGlobal("crypto", { randomUUID: () => "uuid", subtle: { digest: async () => new Uint8Array([1, 2, 3]) } });
+    const root = {
+      getFileHandle: async () => ({ getFile: async () => ({ size: 100, text: async () => '{"bytes":100,"used":123}' }) }),
+    };
+    vi.stubGlobal("navigator", {
+      storage: { getDirectory: async () => ({ getDirectoryHandle: async () => root }) },
+      locks: { request: vi.fn((name, opts, cb) => cb()) },
+    });
+    const source = browserSource("", { serviceId: "svc" });
+    for (const etag of ['"old"', file.etag]) {
+      vi.stubGlobal("fetch", async () => new Response(new Uint8Array(100), { headers: { etag } }));
+      await source.fetchFile(key, undefined, {
+        identity: wholeFileIdentity(source.cacheScope, { ...file, etag }), expectedEtag: etag,
+      });
+    }
+    const revisions = () => [...urls].filter((url) => url.includes("identity="));
+    await vi.waitFor(() => expect(revisions()).toHaveLength(2));
+    keys.mockClear();
+    await source.persistFile!(file);
+    expect(keys).not.toHaveBeenCalled();
+    expect(revisions()).toHaveLength(1);
+    expect(decodeURIComponent(revisions()[0])).toContain("old");
   });
 
   it("should return direct_io option in PinnedFile when open is called", async () => {

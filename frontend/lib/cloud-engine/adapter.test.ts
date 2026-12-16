@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
-import { handleCloudAnalyticalRequest, resetCloudPlatformBundleCache } from "./adapter";
+import { cloudStreamFetch, handleCloudAnalyticalRequest, resetCloudPlatformBundleCache } from "./adapter";
 import popLocations from "../../../catalog_data/pop_locations.json";
 import { ORIGIN_SCAN_COLUMNS, setOriginSqlExecutor } from "./origin";
 import { PERFORMANCE_SCAN_COLUMNS, setPerformanceEngineClient } from "./performance";
@@ -67,6 +67,64 @@ vi.mock("./insights-rollup", async (importOriginal) => ({
 }));
 
 describe("adapter.ts domain route dispatching", () => {
+  it("passes the selected backfill window to Cloud as epoch seconds and rejects invalid dates", async () => {
+    const post = (query: string) => handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/admin/ingest-logs?${query}`, { method: "POST" }),
+    );
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ backfill: { started_at: 123, status: "running" } }));
+    const result = await post("start_time=2026-11-01T03:00:00.800Z&end_time=2026-11-02T02:00:00-01:00");
+    expect(result?.status).toBe(200);
+    expect(await result!.json()).toMatchObject({ run_id: "cloud-backfill-123", status: "running" });
+    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/admin\/logs\/backfill$/), expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ from_ts: Date.UTC(2026, 10, 1, 3) / 1000, to_ts: Date.UTC(2026, 10, 2, 3) / 1000 }),
+    }));
+    vi.mocked(fetch).mockClear();
+    expect((await post("start_time=bad"))?.status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ error: "backfill_in_progress" }, { status: 409 }));
+    await expect(post("start_time=2026-11-01T03:00:00Z")).rejects.toMatchObject({
+      status: 409, message: "A backfill scan is already running.",
+    });
+  });
+
+  it("streams Cloud backfill progress until that job completes, separately from manual ticks", async () => {
+    vi.useFakeTimers();
+    try {
+      const status = (status: string, scanned: number) =>
+        Response.json({ backfill: { started_at: 123, status, scanned, planned: 3 } });
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(status("running", 2))
+        .mockResolvedValueOnce(status("complete", 3));
+      const response = await cloudStreamFetch("/api/cron-runs/cloud-backfill-123/stream");
+      const reader = response.body!.getReader();
+      const first = new TextDecoder().decode((await reader.read()).value);
+      expect(first).toContain('"status":"running"');
+      expect(first).not.toContain('"type":"done"');
+      await vi.advanceTimersByTimeAsync(10_000);
+      let rest = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        rest += new TextDecoder().decode(chunk.value);
+      }
+      expect(rest).toContain('"type":"done"');
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const tick = await cloudStreamFetch("/api/cron-runs/cloud-tick/stream");
+      expect(await tick.text()).toContain("Triggered ingest tick");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never reports completion for a replacement backfill", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ backfill: { started_at: 124, status: "complete" } }));
+    const response = await cloudStreamFetch("/api/cron-runs/cloud-backfill-123/stream");
+    const body = await response.text();
+    expect(body).toContain('"type":"error"');
+    expect(body).not.toContain('"type":"done"');
+  });
+
   it("serves the canonical POP dataset read-only in Cloud", async () => {
     const response = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/admin/pop-locations"),
@@ -395,9 +453,9 @@ describe("adapter.ts domain route dispatching", () => {
   });
 
   it.each([
-    ["covers the billing window", 31, 0],
-    ["is shorter than the billing window", 1 / 24, 1],
-  ])("reports bytes deleted in the last 30 days as still billed when the range %s", async (_, rangeDays, kindReads) => {
+    [31, 9_000 * 21 * 24 + 2_000 * 24 + 500 / 2],
+    [1 / 24, 2_000 + 500 / 2],
+  ])("reads minimum billing history before the start of a %s-day current period", async (rangeDays, byteHours) => {
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
     const now = fixtureUsageInput.now;
     vi.spyOn(Date, "now").mockReturnValue(now);
@@ -442,15 +500,60 @@ describe("adapter.ts domain route dispatching", () => {
       new Request(`http://localhost/api/usage/current-storage?${params}`),
     );
 
-    expect(await response!.json()).toMatchObject({
+    const body = await response!.json();
+    expect(body.deleted_billed_gb_hours).toBeCloseTo(byteHours / 1e9, 12);
+    expect(body).toMatchObject({
       deleted_bytes: 2_500,
       deleted_bytes_complete: false,
       deleted_bytes_provenance: "fos_usage_exact",
       storage_billing_complete: false,
     });
-    expect(fetchKind).toHaveBeenCalledTimes(kindReads);
-    if (kindReads) {
-      expect(fetchKind.mock.calls[0][1]).toEqual({ from: now - 30 * 86_400_000, to: now });
+    const range = { from: now - (30 + rangeDays) * 86_400_000, to: now };
+    expect(fetchKind).toHaveBeenCalledTimes(1);
+    expect(fetchKind.mock.calls[0][1]).toEqual(range);
+    expect(vi.mocked(usage.fetchIngestDeletedIntervals).mock.calls[0][0]).toEqual(range);
+  });
+
+  it.each(["0", "1"])("retains unmatched FOS deletions and excludes expired exact bytes (intervals=%s)", async (include) => {
+    const now = fixtureUsageInput.now;
+    const day = 86_400_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+    const summary = usage.summarizeUsage(fixtureUsageInput);
+    vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
+      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+    });
+    vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
+      intervals: [], complete: true, snapshotId: "snap-1", observedAt: now, provenance: "cloud:inventory",
+    });
+    const readIngest = usage.fetchIngestDeletedIntervals;
+    vi.spyOn(usage, "fetchIngestDeletedIntervals").mockImplementation((range, identity, _, options) =>
+      readIngest(range, identity, async () => ({ rows: [
+        { timestamp: now - 31 * day, raw_key: "old", raw_size: 3000 },
+        { timestamp: now - 30 * day, raw_key: "old", raw_deleted: true },
+        { timestamp: now - 35 * day, raw_key: "expired", raw_size: 1000 },
+        { timestamp: now - day, raw_key: "expired", raw_deleted: true },
+        { timestamp: now - 2 * day, raw_key: "recent", raw_size: 700 },
+        { timestamp: now - day, raw_key: "recent", raw_deleted: true },
+      ] }), options),
+    );
+    vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
+      rows: [400, 1500].map((bytes_deleted) => ({
+        ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS", dataset: "raw_request",
+        timestamp: now - day, bytes_deleted, bytes_deleted_complete: true,
+      })),
+      complete: true,
+    });
+    const response = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?days=31&include_intervals=${include}`),
+    );
+    const body = await response!.json();
+    expect(body).toMatchObject({
+      regular_log_bytes: 900, deleted_bytes: 900, deleted_bytes_complete: false, storage_billing_complete: false,
+    });
+    expect(body.deleted_billed_gb_hours).toBeCloseTo((3000 * 30 + 1000 * 30 + 700 * 2 + 200) * 24 / 1e9, 12);
+    if (include === "1") {
+      expect(body.storage_intervals).toContainEqual(expect.objectContaining({ provenance: "cloud:fos_usage", bytes: 200 }));
     }
   });
 
@@ -572,6 +675,46 @@ describe("adapter.ts domain route dispatching", () => {
       storage_billing_complete: true,
     });
     expect(startedEarly.sort()).toEqual(["fos_usage", "ingest_files", "storage_inventory"]);
+  });
+
+  it.each(["1", "0"])("keeps mid-inventory Parquet and replaces raw RUM billing estimates (intervals=%s)", async (include) => {
+    const now = fixtureUsageInput.now;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+    const summary = usage.summarizeUsage(fixtureUsageInput);
+    vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
+      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+    });
+    const requestedAt = now - 3_600_000;
+    const snapshot_id = `snap-${requestedAt / 1000}-abcd`;
+    const inventory = await usage.fetchCloudStorageInventory({
+      now,
+      read: async () => ({ rows: [
+        { snapshot_id, timestamp: requestedAt + 100, dataset: "raw_rum", key: "rum.gz", size: 700, last_modified: requestedAt },
+        { snapshot_id, timestamp: now - 60_000, complete: true },
+      ] }),
+    });
+    vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue(inventory);
+    const readIngest = usage.fetchIngestDeletedIntervals;
+    vi.spyOn(usage, "fetchIngestDeletedIntervals").mockImplementation((range, identity, _, options) =>
+      readIngest(range, identity, async () => ({ rows: [
+        { timestamp: requestedAt, raw_key: "rum.gz", dataset: "rum", raw_size: 700, status: "converted",
+          output_keys_json: JSON.stringify([{ key: "processed/rum/new.parquet", bytes: 123 }]) },
+        { timestamp: now - 5000, raw_key: "rum.gz", dataset: "rum", raw_deleted: true, raw_deleted_at: now - 5000 },
+      ] }), options),
+    );
+    vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
+      rows: [{ ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE", dataset: "raw_rum",
+        timestamp: now - 5000, bytes_deleted: 700, bytes_deleted_complete: true }],
+      complete: true,
+    });
+    const response = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/current-storage?include_intervals=${include}`),
+    );
+    expect(await response!.json()).toMatchObject({
+      live_files: 1, live_bytes: 123, processed_rum_bytes: 123, deleted_bytes: 700,
+      regular_log_bytes: 0, rum_bytes: 700, storage_billing_complete: true,
+    });
   });
 
   it("prefers exact ingest_files intervals over aggregate fos_usage raw_request deletions without double counting", async () => {

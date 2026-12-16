@@ -70,8 +70,9 @@ const TAB_IDS = ['overview', 'origin', 'security', 'performance', 'network', 'ad
 type TabId = (typeof TABS)[number]['id']
 
 export default function ControlRoomClient() {
-  const [activeTab, setActiveTab] = useQueryState('tab', parseAsStringLiteral(TAB_IDS).withDefault('overview'))
+  const [requestedTab, setActiveTab] = useQueryState('tab', parseAsStringLiteral(TAB_IDS).withDefault('overview'))
   const isAnalyst = useIsAnalyst()
+  const activeTab = isAnalyst && requestedTab === 'admin' ? 'overview' : requestedTab
   const timezone = useTimezone()
   const { connected, lastTickTime, latestTick, allTicks, rtDown } = useRealtimeStream()
   const {

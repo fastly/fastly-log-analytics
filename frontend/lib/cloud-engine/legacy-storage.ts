@@ -9,6 +9,11 @@ const LEGACY_LOCAL_STORAGE_PREFIX = "flp-dashboard-cache-";
 const LEGACY_OPFS_DIRECTORY = "flp-parquet-opfs-v1";
 
 export async function clearLegacyBrowserStorage(): Promise<void> {
+  if (typeof sessionStorage !== "undefined") {
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith("flp:value-stats:v1:")) sessionStorage.removeItem(key);
+    }
+  }
   if (typeof localStorage === "undefined" || localStorage.getItem(LEGACY_STORAGE_MARKER)) return;
   if (typeof caches !== "undefined") {
     for (const name of await caches.keys()) {

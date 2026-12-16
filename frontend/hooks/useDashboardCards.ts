@@ -28,15 +28,16 @@ export * from './useDashboardCardDefinitions'
 export function useFilterUrlWriteback(): void {
   const pathname = usePathname()
   const queryClient = useContext(QueryClientContext)
-  const { startTime, endTime, isAutoRange, relativeRange } = useFilterStore(
+  const { startTime, endTime, isAutoRange, relativeRange, edgeOnly, filters } = useFilterStore(
     useShallow(state => ({
       startTime: state.startTime,
       endTime: state.endTime,
       isAutoRange: state.isAutoRange,
       relativeRange: state.relativeRange,
+      edgeOnly: state.edgeOnly,
+      filters: state.filters,
     })),
   )
-  const filterPayload = useFilterPayload()
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -89,6 +90,8 @@ export function useFilterUrlWriteback(): void {
     const current = useFilterStore.getState()
     const liveFilterPayload = buildFiltersPayload(current.filters)
     const url = new URL(window.location.href)
+    if (current.edgeOnly) url.searchParams.set('edge', 'true')
+    else url.searchParams.delete('edge')
     if (Object.keys(liveFilterPayload).length > 0) {
       url.searchParams.set('filters', JSON.stringify(liveFilterPayload))
     } else {
@@ -112,7 +115,7 @@ export function useFilterUrlWriteback(): void {
       window.history.replaceState({}, '', nextUrl)
     }
     clearStrippedCanonicalSearch()
-  }, [filterPayload, startTime, endTime, isAutoRange, relativeRange, pathname])
+  }, [filters, edgeOnly, startTime, endTime, isAutoRange, relativeRange, pathname])
 }
 
 /**

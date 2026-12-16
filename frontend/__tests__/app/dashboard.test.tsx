@@ -24,6 +24,7 @@ import FastlyValueClient from '@/app/fastly-value/page'
 import { IOValueTab } from '@/app/fastly-value/_sections/FastlyValueClient'
 import type { components } from '@/types/api.generated'
 import { AnalyticsCard } from '@/components/AnalyticsCard'
+import { SaveViewDialog } from '@/components/FilterBar/SavedViewControls'
 import { ReviewCard, ReviewHeader, ReviewContent, ReviewItem, SectionHeader, StatCard } from '@/components/ui/confirm-dialog'
 import { SkeletonGrid } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
@@ -878,6 +879,67 @@ describe('Query Explorer page', () => {
   })
 
   afterEach(() => { window.history.replaceState({}, '', '/') })
+
+  test('runs the first structured query once and hides its rows and CSV when a pipe fails', async () => {
+    const user = userEvent.setup()
+    mockGet.mockResolvedValue({ data: { fields: [], schema: [] } })
+    mockPost.mockResolvedValue({ data: { columns: ['url'], data: [{ url: '/old' }], total_rows: 1, elapsed_ms: 1 } })
+    useMockAdminFetch = true
+    mockAdminFetch.mockResolvedValue(Response.json({ detail: 'Invalid pipe' }, { status: 400 }))
+    renderWithNuqs(<QueryPage />)
+    await user.click(await screen.findByTestId('query-run-btn'))
+    expect(await screen.findByTestId('query-csv-export-btn')).toBeInTheDocument()
+    await user.type(screen.getByPlaceholderText(/Optional pipe transform/), 'where status > 400')
+    await user.click(screen.getByRole('button', { name: 'Run Pipe' }))
+    expect(await screen.findByTestId('query-error-alert')).toHaveTextContent('Invalid pipe')
+    expect.soft(mockPost.mock.calls.filter(([path]) => path === '/api/query')).toHaveLength(1)
+    expect.soft(screen.queryByTestId('query-results-container')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('query-csv-export-btn')).not.toBeInTheDocument()
+  })
+
+  test('saves rolling views as a preset without frozen timestamps', async () => {
+    const user = userEvent.setup()
+    mockPost.mockResolvedValue({ data: { id: 'rolling' } })
+    useFilterStore.getState().setRelativeRange('15m', '2026-05-01T00:00:00Z', '2026-05-01T00:15:00Z')
+    renderWithNuqs(<SaveViewDialog />)
+    await user.click(screen.getByRole('button', { name: 'Save View' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    await user.type(dialog.getByLabelText('Name'), 'Recent traffic')
+    await user.click(dialog.getByRole('button', { name: 'Save View' }))
+    await waitFor(() => expect(mockPost).toHaveBeenCalledWith('/api/views/', expect.anything()))
+    const { body } = mockPost.mock.calls[0][1]
+    expect(JSON.parse(body.filters_json)._view_extras.relativeRange).toBe('15m')
+    expect(body).not.toHaveProperty('start_time')
+    expect(body).not.toHaveProperty('end_time')
+  })
+
+  test('applies a selected saved view to Query Explorer', async () => {
+    mockGet.mockResolvedValue({ data: { fields: [], schema: [] } })
+    queryClient.setQueryData(apiLib.queryKeys.views('test-svc'), [{
+      id: 'v1', service_id: 'test-svc', name: 'Errors',
+      filters_json: JSON.stringify([{ column: 'status', value: '503', mode: 'include' }]),
+      start_time: '2026-11-01T00:00:00Z', end_time: '2026-11-02T00:00:00Z',
+    }])
+    window.history.replaceState({}, '', '/query?view=v1')
+    renderWithNuqs(<QueryPage />)
+    await waitFor(() => expect(useFilterStore.getState()).toMatchObject({
+      startTime: '2026-11-01T00:00:00Z', endTime: '2026-11-02T00:00:00Z',
+      filters: [{ column: 'status', value: '503', mode: 'include' }],
+    }))
+  })
+
+  test('does not label a time-scoped raw request unbounded when the SQL omits timestamp', async () => {
+    mockGet.mockResolvedValue({ data: { fields: [], schema: [] } })
+    mockPost.mockResolvedValue({ data: { columns: ['n'], data: [{ n: 1 }], total_rows: 1, elapsed_ms: 1 } })
+    window.history.replaceState({}, '', '/query?q=SELECT%20count(*)%20FROM%20logs')
+    renderWithNuqs(<QueryPage />)
+    await userEvent.setup().click(await screen.findByTestId('query-run-btn'))
+    expect(await screen.findByTestId('query-results-container')).toBeInTheDocument()
+    expect(mockPost).toHaveBeenCalledWith('/api/query', expect.objectContaining({
+      body: expect.objectContaining({ start_time: expect.any(String), end_time: expect.any(String) }),
+    }))
+    expect(screen.queryByText(/Unbounded/)).not.toBeInTheDocument()
+  })
 
   test('renders engine initializing skeleton, schema sidebar, query execution, CSV export, and AST error alert', async () => {
     useServiceStore.setState({ activeServiceId: null, isInitialized: false })

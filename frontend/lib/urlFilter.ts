@@ -26,7 +26,7 @@ export function isNavItemActive(pathname: string | null | undefined, itemHref: s
   return normHref !== '/' && normPath.startsWith(`${normHref}/`)
 }
 
-export const CANONICAL_FILTER_URL_PARAMS = ['range', 'start_time', 'end_time', 'filters'] as const
+export const CANONICAL_FILTER_URL_PARAMS = ['range', 'start_time', 'end_time', 'filters', 'edge'] as const
 
 export function buildFilterNavigationHref(
   path: string,
@@ -38,6 +38,7 @@ export function buildFilterNavigationHref(
   const stripRangeForUnfilteredDashboard =
     target.pathname === '/dashboard' &&
     !currentParams.get('filters') &&
+    currentParams.get('edge') !== 'true' &&
     !currentParams.get('view') &&
     !options?.hasActiveFilters
   const carriedKeys = stripRangeForUnfilteredDashboard
@@ -248,7 +249,10 @@ export function hydrateFilterStoreFromUrl(options?: { stripCanonicalParams?: boo
   const qsStart = params.get('start_time') ?? params.get('start')
   const qsEnd = params.get('end_time') ?? params.get('end')
   const qsFilters = params.get('filters')
+  const qsEdge = params.get('edge')
   const store = useFilterStore.getState()
+  const touchedEdge = qsEdge === 'true' || qsEdge === 'false'
+  if (touchedEdge && store.edgeOnly !== (qsEdge === 'true')) store.toggleEdgeOnly()
   const rangeHours = qsRange ? rangeLabelToHours(qsRange) : null
   let touchedRange = false
   let touchedFilters = false
@@ -272,7 +276,7 @@ export function hydrateFilterStoreFromUrl(options?: { stripCanonicalParams?: boo
       store.addFilter(key.substring('filter_'.length), value, 'include')
     })
   }
-  if (touchedRange || touchedFilters) {
+  if (touchedRange || touchedFilters || touchedEdge) {
     const url = new URL(window.location.href)
     url.searchParams.delete('start')
     url.searchParams.delete('end')
@@ -293,6 +297,7 @@ export function hydrateFilterStoreFromUrl(options?: { stripCanonicalParams?: boo
         unsubscribeStrippedInvalidation = useFilterStore.subscribe((next) => {
           if (
             next.filters !== baseline.filters ||
+            next.edgeOnly !== baseline.edgeOnly ||
             next.relativeRange !== baseline.relativeRange ||
             next.startTime !== baseline.startTime ||
             next.endTime !== baseline.endTime ||

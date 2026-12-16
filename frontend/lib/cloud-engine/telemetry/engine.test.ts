@@ -101,6 +101,40 @@ const range = {
 const noLive = [{ rows: [], next_cursor: null }];
 
 describe("readLogs", () => {
+  it.each([
+    ["fos_usage", 60, 500],
+    ["fos_usage", 62, 0],
+    ["cron_runs", 62, 60_000],
+    ["api_telemetry", 63, 0],
+  ] as const)("bounds %s manifests for %i days plus %i ms", async (kind, days, extraMs) => {
+    const day = 86_400_000;
+    const from = DAY_MS;
+    const to = from + days * day + extraMs;
+    const key = `processed/ops/${kind}/spanning.parquet`;
+    const { src, log } = source({
+      live: noLive,
+      manifest: [{ files: [entry(key, 2)], next_cursor: null }],
+      files: { [key]: parquet([{ timestamp: from, event_id: "first" }, { timestamp: to - 1, event_id: "last" }]) },
+    });
+    const result = await readLogs(src, kind, { from: new Date(from).toISOString(), to: new Date(to).toISOString() });
+    const manifests = log.json.filter((url) => url.startsWith("/api/files"));
+    expect(manifests).toHaveLength(2);
+    let cursor = from;
+    for (const url of manifests) {
+      const params = new URL(url, "http://x").searchParams;
+      expect(params.get("dataset")).toBe(`ops:${kind}`);
+      expect(Date.parse(params.get("from")!)).toBe(cursor);
+      const end = Date.parse(params.get("to")!);
+      expect(Math.floor(end / 1000)).toBeGreaterThan(Math.floor(cursor / 1000));
+      expect(end - cursor).toBeGreaterThanOrEqual(1000);
+      expect(end - cursor).toBeLessThanOrEqual(60 * day);
+      cursor = end;
+    }
+    expect(cursor).toBe(to);
+    expect(log.files).toEqual([key]);
+    expect(result.rows.map((r) => r.event_id)).toEqual(["last", "first"]);
+  });
+
   it("reports actual downloaded and cached file work before aggregation", async () => {
     const fetched = "processed/ops/fos_usage/download.parquet";
     const cached = "processed/ops/fos_usage/cached.parquet";
@@ -536,6 +570,46 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect([...log.files].sort()).toEqual([k3a, k3b].sort());
     expect(result.rows.map((r) => r.event_id).sort()).toEqual(["s3-done", "s3-obj1", "s3-obj2"]);
+  });
+
+  it.each(["live", "parquet"])("reads earlier inventory when a %s marker completed after the query end", async (location) => {
+    const marker = (hour: number, completedAt: number) => {
+      const timestamp = DAY_MS + hour * 3_600_000;
+      return {
+        event_id: `done-${hour}`,
+        snapshot_id: `snap-${timestamp / 1000}-abcd`,
+        timestamp,
+        completed_at: DAY_MS + completedAt * 3_600_000,
+        complete: true,
+      };
+    };
+    const file = (row: ReturnType<typeof marker>) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(row.timestamp)] },
+        { name: "completed_at", type: "TIMESTAMP", data: [new Date(row.completed_at)] },
+        { name: "snapshot_id", type: "STRING", data: [row.snapshot_id] },
+        { name: "event_id", type: "STRING", data: [row.event_id] },
+        { name: "complete", type: "BOOLEAN", data: [row.complete] },
+      ],
+    });
+    const earlier = marker(8, 9);
+    const future = marker(10, 12);
+    const files = [{
+      ...entry("earlier.parquet", 1),
+      start: "2026-10-29T08:00:00Z", end: "2026-10-29T09:00:00Z",
+    }];
+    if (location === "parquet") files.push(entry("future.parquet", 1));
+    const { src } = source({
+      live: location === "live" ? [{ rows: [future], next_cursor: null }] : noLive,
+      manifest: [{ files, next_cursor: null }],
+      files: { "earlier.parquet": file(earlier), "future.parquet": file(future) },
+    });
+    const result = await readLogs(src, {
+      kind: "storage_inventory",
+      from: range.from, to: "2026-10-29T11:00:00Z",
+      latestCompleteSnapshotOnly: true,
+    });
+    expect(result.rows).toContainEqual(earlier);
   });
 
   it("skips all storage_inventory parquet files when live already contains the latest complete snapshot", async () => {
@@ -1967,6 +2041,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(log.files).toEqual([]);
     expect(res.rows).toHaveLength(1);
     expect(res.rows[0].bytes_deleted).toBe(8192);
+    expect(res.rows[0].caller).toMatch(/^caller-long-string-/);
     expect(res.stats?.ignoredCompact).toBe(0);
     // Pruned 4 GET-only row groups: only footer probe + row group 0's columns are fetched.
     expect(rangeCalls.length).toBeLessThanOrEqual(3);

@@ -46,6 +46,23 @@ beforeEach(() => {
   })
 })
 
+it('restores a saved rolling view against the current time, not the original save date', () => {
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date('2026-12-15T00:05:00Z'))
+    applySavedViewToStore({
+      id: 'rolling', name: 'Last 15 minutes', service_id: 'svc-1',
+      filters_json: JSON.stringify({ filters: [], _view_extras: { relativeRange: '15m' } }),
+      start_time: '2026-05-01T00:00:00Z', end_time: '2026-05-01T00:15:00Z',
+    })
+    expect(useFilterStore.getState()).toMatchObject({
+      relativeRange: '15m', startTime: '2026-12-14T23:50:00.000Z', endTime: '2026-12-15T00:05:00.000Z',
+    })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 describe('buildFiltersPayload', () => {
   it('returns empty object for no filters and builds single include/exclude filters', () => {
     expect(buildFiltersPayload([])).toEqual({})
@@ -668,6 +685,11 @@ describe('debugStore, popGeoStore, serviceStore, sessionRoleStore & timezoneStor
 })
 
 describe('buildFilterNavigationHref & resolveDashboardDefaultWindow', () => {
+  it('keeps the rolling range and edge toggle when navigating to a filtered dashboard', () => {
+    expect(buildFilterNavigationHref('/dashboard', 'svc-1', new URLSearchParams('range=1h&edge=true')))
+      .toBe('/dashboard?range=1h&edge=true&service=svc-1')
+  })
+
   it('strips carried time range when navigating to /dashboard without active filters, but preserves it with filters or on other routes', () => {
     const unfilteredParams = new URLSearchParams(
       'range=1h&start_time=2026-06-01T00:00:00Z&end_time=2026-06-01T01:00:00Z',

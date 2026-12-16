@@ -265,6 +265,7 @@ export function QuickActionsBar({
   setConsoleOpen: (open: boolean) => void
 }) {
   const queryClient = useQueryClient()
+  const cloudMode = useCapabilities().edition === 'cloud' || isCloudMode()
   const triggerCronAction = async (
     endpoint: '/api/admin/ingest-logs',
     title: string,
@@ -334,7 +335,7 @@ export function QuickActionsBar({
       >
         <Terminal className="h-3 w-3 mr-1.5" /> View Recent Logs
       </Button>
-      {status?.ngwaf_workspace_id && (
+      {!cloudMode && status?.ngwaf_workspace_id && (
         <Button
           size="sm"
           variant="outline"

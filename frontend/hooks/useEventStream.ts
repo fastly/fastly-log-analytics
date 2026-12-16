@@ -19,6 +19,7 @@ import {
   extractSSEFrameData,
 } from './sseStreamAppliers'
 import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
+import { sleepWithAbort } from '@/lib/cloud-engine/fetch-retry'
 
 export class EventStreamHttpError extends Error {
   readonly status: number
@@ -39,12 +40,37 @@ export interface RunEventStreamOptions {
   cache?: RequestCache
   signal: AbortSignal
   onOpen?: () => void
+  onReconnect?: () => void
   onFrame: (frame: string) => void
   isActive?: () => boolean
   fetchImpl?: typeof fetch
 }
 
 export async function runEventStream(opts: RunEventStreamOptions): Promise<void> {
+  if (!opts.onReconnect) return readEventStream(opts)
+  let attempt = 0
+  const active = () => !opts.signal.aborted && (opts.isActive?.() ?? true)
+  while (active()) {
+    try {
+      await readEventStream({
+        ...opts,
+        isActive: active,
+        onFrame: (frame) => {
+          attempt = 0
+          opts.onFrame(frame)
+        },
+      })
+    } catch (error) {
+      if (!active()) return
+      if (error instanceof EventStreamHttpError && (error.status === 401 || error.status === 403)) throw error
+    }
+    if (!active()) return
+    opts.onReconnect()
+    await sleepWithAbort(Math.min(30_000, 1_000 * 2 ** attempt++), opts.signal)
+  }
+}
+
+async function readEventStream(opts: RunEventStreamOptions): Promise<void> {
   const { url, method = 'GET', body, headers, cache, signal, onOpen, onFrame, isActive } = opts
   const fetchFn = opts.fetchImpl ?? (IS_CLOUD_MODE || isCloudMode()
     ? (await import('@/lib/cloud-engine/adapter')).cloudStreamFetch
@@ -162,7 +188,6 @@ export function useEventStream(
     }
     const abort = new AbortController()
     let cancelled = false
-    let attempt = 0
     const safeSetState = (next: SSEConnectionState) => {
       if (!cancelled) {
         setState(next)
@@ -170,49 +195,18 @@ export function useEventStream(
       }
     }
 
-    const run = async () => {
-      while (!cancelled) {
-        safeSetState(attempt === 0 ? 'connecting' : 'reconnecting')
-        try {
-          await runEventStream({
-            url: req.url,
-            method: req.method,
-            body: req.body,
-            headers: req.headers,
-            cache: req.cache,
-            signal: abort.signal,
-            onOpen: () => {
-              attempt = 0
-              safeSetState('open')
-            },
-            onFrame: (frame) => {
-              const raw = extractSSEFrameData(frame)
-              if (raw) emitEvent(raw)
-            },
-            isActive: () => !cancelled,
-          })
-        } catch (err) {
-          if (cancelled) return
-          if (err instanceof EventStreamHttpError && (err.status === 401 || err.status === 403)) {
-            safeSetState('idle')
-            cancelled = true
-            return
-          }
-        }
-        if (cancelled) return
-        safeSetState('reconnecting')
-        await new Promise<void>((resolve) => {
-          const delay = Math.min(30_000, 1_000 * 2 ** attempt++)
-          const timer = setTimeout(resolve, delay)
-          abort.signal.addEventListener('abort', () => {
-            clearTimeout(timer)
-            resolve()
-          }, { once: true })
-        })
-      }
-    }
-
-    run()
+    safeSetState('connecting')
+    void runEventStream({
+      ...req,
+      signal: abort.signal,
+      onOpen: () => safeSetState('open'),
+      onReconnect: () => safeSetState('reconnecting'),
+      onFrame: (frame) => {
+        const raw = extractSSEFrameData(frame)
+        if (raw) emitEvent(raw)
+      },
+      isActive: () => !cancelled,
+    }).catch(() => safeSetState('idle'))
     return () => {
       cancelled = true
       abort.abort()

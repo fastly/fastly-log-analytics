@@ -2,6 +2,7 @@ import { abortError } from "../abort";
 import { fnv1a32, keyWindowMs } from "../parquet-key";
 import { fetchHttpRetrying, fetchRetrying, sleepWithAbort } from "../fetch-retry";
 import { assertStrongFileRevision, MissingCloudFileError } from "./file-errors";
+import { wholeFileIdentity } from "./projected-read";
 import { CARD_FIELDS } from "./summaries";
 import { isCdnHit } from "./cdn-cache";
 import { parseServerTiming, type ServerTimingEntry } from "../../call-timeline";
@@ -1392,6 +1393,14 @@ export function browserSource(
           "Persistent Parquet reads require the authenticated same-origin file route",
         );
       }
+      const cacheUrl = scopedCacheUrl(
+        `${baseUrl}${reqPath}`,
+        fileOwnerScope(options),
+        revisionIdentity({
+          identity: wholeFileIdentity(sourceScope(options), file),
+          expectedEtag: file.etag,
+        }),
+      );
       const controller = new AbortController();
       const onCallerAbort = () => controller.abort(signal?.reason);
       if (signal) {
@@ -1444,6 +1453,19 @@ export function browserSource(
           if (callEpoch !== cacheEpoch) {
             throw abortError();
           }
+          const cache = await getFileCache();
+          if (callEpoch !== cacheEpoch || controller.signal.aborted) throw abortError();
+          if (cache) {
+            await cache.delete(cacheUrl).catch(async (error) => {
+              const estimate = await storageEstimate();
+              if (callEpoch !== cacheEpoch) return;
+              await recordStoreError({
+                at: Date.now(), cache: CACHE_NAME, key: file.key, bytes: file.size,
+                message: describeError(error), ...estimate,
+              });
+            });
+          }
+          if (callEpoch !== cacheEpoch || controller.signal.aborted) throw abortError();
           return { downloaded: response !== undefined };
         } catch (error) {
           failure = error;

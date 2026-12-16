@@ -138,7 +138,8 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       const sb = storageBilling;
       const intervals = sb?.intervals ?? [];
       const liveIntervals = intervals.filter((i) => i.kind === "live");
-      const liveBytes = liveIntervals.length > 0
+      const hasInventory = sb?.observedAt != null && !sb.summary.provenance.includes("cloud:inventory_incomplete");
+      const liveBytes = liveIntervals.length > 0 || hasInventory
         ? liveIntervals.reduce((sum, i) => sum + i.bytes, 0)
         : summary.storage.totalBytes;
       const liveFiles = liveIntervals.length;

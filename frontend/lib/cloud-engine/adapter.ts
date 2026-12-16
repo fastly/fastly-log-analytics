@@ -117,7 +117,6 @@ import { extractFilterFieldNames, serviceScopeSql } from "./query-params";
 import { parquetColumns, sampleStats } from "./schema";
 import { isNativeCloudRoute } from "./native-routes";
 import { valueStatsDecorator } from "./value-stats";
-import { adminRequest } from "./telemetry/admin";
 import { migrateLegacySavedViews } from "./saved-views";
 import { cloudServiceStatus } from "./service-bridges";
 import {
@@ -159,6 +158,7 @@ import {
   resolveRangeTokenWindow,
 } from "./query-params";
 import { sseResponse, type SseEmit } from "./sse-response";
+import { sleepWithAbort } from "./fetch-retry";
 import { captureCloudQueryContext, measureCloudQuery, publishCloudWorkerTelemetry, type CloudQueryContext } from "./readiness";
 import { compileFiltersToSql, duckSqlString, FIELD_DUCKDB_TYPES, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
@@ -187,7 +187,9 @@ import {
 } from "./sessions";
 import { sessionsLoadFrom, type SessionsRangeLoader, type SessionsRangeStreamer } from "./sessions-window";
 import {
+  adminRequest,
   deleteLogHistory,
+  type LogsStatus,
   purgeQuarantine,
   reconcileStorage,
   startBackfill,
@@ -218,6 +220,7 @@ import {
 } from "./usage/storageBilling";
 import {
   liveSinceSnapshot,
+  rawDeletionBytes,
   storageImpactBreakdown,
   type StorageImpactBreakdown,
 } from "./usage/storageImpact";
@@ -332,16 +335,14 @@ async function storageBillingIntervals(
 
   const defaultMinDays = LIST_RATES.min_billed_days;
   const defaultMinWindowMs = defaultMinDays * 86_400_000;
-  const defaultWindow =
-    toMs < now
-      ? { from: fromMs - defaultMinWindowMs, to: toMs }
-      : { from: Math.min(fromMs, now - defaultMinWindowMs), to: now };
+  const historyWindow = (minimumMs: number) => ({ from: fromMs - minimumMs, to: Math.min(toMs, now) });
+  const defaultWindow = historyWindow(defaultMinWindowMs);
   const defaultCovers =
     fromMs <= defaultWindow.from && toMs >= defaultWindow.to;
 
   // Start settingsRead and speculative fos_usage immediately alongside inventoryRead,
   // then await inventoryRead first so inventory.observedAt is settled before dispatching
-  // the speculative 30-day ingest_files scan (still in parallel with fetchUsageSettings).
+  // the speculative lifecycle scan (still in parallel with fetchUsageSettings).
   const settingsRead = fetchUsageSettings(signal);
   settingsRead.catch(() => {});
   const speculativeController = new AbortController();
@@ -372,8 +373,8 @@ async function storageBillingIntervals(
   try {
     inventory = await inventoryRead;
     checkUsageEpoch();
-    const outputsFromMs = inventory.observedAt ?? undefined;
-    // Deletions logged well before the snapshot completed cannot be live in `inventory` or `liveSinceSnapshot`.
+    // A prefix already listed can acquire new objects before the terminal row arrives.
+    const outputsFromMs = inventory.requestedAt ?? inventory.observedAt ?? undefined;
     const deletedParquetSinceMs =
       outputsFromMs !== undefined ? outputsFromMs - 3_600_000 : undefined;
     const speculativeIngestRead = fetchIngestDeletedIntervals(
@@ -395,10 +396,7 @@ async function storageBillingIntervals(
     checkUsageEpoch();
     const minBilledDays = settings.min_billed_days;
     minWindowMs = minBilledDays * 86_400_000;
-    deletionWindow =
-      toMs < now
-        ? { from: fromMs - minWindowMs, to: toMs }
-        : { from: Math.min(fromMs, now - minWindowMs), to: now };
+    deletionWindow = historyWindow(minWindowMs);
     const matchesDefault = minBilledDays === defaultMinDays;
     if (!matchesDefault) {
       speculativeController.abort();
@@ -443,6 +441,12 @@ async function storageBillingIntervals(
   }
 
   const ingestCount = ingest.intervalCount ?? ingest.intervals.length;
+  const deletedBytesByDataset = ingest.deletedBytesByDataset ?? rawDeletionBytes(ingest.intervals);
+  const currentWindow = { from: deletionWindow.to - minWindowMs, to: deletionWindow.to };
+  const currentExact = ingest.currentDeletedBytesByDataset ?? rawDeletionBytes(ingest.intervals, currentWindow);
+  const recentExact = ingest.recentDeletedBytesByDataset ?? (ingest.intervals.length
+    ? rawDeletionBytes(ingest.intervals, { ...currentWindow, includeExpired: true })
+    : currentExact);
   const deletedIds = new Set(
     ingest.recentDeletedIds ?? ingest.intervals.map((interval) => interval.id),
   );
@@ -462,31 +466,39 @@ async function storageBillingIntervals(
     ...liveSinceSnapshot(
       ingest.outputs,
       snapshotLive,
-      inventory.observedAt,
+      inventory.requestedAt ?? inventory.observedAt,
       toMs,
       deletedParquetKeys,
     ),
   ];
 
+  const fosRows = fosSource.rows.filter((row) =>
+    row.timestamp >= deletionWindow.from && row.timestamp <= deletionWindow.to &&
+    (row.op === "DELETE_OBJECTS" || row.op === "DELETE"),
+  );
   const fosAccounting = deletedBytesAccountingSince(
-    fosSource.rows,
-    deletionWindow.from,
+    fosRows.filter((row) => row.timestamp > currentWindow.from),
+    currentWindow.from,
     settings.enabled && fosSource.complete,
   );
+  // Match FOS by deletion time, not billing expiry: a recent delete may already be off the bill.
+  const remainingRecent = new Map(Object.entries(recentExact));
+  const remainingEarlier = new Map<string, number>();
+  for (const [dataset, bytes] of Object.entries(deletedBytesByDataset)) {
+    remainingEarlier.set(dataset, bytes - (recentExact[dataset] ?? 0));
+  }
   const fosDeletionIntervals: StorageBillingInterval[] = [];
   let fosExtraBytes = 0;
-  fosSource.rows.forEach((row, index) => {
-    if (
-      row.timestamp < deletionWindow.from ||
-      row.timestamp > deletionWindow.to ||
-      (row.op !== "DELETE_OBJECTS" && row.op !== "DELETE")
-    ) {
-      return;
-    }
-    const bytesDeleted = Number(row.bytes_deleted ?? 0);
-    if (!Number.isFinite(bytesDeleted) || bytesDeleted <= 0) return;
-    if (ingestCount > 0 && row.dataset === "raw_request") return;
-    fosExtraBytes += bytesDeleted;
+  fosRows.sort((a, b) => a.timestamp - b.timestamp).forEach((row, index) => {
+    const bytes = Number(row.bytes_deleted ?? 0);
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    const current = row.timestamp > currentWindow.from;
+    const remaining = current ? remainingRecent : remainingEarlier;
+    const available = remaining.get(row.dataset) ?? 0;
+    if (available > 0) remaining.set(row.dataset, Math.max(0, available - bytes));
+    const bytesDeleted = Math.max(0, bytes - available);
+    if (bytesDeleted === 0) return;
+    if (current) fosExtraBytes += bytesDeleted;
     fosDeletionIntervals.push({
       id: `fos_usage:${row.dataset || "unknown"}:${row.timestamp}:${index}`,
       dataset: row.dataset || "unknown",
@@ -533,13 +545,7 @@ async function storageBillingIntervals(
     fosDeletionIntervals.length === 0;
 
   const hasExactIngest = ingestCount > 0 && ingest.complete;
-  const deletedBytes = hasExactIngest
-    ? ingest.bytes + fosExtraBytes
-    : fosAccounting.complete
-      ? fosAccounting.bytes
-      : ingestCount > 0
-        ? ingest.bytes + fosExtraBytes
-        : fosAccounting.bytes;
+  const deletedBytes = Object.values(currentExact).reduce((sum, bytes) => sum + bytes, fosExtraBytes);
   const deletedBytesComplete =
     fosExtraBytes === 0 && (hasExactIngest || fosAccounting.complete);
   const deletedBytesProvenance =
@@ -565,10 +571,10 @@ async function storageBillingIntervals(
     impact: storageImpactBreakdown({
       live: liveIntervals,
       ingestDeleted: ingest.intervals,
-      ingestDeletedCount: ingestCount,
-      ingestDeletedRequestBytes: ingest.bytes,
-      fosRows: fosSource.rows,
-      window: deletionWindow,
+      deletedBytesByDataset: currentExact,
+      recentDeletedBytesByDataset: recentExact,
+      fosRows,
+      window: currentWindow,
     }),
   };
 }
@@ -4125,7 +4131,7 @@ async function dispatchCloudUsageRequest(
   const omitIntervals =
     searchParams.get("include_intervals") === "0" ||
     searchParams.get("include_intervals") === "false";
-  // Start the 30-day lifecycle reads before fetchUsageSummary so their settings.then()
+  // Start the extended lifecycle reads before fetchUsageSummary so their settings.then()
   // registers the wider fos_usage read first and fetchUsageSummary slices from it.
   const storageBillingRead =
     pathname === "/api/usage/current-storage"
@@ -4341,8 +4347,22 @@ async function dispatchCloudRequest(
   if (pathname === "/api/admin/ingest-logs" && method === "POST") {
     const startTime = searchParams.get("start_time");
     const endTime = searchParams.get("end_time");
-    if (startTime || endTime) {
-      await startBackfill();
+    let run = { run_id: "cloud-tick", status: "started" };
+    if (startTime !== null || endTime !== null) {
+      const from = parseEpochMs(startTime ?? undefined);
+      const to = parseEpochMs(endTime ?? undefined);
+      if ((startTime !== null && from === null) || (endTime !== null && to === null) ||
+          (from !== null && to !== null && from > to)) {
+        return jsonResponse({ detail: { error: "invalid_backfill_range" } }, request, undefined, 400);
+      }
+      const { backfill } = await startBackfill({
+        from_ts: from === null ? undefined : Math.floor(from / 1000),
+        to_ts: to === null ? undefined : Math.floor(to / 1000),
+      });
+      if (!Number.isSafeInteger(backfill?.started_at)) {
+        throw new Error("Cloud did not return a backfill job.");
+      }
+      run = { run_id: `cloud-backfill-${backfill.started_at}`, status: backfill.status };
     } else {
       const triggered = await fetch("/api/cron-runs/trigger", {
         method: "POST",
@@ -4355,7 +4375,7 @@ async function dispatchCloudRequest(
     }
     resetCronWireCache();
     resetOpsReadCache();
-    return jsonResponse({ run_id: "cloud-tick", status: "started" }, request);
+    return jsonResponse(run, request);
   }
   if (pathname === "/api/admin/share/banner" && method === "GET") {
     return jsonResponse({ sharing_active: false, public_url: null }, request);
@@ -5990,6 +6010,31 @@ async function stepJobToCompletion(
 
 const BRIDGED_NATIVE_STREAMS = new Set(["/api/provision/teardown", "/api/provision/execute"]);
 
+async function streamBackfill(runId: string, emit: SseEmit, signal?: AbortSignal) {
+  let lastMessage = "";
+  while (!signal?.aborted) {
+    const { backfill } = await adminRequest<LogsStatus>("/api/admin/logs/status", { signal, cache: "no-store" });
+    if (signal?.aborted) return;
+    if (!backfill || `cloud-backfill-${backfill.started_at}` !== runId) {
+      throw new Error("Status is no longer available for this backfill scan.");
+    }
+    const { status, scanned, planned } = backfill;
+    if (status !== "queued" && status !== "running" && status !== "complete") {
+      throw new Error(`Backfill scan ${status}.`);
+    }
+    const message = `Backfill scan ${status}: ${scanned} files scanned, ${planned} planned for ingestion.`;
+    if (lastMessage !== message) emit({ type: "status", status, message });
+    lastMessage = message;
+    if (status === "complete") {
+      resetCronWireCache();
+      resetOpsReadCache();
+      emit({ type: "done", status, message: "Scan complete. Ingestion may still be running." });
+      return;
+    }
+    await sleepWithAbort(5_000, signal);
+  }
+}
+
 export async function cloudStreamFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
@@ -6006,23 +6051,28 @@ export async function cloudStreamFetch(
   const localRequest = () => input instanceof Request
     ? new Request(input, init) : new Request(url, { ...init, method });
 
-  if (method === "GET" && pathname !== "/api/cron-runs/cloud-tick/stream") {
+  const backfillRun = method === "GET" && /^\/api\/cron-runs\/(cloud-backfill-\d+)\/stream$/.exec(pathname)?.[1];
+  if (method === "GET" && !backfillRun && pathname !== "/api/cron-runs/cloud-tick/stream") {
     if (isNativeCloudRoute(method, pathname)) return fetch(input, init);
     return (await handleCloudAnalyticalRequest(localRequest())) ??
       unsupportedCloudEndpoint(localRequest());
   }
   // Native routes whose dialogs speak the self-hosted body; the bridges translate it.
   if (BRIDGED_NATIVE_STREAMS.has(pathname) ||
-      (!isNativeCloudRoute(method, pathname) &&
+      (!backfillRun && !isNativeCloudRoute(method, pathname) &&
       !["/api/cron-runs/cloud-tick/stream", "/api/admin/ingest-logs", "/api/provision/ingest"].includes(pathname))) {
     return (await handleCloudAnalyticalRequest(localRequest())) ??
       unsupportedCloudEndpoint(localRequest());
   }
 
-  const signal = init?.signal ?? undefined;
+  const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 
   return sseResponse(async (emit) => {
     try {
+        if (backfillRun) {
+          await streamBackfill(backfillRun, emit, signal);
+          return;
+        }
         if (
           pathname === "/api/provision/ingest" ||
           pathname === "/api/cron-runs/cloud-tick/stream"
@@ -6066,8 +6116,11 @@ export async function cloudStreamFetch(
 
         const initPayload = (await initRes.json().catch(() => ({}))) as {
           job?: { id: string; status?: string };
+          run_id?: string;
         };
-        if (initPayload.job?.id) {
+        if (pathname === "/api/admin/ingest-logs" && initPayload.run_id?.startsWith("cloud-backfill-")) {
+          await streamBackfill(initPayload.run_id, emit, signal);
+        } else if (initPayload.job?.id) {
           let invalidated = false;
           const emitAndInvalidate: SseEmit = (payload) => {
             emit(payload);
@@ -6088,10 +6141,12 @@ export async function cloudStreamFetch(
         }
       } catch (err) {
         if (!signal?.aborted) {
+          const message = err instanceof Error ? err.message : String(err);
           emit({
             type: "error",
             status: "failed",
-            error: err instanceof Error ? err.message : String(err),
+            error: message,
+            message,
           });
         }
     }

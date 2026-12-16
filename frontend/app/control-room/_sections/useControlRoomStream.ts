@@ -207,6 +207,7 @@ interface CloudRecentErrorsPayload {
 
 export function useErrorStream(): ErrorStreamState {
   const { lines, status, start, reset } = useSSE<ErrorEvent>({
+    reconnect: true,
     maxLines: 500,
     transform: parseErrorEvent,
   })
@@ -269,7 +270,7 @@ export function useErrorStream(): ErrorStreamState {
 
   if (IS_CLOUD_MODE) {
     return {
-      connected: cloudErrorsConnected(cloudErrorsQuery),
+      connected: cloudErrorsConnected(cloudErrorsQuery) && !cloudErrorsQuery.data?.budget_exceeded,
       events,
       lagSeconds: cloudErrorsQuery.data?.lag_seconds ?? null,
       latestLogAt: cloudErrorsQuery.data?.latest_log_at ?? null,
@@ -308,9 +309,7 @@ function mergeCloudTicks(prevTicks: MetricsTick[], incoming: MetricsTick[], limi
   for (const tick of incoming) {
     const key = epochSecondKey(tick.timestamp)
     const existing = bySec.get(key)
-    const existingReqs = existing?.data.total_requests ?? existing?.data.requests_per_second ?? 0
-    const nextReqs = tick.data.total_requests ?? tick.data.requests_per_second ?? 0
-    if (!existing || (existingReqs === 0 && nextReqs > 0)) {
+    if (!existing || tick.status === 'ok' || existing.status === 'rt_down') {
       bySec.set(key, tick)
     }
   }
@@ -335,6 +334,7 @@ function isTick(t: unknown): t is MetricsTick {
 
 export function useRealtimeStream(): RealtimeStreamState {
   const { lines, status, start, reset } = useSSE<MetricsTick>({
+    reconnect: true,
     maxLines: 600,
     transform: parseMetricsTick,
   })
@@ -360,10 +360,7 @@ export function useRealtimeStream(): RealtimeStreamState {
         if (res.ok) seedTicks = ((res.data.ticks ?? []) as unknown[]).filter(isTick)
       } catch {
       }
-      return {
-        ticks: seedTicks,
-        timestamps: new Set(seedTicks.map((t) => epochSecondKey(t.timestamp))),
-      }
+      return { ticks: seedTicks }
     },
     enabled: !!activeServiceId,
     staleTime: Infinity,
@@ -497,14 +494,10 @@ export function useRealtimeStream(): RealtimeStreamState {
   }, [activeServiceId])
 
   const liveLines = IS_CLOUD_MODE ? cloudTicks : lines
-  const allTicks = useMemo(() => {
-    const seedTicks = seed?.ticks ?? []
-    const seedTimestamps = seed?.timestamps
-    if (!seedTimestamps || seedTimestamps.size === 0) {
-      return seedTicks.length === 0 ? liveLines : [...seedTicks, ...liveLines]
-    }
-    return [...seedTicks, ...liveLines.filter((t) => !seedTimestamps.has(epochSecondKey(t.timestamp)))]
-  }, [liveLines, seed])
+  const allTicks = useMemo(
+    () => seed?.ticks.length ? mergeCloudTicks(seed.ticks, liveLines, IS_CLOUD_MODE ? 120 : 600) : liveLines,
+    [liveLines, seed],
+  )
   const latestTick = allTicks.length > 0 ? allTicks[allTicks.length - 1] : null
   return {
     connected: IS_CLOUD_MODE ? cloudConnected : status === 'streaming',

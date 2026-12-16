@@ -59,6 +59,7 @@ class MockWorker {
               {
                 snapshot_id: "snap-1",
                 timestamp: Date.parse(opts.to) - 59_000,
+                completed_at: Date.parse(opts.to) - 1_000,
                 complete: true,
               },
             ]
@@ -142,6 +143,12 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     await clearOpsCaches();
     await fetchCloudStorageInventory({ now: FLOOR_NOW });
     expect(MockWorker.instances[0].jobs()).toHaveLength(2);
+  });
+
+  it.each([2, 30])("does not reuse a later inventory cutoff for a historical %i-day read", async (lookbackDays) => {
+    await fetchCloudStorageInventory({ now: FIXED_NOW, lookbackDays: 30 });
+    const earlier = await fetchCloudStorageInventory({ now: FLOOR_NOW, lookbackDays });
+    expect(earlier).toMatchObject({ complete: true, observedAt: FLOOR_NOW - 1_000 });
   });
 
   it("memoizes fetchUsageSummary within TTL so sequential usage endpoints share one read", async () => {

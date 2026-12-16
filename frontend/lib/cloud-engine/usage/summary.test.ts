@@ -1,4 +1,13 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as ops from "../telemetry/client";
+import {
+  createFosDeletionsFold,
+  deserializeFosDeletionsFold,
+  foldFosDeletionColumns,
+  foldFosDeletionRows,
+  serializeFosDeletionsFold,
+} from "../telemetry/ingest-lifecycle";
+import { storageImpactBreakdown } from "./storageImpact";
 import { FIXTURE_NOW, fixtureUsageInput } from "./fixtures";
 import {
   LIST_RATES,
@@ -238,6 +247,34 @@ describe("fetchCloudStorageInventory", () => {
       : []),
   ];
 
+  it("widens the inventory read when duplicate rows hide a missing early page", async () => {
+    const now = Date.parse("2026-11-22T12:00:00Z");
+    const [row, marker] = snapshotRows("2026-11-22T11:59:00Z");
+    const early = { ...row, key: "early.parquet", timestamp: now - 3 * 86_400_000 };
+    const read = vi.fn(async (_kind: unknown, range: { from: string }) => ({
+      rows: [
+        ...(Date.parse(range.from) <= early.timestamp ? [early] : []),
+        row, row, { ...marker, expected_objects: 2, expected_bytes: 2048 },
+      ],
+    }));
+    const result = await fetchCloudStorageInventory({ now, identity, read });
+    expect(result.complete).toBe(true);
+    expect(result.intervals).toHaveLength(2);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ expected_bytes: 2048 }, { expected_objects: 2 }, { expected_objects: 1, expected_bytes: 0 }])(
+    "marks a snapshot incomplete when the wider read still disagrees with %j",
+    async (expected) => {
+      const now = Date.parse("2026-11-22T12:00:00Z");
+      const [row, marker] = snapshotRows("2026-11-22T11:59:00Z");
+      const read = vi.fn(async () => ({ rows: [row, { ...marker, ...expected }] }));
+      const result = await fetchCloudStorageInventory({ now, identity, read });
+      expect(result).toMatchObject({ complete: false, provenance: "cloud:inventory_incomplete" });
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("keeps the last complete snapshot authoritative while the next one is still listing", async () => {
     const now = Date.parse("2026-11-22T12:00:00.000Z");
     const read = vi.fn(async () => ({
@@ -251,6 +288,64 @@ describe("fetchCloudStorageInventory", () => {
     expect(result.complete).toBe(true);
     expect(result.provenance).toBe("cloud:inventory");
     expect(result.intervals.map((i) => i.id)).toEqual(["pq_request:processed/request/a.parquet"]);
+  });
+
+  it("selects the earlier inventory until the newer snapshot's completion time", async () => {
+    const requestedAt = Date.parse("2026-11-22T10:00:00Z");
+    const completedAt = Date.parse("2026-11-22T12:00:00Z");
+    const read = async () => ({
+      rows: [
+        ...snapshotRows("2026-11-22T09:00:00Z", "2026-11-22T10:00:00Z"),
+        {
+          snapshot_id: "snap-2-in-progress",
+          timestamp: requestedAt,
+          requested_at: requestedAt,
+          completed_at: completedAt,
+          complete: true,
+        },
+      ],
+    });
+    const result = await fetchCloudStorageInventory({
+      now: Date.parse("2026-11-22T11:00:00Z"), identity, read,
+    });
+    expect(result).toMatchObject({
+      complete: true, snapshotId: "snap-1", observedAt: Date.parse("2026-11-22T09:00:00Z"),
+    });
+    expect(result.intervals.map((i) => i.id)).toEqual(["pq_request:processed/request/a.parquet"]);
+    const atCompletion = await fetchCloudStorageInventory({ now: completedAt, identity, read });
+    expect(atCompletion.snapshotId).toBe("snap-2-in-progress");
+  });
+
+  it("treats a just-completed 14-hour inventory as fresh without moving its replay cutoff", async () => {
+    const now = Date.parse("2026-11-22T12:00:00Z");
+    const completedAt = now - 1_000;
+    const requestedAt = completedAt - 14 * 3_600_000;
+    const read = vi.fn(async () => ({
+      rows: [{
+        snapshot_id: `snap-${requestedAt / 1000}-abcd`,
+        timestamp: requestedAt,
+        complete: true,
+        completed_at: completedAt,
+        expected_objects: 0,
+        expected_bytes: 0,
+      }],
+    }));
+    const result = await fetchCloudStorageInventory({ now, identity, read });
+    expect(result).toMatchObject({
+      complete: true, provenance: "cloud:inventory", observedAt: completedAt, requestedAt,
+    });
+  });
+
+  it("preserves an explicit request timestamp when a legacy terminal marker lacks completed_at", async () => {
+    const now = Date.parse("2026-11-22T12:00:00Z");
+    const requestedAt = now - 3_600_000;
+    const result = await fetchCloudStorageInventory({
+      now, identity,
+      read: async () => ({ rows: [
+        { snapshot_id: "snap-1", requested_at: requestedAt, timestamp: now - 1_000, complete: true },
+      ] }),
+    });
+    expect(result).toMatchObject({ requestedAt, observedAt: now - 1_000 });
   });
 
   it("flags a complete snapshot older than two 6-hour snapshot intervals as stale", async () => {
@@ -343,7 +438,7 @@ describe("fetchCloudStorageInventory", () => {
 describe("fetchIngestDeletedIntervals", () => {
   const identity = { user: "admin", role: "admin" };
 
-  it("collects the Parquet files each converted raw file produced, once per key", async () => {
+  it("sums each converted raw file's share of a common Parquet output", async () => {
     const outputs = (keys: [string, number][]) =>
       JSON.stringify(keys.map(([key, bytes]) => ({ key, rows: 1, bytes })));
     const read = vi.fn(async () => ({
@@ -358,7 +453,7 @@ describe("fetchIngestDeletedIntervals", () => {
     }));
     const result = await fetchIngestDeletedIntervals({ from: 0, to: 100 }, identity, read);
     expect(result.outputs).toEqual([
-      { key: "processed/request/w1.parquet", bytes: 300, createdAt: 10 },
+      { key: "processed/request/w1.parquet", bytes: 600, createdAt: 10 },
       { key: "processed/rum/w2.parquet", bytes: 40, createdAt: 20 },
     ]);
   });
@@ -407,34 +502,36 @@ describe("fetchIngestDeletedIntervals", () => {
 
   it("stops at deleted_at when deleted after the minimum billing term", async () => {
     const day = 86_400_000;
+    const now = 35 * day;
     const read = vi.fn(async () => ({
       rows: [
         { timestamp: 0, raw_key: "old", raw_size: 500, state_version: 1, raw_deleted: false },
         {
-          timestamp: 40 * day,
+          timestamp: now - day,
           raw_key: "old",
           raw_size: 500,
           state_version: 2,
           raw_deleted: true,
-          raw_deleted_at: 40 * day,
+          raw_deleted_at: now - day,
         },
       ],
       liveTruncated: false,
     }));
 
     const result = await fetchIngestDeletedIntervals(
-      { from: 0, to: 45 * day },
+      { from: 0, to: now },
       identity,
       read,
       { minimumBilledDays: 30 },
     );
 
+    expect(result.currentDeletedBytesByDataset?.raw_request ?? 0).toBe(0);
     expect(result.intervals).toEqual([
       expect.objectContaining({
         id: "raw_request:old",
         kind: "deleted",
         billedFrom: 0,
-        billedUntil: 40 * day,
+        billedUntil: now - day,
         complete: true,
       }),
     ]);
@@ -487,6 +584,7 @@ describe("fetchIngestDeletedIntervals", () => {
 
     expect(result.complete).toBe(false);
     expect(result.provenance).toBe("cloud:ingest_files_incomplete");
+    expect(result.currentDeletedBytesByDataset).toEqual({ raw_request: 200 });
     expect(result.intervals).toHaveLength(1);
     expect(result.intervals[0]).toMatchObject({
       id: "raw_request:no-creation",
@@ -542,8 +640,51 @@ describe("fetchIngestDeletedIntervals", () => {
   });
 });
 
+it("keeps compaction and retention callers through persisted and live deletion-only reads", async () => {
+  const fold = createFosDeletionsFold();
+  foldFosDeletionColumns(fold, {
+    rows: 1,
+    columns: new Map<string, unknown[]>([
+      ["timestamp", [FIXTURE_NOW - 2000]], ["op", ["DELETE_OBJECTS"]],
+      ["dataset", ["pq_request"]], ["caller", ["worker:request_compact"]], ["bytes_deleted", [700]],
+    ]),
+  });
+  const restored = deserializeFosDeletionsFold(serializeFosDeletionsFold(fold))!;
+  foldFosDeletionRows(restored, [{
+    timestamp: FIXTURE_NOW - 1000, op: "DELETE", dataset: "pq_rum", caller: "cron:retention", bytes_deleted: 900,
+  }]);
+  const read = vi.spyOn(ops, "readFosDeletions").mockResolvedValue({
+    rows: restored.rows, complete: true, liveTruncated: false,
+  });
+  onTestFinished(() => read.mockRestore());
+  const window = { from: FIXTURE_NOW - 5000, to: FIXTURE_NOW };
+  const { rows } = await fetchUsageKindWithCoverage(
+    "fos_usage", window, undefined, undefined, undefined, { deletionsOnly: true },
+  );
+  expect(storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: rows, window })).toMatchObject({
+    compactionDeletedBytes: 700, retentionDeletedBytes: 900,
+  });
+});
+
 describe("summarizeUsage", () => {
   const summary = summarizeUsage(fixtureUsageInput);
+
+  it("counts PUT and UPLOAD_PART bytes but not multipart control calls", () => {
+    const result = summarizeUsage({
+      ...fixtureUsageInput,
+      days: 1,
+      rows: {
+        ...fixtureUsageInput.rows,
+        cron_runs: [],
+        fos_usage: ["PUT", "CREATE_MULTIPART", "UPLOAD_PART", "UPLOAD_PART", "COMPLETE_MULTIPART"]
+          .map((op, i) => ({
+            ...fixtureUsageInput.rows.fos_usage[0], op, dataset: "pq_request",
+            bytes_in: [50, 10, 200, 300, 500][i], bytes_deleted: 0,
+          })),
+      },
+    });
+    expect(result.storage.datasets).toMatchObject([{ putBytes: 550, bytes: 550, gbPerDay: 550 / 1e9 }]);
+  });
 
   it("counts LIST/DELETE_OBJECTS/PUT as Class A, GET as B, hits separately", () => {
     expect(summary.totals.classA).toBe(72 + 10 + 7 + 100 + 1);
@@ -1969,6 +2110,9 @@ describe("projected ops reads for /usage", () => {
     expect(calls[0].options.dedupe).toBe(false);
     expect(calls[0].options.sort).toBe(false);
     expect(calls[0].options.columns).not.toContain("event_id");
+    expect(calls[0].options.columns).toEqual(
+      expect.arrayContaining(["expected_objects", "expected_bytes", "requested_at", "completed_at"]),
+    );
     expect(inv.intervals).toHaveLength(1);
     expect(inv.intervals[0].bytes).toBe(2_048);
 

@@ -585,7 +585,8 @@ async function sharedRead(
     activeOpsUser(),
     dashboardCacheIdentity(),
     startEpoch,
-    Boolean(latestCompleteSnapshotOnly),
+    // A later cutoff may have skipped the files needed by an earlier query.
+    latestCompleteSnapshotOnly ? to : false,
   ]);
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);

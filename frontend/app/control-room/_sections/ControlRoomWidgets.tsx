@@ -338,7 +338,7 @@ export function CorrelatorLeaderboard({
   limit?: number
 }) {
   const correlateQueryKey = queryKeys.controlRoomCorrelate(serviceId, dimension, limit)
-  const { data, isFetching: loading, refetch } = useQuery<CorrelatorResult | null>({
+  const { data, isFetching: loading, isError, refetch } = useQuery<CorrelatorResult | null>({
     queryKey: correlateQueryKey,
     queryFn: ({ signal }) =>
       adminJson<'/api/services/{service_id}/control-room/correlate', CorrelatorResult, 'post'>(
@@ -372,6 +372,15 @@ export function CorrelatorLeaderboard({
       unsubscribe?.()
     }
   }, [serviceId, refetch])
+  if (isError || data?.budget_exceeded || (IS_CLOUD_MODE && serviceId && !loading && !data)) {
+    return (
+      <div role="alert" className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-6 text-center text-xs text-amber-700 dark:text-amber-300">
+        {data?.budget_exceeded && !isError
+          ? 'Scan budget exceeded (16 MiB / 256 files); unable to correlate values in this window.'
+          : 'Leaderboard scan unavailable. Retrying on the next refresh.'}
+      </div>
+    )
+  }
   const maxCount = data?.top?.[0]?.count ?? 1
   return (
     <div className="space-y-3">
@@ -404,18 +413,9 @@ export function CorrelatorLeaderboard({
           </div>
         ))}
         {data?.top?.length === 0 && (
-          data?.budget_exceeded ? (
-            <div
-              role="alert"
-              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-6 text-center text-xs text-amber-700 dark:text-amber-300"
-            >
-              Scan budget exceeded (16 MiB / 256 files); unable to correlate values in this window.
-            </div>
-          ) : (
-            <div className="text-sm text-muted-foreground py-8 text-center">
-              {data?.pii_restricted ? 'Unavailable for PII-restricted role' : 'No data in window'}
-            </div>
-          )
+          <div className="text-sm text-muted-foreground py-8 text-center">
+            {data?.pii_restricted ? 'Unavailable for PII-restricted role' : 'No data in window'}
+          </div>
         )}
       </div>
     </div>

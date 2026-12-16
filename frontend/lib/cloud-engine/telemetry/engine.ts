@@ -24,6 +24,8 @@ import {
 } from "../parquet-key";
 import {
   OUTBOX_KINDS,
+  parseTimestampMs,
+  snapshotRequestedAtMs,
   type LiveStatus,
   type LogRow,
   type LogsRange,
@@ -147,8 +149,8 @@ export type ReadLogsOptions = {
   signal?: AbortSignal;
   onProgress?: (progress: RunProgress) => void;
   /**
-   * For `storage_inventory`, read newest files first and stop once the newest complete
-   * snapshot (`snap-<epochSec>-...`) and any overlapping files are loaded.
+   * For `storage_inventory`, read newest files first and stop once the newest snapshot
+   * complete by `to` (`snap-<epochSec>-...`) and any overlapping files are loaded.
    */
   latestCompleteSnapshotOnly?: boolean;
   /** Optional column subset to decode (and Range-project on large uncached files). */
@@ -166,18 +168,11 @@ export type ReadLogsOptions = {
   sort?: boolean;
 };
 
-const SNAPSHOT_ID_TS_RE = /^snap-(\d+)(?:-|$)/;
 const SNAPSHOT_CLOCK_SKEW_MS = 5 * 60_000;
-
-function snapshotRequestedAtMs(snapshotId: string): number | null {
-  const m = SNAPSHOT_ID_TS_RE.exec(snapshotId);
-  if (!m) return null;
-  const sec = Number(m[1]);
-  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : null;
-}
 
 function latestCompleteSnapshotCutoff(
   rows: readonly Record<string, unknown>[],
+  toMs: number,
   current: { terminalTs: number; cutoffMs: number } | null = null,
 ): { terminalTs: number; cutoffMs: number } | null {
   let best = current;
@@ -188,12 +183,14 @@ function latestCompleteSnapshotCutoff(
     if (!snapshotId) continue;
     const requestedAtMs = snapshotRequestedAtMs(snapshotId);
     if (requestedAtMs === null) continue;
-    const terminalTs = Number(row.timestamp);
-    if (!Number.isFinite(terminalTs)) continue;
+    const rowTs = Number(row.timestamp);
+    if (!Number.isFinite(rowTs) || rowTs >= toMs) continue;
+    const terminalTs = parseTimestampMs(row.completed_at) ?? rowTs;
+    if (terminalTs > toMs) continue;
     if (!best || terminalTs > best.terminalTs) {
       best = {
         terminalTs,
-        cutoffMs: Math.min(requestedAtMs, terminalTs) - SNAPSHOT_CLOCK_SKEW_MS,
+        cutoffMs: Math.min(requestedAtMs, rowTs) - SNAPSHOT_CLOCK_SKEW_MS,
       };
     }
   }
@@ -589,13 +586,7 @@ export async function readLogs(
   };
   const [live, manifest, cachedKeyList] = await Promise.all([
     readLive(source, kind, fromMs, signal),
-    fetchManifest(
-      source.fetchJson,
-      range.from,
-      range.to,
-      signal,
-      `ops:${kind}`,
-    ),
+    fetchOpsManifest(source.fetchJson, kind, range.from, range.to, signal),
     source.cachedKeys(),
   ]);
   if (!manifest.complete) {
@@ -735,7 +726,7 @@ export async function readLogs(
       return a.kind === "compact" ? -1 : b.kind === "compact" ? 1 : 0;
     });
 
-    let bestCutoff = latestCompleteSnapshotCutoff(live.rows);
+    let bestCutoff = latestCompleteSnapshotCutoff(live.rows, toMs);
     let cursor = 0;
     let waveSize = 1;
 
@@ -767,7 +758,7 @@ export async function readLogs(
             for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
           }
           fileChunks.push(rows);
-          bestCutoff = latestCompleteSnapshotCutoff(rows, bestCutoff);
+          bestCutoff = latestCompleteSnapshotCutoff(rows, toMs, bestCutoff);
         },
         signal,
       );
@@ -952,6 +943,38 @@ interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; max
   writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
 }
 
+const OPS_MANIFEST_WINDOW_MS = 60 * 86_400_000;
+
+async function fetchOpsManifest(
+  fetchJson: FetchJson,
+  kind: OpsKind,
+  from: string,
+  to: string,
+  signal?: AbortSignal,
+) {
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  const dataset = `ops:${kind}`;
+  if (!Number.isFinite(toMs - fromMs) || toMs - fromMs <= OPS_MANIFEST_WINDOW_MS) {
+    return fetchManifest(fetchJson, from, to, signal, dataset);
+  }
+  // Cloud caps listings at 62 days. Union before reading: a compact can span two
+  // listings, and creation and deletion of the same raw file can be months apart.
+  const files = new Map<string, ManifestFile>();
+  for (let start = fromMs; start < toMs;) {
+    let end = Math.min(start + OPS_MANIFEST_WINDOW_MS, toMs);
+    // Compute truncates bounds to Unix seconds, so leave the last listing a full second.
+    if (end < toMs && toMs - end < 1000) end -= 1000;
+    const part = await fetchManifest(
+      fetchJson, new Date(start).toISOString(), new Date(end).toISOString(), signal, dataset,
+    );
+    if (!part.complete) return part;
+    for (const file of part.files) files.set(file.key, file);
+    start = end;
+  }
+  return { files: [...files.values()], complete: true };
+}
+
 async function readCompactedOpsFold<
   TFold extends { rowCount: number; minTs: number; maxTs: number },
 >(
@@ -988,7 +1011,7 @@ async function readCompactedOpsFold<
 
   const [live, manifest, cachedKeyList] = await Promise.all([
     readLive(source, spec.kind, fromMs, signal),
-    fetchManifest(source.fetchJson, from, to, signal, `ops:${spec.kind}`),
+    fetchOpsManifest(source.fetchJson, spec.kind, from, to, signal),
     source.cachedKeys(),
   ]);
   if (!manifest.complete) {
@@ -1183,17 +1206,7 @@ async function readCompactedOpsFold<
   return { fold: totalFold, live, stats };
 }
 
-const INGEST_RAW_LIFECYCLE_COLUMNS = [
-  "timestamp",
-  "raw_key",
-  "raw_size",
-  "raw_bytes",
-  "rows",
-  "status",
-  "state_version",
-  "raw_deleted",
-  "raw_deleted_at",
-] as const;
+const INGEST_RAW_LIFECYCLE_COLUMNS = INGEST_LIFECYCLE_COLUMNS.filter((column) => column !== "output_keys_json");
 
 export async function readIngestLifecycle(
   source: OpsSource,
@@ -1248,7 +1261,7 @@ export async function readIngestLifecycle(
     // INGEST_LIFECYCLE_COLUMNS includes raw_key and output_keys_json, which dominate
     // ingest_files Parquet files (>50% of bytes), so default to fetching whole files in one
     // request to avoid wasted 64 KiB Range footer probes and populate Browser Cache API.
-    // For historical files strictly older than `outputsFromMs`, project only the 7 raw-lifecycle
+    // For historical files strictly older than `outputsFromMs`, project only the raw-lifecycle
     // columns and fall back to reading `output_keys_json` only if any row has `status === "parquet_deleted"`.
     fetchAndFold: async (file, cachedKeys, stats, progress, loadSignal, filterFrom, filterTo) => {
       const historicalOnly = isHistoricalFile(file);
@@ -1346,6 +1359,7 @@ export async function readIngestLifecycle(
     stats,
     omitIntervals: options.omitIntervals,
     billingWindow: options.billingWindow,
+    referenceMs: Date.parse(options.to),
     outputsFromMs: options.outputsFromMs,
     deletedSinceMs: options.deletedParquetSinceMs,
   });
@@ -1375,7 +1389,7 @@ export async function readFosDeletions(
         rangeProject: true,
         minBytes: 64 * 1024,
         maxRatio: 0.85,
-        footerProbeBytes: 32 * 1024,
+        footerProbeBytes: Math.min(32 * 1024, Math.max(8 * 1024, Math.floor(file.size / 20))),
         rowGroupFilters: [{ field: "op", mode: "include", values: ["DELETE", "DELETE_OBJECTS"] }],
         stats,
         progress,

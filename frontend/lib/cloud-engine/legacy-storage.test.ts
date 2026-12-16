@@ -25,9 +25,19 @@ function fakeOpfs(entries: string[]) {
 afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 describe("clearLegacyBrowserStorage", () => {
+  it("clears per-tab value stats even after a different tab migrated the profile", async () => {
+    localStorage.setItem(LEGACY_STORAGE_MARKER, "1");
+    sessionStorage.setItem("flp:value-stats:v1:a", "old");
+    sessionStorage.setItem("fla:value-stats:v1:a", "keep");
+    await clearLegacyBrowserStorage();
+    expect(sessionStorage.getItem("flp:value-stats:v1:a")).toBeNull();
+    expect(sessionStorage.getItem("fla:value-stats:v1:a")).toBe("keep");
+  });
+
   it("removes the flp-named caches, dashboard keys and OPFS store, keeping saved views and fla storage", async () => {
     const caches = fakeCaches([
       "flp-parquet-v1",

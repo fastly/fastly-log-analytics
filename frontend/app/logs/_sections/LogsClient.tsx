@@ -2,7 +2,8 @@
 
 import React from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { client, unwrapClient } from '@/lib/api'
+import { client, extractApiError, unwrapClient } from '@/lib/api'
+import { showToast } from '@/lib/utils'
 import { cronCacheBust } from '@/hooks/useSSE'
 import { CardHelpButton, PageHeader } from '@/components/ui/confirm-dialog'
 import { ArchiveParquetLayoutHelp, AvailableLogsHelp } from './LogsHelp'
@@ -227,14 +228,17 @@ export default function LogsClient({ initialTab }: { initialTab?: string } = {})
                 params: { query: { start_time: range.start, end_time: range.end } },
               }),
             )
-            s.setSseTitle('Backfilling Logs')
-            s.setSseDescription('Re-importing raw logs for the selected window...')
+            if (!data?.run_id) throw new Error('No backfill run ID returned.')
+            s.setSseTitle(cloudMode ? 'Cloud backfill scan' : 'Backfilling Logs')
+            s.setSseDescription(cloudMode
+              ? 'Cloud scans the selected window and queues raw logs for ingestion.'
+              : 'Re-importing raw logs for the selected window...')
             s.setIsSSEModalOpen(true)
             s.reset()
-            s.start(`/api/cron-runs/${data?.run_id}/stream`)
+            s.start(`/api/cron-runs/${data.run_id}/stream`)
             cronCacheBust(queryClient, s.activeServiceId)
           } catch (e) {
-            console.error(e)
+            showToast(extractApiError(e), 'error')
           }
         }}
       />

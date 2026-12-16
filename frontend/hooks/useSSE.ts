@@ -22,10 +22,11 @@ export interface SSELine {
 
 export interface UseSSEOptions<T = SSELine> {
   maxLines?: number
+  reconnect?: boolean
   transform?: (line: SSELine) => T | null
 }
 
-export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = {}) {
+export function useSSE<T = SSELine>({ maxLines, transform, reconnect = false }: UseSSEOptions<T> = {}) {
   const [lines, setLines] = useState<T[]>([])
   const [status, setStatus] = useState<SSEStatus>('idle')
   const [error, setError] = useState<string | null>(null)
@@ -83,6 +84,8 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
           ...request,
           signal: abort.signal,
           isActive,
+          onOpen: reconnect ? () => setStatus('streaming') : undefined,
+          onReconnect: reconnect && !body ? () => setStatus('idle') : undefined,
           onFrame: (frame) => {
             if (!isActive()) return
             const frameEvent = extractSSEFrameEvent(frame)
@@ -143,7 +146,7 @@ export function useSSE<T = SSELine>({ maxLines, transform }: UseSSEOptions<T> = 
         if (abortRef.current === abort) abortRef.current = null
       }
     },
-    [stop, maxLines],
+    [stop, maxLines, reconnect],
   )
 
   useEffect(() => {

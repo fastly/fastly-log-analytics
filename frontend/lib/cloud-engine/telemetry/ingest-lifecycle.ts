@@ -10,6 +10,7 @@ const DAY_MS = 86_400_000;
 
 export const INGEST_LIFECYCLE_COLUMNS = [
   "timestamp",
+  "dataset",
   "raw_key",
   "raw_size",
   "raw_bytes",
@@ -36,6 +37,7 @@ export interface IngestOutput {
 }
 
 export interface RawLifecycleState {
+  dataset: "raw_request" | "raw_rum";
   earliestTs: number | null;
   sawNonDeleted: boolean;
   knownSize: number | undefined;
@@ -52,9 +54,8 @@ export interface IngestLifecycleFold {
   minTs: number;
   maxTs: number;
   lifecycles: Map<string, RawLifecycleState>;
-  outputs: Map<string, IngestOutput>;
+  outputs: Map<string, { createdAt: number; shares: Map<string, number> }>;
   deletedParquetKeys: Set<string>;
-  seenOutputJson: Set<string>;
   seenDeletedJson: Set<string>;
   convertedFiles: IngestConvertedEntry[];
 }
@@ -63,6 +64,9 @@ export interface IngestLifecycleResult {
   intervals: StorageBillingInterval[];
   intervalCount?: number;
   recentDeletedIds?: string[];
+  deletedBytesByDataset: Record<string, number>;
+  recentDeletedBytesByDataset?: Record<string, number>;
+  currentDeletedBytesByDataset?: Record<string, number>;
   billingSummary?: StorageBillingSummary;
   outputs: IngestOutput[];
   deletedParquetKeys: string[];
@@ -82,7 +86,6 @@ export function createIngestLifecycleFold(): IngestLifecycleFold {
     lifecycles: new Map(),
     outputs: new Map(),
     deletedParquetKeys: new Set(),
-    seenOutputJson: new Set(),
     seenDeletedJson: new Set(),
     convertedFiles: [],
   };
@@ -115,9 +118,27 @@ function parseNumericValue(raw: unknown): number {
   return Number(raw);
 }
 
+// Converted rows carry one input's proportional share, not the entire output size.
+function addOutputShare(
+  fold: IngestLifecycleFold,
+  key: string,
+  rawKey: string,
+  bytes: number,
+  createdAt: number,
+): void {
+  const output = fold.outputs.get(key);
+  if (!output) {
+    fold.outputs.set(key, { createdAt, shares: new Map([[rawKey, bytes]]) });
+    return;
+  }
+  output.createdAt = Math.min(output.createdAt, createdAt);
+  if (!output.shares.has(rawKey)) output.shares.set(rawKey, bytes);
+}
+
 function foldSingleRecord(
   fold: IngestLifecycleFold,
   rawTs: unknown,
+  datasetVal: unknown,
   rawKeyVal: unknown,
   rawSizeVal: unknown,
   statusVal: unknown,
@@ -153,13 +174,13 @@ function foldSingleRecord(
     });
   }
 
+  const rawKey = typeof rawKeyVal === "string" ? rawKeyVal : "";
   if (
     (statusVal === "converted" || statusVal === "compacted") &&
     typeof outputKeysJsonVal === "string" &&
     outputKeysJsonVal.length > 2
   ) {
-    if (ts !== null && !fold.seenOutputJson.has(outputKeysJsonVal)) {
-      fold.seenOutputJson.add(outputKeysJsonVal);
+    if (ts !== null) {
       let written: unknown = [];
       try {
         written = JSON.parse(outputKeysJsonVal);
@@ -171,8 +192,8 @@ function foldSingleRecord(
           const output = written[j];
           const key = typeof output?.key === "string" ? output.key : "";
           const bytes = Number(output?.bytes);
-          if (!key || !Number.isFinite(bytes) || fold.outputs.has(key)) continue;
-          fold.outputs.set(key, { key, bytes, createdAt: ts });
+          if (!key || !Number.isFinite(bytes) || bytes < 0) continue;
+          addOutputShare(fold, key, statusVal === "compacted" ? "" : rawKey, bytes, ts);
         }
       }
     }
@@ -204,7 +225,6 @@ function foldSingleRecord(
     }
   }
 
-  const rawKey = typeof rawKeyVal === "string" ? rawKeyVal : "";
   if (!rawKey) return;
 
   const deletedAt = parseTimestampMsValue(rawDeletedAtVal);
@@ -219,6 +239,7 @@ function foldSingleRecord(
   const existing = fold.lifecycles.get(rawKey);
   if (!existing) {
     fold.lifecycles.set(rawKey, {
+      dataset: datasetVal === "rum" ? "raw_rum" : "raw_request",
       earliestTs: ts,
       sawNonDeleted: !deleted,
       knownSize: validSize,
@@ -232,6 +253,7 @@ function foldSingleRecord(
     return;
   }
 
+  if (datasetVal === "rum") existing.dataset = "raw_rum";
   if (ts !== null && (existing.earliestTs === null || ts < existing.earliestTs)) {
     existing.earliestTs = ts;
   }
@@ -265,6 +287,7 @@ export function foldIngestColumns(
   if (n === 0) return;
   const cols = decoded.columns;
   const tsCol = cols.get("timestamp");
+  const datasetCol = cols.get("dataset");
   const rawKeyCol = cols.get("raw_key");
   const rawSizeCol = cols.get("raw_size");
   const rawBytesCol = cols.get("raw_bytes");
@@ -279,6 +302,7 @@ export function foldIngestColumns(
     foldSingleRecord(
       fold,
       tsCol ? tsCol[i] : undefined,
+      datasetCol?.[i],
       rawKeyCol ? rawKeyCol[i] : undefined,
       rawSizeCol ? rawSizeCol[i] : undefined,
       statusCol ? statusCol[i] : undefined,
@@ -306,6 +330,7 @@ export function foldIngestRows(
     foldSingleRecord(
       fold,
       row.timestamp,
+      row.dataset,
       row.raw_key,
       row.raw_size,
       row.status,
@@ -329,11 +354,8 @@ export function mergeIngestLifecycleFold(
   if (source.minTs < target.minTs) target.minTs = source.minTs;
   if (source.maxTs > target.maxTs) target.maxTs = source.maxTs;
   for (const [key, output] of source.outputs) {
-    const existing = target.outputs.get(key);
-    if (!existing) {
-      target.outputs.set(key, output);
-    } else if (output.createdAt < existing.createdAt) {
-      target.outputs.set(key, { ...existing, createdAt: output.createdAt });
+    for (const [rawKey, bytes] of output.shares) {
+      addOutputShare(target, key, rawKey, bytes, output.createdAt);
     }
   }
   for (const key of source.deletedParquetKeys) {
@@ -346,6 +368,7 @@ export function mergeIngestLifecycleFold(
     const existing = target.lifecycles.get(rawKey);
     if (!existing) {
       target.lifecycles.set(rawKey, {
+        dataset: src.dataset,
         earliestTs: src.earliestTs,
         sawNonDeleted: src.sawNonDeleted,
         knownSize: src.knownSize,
@@ -353,6 +376,7 @@ export function mergeIngestLifecycleFold(
       });
       continue;
     }
+    if (src.dataset === "raw_rum") existing.dataset = src.dataset;
     if (
       src.earliestTs !== null &&
       (existing.earliestTs === null || src.earliestTs < existing.earliestTs)
@@ -383,6 +407,7 @@ export function finalizeIngestLifecycle(
     stats?: LogsStats;
     omitIntervals?: boolean;
     billingWindow?: { fromMs: number; toMs: number };
+    referenceMs?: number;
     outputsFromMs?: number | null;
     deletedSinceMs?: number | null;
   } = {},
@@ -405,6 +430,10 @@ export function finalizeIngestLifecycle(
         : null;
   const intervals: StorageBillingInterval[] = [];
   const recentDeletedIds: string[] = [];
+  const deletedBytesByDataset: Record<string, number> = {};
+  const recentDeletedBytesByDataset: Record<string, number> = {};
+  const currentDeletedBytesByDataset: Record<string, number> = {};
+  const referenceMs = options.referenceMs ?? billingWindow?.toMs;
   let intervalCount = 0;
   let bytes = 0;
   let complete = options.liveTruncated !== true;
@@ -420,10 +449,9 @@ export function finalizeIngestLifecycle(
       complete = false;
       continue;
     }
-    const hasCreationEvidence =
-      entry.sawNonDeleted ||
-      (entry.earliestTs !== null && entry.earliestTs < deletedAt);
-    const createdAt = entry.earliestTs ?? deletedAt;
+    const { earliestTs } = entry;
+    const hasCreationEvidence = earliestTs !== null && (entry.sawNonDeleted || earliestTs < deletedAt);
+    const createdAt = hasCreationEvidence ? earliestTs : deletedAt;
     const minFloor = createdAt + minWindowMs;
     const billedUntil = Math.max(deletedAt, minFloor);
     const kind: StorageBillingIntervalKind =
@@ -434,7 +462,18 @@ export function finalizeIngestLifecycle(
     }
     bytes += entry.knownSize;
     intervalCount += 1;
-    const id = `raw_request:${rawKey}`;
+    const { dataset } = entry;
+    deletedBytesByDataset[dataset] = (deletedBytesByDataset[dataset] ?? 0) + entry.knownSize;
+    if (referenceMs !== undefined && deletedAt <= referenceMs) {
+      // FOS reports deletions even when the object's minimum term has already expired.
+      if (deletedAt > referenceMs - minWindowMs) {
+        recentDeletedBytesByDataset[dataset] = (recentDeletedBytesByDataset[dataset] ?? 0) + entry.knownSize;
+      }
+      if (billedUntil > referenceMs) {
+        currentDeletedBytesByDataset[dataset] = (currentDeletedBytesByDataset[dataset] ?? 0) + entry.knownSize;
+      }
+    }
+    const id = `${dataset}:${rawKey}`;
     if (omitIntervals) {
       if (recentDeletedCutoff === null || deletedAt >= recentDeletedCutoff) {
         recentDeletedIds.push(id);
@@ -463,7 +502,7 @@ export function finalizeIngestLifecycle(
     }
     intervals.push({
       id,
-      dataset: "raw_request",
+      dataset,
       kind,
       bytes: entry.knownSize,
       createdAt: hasCreationEvidence ? createdAt : null,
@@ -480,14 +519,18 @@ export function finalizeIngestLifecycle(
       ? options.outputsFromMs
       : null;
   const outputs: IngestOutput[] = [];
-  for (const output of fold.outputs.values()) {
-    if (outputsFilterMs === null || output.createdAt > outputsFilterMs) {
-      outputs.push(output);
+  for (const [key, { createdAt, shares }] of fold.outputs) {
+    if (outputsFilterMs === null || createdAt >= outputsFilterMs) {
+      let total = 0;
+      for (const share of shares.values()) total += share;
+      outputs.push({ key, bytes: total, createdAt });
     }
   }
 
   return {
     intervals,
+    deletedBytesByDataset,
+    ...(referenceMs !== undefined ? { recentDeletedBytesByDataset, currentDeletedBytesByDataset } : {}),
     ...(omitIntervals
       ? {
           intervalCount,
@@ -522,19 +565,19 @@ export function finalizeIngestLifecycle(
 }
 
 type SerializedIngestFold = {
-  v: 2;
+  v: 3;
   r: number;
   min: number | null;
   max: number | null;
-  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number][];
-  o: [string, number, number][];
+  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number, 0 | 1][];
+  o: [string, number, [string, number][]][];
   d: string[];
   c: [number, 0 | 1, number, number | null, number][];
 };
 
 export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBuffer {
   const payload: SerializedIngestFold = {
-    v: 2,
+    v: 3,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -547,8 +590,9 @@ export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBu
       state.latest.deletedAt,
       state.latest.rowAt,
       state.latest.version,
+      state.dataset === "raw_rum" ? 1 : 0,
     ]),
-    o: [...fold.outputs.values()].map((o) => [o.key, o.bytes, o.createdAt]),
+    o: [...fold.outputs].map(([key, output]) => [key, output.createdAt, [...output.shares]]),
     d: [...fold.deletedParquetKeys],
     c: fold.convertedFiles.map((f) => [
       f.timestamp,
@@ -571,7 +615,7 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
   }
   if (
     !raw ||
-    raw.v !== 2 ||
+    raw.v !== 3 ||
     typeof raw.r !== "number" ||
     !Array.isArray(raw.l) ||
     !Array.isArray(raw.o) ||
@@ -588,20 +632,22 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
     const item = raw.l[i];
     if (
       !Array.isArray(item) ||
-      item.length !== 8 ||
+      item.length !== 9 ||
       typeof item[0] !== "string" ||
-      typeof item[1] !== "number" ||
+      (item[1] !== null && typeof item[1] !== "number") ||
       (item[2] !== 0 && item[2] !== 1) ||
       (item[3] !== null && typeof item[3] !== "number") ||
       (item[4] !== 0 && item[4] !== 1) ||
       (item[5] !== null && typeof item[5] !== "number") ||
       typeof item[6] !== "number" ||
-      typeof item[7] !== "number"
+      typeof item[7] !== "number" ||
+      (item[8] !== 0 && item[8] !== 1)
     ) {
       return null;
     }
     const [key, earliestTs, sawNonDeleted, knownSize, deleted, deletedAt, rowAt, version] = item;
     fold.lifecycles.set(key, {
+      dataset: item[8] === 1 ? "raw_rum" : "raw_request",
       earliestTs,
       sawNonDeleted: sawNonDeleted === 1,
       knownSize: knownSize === null ? undefined : knownSize,
@@ -620,12 +666,14 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
       item.length !== 3 ||
       typeof item[0] !== "string" ||
       typeof item[1] !== "number" ||
-      typeof item[2] !== "number"
+      !Array.isArray(item[2]) ||
+      item[2].some((share) => !Array.isArray(share) || share.length !== 2 ||
+        typeof share[0] !== "string" || typeof share[1] !== "number")
     ) {
       return null;
     }
-    const [key, size, createdAt] = item;
-    fold.outputs.set(key, { key, bytes: size, createdAt });
+    const [key, createdAt, shares] = item;
+    fold.outputs.set(key, { createdAt, shares: new Map(shares) });
   }
   for (let i = 0; i < raw.d.length; i++) {
     if (typeof raw.d[i] !== "string") return null;
@@ -660,6 +708,7 @@ export const FOS_DELETION_COLUMNS = [
   "timestamp",
   "op",
   "dataset",
+  "caller",
   "bytes_deleted",
   "bytes_deleted_complete",
 ] as const;
@@ -668,6 +717,7 @@ export interface FosDeletionEntry {
   timestamp: number;
   op: "DELETE" | "DELETE_OBJECTS";
   dataset: string;
+  caller: string;
   bytes_deleted: number;
   bytes_deleted_complete?: boolean;
 }
@@ -693,6 +743,7 @@ function foldSingleFosDeletion(
   rawTs: unknown,
   opVal: unknown,
   datasetVal: unknown,
+  callerVal: unknown,
   bytesDeletedVal: unknown,
   completeVal: unknown,
   fromMs?: number,
@@ -713,6 +764,7 @@ function foldSingleFosDeletion(
     timestamp: ts,
     op: opVal,
     dataset: typeof datasetVal === "string" ? datasetVal : "",
+    caller: typeof callerVal === "string" ? callerVal : "unknown",
     bytes_deleted: Number.isFinite(parsedBytes) ? parsedBytes : 0,
     ...(typeof completeVal === "boolean" ? { bytes_deleted_complete: completeVal } : {}),
   });
@@ -732,6 +784,7 @@ export function foldFosDeletionColumns(
   if (!opCol) return;
   const tsCol = cols.get("timestamp");
   const datasetCol = cols.get("dataset");
+  const callerCol = cols.get("caller");
   const bytesDeletedCol = cols.get("bytes_deleted");
   const completeCol = cols.get("bytes_deleted_complete");
 
@@ -741,6 +794,7 @@ export function foldFosDeletionColumns(
       tsCol ? tsCol[i] : undefined,
       opCol ? opCol[i] : undefined,
       datasetCol ? datasetCol[i] : undefined,
+      callerCol?.[i],
       bytesDeletedCol ? bytesDeletedCol[i] : undefined,
       completeCol ? completeCol[i] : undefined,
       fromMs,
@@ -763,6 +817,7 @@ export function foldFosDeletionRows(
       row.timestamp,
       row.op,
       row.dataset,
+      row.caller,
       row.bytes_deleted,
       row.bytes_deleted_complete,
       fromMs,
@@ -781,16 +836,16 @@ export function mergeFosDeletionsFold(target: FosDeletionsFold, part: FosDeletio
 }
 
 type SerializedFosDeletionsFold = {
-  v: 1;
+  v: 2;
   r: number;
   min: number | null;
   max: number | null;
-  d: [number, "DELETE" | "DELETE_OBJECTS", string, number, -1 | 0 | 1][];
+  d: [number, "DELETE" | "DELETE_OBJECTS", string, number, -1 | 0 | 1, string][];
 };
 
 export function serializeFosDeletionsFold(fold: FosDeletionsFold): ArrayBuffer {
   const payload: SerializedFosDeletionsFold = {
-    v: 1,
+    v: 2,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -800,6 +855,7 @@ export function serializeFosDeletionsFold(fold: FosDeletionsFold): ArrayBuffer {
       row.dataset,
       row.bytes_deleted,
       row.bytes_deleted_complete === undefined ? -1 : row.bytes_deleted_complete ? 1 : 0,
+      row.caller,
     ]),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -813,7 +869,7 @@ export function deserializeFosDeletionsFold(bytes: ArrayBuffer): FosDeletionsFol
   } catch {
     return null;
   }
-  if (!raw || raw.v !== 1 || typeof raw.r !== "number" || !Array.isArray(raw.d)) {
+  if (!raw || raw.v !== 2 || typeof raw.r !== "number" || !Array.isArray(raw.d)) {
     return null;
   }
   const fold = createFosDeletionsFold();
@@ -821,12 +877,13 @@ export function deserializeFosDeletionsFold(bytes: ArrayBuffer): FosDeletionsFol
   fold.minTs = typeof raw.min === "number" ? raw.min : Infinity;
   fold.maxTs = typeof raw.max === "number" ? raw.max : -Infinity;
   for (let i = 0; i < raw.d.length; i++) {
-    const [timestamp, op, dataset, bytesDeleted, completeFlag] = raw.d[i];
+    const [timestamp, op, dataset, bytesDeleted, completeFlag, caller] = raw.d[i];
     if (op !== "DELETE" && op !== "DELETE_OBJECTS") continue;
     fold.rows.push({
       timestamp,
       op,
       dataset,
+      caller,
       bytes_deleted: bytesDeleted,
       ...(completeFlag === 1
         ? { bytes_deleted_complete: true }

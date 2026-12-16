@@ -30,16 +30,16 @@ function isDeletion(row: FosUsageRow): boolean {
 
 export function storageImpactBreakdown(input: {
   live: StorageBillingInterval[];
-  /** Exact raw request deletions from `ingest_files`. */
+  /** Exact raw log deletions from `ingest_files`. */
   ingestDeleted: StorageBillingInterval[];
-  ingestDeletedCount?: number;
-  ingestDeletedRequestBytes?: number;
+  deletedBytesByDataset?: Record<string, number>;
+  recentDeletedBytesByDataset?: Record<string, number>;
   fosRows: FosUsageRow[];
   window: { from: number; to: number };
 }): StorageImpactBreakdown {
   const processed = input.live.filter((interval) => PROCESSED.has(interval.dataset));
   const deletions = input.fosRows.filter(
-    (row) => isDeletion(row) && row.timestamp >= input.window.from && row.timestamp <= input.window.to,
+    (row) => isDeletion(row) && row.timestamp > input.window.from && row.timestamp <= input.window.to,
   );
   const sum = (rows: FosUsageRow[]) => rows.reduce((total, row) => total + row.bytes_deleted, 0);
   const liveBytes = (dataset: string) =>
@@ -47,21 +47,19 @@ export function storageImpactBreakdown(input: {
   const rawDeletions = deletions.filter((row) => row.dataset.startsWith("raw_"));
   // With deletion on, raw files are live only until ingest picks them up; kept raw outweighs what was deleted.
   const liveRaw = liveBytes("raw_request") + liveBytes("raw_rum");
-  const hasIngestDeleted = (input.ingestDeletedCount ?? input.ingestDeleted.length) > 0;
-  const rawLogsDeleted = hasIngestDeleted || rawDeletions.length > 0 || liveRaw === 0;
-  const exactRequest =
-    input.ingestDeleted.length === 0 && input.ingestDeletedRequestBytes !== undefined
-      ? input.ingestDeletedRequestBytes
-      : input.ingestDeleted
-          .filter((interval) => interval.dataset === "raw_request")
-          .reduce((total, interval) => total + interval.bytes, 0);
+  const exact = input.deletedBytesByDataset ?? rawDeletionBytes(input.ingestDeleted, input.window);
+  const recent = input.recentDeletedBytesByDataset ?? (input.ingestDeleted.length
+    ? rawDeletionBytes(input.ingestDeleted, { ...input.window, includeExpired: true })
+    : exact);
+  const rawLogsDeleted = Object.keys(recent).length > 0 || rawDeletions.length > 0 || liveRaw === 0;
+  const rawBytes = (dataset: string) => {
+    if (!rawLogsDeleted) return liveBytes(dataset);
+    const reported = sum(rawDeletions.filter((row) => row.dataset === dataset));
+    return (exact[dataset] ?? 0) + Math.max(0, reported - (recent[dataset] ?? 0));
+  };
   return {
-    requestLogBytes: !rawLogsDeleted
-      ? liveBytes("raw_request")
-      : hasIngestDeleted
-        ? exactRequest
-        : sum(deletions.filter((row) => row.dataset === "raw_request")),
-    rumLogBytes: rawLogsDeleted ? sum(deletions.filter((row) => row.dataset === "raw_rum")) : liveBytes("raw_rum"),
+    requestLogBytes: rawBytes("raw_request"),
+    rumLogBytes: rawBytes("raw_rum"),
     processedRequestBytes: processed
       .filter((interval) => interval.dataset === "pq_request")
       .reduce((total, interval) => total + interval.bytes, 0),
@@ -77,15 +75,28 @@ export function storageImpactBreakdown(input: {
   };
 }
 
+export function rawDeletionBytes(
+  intervals: StorageBillingInterval[],
+  window?: { from: number; to: number; includeExpired?: boolean },
+): Record<string, number> {
+  const bytes: Record<string, number> = {};
+  for (const { dataset, bytes: size, deletedAt, createdAt, billedUntil } of intervals) {
+    if (window && (deletedAt == null || deletedAt <= window.from || deletedAt > window.to)) continue;
+    if (window && !window.includeExpired && createdAt != null && billedUntil <= window.to) continue;
+    bytes[dataset] = (bytes[dataset] ?? 0) + size;
+  }
+  return bytes;
+}
+
 /**
  * Live intervals for Parquet files ingest or compaction wrote after the inventory snapshot
- * completed and that the snapshot doesn't already hold (nor were subsequently deleted), so live
+ * started and that the snapshot doesn't already hold (nor were subsequently deleted), so live
  * storage stays current between the 6-hourly snapshots.
  */
 export function liveSinceSnapshot(
   outputs: IngestOutput[],
   snapshot: StorageBillingInterval[],
-  observedAt: number | null,
+  requestedAt: number | null,
   now: number,
   deletedKeys?: ReadonlySet<string>,
 ): StorageBillingInterval[] {
@@ -94,7 +105,7 @@ export function liveSinceSnapshot(
     if (deletedKeys?.has(output.key)) return [];
     const dataset = output.key.includes("processed/rum/") ? "pq_rum" : "pq_request";
     const id = `${dataset}:${output.key}`;
-    if (held.has(id) || (observedAt !== null && output.createdAt <= observedAt)) return [];
+    if (held.has(id) || (requestedAt !== null && output.createdAt < requestedAt)) return [];
     return [{
       id,
       dataset,

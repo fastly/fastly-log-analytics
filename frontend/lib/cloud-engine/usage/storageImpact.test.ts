@@ -60,6 +60,19 @@ describe("storageImpactBreakdown", () => {
     });
   });
 
+  it("does not renew the minimum term for an old object deleted yesterday, even with matching FOS usage", () => {
+    const out = storageImpactBreakdown({
+      live: [],
+      ingestDeleted: [{
+        ...live("raw_request", 400), kind: "deleted", createdAt: now - 35 * DAY, deletedAt: now - DAY,
+        billedFrom: now - 35 * DAY, billedUntil: now - DAY, provenance: "cloud:ingest_files",
+      }],
+      fosRows: [deletion("raw_request", "cron:raw_delete", 400)],
+      window,
+    });
+    expect(out.requestLogBytes).toBe(0);
+  });
+
   it("counts raw request deletions from usage rows when exact ingest records are missing", () => {
     const out = storageImpactBreakdown({
       live: [],
@@ -68,6 +81,17 @@ describe("storageImpactBreakdown", () => {
       window,
     });
     expect(out.requestLogBytes).toBe(77);
+  });
+
+  it("does not double-count matching FOS rows when only billed totals are available", () => {
+    const out = storageImpactBreakdown({
+      live: [],
+      ingestDeleted: [],
+      deletedBytesByDataset: { raw_request: 400 },
+      fosRows: [deletion("raw_request", "cron:raw_delete", 500)],
+      window,
+    });
+    expect(out.requestLogBytes).toBe(500);
   });
 
   it("reports raw logs as kept when the service keeps them in the bucket", () => {

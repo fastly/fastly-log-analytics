@@ -7,12 +7,13 @@ import {
   readLogs as clientReadLogs,
 } from "../telemetry/client";
 import {
+  INGEST_LIFECYCLE_COLUMNS,
   createIngestLifecycleFold,
   finalizeIngestLifecycle,
   foldIngestRows,
 } from "../telemetry/ingest-lifecycle";
 import { reconcileStorage, adminRequest } from "../telemetry/admin";
-import type { LogsRange } from "../telemetry/kinds";
+import { parseTimestampMs, snapshotRequestedAtMs, type LogsRange } from "../telemetry/kinds";
 import {
   activeOpsUser,
   assertOpsEpoch,
@@ -57,21 +58,11 @@ export function resetUsageSettingsCache(
   }
 }
 
-function parseTimestampMs(raw: unknown): number | null {
-  if (raw === null || raw === undefined || raw === "") return null;
-  const numeric = Number(raw);
-  if (Number.isFinite(numeric)) return numeric;
-  if (typeof raw === "string") {
-    const parsed = Date.parse(raw);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
 export interface CloudStorageInventoryResult {
   intervals: StorageBillingInterval[];
   complete: boolean;
   snapshotId: string | null;
+  requestedAt?: number;
   observedAt: number | null;
   provenance: "cloud:inventory" | "cloud:inventory_incomplete" | "cloud:inventory_stale";
 }
@@ -79,26 +70,15 @@ export interface CloudStorageInventoryResult {
 const STORAGE_INVENTORY_COLUMNS = [
   "timestamp",
   "snapshot_id",
+  "requested_at",
+  "completed_at",
   "dataset",
   "key",
   "size",
   "last_modified",
   "complete",
-] as const;
-
-// Includes `rows` and `raw_bytes` (adjacent between `state_version` and `output_keys_json`,
-// ~0.2% of file size) so a concurrent 7d `estimatePrefill` read slices from this 31d read.
-const INGEST_DELETED_COLUMNS = [
-  "timestamp",
-  "raw_key",
-  "raw_size",
-  "status",
-  "state_version",
-  "rows",
-  "raw_bytes",
-  "output_keys_json",
-  "raw_deleted",
-  "raw_deleted_at",
+  "expected_objects",
+  "expected_bytes",
 ] as const;
 
 const FOS_USAGE_COLUMNS = [
@@ -186,8 +166,11 @@ export async function fetchCloudStorageInventory(
     const snapshots = new Map<
       string,
       {
-        latestTs: number;
+        firstTs: number;
+        requestedAt: number | null;
         terminalTs: number | null;
+        expectedObjects?: number;
+        expectedBytes?: number;
         objects: Map<string, InventoryObject>;
         hasIncompleteRow: boolean;
       }
@@ -197,22 +180,30 @@ export async function fetchCloudStorageInventory(
       const snapshotId =
         typeof row.snapshot_id === "string" ? row.snapshot_id.trim() : "";
       if (!snapshotId) continue;
-      const rowTs = parseTimestampMs(row.timestamp) ?? 0;
+      const requestedAt = parseTimestampMs(row.requested_at);
+      const rowTs = parseTimestampMs(row.timestamp) ?? requestedAt ?? snapshotRequestedAtMs(snapshotId) ?? 0;
       let snap = snapshots.get(snapshotId);
       if (!snap) {
         snap = {
-          latestTs: rowTs,
+          firstTs: rowTs,
+          requestedAt,
           terminalTs: null,
           objects: new Map(),
           hasIncompleteRow: false,
         };
         snapshots.set(snapshotId, snap);
-      } else if (rowTs > snap.latestTs) {
-        snap.latestTs = rowTs;
+      } else {
+        snap.requestedAt ??= requestedAt;
+        snap.firstTs = Math.min(snap.firstTs, rowTs);
       }
       if (row.complete === true) {
-        snap.terminalTs =
-          snap.terminalTs === null ? rowTs : Math.max(snap.terminalTs, rowTs);
+        const terminalTs = parseTimestampMs(row.completed_at) ?? rowTs;
+        if (terminalTs > now) continue;
+        if (snap.terminalTs === null || terminalTs >= snap.terminalTs) {
+          snap.terminalTs = terminalTs;
+          snap.expectedObjects = row.expected_objects == null ? undefined : Number(row.expected_objects);
+          snap.expectedBytes = row.expected_bytes == null ? undefined : Number(row.expected_bytes);
+        }
         continue;
       }
       const dataset = typeof row.dataset === "string" ? row.dataset : "";
@@ -234,32 +225,43 @@ export async function fetchCloudStorageInventory(
       });
     }
 
-    let newestOverall: { id: string; latestTs: number } | null = null;
     let newestComplete: {
       id: string;
+      requestedAt: number;
       terminalTs: number;
+      expectedObjects?: number;
+      expectedBytes?: number;
       objects: Map<string, InventoryObject>;
       hasIncompleteRow: boolean;
     } | null = null;
 
     for (const [id, snap] of snapshots) {
-      if (!newestOverall || snap.latestTs > newestOverall.latestTs) {
-        newestOverall = { id, latestTs: snap.latestTs };
-      }
       if (
         snap.terminalTs !== null &&
         (!newestComplete || snap.terminalTs > newestComplete.terminalTs)
       ) {
         newestComplete = {
           id,
+          requestedAt: snap.requestedAt ?? Math.min(snapshotRequestedAtMs(id) ?? snap.firstTs, snap.firstTs),
           terminalTs: snap.terminalTs,
+          expectedObjects: snap.expectedObjects,
+          expectedBytes: snap.expectedBytes,
           objects: snap.objects,
           hasIncompleteRow: snap.hasIncompleteRow,
         };
       }
     }
 
-    if (!newestComplete) {
+    let inventoryBytes = 0;
+    if (newestComplete?.expectedBytes !== undefined) {
+      for (const obj of newestComplete.objects.values()) inventoryBytes += obj.size;
+    }
+    // A terminal marker may be in range while the first pages of the same listing are not.
+    if (
+      !newestComplete ||
+      (newestComplete.expectedObjects !== undefined && newestComplete.objects.size !== newestComplete.expectedObjects) ||
+      (newestComplete.expectedBytes !== undefined && inventoryBytes !== newestComplete.expectedBytes)
+    ) {
       return {
         intervals: [],
         complete: false,
@@ -296,6 +298,7 @@ export async function fetchCloudStorageInventory(
       intervals,
       complete,
       snapshotId: newestComplete.id,
+      requestedAt: newestComplete.requestedAt,
       observedAt: newestComplete.terminalTs,
       provenance: complete
         ? "cloud:inventory"
@@ -331,7 +334,7 @@ export async function fetchCloudStorageInventory(
     activeOpsUser(),
     identity.user,
     identity.role,
-    Math.floor(now / 60_000),
+    options.now ?? `minute:${Math.floor(now / 60_000)}`,
     options.lookbackDays ?? "auto",
   ]);
   const wallNow = Date.now();
@@ -369,10 +372,13 @@ export interface IngestOutput {
 
 export interface IngestDeletedIntervalsResult {
   intervals: StorageBillingInterval[];
+  deletedBytesByDataset?: Record<string, number>;
+  recentDeletedBytesByDataset?: Record<string, number>;
+  currentDeletedBytesByDataset?: Record<string, number>;
   intervalCount?: number;
   recentDeletedIds?: string[];
   billingSummary?: StorageBillingSummary;
-  /** Parquet files converted raw files or compaction produced (`output_keys_json`), first write per key. */
+  /** Parquet outputs with the distinct raw inputs' byte shares combined per key. */
   outputs: IngestOutput[];
   /** Parquet keys deleted by compaction or retention (`status = "parquet_deleted"`). */
   deletedParquetKeys?: Set<string>;
@@ -412,6 +418,9 @@ export async function fetchIngestDeletedIntervals(
     });
     return {
       intervals: folded.intervals,
+      deletedBytesByDataset: folded.deletedBytesByDataset,
+      recentDeletedBytesByDataset: folded.recentDeletedBytesByDataset,
+      currentDeletedBytesByDataset: folded.currentDeletedBytesByDataset,
       ...(folded.intervalCount !== undefined ? { intervalCount: folded.intervalCount } : {}),
       ...(folded.recentDeletedIds !== undefined ? { recentDeletedIds: folded.recentDeletedIds } : {}),
       ...(folded.billingSummary !== undefined ? { billingSummary: folded.billingSummary } : {}),
@@ -426,7 +435,7 @@ export async function fetchIngestDeletedIntervals(
   const result = await read("ingest_files", isoRange, {
     ...identity,
     signal: options.signal,
-    columns: INGEST_DELETED_COLUMNS,
+    columns: INGEST_LIFECYCLE_COLUMNS,
     dedupe: false,
     sort: false,
   });
@@ -438,12 +447,16 @@ export async function fetchIngestDeletedIntervals(
     liveTruncated: result.liveTruncated === true,
     omitIntervals: options.omitIntervals,
     billingWindow: options.billingWindow,
+    referenceMs: range.to,
     outputsFromMs: options.outputsFromMs,
     deletedSinceMs: options.deletedParquetSinceMs,
   });
 
   return {
     intervals: finalized.intervals,
+    deletedBytesByDataset: finalized.deletedBytesByDataset,
+    recentDeletedBytesByDataset: finalized.recentDeletedBytesByDataset,
+    currentDeletedBytesByDataset: finalized.currentDeletedBytesByDataset,
     ...(finalized.intervalCount !== undefined ? { intervalCount: finalized.intervalCount } : {}),
     ...(finalized.recentDeletedIds !== undefined
       ? { recentDeletedIds: finalized.recentDeletedIds }
@@ -1518,17 +1531,18 @@ export function summarizeUsage(input: UsageInput): UsageSummary {
     (run) => run.cron_kind === "rum_ingest" && (run.bytes_written ?? 0) > 0,
   );
   if (rumIngestRuns.length > 0) names.add("pq_rum");
+  const isWrite = (row: FosUsageRow) => row.op === "PUT" || row.op === "UPLOAD_PART";
   const datasets: StorageDataset[] = [...names].sort().map((dataset) => {
     const after = effectiveFosUsage.filter(
       (row) => row.dataset === dataset && row.timestamp > (snapshot?.at ?? 0),
     );
     let putBytes = after
-      .filter((row) => row.op === "PUT")
+      .filter(isWrite)
       .reduce((sum, row) => sum + row.bytes_in, 0);
     const deletedBytes = after.reduce((sum, row) => sum + row.bytes_deleted, 0);
     const snapshotBytes = snapshot?.datasets[dataset] ?? 0;
     let windowPutBytes = effectiveFosUsage
-      .filter((row) => row.dataset === dataset && row.op === "PUT")
+      .filter((row) => row.dataset === dataset && isWrite(row))
       .reduce((sum, row) => sum + row.bytes_in, 0);
     if (
       dataset === "pq_rum" &&
@@ -1972,7 +1986,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
         op_class: "A",
         op_count: 1,
         dataset: row.dataset,
-        caller: "unknown",
+        caller: row.caller,
         cdn_cache: "DIRECT",
         bytes_in: 0,
         bytes_out: 0,

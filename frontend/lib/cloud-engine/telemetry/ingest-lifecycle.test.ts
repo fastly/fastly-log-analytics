@@ -4,13 +4,18 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import {
   clearOpsDecodedCache,
   OPS_FETCH_CONCURRENCY,
+  readFosDeletions,
   readIngestLifecycle,
   readLogs,
   type OpsSource,
 } from "./engine";
 import {
+  createIngestLifecycleFold,
   deserializeIngestLifecycleFold,
   finalizeIngestLifecycle,
+  foldIngestColumns,
+  foldIngestRows,
+  mergeIngestLifecycleFold,
   serializeIngestLifecycleFold,
   type IngestLifecycleFold,
 } from "./ingest-lifecycle";
@@ -110,6 +115,87 @@ function makeSource(opts: {
 }
 
 describe("readIngestLifecycle", () => {
+  it.each([32, 33, 62])("folds a %i-day range plus billing history across bounded manifests", async (days) => {
+    const from = BASE_DAY;
+    const to = from + (days + 30) * DAY_MS;
+    const created = from + DAY_MS;
+    const deleted = to - 1000;
+    const files = {
+      first: makeIngestParquet([{ timestamp: created, event_id: "created", raw_key: "a", raw_size: 700 }]),
+      last: makeIngestParquet([{ timestamp: deleted, event_id: "deleted", raw_key: "a",
+        raw_deleted: true, raw_deleted_at: deleted, state_version: 2 }]),
+      spanning: parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(deleted)] },
+          { name: "op", type: "STRING", data: ["DELETE"] },
+          { name: "bytes_deleted", type: "DOUBLE", data: [900] },
+        ],
+      }),
+    };
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const { src, fetchCalls } = makeSource({ files, manifestFiles: [] });
+    const ranges: Record<string, number[][]> = {};
+    src.fetchJson = async (url) => {
+      if (url.includes("/live")) return { rows: [], next_cursor: null };
+      const params = new URL(url, "http://localhost").searchParams;
+      const start = Date.parse(params.get("from")!);
+      const end = Date.parse(params.get("to")!);
+      const dataset = params.get("dataset")!;
+      expect(end - start).toBeLessThanOrEqual(60 * DAY_MS);
+      (ranges[dataset] ??= []).push([start, end]);
+      const file = (key: keyof typeof files, lo: number, hi: number) => ({
+        key, start: iso(lo), end: iso(hi), size: files[key].byteLength, rows: 1,
+      });
+      return {
+        files: dataset === "ops:fos_usage" ? [file("spanning", from, to)] : [
+          ...(start <= created && created < end ? [file("first", created, created + 1)] : []),
+          ...(start <= deleted && deleted < end ? [file("last", deleted, deleted + 1)] : []),
+        ],
+        next_cursor: null, complete: true,
+      };
+    };
+    const bounds = { from: iso(from), to: iso(to) };
+    const ingest = await readIngestLifecycle(src, bounds);
+    const fos = await readFosDeletions(src, bounds);
+    expect(ingest.intervals).toMatchObject([{ bytes: 700, createdAt: created, deletedAt: deleted, complete: true }]);
+    expect(fos.rows).toMatchObject([{ bytes_deleted: 900 }]);
+    expect(fetchCalls.sort()).toEqual(["first", "last", "spanning"]);
+    for (const windows of Object.values(ranges)) {
+      windows.sort((a, b) => a[0] - b[0]);
+      expect(windows[0][0]).toBe(from);
+      expect(windows.at(-1)![1]).toBe(to);
+      for (let i = 1; i < windows.length; i++) expect(windows[i][0]).toBe(windows[i - 1][1]);
+    }
+  });
+
+  it("deduplicates output shares by raw file across persisted folds, retries and live rows", () => {
+    const row = { timestamp: BASE_DAY, status: "converted", output_keys_json: '[{"key":"p","bytes":40}]' };
+    const first = createIngestLifecycleFold();
+    foldIngestRows(first, [{ ...row, raw_key: "a" }, { ...row, raw_key: "b" }]);
+    const second = createIngestLifecycleFold();
+    foldIngestRows(second, [
+      { ...row, raw_key: "a", output_keys_json: '[{"key":"p","bytes":40,"rows":1}]' },
+      { ...row, raw_key: "c", output_keys_json: '[{"key":"p","bytes":20}]' },
+    ]);
+    mergeIngestLifecycleFold(second, deserializeIngestLifecycleFold(serializeIngestLifecycleFold(first))!);
+    foldIngestRows(second, [{ ...row, raw_key: "b", timestamp: BASE_DAY + 1 }]);
+    expect(finalizeIngestLifecycle(second).outputs).toEqual([{ key: "p", bytes: 100, createdAt: BASE_DAY }]);
+  });
+
+  it("preserves RUM raw deletions through columnar and persisted lifecycle reads", () => {
+    const fold = createIngestLifecycleFold();
+    foldIngestColumns(fold, {
+      rows: 1,
+      columns: new Map<string, unknown[]>([
+        ["timestamp", [BASE_DAY]], ["dataset", ["rum"]], ["raw_key", ["a"]],
+        ["raw_size", [42]], ["raw_deleted", [true]], ["raw_deleted_at", [BASE_DAY + 1]],
+      ]),
+    });
+    const decoded = deserializeIngestLifecycleFold(serializeIngestLifecycleFold(fold))!;
+    expect(finalizeIngestLifecycle(decoded).intervals).toMatchObject([{ id: "raw_rum:a", dataset: "raw_rum", bytes: 42 }]);
+    expect(finalizeIngestLifecycle(decoded, { omitIntervals: true }).recentDeletedIds).toEqual(["raw_rum:a"]);
+  });
+
   beforeEach(() => {
     clearOpsDecodedCache();
   });
@@ -540,10 +626,10 @@ describe("readIngestLifecycle", () => {
   it("rejects malformed tuple entries in deserializeIngestLifecycleFold without throwing", () => {
     const encoder = new TextEncoder();
     const badSamples = [
-      { v: 2, r: 1, min: 0, max: 1, l: [["bad-tuple"]], o: [], d: [], c: [] },
-      { v: 2, r: 1, min: 0, max: 1, l: [], o: [[123, 1, 2]], d: [], c: [] },
-      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [42], c: [] },
-      { v: 2, r: 1, min: 0, max: 1, l: [], o: [], d: [], c: ["not-a-tuple"] },
+      { v: 3, r: 1, min: 0, max: 1, l: [["bad-tuple"]], o: [], d: [], c: [] },
+      { v: 3, r: 1, min: 0, max: 1, l: [], o: [["key", 1, [2]]], d: [], c: [] },
+      { v: 3, r: 1, min: 0, max: 1, l: [], o: [], d: [42], c: [] },
+      { v: 3, r: 1, min: 0, max: 1, l: [], o: [], d: [], c: ["not-a-tuple"] },
     ];
     for (const bad of badSamples) {
       expect(deserializeIngestLifecycleFold(encoder.encode(JSON.stringify(bad)).buffer)).toBeNull();
@@ -562,6 +648,7 @@ describe("readIngestLifecycle", () => {
         [
           "raw/old.gz",
           {
+            dataset: "raw_request",
             earliestTs: BASE_DAY + 1000,
             sawNonDeleted: true,
             knownSize: 100_000_000,
@@ -571,6 +658,7 @@ describe("readIngestLifecycle", () => {
         [
           "raw/recent.gz",
           {
+            dataset: "raw_request",
             earliestTs: recentDeletedAt - 60_000,
             sawNonDeleted: true,
             knownSize: 50_000_000,
@@ -579,11 +667,10 @@ describe("readIngestLifecycle", () => {
         ],
       ]),
       outputs: new Map([
-        ["processed/old.parquet", { key: "processed/old.parquet", bytes: 1024, createdAt: BASE_DAY + 1000 }],
-        ["processed/new.parquet", { key: "processed/new.parquet", bytes: 2048, createdAt: recentDeletedAt }],
+        ["processed/old.parquet", { shares: new Map([["raw/old.gz", 1024]]), createdAt: BASE_DAY + 1000 }],
+        ["processed/new.parquet", { shares: new Map([["raw/recent.gz", 2048]]), createdAt: recentDeletedAt }],
       ]),
       deletedParquetKeys: new Set(),
-      seenOutputJson: new Set(),
       seenDeletedJson: new Set(),
       convertedFiles: [],
     });

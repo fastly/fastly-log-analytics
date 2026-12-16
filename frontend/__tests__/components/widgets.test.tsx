@@ -243,7 +243,6 @@ vi.mock('@/components/SSEModal', () => ({
   SSEActionDialogShell: ({ open, children, confirmButton }: { open?: boolean; children?: React.ReactNode; confirmButton?: React.ReactNode }) =>
     open ? <div>{children}{confirmButton}</div> : null,
 }))
-vi.mock('@/components/SyncStatusBadge/SyncStatusBadge', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/components/SyncStatusBadge/SyncStatusBadge')>()), BackfillRangeModal: () => null }))
 vi.mock('@/components/ReportLayout', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/components/ReportLayout')>()), NoServiceSelected: () => null }))
 
 import { DeltaIndicator } from '@/components/Insights/InsightCard'
@@ -1105,6 +1104,23 @@ describe('CronLiveLog, LogSyncSection & LogsClient', () => {
     )
   })
 
+  test('LogsClient surfaces a rejected backfill without starting a progress stream', async () => {
+    useServiceStore.setState({ activeServiceId: 'test-svc' })
+    mocks.status.mockReturnValue({ data: { idle: true } })
+    const post = vi.spyOn(client, 'POST').mockRejectedValueOnce(new Error('A backfill scan is already running.'))
+    try {
+      renderWithQuery(<LogsClient initialTab="cron" />)
+      await userEvent.click(screen.getByRole('button', { name: /backfill logs/i }))
+      fireEvent.change(screen.getByLabelText(/start time/i), { target: { value: '2026-01-01T00:00:00' } })
+      fireEvent.change(screen.getByLabelText(/end time/i), { target: { value: '2026-01-02T00:00:00' } })
+      await userEvent.click(screen.getByRole('button', { name: /start backfill/i }))
+      await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('A backfill scan is already running.', 'error'))
+      expect(sseState.start).not.toHaveBeenCalled()
+    } finally {
+      post.mockRestore()
+    }
+  })
+
   test('LogsClient mounts in cron mode, QuickActionsBar handles failures, and sync tasks are registered', async () => {
     useServiceStore.setState({ activeServiceId: 'test-svc' })
     mocks.status.mockReturnValue({ data: { idle: true } })
@@ -1131,6 +1147,25 @@ describe('CronLiveLog, LogSyncSection & LogsClient', () => {
     await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith('No run id returned'))
     expect(start).not.toHaveBeenCalled()
     postSpy.mockRestore()
+  })
+
+  test.each([true, false])('QuickActionsBar offers NGWAF sync only on High-Scale (cloud=%s)', (cloud) => {
+    setCloudModeRuntime(cloud)
+    try {
+      renderWithQuery(
+        <QuickActionsBar
+          status={{ ngwaf_workspace_id: 'workspace' }} activeServiceId="svc" recentCrons={{}} cronLogs={{}}
+          setSseTitle={vi.fn()} setSseDescription={vi.fn()} setIsSSEModalOpen={vi.fn()} setIsSyncModalOpen={vi.fn()}
+          reset={vi.fn()} start={vi.fn()} setDisplayedJobs={vi.fn()} setSelectedConsoleJobId={vi.fn()} setConsoleOpen={vi.fn()}
+        />,
+      )
+      expect(screen.getByRole('button', { name: /import logs/i })).toBeInTheDocument()
+      const sync = screen.queryByRole('button', { name: 'NGWAF Bot Sync' })
+      if (cloud) expect(sync).not.toBeInTheDocument()
+      else expect(sync).toBeInTheDocument()
+    } finally {
+      setCloudModeRuntime(false)
+    }
   })
 
   test('QuickActionsBar View Recent Logs matches Cloud ingest task names', async () => {

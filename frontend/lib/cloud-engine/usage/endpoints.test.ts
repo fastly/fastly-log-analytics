@@ -3,6 +3,7 @@ import { DEFAULT_COMPACTION, DEFAULT_INPUTS, DEFAULT_UNITS } from "./estimate";
 import { fixtureUsageInput, FIXTURE_NOW } from "./fixtures";
 import { summarizeUsage } from "./summary";
 import { calculateStorageBilling } from "./storageBilling";
+import { storageImpactBreakdown } from "./storageImpact";
 import { buildCloudUsageEndpoints } from "./endpoints";
 
 const DAY = 86_400_000;
@@ -10,6 +11,28 @@ const DAY = 86_400_000;
 describe("buildCloudUsageEndpoints", () => {
   const fromMs = FIXTURE_NOW - 2 * DAY;
   const toMs = FIXTURE_NOW;
+
+  it.each([
+    { complete: true, expectedBytes: 0 },
+    { complete: false, expectedBytes: 123 },
+  ])("uses a zero inventory instead of the old estimate only when authoritative (complete=$complete)", ({ complete, expectedBytes }) => {
+    const summary = summarizeUsage(fixtureUsageInput);
+    summary.storage.totalBytes = 123;
+    const billing = calculateStorageBilling([], fromMs, toMs);
+    if (!complete) {
+      billing.complete = false;
+      billing.provenance.push("cloud:inventory_incomplete");
+    }
+    const storage = buildCloudUsageEndpoints({
+      fromMs, toMs, by: "day", input: fixtureUsageInput, summary,
+      storageBilling: {
+        intervals: [], summary: billing, observedAt: toMs,
+        deletedBytes: 0, deletedBytesComplete: true, deletedBytesProvenance: "ingest_files_exact",
+        impact: storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: [], window: { from: fromMs, to: toMs } }),
+      },
+    }).currentStorage();
+    expect(storage).toMatchObject({ live_bytes: expectedBytes, live_files: 0, total_billed_bytes: expectedBytes });
+  });
 
   it("builds complete snake_case OpenAPI payloads without leaking internal compute requests as CDN traffic", () => {
     const summary = summarizeUsage(fixtureUsageInput);

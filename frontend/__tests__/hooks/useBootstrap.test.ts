@@ -2020,6 +2020,16 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
       resetFilterStore()
     })
 
+    it('round-trips the Edge Only toggle without adding a filter pill', () => {
+      window.history.replaceState({}, '', '/dashboard?edge=true&range=1h')
+      renderHook(() => useFilterUrlWriteback())
+      expect(useFilterStore.getState()).toMatchObject({ edgeOnly: true, filters: [] })
+      act(() => useFilterStore.getState().toggleEdgeOnly())
+      expect(new URLSearchParams(window.location.search).has('edge')).toBe(false)
+      act(() => useFilterStore.getState().toggleEdgeOnly())
+      expect(new URLSearchParams(window.location.search).get('edge')).toBe('true')
+    })
+
     it('re-hydrates filterStore on client-side pathname change (ingress)', () => {
       const { rerender } = renderHook(() => useFilterUrlWriteback())
       const filters = { country: { values: ['CA'], mode: 'include' } }
@@ -2391,6 +2401,24 @@ describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream
 
   describe('useEventStream', () => {
     const req: EventStreamRequest = { url: 'http://test/stream' }
+
+    it('releases each expired retry listener before waiting again', async () => {
+      vi.useFakeTimers()
+      vi.mocked(fetch).mockImplementation(async () => new Response(null, { status: 503 }))
+      const { unmount } = renderHook(() => useEventStream(true, req, () => {}))
+      const signal = vi.mocked(fetch).mock.calls[0][1]!.signal!
+      const add = vi.spyOn(signal, 'addEventListener')
+      const remove = vi.spyOn(signal, 'removeEventListener')
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+      expect(fetch).toHaveBeenCalledTimes(3)
+      expect(add.mock.calls.length).toBeGreaterThanOrEqual(2)
+      for (const [type, listener] of add.mock.calls.slice(0, 2)) {
+        expect(remove).toHaveBeenCalledWith(type, listener)
+      }
+      unmount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(fetch).toHaveBeenCalledTimes(3)
+    })
 
     it('does not fetch while disabled', async () => {
       const f = vi.fn()

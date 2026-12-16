@@ -74,7 +74,8 @@ function RecentErrorsCard({
   timezone: string
 }) {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
-  const badgeVariant = IS_CLOUD_MODE
+  const scanUnavailable = IS_CLOUD_MODE && (budgetExceeded || !connected)
+  const badgeVariant = scanUnavailable ? 'warning' : IS_CLOUD_MODE
     ? piiRestricted
       ? 'secondary'
       : latestLogAt
@@ -85,7 +86,7 @@ function RecentErrorsCard({
     : connected
       ? 'success'
       : 'destructive'
-  const badgeText = IS_CLOUD_MODE
+  const badgeText = scanUnavailable ? 'Scan unavailable' : IS_CLOUD_MODE
     ? piiRestricted
       ? 'PII-restricted'
       : latestLogAt
@@ -124,19 +125,19 @@ function RecentErrorsCard({
         </div>
       </CardHeader>
       <CardContent>
-        {events.length === 0 ? (
-          budgetExceeded ? (
-            <div
-              role="alert"
-              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-6 text-center text-sm text-amber-700 dark:text-amber-300"
-            >
-              Scan budget exceeded (16 MiB / 256 files) for the 15-minute window; recent errors could not be scanned.
-            </div>
-          ) : (
-            <p className="py-8 text-center text-sm text-muted-foreground">
-              {emptyMessage}
-            </p>
-          )
+        {scanUnavailable ? (
+          <div
+            role="alert"
+            className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-6 text-center text-sm text-amber-700 dark:text-amber-300"
+          >
+            {budgetExceeded
+              ? 'Scan budget exceeded (16 MiB / 256 files) for the 15-minute window; recent errors could not be scanned.'
+              : 'Recent error scan unavailable. Retrying on the next refresh.'}
+          </div>
+        ) : events.length === 0 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">
+            {emptyMessage}
+          </p>
         ) : (
           <div className="overflow-x-auto rounded-lg border">
             <table className="w-full text-sm">
