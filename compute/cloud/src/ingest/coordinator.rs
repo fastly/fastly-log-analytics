@@ -40,16 +40,13 @@ pub const PLAN_VERSION: u64 = 2;
 /// A plan with segment shards; releases without segments see it as another release's plan.
 pub const SEGMENT_PLAN_VERSION: u64 = 3;
 /// Default decompressed bytes per segment (config `ingest_segment_kib`).
-pub const DEFAULT_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_SEGMENT_BYTES: u64 = 1536 * 1024;
 const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 /// Assumed gzip/zstd ratio of NDJSON logs when pre-cutting an object by its compressed size. A
 /// higher real ratio leaves the open last segment to measure and re-cut the rest.
 const ESTIMATED_RATIO: u64 = 8;
-/// Most segments one object is cut into at a time: bounded by the largest segment size so even
-/// worst-case per-shard metadata reserves fit `PLAN_BYTES`. A smaller `ingest_segment_kib` is
-/// raised to keep within it.
-pub const MAX_OBJECT_SEGMENTS: u64 =
-    convert::MAX_OBJECT_DECOMPRESSED_BYTES.div_ceil(worker::MAX_SEGMENT_BYTES);
+/// Most segments one object is cut into at a time so worst-case per-shard metadata reserves fit `PLAN_BYTES`.
+pub const MAX_OBJECT_SEGMENTS: u64 = 30;
 /// The SDK reads at most this much of a KV value, so a saved plan, with every result its
 /// pending shards may still add, stays within it.
 pub const PLAN_BYTES: usize = 2_097_152;
@@ -65,7 +62,7 @@ pub const LEASE_S: u64 = 90;
 /// Lease a resumed plan takes when every shard already has a result: the commit happens in
 /// this execution, so a tick that dies here only needs to keep the next tick out briefly.
 pub const COMMIT_LEASE_S: u64 = 20;
-pub const SHARD_MAX_ZSTD_BYTES: u64 = 8 * 1024 * 1024;
+pub const SHARD_MAX_ZSTD_BYTES: u64 = 256 * 1024;
 /// No worker is dispatched once the tick has run this long.
 pub const DISPATCH_BY: Duration = Duration::from_secs(10);
 /// Workers that have not answered this long after tick start are given up on for this tick.
@@ -410,7 +407,7 @@ fn segment_count(zstd_bytes: u64, segment_bytes: u64) -> u64 {
     let estimate = zstd_bytes.saturating_mul(ESTIMATED_RATIO);
     if segment_bytes == 0
         || zstd_bytes > super::SEGMENT_READ_LIMIT as u64
-        || estimate <= 2 * segment_bytes
+        || estimate <= segment_bytes
     {
         return 0;
     }

@@ -10,7 +10,7 @@ export const INGEST_LIMITS = {
   shardObjects: 22,
   /** `coordinator.rs` `SHARD_MAX_ZSTD_BYTES`. */
   shardGzBytes: 8 * MIB,
-  /** `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` and `worker.rs` `MAX_SEGMENT_BYTES` (24 MiB ceiling for `ingest_segment_kib`; runtime defaults to 4 MiB). */
+  /** `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` and `worker.rs` `MAX_SEGMENT_BYTES` (24 MiB ceiling for `ingest_segment_kib`; runtime defaults to 1.5 MiB). */
   shardDecompressedBytes: 24 * MIB,
   /** Largest compressed object a segment reads: `mod.rs` `SEGMENT_READ_LIMIT`. */
   objectGzBytes: 24 * MIB,

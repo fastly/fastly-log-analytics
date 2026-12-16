@@ -36,12 +36,12 @@ Ingest is split between a **coordinator**, which runs inside the tick and owns a
 1. Read `ingest:plan` and `ingest:watermark`. A plan whose `plan_id` equals the watermark's `run_id` is committed, so a new plan may start. Otherwise the plan is resumed.
 2. **New plan** (`plan_new`), started only in the first 10 s of the tick (`DISPATCH_BY`):
    - LIST `raw/<stream>/` after the watermark (at most 200 keys), keeping settled `.zst`/`.zstd` (or legacy `.gz`) keys only (`request_ingest` uses `minute + 60 s + SETTLE_S`, while `rum_ingest` skips the 120 s `SETTLE_S` holdback and lists recent keys immediately via `rum_recent_candidates`).
-   - Width = `ceil(max(objects / 22, gz_bytes / 8 MiB))`, clamped to `1..=min(max_width, room) × max(ingest_relay, 1)`.
+   - Width = `ceil(max(objects / 22, gz_bytes / 256 KiB))`, clamped to `1..=min(max_width, room) × max(ingest_relay, 1)`.
      - room = remaining calls − 1 (plan CAS) − 1 (`worker_secret` read by `worker_dispatch`) − 3 (writes after dispatch) − `reserve` − `TICK_RESERVE` − extra requests.
-   - `pack` deals keys into shards of at most 22 objects (`SHARD_MAX_OBJECTS`, halved per replan) and 8 MiB gzip. It balances by estimated windows so each worker's window PUTs fit its budget.
+   - `pack` deals keys into shards of at most 22 objects (`SHARD_MAX_OBJECTS`, halved per replan) and 256 KiB gzip. It balances by estimated windows so each worker's window PUTs fit its budget.
    - `pack` is window-affine: the objects of one primary window (the grid window of the key's minute directory) stay in one shard when they fit one, so a run writes one window file and one summary per window instead of one per shard its keys straddle. Only a window larger than a shard is dealt object by object.
    - A run that cannot take every listed object (width, budget or a truncated 200-key LIST page) stops at a primary-window boundary (`window_cut`), unless that would leave nothing, so the next run converts the rest of the window instead of both runs writing a summary for it. A run that takes everything is not delayed, so the 10 s freshness path is unchanged.
-   - `layout` first cuts a large object into segments: when its compressed size × 8 exceeds 2 × `segment_bytes` (and it is at most 24 MiB compressed), it becomes `ceil(gz × 8 / segment_bytes)` one-key shards, each covering `segment_bytes` of decompressed text and the last one open-ended. A line belongs to the segment holding its first byte, so the segments read every line exactly once. Segments may outnumber the width; the rest dispatch on the next ticks.
+   - `layout` first cuts a large object into segments: when its compressed size × 8 exceeds `segment_bytes` (and it is at most 24 MiB compressed), it becomes `ceil(gz × 8 / segment_bytes)` one-key shards, each covering `segment_bytes` of decompressed text and the last one open-ended. A line belongs to the segment holding its first byte, so the segments read every line exactly once. Segments may outnumber the width; the rest dispatch on the next ticks.
    - CAS the plan with `attempt = 1` and `lease_until = now + 90 s` (`LEASE_S`). A lost CAS reports `busy`.
 3. **Resume** (`resume`):
    - A live lease (`lease_until > now`) makes the tick `busy`, with no writes.
@@ -115,7 +115,7 @@ There are no direct public endpoints. The stage runs from `/_tick` or from the a
 - `GET /api/sync-status` (admin) reports the `earliest_log_at`/`latest_log_at` extents and the tick times. Its v3-shaped ingestion fields (`active_run`, `latest_ingested_file_at`) are always `null`.
 - Config `ingest_fanout` (1–8, default 8) caps the worker width.
 - Config `ingest_relay` (0–16, default 0) sends up to that many shards through each worker call as a relay; 0 or 1 dispatches directly.
-- Config `ingest_segment_kib` (64–24576, default 4096) sets the decompressed segment size for request ingest (4 MiB default, 24 MiB max). RUM is never segmented.
+- Config `ingest_segment_kib` (64–24576, default 1536) sets the decompressed segment size for request ingest (1.5 MiB default, 24 MiB max). RUM is never segmented.
 
 ## Telemetry
 
