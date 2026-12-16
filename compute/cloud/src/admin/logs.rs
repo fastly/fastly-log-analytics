@@ -31,8 +31,8 @@ const MAX_HISTORY_DAYS: u64 = 3650;
 const MIN_COMPACT_CALLS: u32 = 6;
 /// CDN key read, state and watermark reads, a LIST, a GET and the state write.
 const MIN_BUNDLE_CALLS: u32 = 6;
-/// Calls the storage reconcile step is admitted with.
-const RECONCILE_CALLS: u32 = 4;
+/// Scheduled request read and CAS, cursor read, LIST, inventory outbox and cursor CAS.
+const RECONCILE_CALLS: u32 = 6;
 
 pub struct Outcome {
     pub response: Response,
@@ -910,7 +910,7 @@ pub(super) fn maintenance_stage(
             0 => sweep_stage(&store, &buffer, tick.run_id, settings),
             1 => compact_stage(&store, settings),
             2 => history_stage(&store, settings),
-            3 => reconcile_stage(&store, &buffer),
+            3 => reconcile_stage(&store),
             4 => bundle_stage(&store, &buffer, &mut outcome.worker_executions_metrics),
             6 => reset::reset_stage(&store),
             7 => ngwaf_bots_stage(&store),
@@ -1853,7 +1853,7 @@ fn history_stage<R: Runtime>(
     Some(row)
 }
 
-fn reconcile_stage<R: Runtime>(store: &Store<'_, R>, buffer: &LogBuffer) -> Option<StageRow> {
+fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {
     let runtime = store.runtime;
     caller(runtime, "cron:storage_reconcile");
     if !enough(runtime, RECONCILE_CALLS) {
@@ -1873,9 +1873,6 @@ fn reconcile_stage<R: Runtime>(store: &Store<'_, R>, buffer: &LogBuffer) -> Opti
     }
     match retention::storage_reconcile_step(store, TAIL) {
         Ok(Some(report)) => {
-            for inv_row in report.inventory_rows {
-                write_log(runtime, buffer, WritableLogKind::StorageInventory, inv_row);
-            }
             if let Some(snapshot) = report.snapshot {
                 row.outcome = "done";
                 row.details = Some(snapshot);
@@ -1992,6 +1989,14 @@ mod tests {
         kv: RefCell<BTreeMap<String, Value>>,
         seq: std::cell::Cell<u8>,
         reject_cas: std::cell::Cell<bool>,
+        reject_outbox: std::cell::Cell<bool>,
+        reject_completion: std::cell::Cell<bool>,
+        elapsed: std::cell::Cell<u64>,
+        worker: bool,
+        deleted: RefCell<Vec<String>>,
+        retained: Vec<String>,
+        mirror: RefCell<Value>,
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
     }
 
     impl crate::setup::SetupStores for TestRt {
@@ -2007,11 +2012,11 @@ mod tests {
     }
 
     impl Runtime for TestRt {
-        fn config(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            Ok((self.worker && key == "worker_service_id").then(|| "worker".into()))
         }
-        fn secret(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            Ok((!self.retained.is_empty() || name == "cdn_key").then(|| format!("test-{name}")))
         }
         fn random(&self) -> Result<[u8; 32], String> {
             let next = self.seq.get().wrapping_add(1);
@@ -2019,7 +2024,7 @@ mod tests {
             Ok([next; 32])
         }
         fn now(&self) -> u64 {
-            1_700_000_000
+            1_700_000_000 + self.elapsed.get()
         }
         fn checks(&self, _: bool) -> Result<Value, String> {
             Ok(json!({}))
@@ -2028,7 +2033,7 @@ mod tests {
             Ok(json!({}))
         }
         fn compute_service_id(&self) -> Option<String> {
-            None
+            self.worker.then(|| "worker".into())
         }
         fn compute_service_version(&self) -> Option<String> {
             None
@@ -2040,6 +2045,15 @@ mod tests {
             }))
         }
         fn admin_cas(&self, key: &str, _: Option<&str>, value: &Value) -> Result<bool, String> {
+            if self.reject_outbox.get() && key.starts_with("logq_") {
+                return Err("outbox_unavailable".into());
+            }
+            if key == "storage:reconcile"
+                && value["completed_at"].is_number()
+                && self.reject_completion.replace(false)
+            {
+                return Ok(false);
+            }
             if self.reject_cas.replace(false) {
                 return Ok(false);
             }
@@ -2065,9 +2079,74 @@ mod tests {
         }
         fn admin_fos(
             &self,
-            _: crate::admin::FosRequest<'_>,
+            request: crate::admin::FosRequest<'_>,
         ) -> Result<crate::admin::FosResponse, String> {
-            Err("unused".into())
+            let body = match request.method {
+                "PUT" => {
+                    if request.key.ends_with("meta/cloud_dr_state.json") {
+                        *self.mirror.borrow_mut() = serde_json::from_slice(&request.body).unwrap();
+                    }
+                    self.objects.borrow_mut().insert(request.key.into(), request.body);
+                    String::new()
+                }
+                "GET" if !request.key.is_empty() => {
+                    let objects = self.objects.borrow();
+                    let body = objects.get(request.key);
+                    let status = if body.is_some() { 200 } else { 404 };
+                    return Ok(crate::admin::FosResponse {
+                        status,
+                        body: crate::admin::transport::read_fos_body(
+                            body.map_or(&[][..], Vec::as_slice),
+                            status,
+                            request.response_limit,
+                            &mut 0,
+                        )?,
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                "GET" if !self.retained.is_empty() => {
+                    let prefix = crate::http::query_value(request.query, "prefix").unwrap();
+                    let objects = self.retained.iter().filter(|key| key.starts_with(&prefix))
+                        .map(|key| format!("<Contents><Key>{key}</Key><Size>17</Size></Contents>"))
+                        .collect::<String>();
+                    format!("<ListBucketResult>{objects}</ListBucketResult>")
+                }
+                "GET" => {
+                    let prefix = crate::http::query_value(request.query, "prefix").unwrap();
+                    let key = "processed/bloom/request/year=2023/month=01/day=01/compact=a.bf";
+                    if key.starts_with(&prefix) {
+                        format!("<ListBucketResult><Contents><Key>{key}</Key><Size>17</Size></Contents></ListBucketResult>")
+                    } else {
+                        "<ListBucketResult/>".into()
+                    }
+                }
+                "POST" if self.worker => return Err("bulk_unavailable".into()),
+                "POST" if !self.objects.borrow().is_empty() => {
+                    let xml = String::from_utf8(request.body).unwrap();
+                    let mut removed = String::new();
+                    self.objects.borrow_mut().retain(|key, _| {
+                        let found = xml.contains(&format!("<Key>{key}</Key>"));
+                        if found {
+                            removed.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                        }
+                        !found
+                    });
+                    format!("<DeleteResult>{removed}</DeleteResult>")
+                }
+                "POST" => "<DeleteResult><Deleted><Key>raw/rum/a.zst</Key></Deleted><Deleted><Key>raw/request/b.zst</Key></Deleted></DeleteResult>".into(),
+                "DELETE" => {
+                    self.deleted.borrow_mut().push(request.key.into());
+                    String::new()
+                }
+                _ => return Err("unused".into()),
+            };
+            Ok(crate::admin::FosResponse {
+                status: 200,
+                body: body.into_bytes(),
+                cdn_cache: None,
+                retry_after: None,
+            })
         }
         fn worker_dispatch(
             &self,
@@ -2077,6 +2156,483 @@ mod tests {
             Vec::new()
         }
         fn admin_event(&self, _: Value) {}
+    }
+
+    fn test_store<'a>(rt: &'a TestRt, service: &'a crate::admin::Service) -> Store<'a, TestRt> {
+        Store {
+            runtime: rt,
+            service,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        }
+    }
+
+    #[test]
+    fn files_hide_uncommitted_rum_siblings_until_the_watermark_commits() {
+        use crate::ingest::{api, plan_key, processed_key, rum_summary, watermark_key, worker};
+        let id = "0123456789ab";
+        let svc = worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let windows = |plan| {
+            let run = worker::run_token(plan, "0w0");
+            let (start, end) = (1_699_999_980, 1_700_000_040);
+            [
+                processed_key("processed/rum/client_vitals/", start, end, &run, 4),
+                rum_summary::key(&rum_summary::prefix(""), start, end, &run, 4),
+            ]
+        };
+        let committed = windows("000000000000");
+        let pending = windows(id);
+        let rt = TestRt {
+            retained: committed.iter().chain(&pending).cloned().collect(),
+            ..Default::default()
+        };
+        rt.kv.borrow_mut().insert(
+            plan_key("rum"),
+            json!({"version":2, "plan_id":id, "results":{"0w0":{}, "0w1":{"failed":true}}}),
+        );
+        let list = |view| {
+            let query = format!(
+                "dataset=rum&view={view}&from=2023-11-14T22:10:00Z&to=2023-11-14T22:20:00Z"
+            );
+            let page = api::files(&rt, &svc, &query, Instant::now()).unwrap();
+            assert_eq!(page["complete"], true);
+            page["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["key"].clone())
+                .collect::<Vec<_>>()
+        };
+        for (index, view) in ["raw", "summary"].into_iter().enumerate() {
+            assert_eq!(list(view), [json!(committed[index])]);
+        }
+        rt.kv
+            .borrow_mut()
+            .insert(watermark_key("rum"), json!({"run_id":id}));
+        for (index, view) in ["raw", "summary"].into_iter().enumerate() {
+            assert_eq!(list(view), [json!(committed[index]), json!(pending[index])]);
+        }
+    }
+
+    #[test]
+    fn failed_window_child_abandons_all_outputs_before_commit() {
+        use crate::ingest::{coordinator, plan_key, watermark_key, worker};
+        let raw = "raw/rum/year=2023/month=11/day=14/hour=22/minute=13/b.zst";
+        let id = "0123456789ab";
+        let file = format!("processed/rum/client_vitals/window-{id}s0w0-n4.parquet");
+        let manifest = worker::manifest_key("", id, "0w0");
+        let rt = TestRt {
+            retained: vec![manifest.clone()],
+            ..Default::default()
+        };
+        rt.objects.borrow_mut().insert(file.clone(), vec![1]);
+        rt.objects.borrow_mut().insert(
+            manifest.clone(),
+            serde_json::to_vec(&json!({"keys":[file]})).unwrap(),
+        );
+        let svc = worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let old = json!({"key":raw.replace("b.zst", "a.zst"),"rum_stats":{"rows":7}});
+        let mut plan = coordinator::Plan {
+            version: coordinator::PLAN_VERSION,
+            plan_id: id.into(),
+            stream: "rum".into(),
+            table: "rum".into(),
+            window_s: 60,
+            raw_keys: vec![raw.into()],
+            sizes: vec![17],
+            ..Default::default()
+        };
+        for (shard, status) in [("0w0", "converted"), ("0w1", "failed")] {
+            let outputs = if status == "converted" {
+                vec![worker::Output {
+                    key: file.clone(),
+                    rows: 4,
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            };
+            plan.shards.insert(shard.into(), vec![raw.into()]);
+            plan.results.insert(
+                shard.into(),
+                worker::ShardResult {
+                    manifest: worker::manifest_key("", id, shard),
+                    objects: vec![worker::ObjectResult {
+                        key: raw.into(),
+                        status: status.into(),
+                        outputs: outputs.clone(),
+                        ..Default::default()
+                    }],
+                    outputs,
+                    ..Default::default()
+                },
+            );
+        }
+        rt.kv.borrow_mut().insert(plan_key("rum"), json!(plan));
+        rt.kv.borrow_mut().insert(watermark_key("rum"), old.clone());
+        for _ in 0..2 {
+            let report = coordinator::coordinate(
+                &rt,
+                &svc,
+                "",
+                "",
+                Instant::now(),
+                &LogBuffer::new("svc", "windows"),
+                &coordinator::Options::rum(&rt),
+            )
+            .unwrap();
+            assert!(report.files.is_empty());
+            assert_eq!(report.rows, 0);
+            assert_eq!(rt.kv.borrow()[&watermark_key("rum")], old);
+            assert!(!rt.kv.borrow().contains_key(&format!("ingest:deleteq:{id}")));
+        }
+        assert!(rt.objects.borrow().is_empty());
+    }
+
+    #[test]
+    fn committed_streams_survive_stale_kv_mirror_interleavings() {
+        use crate::admin::{dr, transport::Context};
+        let mut svc =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        svc.delete_after = false;
+        let request =
+            json!({"key":"raw/request/b.zst","raw_sources":{"0":"processed/_sources/b.json"}});
+        let rum = json!({"key":"raw/rum/b.zst","recent_done":[["raw/rum/b.zst",42]],"rum_stats":{"rows":5,"at":42}});
+        for request_first in [true, false] {
+            let rt = TestRt {
+                retained: vec!["raw/rum/b.zst".into()],
+                ..Default::default()
+            };
+            for stream in ["request", "rum"] {
+                rt.kv.borrow_mut().insert(
+                    crate::ingest::watermark_key(stream),
+                    json!({"key":format!("raw/{stream}/a.zst")}),
+                );
+            }
+            dr::sync_best_effort(&rt, &svc);
+            let store = test_store(&rt, &svc);
+            let mut commits = [("request", &request), ("rum", &rum)];
+            if !request_first {
+                commits.reverse();
+            }
+            for (stream, wm) in commits {
+                dr::sync_committed(&store, stream, wm);
+            }
+            dr::sync_best_effort(&rt, &svc);
+            let snapshot = dr::read_snapshot(&Context::new(&rt), &svc, &Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot["request_watermark"], request);
+            assert_eq!(snapshot["rum_watermark"]["key"], rum["key"]);
+            assert_eq!(snapshot["rum_watermark"]["recent_done"], rum["recent_done"]);
+            assert_eq!(snapshot["rum_stats"], rum["rum_stats"]);
+        }
+    }
+
+    #[test]
+    fn large_dr_state_retains_all_recent_receipts_on_read() {
+        use crate::admin::{dr, fos, transport::Context};
+        let rt = TestRt {
+            retained: vec!["raw/rum/a.zst".into()],
+            ..Default::default()
+        };
+        let mut svc =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        svc.delete_after = false;
+        let entries = (0..2048)
+            .map(|i| (format!("raw/rum/{i:04}{}.zst", "a".repeat(1008)), rt.now()))
+            .collect::<Vec<_>>();
+        let wm = json!({"key":entries.last().unwrap().0,"recent_done":entries});
+        rt.kv
+            .borrow_mut()
+            .insert(crate::ingest::watermark_key("rum"), wm.clone());
+        dr::sync_best_effort(&rt, &svc);
+        let key = dr::state_key(&svc);
+        assert!(rt.objects.borrow()[&key].len() > 2 * 1024 * 1024);
+        let bytes = fos::get_object(&Context::new(&rt), &svc, &Default::default(), &key)
+            .unwrap()
+            .unwrap();
+        let snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            Value::Object(dr::restore_raw_watermark(&snapshot, "", "rum").unwrap()),
+            wm
+        );
+    }
+
+    #[test]
+    fn rum_evicted_receipts_do_not_replay_after_restore() {
+        use crate::ingest::{coordinator, watermark_key};
+        let keys = (0..2051)
+            .map(|i| format!("raw/rum/year=2023/month=11/day=14/hour=22/minute=13/{i:04}.zst"))
+            .collect::<Vec<_>>();
+        let mut rt = TestRt {
+            retained: vec![keys[0].clone(), keys[2].clone(), keys[3].clone()],
+            ..Default::default()
+        };
+        let mut svc =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        svc.delete_after = false;
+        let mut wm = json!({"key":keys.last(),"rum_stats":{"rows":2051}});
+        crate::ingest::record_rum_recent(&mut wm, &keys, 60, rt.now());
+        assert_eq!(wm["recent_done"].as_array().unwrap().len(), 2048);
+        rt.kv.borrow_mut().insert(watermark_key("rum"), wm);
+        crate::admin::dr::sync_best_effort(&rt, &svc);
+        let restored =
+            crate::admin::dr::restore_raw_watermark(&rt.mirror.borrow(), "", "rum").unwrap();
+        rt.kv
+            .borrow_mut()
+            .insert(watermark_key("rum"), Value::Object(restored));
+        let report = coordinator::coordinate(
+            &rt,
+            &svc,
+            "",
+            "",
+            Instant::now(),
+            &LogBuffer::new("svc", "restore"),
+            &coordinator::Options::rum(&rt),
+        )
+        .unwrap();
+        assert_eq!((report.listed, report.shards_dispatched), (0, 0));
+        let late = keys[1].replace("0001.zst", "0001-extra.zst");
+        rt.retained.insert(1, late.clone());
+        let report = coordinator::coordinate(
+            &rt,
+            &svc,
+            "",
+            "",
+            Instant::now(),
+            &LogBuffer::new("svc", "late"),
+            &coordinator::Options::rum(&rt),
+        )
+        .unwrap();
+        assert_eq!(report.listed, 1);
+        assert_eq!(
+            rt.kv.borrow()[&crate::ingest::plan_key("rum")]["raw_keys"],
+            json!([late])
+        );
+    }
+
+    #[test]
+    fn mode_b_raw_watermarks_prevent_retained_object_replay() {
+        use crate::ingest::{coordinator, watermark_key};
+        let request = "raw/request/year=2023/month=11/day=01/hour=22/minute=13/a.zst";
+        let rum = "raw/rum/year=2023/month=11/day=14/hour=22/minute=13/b.zst";
+        let earlier = rum.replace("b.zst", "a.zst");
+        let rt = TestRt {
+            retained: vec![request.into(), rum.into(), earlier.clone()],
+            ..Default::default()
+        };
+        let mut svc =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        svc.delete_after = false;
+        let request_wm =
+            json!({"key":request,"raw_sources":{"1698796800":"processed/_sources/index.json"}});
+        let rum_wm = json!({"key":rum,"recent_done":[[earlier,rt.now()],[rum,rt.now()]]});
+        rt.kv
+            .borrow_mut()
+            .insert(watermark_key("request"), request_wm.clone());
+        rt.kv
+            .borrow_mut()
+            .insert(watermark_key("rum"), rum_wm.clone());
+        crate::admin::dr::sync_best_effort(&rt, &svc);
+        rt.kv.borrow_mut().clear();
+        let snapshot = rt.mirror.borrow();
+        for (stream, expected, options) in [
+            ("request", request_wm, coordinator::Options::request(&rt)),
+            ("rum", rum_wm, coordinator::Options::rum(&rt)),
+        ] {
+            let restored = Value::Object(
+                crate::admin::dr::restore_raw_watermark(&snapshot, "", stream).unwrap(),
+            );
+            assert_eq!(restored, expected);
+            rt.kv.borrow_mut().insert(watermark_key(stream), restored);
+            let report = coordinator::coordinate(
+                &rt,
+                &svc,
+                "",
+                "",
+                Instant::now(),
+                &LogBuffer::new("svc", "restore"),
+                &options,
+            )
+            .unwrap();
+            assert_eq!((report.listed, report.shards_dispatched), (0, 0));
+        }
+    }
+
+    #[test]
+    fn pq_prefix_and_legacy_alias_resolve_to_the_services_exact_key() {
+        let rt = TestRt::default();
+        for (scope, expected) in [
+            ("pq/", "pq/processed/request/a.parquet"),
+            ("", "processed/request/a.parquet"),
+        ] {
+            let svc =
+                crate::ingest::worker::worker_service("svc", "us-east-1", "logs", scope).unwrap();
+            let upstream = crate::ingest::api::file(
+                &rt,
+                &svc,
+                "key=pq%2Fprocessed%2Frequest%2Fa.parquet&pq_alias=1",
+                None,
+            )
+            .unwrap();
+            assert_eq!(upstream.key, expected);
+        }
+    }
+
+    #[test]
+    fn inventory_completion_time_survives_a_lost_cursor_cas_and_parquet() {
+        let rt = TestRt::default();
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let store = test_store(&rt, &service);
+        let requested = rt.now();
+        retention::request_storage_reconcile(&rt, "test").unwrap();
+        rt.elapsed.set(13 * 3600);
+        let completed = rt.now();
+        rt.reject_completion.set(true);
+        assert_eq!(
+            retention::storage_reconcile_step(&store, 0),
+            Err(retention::StorageReconcileError::Conflict)
+        );
+        let outbox = || {
+            rt.kv
+                .borrow()
+                .iter()
+                .filter(|(key, _)| key.starts_with("logq_"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let first = outbox();
+        rt.elapsed.set(14 * 3600);
+        let report = retention::storage_reconcile_step(&store, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outbox(), first);
+        assert_eq!(report.snapshot.unwrap()["completed_at"], completed);
+        let rows: Vec<Value> = first
+            .values()
+            .flat_map(|entry| entry["ndjson"].as_str().unwrap().lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let kind = telemetry::LogKind::StorageInventory;
+        let bytes = telemetry::schema::to_parquet(kind, &rows).unwrap();
+        let rows = telemetry::schema::from_parquet(kind, bytes).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["timestamp"] == requested * 1000));
+        let terminal = rows.iter().find(|row| row["complete"] == true).unwrap();
+        assert_eq!(terminal["completed_at"], completed * 1000);
+        let object = rows.iter().find(|row| row["complete"] == false).unwrap();
+        assert!(object["completed_at"].is_null());
+    }
+
+    #[test]
+    fn inventory_outbox_failure_leaves_the_checkpoint_replayable() {
+        let rt = TestRt::default();
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let store = test_store(&rt, &service);
+        retention::request_storage_reconcile(&rt, "test").unwrap();
+        let before = rt.kv.borrow()["storage:reconcile"].clone();
+        rt.reject_outbox.set(true);
+        assert!(retention::storage_reconcile_step(&store, 0).is_err());
+        assert_eq!(rt.kv.borrow()["storage:reconcile"], before);
+        rt.reject_outbox.set(false);
+        let report = retention::storage_reconcile_step(&store, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report.snapshot.unwrap()["datasets"]["pq_request"]["bytes"],
+            17
+        );
+        let rows = telemetry::read_live(
+            &rt,
+            "svc",
+            telemetry::LogKind::StorageInventory,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|row| row["size"] == 17 && row["complete"] == false));
+        let terminal = rows.iter().find(|row| row["complete"] == true).unwrap();
+        assert_eq!(terminal["expected_objects"], 1);
+        assert_eq!(terminal["expected_bytes"], 17);
+    }
+
+    #[test]
+    fn worker_bulk_failure_deletes_locally_and_requeues_overflow() {
+        let rt = TestRt {
+            worker: true,
+            ..Default::default()
+        };
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let keys = (0..40)
+            .map(|i| format!("processed/request/{i}"))
+            .collect::<Vec<_>>();
+        let settings = OperationalLogSettings {
+            worker_delete_fallback: true,
+            ..Default::default()
+        };
+        let result =
+            retention::delete_keys(&test_store(&rt, &service), &keys, &settings, &mut vec![])
+                .unwrap();
+        assert!(!result.deleted.is_empty() && !result.failed.is_empty());
+        assert_eq!(result.deleted, *rt.deleted.borrow());
+        assert_eq!([result.deleted, result.failed].concat(), keys);
+    }
+
+    #[test]
+    fn mixed_raw_delete_telemetry_preserves_queue_streams() {
+        let rt = TestRt::default();
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let buffer = LogBuffer::new("svc", "delete");
+        let queues = [
+            (
+                "q1".into(),
+                json!({"keys":["raw/rum/a.zst"], "stream":"rum", "run_id":"a"}),
+            ),
+            (
+                "q2".into(),
+                json!({"keys":["raw/request/b.zst"], "run_id":"b"}),
+            ),
+        ];
+        retention::raw_delete_with_inline(
+            &test_store(&rt, &service),
+            &buffer,
+            0,
+            &OperationalLogSettings::default(),
+            &queues,
+            false,
+        )
+        .unwrap();
+        assert!(telemetry::flush_request_buffer(&rt, &buffer)
+            .outbox_error
+            .is_none());
+        let rows = telemetry::read_live(
+            &rt,
+            "svc",
+            telemetry::LogKind::IngestFiles,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(rows.len(), 2);
+        for (run, stream) in [("a", "rum"), ("b", "request")] {
+            assert!(rows.iter().any(|row| row["run_id"] == run
+                && row["dataset"] == stream
+                && row["raw_deleted"] == true));
+        }
     }
 
     #[test]

@@ -317,10 +317,11 @@ pub fn publish<R: Runtime>(
     let manifest_key = put_manifest(
         store,
         &manifest,
+        &record.value,
         root.reset_generation,
         root.reset_at,
         Some((&root.days, &root.statistics)),
-        MANIFEST_LIMIT,
+        super::INGEST_MANIFEST_LIMIT,
     )?;
     let reference = Reference { key, generation };
     let grace = if is_open {
@@ -436,10 +437,11 @@ pub fn drop_missing<R: Runtime>(
     let manifest_key = put_manifest(
         store,
         &manifest,
+        &record.value,
         root.reset_generation,
         root.reset_at,
         Some((&root.days, &root.statistics)),
-        MANIFEST_LIMIT,
+        super::INGEST_MANIFEST_LIMIT,
     )?;
     root.generation = generation;
     root.manifest = Some(manifest_key.clone());

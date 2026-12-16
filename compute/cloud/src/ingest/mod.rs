@@ -91,9 +91,11 @@ pub const FLOOR_FIELD: &str = "floor_key";
 /// The RUM watermark field holding the stream's running extents (`latest_log`, `rows`,
 /// `at`). RUM has no catalog, so each commit folds its outputs in here for the sync badge.
 pub const RUM_STATS_FIELD: &str = "rum_stats";
-/// Recent converted RUM raw keys kept until `settle_s(log_period)` expires, so immediate
-/// ingestion never misses or re-ingests out-of-order POP uploads in recent minute directories.
+/// Converted RUM keys covering recent discovery and late uploads eligible for the sweep.
 pub const RUM_RECENT_DONE_FIELD: &str = "recent_done";
+pub(crate) const RUM_RECENT_OVERFLOW_FIELD: &str = "recent_done_overflow";
+/// Legacy watermarks identify one evicted receipt, not every smaller name in its minute.
+pub(crate) const RUM_RECENT_FLOOR_FIELD: &str = "recent_done_through";
 const MAX_RUM_RECENT_DONE: usize = 2048;
 
 fn decode_ts_ms_le_hex(hex_str: &str) -> Option<i64> {
@@ -132,31 +134,42 @@ pub(crate) fn rum_stats_value(prev: Option<&Value>, outputs: &[worker::Output], 
     json!({"latest_log": latest, "rows": rows, "at": now})
 }
 
-/// `RUM_RECENT_DONE_FIELD` after committing `keys` at `now`, pruned past `settle_s(log_period)`.
-pub(crate) fn rum_recent_done_value(
-    prev: Option<&Value>,
-    keys: &[String],
-    log_period: u32,
-    now: u64,
-) -> Value {
-    let floor = now.saturating_sub(settle_s(log_period) + SWEEP_INTERVAL_S + 60);
-    let prev_entries: Vec<(String, u64)> = prev
-        .and_then(|v| Deserialize::deserialize(&v[RUM_RECENT_DONE_FIELD]).ok())
-        .unwrap_or_default();
-    let mut entries: BTreeMap<String, u64> = prev_entries
+fn rum_recent_entries(watermark: &Value) -> impl Iterator<Item = (&str, u64)> {
+    [RUM_RECENT_DONE_FIELD, RUM_RECENT_OVERFLOW_FIELD]
         .into_iter()
-        .filter(|(_, at)| *at >= floor)
+        .flat_map(|field| watermark[field].as_array().into_iter().flatten())
+        .filter_map(|entry| Some((entry[0].as_str()?, entry[1].as_u64()?)))
+}
+
+/// POP filenames within a minute have no arrival order, so a lexical cutoff would hide late uploads.
+pub(crate) fn record_rum_recent(watermark: &mut Value, keys: &[String], log_period: u32, now: u64) {
+    let floor = now.saturating_sub(settle_s(log_period) + SWEEP_INTERVAL_S + 60);
+    let passes: Vec<(&str, u64)> =
+        Deserialize::deserialize(&watermark["passes"]).unwrap_or_default();
+    let mut entries: BTreeMap<&str, u64> = rum_recent_entries(watermark)
+        .filter(|(key, at)| {
+            if *at >= floor {
+                return true;
+            }
+            // A recent scan can convert an object after the watermark passed it.
+            // Hold its exact receipt while that pass could still classify it as a
+            // straggler, without using up the sweep's limited `swept` slots.
+            let i = passes.partition_point(|(last, _)| last < key);
+            passes.get(i).is_some_and(|(_, listed_at)| listed_at < at)
+        })
         .collect();
     for key in keys {
-        entries.insert(key.clone(), now);
+        entries.insert(key, now);
     }
-    let mut out: Vec<(String, u64)> = entries.into_iter().collect();
-    if out.len() > MAX_RUM_RECENT_DONE {
-        out.sort_by_key(|(_, at)| *at);
-        out.drain(..out.len() - MAX_RUM_RECENT_DONE);
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = entries.into_iter().collect::<Vec<_>>();
+    let (overflow, recent) = entries.split_at(entries.len().saturating_sub(MAX_RUM_RECENT_DONE));
+    let overflow = (!overflow.is_empty()).then(|| json!(overflow));
+    watermark[RUM_RECENT_DONE_FIELD] = json!(recent);
+    if let Some(overflow) = overflow {
+        watermark[RUM_RECENT_OVERFLOW_FIELD] = overflow;
+    } else if let Some(fields) = watermark.as_object_mut() {
+        fields.remove(RUM_RECENT_OVERFLOW_FIELD);
     }
-    json!(out)
 }
 
 /// The RUM stream's extents for the sync badge, read from its watermark record, in the shape
@@ -492,6 +505,8 @@ pub(crate) fn watermark_value(
         FLOOR_FIELD,
         RUM_STATS_FIELD,
         RUM_RECENT_DONE_FIELD,
+        RUM_RECENT_OVERFLOW_FIELD,
+        RUM_RECENT_FLOOR_FIELD,
     ] {
         if let Some(saved) = prev.map(|v| &v[field]).filter(|v| !v.is_null()) {
             value[field] = saved.clone();
@@ -595,6 +610,7 @@ fn load<R: Runtime>(
     segment: convert::Segment,
     full: Full,
     stop: &dyn Fn() -> bool,
+    assigned: std::ops::Range<i64>,
 ) -> Result<Loaded, String> {
     let object_time = raw_key_minute(key, raw_prefix).unwrap_or(planned_at as i64);
     let limit = if segment == convert::Segment::WHOLE {
@@ -622,7 +638,7 @@ fn load<R: Runtime>(
         });
     };
     let converted = match dataset {
-        Dataset::Request(schema) => convert::convert_object_range(
+        Dataset::Request(schema) => convert::convert_windowed(
             &gz,
             window_s,
             object_time,
@@ -630,10 +646,16 @@ fn load<R: Runtime>(
             decompressed_room,
             schema,
             stop,
+            assigned,
         ),
-        Dataset::Rum { service_id } => {
-            rum::convert_object(&gz, window_s, object_time, decompressed_room, service_id)
-        }
+        Dataset::Rum { service_id } => rum::convert_windowed(
+            &gz,
+            window_s,
+            object_time,
+            decompressed_room,
+            service_id,
+            assigned,
+        ),
     };
     let (outcome, decompressed) = match converted {
         Ok(rows)
@@ -759,6 +781,7 @@ pub(crate) fn finish_legacy<R: Runtime>(
             convert::Segment::WHOLE,
             Full::Hold,
             &|| false,
+            i64::MIN..i64::MAX,
         )?);
     }
     report.listed = loaded.len() as u64;
@@ -778,6 +801,56 @@ pub fn plan_id_of(value: &Value) -> Option<&str> {
     value["plan_id"]
         .as_str()
         .or_else(|| value["run_id"].as_str())
+}
+
+#[derive(PartialEq, Eq)]
+struct RumPublication {
+    plan_generation: Option<String>,
+    watermark_generation: Option<String>,
+    plan_id: Option<String>,
+    committed: Option<String>,
+}
+
+impl RumPublication {
+    fn read(store: &Store<'_, impl Runtime>) -> Result<Self, String> {
+        let runtime = store.runtime;
+        let token = runtime
+            .secret(&store.service.fastly_token_ref)?
+            .filter(|token| !token.is_empty())
+            .ok_or("fastly_token_missing")?;
+        // A POP can serve the same stale committed pair on both sides of a FOS LIST.
+        let plan = runtime.admin_get_fresh(&plan_key(rum::STREAM), &token)?;
+        let plan_id = plan
+            .as_ref()
+            .map(|r| plan_id_of(&r.value).ok_or("ingest_plan_invalid"))
+            .transpose()?
+            .map(str::to_owned);
+        let watermark = runtime.admin_get_fresh(&watermark_key(rum::STREAM), &token)?;
+        Ok(Self {
+            plan_generation: plan.map(|r| r.generation),
+            watermark_generation: watermark.as_ref().map(|r| r.generation.clone()),
+            plan_id,
+            committed: watermark.and_then(|r| r.value["run_id"].as_str().map(str::to_owned)),
+        })
+    }
+
+    // A worker's files are already in FOS while the plan can still be abandoned.
+    fn uncommitted(&self) -> Option<String> {
+        self.plan_id
+            .as_ref()
+            .filter(|id| Some(*id) != self.committed.as_ref())
+            .map(|id| format!("{id}s"))
+    }
+}
+
+fn uncommitted_rum_output(key: &str, uncommitted: Option<&str>) -> bool {
+    uncommitted.is_some_and(|plan| {
+        let name = file_name(key);
+        name.strip_prefix("window=")
+            .or_else(|| name.strip_prefix("summary="))
+            .and_then(|tail| tail.split('-').nth(2))
+            .is_some_and(|run| run.starts_with(plan))
+    })
 }
 
 fn finish<R: Runtime>(

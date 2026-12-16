@@ -270,23 +270,22 @@ impl UsageAgg {
     /// Credits the remembered sizes of confirmed `DeleteObjects` keys to `bytes_deleted`.
     pub fn record_deleted(&self, keys: &[String]) {
         let mut sizes = self.sizes.borrow_mut();
-        let (known, bytes) = keys.iter().fold((0, 0), |(known, bytes), key| {
-            sizes
-                .remove(key)
-                .map_or((known, bytes), |size| (known + 1, bytes + size))
-        });
-        drop(sizes);
-        if let Some(first) = keys.first() {
-            self.add_deleted(first, bytes, known == keys.len());
+        let mut totals = BTreeMap::new();
+        for key in keys {
+            let (_, bytes, complete) = totals.entry(dataset_of(key)).or_insert((key, 0, true));
+            if let Some(size) = sizes.remove(key) {
+                *bytes += size;
+            } else {
+                *complete = false;
+            }
+        }
+        for (first, bytes, complete) in totals.into_values() {
+            self.add_deleted_accounting(first, bytes, complete, false);
         }
     }
 
     pub fn record_deleted_bytes(&self, first: &str, bytes: u64) {
         self.add_deleted_accounting(first, bytes, true, true);
-    }
-
-    fn add_deleted(&self, first: &str, bytes: u64, complete: bool) {
-        self.add_deleted_accounting(first, bytes, complete, false);
     }
 
     fn add_deleted_accounting(&self, first: &str, bytes: u64, complete: bool, authoritative: bool) {
@@ -297,28 +296,16 @@ impl UsageAgg {
             status: 200,
             cdn_cache: "DIRECT",
         };
+        // Only record_fos bills the bucket-level POST. Dataset credits may belong
+        // to several different rows, none of which represents another request.
         let mut rows = self.rows.borrow_mut();
-        if let Some(row) = rows.get_mut(&key) {
-            row.bytes_deleted += bytes;
-            row.bytes_deleted_complete = if authoritative {
-                complete
-            } else {
-                row.bytes_deleted_complete && complete
-            };
-            return;
-        }
-        drop(rows);
-        self.add(
-            "DELETE_OBJECTS",
-            first,
-            Some(200),
-            "DIRECT",
-            0,
-            0,
-            0,
-            bytes,
-            complete,
-        );
+        let row = rows.entry(key).or_insert_with(|| Row {
+            sample_key: first.to_owned(),
+            bytes_deleted_complete: true,
+            ..Default::default()
+        });
+        row.bytes_deleted += bytes;
+        row.bytes_deleted_complete = complete && (authoritative || row.bytes_deleted_complete);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,11 +357,16 @@ impl UsageAgg {
         bytes_out: u64,
     ) {
         let mut path = key.to_owned();
+        let multipart = query.split('&').any(|param| param.starts_with("uploadId="));
         let op = match method {
+            "PUT" if multipart => "UPLOAD_PART",
             "PUT" => "PUT",
             "HEAD" => "HEAD",
+            "DELETE" if multipart => "ABORT_MULTIPART",
             "DELETE" => "DELETE",
-            "POST" if query.contains("delete") => "DELETE_OBJECTS",
+            "POST" if query == "delete" || query == "delete=" => "DELETE_OBJECTS",
+            "POST" if query == "uploads" || query == "uploads=" => "CREATE_MULTIPART",
+            "POST" if multipart => "COMPLETE_MULTIPART",
             "GET" if key.is_empty() => {
                 path = crate::http::query_value(query, "prefix").unwrap_or_default();
                 "LIST"
@@ -818,6 +810,36 @@ mod billing_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["dataset"], "pq_ops");
         assert_eq!(rows[0]["op_class"], "A");
+    }
+
+    #[test]
+    fn multipart_posts_and_bulk_delete_charge_per_request_not_per_dataset() {
+        let agg = UsageAgg::default();
+        let key = "processed/rum/foo";
+        agg.record_fos("POST", key, "uploads", Some(200), 1, 0, 0);
+        agg.record_fos("PUT", key, "partNumber=1&uploadId=id", Some(200), 1, 8, 0);
+        agg.record_fos("POST", key, "uploadId=delete-id", Some(200), 1, 0, 0);
+        agg.record_fos("POST", "", "delete", Some(200), 1, 0, 0);
+        agg.note_sizes([(key, 8)]);
+        agg.record_deleted(&[key.into()]);
+        let rows = agg.drain_rows(&UsageLogging::default());
+        assert!(rows.iter().all(|row| row["op_class"] == "A"));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["op_count"].as_u64().unwrap())
+                .sum::<u64>(),
+            4
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["op"] == "DELETE_OBJECTS")
+                .map(|row| row["op_count"].as_u64().unwrap())
+                .sum::<u64>(),
+            1
+        );
+        assert!(rows
+            .iter()
+            .any(|row| row["dataset"] == "pq_rum" && row["bytes_deleted"] == 8));
     }
 
     #[test]

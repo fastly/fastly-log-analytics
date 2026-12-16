@@ -1111,6 +1111,27 @@ fn strict_conversion_nulls_mismatches() {
 }
 
 #[test]
+fn long_output_keys_survive_ingest_telemetry_as_json() {
+    let rt = Rt::default();
+    let buffer = LogBuffer::new("svc", "conversion");
+    let outputs: Vec<_> = (0..24)
+        .map(|i| json!({"key": format!("{}/processed/rum/{i}.parquet", "tenant/".repeat(100)), "rows": 3, "bytes": 42}))
+        .collect();
+    write_log(
+        &rt,
+        &buffer,
+        WritableLogKind::IngestFiles,
+        json!({
+            "raw_key": "raw/rum/test.zst", "output_keys_json": json!(outputs).to_string()
+        }),
+    );
+    assert!(flush_request_buffer(&rt, &buffer).outbox_error.is_none());
+    let page = read_live(&rt, "svc", LogKind::IngestFiles, None, None, None).unwrap();
+    let text = page.rows[0]["output_keys_json"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Vec<Value>>(text).unwrap(), outputs);
+}
+
+#[test]
 fn latest_ingest_state_prefers_highest_version_then_time() {
     let rows = vec![
         json!({"raw_key":"a","state_version":2,"timestamp":1,"event_id":"x"}),
@@ -1532,6 +1553,43 @@ fn the_outbox_append_counts_its_own_calls_when_remaining_does_not_move() {
         outbox_lines(&rt, &outbox_key("svc1", bucket, Some("xe4"))),
         ["{\"a\":4}"]
     );
+}
+
+#[test]
+fn inventory_replay_needs_only_one_call_per_chunk() {
+    let rt = Rt::default();
+    rt.frozen_remaining.set(Some(2));
+    for _ in 0..2 {
+        publish_inventory(
+            &rt,
+            "global",
+            "snap",
+            NOW_S,
+            &[json!({"snapshot_id":"snap","key":"raw/request/a.zst"})],
+        )
+        .unwrap();
+    }
+    assert_eq!(outbox_keys(&rt).len(), 1);
+    assert_eq!(rt.gets.get(), 0);
+    assert_eq!(rt.cas_calls.get(), 2);
+}
+
+#[test]
+fn overflow_replay_finishes_remaining_chunks_without_overwriting_a_collision() {
+    let rt = Rt::default();
+    let first = "a".repeat(OUTBOX_VALUE_CAP - 3);
+    let payload = format!("{first}\nxé");
+    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let key = outbox_key("svc1", bucket, Some("xinventory"));
+    rt.put_kv(&key, json!({"ndjson":first}));
+    append_outbox(&rt, "svc1", "inventory", &payload).unwrap();
+    assert_eq!(outbox_lines(&rt, &format!("{key}_1")), ["xé"]);
+    let changed = payload.replacen('a', "b", 1);
+    assert_eq!(
+        append_outbox(&rt, "svc1", "inventory", &changed).unwrap_err(),
+        "outbox_key_exists"
+    );
+    assert_eq!(outbox_lines(&rt, &key), [first]);
 }
 
 #[test]

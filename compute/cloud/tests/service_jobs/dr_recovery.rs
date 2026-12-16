@@ -412,6 +412,126 @@ fn recover_handles_corrupt_dr_state_and_empty_bucket_as_minimal() {
     assert_eq!(result["front_synced"], true);
 }
 
+fn recover_missing_retained_manifest(platform: &Platform, coverage: Value) -> (u16, Value) {
+    let bucket = "fla-000000000000000000000001";
+    let manifest = "processed/_catalog/m7.json";
+    let state = CloudDrState {
+        schema_version: SCHEMA_VERSION,
+        updated_at: 1_800_000_000,
+        service_id: "fixtureService".into(),
+        service: json!({"name":"Recovered Prod", "delete_after":false}),
+        views: vec![],
+        catalog_head: Some(Head {
+            version: VERSION,
+            generation: 7,
+            manifest: Some(manifest.into()),
+            recent: vec![Event {
+                cursor: "fixtureService:7".into(),
+                generation: 7,
+                committed_at: None,
+                manifest: Some(manifest.into()),
+            }],
+            days: BTreeMap::from([(1_799_971_200, "processed/_catalog/d7.json".into())]),
+            ..Head::default()
+        }),
+        floor_key: None,
+        rum_stats: None,
+    };
+    let mut state = json!(state);
+    state["request_watermark"] = coverage;
+    platform.adapter.seed_object_bytes(
+        bucket,
+        "meta/cloud_dr_state.json",
+        serde_json::to_vec(&state).unwrap(),
+    );
+    let response = platform.call(
+        "POST",
+        "/api/admin/provision/recover",
+        json!({
+            "token": "fixture-token", "service_id": "fixtureService",
+            "fos_bucket": bucket, "fos_region": "us-east-1"
+        }),
+    );
+    (
+        response.status,
+        serde_json::from_slice(&response.body).unwrap(),
+    )
+}
+
+#[test]
+fn recover_rejects_missing_retained_manifest_without_raw_coverage() {
+    let platform = Platform::new();
+    let (status, body) = recover_missing_retained_manifest(&platform, Value::Null);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "dr_catalog_coverage_missing");
+    let records = platform.adapter.records();
+    assert!(!records.contains_key("admin:install"));
+    assert!(!records.contains_key("ingest:watermark"));
+}
+
+fn seed_retained_manifest(platform: &Platform, generation: u64, batch: &str) {
+    let key = format!(
+        "processed/_catalog/manifest-s-fixtureService-rev-{:020}-{batch}.json",
+        u64::MAX - generation
+    );
+    let mut manifest = json!({
+        "version": VERSION, "service_id": "fixtureService", "generation": generation,
+        "batch": batch, "schema": "v2", "committed_at": "2027-01-14T08:00:00Z",
+        "previous": null,
+        "files": [], "summaries": [], "sources": [], "replaces": [],
+        "bytes": 0, "rows": 0, "parents": {}
+    });
+    if batch != "reset" {
+        manifest["request_watermark"] = json!({
+            "key": "raw/request/old.zst",
+            "raw_sources": {"0": "processed/_sources/old.json"}
+        });
+    }
+    platform.adapter.seed_object_bytes(
+        "fla-000000000000000000000001",
+        &key,
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+}
+
+#[test]
+fn recover_rejects_older_reset_with_missing_retained_manifest_and_no_receipts() {
+    let platform = Platform::new();
+    seed_retained_manifest(&platform, 5, "reset");
+    let (status, body) = recover_missing_retained_manifest(&platform, Value::Null);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "dr_catalog_coverage_missing");
+    let records = platform.adapter.records();
+    assert!(!records.contains_key("admin:install"));
+    assert!(!records.contains_key("ingest:watermark"));
+    assert!(!records.contains_key("ingest:rum:watermark"));
+}
+
+#[test]
+fn recover_rejects_receipts_from_an_older_catalog_when_saved_manifest_is_missing() {
+    let platform = Platform::new();
+    seed_retained_manifest(&platform, 5, "ingest");
+    let (status, body) = recover_missing_retained_manifest(&platform, Value::Null);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "dr_catalog_coverage_missing");
+}
+
+#[test]
+fn recover_preserves_saved_coverage_when_the_retained_manifest_is_missing() {
+    let platform = Platform::new();
+    let coverage = json!({
+        "key": "raw/request/a.zst",
+        "raw_sources": {"0": "processed/_sources/a.json"}
+    });
+    let (status, body) = recover_missing_retained_manifest(&platform, coverage.clone());
+    assert_eq!(status, 200, "{body}");
+    let records = platform.adapter.records();
+    let wm = &records["ingest:watermark"].value;
+    assert_eq!(wm["key"], coverage["key"]);
+    assert_eq!(wm["raw_sources"], coverage["raw_sources"]);
+    assert_eq!(wm["catalog"]["generation"], 7);
+}
+
 #[test]
 fn recover_rejects_already_installed_service() {
     let platform = Platform::new();

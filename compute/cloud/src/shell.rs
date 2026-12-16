@@ -1155,7 +1155,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 use crate::ingest::api;
                 let operational = match path {
                     "/api/files" => wanted("dataset").is_some_and(|d| d.starts_with("ops")),
-                    "/api/file" => wanted("key").is_some_and(|k| api::is_ops_key(&service, &k)),
+                    "/api/file" => api::file_key(&service, query)
+                        .is_some_and(|k| api::is_ops_key(&service, &k)),
                     _ => false,
                 };
                 if operational {

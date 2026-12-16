@@ -1228,6 +1228,29 @@ pub fn convert_object_range(
     schema: &RequestSchema,
     stop: &dyn Fn() -> bool,
 ) -> Result<ObjectRows, ConvertError> {
+    convert_windowed(
+        gzip,
+        window_s,
+        object_time_s,
+        segment,
+        max_decompressed,
+        schema,
+        stop,
+        ..,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_windowed(
+    gzip: &[u8],
+    window_s: i64,
+    object_time_s: i64,
+    segment: Segment,
+    max_decompressed: u64,
+    schema: &RequestSchema,
+    stop: &dyn Fn() -> bool,
+    assigned: impl std::ops::RangeBounds<i64>,
+) -> Result<ObjectRows, ConvertError> {
     let timestamp_index = schema.index.get("timestamp").copied();
     let ts_ms_index = schema.index.get("ts_ms").copied();
     let enum_cols: Vec<(&'static str, usize)> = enum_decode_maps()
@@ -1264,15 +1287,6 @@ pub fn convert_object_range(
             bad_sample.get_or_insert_with(|| sample_of(trimmed));
             return Ok(());
         }
-        for &(field_id, idx) in &enum_cols {
-            let decoded_opt = match &slots[idx] {
-                Some(Raw::Str(s)) => lookup_enum_decode(field_id, s),
-                _ => None,
-            };
-            if let Some(decoded) = decoded_opt {
-                slots[idx] = Some(Raw::Str(Cow::Borrowed(decoded)));
-            }
-        }
         if trimmed.first() == Some(&b'[') {
             if let (Some(ts_idx), Some(ms_idx)) = (timestamp_index, ts_ms_index) {
                 if matches!(slots[ts_idx], None | Some(Raw::Null))
@@ -1289,8 +1303,20 @@ pub fn convert_object_range(
             object_time_s,
         );
         let window_start = window_of(routed, window_s);
+        if !assigned.contains(&window_start) {
+            return Ok(());
+        }
         if !windows.contains_key(&window_start) && windows.len() >= super::MAX_WINDOWS_PER_OBJECT {
             return Err(ConvertError::TooManyWindows);
+        }
+        for &(field_id, idx) in &enum_cols {
+            let decoded_opt = match &slots[idx] {
+                Some(Raw::Str(s)) => lookup_enum_decode(field_id, s),
+                _ => None,
+            };
+            if let Some(decoded) = decoded_opt {
+                slots[idx] = Some(Raw::Str(Cow::Borrowed(decoded)));
+            }
         }
         push_row(
             windows
@@ -2229,6 +2255,30 @@ mod tests {
                 assert_eq!(fast, slow, "{text}");
             }
         }
+    }
+
+    #[test]
+    fn child_skips_unassigned_windows_before_allocating_builders() {
+        let text = (0..=super::super::MAX_WINDOWS_PER_OBJECT)
+            .map(|i| format!("{{\"ts_ms\":{}}}\n", (BASE + 60 * i as i64) * 1000))
+            .collect::<String>();
+        let data = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
+        let rows = convert_windowed(
+            &data,
+            60,
+            BASE,
+            Segment::WHOLE,
+            MAX_DECOMPRESSED_BYTES,
+            RequestSchema::base(),
+            &|| false,
+            BASE..BASE + 120,
+        )
+        .unwrap();
+        assert_eq!(rows.rows, 2);
+        assert_eq!(
+            rows.windows.keys().copied().collect::<Vec<_>>(),
+            [BASE, BASE + 60]
+        );
     }
 
     #[test]

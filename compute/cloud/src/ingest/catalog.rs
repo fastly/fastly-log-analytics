@@ -11,6 +11,7 @@ pub mod discovery;
 pub const VERSION: u32 = 2;
 pub const REPLAY_COMMITS: usize = 32;
 pub const MANIFEST_LIMIT: usize = 512 * 1024;
+pub(crate) const INGEST_MANIFEST_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Event {
@@ -422,6 +423,7 @@ type HeadDaySnapshot<'a> = (&'a BTreeMap<i64, String>, &'a BTreeMap<i64, Statist
 pub(crate) fn put_manifest<R: Runtime>(
     store: &Store<'_, R>,
     manifest: &Manifest,
+    watermark: &Value,
     reset_generation: Option<u64>,
     reset_at: Option<i64>,
     head_snapshot: Option<HeadDaySnapshot<'_>>,
@@ -429,6 +431,14 @@ pub(crate) fn put_manifest<R: Runtime>(
 ) -> Result<String, String> {
     let mut val = serde_json::to_value(manifest).map_err(|e| e.to_string())?;
     if let Some(obj) = val.as_object_mut() {
+        // A DR scan can outrun the best-effort mirror. Publish the exact receipt roots
+        // alongside the catalog snapshot, including maintenance-only generations.
+        if !store.service.delete_after && !watermark["raw_sources"].is_null() {
+            obj.insert(
+                "request_watermark".into(),
+                serde_json::json!({"key": watermark["key"], "raw_sources": watermark["raw_sources"]}),
+            );
+        }
         if let Some(rg) = reset_generation {
             obj.insert("reset_generation".into(), Value::from(rg));
         }
@@ -1070,10 +1080,11 @@ pub fn prepare_reserving<R: Runtime>(
         work.manifest = Some(put_manifest(
             store,
             &manifest,
+            watermark,
             head.reset_generation,
             head.reset_at,
             Some((&preview_days, &preview_stats)),
-            4 * 1024 * 1024,
+            INGEST_MANIFEST_LIMIT,
         )?);
     }
     let key = work.manifest.clone().ok_or("catalog_preparation_invalid")?;
@@ -1330,10 +1341,11 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
     let key = put_manifest(
         store,
         &manifest,
+        &record.value,
         catalog.reset_generation,
         catalog.reset_at,
         Some((&next_days, &next_stats)),
-        MANIFEST_LIMIT,
+        INGEST_MANIFEST_LIMIT,
     )?;
     catalog.days = next_days;
     catalog.statistics = next_stats;
@@ -1652,6 +1664,73 @@ mod tests {
             "last_reconcile": null, "pending_job_id": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn delta_reads_large_ingest_journals_including_the_base() {
+        let service = test_service();
+        let rt = MockRt {
+            kv: Default::default(),
+            objects: Default::default(),
+            remaining: Cell::new(32),
+            gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let sources = (0..600)
+            .map(|i| format!("raw/request/{i:04}{}.zst", "a".repeat(900)))
+            .collect::<Vec<_>>();
+        let mut wm = json!({});
+        for batch in ["first", "second"] {
+            wm = prepare_reserving(&store, &wm, batch, "v2", &[], &[], &sources, &[], 0).unwrap();
+            let key = wm["catalog"]["manifest"].as_str().unwrap();
+            assert!(rt.objects.borrow()[key].len() > MANIFEST_LIMIT);
+        }
+        rt.kv.borrow_mut().insert(WATERMARK_KEY.into(), wm);
+        let page = delta::page(&store, 0, 60, 0, 60, 1, false, (0, 60), (0, 60), None).unwrap();
+        assert_eq!(page["complete"], true);
+        assert_eq!(page["changes"][0]["generation"], 2);
+    }
+
+    #[test]
+    fn scanned_catalog_generation_carries_matching_retained_raw_coverage() {
+        let mut service = test_service();
+        service.delete_after = false;
+        let rt = MockRt {
+            kv: Default::default(),
+            objects: Default::default(),
+            remaining: Cell::new(32),
+            gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm = json!({});
+        for name in ["a", "b"] {
+            let raw = format!("raw/request/year=2027/month=01/day=15/hour=08/minute=00/{name}.zst");
+            wm["key"] = json!(raw);
+            wm["raw_sources"] = json!({"1800000000":format!("processed/_sources/{name}.json")});
+            wm = prepare_reserving(&store, &wm, name, "v2", &[], &[], &[raw], &[], 0).unwrap();
+        }
+        let key = wm["catalog"]["manifest"].as_str().unwrap();
+        let scanned: Value = serde_json::from_slice(&rt.objects.borrow()[key]).unwrap();
+        assert_eq!(scanned["generation"], 2);
+        assert_eq!(scanned["request_watermark"]["key"], wm["key"]);
+        assert_eq!(
+            scanned["request_watermark"]["raw_sources"],
+            wm["raw_sources"]
+        );
     }
 
     #[test]

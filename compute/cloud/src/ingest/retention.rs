@@ -15,7 +15,7 @@ use crate::{
     admin::{transport, ApiRequest},
     http,
     shell::Runtime,
-    telemetry::{write_log, LogBuffer, LogKind, OperationalLogSettings, WritableLogKind},
+    telemetry::{self, write_log, LogBuffer, LogKind, OperationalLogSettings, WritableLogKind},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,10 +42,37 @@ pub fn delete_keys<R: Runtime>(
     settings: &OperationalLogSettings,
     logs: &mut Vec<Value>,
 ) -> Result<DeleteResult, String> {
+    delete_keys_with_budget(store, keys, settings, logs, || {
+        store.within_wall() && store.runtime.admin_remaining_calls() > 0
+    })
+}
+
+fn delete_keys_with_budget<R: Runtime>(
+    store: &Store<'_, R>,
+    keys: &[String],
+    settings: &OperationalLogSettings,
+    logs: &mut Vec<Value>,
+    can_delete: impl Fn() -> bool,
+) -> Result<DeleteResult, String> {
     match store.delete_objects(keys) {
         Ok(result) => Ok(result),
         Err(error) if settings.worker_delete_fallback => {
             logs.push(json!({"event": "retention.delete_objects_failed", "error": error}));
+            if crate::admin::clock_forbidden(store.runtime) {
+                let mut result = DeleteResult::default();
+                for (i, key) in keys.iter().enumerate() {
+                    if i >= WORKER_KEYS || !can_delete() {
+                        result.failed.extend_from_slice(&keys[i..]);
+                        break;
+                    }
+                    if safe_key(key, &scope(store.service)) && store.delete(key).is_ok() {
+                        result.deleted.push(key.clone());
+                    } else {
+                        result.failed.push(key.clone());
+                    }
+                }
+                return Ok(result);
+            }
             fan_out(store, keys, settings, logs)
         }
         Err(error) => Err(error),
@@ -382,7 +409,9 @@ pub fn raw_delete_with_inline<R: Runtime>(
         report.more_pending = true;
         Default::default()
     } else {
-        delete_keys(store, &all, settings, &mut Vec::new())?
+        delete_keys_with_budget(store, &all, settings, &mut Vec::new(), || {
+            room(1 + inline_retry_calls + held_checkpoints)
+        })?
     };
     let deleted: std::collections::BTreeSet<&String> = outcome.deleted.iter().collect();
     let now_ms = runtime.now() as i64 * 1000;
@@ -398,7 +427,7 @@ pub fn raw_delete_with_inline<R: Runtime>(
                     buffer,
                     WritableLogKind::IngestFiles,
                     json!({
-                        "run_id": queue.run_id, "dataset": "request", "raw_key": key,
+                        "run_id": queue.run_id, "dataset": queue.stream.as_deref().unwrap_or("request"), "raw_key": key,
                         "raw_size": size, "status": "converted", "state_version": 2,
                         "raw_deleted": true, "raw_deleted_at": now_ms,
                     }),
@@ -565,6 +594,16 @@ pub fn datasets(
         super::bundle::bundle_prefix(&scope, "rum"),
         service.rum_retention_days,
     ));
+    out.push((
+        "bloom:request".to_owned(),
+        format!("{scope}processed/bloom/request/"),
+        service.log_retention_days,
+    ));
+    out.push((
+        "bloom:rum".to_owned(),
+        format!("{scope}processed/bloom/rum/"),
+        service.rum_retention_days,
+    ));
     out
 }
 
@@ -573,6 +612,17 @@ pub fn datasets(
 /// with their day; `hour_bundle=HH-` files end with their hour.
 fn folder_end(key: &str, prefix: &str) -> Option<i64> {
     let relative = key.strip_prefix(prefix)?;
+    let relative = if prefix.ends_with("processed/bloom/request/") {
+        relative.strip_suffix(".bf")?
+    } else if prefix.ends_with("processed/bloom/rum/") {
+        let (table, rest) = relative.strip_suffix(".bf")?.split_once('/')?;
+        if !matches!(table, "client_vitals" | "client_errors") {
+            return None;
+        }
+        rest
+    } else {
+        relative
+    };
     let relative = if prefix.ends_with("processed/rum/") {
         let (subfolder, rest) = relative.split_once('/')?;
         if !matches!(subfolder, "client_vitals" | "client_errors" | "summary") {
@@ -673,6 +723,7 @@ pub fn retention_sweep_from<R: Runtime>(
         }
         if catalog_grace > runtime.now()
             && (prefix == super::processed_prefix(store.service)
+                || name == "bloom:request"
                 || prefix
                     == super::summary::summary_prefix(&super::scope(store.service), "request")
                 || prefix == super::bundle::bundle_prefix(&super::scope(store.service), "request"))
@@ -877,7 +928,13 @@ fn sweep_dataset<R: Runtime>(
                 runtime.admin_cas(PURGE_KEY, None, &json!({"since": runtime.now()}))?;
                 marked.set(true);
             }
-            let outcome = match delete_keys(store, &state.pending, settings, &mut report.logs) {
+            let outcome = match delete_keys_with_budget(
+                store,
+                &state.pending,
+                settings,
+                &mut report.logs,
+                || room(2),
+            ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     report
@@ -935,6 +992,7 @@ fn sweep_dataset<R: Runtime>(
         state.done = page.next_token.is_none()
             || (reached_live
                 && !prefix.contains("/summary_bundle/")
+                && !prefix.ends_with("processed/bloom/rum/")
                 && !prefix.ends_with("processed/rum/"));
         if expired.is_empty() {
             if state.done {
@@ -980,6 +1038,7 @@ const RECONCILE_LIST: &[(&str, &str)] = &[
     // in-flight reconcile's index keeps naming the same folders.
     ("pq_request", "processed/summary/"),
     ("pq_request", "processed/summary_bundle/"),
+    ("pq_request", "processed/bloom/"),
 ];
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -999,6 +1058,8 @@ struct ReconcileState {
     token: Option<String>,
     totals: Vec<(u64, u64)>,
     by_kind: std::collections::BTreeMap<String, (u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_completion_at: Option<u64>,
     #[serde(default)]
     completed_at: Option<u64>,
 }
@@ -1091,9 +1152,9 @@ impl std::fmt::Display for StorageReconcileError {
 
 impl std::error::Error for StorageReconcileError {}
 
-/// Advances a requested reconcile by as many LIST pages as the budget allows, then persists the
-/// cursor once. Returns `None` when nothing was requested; once the last dataset is listed, stamps
-/// `completed_at` onto `storage:reconcile` (kept for the 6-hour schedule) and returns the snapshot.
+/// Advances a requested reconcile by as many LIST pages as the budget allows. The last
+/// cursor pins the completion time before the terminal outbox write, so a lost final
+/// CAS replays exactly the same marker without repeating the last LISTs.
 pub fn storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
@@ -1116,15 +1177,33 @@ pub fn storage_reconcile_step<R: Runtime>(
     let room = |need: u32| store.within_wall() && runtime.admin_remaining_calls() >= reserve + need;
     let mut listed = false;
     let mut inventory_rows = Vec::new();
-    // One LIST per page, and one call kept for the single cursor write below.
+    // Reserve one LIST, one cursor CAS, and one create per immutable outbox chunk.
+    const ROWS_PER_CHUNK: usize = telemetry::OUTBOX_VALUE_CAP / (telemetry::MAX_ROW_BYTES + 1);
     while state.index < RECONCILE_LIST.len() {
         if !room(2) {
             break;
         }
-        listed = true;
+        let chunks = (runtime.admin_remaining_calls() - reserve - 2) as usize;
+        let limit = (chunks * ROWS_PER_CHUNK).saturating_sub(inventory_rows.len());
+        // With only a LIST and the cursor CAS left, we can still advance past an
+        // empty folder. Never consume an object without room for its outbox row.
+        let empty_only = limit == 0 && listed && inventory_rows.is_empty() && state.token.is_none();
+        if limit == 0 && !empty_only {
+            break;
+        }
         let (dataset, folder) = RECONCILE_LIST[state.index];
         let prefix = format!("{scope}{folder}");
-        let page = store.list(&prefix, None, state.token.as_deref(), 1000, None)?;
+        let page = store.list(
+            &prefix,
+            None,
+            state.token.as_deref(),
+            limit.clamp(1, 1000),
+            None,
+        )?;
+        if empty_only && !page.objects.is_empty() {
+            break;
+        }
+        listed = true;
         for object in &page.objects {
             let total = &mut state.totals[state.index];
             total.0 += object.size;
@@ -1164,28 +1243,70 @@ pub fn storage_reconcile_step<R: Runtime>(
             }
         }
     }
-    // The cursor is written once per step: a KV read right after a write may still return the
-    // old generation, so a second CAS in the same execution can fail against our own write.
-    if listed && state.index < RECONCILE_LIST.len() {
-        let value =
-            serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
-        if !runtime.admin_cas(RECONCILE_KEY, Some(&record.generation), &value)? {
-            return Err(StorageReconcileError::Conflict);
-        }
-    }
     let mut report = ReconcileReport {
         inventory_rows,
         ..Default::default()
     };
-    if state.index >= RECONCILE_LIST.len() {
-        report.inventory_rows.push(json!({
+    let mut generation = record.generation;
+    if listed {
+        if !report.inventory_rows.is_empty() {
+            telemetry::publish_inventory(
+                runtime,
+                &store.service.service_id,
+                &state.snapshot_id,
+                state.requested_at,
+                &report.inventory_rows,
+            )?;
+        }
+        if state.index >= RECONCILE_LIST.len() {
+            state.pending_completion_at = Some(runtime.now());
+        }
+        let value =
+            serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
+        if !runtime.admin_cas(RECONCILE_KEY, Some(&generation), &value)? {
+            return Err(StorageReconcileError::Conflict);
+        }
+        if state.pending_completion_at.is_some() && room(3) {
+            let current = runtime
+                .admin_get(RECONCILE_KEY)?
+                .ok_or(StorageReconcileError::Conflict)?;
+            if current.value["snapshot_id"] != state.snapshot_id
+                || current.value["pending_completion_at"] != value["pending_completion_at"]
+                || completed_at(&current.value).is_some()
+            {
+                return Err(StorageReconcileError::Conflict);
+            }
+            generation = current.generation;
+        } else {
+            report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+            return Ok(Some(report));
+        }
+    }
+    if state.index >= RECONCILE_LIST.len() && room(2) {
+        let completed = state
+            .pending_completion_at
+            .take()
+            .unwrap_or_else(|| runtime.now());
+        state.completed_at = Some(completed);
+        let marker = json!({
             "snapshot_id": state.snapshot_id,
+            "completed_at": completed.saturating_mul(1000),
+            "expected_objects": state.totals.iter().map(|t| t.1).sum::<u64>(),
+            "expected_bytes": state.totals.iter().map(|t| t.0).sum::<u64>(),
             "dataset": Value::Null,
             "key": Value::Null,
             "size": 0,
             "last_modified": Value::Null,
             "complete": true,
-        }));
+        });
+        telemetry::publish_inventory(
+            runtime,
+            &store.service.service_id,
+            &state.snapshot_id,
+            state.requested_at,
+            std::slice::from_ref(&marker),
+        )?;
+        report.inventory_rows.push(marker);
         let mut datasets = serde_json::Map::new();
         for (index, (name, _)) in RECONCILE_LIST.iter().enumerate() {
             let (mut bytes, mut objects) = state.totals[index];
@@ -1210,15 +1331,11 @@ pub fn storage_reconcile_step<R: Runtime>(
             "snapshot_id": state.snapshot_id,
             "datasets": datasets,
             "requested_at": state.requested_at,
-            "completed_at": runtime.now(),
+            "completed_at": completed,
         }));
-        // Kept, not deleted: the completed record is what the 6-hour schedule reads. No cursor
-        // was written in this step, so the generation read at its start is still current.
-        state.completed_at = Some(runtime.now());
-        state.token = None;
         let value =
             serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
-        if !runtime.admin_cas(RECONCILE_KEY, Some(&record.generation), &value)? {
+        if !runtime.admin_cas(RECONCILE_KEY, Some(&generation), &value)? {
             return Err(StorageReconcileError::Conflict);
         }
     }
@@ -1230,6 +1347,32 @@ pub fn storage_reconcile_step<R: Runtime>(
 mod tests {
     use super::StorageReconcileError;
     use serde_json::json;
+
+    #[test]
+    fn bloom_sidecars_expire_with_their_own_tables_and_are_reset() {
+        let mut service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "pq/").unwrap();
+        service.log_retention_days = 9;
+        service.rum_retention_days = 3;
+        let datasets = super::datasets(&service, &Default::default());
+        for (table, days) in [
+            ("request", 9),
+            ("rum/client_vitals", 3),
+            ("rum/client_errors", 3),
+        ] {
+            let key = format!("pq/processed/bloom/{table}/year=1970/month=01/day=01/compact=a.bf");
+            let applicable = datasets
+                .iter()
+                .rev()
+                .take(2)
+                .filter_map(|(_, prefix, days)| {
+                    super::folder_end(&key, prefix).map(|end| (*days, end))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(applicable, [(days, 86400)]);
+        }
+        assert!(crate::admin::reset::CLEANUP_PREFIXES.contains(&"processed/bloom/"));
+    }
 
     #[test]
     fn decode_queue_reads_arrays_and_falls_back_per_field() {

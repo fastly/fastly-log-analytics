@@ -145,6 +145,16 @@ pub fn window_room(keys: usize) -> usize {
     WORKER_CALLS.saturating_sub(WORKER_SECRET_READS + keys + 2) / 2
 }
 
+// Window children keep the same raw key and byte range. Their immutable IDs
+// identify disjoint halves of the ordered window starts, even on retries.
+pub(super) const WINDOW_SUFFIXES: [&str; 2] = ["w0", "w1"];
+
+pub(super) fn window_half(id: &str) -> Option<usize> {
+    WINDOW_SUFFIXES
+        .iter()
+        .position(|suffix| id.ends_with(suffix))
+}
+
 pub fn run_token(plan_id: &str, shard: &str) -> String {
     format!("{plan_id}s{shard}")
 }
@@ -195,6 +205,7 @@ fn valid(request: &ShardRequest) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
         && (1..=3600).contains(&request.window_s)
         && (1..=SHARD_MAX_OBJECTS).contains(&request.keys.len())
+        && (window_half(&request.shard).is_none() || request.keys.len() == 1)
         && request.segment_bytes <= MAX_SEGMENT_BYTES
         && request.segment.is_none_or(|segment| {
             request.keys.len() == 1
@@ -288,7 +299,7 @@ pub fn handle_worker_relay<R: Runtime>(runtime: &R, request: &http::Request) -> 
     http::Response::json(200, &body)
 }
 
-/// Converts one shard. Response `status` is `ok`, `split`, `schema_mismatch` or `error`.
+/// Converts one shard, or reports the subdivision needed before any output is written.
 pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) -> http::Response {
     let started = std::time::Instant::now();
     let calls_at_start = runtime.admin_remaining_calls();
@@ -320,7 +331,17 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
     {
         return super::bundle::handle_authorized_worker(runtime, request, started);
     }
-    let Ok(shard) = request.json::<ShardRequest>() else {
+    #[derive(Deserialize)]
+    struct Work {
+        #[serde(flatten)]
+        shard: ShardRequest,
+        window_split: Option<i64>,
+    }
+    let Ok(Work {
+        shard,
+        window_split,
+    }) = request.json::<Work>()
+    else {
         return deny(400, "Invalid request");
     };
     if !valid(&shard) || shard.segment.is_some() != (request.path == RANGE_PATH) {
@@ -393,9 +414,18 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
     let stop = WORKER_STOP
         .min(Duration::from_millis(shard.stop_ms))
         .min(WALL_STOP);
-    match convert_shard(&store, &cdn_key, &shard, &dataset, stop, &summary_vcpu) {
+    match convert_shard(
+        &store,
+        &cdn_key,
+        &shard,
+        &dataset,
+        stop,
+        &summary_vcpu,
+        window_split,
+    ) {
         Ok(Done::Written(result)) => reply(json!({"status": "ok", "result": result})),
         Ok(Done::Split) => reply(json!({"status": "split"})),
+        Ok(Done::Windows(split)) => reply(json!({"status": "windows", "window_split": split})),
         Ok(Done::Segment(total)) => reply(json!({"status": "segment", "total": total})),
         Err(error) => reply(json!({"status": "error", "error": error})),
     }
@@ -404,6 +434,7 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
 enum Done {
     Written(ShardResult),
     Split,
+    Windows(i64),
     /// The lone object needs segments; its measured decompressed length.
     Segment(u64),
 }
@@ -415,6 +446,7 @@ fn convert_shard<R: Runtime>(
     dataset: &super::Dataset<'_>,
     stop: Duration,
     summary_vcpu: &std::cell::Cell<u64>,
+    window_split: Option<i64>,
 ) -> Result<Done, String> {
     let runtime = store.runtime;
     let raw_prefix = format!("{}raw/{}/", shard.prefix, shard.stream);
@@ -446,6 +478,13 @@ fn convert_shard<R: Runtime>(
     };
     let segmenting = shard.segment_bytes > 0 && !rum;
     let segment = shard.segment.unwrap_or(convert::Segment::WHOLE);
+    let half = window_half(&shard.shard);
+    let assigned = match (half, window_split) {
+        (None, None) => i64::MIN..i64::MAX,
+        (Some(0), Some(at)) => i64::MIN..at,
+        (Some(1), Some(at)) => at..i64::MAX,
+        _ => return Err("worker_window_split_invalid".into()),
+    };
     let full = match (segmenting, shard.keys.len()) {
         (true, 1) if segment.end.is_none() => Full::Measure,
         (true, 1) | (false, _) => Full::Hold,
@@ -476,6 +515,7 @@ fn convert_shard<R: Runtime>(
             segment,
             full,
             &stop_decompress,
+            assigned.clone(),
         )?;
         if matches!(item.outcome, Outcome::Failed(BATCH_FULL)) {
             return Ok(Done::Split);
@@ -508,6 +548,11 @@ fn convert_shard<R: Runtime>(
     for item in &mut loaded {
         let mut windows = Vec::new();
         if let Outcome::Rows(rows) = &mut item.outcome {
+            if half == Some(1) {
+                rows.lines_read = 0;
+                rows.bad_lines = 0;
+                rows.bad_sample = None;
+            }
             let tabled = std::mem::take(&mut rows.windows)
                 .into_iter()
                 .map(|(start, batch)| ((0, start), batch))
@@ -541,8 +586,19 @@ fn convert_shard<R: Runtime>(
     if rum {
         total_puts += rum_window_rows.len();
     }
+    let starts: std::collections::BTreeSet<i64> = by_window.keys().map(|&(_, s)| s).collect();
     if total_puts > 2 * window_room(shard.keys.len() + retry.used() as usize) {
-        return Ok(Done::Split);
+        return Ok(if shard.keys.len() == 1 {
+            // Partition distinct starts, not tables: both RUM tables share a summary.
+            Done::Windows(
+                *starts
+                    .iter()
+                    .nth(starts.len() / 2)
+                    .ok_or("worker_windows_empty")?,
+            )
+        } else {
+            Done::Split
+        });
     }
     let token = run_token(&shard.plan_id, &shard.shard);
     let mut keys = BTreeMap::new();
@@ -586,7 +642,6 @@ fn convert_shard<R: Runtime>(
     store.put_verified_retrying(&manifest, intent.to_string().into_bytes(), Some(&retry))?;
     let mut outputs = BTreeMap::new();
     let mut summary_outputs = Vec::new();
-    let starts: std::collections::BTreeSet<i64> = by_window.keys().map(|&(_, s)| s).collect();
     let mut remaining_puts = total_puts;
     for window_start in starts {
         let mut vitals_batches = Vec::new();
@@ -846,6 +901,129 @@ mod tests {
         }
     }
 
+    fn singleton_windows(rum: bool, windows: u64) {
+        let stream = if rum { "rum" } else { "request" };
+        let key = format!("raw/{stream}/year=2023/month=11/day=14/hour=22/minute=14/test.zst");
+        let mut raw = String::from("invalid\n");
+        for i in (0..windows).rev() {
+            let ts = (1_700_000_040 + 60 * i) * 1000;
+            let row = if rum {
+                json!({"ts_ms": ts, "service_id":"svc1", "url":"https://example.com/?m=CLS:0.05:good&e=boom|app.js|10|2"})
+            } else {
+                json!({"ts_ms":ts, "cmcd_sid":"session"})
+            };
+            raw.push_str(&format!("{row}\n"));
+        }
+        let rt = WorkerTestRuntime {
+            objects: BTreeMap::from([(
+                key.clone(),
+                zstd::stream::encode_all(raw.as_bytes(), 1).unwrap(),
+            )]),
+            started: std::time::Instant::now(),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: rt.started,
+            vcpu_start: 0,
+        };
+        let schema = convert::RequestSchema::for_fields(&json!({
+            "custom_fields":[{"name":"cmcd_sid","duckdb_type":"VARCHAR","enabled":true}]
+        }));
+        let dataset = if rum {
+            super::super::Dataset::Rum { service_id: "svc1" }
+        } else {
+            super::super::Dataset::Request(&schema)
+        };
+        let mut shard = ShardRequest {
+            service_id: "svc1".into(),
+            region: "us-east-1".into(),
+            bucket: "bucket-a".into(),
+            prefix: String::new(),
+            plan_id: "0123456789ab".into(),
+            shard: "0".into(),
+            attempt: 1,
+            stream: stream.into(),
+            table: stream.into(),
+            schema: if rum {
+                super::super::rum::schema_hash().into()
+            } else {
+                schema.hash().into()
+            },
+            custom: if rum {
+                vec![]
+            } else {
+                schema.custom().to_vec()
+            },
+            window_s: 60,
+            keys: vec![key],
+            stop_ms: 20_000,
+            lease_until: 0,
+            created_at: rt.now(),
+            segment: None,
+            segment_bytes: 0,
+        };
+        let run = |request: &ShardRequest, split| {
+            convert_shard(
+                &store,
+                "ck",
+                request,
+                &dataset,
+                Duration::from_secs(20),
+                &Default::default(),
+                split,
+            )
+            .unwrap()
+        };
+        let Done::Windows(split) = run(&shard, None) else {
+            panic!("expected a window split")
+        };
+        let mut plan = super::super::coordinator::Plan {
+            shards: BTreeMap::from([(shard.shard.clone(), shard.keys.clone())]),
+            ..Default::default()
+        };
+        super::super::coordinator::split_windows(&mut plan, &shard.shard, Some(split)).unwrap();
+        let mut starts = std::collections::BTreeSet::new();
+        let (mut rows, mut lines, mut bad) = (0, 0, 0);
+        for (child, keys) in &plan.shards {
+            assert_eq!(*keys, shard.keys);
+            shard.shard.clone_from(child);
+            let Done::Written(result) = run(&shard, plan.window_splits.get(child).copied()) else {
+                panic!("child exceeded PUT budget")
+            };
+            let object = &result.objects[0];
+            rows += object.rows;
+            lines += object.lines_read;
+            bad += object.bad_lines;
+            let child_starts: std::collections::BTreeSet<_> = result
+                .outputs
+                .iter()
+                .map(|output| super::super::parse_processed(&output.key).unwrap().start)
+                .collect();
+            assert_eq!(child_starts.len(), result.summaries.len());
+            assert!(starts.is_disjoint(&child_starts));
+            starts.extend(child_starts);
+        }
+        assert_eq!(starts.len(), windows as usize);
+        assert_eq!(
+            (rows, lines, bad),
+            (windows * if rum { 2 } else { 1 }, windows + 1, 1)
+        );
+    }
+
+    #[test]
+    fn singleton_cmcd_windows_are_written_once() {
+        singleton_windows(false, 9);
+    }
+
+    #[test]
+    fn singleton_rum_windows_are_written_once() {
+        singleton_windows(true, 12);
+    }
+
     fn high_amplification_rum_zst(base_s: i64, lines: usize) -> Vec<u8> {
         let mut metrics_param = String::new();
         for i in 0..64 {
@@ -919,6 +1097,7 @@ mod tests {
             &dataset,
             Duration::from_secs(20),
             &summary_vcpu,
+            None,
         )
         .unwrap();
         assert!(

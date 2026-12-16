@@ -292,10 +292,14 @@ fn build_line(
     if outbox {
         map.insert("kind".into(), kind.as_str().into());
     }
-    let limit = if kind == LogKind::CronRuns {
-        MAX_CRON_ROW_BYTES
-    } else {
-        MAX_ROW_BYTES
+    let limit = match kind {
+        LogKind::CronRuns => MAX_CRON_ROW_BYTES,
+        LogKind::IngestFiles if map.contains_key("output_keys_json") => {
+            // A converted object can span many windows. Bound the other fields as usual,
+            // but never cut through the JSON array of output files.
+            MAX_ROW_BYTES + map["output_keys_json"].to_string().len()
+        }
+        _ => MAX_ROW_BYTES,
     };
     (id, bounded_line(map, limit))
 }
@@ -309,6 +313,7 @@ fn bounded_line(mut map: Map<String, Value>, limit: usize) -> String {
         let over = line.len() - limit;
         let longest = map
             .iter()
+            .filter(|(key, _)| key.as_str() != "output_keys_json")
             .filter_map(|(key, v)| v.as_str().map(|s| (s.len(), key.clone())))
             .max();
         match longest {
@@ -330,6 +335,44 @@ pub fn write_log(
     row: Value,
 ) -> String {
     write_log_inner(runtime, buffer, kind, row, None)
+}
+
+pub(crate) fn publish_inventory(
+    runtime: &impl Runtime,
+    sid: &str,
+    snapshot_id: &str,
+    requested_at: u64,
+    rows: &[Value],
+) -> Result<(), String> {
+    let buffer = LogBuffer::new(sid, snapshot_id);
+    for mut row in rows.iter().cloned() {
+        row["timestamp"] = requested_at.saturating_mul(1000).into();
+        let id = audit_event_id(
+            &format!("inventory:{}:{}", row["snapshot_id"], row["key"]),
+            0,
+        );
+        write_log_inner(
+            runtime,
+            &buffer,
+            WritableLogKind::StorageInventory,
+            row,
+            Some(&id),
+        );
+    }
+    let ndjson = buffer.inner.into_inner().outbox.join("\n");
+    let bucket = rows
+        .last()
+        .and_then(|row| row["completed_at"].as_u64())
+        .map_or_else(|| runtime.now(), |ms| ms / 1000)
+        / OUTBOX_BUCKET_S;
+    // A lost cursor CAS replays these immutable chunks. Address them by content so an
+    // existing chunk is success without a GET, even with only one call left per chunk.
+    for chunk in split_ndjson_chunks(&ndjson, OUTBOX_VALUE_CAP) {
+        let digest = compute_common::crypto::sha256_hex(chunk.as_bytes());
+        let key = outbox_key(sid, bucket, Some(&format!("xinventory_{digest}")));
+        runtime.admin_cas(&key, None, &json!({ "ndjson": chunk }))?;
+    }
+    Ok(())
 }
 
 /// Whether developer telemetry controls are unlocked in this deployment via `fla_config`
@@ -579,10 +622,8 @@ pub fn append_outbox_reserving(
         }
     }
     let bucket = runtime.now() / OUTBOX_BUCKET_S;
-    for (idx, chunk) in split_ndjson_chunks(ndjson, OUTBOX_VALUE_CAP)
-        .into_iter()
-        .enumerate()
-    {
+    let chunks = split_ndjson_chunks(ndjson, OUTBOX_VALUE_CAP);
+    for (idx, &chunk) in chunks.iter().enumerate() {
         let suffix = if idx == 0 {
             format!("x{first_id}")
         } else {
@@ -591,7 +632,15 @@ pub fn append_outbox_reserving(
         let key = outbox_key(sid, bucket, Some(&suffix));
         match runtime.admin_cas(&key, None, &json!({ "ndjson": chunk })) {
             Ok(true) => {}
-            Ok(false) => return Err("outbox_key_exists".into()),
+            Ok(false) => {
+                if runtime.admin_remaining_calls() < reserve + (chunks.len() - idx) as u32
+                    || runtime
+                        .admin_get(&key)?
+                        .is_none_or(|existing| existing.value["ndjson"].as_str() != Some(chunk))
+                {
+                    return Err("outbox_key_exists".into());
+                }
+            }
             Err(error) => return Err(error),
         }
     }
@@ -610,10 +659,11 @@ fn split_ndjson_chunks(ndjson: &str, cap: usize) -> Vec<&str> {
             chunks.push(&ndjson[start..]);
             break;
         }
-        let window = &ndjson[start..start + cap];
-        let split_at = match window.rfind('\n') {
+        let bytes = ndjson.as_bytes();
+        let window = &bytes[start..start + cap];
+        let split_at = match window.iter().rposition(|&b| b == b'\n') {
             Some(pos) => start + pos,
-            None => match ndjson[start + cap..].find('\n') {
+            None => match bytes[start + cap..].iter().position(|&b| b == b'\n') {
                 Some(pos) => start + cap + pos,
                 None => ndjson.len(),
             },

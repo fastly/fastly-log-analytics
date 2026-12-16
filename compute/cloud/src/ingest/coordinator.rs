@@ -195,7 +195,7 @@ pub struct Plan {
     pub window_s: i64,
     pub raw_keys: Vec<String>,
     pub sizes: Vec<u64>,
-    /// Leaf shards only: a split shard is replaced by its halves `<id>a` and `<id>b`.
+    /// Leaf shards only: `<id>a/b` split keys, `<id>rN` split bytes and `<id>w0/w1` split windows.
     pub shards: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub results: BTreeMap<String, ShardResult>,
@@ -236,6 +236,9 @@ pub struct Plan {
     /// Segment shards: each holds one raw key and converts only this decompressed range.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub segments: BTreeMap<String, convert::Segment>,
+    /// The parent's median start, shared by both children and frozen across retries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_splits: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub segment_bytes: u64,
 }
@@ -950,74 +953,48 @@ fn plan_new<R: Runtime>(
     let mut recent_start_stop = None;
     if !ctx.report.more_pending && candidates.len() < LIST_PAGE / 2 {
         let forward_empty = candidates.is_empty();
-        if !ctx.rum() {
-            if let Some(scan) = recent_candidates(ctx, watermark, forward_empty)? {
-                recent_start_after = Some(scan.start_after.clone());
-                recent_start_stop = Some(scan.start_stop.clone());
-                if forward_empty {
-                    merged_recent_keys = scan
-                        .candidates
-                        .iter()
-                        .map(|object| object.key.clone())
-                        .collect();
-                    candidates = scan.candidates;
-                    ctx.report.more_pending |= !scan.next_after.is_empty();
-                    recent_after = Some(scan.next_after);
-                    recent_stop = Some(scan.next_stop);
-                } else {
-                    let mut seen: BTreeSet<String> =
-                        candidates.iter().map(|object| object.key.clone()).collect();
-                    let mut overflows = false;
-                    let mut last_pushed_recent: Option<String> = None;
-                    for object in scan.candidates {
-                        if seen.insert(object.key.clone()) {
-                            if candidates.len() < LIST_PAGE {
-                                last_pushed_recent = Some(object.key.clone());
-                                merged_recent_keys.insert(object.key.clone());
-                                candidates.push(object);
-                            } else {
-                                overflows = true;
-                                break;
-                            }
+        if let Some(scan) = recent_candidates(ctx, watermark, forward_empty)? {
+            recent_start_after = Some(scan.start_after.clone());
+            recent_start_stop = Some(scan.start_stop.clone());
+            if forward_empty {
+                merged_recent_keys = scan
+                    .candidates
+                    .iter()
+                    .map(|object| object.key.clone())
+                    .collect();
+                candidates = scan.candidates;
+                ctx.report.more_pending |= !scan.next_after.is_empty();
+                recent_after = Some(scan.next_after);
+                recent_stop = Some(scan.next_stop);
+            } else {
+                let mut seen: BTreeSet<String> =
+                    candidates.iter().map(|object| object.key.clone()).collect();
+                let mut overflows = false;
+                let mut last_pushed_recent: Option<String> = None;
+                for object in scan.candidates {
+                    if seen.insert(object.key.clone()) {
+                        if candidates.len() < LIST_PAGE {
+                            last_pushed_recent = Some(object.key.clone());
+                            merged_recent_keys.insert(object.key.clone());
+                            candidates.push(object);
+                        } else {
+                            overflows = true;
+                            break;
                         }
                     }
-                    candidates.sort_by(|a, b| a.key.cmp(&b.key));
-                    let (cursor, stop) = if overflows {
-                        (
-                            last_pushed_recent.unwrap_or(scan.start_after),
-                            scan.start_stop,
-                        )
-                    } else {
-                        (scan.next_after, scan.next_stop)
-                    };
-                    ctx.report.more_pending |= !cursor.is_empty() || overflows;
-                    recent_after = Some(cursor);
-                    recent_stop = Some(stop);
                 }
-            }
-        } else {
-            let (recent, more_recent) = rum_recent_candidates(ctx, watermark, forward_empty)?;
-            if !recent.is_empty() {
-                if forward_empty {
-                    candidates = recent;
-                    ctx.report.more_pending |= more_recent;
+                candidates.sort_by(|a, b| a.key.cmp(&b.key));
+                let (cursor, stop) = if overflows {
+                    (
+                        last_pushed_recent.unwrap_or(scan.start_after),
+                        scan.start_stop,
+                    )
                 } else {
-                    let mut seen: BTreeSet<String> =
-                        candidates.iter().map(|object| object.key.clone()).collect();
-                    let mut overflows = false;
-                    for object in recent {
-                        if seen.insert(object.key.clone()) {
-                            if candidates.len() < LIST_PAGE {
-                                candidates.push(object);
-                            } else {
-                                overflows = true;
-                                break;
-                            }
-                        }
-                    }
-                    candidates.sort_by(|a, b| a.key.cmp(&b.key));
-                    ctx.report.more_pending |= overflows || more_recent;
-                }
+                    (scan.next_after, scan.next_stop)
+                };
+                ctx.report.more_pending |= !cursor.is_empty() || overflows;
+                recent_after = Some(cursor);
+                recent_stop = Some(stop);
             }
         }
     }
@@ -1175,11 +1152,13 @@ fn recent_candidates<R: Runtime>(
     let Some(watermark) = watermark else {
         return Ok(None);
     };
-    if ctx.elapsed() >= DISPATCH_BY
-        || !ctx.within_vcpu()
-        || ctx.width_room(5) == 0
-        || ctx.runtime().admin_remaining_calls() < ctx.reserve() + AFTER_DISPATCH + 9
-    {
+    let no_room = if ctx.rum() {
+        ctx.width_room(if write_watermark { 2 } else { 3 }) == 0
+    } else {
+        ctx.width_room(5) == 0
+            || ctx.runtime().admin_remaining_calls() < ctx.reserve() + AFTER_DISPATCH + 9
+    };
+    if ctx.elapsed() >= DISPATCH_BY || !ctx.within_vcpu() || no_room {
         if watermark.value["raw_scan_due"] == true {
             ctx.report.more_pending = true;
         }
@@ -1191,7 +1170,7 @@ fn recent_candidates<R: Runtime>(
         .runtime()
         .now()
         .saturating_sub(settle_s(ctx.log_period())) as i64;
-    if root["raw_sources"].is_null()
+    if (!ctx.rum() && root["raw_sources"].is_null())
         || root["key"]
             .as_str()
             .and_then(|key| raw_key_minute(key, &prefix))
@@ -1284,8 +1263,24 @@ fn recent_candidates<R: Runtime>(
         .iter()
         .map(|o| o.key.clone())
         .collect::<Vec<_>>();
-    let (known, checked) =
-        super::source_index::covered(ctx.store, root, &keys, ctx.reserve() + AFTER_DISPATCH + 5)?;
+    let (known, checked) = if ctx.rum() {
+        let mut done = rum_receipts(root);
+        done.extend(
+            root["swept"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry[0].as_str()),
+        );
+        let known = keys
+            .iter()
+            .filter(|key| done.contains(key.as_str()))
+            .cloned()
+            .collect();
+        (known, keys.len())
+    } else {
+        super::source_index::covered(ctx.store, root, &keys, ctx.reserve() + AFTER_DISPATCH + 5)?
+    };
     let complete = checked == keys.len() && hit_ceiling;
     let cursor = checked
         .checked_sub(1)
@@ -1318,10 +1313,19 @@ fn recent_candidates<R: Runtime>(
         .filter(|object| {
             super::is_raw_key(&object.key)
                 && !known.contains(&object.key)
+                && (!ctx.rum() || object.key.as_str() < root["key"].as_str().unwrap_or_default())
                 && !super::below_floor(&object.key, Some(root))
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() {
+        if ctx.rum()
+            && !more_pending
+            && after == floor
+            && stop.is_none()
+            && root["raw_scan_due"] != true
+        {
+            return Ok(None);
+        }
         if !write_watermark {
             return Ok(Some(RecentScan {
                 candidates: Vec::new(),
@@ -1359,57 +1363,11 @@ fn recent_candidates<R: Runtime>(
     }))
 }
 
-fn rum_recent_candidates<R: Runtime>(
-    ctx: &mut Ctx<'_, '_, R>,
-    watermark: Option<&Record>,
-    forward_empty: bool,
-) -> Result<(Vec<Object>, bool), String> {
-    let Some(watermark) = watermark else {
-        return Ok((Vec::new(), false));
-    };
-    let reserve = if forward_empty { 2 } else { 3 };
-    if ctx.elapsed() >= DISPATCH_BY || !ctx.within_vcpu() || ctx.width_room(reserve) == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let root = &watermark.value;
-    let mark = root["key"].as_str().unwrap_or_default();
-    if mark.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let prefix = ctx.raw_prefix();
-    let first_minute = ctx
-        .runtime()
-        .now()
-        .saturating_sub(settle_s(ctx.log_period())) as i64;
-    let floor_minute = first_minute - first_minute.rem_euclid(60);
-    if raw_key_minute(mark, &prefix).is_none_or(|minute| minute < floor_minute) {
-        return Ok((Vec::new(), false));
-    }
-    let recent_done: Vec<(String, u64)> =
-        Deserialize::deserialize(&root[super::RUM_RECENT_DONE_FIELD]).unwrap_or_default();
-    let swept: Vec<(String, u64)> = Deserialize::deserialize(&root["swept"]).unwrap_or_default();
-    let done: BTreeSet<&str> = recent_done
-        .iter()
-        .chain(swept.iter())
-        .map(|(k, _)| k.as_str())
-        .collect();
-    let floor = format!("{prefix}{}", super::minute_dir(floor_minute));
-    let page = ctx
-        .store
-        .list(&prefix, Some(&floor), None, LIST_PAGE, None)?;
-    let more = page.next_token.is_some() && page.objects.iter().all(|o| o.key.as_str() < mark);
-    let candidates = page
-        .objects
-        .into_iter()
-        .filter(|object| {
-            object.key.as_str() < mark
-                && super::is_raw_key(&object.key)
-                && !super::below_floor(&object.key, Some(root))
-                && !done.contains(object.key.as_str())
-        })
-        .collect::<Vec<_>>();
-    let has_candidates = !candidates.is_empty();
-    Ok((candidates, more && has_candidates))
+fn rum_receipts(root: &Value) -> BTreeSet<&str> {
+    super::rum_recent_entries(root)
+        .map(|(key, _)| key)
+        .chain(root[super::RUM_RECENT_FLOOR_FIELD].as_str())
+        .collect()
 }
 
 fn known_raw_keys<R: Runtime>(runtime: &R, reserve: u32) -> Result<BTreeSet<String>, String> {
@@ -1672,15 +1630,11 @@ fn sweep<R: Runtime>(
     }
     let passes: Vec<(String, u64)> = Deserialize::deserialize(&value["passes"]).unwrap_or_default();
     let swept: Vec<(String, u64)> = Deserialize::deserialize(&value["swept"]).unwrap_or_default();
-    let rum_recent_entries: Vec<(String, u64)> = if ctx.rum() {
-        Deserialize::deserialize(&value[super::RUM_RECENT_DONE_FIELD]).unwrap_or_default()
+    let rum_recent = if ctx.rum() {
+        rum_receipts(value)
     } else {
-        Vec::new()
+        BTreeSet::new()
     };
-    let rum_recent: BTreeSet<&str> = rum_recent_entries
-        .iter()
-        .map(|entry| entry.0.as_str())
-        .collect();
     let indexed = !ctx.rum() && !value["raw_sources"].is_null();
     let swept: BTreeSet<&str> = swept
         .iter()
@@ -2165,7 +2119,7 @@ fn dispatch<R: Runtime>(
         .cloned()
         .collect();
     if pending.is_empty() {
-        return commit(ctx, &plan, watermark);
+        return commit(ctx, &mut plan, watermark);
     }
     let calls = ctx.width_room(0).min(ctx.options.max_width);
     let relay = ctx.options.relay.max(1);
@@ -2218,10 +2172,11 @@ fn dispatch<R: Runtime>(
         } else {
             worker::PATH
         };
-        shard_requests.push((
-            path.into(),
-            serde_json::to_value(body).map_err(|_| "ingest_encode")?,
-        ));
+        let mut body = serde_json::to_value(body).map_err(|_| "ingest_encode")?;
+        if let Some(split) = plan.window_splits.get(id) {
+            body["window_split"] = (*split).into();
+        }
+        shard_requests.push((path.into(), body));
     }
     let groups = relay_groups(shard_requests, calls, relay);
     batch.truncate(groups.iter().map(Vec::len).sum());
@@ -2338,13 +2293,26 @@ fn dispatch<R: Runtime>(
                 next.failures.remove(id);
                 fit_or_hold(ctx, &mut plan, next, id, &scope);
             }
-            "segment" => {
+            "segment" | "windows" => {
                 let mut next = plan.clone();
-                match resegment(&mut next, id, reply["total"].as_u64()) {
+                let split = if reply["status"] == "windows" {
+                    split_windows(&mut next, id, reply["window_split"].as_i64())
+                } else {
+                    resegment(&mut next, id, reply["total"].as_u64())
+                };
+                match split {
                     Ok(()) => {
                         next.failures.remove(id);
                         fit_or_hold(ctx, &mut plan, next, id, &scope);
                     }
+                    Err("segment_id_too_long") => hold_shard(
+                        ctx,
+                        &mut plan,
+                        id,
+                        &scope,
+                        "segment_id_too_long",
+                        format!("shard {id} cannot be subdivided further"),
+                    ),
                     Err(error) => failure(ctx, &mut plan, id, error),
                 }
             }
@@ -2359,7 +2327,7 @@ fn dispatch<R: Runtime>(
     }
     let complete = plan.shards.keys().all(|id| plan.results.contains_key(id));
     if complete && plan.abandoning.is_none() {
-        return commit(ctx, &plan, watermark);
+        return commit(ctx, &mut plan, watermark);
     }
     ctx.report.more_pending = true;
     if answered {
@@ -2398,6 +2366,31 @@ fn relay_groups(
         groups.push(current);
     }
     groups
+}
+
+pub(super) fn split_windows(
+    plan: &mut Plan,
+    id: &str,
+    split: Option<i64>,
+) -> Result<(), &'static str> {
+    let split = split.ok_or("worker_window_split_missing")?;
+    if plan.shards[id].len() != 1 || worker::window_half(id).is_some() {
+        return Err("worker_status_invalid");
+    }
+    if id.len() + 2 > 16 {
+        return Err("segment_id_too_long");
+    }
+    let keys = plan.shards.remove(id).unwrap_or_default();
+    let segment = plan.segments.remove(id);
+    for suffix in worker::WINDOW_SUFFIXES {
+        let child = format!("{id}{suffix}");
+        plan.shards.insert(child.clone(), keys.clone());
+        plan.window_splits.insert(child.clone(), split);
+        if let Some(range) = segment {
+            plan.segments.insert(child, range);
+        }
+    }
+    Ok(())
 }
 
 /// Replaces a whole or open-segment shard whose object decompresses to `total` bytes with
@@ -2466,9 +2459,24 @@ fn merged_objects(plan: &Plan) -> Vec<ObjectResult> {
 
 fn commit<R: Runtime>(
     ctx: &mut Ctx<'_, '_, R>,
-    plan: &Plan,
+    plan: &mut Plan,
     watermark: Option<&Record>,
 ) -> Result<(), String> {
+    // Intent manifests own the files until commit. Leave them for fenced cleanup rather
+    // than publishing a successful sibling or advancing the cursor over a partial object.
+    if plan.shards.keys().any(|id| {
+        worker::window_half(id).is_some()
+            && plan.results[id]
+                .objects
+                .iter()
+                .any(|o| o.status != "converted")
+    }) {
+        plan.abandoning = Some("window_conversion_failed".into());
+        plan.lease_until = 0;
+        ctx.report.more_pending = true;
+        save_fenced(ctx, &plan.plan_id, plan.attempt, plan)?;
+        return Ok(());
+    }
     let runtime = ctx.store.runtime;
     let refreshed_watermark = if ctx.extras_sent
         && !ctx.options.extra.is_empty()
@@ -2663,12 +2671,7 @@ fn commit<R: Runtime>(
             .collect::<Vec<_>>();
         value[super::RUM_STATS_FIELD] =
             super::rum_stats_value(watermark.map(|r| &r.value), &outputs, now);
-        value[super::RUM_RECENT_DONE_FIELD] = super::rum_recent_done_value(
-            watermark.map(|r| &r.value),
-            &plan.raw_keys,
-            ctx.log_period(),
-            now,
-        );
+        super::record_rum_recent(&mut value, &plan.raw_keys, ctx.log_period(), now);
     } else {
         let files = plan
             .shards
@@ -2767,6 +2770,16 @@ fn commit<R: Runtime>(
     }
     if defer_deleteq {
         ctx.report.pending_deleteq = Some((deleteq, record));
+    }
+    if !ctx.store.service.delete_after
+        && runtime.admin_remaining_calls() >= ctx.reserve() + 3 + u32::from(defer_deleteq)
+        && ctx.store.within_wall()
+        && ctx.within_vcpu()
+    {
+        crate::admin::dr::sync_committed(ctx.store, &plan.stream, &value);
+        if let Some(usage) = runtime.usage_agg() {
+            usage.set_caller("cron:ingest");
+        }
     }
     ctx.report.more_pending |= ctx.report.resumed && plan.created_at < now;
     ctx.report.backlog = plan.backlog;
@@ -2947,6 +2960,7 @@ fn cleanup_and_replan<R: Runtime>(
             vec![
                 format!("{processed}{}/", super::rum::ERRORS),
                 format!("{processed}{}/", super::rum::VITALS),
+                super::rum_summary::prefix(&scope(ctx.store.service)),
             ]
         } else {
             vec![processed.clone(), summaries.clone()]
@@ -3067,6 +3081,7 @@ fn cleanup_and_replan<R: Runtime>(
         shards: laid.shards,
         segments: laid.segments,
         results: BTreeMap::new(),
+        window_splits: BTreeMap::new(),
         failures: BTreeMap::new(),
         budget_stopped: BTreeSet::new(),
         attempt,

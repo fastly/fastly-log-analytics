@@ -779,6 +779,237 @@ fn rum_ingests_fresh_unsettled_minute_immediately_and_captures_out_of_order_pop_
     assert_eq!(third.converted, 0);
 }
 
+fn publish_rum_sibling(fake: &Fake) {
+    let id = "0123456789ab";
+    fake.kv.borrow_mut().insert(
+        ingest::plan_key("rum"),
+        (1, json!({"plan_id": id, "version": 2})),
+    );
+    let run = ingest::worker::run_token(id, "0w0");
+    for key in [
+        ingest::processed_key("processed/rum/client_errors/", BASE, BASE + 60, &run, 1),
+        ingest::rum_summary::key(&ingest::rum_summary::prefix(""), BASE, BASE + 60, &run, 1),
+    ] {
+        fake.bucket.borrow_mut().insert(key, vec![1]);
+    }
+}
+
+fn check_rum_publication_race(view: &str) {
+    let fake = Fake::new(BASE + 180);
+    let query = format!(
+        "dataset=rum&view={view}&from={}&to={}",
+        iso_url(BASE),
+        iso_url(BASE + 60)
+    );
+    fake.on_list.set(Some(publish_rum_sibling));
+    let response = files_page(&fake, &query);
+    assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
+    let retry = files_page(&fake, &query).unwrap();
+    assert_eq!(retry["files"], json!([]), "{view}");
+}
+
+#[test]
+fn rum_raw_listing_rejects_siblings_published_during_discovery() {
+    check_rum_publication_race("raw");
+}
+
+#[test]
+fn rum_summary_listing_rejects_siblings_published_during_discovery() {
+    check_rum_publication_race("summary");
+}
+
+fn pin_stale_rum_publication(fake: &Fake) {
+    let previous = "aaaaaaaaaaaa";
+    // The same previously committed pair is pinned at the POP across both sides of LIST.
+    for (key, value) in [
+        (ingest::plan_key("rum"), json!({"plan_id": previous})),
+        (ingest::watermark_key("rum"), json!({"run_id": previous})),
+    ] {
+        fake.stale_local_kv.borrow_mut().insert(
+            key,
+            Record {
+                generation: "1".into(),
+                value,
+            },
+        );
+    }
+}
+
+fn check_rum_listing_with_stale_local_kv(view: &str) {
+    let fake = Fake::new(BASE + 180);
+    let plan = ingest::plan_key("rum");
+    let watermark = ingest::watermark_key("rum");
+    pin_stale_rum_publication(&fake);
+    publish_rum_sibling(&fake);
+    fake.kv.borrow_mut().get_mut(&plan).unwrap().0 = 3;
+    fake.kv
+        .borrow_mut()
+        .insert(watermark.clone(), (2, json!({"run_id": "bbbbbbbbbbbb"})));
+    let query = format!(
+        "dataset=rum&view={view}&from={}&to={}",
+        iso_url(BASE),
+        iso_url(BASE + 60)
+    );
+    let pending = files_page(&fake, &query).unwrap();
+    assert_eq!(pending["files"], json!([]), "{view}: {pending}");
+    let id = fake.kv.borrow()[&plan].1["plan_id"].clone();
+    fake.kv
+        .borrow_mut()
+        .insert(watermark, (3, json!({"run_id": id})));
+    let committed = files_page(&fake, &query).unwrap();
+    assert_eq!(committed["files"].as_array().unwrap().len(), 1, "{view}");
+}
+
+#[test]
+fn rum_raw_listing_fences_siblings_with_stale_local_kv() {
+    check_rum_listing_with_stale_local_kv("raw");
+}
+
+#[test]
+fn rum_summary_listing_fences_siblings_with_stale_local_kv() {
+    check_rum_listing_with_stale_local_kv("summary");
+}
+
+#[test]
+fn rum_listings_reject_identical_known_dead_rest_and_local_plan_generations() {
+    for view in ["raw", "summary"] {
+        let fake = Fake::new(BASE + 180);
+        let plan = ingest::plan_key("rum");
+        pin_stale_rum_publication(&fake);
+        publish_rum_sibling(&fake);
+        let dead_plan = fake.stale_local_kv.borrow()[&plan].clone();
+        fake.stale_fresh_kv
+            .borrow_mut()
+            .insert(plan.clone(), dead_plan.clone());
+        fake.kv_coord.borrow_mut().insert(
+            plan,
+            fastly_log_analytics::admin::transport::KvCoordState {
+                dead_generation: Some(dead_plan.generation),
+                ..Default::default()
+            },
+        );
+        let query = format!(
+            "dataset=rum&view={view}&from={}&to={}",
+            iso_url(BASE),
+            iso_url(BASE + 60)
+        );
+        let response = files_page(&fake, &query);
+        assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
+    }
+}
+
+#[test]
+fn rum_listings_fail_closed_when_fresh_confirmation_fails_after_list() {
+    for view in ["raw", "summary"] {
+        let fake = Fake::new(BASE + 180);
+        pin_stale_rum_publication(&fake);
+        fake.on_list.set(Some(|fake| {
+            publish_rum_sibling(fake);
+            fake.fail_fresh_rum.set(true);
+        }));
+        let query = format!(
+            "dataset=rum&view={view}&from={}&to={}",
+            iso_url(BASE),
+            iso_url(BASE + 60)
+        );
+        let response = files_page(&fake, &query);
+        assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
+    }
+}
+
+#[test]
+fn rum_listings_need_room_for_discovery_between_fresh_reads() {
+    for view in ["raw", "summary"] {
+        let fake = Fake::new(BASE + 180);
+        let query = format!(
+            "dataset=rum&view={view}&from={}&to={}",
+            iso_url(BASE),
+            iso_url(BASE + 60)
+        );
+        // Four secrets and two plan/watermark pairs, but no room for LIST.
+        fake.calls.set(BUDGET - 8);
+        let response = ingest::api::files(&fake, &service(), &query, Instant::now());
+        assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
+        fake.new_request();
+        fake.calls.set(BUDGET - 10);
+        let page = ingest::api::files(&fake, &service(), &query, Instant::now()).unwrap();
+        assert_eq!(page["complete"], true, "{view}: {page}");
+    }
+}
+
+#[test]
+fn rum_listings_reject_a_failed_intervening_plan_even_when_no_token_is_active() {
+    for view in ["raw", "summary"] {
+        let fake = Fake::new(BASE + 180);
+        let query = format!(
+            "dataset=rum&view={view}&from={}&to={}",
+            iso_url(BASE),
+            iso_url(BASE + 60)
+        );
+        let committed = "aaaaaaaaaaaa";
+        fake.kv
+            .borrow_mut()
+            .insert(ingest::plan_key("rum"), (1, json!({"plan_id": committed})));
+        fake.kv.borrow_mut().insert(
+            ingest::watermark_key("rum"),
+            (1, json!({"run_id": committed})),
+        );
+        fake.on_list.set(Some(|fake| {
+            // LIST captured an abandoned sibling; cleanup has already replaced its plan.
+            let plan = fake.kv.borrow()[&ingest::plan_key("rum")].1.clone();
+            publish_rum_sibling(fake);
+            fake.kv
+                .borrow_mut()
+                .insert(ingest::plan_key("rum"), (3, plan));
+        }));
+        let response = files_page(&fake, &query);
+        assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
+    }
+}
+
+#[test]
+fn rum_idle_sweep_does_not_replay_expired_recent_overflow_receipts() {
+    let fake = Fake::new(BASE + 72);
+    let mut svc = rum_service();
+    svc.delete_after = false;
+    let upload = |minute, name, at| {
+        let key = put_rum(&fake, minute, name, &[rum_beacon(minute + 5, "LCP", "100")]);
+        fake.mtimes.borrow_mut().insert(key, BASE + at);
+    };
+    upload(BASE, "zzz", 70);
+    assert_eq!(rum_tick(&fake, &svc).unwrap().converted, 1);
+    let wm = ingest::watermark_key("rum");
+    let receipts = (0..2047).map(|i| json!([rum_key(BASE, &format!("pop{i:04}")), BASE + 72]));
+    fake.kv.borrow_mut().get_mut(&wm).unwrap().1["recent_done"]
+        .as_array_mut()
+        .unwrap()
+        .extend(receipts);
+    // Normal recent discovery must not consume the last straggler sweep slot.
+    let swept = (0..ingest::MAX_SWEPT - 1)
+        .map(|i| (rum_key(BASE - 60, &format!("late{i:04}")), BASE + 72))
+        .collect::<Vec<_>>();
+    fake.kv.borrow_mut().get_mut(&wm).unwrap().1["swept"] = json!(swept);
+
+    fake.now.set((BASE + 132) as u64);
+    upload(BASE, "0001", 120);
+    upload(BASE + 60, "forward", 130);
+    let recent = rum_tick(&fake, &svc).unwrap();
+    assert_eq!((recent.stragglers, recent.converted), (0, 2));
+
+    fake.now.set((BASE + 552) as u64);
+    upload(BASE + 480, "fresh", 550);
+    assert_eq!(rum_tick(&fake, &svc).unwrap().converted, 1);
+    let idle = rum_tick(&fake, &svc).unwrap();
+    assert_eq!((idle.stragglers, idle.converted), (0, 0));
+    assert_eq!(fake.kv.borrow()[&wm].1["sweep"]["at"], BASE + 552);
+
+    fake.now.set((BASE + 684) as u64);
+    upload(BASE, "0001-extra", 680);
+    let late = rum_tick(&fake, &svc).unwrap();
+    assert_eq!((late.stragglers, late.converted), (1, 1));
+    assert_eq!(fake.kv.borrow()[&wm].1["rum_stats"]["rows"], 5);
+}
+
 #[test]
 fn rum_only_tick_updates_cron_run_counts_cron_audit_and_ingest_events_cursor() {
     let fake = Fake::new(BASE + 3600 + 12);
@@ -4599,6 +4830,7 @@ mod rum_compaction {
     #[test]
     fn uncommitted_and_young_rum_windows_wait_while_aged_ones_of_the_open_hour_compact() {
         let fake = Fake::new(NOW);
+        pin_stale_rum_publication(&fake);
         for i in 0..3 {
             window(&fake, VITALS, HOUR + i * 60, &["1"]);
         }
@@ -4626,12 +4858,17 @@ mod rum_compaction {
         let report = settle(&fake, VITALS);
         assert_eq!((report.compacts, report.sources), (2, 5));
         let made = compacts(&fake, VITALS);
+        for key in &uncommitted {
+            assert!(
+                fake.bucket.borrow().contains_key(key),
+                "uncommitted window stays uncompacted: {key}"
+            );
+        }
         let mut expected: BTreeSet<String> = made.into_iter().collect();
-        expected.extend(uncommitted);
         expected.extend(young);
         let listed = listed(&fake, HOUR, NOW);
         assert_eq!(listed.keys().cloned().collect::<BTreeSet<_>>(), expected);
-        assert_eq!(total(&listed), 11);
+        assert_eq!(total(&listed), 8);
     }
 
     /// A closed hour's compacts merge into one, which hides them. A compact is deleted only

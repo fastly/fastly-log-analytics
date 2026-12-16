@@ -15,6 +15,8 @@ pub const CHECKPOINT_RESERVE: Duration = Duration::from_secs(2);
 pub const FASTLY_API_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FOS_TIMEOUT: Duration = Duration::from_secs(60);
 pub const FOS_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+/// Two streams' receipts (including escaped 1 KiB keys), catalog head and settings.
+pub(crate) const DR_STATE_LIMIT: usize = 12 * 1024 * 1024;
 /// One compaction checkpoint: 8 MiB part buffer + 16 MiB source + the footer limit + header.
 /// Bounding the read and its restored copy leaves room within the unchanged 128 MiB heap.
 pub const MAX_FOS_RESPONSE_LIMIT: usize =
@@ -208,6 +210,20 @@ pub fn pick_fresher_record_for_coord(
         return local;
     }
     api
+}
+
+/// Picks the fresher of `api` and `local` for a coordinated KV key, rejecting confirmation when
+/// every candidate carries a generation already known to be dead.
+pub fn confirm_coordinated_record(
+    api: Record,
+    local: Option<Record>,
+    coord: Option<&KvCoordState>,
+) -> Result<Record, &'static str> {
+    let record = pick_fresher_record_for_coord(api, local, coord);
+    if coord.is_some_and(|c| c.is_dead(&record.generation)) {
+        return Err("admin_state_confirmation_stale");
+    }
+    Ok(record)
 }
 
 /// Whether `admin_get`'s `admin_get_fresh` fallback should replace the local KV record (whose
@@ -1382,6 +1398,42 @@ mod tests {
             Some("1795643318773026"),
         );
         assert_eq!(picked.generation, same_ts_local.generation);
+    }
+
+    #[test]
+    fn confirm_coordinated_record_rejects_known_dead_generations() {
+        let dead = super::Record {
+            generation: "100".into(),
+            value: serde_json::json!({"plan_id": "aaaaaaaaaaaa", "_kv_written_ms": 1_000}),
+        };
+        let live = super::Record {
+            generation: "200".into(),
+            value: serde_json::json!({"plan_id": "bbbbbbbbbbbb", "_kv_written_ms": 2_000}),
+        };
+        let coord = super::KvCoordState {
+            dead_generation: Some("100".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::confirm_coordinated_record(dead.clone(), Some(dead.clone()), Some(&coord)).err(),
+            Some("admin_state_confirmation_stale"),
+        );
+        assert_eq!(
+            super::confirm_coordinated_record(dead.clone(), None, Some(&coord)).err(),
+            Some("admin_state_confirmation_stale"),
+        );
+        assert_eq!(
+            super::confirm_coordinated_record(dead.clone(), Some(live.clone()), Some(&coord))
+                .ok()
+                .map(|r| r.generation),
+            Some(live.generation.clone()),
+        );
+        assert_eq!(
+            super::confirm_coordinated_record(live.clone(), Some(dead), Some(&coord))
+                .ok()
+                .map(|r| r.generation),
+            Some(live.generation),
+        );
     }
 
     #[test]

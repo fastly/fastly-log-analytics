@@ -508,7 +508,7 @@ sub api_file_and_fos_pq_fall_through_cleanly_on_missing_expired_or_epoch_stale_c
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(pass);
-  assert.equal(req.url, {"/api/file?key=fixture-scope%2Fprocessed%2Frequest%2Fa.parquet"});
+  assert.equal(req.url, {"/api/file?key=pq%2Ffixture-scope%2Fprocessed%2Frequest%2Fa.parquet&pq_alias=1"});
 
   // Case B1: valid HMAC but naturally expired (exp <= now) falls through without error
   set var.shash = substr(digest.hash_sha256("test-session"), 0, 16);
@@ -519,7 +519,7 @@ sub api_file_and_fos_pq_fall_through_cleanly_on_missing_expired_or_epoch_stale_c
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.state(pass);
-  assert.equal(req.url, {"/api/file?key=fixture-scope%2Fprocessed%2Frequest%2Fa.parquet"});
+  assert.equal(req.url, {"/api/file?key=pq%2Ffixture-scope%2Fprocessed%2Frequest%2Fa.parquet&pq_alias=1"});
 
   // Case B2: epoch-0 v1 cookie falls through cleanly when auth_epoch bumps to 1
   testing.table_set(fla_front_auth, "auth_epoch", "1");
@@ -625,6 +625,17 @@ sub host_fla_cdn_overrides_tossed_fla_cdn_and_supports_multi_segment_fos_prefix 
   assert.not_error();
   assert.state(lookup);
   assert.equal(req.url, "/fos/AAAAAAAAAAAAAAAAAAAAAA/tenant/logs/processed/request/a.parquet");
+
+  unset req.http.x-fla-api-file;
+  unset req.http.x-fastly-key;
+  set var.payload = "AAAAAAAAAAAAAAAAAAAAAA~admin~1893456000~" + var.shash + "~pq/";
+  set var.sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.payload), 2, 64);
+  set req.url = "/fos/pq/processed/request/a.parquet";
+  set req.http.Cookie = "fla_session=test-session; fla_cdn=" + var.payload + "~" + var.sig;
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.state(lookup);
+  assert.equal(req.url, "/fos/AAAAAAAAAAAAAAAAAAAAAA/pq/processed/request/a.parquet");
 
   unset req.http.x-fla-api-file;
   unset req.http.x-fastly-key;

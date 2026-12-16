@@ -23,6 +23,23 @@ pub const CONFIG_KEYS: &[&str] = &[
     "run_interval_s",
 ];
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn cache_config_bundle(cache: &mut BTreeMap<String, Option<String>>, raw: &str) {
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(raw) {
+        for (k, v) in map {
+            // Mode A may relink services before the bundle update propagates.
+            // SDK config() caches each standalone lookup once, on demand.
+            if matches!(
+                k.as_str(),
+                "worker_service_id" | "fla_service_id" | "front_service_id"
+            ) {
+                continue;
+            }
+            cache.entry(k).or_insert(Some(v));
+        }
+    }
+}
+
 pub const SECRET_KEYS: &[&str] = &[
     "front_key",
     "cdn_key",
@@ -143,6 +160,19 @@ mod tests {
         config: BTreeSet<String>,
         secrets: BTreeSet<String>,
         kv_linked: bool,
+    }
+
+    #[test]
+    fn config_bundle_cannot_mask_relinked_service_ids() {
+        let mut cache = BTreeMap::new();
+        cache_config_bundle(
+            &mut cache,
+            r#"{"worker_service_id":"old","fla_service_id":"old","front_service_id":"old","window_s":"60"}"#,
+        );
+        for id in ["worker_service_id", "fla_service_id", "front_service_id"] {
+            assert!(!cache.contains_key(id));
+        }
+        assert_eq!(cache["window_s"].as_deref(), Some("60"));
     }
 
     impl SetupStores for Stores {

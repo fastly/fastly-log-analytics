@@ -19,8 +19,7 @@
 pub mod checkpoint;
 
 use super::{
-    bump_manifest_gen, day_dir, day_start, hour_dir, parse_processed, plan_id_of, plan_key,
-    processed_prefix,
+    bump_manifest_gen, day_dir, day_start, hour_dir, parse_processed, processed_prefix,
     storage::{Object, Store},
     watermark_key, WATERMARK_KEY,
 };
@@ -1025,21 +1024,6 @@ fn compact_pass_inner<R: Runtime>(
     Ok(run.report)
 }
 
-/// The `{plan_id}s` run-token prefix of the RUM plan the watermark has not committed, if any.
-fn uncommitted_rum_plan<R: Runtime>(runtime: &R) -> Result<Option<String>, String> {
-    let stream = super::rum::STREAM;
-    let Some(plan) = runtime.admin_get(&plan_key(stream))? else {
-        return Ok(None);
-    };
-    let Some(id) = plan_id_of(&plan.value).map(str::to_owned) else {
-        return Ok(None);
-    };
-    let committed = runtime
-        .admin_get(&watermark_key(stream))?
-        .and_then(|record| record.value["run_id"].as_str().map(str::to_owned));
-    Ok((committed.as_deref() != Some(id.as_str())).then(|| format!("{id}s")))
-}
-
 fn without_written_ms(mut value: Value) -> Value {
     if let Some(map) = value.as_object_mut() {
         map.remove("_kv_written_ms");
@@ -1129,14 +1113,6 @@ fn mtime(object: &Object) -> Option<u64> {
     let at =
         time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()?;
     u64::try_from(at.unix_timestamp()).ok()
-}
-
-/// The run token of a window file's name.
-fn file_name_run(key: &str) -> Option<&str> {
-    super::file_name(key)
-        .strip_prefix("window=")?
-        .split('-')
-        .nth(2)
 }
 
 /// The hour a window or compact file's name places it in.
@@ -1829,7 +1805,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.changed = true;
             }
         }
-        let uncommitted = uncommitted_rum_plan(self.store.runtime)?;
+        let uncommitted = super::RumPublication::read(self.store)?.uncommitted();
         loop {
             if let Some(stop) = self.limit_stop(4) {
                 self.report.more_pending = true;
@@ -1952,7 +1928,6 @@ impl<R: Runtime> Run<'_, '_, R> {
         let mut candidates = Vec::with_capacity(objects.len());
         for object in objects {
             if parse_processed(&object.key).is_some() {
-                let token = file_name_run(&object.key);
                 if !uncovered.contains(&object.key) {
                     continue;
                 }
@@ -1963,7 +1938,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     self.note_rum_recheck(at.saturating_add(MIN_AGE_S));
                     continue;
                 }
-                if uncommitted.is_some_and(|plan| token.is_some_and(|t| t.starts_with(plan))) {
+                if super::uncommitted_rum_output(&object.key, uncommitted) {
                     self.note_rum_recheck(self.now.saturating_add(RUM_CHECK_S));
                     continue;
                 }

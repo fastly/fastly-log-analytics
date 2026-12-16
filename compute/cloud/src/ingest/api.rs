@@ -67,6 +67,19 @@ pub fn is_ops_key(service: &Service, key: &str) -> bool {
     key.starts_with(&format!("{}processed/ops/", scope(service)))
 }
 
+/// A browser URL under `/fos/pq/` may have a real `pq/` scope or a legacy alias.
+/// Resolve it identically for the role check and the upstream file request.
+pub(crate) fn file_key(service: &Service, query: &str) -> Option<String> {
+    let mut key = crate::http::query_value(query, "key")?;
+    if key.starts_with("pq/")
+        && crate::http::query_value(query, "pq_alias").as_deref() == Some("1")
+        && !key.starts_with(&format!("{}processed/", scope(service)))
+    {
+        key.drain(..3);
+    }
+    Some(key)
+}
+
 #[derive(Serialize, Deserialize)]
 struct TokenCursor {
     kind: String,
@@ -143,6 +156,34 @@ fn failure(error: String) -> Failure {
     }
 }
 
+fn rum_publication(
+    store: &Store<'_, impl Runtime>,
+    dataset: &str,
+) -> Result<Option<super::RumPublication>, Failure> {
+    if dataset != super::rum::STREAM {
+        return Ok(None);
+    }
+    super::RumPublication::read(store)
+        .map(Some)
+        .map_err(|error| match error.as_str() {
+            "backend_budget_exhausted" => failure(error),
+            "secret_read_budget_exhausted" => (503, "Secret read budget exhausted"),
+            _ => (503, "RUM publication unavailable; retry"),
+        })
+}
+
+fn verify_rum_publication(
+    store: &Store<'_, impl Runtime>,
+    before: Option<super::RumPublication>,
+) -> Result<(), Failure> {
+    // A failed plan may have been replaced during LIST, leaving neither endpoint's
+    // active token sufficient to filter the captured page.
+    if before.is_some() && before != rum_publication(store, super::rum::STREAM)? {
+        return Err((503, "RUM publication changed; retry"));
+    }
+    Ok(())
+}
+
 /// Datasets whose closed days `log_compact` merges into day-level `compact=` files.
 fn compacted(dataset: &str) -> bool {
     dataset.starts_with("ops:")
@@ -173,6 +214,7 @@ fn visible_keys<R: Runtime>(
     store: &Store<'_, R>,
     objects: &[Object],
     relist: &[String],
+    uncommitted: Option<&str>,
 ) -> Result<std::collections::BTreeSet<String>, Failure> {
     let mut context = Vec::new();
     for prefix in relist {
@@ -181,7 +223,11 @@ fn visible_keys<R: Runtime>(
             .map_err(failure)?;
         context.extend(page.objects.into_iter().map(|o| o.key));
     }
-    let listed: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
+    let listed: Vec<String> = objects
+        .iter()
+        .filter(|o| !super::uncommitted_rum_output(&o.key, uncommitted))
+        .map(|o| o.key.clone())
+        .collect();
     Ok(telemetry::compact::visible(&listed, &context))
 }
 
@@ -447,12 +493,19 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
         dataset == "request" && param("summaries") == Some("1") && param("cursor").is_none();
     let store = open(runtime, service, started)?;
     if !compacted(dataset) {
+        let publication = rum_publication(&store, dataset)?;
+        let uncommitted = publication
+            .as_ref()
+            .and_then(super::RumPublication::uncommitted);
         let mut combined = Vec::new();
         let mut remaining_calls = runtime
             .admin_remaining_calls()
             .saturating_sub(2)
             .min(MAX_LIST_CALLS);
-        loop {
+        if publication.is_some() && remaining_calls == 0 {
+            return Err((503, "Backend call budget exhausted; retry"));
+        }
+        let page = loop {
             let table_root = match table {
                 Some(table) => format!("{root}{table}/"),
                 None => root.clone(),
@@ -460,7 +513,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             let room = FILES_PAGE.saturating_sub(combined.len());
             let (mut page, used) = hour_files(
                 &store,
-                (&table_root, dataset, table),
+                (&table_root, dataset, table, uncommitted.as_deref()),
                 (from, to),
                 (day, after.take()),
                 secret.as_bytes(),
@@ -477,7 +530,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             });
             let Some(next) = next_table.filter(|_| page["complete"] == true) else {
                 page["files"] = Value::Array(combined);
-                return Ok(page);
+                break page;
             };
             // Continue into the next table on the same page whenever we still have
             // room under FILES_PAGE and list budget remaining (or when nothing was collected yet).
@@ -501,8 +554,10 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                 },
             )?
             .into();
-            return Ok(page);
-        }
+            break page;
+        };
+        verify_rum_publication(&store, publication)?;
+        return Ok(page);
     }
     let prefix = root;
     // Operational file names carry minutes.
@@ -539,7 +594,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
         used += 1;
         let relist = days_to_relist(&page.objects, resumed);
         used += relist.len() as u32;
-        let visible = visible_keys(&store, &page.objects, &relist)?;
+        let visible = visible_keys(&store, &page.objects, &relist, None)?;
         let past = page
             .objects
             .iter()
@@ -612,7 +667,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
 /// browsers which hours they may keep, and under which generation.
 fn hour_files<R: Runtime>(
     store: &Store<'_, R>,
-    (root, dataset, table): (&str, &str, Option<&str>),
+    (root, dataset, table, uncommitted): (&str, &str, Option<&str>, Option<&str>),
     (from, to): (i64, i64),
     (mut day, mut after): (usize, Option<String>),
     secret: &[u8],
@@ -671,7 +726,7 @@ fn hour_files<R: Runtime>(
             _ => Vec::new(),
         };
         used += relist.len() as u32;
-        let visible = visible_keys(store, &block.objects, &relist)?;
+        let visible = visible_keys(store, &block.objects, &relist, uncommitted)?;
         // Where the hour being read began in `files`, if the page holds it from its start.
         let mut hour_mark = (!pos.ends_with('/'))
             .then(|| parse_hour(&pos))
@@ -1190,6 +1245,10 @@ fn summary_files<R: Runtime>(
     let scope = scope(service);
     let windows_root = (kind.windows)(&scope);
     let bundles_root = bundle::bundle_prefix(&scope, kind.dataset);
+    let publication = rum_publication(&store, kind.dataset)?;
+    let uncommitted = publication
+        .as_ref()
+        .and_then(super::RumPublication::uncommitted);
     let first_day = day_start(from - 3600);
     let last_day = day_start(to - 1);
     let day_count = usize::try_from((last_day - first_day) / 86_400 + 1).unwrap_or(0);
@@ -1256,7 +1315,10 @@ fn summary_files<R: Runtime>(
                 }
             }
         }
-        windows.retain(|o| summary_window_marked(marker, &o.key).is_some());
+        windows.retain(|o| {
+            summary_window_marked(marker, &o.key).is_some()
+                && !super::uncommitted_rum_output(&o.key, uncommitted.as_deref())
+        });
         // Blocks end at hour boundaries unless one hour fills a LIST page.
         let at_boundary = !windows_done && pos.ends_with('/') && Some(&pos) != token.as_ref();
         // An unfinished listing resolves only the hours before its last listed hour.
@@ -1326,6 +1388,7 @@ fn summary_files<R: Runtime>(
         )?)
     };
     lister.finish(false);
+    verify_rum_publication(&store, publication)?;
     Ok(json!({
         "files": files,
         "next_cursor": next_cursor,
@@ -1486,7 +1549,7 @@ pub fn ingested_files<R: Runtime>(
     let mut last_processed_key: Option<String> = None;
     let mut stopped_early = false;
     let relist = days_to_relist(&page.objects, after.is_some());
-    let visible = visible_keys(&store, &page.objects, &relist)?;
+    let visible = visible_keys(&store, &page.objects, &relist, None)?;
     for object in page.objects {
         let compact = telemetry::compact::parse_compact_name(&object.key).is_some();
         if parse_processed(&object.key).is_none() && !compact {
@@ -1681,7 +1744,7 @@ pub fn file<R: Runtime>(
     query: &str,
     range: Option<&str>,
 ) -> Result<crate::http::Upstream, Failure> {
-    let key = crate::http::query_value(query, "key").ok_or((400, "key is required"))?;
+    let key = file_key(service, query).ok_or((400, "key is required"))?;
     if !valid_processed_key(service, &key) {
         return Err((400, "key is outside this service's processed files"));
     }

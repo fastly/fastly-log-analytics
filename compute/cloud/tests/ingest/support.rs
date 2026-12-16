@@ -26,6 +26,11 @@ type Upload = (String, BTreeMap<u32, Vec<u8>>);
 
 pub(super) struct Fake {
     pub(super) kv: RefCell<BTreeMap<String, (u64, Value)>>,
+    pub(super) stale_local_kv: RefCell<BTreeMap<String, Record>>,
+    pub(super) stale_fresh_kv: RefCell<BTreeMap<String, Record>>,
+    pub(super) kv_coord:
+        RefCell<BTreeMap<String, fastly_log_analytics::admin::transport::KvCoordState>>,
+    pub(super) fail_fresh_rum: Cell<bool>,
     pub(super) cached_service: RefCell<Option<Record>>,
     pub(super) bucket: RefCell<BTreeMap<String, Vec<u8>>>,
     pub(super) calls: Cell<u32>,
@@ -39,6 +44,7 @@ pub(super) struct Fake {
     pub(super) fail_delete_keys: RefCell<BTreeSet<String>>,
     pub(super) fail_put_number: Cell<Option<u32>>,
     pub(super) max_list_keys: Cell<Option<usize>>,
+    pub(super) on_list: Cell<Option<fn(&Fake)>>,
     pub(super) fail_watermark: Cell<bool>,
     pub(super) conflict_watermark: Cell<bool>,
     /// Plan writes left whose next read answers with the record they replaced, as an
@@ -198,6 +204,10 @@ impl Fake {
     pub(super) fn new(now: i64) -> Self {
         Self {
             kv: Default::default(),
+            stale_local_kv: Default::default(),
+            stale_fresh_kv: Default::default(),
+            kv_coord: Default::default(),
+            fail_fresh_rum: Cell::new(false),
             cached_service: Default::default(),
             bucket: Default::default(),
             calls: Cell::new(0),
@@ -211,6 +221,7 @@ impl Fake {
             fail_delete_keys: Default::default(),
             fail_put_number: Cell::new(None),
             max_list_keys: Cell::new(None),
+            on_list: Cell::new(None),
             fail_watermark: Cell::new(false),
             conflict_watermark: Cell::new(false),
             stale_plan_reads: Cell::new(0),
@@ -488,6 +499,9 @@ impl Runtime for Fake {
         }
         self.charge()?;
         self.kv_reads.borrow_mut().push(key.into());
+        if let Some(record) = self.stale_local_kv.borrow().get(key) {
+            return Ok(Some(record.clone()));
+        }
         if key == "cron:state" && self.fail_cron_state.get() {
             return Err("injected_cron_state_failure".into());
         }
@@ -639,13 +653,38 @@ impl Runtime for Fake {
             token, "fos-secret",
             "fresh KV confirmation requires the configured API token"
         );
-        if key == ingest::WATERMARK_KEY {
+        let rum = key == ingest::plan_key("rum") || key == ingest::watermark_key("rum");
+        if key == ingest::WATERMARK_KEY || rum {
             self.charge()?;
             self.kv_reads.borrow_mut().push(key.into());
-            return Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
-                generation: g.to_string(),
-                value: v.clone(),
-            }));
+            if rum && self.fail_fresh_rum.get() {
+                return Err("admin_state_confirmation_rejected".into());
+            }
+            let api_record = self.stale_fresh_kv.borrow().get(key).cloned().or_else(|| {
+                self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                })
+            });
+            let Some(api_record) = api_record else {
+                return Ok(None);
+            };
+            if rum {
+                let local_record = self.stale_local_kv.borrow().get(key).cloned().or_else(|| {
+                    self.kv.borrow().get(key).map(|(g, v)| Record {
+                        generation: g.to_string(),
+                        value: v.clone(),
+                    })
+                });
+                let coord = self.kv_coord.borrow().get(key).cloned();
+                let confirmed = fastly_log_analytics::admin::transport::confirm_coordinated_record(
+                    api_record,
+                    local_record,
+                    coord.as_ref(),
+                )?;
+                return Ok(Some(confirmed));
+            }
+            return Ok(Some(api_record));
         }
         if key == ingest::compaction::STATE_KEY {
             self.charge()?;
@@ -1301,6 +1340,9 @@ impl Runtime for Fake {
 impl Fake {
     pub(super) fn list(&self, query: &str) -> String {
         LISTS.with(|n| n.set(n.get() + 1));
+        if let Some(hook) = self.on_list.take() {
+            hook(self);
+        }
         let q: BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect();

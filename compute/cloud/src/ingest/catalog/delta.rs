@@ -171,7 +171,7 @@ pub fn page<R: Runtime>(
                     && (event.generation > state.base
                         || (event.generation == state.base && !state.base_checked))
             })
-            .filter_map(|event| Some((event.manifest.clone()?, MANIFEST_LIMIT)))
+            .filter_map(|event| Some((event.manifest.clone()?, INGEST_MANIFEST_LIMIT)))
             .collect::<Vec<_>>();
         if state.summaries {
             for day in &state.days {
@@ -197,7 +197,7 @@ pub fn page<R: Runtime>(
             store,
             &mut prefetched,
             &key,
-            MANIFEST_LIMIT,
+            INGEST_MANIFEST_LIMIT,
             PREFETCH_LIMIT,
             || upcoming(&state),
         )?
@@ -253,8 +253,15 @@ pub fn page<R: Runtime>(
         && admitted(store)
     {
         let key = base_key.as_ref().ok_or("catalog_resync_required")?;
-        let body = fetch_batched(store, &mut prefetched, key, MANIFEST_LIMIT, 1, Vec::new)?
-            .ok_or("catalog_resync_required")?;
+        let body = fetch_batched(
+            store,
+            &mut prefetched,
+            key,
+            INGEST_MANIFEST_LIMIT,
+            1,
+            Vec::new,
+        )?
+        .ok_or("catalog_resync_required")?;
         let manifest: Manifest =
             serde_json::from_slice(&body).map_err(|_| "catalog_resync_required")?;
         if manifest.version != VERSION

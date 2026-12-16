@@ -145,8 +145,6 @@ sub vcl_recv {
     if ((req.method == "GET" || req.method == "HEAD") && (var.cdn_cookie != "" || req.http.Cookie:fla_session)) {
       if (req.url.path == "/api/file") {
         set var.browser_file_key = regsuball(subfield(req.url.qs, "key", "&"), "\+", "%20");
-      } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/pq/((?:[A-Za-z0-9._-]+/)*(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
-        set var.browser_file_key = re.group.1;
       } else if ((!req.http.x-fastly-key || req.http.x-fastly-key == "") && req.url.path ~ "^/fos/((?:[A-Za-z0-9._-]+/)*(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
         set var.browser_file_key = re.group.1;
       } else if (req.url.path ~ "^/((?:[A-Za-z0-9._-]+/)+(?:processed/(?:request|rum|ops|summary|summary_bundle)/.+\.parquet|processed/bloom/.+\.bf))$") {
@@ -202,6 +200,13 @@ sub vcl_recv {
             declare local var.file_key STRING;
             declare local var.rel_key STRING;
             set var.file_key = urldecode(var.browser_file_key);
+            # pq/ can be the configured scope itself, not the legacy URL alias.
+            if (
+              req.url.path ~ "^/fos/pq/" &&
+              substr(var.file_key, 0, std.strlen(var.cdn_scope + "processed/")) != var.cdn_scope + "processed/"
+            ) {
+              set var.file_key = substr(var.file_key, 3);
+            }
             if (
               std.strlen(var.file_key) > 1024 ||
               std.strlen(var.file_key) <= std.strlen(var.cdn_scope) ||
@@ -232,7 +237,7 @@ sub vcl_recv {
       }
     }
     if (!req.http.x-fla-api-file && req.url.path != "/api/file" && var.browser_file_key != "") {
-      set req.url = "/api/file?key=" + urlencode(urldecode(var.browser_file_key));
+      set req.url = "/api/file?key=" + urlencode(urldecode(var.browser_file_key)) + if(req.url.path ~ "^/fos/pq/", "&pq_alias=1", "");
     }
     if (req.url.path ~ "^/+fos(/|$)") {
       declare local var.cdn_key STRING;

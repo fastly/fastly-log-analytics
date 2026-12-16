@@ -375,14 +375,16 @@ pub fn get_object(
     (ak, sk): &(String, String),
     key: &str,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let response = context.fos(FosRequest::new(
-        "GET",
-        &service.fos_region,
-        &service.fos_bucket,
-        key,
-        ak,
-        sk,
-    ))?;
+    let mut request = FosRequest::new("GET", &service.fos_region, &service.fos_bucket, key, ak, sk);
+    if matches!(
+        key.rsplit('/').next(),
+        Some("cloud_dr_state.json" | "cloud_dr_state.request.json" | "cloud_dr_state.rum.json")
+    ) {
+        request.response_limit = super::transport::DR_STATE_LIMIT;
+    } else if key.contains("processed/_catalog/manifest") {
+        request.response_limit = crate::ingest::catalog::INGEST_MANIFEST_LIMIT;
+    }
+    let response = context.fos(request)?;
     if response.status == 404 {
         Ok(None)
     } else if (200..300).contains(&response.status) {

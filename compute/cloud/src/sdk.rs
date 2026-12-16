@@ -107,12 +107,7 @@ impl FastlyRuntime {
             .try_get(CONFIG_BUNDLE_KEY)
             .map_err(|_| String::from("config_lookup_failed"))?
         {
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-                let mut cache = self.config_cache.borrow_mut();
-                for (k, v) in map {
-                    cache.entry(k).or_insert(Some(v));
-                }
-            }
+            crate::setup::cache_config_bundle(&mut self.config_cache.borrow_mut(), &raw);
         }
         Ok(())
     }
@@ -1176,6 +1171,13 @@ impl Runtime for FastlyRuntime {
         };
         if status == 404 {
             if let Some(record) = fallback_local_kv() {
+                if coordinated
+                    && coord
+                        .as_ref()
+                        .is_some_and(|c| c.is_dead(&record.generation))
+                {
+                    return Err("admin_state_confirmation_stale".into());
+                }
                 if Self::is_cacheable_kv_key(key) {
                     self.kv_cache
                         .borrow_mut()
@@ -1204,14 +1206,13 @@ impl Runtime for FastlyRuntime {
         if coordinated {
             // Compare the KV REST API response against Compute's local KVStore lookup and pick
             // whichever carries the newer `_kv_written_ms` (or escapes a known dead generation).
-            // This prevents a stale REST API edge response from pinning `lease_generation` across
-            // ticks when Compute's KVStore already has the fresher generation.
+            // Reject confirmation if every available candidate is already known to be dead.
             let local_record = read_local_kv();
-            let record = crate::admin::transport::pick_fresher_record_for_coord(
+            let record = crate::admin::transport::confirm_coordinated_record(
                 api_record,
                 local_record,
                 coord.as_ref(),
-            );
+            )?;
             return Ok(Some(record));
         }
         if min_expected_ts.is_some_and(|expected| {

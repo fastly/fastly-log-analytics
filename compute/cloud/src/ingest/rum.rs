@@ -889,7 +889,7 @@ enum Parsed {
 
 use crate::logging::rum::COMPACT_RUM_KEYS;
 
-fn parse_line(bytes: &[u8], service_id: &str) -> Parsed {
+fn parse_line(bytes: &[u8], service_id: &str, assigned: impl FnOnce(i64) -> bool) -> Parsed {
     let line = match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(map)) => map,
         Ok(Value::Array(values))
@@ -924,6 +924,9 @@ fn parse_line(bytes: &[u8], service_id: &str) -> Parsed {
     let Some(ms) = ms else {
         return Parsed::Bad;
     };
+    if !assigned(ms) {
+        return Parsed::Skip;
+    }
     let metrics = line
         .get("rum_body")
         .and_then(Value::as_str)
@@ -1072,6 +1075,24 @@ pub fn convert_object(
     max_decompressed: u64,
     service_id: &str,
 ) -> Result<ObjectRows, ConvertError> {
+    convert_windowed(
+        gzip,
+        window_s,
+        object_time_s,
+        max_decompressed,
+        service_id,
+        ..,
+    )
+}
+
+pub(super) fn convert_windowed(
+    gzip: &[u8],
+    window_s: i64,
+    object_time_s: i64,
+    max_decompressed: u64,
+    service_id: &str,
+    assigned: impl std::ops::RangeBounds<i64>,
+) -> Result<ObjectRows, ConvertError> {
     let mut vitals: BTreeMap<i64, Vitals> = BTreeMap::new();
     let mut errors: BTreeMap<i64, Errors> = BTreeMap::new();
     let (mut rows, mut lines_read, mut bad_lines) = (0u64, 0u64, 0u64);
@@ -1081,9 +1102,14 @@ pub fn convert_object(
     let mut distinct_windows: usize = 0;
     let decompressed = convert::read_lines(gzip, max_decompressed, |line| {
         lines_read += 1;
-        let parsed = line
-            .good()
-            .map_or(Parsed::Bad, |bytes| parse_line(bytes, service_id));
+        let parsed = line.good().map_or(Parsed::Bad, |bytes| {
+            parse_line(bytes, service_id, |ms| {
+                assigned.contains(&convert::window_of(
+                    convert::route(Some(ms), object_time_s),
+                    window_s,
+                ))
+            })
+        });
         let (ms, ttfb, parsed_rows) = match parsed {
             Parsed::Rows(ms, ttfb, parsed_rows) => (ms, ttfb, parsed_rows),
             Parsed::Skip => return Ok(()),
@@ -1157,6 +1183,23 @@ pub fn convert_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rum_child_skips_unassigned_windows_before_output_budget() {
+        let base = 1_700_000_040;
+        let text = (0..10)
+            .map(|i| {
+                format!(
+                    "{{\"ts_ms\":{},\"service_id\":\"svc1\"}}\n",
+                    (base + i * 60) * 1000
+                )
+            })
+            .collect::<String>();
+        let data = zstd::stream::encode_all(text.as_bytes(), 1).unwrap();
+        let rows = convert_windowed(&data, 60, base, 1024, "svc1", base + 540..).unwrap();
+        assert_eq!(rows.rows, 1);
+        assert_eq!(rows.windows[&(base + 540)].num_rows(), 1);
+    }
 
     #[test]
     fn convert_object_rejects_too_many_windows_eagerly() {

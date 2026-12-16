@@ -141,6 +141,9 @@ fn specific(kind: LogKind) -> &'static [(&'static str, Kind)] {
             ("size", Int64),
             ("last_modified", Utf8),
             ("complete", Bool),
+            ("expected_objects", Int64),
+            ("expected_bytes", Int64),
+            ("completed_at", TimestampMs),
         ],
     }
 }

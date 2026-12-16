@@ -622,9 +622,12 @@ fn reset_cursor(prev: Option<&Value>, floor: &str, now: u64) -> Value {
         for field in [
             "raw_sources",
             "raw_scan",
+            "raw_scan_stop",
             "raw_scan_due",
             crate::ingest::RUM_STATS_FIELD,
             crate::ingest::RUM_RECENT_DONE_FIELD,
+            crate::ingest::RUM_RECENT_OVERFLOW_FIELD,
+            crate::ingest::RUM_RECENT_FLOOR_FIELD,
         ] {
             object.remove(field);
         }
@@ -981,7 +984,7 @@ fn adopt(job: &mut ResetJob, watermark: &Value, now: u64) {
 }
 
 /// The folders cleanup empties, each under `scope(service)`. `processed/ops/` is never listed.
-pub const CLEANUP_PREFIXES: [&str; 12] = [
+pub const CLEANUP_PREFIXES: [&str; 13] = [
     "raw/request/",
     "raw/rum/",
     "processed/request/",
@@ -994,6 +997,7 @@ pub const CLEANUP_PREFIXES: [&str; 12] = [
     "processed/_sources/",
     "processed/_inflight/",
     "processed/_compact_work/",
+    "processed/bloom/",
 ];
 /// [`CLEANUP_PREFIXES`] starts with the raw folders, whose keys are judged by their minute.
 const RAW_PREFIXES: usize = 2;

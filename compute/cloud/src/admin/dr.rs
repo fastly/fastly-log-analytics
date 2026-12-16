@@ -53,6 +53,69 @@ pub fn state_key(service: &Service) -> String {
     format!("{}meta/cloud_dr_state.json", crate::ingest::scope(service))
 }
 
+fn stream_key(service: &Service, stream: &str) -> String {
+    format!(
+        "{}meta/cloud_dr_state.{stream}.json",
+        crate::ingest::scope(service)
+    )
+}
+
+pub(super) fn read_snapshot(
+    context: &Context<'_, impl Runtime>,
+    service: &Service,
+    creds: &(String, String),
+) -> Result<Option<Value>, Error> {
+    let bytes = fos::get_object(context, service, creds, &state_key(service))?;
+    let Some(mut base) = bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return Ok(None);
+    };
+    // Minimal recovery needs the remaining calls for catalog discovery. Only a retained-raw
+    // install has per-stream records, and its service snapshot establishes ownership.
+    if base["service_id"] != service.service_id
+        || base["schema_version"] != SCHEMA_VERSION
+        || base["service"]["delete_after"] != false
+    {
+        return Ok(Some(base));
+    }
+    for (stream, floor, metadata) in [
+        ("request", "floor_key", "catalog_head"),
+        (crate::ingest::rum::STREAM, "rum_floor_key", "rum_stats"),
+    ] {
+        let Some(bytes) = fos::get_object(context, service, creds, &stream_key(service, stream))?
+        else {
+            continue;
+        };
+        let mut committed: Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::new(400, "invalid_dr_watermark"))?;
+        if committed["service_id"] != service.service_id
+            || committed["schema_version"] != SCHEMA_VERSION
+        {
+            continue;
+        }
+        let field = format!("{stream}_watermark");
+        // A reset advances the floor even when the new stream has no rows yet.
+        let progress = |state: &Value| {
+            (
+                state[metadata]["generation"].as_u64(),
+                state[metadata]["rows"].as_u64(),
+                state[metadata]["at"].as_u64(),
+            )
+        };
+        if committed[floor].as_str() < base[floor].as_str()
+            || (committed[floor] == base[floor]
+                && (progress(&committed) < progress(&base)
+                    || committed[&field]["key"].as_str() < base[&field]["key"].as_str()))
+        {
+            continue;
+        }
+        for name in [field.as_str(), floor, metadata] {
+            base[name] = committed[name].take();
+        }
+    }
+    Ok(Some(base))
+}
+
 pub fn scrub_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -113,6 +176,68 @@ pub fn build_dr_state(
     Ok(value)
 }
 
+fn committed_raw_fields(
+    watermark: &Value,
+    scope: &str,
+    stream: &str,
+) -> Result<serde_json::Map<String, Value>, Error> {
+    let invalid = || Error::new(400, "invalid_dr_watermark");
+    let prefix = format!("{scope}raw/{stream}/");
+    let valid =
+        |key: &str| key.starts_with(&prefix) && crate::ingest::retention::safe_key(key, scope);
+    let mut fields = serde_json::Map::new();
+    if !watermark.is_null() && !watermark.is_object() {
+        return Err(invalid());
+    }
+    for field in ["key", crate::ingest::RUM_RECENT_FLOOR_FIELD] {
+        if !watermark[field].is_null() {
+            let key = watermark[field].as_str().ok_or_else(invalid)?;
+            if !key.is_empty() {
+                if !valid(key) || (field != "key" && Some(key) > watermark["key"].as_str()) {
+                    return Err(invalid());
+                }
+                fields.insert(field.into(), key.into());
+            }
+        }
+    }
+    if !watermark["raw_sources"].is_null() {
+        let sources: BTreeMap<i64, String> =
+            Deserialize::deserialize(&watermark["raw_sources"]).map_err(|_| invalid())?;
+        let source_prefix = format!("{scope}processed/_sources/");
+        if !sources
+            .values()
+            .all(|key| safe_dr_object_key(key, &source_prefix))
+        {
+            return Err(invalid());
+        }
+        fields.insert("raw_sources".into(), watermark["raw_sources"].clone());
+    }
+    for field in [
+        crate::ingest::RUM_RECENT_DONE_FIELD,
+        crate::ingest::RUM_RECENT_OVERFLOW_FIELD,
+        "passes",
+        "swept",
+    ] {
+        if !watermark[field].is_null() {
+            let entries: Vec<(String, u64)> =
+                Deserialize::deserialize(&watermark[field]).map_err(|_| invalid())?;
+            if !entries.iter().all(|(key, _)| valid(key)) {
+                return Err(invalid());
+            }
+            fields.insert(field.into(), watermark[field].clone());
+        }
+    }
+    Ok(fields)
+}
+
+pub(super) fn restore_raw_watermark(
+    snapshot: &Value,
+    scope: &str,
+    stream: &str,
+) -> Result<serde_json::Map<String, Value>, Error> {
+    committed_raw_fields(&snapshot[format!("{stream}_watermark")], scope, stream)
+}
+
 /// Best-effort mirror of non-secret `svc:<sid>`, `views:<sid>`, and catalog head metadata to
 /// `{scope}meta/cloud_dr_state.json`. Never fails the caller and never overflows the backend
 /// call budget.
@@ -123,7 +248,34 @@ pub fn sync_best_effort(runtime: &impl Runtime, service: &Service) {
     let Some((ak, sk)) = crate::admin::fos_credentials(runtime, service) else {
         return;
     };
-    if runtime.admin_remaining_calls() < 4 {
+    sync_snapshot(runtime, service, &ak, &sk, None);
+}
+
+pub(crate) fn sync_committed(
+    store: &crate::ingest::storage::Store<'_, impl Runtime>,
+    stream: &str,
+    watermark: &Value,
+) {
+    sync_snapshot(
+        store.runtime,
+        store.service,
+        &store.access_key,
+        &store.secret_key,
+        Some((stream, watermark)),
+    );
+}
+
+fn sync_snapshot(
+    runtime: &impl Runtime,
+    service: &Service,
+    ak: &str,
+    sk: &str,
+    committed: Option<(&str, &Value)>,
+) {
+    if service.status != "active"
+        || service.data_reset.is_some()
+        || runtime.admin_remaining_calls() < if committed.is_some() { 2 } else { 4 }
+    {
         return;
     }
 
@@ -134,36 +286,39 @@ pub fn sync_best_effort(runtime: &impl Runtime, service: &Service) {
         .and_then(|rec| Deserialize::deserialize(&rec.value["views"]).ok())
         .unwrap_or_default();
 
-    let Ok(wm_rec) = runtime.admin_get(crate::ingest::WATERMARK_KEY) else {
+    // Stream commits never read or write the peer's eventually consistent KV state.
+    let read = |stream: &str| -> Result<Option<Value>, String> {
+        if let Some((current, value)) = committed {
+            return Ok((stream == current).then(|| value.clone()));
+        }
+        Ok(runtime
+            .admin_get(&crate::ingest::watermark_key(stream))?
+            .map(|rec| rec.value))
+    };
+    let Ok(wm_rec) = read("request") else {
         return;
     };
-    let (catalog_head, floor_key) = match wm_rec {
+    let (catalog_head, floor_key) = match &wm_rec {
         Some(wm) => {
-            let head = crate::ingest::catalog::head(&wm.value)
+            let head = crate::ingest::catalog::head(wm)
                 .ok()
                 .filter(|h| h.generation > 0 || h.manifest.is_some() || !h.days.is_empty());
-            let floor = wm.value[crate::ingest::FLOOR_FIELD]
-                .as_str()
-                .map(str::to_owned);
+            let floor = wm[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
             (head, floor)
         }
         None => (None, None),
     };
 
-    let Ok(rum_rec) = runtime.admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))
-    else {
+    let Ok(rum_rec) = read(crate::ingest::rum::STREAM) else {
         return;
     };
-    let (rum_stats, rum_floor_key) = match rum_rec {
+    let (rum_stats, rum_floor_key) = match &rum_rec {
         Some(rec) => {
             let stats = rec
-                .value
                 .get(crate::ingest::RUM_STATS_FIELD)
                 .filter(|v| !v.is_null())
                 .cloned();
-            let rfk = rec.value[crate::ingest::FLOOR_FIELD]
-                .as_str()
-                .map(str::to_owned);
+            let rfk = rec[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
             (stats, rfk)
         }
         None => (None, None),
@@ -186,10 +341,33 @@ pub fn sync_best_effort(runtime: &impl Runtime, service: &Service) {
     if let (Some(rfk), Some(obj)) = (rum_floor_key, state_value.as_object_mut()) {
         obj.insert("rum_floor_key".into(), json!(rfk));
     }
+    let scope = crate::ingest::scope(service);
+    for (stream, record) in [("request", wm_rec), (crate::ingest::rum::STREAM, rum_rec)] {
+        if let Some(wm) = record {
+            let Ok(fields) = committed_raw_fields(&wm, &scope, stream) else {
+                return;
+            };
+            if !fields.is_empty() {
+                state_value[format!("{stream}_watermark")] = Value::Object(fields);
+            }
+        }
+    }
     let Ok(body) = serde_json::to_vec(&state_value) else {
         return;
     };
-    let key = state_key(service);
+    if body.len() > transport::DR_STATE_LIMIT {
+        runtime.admin_event(json!({
+            "event": "admin.dr_state.too_large",
+            "level": "warn",
+            "service_id": service.service_id,
+            "bytes": body.len(),
+        }));
+        return;
+    }
+    let key = match committed {
+        Some((stream, _)) => stream_key(service, stream),
+        None => state_key(service),
+    };
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller("admin:dr_state");
     }
@@ -200,8 +378,8 @@ pub fn sync_best_effort(runtime: &impl Runtime, service: &Service) {
             &service.fos_region,
             &service.fos_bucket,
             &key,
-            &ak,
-            &sk,
+            ak,
+            sk,
         )
     });
     let failed = match result {
@@ -534,7 +712,58 @@ type ScannedHeadPair = (
     Option<crate::ingest::catalog::Manifest>,
     Option<ScannedReset>,
     bool,
+    Option<Value>,
 );
+
+fn has_request_receipts(wm: &serde_json::Map<String, Value>) -> bool {
+    wm.contains_key("key")
+        && wm
+            .get("raw_sources")
+            .and_then(Value::as_object)
+            .is_some_and(|sources| !sources.is_empty())
+}
+
+fn require_catalog_coverage(
+    service: &Service,
+    head: &crate::ingest::catalog::Head,
+    wm: &serde_json::Map<String, Value>,
+) -> Result<(), Error> {
+    let empty = head.days.is_empty()
+        && (head.generation == 0 || head.reset_generation == Some(head.generation));
+    if !service.delete_after && !empty && !has_request_receipts(wm) {
+        return Err(Error::new(409, "dr_catalog_coverage_missing"));
+    }
+    Ok(())
+}
+
+fn adopt_scanned_catalog(
+    service: &Service,
+    head: &mut Option<crate::ingest::catalog::Head>,
+    wm: &mut serde_json::Map<String, Value>,
+    scanned: crate::ingest::catalog::Head,
+    coverage: Option<Value>,
+    reset: bool,
+) -> Result<(), Error> {
+    if !service.delete_after {
+        if let Some(coverage) = coverage {
+            let raw = committed_raw_fields(&coverage, &crate::ingest::scope(service), "request")?;
+            if !has_request_receipts(&raw)
+                || (!reset && raw["key"].as_str() < wm.get("key").and_then(Value::as_str))
+            {
+                return Err(Error::new(400, "invalid_dr_watermark"));
+            }
+            *wm = raw;
+        } else if let Some(saved) = head.as_ref().filter(|_| !reset) {
+            // Falling back to the older head is safe only with its own receipts.
+            return require_catalog_coverage(service, saved, wm);
+        } else if !wm.is_empty() {
+            return Err(Error::new(409, "dr_catalog_coverage_missing"));
+        }
+    }
+    require_catalog_coverage(service, &scanned, wm)?;
+    *head = Some(scanned);
+    Ok(())
+}
 
 fn manifest_unix_ts(m: &crate::ingest::catalog::Manifest) -> Option<u64> {
     time::OffsetDateTime::parse(
@@ -877,6 +1106,7 @@ fn scan_catalog_head(
     });
 
     let mut best_manifest: Option<(String, crate::ingest::catalog::Manifest)> = None;
+    let mut best_coverage = None;
     let mut best_manifest_days: Option<(
         BTreeMap<i64, String>,
         BTreeMap<i64, crate::ingest::catalog::Statistics>,
@@ -1080,6 +1310,7 @@ fn scan_catalog_head(
                             && prev.batch != "reset")
                 });
                 if replaces_best {
+                    best_coverage = raw_val.get("request_watermark").cloned();
                     best_manifest_days = if manifest.batch == "reset" {
                         None
                     } else {
@@ -1383,6 +1614,7 @@ fn scan_catalog_head(
                                     || (m.generation == prev.generation && prev.batch != "reset")
                             }) {
                                 best_manifest_days = None;
+                                best_coverage = None;
                                 best_manifest = Some((m_key.to_owned(), m));
                             }
                         }
@@ -1600,6 +1832,7 @@ fn scan_catalog_head(
                 manifest_obj,
                 effective_reset,
                 has_authoritative_days,
+                best_coverage,
             )),
             expected_missing,
             false,
@@ -2032,12 +2265,10 @@ pub(super) fn recover(
             }
         };
 
-    let dr_key = state_key(&fallback_svc);
-    let dr_bytes = fos::get_object(context, &fallback_svc, &creds, &dr_key)?;
-    let raw_dr_json = dr_bytes
-        .as_deref()
-        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-    let raw_dr = dr_bytes.and_then(|bytes| serde_json::from_slice::<CloudDrState>(&bytes).ok());
+    let raw_dr_json = read_snapshot(context, &fallback_svc, &creds)?;
+    let raw_dr = raw_dr_json
+        .as_ref()
+        .and_then(|value| CloudDrState::deserialize(value).ok());
     let foreign_dr_state = raw_dr
         .as_ref()
         .is_some_and(|state| state.service_id != input.service_id);
@@ -2046,6 +2277,8 @@ pub(super) fn recover(
     });
 
     let dr_updated_at = parsed_dr.as_ref().map(|d| d.updated_at).unwrap_or(0);
+    let mut wm = serde_json::Map::new();
+    let mut rum_wm = serde_json::Map::new();
     let (
         service,
         views,
@@ -2091,6 +2324,10 @@ pub(super) fn recover(
         let mut views = dr_state.views;
         validate_dr_views(&mut views, &input.service_id)?;
         let scope = crate::ingest::scope(&service);
+        if let Some(snapshot) = &raw_dr_json {
+            wm = restore_raw_watermark(snapshot, &scope, "request")?;
+            rum_wm = restore_raw_watermark(snapshot, &scope, crate::ingest::rum::STREAM)?;
+        }
         if let Some(ref fk) = dr_state.floor_key {
             if !safe_dr_object_key(fk, &format!("{scope}raw/")) {
                 return Err(Error::new(400, "invalid_dr_floor_key"));
@@ -2168,9 +2405,10 @@ pub(super) fn recover(
     };
 
     let mut scan_budget_skipped_u0 = false;
-    let base_upserts = u32::from(!views.is_empty())
-        + u32::from(catalog_head.is_some() || floor_key.is_some())
-        + u32::from(rum_stats.is_some() || rum_floor_key.is_some());
+    let needs_request = catalog_head.is_some() || floor_key.is_some() || !wm.is_empty();
+    let needs_rum = rum_stats.is_some() || rum_floor_key.is_some() || !rum_wm.is_empty();
+    let base_upserts =
+        u32::from(!views.is_empty()) + u32::from(needs_request) + u32::from(needs_rum);
     {
         let plan_reserves = |u: u32| -> (u32, u32) {
             let rem = context
@@ -2230,7 +2468,7 @@ pub(super) fn recover(
             (scan_r + pending_secret_puts, base_r + pending_secret_puts)
         };
         let (scan_reserve, base_scan_reserve) = plan_reserves(base_upserts);
-        let extra_if_catalog = if catalog_head.is_none() && floor_key.is_none() {
+        let extra_if_catalog = if !needs_request {
             let (sr_cat, br_cat) = plan_reserves(base_upserts + 1);
             (
                 sr_cat.saturating_sub(scan_reserve),
@@ -2239,8 +2477,8 @@ pub(super) fn recover(
         } else {
             (0u32, 0u32)
         };
-        let extra_if_reset = if rum_stats.is_none() && rum_floor_key.is_none() {
-            let extra_u = u32::from(catalog_head.is_none() && floor_key.is_none()) + 1;
+        let extra_if_reset = if !needs_rum {
+            let extra_u = u32::from(!needs_request) + 1;
             let (sr_rst, br_rst) = plan_reserves(base_upserts + extra_u);
             (
                 sr_rst.saturating_sub(scan_reserve),
@@ -2250,29 +2488,22 @@ pub(super) fn recover(
             extra_if_catalog
         };
 
-        let must_verify_dr_state = source == "dr_state"
-            && (catalog_head.is_some()
-                || floor_key.is_some()
-                || rum_floor_key.is_some()
-                || rum_stats.is_some());
+        let must_verify_dr_state = source == "dr_state" && (needs_request || needs_rum);
         let commit_calls_est = pending_secret_puts + base_commit_writes;
-        let optional_manifest_reserve =
-            if !must_verify_dr_state && catalog_head.is_none() && floor_key.is_none() {
-                let u_cat = base_upserts + 1;
-                let u_rst =
-                    base_upserts + 1 + u32::from(rum_stats.is_none() && rum_floor_key.is_none());
-                if base_upserts > 0 {
-                    let need_rst =
-                        commit_calls_est + PER_UPSERT * u_rst + front_calls + cursor_hold;
-                    (need_rst, need_rst)
-                } else {
-                    let need_rst = commit_calls_est + PER_UPSERT * u_rst;
-                    let need_cat = commit_calls_est + PER_UPSERT * u_cat;
-                    (need_cat, need_rst)
-                }
+        let optional_manifest_reserve = if !must_verify_dr_state && !needs_request {
+            let u_cat = base_upserts + 1;
+            let u_rst = base_upserts + 1 + u32::from(!needs_rum);
+            if base_upserts > 0 {
+                let need_rst = commit_calls_est + PER_UPSERT * u_rst + front_calls + cursor_hold;
+                (need_rst, need_rst)
             } else {
-                (0u32, 0u32)
-            };
+                let need_rst = commit_calls_est + PER_UPSERT * u_rst;
+                let need_cat = commit_calls_est + PER_UPSERT * u_cat;
+                (need_cat, need_rst)
+            }
+        } else {
+            (0u32, 0u32)
+        };
 
         if let Some(ref dr_head) = catalog_head {
             let (scanned_opt, dr_manifest_missing, _) = scan_catalog_head(
@@ -2294,10 +2525,16 @@ pub(super) fn recover(
                     dr_head_gen: Some(dr_head.generation),
                 },
             )?;
-            if let Some((mut scanned, scanned_manifest, effective_reset, has_authoritative_days)) =
-                scanned_opt
+            if let Some((
+                mut scanned,
+                scanned_manifest,
+                effective_reset,
+                has_authoritative_days,
+                coverage,
+            )) = scanned_opt
             {
-                let reset_occurred = dr_manifest_missing
+                // A missing manifest says nothing about whether retained raw was reset.
+                let reset_occurred = (dr_manifest_missing && service.delete_after)
                     || effective_reset.as_ref().is_some_and(|r| {
                         r.generation > dr_head.generation
                             || (r.generation == dr_head.generation
@@ -2322,6 +2559,8 @@ pub(super) fn recover(
                     }
                 }
                 if reset_occurred {
+                    wm.clear();
+                    rum_wm.clear();
                     rum_stats = None;
                     let reset_ts =
                         effective_reset
@@ -2345,20 +2584,50 @@ pub(super) fn recover(
                     scanned.days = dr_head.days.clone();
                     scanned.statistics = dr_head.statistics.clone();
                 }
-                if dr_manifest_missing || reset_occurred || scanned.generation > dr_head.generation
+                if reset_occurred
+                    || scanned.generation > dr_head.generation
+                    || (dr_manifest_missing && scanned.generation == dr_head.generation)
                 {
-                    catalog_head = Some(scanned);
-                } else if let (Some(ref rst), Some(ref mut ch)) =
-                    (&effective_reset, &mut catalog_head)
-                {
-                    if ch.reset_generation.is_none_or(|rg| rst.generation > rg) {
-                        ch.reset_generation = Some(rst.generation);
-                        ch.reset_at = rst.reset_at;
-                    } else if ch.reset_generation == Some(rst.generation) && ch.reset_at.is_none() {
-                        ch.reset_at = rst.reset_at;
+                    adopt_scanned_catalog(
+                        &service,
+                        &mut catalog_head,
+                        &mut wm,
+                        scanned,
+                        coverage,
+                        reset_occurred,
+                    )?;
+                } else {
+                    if !service.delete_after
+                        && !has_request_receipts(&wm)
+                        && scanned.generation == dr_head.generation
+                        && scanned.manifest.is_some()
+                        && scanned.manifest == dr_head.manifest
+                    {
+                        if let Some(raw) = coverage {
+                            wm = committed_raw_fields(
+                                &raw,
+                                &crate::ingest::scope(&service),
+                                "request",
+                            )?;
+                        }
+                    }
+                    if let (Some(ref rst), Some(ref mut ch)) = (&effective_reset, &mut catalog_head)
+                    {
+                        if ch.reset_generation.is_none_or(|rg| rst.generation > rg) {
+                            ch.reset_generation = Some(rst.generation);
+                            ch.reset_at = rst.reset_at;
+                        } else if ch.reset_generation == Some(rst.generation)
+                            && ch.reset_at.is_none()
+                        {
+                            ch.reset_at = rst.reset_at;
+                        }
                     }
                 }
-            } else if dr_manifest_missing {
+            } else if dr_manifest_missing && service.delete_after {
+                // With retained raw, a missing manifest is not a reset. Keep the saved
+                // pair for the coverage check below rather than restarting at the origin.
+                wm.clear();
+                rum_wm.clear();
                 rum_stats = None;
                 catalog_head = None;
             }
@@ -2385,7 +2654,7 @@ pub(super) fn recover(
             if base_upserts == 0 && budget_skipped {
                 scan_budget_skipped_u0 = true;
             }
-            if let Some((scanned, scanned_manifest, effective_reset, _)) = scanned_opt {
+            if let Some((scanned, scanned_manifest, effective_reset, _, coverage)) = scanned_opt {
                 let reset_occurred = effective_reset.as_ref().is_some_and(|r| {
                     source != "dr_state"
                         || r.reset_at.is_none_or(|ts| {
@@ -2407,6 +2676,8 @@ pub(super) fn recover(
                     }
                 }
                 if reset_occurred {
+                    wm.clear();
+                    rum_wm.clear();
                     rum_stats = None;
                     let reset_ts =
                         effective_reset
@@ -2422,7 +2693,14 @@ pub(super) fn recover(
                         clamp_floors_to_ts(&service, ts, &mut floor_key, &mut rum_floor_key);
                     }
                 }
-                catalog_head = Some(scanned);
+                adopt_scanned_catalog(
+                    &service,
+                    &mut catalog_head,
+                    &mut wm,
+                    scanned,
+                    coverage,
+                    reset_occurred,
+                )?;
                 if source != "dr_state" {
                     source = "catalog_scan";
                 }
@@ -2450,8 +2728,7 @@ pub(super) fn recover(
         ));
     }
 
-    if rum_stats.is_some() || rum_floor_key.is_some() {
-        let mut rum_wm = serde_json::Map::new();
+    if rum_stats.is_some() || rum_floor_key.is_some() || !rum_wm.is_empty() {
         if let Some(ref stats) = rum_stats {
             rum_wm.insert(crate::ingest::RUM_STATS_FIELD.into(), stats.clone());
         }
@@ -2464,9 +2741,9 @@ pub(super) fn recover(
         ));
     }
 
-    if catalog_head.is_some() || floor_key.is_some() {
-        let mut wm = serde_json::Map::new();
+    if catalog_head.is_some() || floor_key.is_some() || !wm.is_empty() {
         if let Some(ref head) = catalog_head {
+            require_catalog_coverage(&service, head, &wm)?;
             wm.insert("catalog".into(), serialize(head)?);
         }
         if let Some(ref floor) = floor_key {
@@ -2953,6 +3230,66 @@ mod tests {
             feature_enabled_fields: Default::default(),
             ngwaf_workspace_id: None,
         }
+    }
+
+    #[test]
+    fn legacy_retained_catalog_without_receipts_is_not_a_recovery_pair() {
+        let mut service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        service.delete_after = false;
+        let head = Head {
+            version: crate::ingest::catalog::VERSION,
+            generation: 4,
+            manifest: Some("processed/_catalog/m4.json".into()),
+            recent: vec![Event {
+                cursor: "svc:4".into(),
+                generation: 4,
+                committed_at: None,
+                manifest: Some("processed/_catalog/m4.json".into()),
+            }],
+            days: BTreeMap::from([(0, "processed/_catalog/day-4.json".into())]),
+            ..Head::default()
+        };
+        let legacy = build_dr_state(&service, vec![], Some(head.clone()), None, None, 42).unwrap();
+        let mut wm = restore_raw_watermark(&legacy, "", "request").unwrap();
+        let mut saved = serde_json::from_value::<CloudDrState>(legacy)
+            .unwrap()
+            .catalog_head;
+        let err =
+            adopt_scanned_catalog(&service, &mut saved, &mut wm, head, None, false).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "dr_catalog_coverage_missing");
+    }
+
+    #[test]
+    fn newer_scan_cannot_mix_catalog_and_retained_raw_generations() {
+        let mut service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        service.delete_after = false;
+        let head_at = |generation| crate::ingest::catalog::Head {
+            generation,
+            ..Default::default()
+        };
+        let mut head = Some(head_at(4));
+        let old =
+            json!({"key":"raw/request/a.zst","raw_sources":{"0":"processed/_sources/4.json"}});
+        let fresh =
+            json!({"key":"raw/request/b.zst","raw_sources":{"0":"processed/_sources/5.json"}});
+        let mut wm = old.as_object().unwrap().clone();
+        adopt_scanned_catalog(&service, &mut head, &mut wm, head_at(5), None, false).unwrap();
+        assert_eq!(head.as_ref().unwrap().generation, 4);
+        assert_eq!(wm, *old.as_object().unwrap());
+        adopt_scanned_catalog(
+            &service,
+            &mut head,
+            &mut wm,
+            head_at(5),
+            Some(fresh.clone()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(head.unwrap().generation, 5);
+        assert_eq!(Value::Object(wm), fresh);
     }
 
     #[test]
