@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from backend.core.clickhouse.client import ClickHouseClient
 from backend.high_scale import security
 from backend.high_scale.ingest_controller import HighScaleService
@@ -171,7 +173,11 @@ def test_security_overview_groups_by_bucket_only_and_splits_top_ips_header() -> 
     assert dumped["top_ips_header"] == [{"ip": "203.0.113.10", "max_header": 8192}]
 
 
-def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filters() -> None:
+@pytest.mark.no_postgres
+def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda _service, _asns: {})
     client = _FakeRealClickHouseClient()
     req, start_s, end_s = _sec_req()
     result = security.security_aggregates(_service(client), req, start_s, end_s, sections={"bot_efficiency", "proxies"})
@@ -185,7 +191,8 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
 
     proxies_sql = next(sql for sql, _ in client.calls if "/* hs_security:proxies_combined */" in sql)
     assert "AND custom_fields['rtt_min'] != ''" in proxies_sql
-    assert "(SELECT count() FROM request_facts PREWHERE " in proxies_sql
+    assert proxies_sql.count("FROM request_facts") == 1
+    assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     quality_by_label = {row["label"]: row["value"] for row in result.model_dump()["traffic_quality"]}
     assert quality_by_label == {"Direct Connection": 85.0, "Active Tunnel / Proxy": 10.0, "WiFi / Mobile": 5.0}
 
@@ -303,7 +310,9 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
     assert "HAVING uniqCombined(client_ip) >= 4" in fp_sql
 
 
-def test_insights_metadata_queries_use_prewhere_and_ch248_safe_sql() -> None:
+@pytest.mark.no_postgres
+def test_insights_metadata_queries_use_prewhere_and_ch248_safe_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
     client = _FakeRealClickHouseClient()
     evaluator.insights_endpoint(
         _service(client),
@@ -313,9 +322,8 @@ def test_insights_metadata_queries_use_prewhere_and_ch248_safe_sql() -> None:
         force_refresh=True,
     )
     history_sql = next(sql for sql, _ in client.calls if "/* insight:history */" in sql)
-    fields_sql = next(sql for sql, _ in client.calls if "/* insight:fields */" in sql)
     assert "FROM request_facts PREWHERE " in history_sql
-    assert "FROM request_facts PREWHERE " in fields_sql
+    assert not any("/* insight:fields */" in sql for sql, _ in client.calls)
     for sql, _ in client.calls:
         assert ":Array(String)}" not in sql
         assert "} BY " not in sql

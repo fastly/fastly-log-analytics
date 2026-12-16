@@ -11,6 +11,7 @@ import {
 import {
   allCacheOutcomesKnown,
   CACHE_V2_COLUMN,
+  SHIELD_ROUTE_PROOF,
   SUMMARY_UNCUT_GROUPS,
   deserializeDecodedRollup,
   emptyAgg,
@@ -44,9 +45,11 @@ import {
   type InsightsRequest,
 } from "./insights";
 import type { NetworkRollupMeta } from "./network-rollup";
+import { certifiedShieldRoutes } from "./origin-rollup";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import {
   COMPLETE_SOURCE_COVERAGE,
+  INSIGHT_DIMENSION_COUNTERS,
   INSIGHTS_RESIDUAL,
   INSIGHTS_RESIDUAL_FIELDS,
   POSITIVE_STATUS_COVERAGE,
@@ -135,10 +138,7 @@ function hasRequiredSourceFields(
 export function insightsSchemaUnevaluatedDetectors(rollup: Rollup, fingerprint?: "ja3" | "ja4"): ReadonlySet<string> {
   const out = new Set<string>();
   const completeCoverage = rollup.present?.has(COMPLETE_SOURCE_COVERAGE) === true;
-  if (
-    !hasSummaryCoverage(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation, "baseline")
-    && (!completeCoverage || hasRequiredSourceFields(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation))
-  ) {
+  if (!insightShieldRoutes(rollup, "baseline")) {
     out.add("shield_path_degradation");
   }
   if (
@@ -169,6 +169,14 @@ export function insightsDeferredDetectors(
     let eligible = range === "baseline" && requirement.window_only
       ? true
       : !requirement.raw_only && hasSummaryCoverage(rollup, requirement, range, fingerprint);
+    const field = INSIGHT_DIMENSION_COUNTERS[id];
+    if (eligible && field) {
+      const total = rollup.fieldTotals?.get(field);
+      let counted = 0;
+      for (const n of rollup.fields.get(field)?.values() ?? []) counted += n;
+      eligible = total !== undefined && Number.isSafeInteger(total) && total >= 0
+        && (counted === total || (rollup.truncated.has(`all_fields/${field}`) && counted > 0 && counted < total));
+    }
     if (eligible && id === "connection_type_mix") {
       let total = 0;
       for (const agg of rollupGroup(rollup, "ins_asn", "c_type_mix")!.values()) {
@@ -211,14 +219,15 @@ function botnetGroupingRuledOut(
   return { ruledOut: false, approximate: false };
 }
 
-function shieldDegradationRuledOut(
-  wShield: Map<string, RollupAgg> | null,
-  window: Rollup,
-  shieldP50Ms: (agg: RollupAgg | undefined) => number | null,
-): boolean {
-  return wShield !== null
-    && !window.truncated.has("shield_routes/route")
-    && [...wShield.values()].every((wAgg) => wAgg.requests < 5 || (shieldP50Ms(wAgg) ?? 0) <= 0);
+function insightShieldRoutes(rollup: Rollup, range: "baseline" | "window") {
+  if (!hasSummaryCoverage(rollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation, range)) return null;
+  const routes = certifiedShieldRoutes(rollup);
+  if (!routes) return null;
+  for (const route of routes.values()) {
+    const hist = route.hists.overhead ?? (route.overheadHist ? Histogram.fromBytes(route.overheadHist) : null);
+    if (!hist || hist.count() !== route.requests) return null;
+  }
+  return routes;
 }
 
 /**
@@ -328,6 +337,8 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
   id: `${INSIGHTS_RESIDUAL.id}-p2-5`,
   keys: new Set([
     ...INSIGHTS_RESIDUAL.keys,
+    "series5/origin",
+    SHIELD_ROUTE_PROOF,
     `all_fields/${REF_STEM}`,
     `all_fields_ip/${REF_STEM}`,
     "ins_ip/stale_browser",
@@ -351,7 +362,7 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   groups: [
-    "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
+    "dims", "series5", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
     "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "crawler_ua",
   ],
   columns: [
@@ -363,8 +374,8 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     "ip_sketch", "auth_attempts", "ip_total_reqs", "auth_path_sketch", "not_found_path_sketch",
   ],
   only: {
-    count: ["all_fields", "ins_url", "ins_ip", "ins_asn"],
-    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
+    count: ["all_fields", "field_totals", "ins_url", "ins_ip", "ins_asn"],
+    requests: ["dims", "series5", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
     errors: ["dims", "ins_ip", "ins_url"],
     resp_bytes_sum: ["dims", "crawler_ua"],
     status_5xx: ["ins_url"],
@@ -392,6 +403,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   },
   fields: {
     dims: ["city", "proto", "oip"],
+    series5: ["origin"],
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
@@ -401,7 +413,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
 /** Narrower summary projection for /insights baseline (omits window-only oip and ip_win counters). */
 export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   groups: [
-    "dims", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
+    "dims", "series5", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
     "dim_totals", "ins_source", "urls", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "crawler_ua",
   ],
   columns: [
@@ -413,8 +425,8 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     "ip_sketch", "auth_path_sketch", "not_found_path_sketch",
   ],
   only: {
-    count: ["all_fields", "ins_url", "ins_ip", "ins_asn"],
-    requests: ["dims", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
+    count: ["all_fields", "field_totals", "ins_url", "ins_ip", "ins_asn"],
+    requests: ["dims", "series5", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
     errors: ["dims", "ins_ip"],
     resp_bytes_sum: ["dims", "crawler_ua"],
     status_5xx: ["ins_url"],
@@ -440,6 +452,7 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   },
   fields: {
     dims: ["city", "proto"],
+    series5: ["origin"],
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
@@ -955,6 +968,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       dims,
       series: new Map(overall ? [["overall", new Map([["", bare(overall)]])]] : []),
       seriesStepMs: rollup.seriesStepMs,
+      fieldTotals: rollup.fieldTotals,
       fields: new Map(
         [...rollup.fields].filter(([k]) =>
           (SUMMARY_ALL_FIELDS as readonly string[]).includes(k),
@@ -1128,11 +1142,11 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
   const urls = rollupGroup(rollup, "urls", "url");
   const insUrlTruncated = rollup.truncated.has("ins_url/url");
   const url = (rows.url ?? []).map((row) => {
-    if (!insUrl || !urls) return row;
+    if ((!insUrl || !urls) && !insUrlPcr) return row;
     const key = row.url == null ? null : String(row.url);
-    const ins = key == null ? undefined : insUrl.get(key);
+    const ins = key == null ? undefined : insUrl?.get(key);
     const pcr = key == null ? undefined : insUrlPcr?.get(key);
-    const u = key == null ? undefined : urls.get(key);
+    const u = key == null ? undefined : urls?.get(key);
     return {
       ...row,
       b_total: ins?.requests ?? 0,
@@ -1260,7 +1274,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     if (Number.isFinite(numStatus)) ost.push({ status: numStatus, w_cnt: 0, b_cnt: cnt });
   }
 
-  const shieldGroup = rollupGroup(rollup, "shield_routes", "route");
+  const shieldGroup = insightShieldRoutes(rollup, "baseline");
   const shieldP50Ms = (agg: RollupAgg | undefined) => {
     const hist = agg ? (agg.hists.overhead ?? (agg.overheadHist ? Histogram.fromBytes(agg.overheadHist) : null)) : null;
     const q50 = hist && hist.count() > 0 ? hist.quantile(0.5) : null;
@@ -2050,14 +2064,14 @@ export async function insightsFromRollup(
     wInsUrl && bInsUrl && !wRollup.truncated.has("ins_url/url") && !bRollup.truncated.has("ins_url/url"),
   );
   const url: Row[] = [];
-  if (wInsUrl && wUrls) {
-    for (const key of new Set([...wInsUrl.keys(), ...wUrls.keys(), ...(hasUrlPcr ? wInsUrlPcr!.keys() : [])])) {
-      const wIns = wInsUrl.get(key);
+  if ((wInsUrl && wUrls) || hasUrlPcr) {
+    for (const key of new Set([...(wInsUrl?.keys() ?? []), ...(wUrls?.keys() ?? []), ...(hasUrlPcr ? wInsUrlPcr!.keys() : [])])) {
+      const wIns = wInsUrl?.get(key);
       const bIns = bInsUrl?.get(key);
       const wPcr = hasUrlPcr ? wInsUrlPcr!.get(key) : undefined;
       const bPcr = hasUrlPcr ? bInsUrlPcr!.get(key) : undefined;
       const wPcrReqs = wPcr?.requests ?? 0;
-      const wU = wUrls.get(key);
+      const wU = wUrls?.get(key);
       const bU = bUrls?.get(key);
       const isProbe = NEW_PROBE_RE.test(key);
       const wTotal = wIns?.requests ?? 0;
@@ -2424,11 +2438,8 @@ export async function insightsFromRollup(
   }
 
   const edgeOnly = body.edge_only === true;
-  const shieldRequirement = GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation;
-  const wShield = edgeOnly || !hasSummaryCoverage(wRollup, shieldRequirement, "window")
-    ? null : rollupGroup(wRollup, "shield_routes", "route");
-  const bShield = edgeOnly || !hasSummaryCoverage(bRollup, shieldRequirement, "baseline")
-    ? null : rollupGroup(bRollup, "shield_routes", "route");
+  const wShield = edgeOnly ? null : insightShieldRoutes(wRollup, "window");
+  const bShield = edgeOnly ? null : insightShieldRoutes(bRollup, "baseline");
   const shieldP50Ms = (agg: RollupAgg | undefined) => {
     const h = agg?.hists.overhead;
     const q50 = h && h.count() > 0 ? h.quantile(0.5) : null;
@@ -2456,20 +2467,15 @@ export async function insightsFromRollup(
   const rawRuledOut = rawDetectorsRuledOut(wRollup, bRollup, fpCol);
   const botnetCheck = canBotnet ? { ruledOut: false, approximate: true } : botnetGroupingRuledOut(wRollup, fpCol);
   const hasShieldRoutes = Boolean(wShield && bShield);
-  const shieldRuledOut = edgeOnly || (hasShieldRoutes ? false : shieldDegradationRuledOut(wShield, wRollup, shieldP50Ms));
   const completeSource = wRollup.present?.has(COMPLETE_SOURCE_COVERAGE) === true
     && bRollup.present?.has(COMPLETE_SOURCE_COVERAGE) === true;
   const botnetSourcePresent = !completeSource || (
     hasRequiredSourceFields(wRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, fpCol)
     && hasRequiredSourceFields(bRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.botnet_grouping, fpCol)
   );
-  const shieldSourcePresent = !completeSource || (
-    hasRequiredSourceFields(wRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation)
-    && hasRequiredSourceFields(bRollup, GENERATED_INSIGHT_SUMMARY_CONTRACT.shield_path_degradation)
-  );
   const notEvaluated = new Set<string>([
     ...(!canBotnet && !botnetCheck.ruledOut && botnetSourcePresent ? ["botnet_grouping"] : []),
-    ...(!hasShieldRoutes && !shieldRuledOut && shieldSourcePresent ? ["shield_path_degradation"] : []),
+    ...(!hasShieldRoutes && !edgeOnly ? ["shield_path_degradation"] : []),
   ]);
   const windowDeferred = insightsDeferredDetectors(wRollup, "window", fpCol);
   const baselineDeferred = insightsDeferredDetectors(bRollup, "baseline", fpCol);

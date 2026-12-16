@@ -22,7 +22,7 @@ from backend.high_scale.insights.sql_queries import (
     baseline_sample_stride,
 )
 from backend.models.analytics import InsightsRequest
-from tests.high_scale._ch_test_helpers import ALL_FIELDS, make_ch_test_service
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, complete_insight_history, make_ch_test_service
 
 pytestmark = pytest.mark.no_postgres
 
@@ -167,9 +167,7 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
+            return [complete_insight_history()]
         if "/* insight:batch_ip_outlier_candidates */" in q:
             return [{"k": "203.0.113.1"}]
         return []

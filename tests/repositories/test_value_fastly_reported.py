@@ -5,6 +5,8 @@ import pytest
 from backend.repositories import value as value_repo
 from backend.repositories.value import fastly_reported_from_stats, fetch_fastly_reported
 
+pytestmark = pytest.mark.no_postgres
+
 H10 = int(datetime(2026, 7, 23, 10, tzinfo=UTC).timestamp())
 H11 = H10 + 3600
 H12 = H11 + 3600
@@ -72,6 +74,7 @@ def stats_env(monkeypatch):
     cfg = {"service_id": "logsvc", "fastly_api_key": "tok", "provisioning": {"sample_rate": 50, "edge_only": False}}
     monkeypatch.setattr("backend.core.fastly.client.fastly_platform_metrics", fake_platform_metrics)
     monkeypatch.setattr("backend.config.load_config", lambda sid: cfg)
+    monkeypatch.setattr("backend.core.metadata.list_audit", lambda *a, **kw: [])
     monkeypatch.setattr("backend.config.get_fastly_api_key", lambda sid=None: cfg.get("fastly_api_key", ""))
     monkeypatch.setattr("backend.config.get_fastly_logging_service_id", lambda sid=None: cfg.get("service_id", ""))
     value_repo._FASTLY_REPORTED_CACHE.clear()
@@ -94,6 +97,35 @@ def test_fetch_asks_for_whole_closed_hours_once_and_caches(stats_env) -> None:
     assert kw["token"] == "tok" and kw["timeout"] <= 10 and kw["max_retries"] <= 1
     assert fetch_fastly_reported(*args, now=now) == out
     assert len(calls) == 1
+
+
+def test_fetch_clips_comparison_and_cached_stats_to_deployed_policy(stats_env, monkeypatch) -> None:
+    calls, _, _ = stats_env
+    args = ("svc", "2026-07-23T10:00:00Z", "2026-07-23T12:00:00Z")
+    now = datetime(2026, 7, 23, 13, tzinfo=UTC)
+    assert fetch_fastly_reported(*args, now=now)["requests"] == 2000
+    event = {
+        "event_type": "logging_settings_update",
+        "timestamp": "2026-07-23T10:01:00Z",
+        "details": {"edge_only": {"from": True, "to": False}},
+    }
+    monkeypatch.setattr("backend.core.metadata.list_audit", lambda *a, **kw: [event])
+    out = fetch_fastly_reported(*args, now=now)
+    assert out is not None and out["window_start"] == "2026-07-23T11:00:00Z"
+    assert (out["requests"], out["bandwidth_bytes"], out["sample_rate"]) == (1000, 100_000, 50)
+    assert calls[-1]["from_epoch"] == H11
+    event["timestamp"] = "2026-07-23T12:01:00Z"
+    assert fetch_fastly_reported(*args, now=now) is None
+    assert len(calls) == 2
+
+
+def test_fetch_omits_partial_service_creation_hour(stats_env) -> None:
+    _, _, cfg = stats_env
+    cfg["created_at"] = "2026-07-23T10:01:00Z"
+    out = fetch_fastly_reported(
+        "svc", "2026-07-23T10:00:00Z", "2026-07-23T12:00:00Z", now=datetime(2026, 7, 23, 13, tzinfo=UTC)
+    )
+    assert out is not None and out["window_start"] == "2026-07-23T11:00:00Z"
 
 
 def test_fetch_clips_to_log_coverage(stats_env) -> None:

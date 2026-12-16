@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from contextlib import contextmanager
@@ -8,6 +9,58 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("by, terraform", [("hour", False), ("day", False), ("hour", True)])
+def test_log_accounting_compares_only_whole_buckets_under_current_policy(monkeypatch, by, terraform):
+    from backend import config
+    from backend.core import metadata
+    from backend.services import log_accounting as accounting
+
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    if by == "day":
+        now = now.replace(hour=0)
+    step = timedelta(hours=1 if by == "hour" else 24)
+    change = now - 2 * step + timedelta(minutes=5)
+    labels = [(now - i * step).strftime("%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d") for i in (3, 2, 1)]
+    cfg = {"provisioning": {"sample_rate": 50}}
+    details = {"sample_rate": {"from": 10, "to": 50}}
+    if terraform:
+        cfg["storage_mode"] = "terraform"
+        details = {"sample_rate": 50, "edge_only": False, "terraform_managed": True}
+    monkeypatch.setattr(config, "load_config", lambda _: cfg)
+    monkeypatch.setattr(config, "get_fastly_api_key", lambda _: "test")
+    monkeypatch.setattr(
+        metadata,
+        "list_audit",
+        lambda *args, **kwargs: [
+            {
+                "event_type": "logging_settings_update",
+                "timestamp": str(now),
+                "details": '{"period":{"from":60,"to":120}}',
+            },
+            {
+                "event_type": "logging_settings_update",
+                "timestamp": str(change),
+                "details": json.dumps(details),
+            },
+        ],
+    )
+    monkeypatch.setattr(accounting, "_fetch_fastly_request_counts", lambda *a, **kw: dict.fromkeys(labels, 1000))
+    monkeypatch.setattr(accounting, "_clickhouse_row_counts_per_bucket", lambda *a: dict(zip(labels, [100, 250, 500])))
+    monkeypatch.setattr(accounting, "get_high_scale_service_registry", lambda: SimpleNamespace(resolve=lambda _: None))
+    monkeypatch.setattr(metadata, "get_log_accounting_counts", lambda *a: {})
+    monkeypatch.setattr(metadata, "get_latest_ingest_ts", lambda *a: None)
+    result = accounting.compute_log_accounting(
+        {"name": f"history-{by}-{terraform}", "logging_service_id": "svc"}, hours=96, by=by
+    )
+    assert result["sustained_loss"] is None
+    if terraform:
+        assert result["buckets"] == []
+    else:
+        assert result["from_ts"] == (now - step).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert result["totals"].fastly_requests == result["totals"].our_rows == 500
 
 
 def test_log_accounting_caches_are_swr_and_registered():

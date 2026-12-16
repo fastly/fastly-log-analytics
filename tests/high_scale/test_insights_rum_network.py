@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from backend.high_scale import rum as hs_rum
-from backend.high_scale.capture import ALL_CAPTURED
+from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.batches import (
@@ -61,10 +61,9 @@ def test_raw_standalone_detections_are_not_fused_into_group_raw_standalone(monke
                     "window_total": 1000,
                     "hours": [],
                     "captured": ALL_CAPTURED,
+                    "insight_mask": insight_capture_mask(fields),
                 }
             ]
-        if "/* insight:fields */" in sql:
-            return [{"fields": fields}]
         return []
 
     client = _RecordingCHClient(_handler)

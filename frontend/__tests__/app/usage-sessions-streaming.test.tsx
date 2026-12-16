@@ -1325,6 +1325,7 @@ describe('HighScaleRequestFactsPage (/high-scale/request-facts)', () => {
   beforeEach(() => {
     resetDefaultStores()
     useMockHighScaleBootstrap = true
+    useMockActiveLogFields = true
     useFactsMock.mockReset()
     vi.spyOn(highScaleRequestFactsHooks, 'useHighScaleRequestFacts').mockImplementation(useFactsMock)
   })
@@ -1346,6 +1347,25 @@ describe('HighScaleRequestFactsPage (/high-scale/request-facts)', () => {
     expect(screen.getByText('Loading request facts…')).toBeInTheDocument()
     expect(screen.getByText('Querying distributed cluster shards...')).toBeInTheDocument()
     expect(screen.getByTestId('high-scale-loading-card').className).toContain('contain-intrinsic-size')
+  })
+
+  it('drops stale request facts filters when capture changes but keeps batch IDs', () => {
+    useSecurityActiveFields = true
+    securityActiveFields.clear()
+    securityActiveFields.add('pop')
+    useFactsMock.mockReturnValue(mockFactsState({
+      data: { rows: [], metadata: baseMetadata, next_cursor: null, _is_cached: false },
+    }))
+    const view = render(<HighScaleRequestFactsPage />)
+    fireEvent.change(screen.getByTestId('filter-pop'), { target: { value: 'IAD' } })
+    fireEvent.change(screen.getByTestId('filter-batch-id'), { target: { value: 'batch-9' } })
+    expect(useFactsMock).toHaveBeenLastCalledWith(expect.objectContaining({ pop: 'IAD' }))
+    securityActiveFields.clear()
+    view.rerender(<HighScaleRequestFactsPage />)
+    for (const field of ['domain', 'country', 'pop']) {
+      expect(screen.queryByTestId(`filter-${field}`)).toBeNull()
+    }
+    expect(useFactsMock).toHaveBeenLastCalledWith(expect.objectContaining({ pop: null, batchId: 'batch-9' }))
   })
 
   it('renders ClickHouse Distributed Cluster badge and supports filter controls', () => {
@@ -1509,7 +1529,7 @@ describe('useTickHistory', () => {
     const { result } = renderHook(() => useTickHistory([makeTick(10), makeTick(20), makeTick(30)]))
     const rps = result.current.series((d) => d.requests_per_second)
     expect(rps).toHaveLength(60)
-    expect(rps.slice(0, 57).every((v) => v === 0)).toBe(true)
+    expect(rps.slice(0, 57).every((v) => v === null)).toBe(true)
     expect(rps.slice(57)).toEqual([10, 20, 30])
   })
 
@@ -1517,7 +1537,7 @@ describe('useTickHistory', () => {
     const { result } = renderHook(() => useTickHistory(Array.from({ length: 45 }, (_, i) => makeTick(i))))
     expect(result.current.history).toHaveLength(60)
     const rps = result.current.series((d) => d.requests_per_second)
-    expect(rps.slice(0, 15).every((v) => v === 0)).toBe(true)
+    expect(rps.slice(0, 15).every((v) => v === null)).toBe(true)
     expect(rps.slice(15)).toEqual(Array.from({ length: 45 }, (_, i) => i))
   })
 })

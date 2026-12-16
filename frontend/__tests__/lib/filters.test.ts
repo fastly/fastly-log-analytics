@@ -5,6 +5,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { applyShare, applySyncStatus, applySystemMetrics, makeCronRunsApplier } from '@/hooks/useSSE'
 import { buildFiltersPayload } from '@/types/api'
+import { compileFilters } from '@/lib/cloud-engine/dashboard/filters'
+import { filtersPayloadToPredicates } from '@/lib/cloud-engine/query-params'
 import { applyUrlFiltersJsonToStore } from '@/lib/urlFilter'
 import { applySavedViewToStore } from '@/components/FilterBar/SavedViewControls'
 import {
@@ -472,6 +474,15 @@ describe('makeCronRunsApplier', () => {
   })
 })
 
+it('matches raw BIGINT cells without rounding through Number or coercing text cells', () => {
+  const values = [BigInt('9007199254740992'), BigInt('9007199254740993'), '9007199254740993']
+  const exact = compileFilters([{ field: 'probe', value: '9007199254740993.0', mode: 'include' }])
+  expect(values.filter(value => exact?.accepts(() => value))).toEqual([BigInt('9007199254740993')])
+  const range = compileFilters([{ field: 'probe', value: '-90071992547409925e-1', mode: '<' }])
+  const negatives = [BigInt('-9007199254740992'), BigInt('-9007199254740993')]
+  expect(negatives.filter(value => range?.accepts(() => value))).toEqual([BigInt('-9007199254740993')])
+})
+
 describe('filterStore actions (setRange, resetRange, addFilter, removeFilter, toggleFilterMode, toggleEdgeOnly, toggleCompareMode, clearFilters, resetAll)', () => {
   it('sets range and re-enables auto-range on resetRange', () => {
     useFilterStore.getState().setRange('2026-06-01T00:00:00Z', '2026-06-02T00:00:00Z')
@@ -495,6 +506,24 @@ describe('filterStore actions (setRange, resetRange, addFilter, removeFilter, to
     expect(useFilterStore.getState().filters).toHaveLength(2)
     removeFilter(useFilterStore.getState().filters[0].id)
     expect(useFilterStore.getState().filters).toHaveLength(1)
+  })
+
+  it.each(['include', 'exclude'])('preserves opposite pills through a URL and saved view with %s first', first => {
+    const include = { mode: 'include', values: ['alpha', 'beta'] }
+    const exclude = { mode: 'exclude', values: ['alpha'] }
+    const payload = { response_1: first === 'include' ? [include, exclude] : [exclude, include] }
+    const verify = () => {
+      const filters = buildFiltersPayload(useFilterStore.getState().filters)
+      const predicate = compileFilters(filtersPayloadToPredicates(filters))
+      expect(['alpha', 'beta', 'other'].filter(value => predicate?.accepts(() => value))).toEqual(['beta'])
+      expect(filters).toEqual(payload)
+    }
+    expect(applyUrlFiltersJsonToStore(JSON.stringify(payload))).toBe(true)
+    verify()
+    const filters_json = JSON.stringify({ filters: useFilterStore.getState().filters })
+    useFilterStore.getState().clearFilters()
+    expect(applySavedViewToStore({ filters_json } as Parameters<typeof applySavedViewToStore>[0])).toBe(true)
+    verify()
   })
 
   it('addFilter accepts numeric-suffixed custom columns like response_1 and roundtrips URL & saved views without aliasing response', () => {

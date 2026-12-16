@@ -19,15 +19,17 @@ import {
   emptyPopHealth,
   hasTcpRttField,
   isUnknownCity,
+  medianRtt,
   missingTcpFieldsFromActiveIds,
   networkBundle,
-  normalizeProtocolBucket,
   normalizeProtocolDistribution,
   parseEpochMs,
   parseMetroCode,
   pickWorstSignificant,
-  PROTOCOL_BUCKETS,
+  popRtt,
+  qualityProtocols,
   roundTo,
+  rttMs,
   TCP_FIELDS,
   type MetroRow,
   type NetworkQualityParts,
@@ -70,7 +72,8 @@ const TRUNCATION_BOUNDS: Record<string, string[]> = {
   "dims/asn": ["by_asn", "leaderboard"],
   "dims/country": ["by_country"],
   "series5/asn": ["heatmap"],
-  "series5/city": ["cities", "map_buckets", "metro_leaderboard"],
+  "series5/city": ["cities", "map_buckets"],
+  "series5/metro_city": ["metro_leaderboard"],
   "quality/asn": ["by_asn"],
   "quality/region": ["by_region"],
 };
@@ -126,24 +129,23 @@ function stats(agg: RollupAgg): Stats {
 
 /** The raw path's per-group fields (see `queryNetworkHealth`), from one aggregate. */
 function scored(s: Stats) {
-  const rttMedUs = s.medRttUs ?? 0;
+  const rttMedUs = s.medRttUs;
   const ploss = s.avgPloss ?? 0;
   return {
     reqs: s.reqs,
-    rtt_med_us: roundTo(rttMedUs, 1),
-    rtt_med_ms: roundTo(rttMedUs / 1000, 2),
+    ...medianRtt(rttMedUs),
     p95_rtt_us: s.p95RttUs == null ? null : roundTo(s.p95RttUs, 1),
     p99_rtt_us: s.p99RttUs == null ? null : roundTo(s.p99RttUs, 1),
     avg_ploss: roundTo(ploss, 4),
     avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
     error_pct: roundTo(s.errorPct, 2),
-    health_score: s.medRttUs == null ? null : computeNetworkHealthScore(
+    health_score: rttMedUs == null ? null : computeNetworkHealthScore(
       rttMedUs, Math.max(1, s.p10RttUs ?? rttMedUs), ploss, s.errorPct,
     ),
   };
 }
 
-function ranked(values: Map<string, RollupAgg> | undefined, limit: number): [string, RollupAgg][] {
+function ranked(values: Iterable<[string, RollupAgg]> | undefined, limit: number): [string, RollupAgg][] {
   return [...values ?? []]
     .sort((a, b) => b[1].requests - a[1].requests || a[0].localeCompare(b[0]))
     .slice(0, limit);
@@ -196,11 +198,10 @@ export function networkHealthFromRollup(
       const { avg_ploss_pct: _pct, ...row } = scored(stats(agg));
       return { asn: Number(asn), as_name: formatAsnDisplayLabel(asn, agg.label), ...row };
     });
-  // Only the map cells carry DMA codes. Filter before merging across capture changes.
+  // A map cell's label is the minimum observed DMA, not proof every request had one.
   const metroCities = new Map<string, RollupAgg>();
-  for (const [key, buckets] of rollup.series.get("city") ?? []) {
-    const coded = [...buckets.values()].filter((cell) => parseMetroCode(cell.label) != null);
-    if (coded.length) metroCities.set(key, sumAggs(coded));
+  for (const [key, buckets] of rollup.series.get("metro_city") ?? []) {
+    metroCities.set(key, sumAggs(buckets.values()));
   }
   const metros = ranked(metroCities, 400).map(([key, agg]): MetroRow => {
     const [country, city] = JSON.parse(key) as [string, string];
@@ -236,9 +237,9 @@ export function networkHealthFromRollup(
     }),
   })).sort((a, b) => b.total_reqs - a.total_reqs).slice(0, topN);
 
-  const medRttUs = total.medRttUs ?? 0;
+  const medRttUs = total.medRttUs;
   const avgPloss = total.avgPloss ?? 0;
-  const healthScore = total.medRttUs == null ? null : computeNetworkHealthScore(
+  const healthScore = medRttUs == null ? null : computeNetworkHealthScore(
     medRttUs, Math.max(1, total.p10RttUs ?? medRttUs), avgPloss, total.errorPct,
   );
   const heatmapByAsn = new Map(heatmap.map((entry) => [entry.asn, entry.buckets]));
@@ -277,8 +278,8 @@ export function networkHealthFromRollup(
       worst_asn: worstAsn ? { label: worstAsn.as_name, score: worstAsn.health_score } : null,
       worst_country: worstCountry ? { label: resolveCountryName(worstCountry.country), score: worstCountry.health_score } : null,
       avg_rtt_ms: total.avgRttUs == null ? null : roundTo(total.avgRttUs / 1000, 2),
-      median_rtt_ms: roundTo(medRttUs / 1000, 2),
-      p95_rtt_ms: roundTo((total.p95RttUs ?? 0) / 1000, 2),
+      median_rtt_ms: rttMs(medRttUs),
+      p95_rtt_ms: rttMs(total.p95RttUs),
       avg_ploss_pct: roundTo(avgPloss <= 1 ? avgPloss * 100 : avgPloss, 2),
       health_score: healthScore,
     },
@@ -348,7 +349,12 @@ export function mapFromRollup(result: RollupResult, params: Pick<NetworkQueryPar
 
 function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
   const sections = params.sections ?? [];
-  if (sections.includes("metro_leaderboard") && !result.rollup.present?.has("series5/city")) return null;
+  if (sections.includes("metro_leaderboard") && !result.rollup.present?.has("series5/metro_city")) {
+    if (!result.rollup.present?.has("series5/city") || result.rollup.truncated.has("series5/city")) return null;
+    for (const buckets of result.rollup.series.get("city")?.values() ?? []) {
+      for (const cell of buckets.values()) if (parseMetroCode(cell.label) != null) return null;
+    }
+  }
   const wantsMap = sections.some((section) => MAP_SECTIONS.has(section));
   const wantsCore = sections.some((section) => HEALTH_SECTIONS.has(section) && section !== "buckets");
   const wantsShielding = sections.includes("shielding_analysis");
@@ -441,11 +447,13 @@ function qualityAnswer(
   const popsCut = rollup.truncated.has("dims/pop");
   if (total.requests === 0) return null;
 
-  const rttMs = (agg: RollupAgg) => roundTo((avg(agg.rttSum, agg.rttCount) ?? 0) / 1000, 2);
-  const by_country = ranked(rollup.dims.get("country"), 100).map(([country, agg]) => ({
-    value: country, label: resolveCountryName(country), rtt_ms: rttMs(agg), reqs: agg.requests,
+  const measured = (field: string) => ranked(
+    [...rollup.dims.get(field) ?? []].filter(([, agg]) => agg.rttCount > 0), 100,
+  );
+  const by_country = measured("country").map(([country, agg]) => ({
+    value: country, label: resolveCountryName(country), rtt_ms: roundTo(agg.rttSum / agg.rttCount / 1000, 2), reqs: agg.requests,
   }));
-  const by_asn = ranked(rollup.dims.get("asn"), 100)
+  const by_asn = measured("asn")
     .filter(([asn]) => Number(asn) > 0)
     .map(([asn, agg]) => {
     const client = asnClient?.get(asn);
@@ -453,7 +461,7 @@ function qualityAnswer(
       asn: Number(asn),
       as_name: formatAsnDisplayLabel(asn, agg.label),
       requests: agg.requests,
-      avg_rtt_ms: rttMs(agg),
+      avg_rtt_ms: roundTo(agg.rttSum / agg.rttCount / 1000, 2),
       avg_rttvar_ms: roundTo((avg(client?.rttvarSum ?? 0, client?.rttvarCount ?? 0) ?? 0) / 1000, 2),
       avg_ploss_pct: roundTo((avg(agg.plossSum, agg.plossCount) ?? 0) * 100, 2),
       avg_cwnd: roundTo(avg(agg.cwndSum, agg.cwndCount) ?? 0, 1),
@@ -461,24 +469,9 @@ function qualityAnswer(
     return { ...row, value: asn, label: row.as_name, rtt_ms: row.avg_rtt_ms, reqs: row.requests };
   });
 
-  const protoTotals = new Map<string, { requests: number; rttSum: number; rttCount: number }>(
-    PROTOCOL_BUCKETS.map((bucket) => [bucket, { requests: 0, rttSum: 0, rttCount: 0 }]),
-  );
-  for (const [proto, agg] of rollup.dims.get("proto") ?? []) {
-    const into = protoTotals.get(normalizeProtocolBucket(proto))!;
-    into.requests += agg.requests;
-    into.rttSum += agg.rttSum;
-    into.rttCount += agg.rttCount;
-  }
-  const protocol_distribution = PROTOCOL_BUCKETS.map((protocol) => {
-    const entry = protoTotals.get(protocol)!;
-    return {
-      protocol,
-      requests: entry.requests,
-      pct: roundTo((entry.requests * 100) / total.requests, 2),
-      avg_rtt_ms: entry.requests > 0 ? roundTo((avg(entry.rttSum, entry.rttCount) ?? 0) / 1000, 2) : 0,
-    };
-  });
+  const protocol_distribution = qualityProtocols([...rollup.dims.get("proto") ?? []].map(([proto, agg]) => ({
+    proto, requests: agg.requests, rttSum: agg.rttSum, rttCount: agg.rttCount,
+  })), total.requests);
 
   const popRow = (pop: string, agg: Pick<RollupAgg, "requests" | "rttSum" | "rttCount">) => {
     const us = avg(agg.rttSum, agg.rttCount);
@@ -530,7 +523,7 @@ function qualityAnswer(
         total_requests: total.requests,
         avg_throughput_mbps: roundTo(avg(tp?.throughputSum ?? 0, tp?.throughputCount ?? 0) ?? 0, 2),
         avg_cwnd: roundTo(avg(all.cwndSum, all.cwndCount) ?? 0, 1),
-        avg_rtt_ms: rttMs(total),
+        avg_rtt_ms: rttMs(avg(total.rttSum, total.rttCount)),
         avg_rttvar_ms: roundTo((avg(all.rttvarSum, all.rttvarCount) ?? 0) / 1000, 2),
         retrans_rate_pct: roundTo((all.retrans * 100) / total.requests, 2),
       },
@@ -636,10 +629,8 @@ export function popHealthFromRollup(result: RollupResult) {
   const pops = rows.map(([pop, agg]) => {
     const s = stats(agg);
     const p95TtfbUs = agg.hists.ttfb?.quantile(0.95) ?? null;
-    const p50Ms = (s.medRttUs ?? 0) / 1000;
-    const baselineMs = Math.max(0.1, (s.p10RttUs ?? 0) / 1000);
-    const isElevated = p50Ms > baselineMs * 1.5;
-    if (isElevated) elevatedCount++;
+    const latency = popRtt(s.medRttUs, s.p95RttUs, s.p10RttUs);
+    if (latency.is_elevated) elevatedCount++;
     const cache = { hit: agg.cacheHits, miss: agg.missRequests };
     const { numerator: cacheHits, denominator: cacheCacheable } = cacheRatioCounts(cache);
     return {
@@ -651,14 +642,10 @@ export function popHealthFromRollup(result: RollupResult) {
       cache_hit_rate: cacheRatio(cache, "hit_ratio", 100) ?? 0,
       cache_hits: cacheHits,
       cache_cacheable: cacheCacheable,
-      p50_rtt_us: s.medRttUs,
+      ...latency,
       p95_ttfb_ms: p95TtfbUs == null ? null : p95TtfbUs / 1000,
-      p50_ms: roundTo(p50Ms, 2),
-      p95_ms: roundTo((s.p95RttUs ?? 0) / 1000, 2),
-      baseline_p50_ms: roundTo(baselineMs, 2),
       avg_ploss_pct: roundTo((s.avgPloss ?? 0) * 100, 2),
       error_pct: roundTo(s.errorPct, 2),
-      is_elevated: isElevated,
     };
   });
   return {
@@ -806,7 +793,7 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
   },
   fields: {
     dims: ["country", "asn", "metro", "city", "pop", "proto"],
-    series5: ["overall", "asn", "city", "origin"],
+    series5: ["overall", "asn", "city", "metro_city", "origin"],
     quality: ["overall", "region", "asn"],
     transport: ["overall", "proto", "connection"],
   },
@@ -847,7 +834,7 @@ export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
   fields: {
     series5: ["origin"],
     dims: ["country"],
-    shield_routes: ["route", "!complete_v1"],
+    shield_routes: ["route", "!complete_v2"],
   },
   wholeBelowBytes: 64 * 1024,
 });
@@ -880,32 +867,49 @@ async function standaloneShielding(
     new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
   );
   if (!manifest.raw.complete || !manifest.summaries.complete || prefetched?.summaryFirst) return null;
-  const plan = planRollupParts(manifest.raw.files, manifest.summaries.files, fromMs, toMs);
-  const parts = await Promise.all(plan.summaries.map(({ file }) =>
-    decodeCached(source, file, spec, signal, epoch).catch((error: unknown) => {
-      if (!(error instanceof MissingCloudFileError) || error.key !== file.key) throw error;
-      console.warn(`fla: summary ${file.key} is listed but missing; reading its shielding interval from raw`);
-      return null;
-    }),
-  ));
-  signal?.throwIfAborted();
-  if (epoch !== rollupCacheEpoch()) throw abortError();
+  const read = async (plan: ReturnType<typeof planRollupParts>) => {
+    const parts = await Promise.all(plan.summaries.map(async ({ file }) => {
+      const part = await decodeCached(source, file, spec, signal, epoch).catch((error: unknown) => {
+        if (!(error instanceof MissingCloudFileError) || error.key !== file.key) throw error;
+        console.warn(`fla: summary ${file.key} is listed but missing; planning shielding without it`);
+        return null;
+      });
+      if (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
+        && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests
+        && !part.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
+      return part && certifiedShieldRoutes(part) ? part : null;
+    }));
+    signal?.throwIfAborted();
+    if (epoch !== rollupCacheEpoch()) throw abortError();
+    return parts;
+  };
+  let summaries = manifest.summaries.files;
+  let plan = planRollupParts(manifest.raw.files, summaries, fromMs, toMs);
+  let parts = await read(plan);
+  const rejectedDays = new Set(plan.summaries.flatMap(({ file }, i) =>
+    !parts[i] && file.key.includes("/day_bundle=") ? [file.key] : []));
+  if (rejectedDays.size) {
+    summaries = summaries.filter(file => !rejectedDays.has(file.key));
+    plan = planRollupParts(manifest.raw.files, summaries, fromMs, toMs);
+    parts = await read(plan);
+  }
   const spans: (TimeInterval & { part?: Rollup })[] = plan.raw.map(f => ({
     startMs: Math.max(fromMs, Date.parse(f.start)), endMs: Math.min(toMs, Date.parse(f.end)),
   }));
   for (const [i, { covers }] of plan.summaries.entries()) {
     const part = parts[i];
-    if (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
-      && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests
-      && !part.groups?.get("shield_routes")?.get("route")?.size) continue;
+    if (part === "empty") continue;
     const span = {
       startMs: Math.min(...covers.map(f => Date.parse(f.start))),
       endMs: Math.max(...covers.map(f => Date.parse(f.end))),
     };
-    spans.push(part && certifiedShieldRoutes(part) ? { ...span, part } : span);
+    spans.push(part ? { ...span, part } : span);
   }
   if (spans.length === plan.raw.length) {
-    const result = await queryRollup(source, { fromMs, toMs, signal, spec, manifest, residual: SHIELDING_PREFLIGHT_RESIDUAL });
+    const result = await queryRollup(source, {
+      fromMs, toMs, signal, spec, residual: SHIELDING_PREFLIGHT_RESIDUAL,
+      manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
+    });
     return result && healthFromRollup(result, params);
   }
 

@@ -17,6 +17,7 @@ vi.mock("../active-log-fields", async () => {
 import {
   DUCKDB_WASM_VERSION,
   DuckDBAnalyticalEngine,
+  compileFiltersToSql,
   duckdbAssetUrls,
   interpolateSqlParams,
 } from "./duckdb";
@@ -77,6 +78,64 @@ describe("source marker proof bounds", () => {
 });
 
 describe("DuckDB browser assets", () => {
+  it("keeps adjacent INT64 custom card values distinct in selective parquet scans", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const ts = 1_700_000_000_000;
+    const bytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(ts), new Date(ts)] },
+        { name: "probe", type: "INT64", data: [BigInt("9007199254740992"), BigInt("9007199254740993")] },
+      ],
+    });
+    const access = { kind: "buffer" as const, bytes };
+    const fields = [{ id: "probe", type: "bigint" as const }];
+    try {
+      const agg = new Aggregator(ts, ts + 1000, ["probe"]);
+      await engine.queryParquetIntoAggregator(access, ts, ts + 1000, [
+        { field: "probe", mode: "include", value: "9007199254740993" },
+      ], agg, {}, fields);
+      expect(agg.counts.get("probe")).toEqual(new Map([["9007199254740993", 1]]));
+      const target = new Aggregator(ts, ts + 1000, ["probe"]);
+      const schema = { columns: ["timestamp", "probe"], timestampType: "TIMESTAMP", signature: "probe" };
+      await engine.queryParquetPerFile([{ access: { ...access, schema }, target, fromMs: ts, toMs: ts + 1000 }], [], {}, fields);
+      expect(target.counts.get("probe")).toEqual(new Map([["9007199254740992", 1], ["9007199254740993", 1]]));
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("filters custom BIGINTs exactly and preserves unsafe integers in query results", async () => {
+    const engine = fixtureEngine(new DuckDBAnalyticalEngine());
+    const types = new Map([["probe", "BIGINT" as const]]);
+    try {
+      const filter = async (mode: "include" | ">" | "<", value: string) => {
+        const sql = compileFiltersToSql([{ field: "probe", mode, value }], false, [], types);
+        return engine.executeSql(`SELECT probe FROM (VALUES (9007199254740992::BIGINT),
+          (9007199254740993::BIGINT)) AS t(probe) WHERE ${sql}`);
+      };
+      expect(await filter("include", "9007199254740993.00")).toEqual([{ probe: "9007199254740993" }]);
+      expect(await filter(">", "9007199254740992")).toEqual([{ probe: "9007199254740993" }]);
+      expect(await filter("<", "9007199254740993")).toEqual([{ probe: "9007199254740992" }]);
+      expect(await filter("include", "9007199254740992.5")).toEqual([]);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("matches custom boolean aliases without coercing text or missing values", async () => {
+    const engine = fixtureEngine(new DuckDBAnalyticalEngine());
+    try {
+      const where = compileFiltersToSql([
+        { field: "probe", mode: "include", value: "1" },
+        { field: "tag", mode: "include", value: "1" },
+      ], false, [], new Map([["probe", "BOOLEAN"], ["tag", "VARCHAR"]]));
+      expect(await engine.executeSql(`SELECT probe FROM (VALUES (true, '1'), (false, '1'),
+        (NULL, '1'), (true, 'true')) AS t(probe, tag) WHERE ${where}`)).toEqual([{ probe: true }]);
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("load from an immutable versioned path", () => {
     expect(duckdbAssetUrls("https://fla.example", "1.33.1-dev57.0")).toEqual({
       worker:

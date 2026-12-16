@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from backend.high_scale.performance import (
     performance_aggregates,
 )
 from backend.models.analytics import PerformanceRequest
+from tests.high_scale._ch_test_helpers import EmbeddedInsightClient, make_ch_test_service
 
 pytestmark = pytest.mark.no_postgres
 
@@ -29,9 +31,123 @@ class _Client:
         return []
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("2026-11-24T16:00:30Z", "2026-11-24T16:01:00Z"),
+        ("2026-11-24T16:00:30Z", "2026-11-24T16:01:00.001Z"),
+    ],
+)
+def test_no_whole_minute_reads_half_open_facts_for_every_section(start: str, end: str) -> None:
+    client = _Client()
+    service = make_ch_test_service(client, "svc-partial", b"")
+    performance_aggregates(service, PerformanceRequest(), start, end)
+    assert len(client.calls) == 5
+    for sql, _ in client.calls:
+        assert "FROM request_facts" in sql
+        assert "event_timestamp >= {start:DateTime64(3)}" in sql
+        assert "event_timestamp < {end:DateTime64(3)}" in sql
+
+
+def test_partial_day_combines_clipped_events_with_complete_minutes_before_ranking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
+    db = chdb.Session(str(tmp_path))
+
+    service = make_ch_test_service(EmbeddedInsightClient(db), "svc", b"")
+    try:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, batch_id UInt8, "
+            "publication_state String) ENGINE = ReplacingMergeTree ORDER BY domain"
+        )
+        shared = "'svc' AS service_id, 1 AS batch_id, 'visible' AS publication_state"
+        db.query(
+            "INSERT INTO high_scale_batch_publications SELECT 'svc', arrayJoin(['request', 'performance_dimensions', "
+            "'performance_summary', 'request_aggregate', 'performance_scatter']), 1, 'visible'"
+        )
+        db.query(
+            "CREATE TABLE request_facts ENGINE = MergeTree ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+            f"SETTINGS index_granularity=32 AS SELECT {shared}, number AS event_id, "
+            "multiIf(number < 13, '/tail', number < 24, '/steady', '') AS url, "
+            "toDateTime64('2026-11-24 00:00:30.500', 3, 'UTC') + toIntervalMillisecond("
+            "multiIf(number = 0, -1, number = 1, 0, number = 2, 86399999, number = 3, 86400000, 60000 + number * 1000)) "
+            "AS event_timestamp, multiIf(number < 5, map('asn','123','elapsed',if(number = 2, '90000','1000'), "
+            "'ttl','30','ttfb','0.001','ottfb','500','ottlb','1000','cache','MISS'), "
+            "number < 13, map('asn','123','elapsed','1000','ttl','30','ttfb','0.001','cache','HIT'), "
+            "number < 24, map('asn','456','elapsed','5000'), map()) AS custom_fields FROM numbers(8192)"
+        )
+        core = f"{shared}, toDateTime('2026-11-24 00:01:00', 'UTC') AS bucket_start"
+        db.query(
+            f"CREATE VIEW performance_minute_dimensions AS SELECT {core}, "
+            "if(number < 2, 'url', 'asn') AS dimension, ['/tail','/steady','123','456'][number + 1] AS value, "
+            "if(number % 2 = 0, 9, 11) AS latency_count, if(number % 2 = 0, 1000., 5000.) AS latency_min_us, "
+            "latency_min_us AS latency_max_us, latency_count * latency_min_us AS latency_sum_ms, "
+            "latency_min_us AS latency_p50_ms, latency_min_us AS latency_p95_ms, latency_min_us AS latency_p99_ms, "
+            "[latency_min_us] AS latency_sk_v, [latency_count] AS latency_sk_w, 2 AS semantic_version FROM numbers(4)"
+        )
+        db.query(
+            f"CREATE VIEW performance_minute_summary AS SELECT {core}, 3 AS semantic_version, 9 AS component_count, "
+            "9 AS first_byte_count, 9 AS last_byte_count, 8.5 AS edge_processing_sum_ms, 0.5 AS origin_wait_sum_ms, "
+            "0.5 AS origin_download_sum_ms, 0. AS client_download_sum_ms"
+        )
+        db.query(
+            f"CREATE VIEW request_aggregates AS SELECT {core}, 'ttl' AS dimension, '30' AS value, 9 AS request_count"
+        )
+        db.query(
+            f"CREATE VIEW performance_scatter_samples AS SELECT {core}, 2 AS semantic_version, 0 AS sample_key, "
+            "0.5 AS origin_ms, 0.5 AS edge_ms, 'MISS' AS cache"
+        )
+        db.query(
+            "SET session_timezone='UTC', date_time_input_format='best_effort', max_threads=1, max_rows_to_read=512"
+        )
+        result = performance_aggregates(
+            service, PerformanceRequest(sort_by="p99"), "2026-11-24T00:00:30.500Z", "2026-11-25T00:00:30.500Z"
+        )
+    finally:
+        db.close()
+    assert [(r.url, r.requests, r.p99) for r in result.top_urls] == [("/tail", 11, 90), ("/steady", 11, 5)]
+    assert [(r.asn, r.requests, r.p99) for r in result.top_asns] == [(123, 11, 90), (456, 11, 5)]
+    assert result.waterfall.total_requests == 11 and result.waterfall.avg is not None
+    assert result.waterfall.avg.origin_wait == pytest.approx(1.5 / 11)
+    assert sum(r.count for r in result.ttl_dist) == 11
+    assert [r.origin for r in result.scatter] == [0.5, 0.5, 0.5]
+
+
+def test_projection_ranks_and_reports_only_timed_requests() -> None:
+    chdb = pytest.importorskip("chdb")
+    client = _Client()
+    _projection_percentile_rows(
+        make_ch_test_service(client, "svc-timed", b""),
+        marker="top_urls",
+        dimension="url",
+        start_time=None,
+        end_time=None,
+        sort_column="p99_ms",
+        min_requests=5,
+    )
+    sql = client.calls[0][0]
+    prefix, tail = sql.split("FROM performance_minute_dimensions WHERE ")
+    source = """
+        FROM (
+            SELECT if(number = 0, '/sparse', '/timed') AS value, 20 AS requests,
+                   number + 5 AS latency_count, latency_count * 1000 AS latency_sum_ms,
+                   1000 AS latency_min_us, 1000 AS latency_max_us, 2 AS semantic_version,
+                   [1000] AS latency_sk_v, [latency_count] AS latency_sk_w,
+                   1000 AS latency_p50_ms, 1000 AS latency_p95_ms, 1000 AS latency_p99_ms
+            FROM numbers(2)
+        ) GROUP BY value
+    """
+    query = prefix + source + tail.split(" GROUP BY value ", 1)[1]
+    query = query.replace("{dimensions_semantic_version:UInt8}", "2").replace("{limit:UInt32}", "20")
+    rows = [json.loads(line) for line in str(chdb.query(query, "JSONEachRow")).splitlines()]
+    assert [(row["value"], int(row["req_count"])) for row in rows] == [("/timed", 6)]
+
+
 def test_performance_rankings_break_metric_ties_deterministically() -> None:
     client = _Client()
-    service = SimpleNamespace(service_id="svc-order", client=client)
+    service = make_ch_test_service(client, "svc-order", b"")
     _projection_percentile_rows(
         service,
         marker="top_urls",
@@ -75,7 +191,7 @@ def test_performance_request_defaults_to_p50_descending() -> None:
     req = PerformanceRequest()
     assert req.sort_by == "p50"
     client = _Client()
-    service = SimpleNamespace(service_id="svc-default-p50", client=client)
+    service = make_ch_test_service(client, "svc-default-p50", b"")
     performance_aggregates(
         service,
         req,
@@ -120,7 +236,7 @@ def test_performance_projection_falls_back_to_facts_when_legacy_dimension_rows_e
             ],
         ]
     )
-    service = SimpleNamespace(service_id="svc-legacy", client=legacy_client)
+    service = make_ch_test_service(legacy_client, "svc-legacy", b"")
     rows = _projection_percentile_rows(
         service,
         marker="top_urls",
@@ -151,7 +267,7 @@ def test_performance_projection_falls_back_to_facts_when_legacy_dimension_rows_e
         ]
     )
     clean_rows = _projection_percentile_rows(
-        SimpleNamespace(service_id="svc-clean", client=clean_client),
+        make_ch_test_service(clean_client, "svc-clean", b""),
         marker="top_urls",
         dimension="url",
         start_time="2026-11-24T16:00:00Z",

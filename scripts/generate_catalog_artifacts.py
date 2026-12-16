@@ -96,7 +96,11 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
             not isinstance(alternatives, list) or not alternatives or not all(isinstance(f, str) for f in alternatives)
         ):
             raise ValueError(f"{definition['id']}: invalid required_any_fields")
-        if alternatives and set(alternatives) != {choice["field"] for choice in spec.get("any", [])}:
+        if (
+            alternatives
+            and (not spec.get("raw_only") or "any" in spec)
+            and set(alternatives) != {choice["field"] for choice in spec.get("any", [])}
+        ):
             raise ValueError(f"{definition['id']}: summary choices do not match required_any_fields")
         if set(spec.get("exclude_fields", [])) - set(definition["required_fields"]):
             raise ValueError(f"{definition['id']}: excluded fields must be required by the insight")

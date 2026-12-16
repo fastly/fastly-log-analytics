@@ -432,6 +432,17 @@ describe("originFromRollup", () => {
     expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
   });
 
+  it.each([1, 5])("replans a day bundle at %i minutes without discarding usable hour summaries", async (bucket_minutes) => {
+    const s = source([...files("day"), ...HOURS, ...WINDOWS]);
+    const params = body({
+      start_time: files("day")[0].start, end_time: files("day")[0].end,
+      sections: PAGE_SECTIONS, timeseries_metric: "ttfb", bucket_minutes,
+    });
+    const served = await originFromRollup("/api/origin/aggregates", params, s);
+    expect(served).toEqual(originAggregatesFromRollup(await rollupOf(HOURS), params));
+    expect(s.log.files.some((key) => RAW.some((file) => file.key === key))).toBe(false);
+  });
+
   it("answers the page's 1-minute read from window summaries and hour bundles without reading raw files", async () => {
     for (const summaries of [WINDOWS, HOURS]) {
       const s = source(summaries);

@@ -67,7 +67,10 @@ export async function cloudLogAccounting(request: Request): Promise<Response> {
     throw error;
   }
   const from = Math.max(traffic.from, traffic.to - hours * 3600);
-  const days = traffic.days.filter((day) => day.day >= from && day.day < traffic.to);
+  const range = traffic.days.filter((day) => day.day >= from && day.day < traffic.to);
+  // Compute keeps raw traffic for cost estimates, even before the deployed sampling policy.
+  const first = range.findIndex((day) => day.expected_rows != null);
+  const days = first < 0 ? [] : range.slice(first);
   if (!days.length || days.some((day) => day.expected_rows == null || day.ingested_rows == null)) {
     return Response.json(
       emptyLogAccountingResponse(
@@ -98,7 +101,7 @@ export async function cloudLogAccounting(request: Request): Promise<Response> {
   return Response.json({
     available: true,
     by: "day",
-    from_ts: new Date(from * 1000).toISOString(),
+    from_ts: new Date(days[0].day * 1000).toISOString(),
     to_ts: new Date(traffic.to * 1000).toISOString(),
     buckets,
     totals: {

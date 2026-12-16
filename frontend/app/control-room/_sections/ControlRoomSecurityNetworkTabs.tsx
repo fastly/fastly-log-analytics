@@ -1,13 +1,17 @@
 'use client'
 
 import React from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle } from 'lucide-react'
 import dynamic from 'next/dynamic'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
+import { useActiveLogFields, useNgwafCapability, type useBootstrap } from '@/hooks/useBootstrap'
+import { queryKeys } from '@/lib/api'
 import { CHART_COLORS } from '@/lib/utils'
+import { statusCount } from './useControlRoomStream'
 import {
   type TabCommonProps,
   RealtimeChart,
@@ -23,12 +27,16 @@ const PopTrafficMap = dynamic(() => import('@/components/Map/NetworkMap').then((
 export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }: TabCommonProps) {
   const data = tick?.data
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
+  const { ready, isFieldActive } = useActiveLogFields(activeServiceId)
+  const bootstrap = useQueryClient().getQueryData<ReturnType<typeof useBootstrap>['data']>(queryKeys.bootstrap())
+  const signalsActive = ready && isFieldActive('waf_sig')
+  const ngwafConfigured = useNgwafCapability(bootstrap, activeServiceId, signalsActive)
   const issued = data?.bot_challenges_issued ?? null
   const succeeded = data?.bot_challenges_succeeded ?? null
   const failed = data?.bot_challenges_failed ?? null
   const passRate =
-    issued != null && succeeded != null
-      ? Number((issued > 0 ? (succeeded / issued) * 100 : 0).toFixed(1))
+    issued != null && issued > 0 && succeeded != null
+      ? Number(((succeeded / issued) * 100).toFixed(1))
       : null
 
   return (
@@ -55,20 +63,14 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
           {
             title: '4xx Responses',
             suffix: ' req',
-            rateFn: (d) =>
-              d.status_breakdown != null && d.total_requests != null
-                ? (d.status_breakdown.status_4xx ?? 0)
-                : d.status_breakdown?.status_4xx,
+            rateFn: (d) => statusCount(d, 'status_4xx'),
             helpText:
               'Client error responses (400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 429 Rate Limited). Spikes may indicate scanning activity, broken links, or auth issues.',
           },
           {
             title: '5xx Responses',
             suffix: ' req',
-            rateFn: (d) =>
-              d.status_breakdown != null && d.total_requests != null
-                ? (d.status_breakdown.status_5xx ?? 0)
-                : d.status_breakdown?.status_5xx,
+            rateFn: (d) => statusCount(d, 'status_5xx'),
             thresholds: { warn: 1, critical: 10, direction: 'above' },
             helpText:
               'Server error responses. 502/503 typically indicate origin unreachable or overloaded. 500 indicates an application error. Any sustained 5xx traffic warrants immediate investigation.',
@@ -82,9 +84,9 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
           stacked
           helpText="Blocked = attack prevented at the edge. Logged = suspicious traffic allowed through for monitoring. Passed = clean traffic that matched no WAF rules."
           traces={seriesTraces(series, [
-            ['Blocked', CHART_COLORS.danger, (d) => d.waf_blocked ?? 0],
-            ['Logged', '#eab308', (d) => d.waf_logged ?? 0],
-            ['Passed', '#22c55e', (d) => d.waf_passed ?? 0],
+            ['Blocked', CHART_COLORS.danger, (d) => d.waf_blocked],
+            ['Logged', '#eab308', (d) => d.waf_logged],
+            ['Passed', '#22c55e', (d) => d.waf_passed],
           ])}
         />
         <RealtimeChart
@@ -92,8 +94,8 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
           yAxisSuffix=" req/s"
           helpText="4xx errors are client-side (bad requests, auth failures, not found). 5xx errors are server-side (origin errors, timeouts). Correlated spikes suggest an incident."
           traces={seriesTraces(series, [
-            ['4xx', '#eab308', (d) => d.status_breakdown?.status_4xx ?? 0],
-            ['5xx', CHART_COLORS.danger, (d) => d.status_breakdown?.status_5xx ?? 0],
+            ['4xx', '#eab308', (d) => statusCount(d, 'status_4xx')],
+            ['5xx', CHART_COLORS.danger, (d) => statusCount(d, 'status_5xx')],
           ])}
         />
       </div>
@@ -163,10 +165,10 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
         stacked
         helpText="Bot management funnel. Passed = completed challenge (likely human). Failed = failed challenge (likely bot). Detected = classified as bot by fingerprinting. AI Crawlers = identified AI training crawlers."
         traces={seriesTraces(series, [
-          ['Passed', '#22c55e', (d) => d.bot_challenges_succeeded ?? 0],
-          ['Failed', CHART_COLORS.danger, (d) => d.bot_challenges_failed ?? 0],
-          ['Detected', '#eab308', (d) => d.bot_detected ?? 0],
-          ['AI Crawlers', '#8b5cf6', (d) => d.bot_ai_crawlers ?? 0],
+          ['Passed', '#22c55e', (d) => d.bot_challenges_succeeded],
+          ['Failed', CHART_COLORS.danger, (d) => d.bot_challenges_failed],
+          ['Detected', '#eab308', (d) => d.bot_detected],
+          ['AI Crawlers', '#8b5cf6', (d) => d.bot_ai_crawlers],
         ])}
       />
       <SectionHeading>DDoS Protection</SectionHeading>
@@ -196,26 +198,30 @@ export function SecurityTab({ tick, rtDown, historicalHref, series, rollingAvg }
         stacked
         helpText="Blackhole = all traffic dropped. Tarpit = connections intentionally slowed. Close = connections terminated. Downgrade = service quality reduced. Any non-zero values indicate active DDoS mitigation."
         traces={seriesTraces(series, [
-          ['Blackhole', '#1e293b', (d) => d.ddos_action_blackhole ?? 0],
-          ['Tarpit', '#7c3aed', (d) => d.ddos_action_tarpit ?? 0],
-          ['Close', CHART_COLORS.danger, (d) => d.ddos_action_close ?? 0],
-          ['Downgrade', '#eab308', (d) => d.ddos_action_downgrade ?? 0],
+          ['Blackhole', '#1e293b', (d) => d.ddos_action_blackhole],
+          ['Tarpit', '#7c3aed', (d) => d.ddos_action_tarpit],
+          ['Close', CHART_COLORS.danger, (d) => d.ddos_action_close],
+          ['Downgrade', CHART_COLORS.danger, (d) => d.ddos_action_downgrade],
         ])}
       />
-      <SectionHeading>WAF Signal Classification</SectionHeading>
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-          <CardTitle className="text-sm font-medium">Top WAF Signals</CardTitle>
-          <CardHelpButton title="About WAF Signal Classification" ariaLabel="About WAF Signal Classification">
-            <p className="text-sm text-muted-foreground">
-              Ranks the most active Fastly Next-Gen WAF signal tags detected in live requests so operators can immediately spot dominant attack vectors during an incident.
-            </p>
-          </CardHelpButton>
-        </CardHeader>
-        <CardContent>
-          <CorrelatorLeaderboard dimension="waf_sig" serviceId={activeServiceId} limit={5} />
-        </CardContent>
-      </Card>
+      {signalsActive && ngwafConfigured && (
+        <>
+          <SectionHeading>WAF Signal Classification</SectionHeading>
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Top WAF Signals</CardTitle>
+              <CardHelpButton title="About WAF Signal Classification" ariaLabel="About WAF Signal Classification">
+                <p className="text-sm text-muted-foreground">
+                  Ranks the most active Fastly Next-Gen WAF signal tags detected in live requests so operators can immediately spot dominant attack vectors during an incident.
+                </p>
+              </CardHelpButton>
+            </CardHeader>
+            <CardContent>
+              <CorrelatorLeaderboard dimension="waf_sig" serviceId={activeServiceId} limit={5} />
+            </CardContent>
+          </Card>
+        </>
+      )}
     </TabPanelShell>
   )
 }
@@ -239,7 +245,7 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
           },
           {
             title: 'Healthy PoPs',
-            rateFn: (d) => (d.pop_count != null ? d.pop_count - (d.degraded_pops?.length ?? 0) : null),
+            rateFn: (d) => d.pop_count != null && d.degraded_pops != null ? d.pop_count - d.degraded_pops.length : null,
             helpText: 'PoPs with error rates below the degradation threshold. A sudden drop may indicate a regional issue.',
           },
           {
@@ -263,8 +269,8 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
         yAxisSuffix=" PoPs"
         helpText="Tracks how many Fastly edge POPs are actively serving your traffic vs how many are reporting elevated error rates over time."
         traces={seriesTraces(series, [
-          ['Active PoPs', CHART_COLORS.info, (d) => d.pop_count ?? 0],
-          ['Degraded', CHART_COLORS.danger, (d) => d.degraded_pops?.length ?? 0],
+          ['Active PoPs', CHART_COLORS.info, (d) => d.pop_count],
+          ['Degraded', CHART_COLORS.danger, (d) => d.degraded_pops?.length],
         ])}
       />
       <SectionHeading>Traffic Distribution</SectionHeading>
@@ -306,9 +312,12 @@ export function NetworkTab({ tick, rtDown, historicalHref, series, rollingAvg }:
         stacked
         helpText="HTTP/2 uses multiplexed TCP streams. HTTP/3 uses QUIC (UDP-based) for better performance on lossy networks. 'Other' includes HTTP/1.1 and legacy protocols."
         traces={seriesTraces(series, [
-          ['HTTP/2', CHART_COLORS.info, (d) => d.http2 ?? 0],
-          ['HTTP/3', '#22c55e', (d) => d.http3 ?? 0],
-          ['Other', CHART_COLORS.neutral, (d) => Math.max(0, (d.total_requests ?? 0) - (d.http2 ?? 0) - (d.http3 ?? 0))],
+          ['HTTP/2', CHART_COLORS.info, (d) => d.http2],
+          ['HTTP/3', '#22c55e', (d) => d.http3],
+          ['Other', CHART_COLORS.neutral, (d) =>
+            d.total_requests != null && d.http2 != null && d.http3 != null
+              ? Math.max(0, d.total_requests - d.http2 - d.http3)
+              : null],
         ])}
       />
     </TabPanelShell>

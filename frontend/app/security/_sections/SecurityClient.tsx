@@ -152,13 +152,14 @@ function SecurityBody({
     queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
+  const watchdogEnabled = !activeFieldsReady || isFieldActive('rtt_min') || (cloudMode && isFieldActive('tcpi_min_rtt'))
   const proxiesQuery = useAnalyticsReportQuery<SecurityData | undefined>({
     namespace: ['security', 'aggregates', 'proxies'],
     serviceId: activeServiceId,
     filterPayload,
     range,
     keyParts: [bucketSeconds],
-    queryOptions: { enabled: activeTab === 'proxy-watchdog' },
+    queryOptions: { enabled: activeTab === 'proxy-watchdog' && activeFieldsSettled && watchdogEnabled },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(PROXIES_SECTIONS, rangeBody, signal),
   })
 
@@ -269,9 +270,10 @@ function SecurityBody({
           </div>
         )}
         <ProxyWatchdogSection
+          enabled={watchdogEnabled}
           data={proxiesQuery.data}
           rollup={readRollupMeta(proxiesQuery.data)}
-          isLoading={proxiesQuery.isLoading}
+          isLoading={!activeFieldsSettled || proxiesQuery.isLoading}
           error={proxiesQuery.error ?? null}
           startTime={startTime}
           endTime={endTime}

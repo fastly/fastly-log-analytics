@@ -562,8 +562,11 @@ export async function originFromRollup(
   const needSeriesOrigin = sections.has("timeseries") &&
     ((body.timeseries_metric ?? "ttfb") !== "ttlb" || Boolean(body.split_by_leg) || minuteSeries(body));
   const seriesGroup = minuteSeries(body) ? "series1" : "series5";
-  const acceptPartId = `origin-v3:${[...sections].sort().join(",")}:${needSeriesOrigin ? seriesGroup : ""}`;
+  const bucketMs = sections.has("timeseries") ? (body.bucket_minutes ?? 5) * 60_000 : 0;
+  const acceptPartId = `origin-v4:${[...sections].sort().join(",")}:${needSeriesOrigin ? seriesGroup : ""}:${bucketMs}`;
   const acceptPart = (part: RollupResult["rollup"]) => {
+    if (bucketMs && seriesGroup === "series5" && bucketMs % part.seriesStepMs !== 0) return false;
+    if (needSeriesOrigin && !part.present?.has(`${seriesGroup}/origin`)) return false;
     // Replan legacy or upgrade-stripped slices lacking bounded source capture claims.
     if (
       part.present?.size &&

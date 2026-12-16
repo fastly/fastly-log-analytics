@@ -126,6 +126,42 @@ describe("Feature F21 — Network cloud-engine", () => {
     }
   });
 
+  it.each(["raw", "chunked"])("retains missing RTT separately from zero throughout a %s bundle", async (path) => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      const params = { engine, sections: ["summary", "leaderboard", "metro_leaderboard", "quality", "pop_health"] };
+      const read = () => path === "raw" ? handleNetworkRequest("/api/network/bundle", params)
+        : handleNetworkRequestChunked("/api/network/bundle", params, (chunk) => chunk(engine.readContext()));
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, country, city, metro, asn, pop, proto, tcp_rtt, status) VALUES
+        ('a', 1700000100000, 'US', 'Denver', 751, 64500, 'DEN', 'HTTP/2', NULL, 200)`);
+      const absent = { rtt_med_us: null, rtt_med_ms: null, health_score: null };
+      expect(await read()).toMatchObject({
+        network_health: {
+          summary: { median_rtt_ms: null, p95_rtt_ms: null },
+          by_country: [absent], leaderboard: [absent], metro_leaderboard: [absent],
+        },
+        network_quality: {
+          summary: { avg_rtt_ms: null }, by_country: [], by_asn: [], countries: [],
+          protocol_distribution: expect.arrayContaining([expect.objectContaining({ requests: 1, avg_rtt_ms: null })]),
+        },
+        pop_health: [{ p50_ms: null, p95_ms: null, baseline_p50_ms: null }],
+      });
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, country, city, metro, asn, pop, proto, tcp_rtt, status) VALUES
+        ('b', 1700000101000, 'US', 'Denver', 751, 64500, 'DEN', 'HTTP/2', 0, 200),
+        ('c', 1700000102000, 'US', 'Denver', 751, 64500, 'DEN', 'H2', 20000, 200)`);
+      expect(await read()).toMatchObject({
+        network_quality: {
+          summary: { avg_rtt_ms: 10 }, by_country: [{ rtt_ms: 10 }], by_asn: [{ rtt_ms: 10 }],
+          protocol_distribution: expect.arrayContaining([expect.objectContaining({ requests: 3, avg_rtt_ms: 10 })]),
+        },
+      });
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("distinguishes missing RTT from a measured zero even when capture is currently disabled", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {
@@ -138,7 +174,7 @@ describe("Feature F21 — Network cloud-engine", () => {
         VALUES ('b', 1700000101000, 64501, 200, 0)`);
       const health = await queryNetworkHealth(params);
       expect(health.missing_tcp_fields).toContain("client_rtt_us");
-      expect(health.summary).toMatchObject({ avg_rtt_ms: 0, global_health_score: 100 });
+      expect(health.summary).toMatchObject({ avg_rtt_ms: 0, median_rtt_ms: 0, p95_rtt_ms: 0, global_health_score: 100 });
     } finally {
       settings.off.clear();
       await engine.reset();
@@ -523,6 +559,14 @@ describe("Feature F21 — Network cloud-engine", () => {
     expect(deduped[0].reqs).toBe(400);
     expect(deduped[0].health_score).toBe(75);
     expect(deduped[0].rtt_med_us).toBe(35_000);
+  });
+
+  it("does not weight missing metro RTT or scores as zero when merging city aliases", () => {
+    const absent = { city: "Denver", country: "US", reqs: 9, rtt_med_us: null, health_score: null };
+    const observed = { ...absent, city: "DENVER", reqs: 1, rtt_med_us: 10_000, health_score: 100 };
+    expect(deduplicateMetroLeaderboard([absent, absent])).toMatchObject([{ health_score: null, rtt_med_us: null }]);
+    expect(deduplicateMetroLeaderboard([observed, absent, { ...observed, rtt_med_us: 0 }]))
+      .toMatchObject([{ reqs: 11, health_score: 100, rtt_med_us: 5000 }]);
   });
 
   it("queries network bundle, health, quality, and pop health against DuckDB", async () => {

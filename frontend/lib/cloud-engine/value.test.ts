@@ -11,6 +11,33 @@ import {
 
 describe("Feature F22 — Fastly Value cloud-engine", () => {
   it.each([
+    ["decimal versions", "'3.0'", "FALSE", 50, 50],
+    ["partial coverage", "NULL", "NULL", 0, null],
+    ["missing marker", "'-'", "NULL", 0, null],
+  ])("matches protocol and encryption coverage in raw and chunked reads: %s", async (_label, proto, ssl, http, tls) => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", proto, tls, is_ssl)
+        VALUES ('net', 1700000000000, epoch_ms(1700000000000), '2.0', 'TLSv1.3', NULL),
+               ('net', 1700000001000, epoch_ms(1700000001000), ${proto}, '-', ${ssl})
+      `);
+      const raw = await queryValueSummary({ engine, sections: ["network"] });
+      const chunked = await queryValueSummaryChunked({ sections: ["network"] }, async (onChunk) => {
+        await onChunk(engine.readContext());
+      });
+      for (const result of [raw, chunked]) {
+        expect(result.network).toMatchObject({ http3_pct: http, h2_pct: 50, tls_pct: tls });
+        expect(result.network?.protocol_time_series?.map((point) => point.category)).toEqual(
+          http ? ["HTTP/3", "HTTP/2"] : ["HTTP/2", "Other"],
+        );
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it.each([
     ["complete zero", "FALSE", "FALSE", 0],
     ["complete mixed", "TRUE", "FALSE", 50],
     ["partial", "TRUE", "NULL", null],

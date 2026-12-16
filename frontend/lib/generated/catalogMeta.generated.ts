@@ -1430,7 +1430,8 @@ export const GENERATED_WIDGET_PREREQS: Record<string, GeneratedWidgetPrereq> = {
   },
   "dashboard_metric_req_size": {
     "required_fields": [
-      "req_bytes"
+      "req_bytes",
+      "req_header_bytes"
     ],
     "required_groups": [
       "A"
@@ -1531,9 +1532,7 @@ export const GENERATED_WIDGET_PREREQS: Record<string, GeneratedWidgetPrereq> = {
   },
   "security_tls_fingerprints": {
     "required_any_fields": [
-      "tls_ciphers_sha",
-      "ja3",
-      "ja4"
+      "tls_ciphers_sha"
     ],
     "required_groups": [
       "H"

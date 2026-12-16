@@ -3454,6 +3454,10 @@
       "required_fields": [
         "ip"
       ],
+      "required_any_fields": [
+        "ja3",
+        "ja4"
+      ],
       "required_groups": []
     },
     {
@@ -3520,6 +3524,10 @@
         "lat",
         "lon",
         "tcp_rtt"
+      ],
+      "required_any_fields": [
+        "ja3",
+        "ja4"
       ],
       "required_groups": [
         "C",

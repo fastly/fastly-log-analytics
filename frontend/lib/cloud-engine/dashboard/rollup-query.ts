@@ -231,7 +231,7 @@ export type Rollup = {
   /** `dims` rows: dimension (pop, oip, edge, backend, country, region, asn, city, proto) → value → sums. */
   dims: Map<string, Map<string, RollupAgg>>;
   /**
-   * `series5` rows: field (overall, proto, asn, origin, city) → value → bucket start ms → sums.
+   * `series5` rows: field (overall, proto, asn, origin, city, metro_city) → value → bucket start ms → sums.
    * `origin` and `city` are newer than some summaries: check `present` before reading them.
    */
   series: Map<string, Map<string, Map<number, RollupAgg>>>;
@@ -625,7 +625,7 @@ export function bucketMs(value: unknown): number | null {
 
 const GUARDED = process.env.NODE_ENV !== "production";
 
-export const SHIELD_ROUTE_PROOF = "shield_routes/!complete_v1";
+export const SHIELD_ROUTE_PROOF = "shield_routes/!complete_v2";
 export const SUMMARY_UNCUT_GROUPS: ReadonlySet<string> = new Set([
   ...Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => requirement.uncut ?? []),
   SHIELD_ROUTE_PROOF,
@@ -1351,10 +1351,14 @@ function mergeKept(
   }
   if (keep("field_totals")) {
     const fieldTotals = own(rollup, "fieldTotals");
-    if (fieldTotals) {
-      const target = (out.fieldTotals ??= new Map<string, number>());
-      for (const [f, n] of fieldTotals) {
-        if (keep(`all_fields/${f}`)) target.set(f, (target.get(f) ?? 0) + n);
+    // A missing shard total is unknown, not a measured zero.
+    if (!out.fieldTotals) {
+      out.fieldTotals = new Map([...fieldTotals ?? []].filter(([field]) => keep(`all_fields/${field}`)));
+    } else {
+      for (const [field, total] of out.fieldTotals) {
+        const count = fieldTotals?.get(field);
+        if (count === undefined) out.fieldTotals.delete(field);
+        else out.fieldTotals.set(field, total + count);
       }
     }
   }
@@ -1646,7 +1650,7 @@ export function rollupCacheEpoch(): number {
   return rollupEpoch;
 }
 type SharedRollup = SharedWork<RollupResult | null>;
-const decoded = new Map<string, Promise<Rollup | null>>();
+const decoded = new Map<string, SharedWork<Rollup | null>>();
 const mergedResults = new Map<string, RollupResult>();
 const inflight = new Map<string, SharedRollup>();
 const inflightMerged = new Map<string, Promise<RollupResult | null>>();
@@ -2131,11 +2135,11 @@ export function decodeCached(
   source: RollupSource,
   file: ManifestFile,
   spec: SummarySpec | undefined,
-  signal: AbortSignal | undefined,
+  callerSignal: AbortSignal | undefined,
   callRollupEpoch: number,
 ): Promise<Rollup | null> {
   file = { ...file };
-  signal?.throwIfAborted();
+  callerSignal?.throwIfAborted();
   if (callRollupEpoch !== rollupEpoch) {
     return Promise.reject(
       abortError(),
@@ -2143,11 +2147,14 @@ export function decodeCached(
   }
   const key = decodedRollupIdentity(source, file, spec);
   const hit = decoded.get(key);
-  if (hit) {
+  if (hit && !hit.controller.signal.aborted) {
     decoded.delete(key);
     decoded.set(key, hit);
-    return hit;
+    return hit.settled ? hit.promise : joinSharedWork(hit, callerSignal);
   }
+  const controller = new AbortController();
+  const signal = controller.signal;
+  activeRollupControllers.add(controller);
   const step = file.key.includes("/day_bundle=") ? HOUR_MS : FIVE_MINUTES_MS;
   const derivedId = source.readDerivedFile || source.writeDerivedFile ? key : null;
 
@@ -2222,10 +2229,18 @@ export function decodeCached(
     return rollup;
   };
 
-  const pending = load().catch((err) => {
-    if (decoded.get(key) === pending) decoded.delete(key);
-    throw err;
-  });
+  const pending: SharedWork<Rollup | null> = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: load().catch((err) => {
+      if (decoded.get(key) === pending) decoded.delete(key);
+      throw err;
+    }).finally(() => {
+      pending.settled = true;
+      activeRollupControllers.delete(controller);
+    }),
+  };
   if (callRollupEpoch === rollupEpoch && !signal?.aborted) {
     decoded.set(key, pending);
     while (decoded.size > DECODED_LIMIT) {
@@ -2234,7 +2249,7 @@ export function decodeCached(
       decodedReadStats.delete(oldest);
     }
   }
-  return pending;
+  return joinSharedWork(pending, callerSignal);
 }
 
 /**
@@ -2247,7 +2262,7 @@ export function rollupToDecodedSummary(
   fromMs: number,
   toMs: number,
   custom: readonly CustomField[] = [],
-  { slices: withSlices = false }: { slices?: boolean } = {},
+  { slices: withSlices = false, allowMissingCustom = false }: { slices?: boolean; allowMissingCustom?: boolean } = {},
 ): DecodedSummary | null {
   const ownTimeSeries = own(rollup, "timeSeries") ?? [];
   for (const b of ownTimeSeries) {
@@ -2258,9 +2273,8 @@ export function rollupToDecodedSummary(
   for (const f of custom) cards.add(f.id);
 
   const ownFieldTotals = own(rollup, "fieldTotals") ?? new Map<string, number>();
-  for (const f of custom) {
-    if (!ownFieldTotals.has(f.id)) return null;
-  }
+  const missingCustom = custom.filter((f) => !ownFieldTotals.has(f.id));
+  if (missingCustom.length && (!allowMissingCustom || withSlices)) return null;
 
   const convertCounts = (fieldsMap: Map<string, Map<string, number>>) => {
     const out: Record<string, [Scalar, number][]> = {};
@@ -2302,6 +2316,9 @@ export function rollupToDecodedSummary(
         sourceFields.has(GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field),
     );
   const missingFields = totalRequests > 0 ? missingCardFields(ownFieldTotals) : [];
+  // Older producers lack both the custom total and the source marker. Only
+  // the covered raw windows can distinguish a missing card from an empty one.
+  for (const field of missingCustom) missingFields.push(field.id);
 
   let slices: Map<string, PivotSlices> | undefined;
   const ownSlices = withSlices ? own(rollup, "slices") : undefined;
@@ -2378,7 +2395,7 @@ export async function readDashboardSummaryViaRollup(
   toMs: number,
   customFields: readonly CustomField[] = [],
   signal?: AbortSignal,
-  options: { slices?: boolean } = {},
+  options: { slices?: boolean; allowMissingCustom?: boolean } = {},
 ): Promise<{
   decoded: DecodedSummary | null;
   byteLength: number;

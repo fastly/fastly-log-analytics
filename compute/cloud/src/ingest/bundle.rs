@@ -446,7 +446,7 @@ fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-const PARTIAL_VERSION: u32 = 6;
+const PARTIAL_VERSION: u32 = 7;
 
 /// The fingerprint a `partial=` name carries: its windows, state layout and catalog plan, so a
 /// partial written by a build with another plan is never a candidate. Its decode reads
@@ -1138,8 +1138,15 @@ const GROUPS: [Group; 23] = [
         name: "series5",
         cols: SERIES_COLS,
         timed: true,
-        fields: &["overall", "proto", "asn", "city", "origin"],
-        gated: &["origin", "city"],
+        fields: &[
+            "overall",
+            "proto",
+            "asn",
+            "city",
+            summary::METRO_CITY,
+            "origin",
+        ],
+        gated: &["origin", "city", summary::METRO_CITY],
     },
     Group {
         name: MINUTE_GROUP,
@@ -1311,8 +1318,8 @@ const GROUPS: [Group; 23] = [
         name: "shield_routes",
         cols: SHIELD_ROUTES_COLS,
         timed: false,
-        fields: &["route", "!complete_v1"],
-        gated: &["route", "!complete_v1"],
+        fields: &["route", SHIELD_ROUTE_PROOF],
+        gated: &["route", SHIELD_ROUTE_PROOF],
     },
     Group {
         name: "filtered_rollups",
@@ -1365,7 +1372,7 @@ impl Group {
     fn keep(&self, field: &str) -> usize {
         match (self.name, field) {
             ("series5", "asn") => summary::SERIES_ASN_K,
-            ("series5", "city") => summary::SERIES_CITY_K,
+            ("series5", "city" | summary::METRO_CITY) => summary::SERIES_CITY_K,
             ("urls", "url") => summary::URL_K,
             ("header_ip", _) => summary::HEADER_IP_K,
             ("tls_fp", _) => summary::TLS_FP_K,
@@ -1388,7 +1395,11 @@ impl Group {
         match unit {
             Unit::Hour => self.keep(field),
             Unit::Day if self.name == "series5" && field == "asn" => SERIES_ASN_TOP_K,
-            Unit::Day if self.name == "series5" && field == "city" => SERIES_CITY_TOP_K,
+            Unit::Day
+                if self.name == "series5" && matches!(field, "city" | summary::METRO_CITY) =>
+            {
+                SERIES_CITY_TOP_K
+            }
             Unit::Day if self.name == "urls" && (field == "url" || field == "asn") => DAY_URL_K,
             Unit::Day if self.name == "proxy" => summary::SAMPLE_K,
             Unit::Day if self.name == "ins_lat" => self.keep(field),
@@ -1858,12 +1869,54 @@ const SLICE_GROUPS: &[&str] = &[
     "slice_fields",
 ];
 
+pub(super) const SHIELD_ROUTE_PROOF: &str = "!complete_v2";
+pub(super) const EDGE_SEGMENTS: usize = 1 << 14;
+pub(super) const EDGE_SEGMENT_CAP: usize = 64;
+pub(super) const MAX_EDGE_PREFIXES: usize = (2 << 20) / 5;
+
+// An evicted edge can still invalidate a later match, and vice versa. Store
+// 14 bits in the segment index and 38 bits plus two flags in five bytes.
+// Collisions can only withhold proof; the join itself uses all 128 ID bits.
+#[derive(Default)]
+struct EdgeIndex {
+    segments: Vec<Vec<[u8; 5]>>,
+    count: usize,
+}
+
+impl EdgeIndex {
+    fn observe(&mut self, leg: &[u8], matched: bool) -> Option<()> {
+        const MATCHED: u8 = 0x80;
+        const DUPLICATE: u8 = 0x40;
+        if self.segments.is_empty() {
+            self.segments.resize_with(EDGE_SEGMENTS, Vec::new);
+        }
+        let segment = usize::from(u16::from_le_bytes([leg[0], leg[1]])) % EDGE_SEGMENTS;
+        let entries = &mut self.segments[segment];
+        let mut key: [u8; 5] = leg[2..7].try_into().ok()?;
+        key[4] &= !(MATCHED | DUPLICATE);
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|v| v[..4] == key[..4] && v[4] & !(MATCHED | DUPLICATE) == key[4])
+        {
+            entry[4] |= if matched { MATCHED } else { DUPLICATE };
+            return (entry[4] & (MATCHED | DUPLICATE) != (MATCHED | DUPLICATE)).then_some(());
+        }
+        if matched || entries.len() >= EDGE_SEGMENT_CAP || self.count >= MAX_EDGE_PREFIXES {
+            return None;
+        }
+        entries.push(key);
+        self.count += 1;
+        Some(())
+    }
+}
+
 // The source list is ordered by window, not POP. Keep a bounded neighborhood
 // across partials, settling each shield once after adjacent files have arrived.
 #[derive(Default)]
 struct ShieldJoin {
     windows: BTreeMap<i64, Vec<u8>>,
     settled_before: i64,
+    edges: EdgeIndex,
 }
 
 impl ShieldJoin {
@@ -1890,6 +1943,11 @@ impl ShieldJoin {
         if size + legs.len() > summary::SHIELD_JOIN_LIMIT {
             return None;
         }
+        for leg in legs.chunks_exact(summary::SHIELD_LEG_BYTES) {
+            if leg[19] == 1 {
+                self.edges.observe(leg, false)?;
+            }
+        }
         self.windows
             .entry(bucket)
             .or_default()
@@ -1906,7 +1964,9 @@ impl ShieldJoin {
         {
             match leg[19] {
                 0 => {}
-                1 if edges.insert(&leg[..16], leg).is_none() => {}
+                1 => {
+                    edges.insert(&leg[..16], leg);
+                }
                 _ => return None,
             }
         }
@@ -1921,6 +1981,7 @@ impl ShieldJoin {
                 .filter(|leg| leg[19] == 0)
             {
                 let edge = *edges.get(&shield[..16])?;
+                self.edges.observe(edge, true)?;
                 let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
                 let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
                 let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
@@ -1930,20 +1991,20 @@ impl ShieldJoin {
                     .or_default()
                     .entry(0)
                     .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
-                let [Cell::I(count), hist, Cell::I(errors)] = cells.as_mut_slice() else {
+                let [Cell::I(count), hist, Cell::I(_)] = cells.as_mut_slice() else {
                     return None;
                 };
                 *count += 1;
                 routes.total += 1;
                 let (e, s) = (latency(edge), latency(shield));
                 if e != u32::MAX && s != u32::MAX {
-                    let delta = i64::from(e) - i64::from(s);
+                    // Negative values collapse into the same histogram slot as zero.
+                    let delta = e.checked_sub(s)?;
                     if matches!(hist, Cell::Null) {
                         *hist = Cell::H(Box::default());
                     }
                     let Cell::H(h) = hist else { return None };
-                    h.add(delta);
-                    *errors += i64::from(delta < 0);
+                    h.add(i64::from(delta));
                 }
                 if routes.values.len() > summary::SHIELD_ROUTE_K {
                     return None;
@@ -1958,8 +2019,15 @@ impl ShieldJoin {
         let Some(join) = join else {
             return out.put(&[0]);
         };
-        out.put(&[1])?;
+        out.put(&[2])?;
         Acc::put_i64(out, join.settled_before)?;
+        Acc::put_u32(out, join.edges.count as u32)?;
+        if join.edges.count > 0 {
+            for entries in &join.edges.segments {
+                out.put(&[entries.len() as u8])?;
+                out.put(entries.as_flattened())?;
+            }
+        }
         Acc::put_u32(out, join.windows.len() as u32)?;
         for (&ts, data) in &join.windows {
             Acc::put_i64(out, ts)?;
@@ -2228,12 +2296,8 @@ impl Acc {
 
     fn covered(&self, field: &str, acc: &FieldAcc) -> bool {
         // A captured field can predate its counter. Require an explicit total, including zero.
-        if summary::declared_rollup(field) {
-            return summary::fields().contains(&field) && acc.sources >= self.sources;
-        }
-        (summary::fields().contains(&field)
-            && !matches!(field, "waf_sig_ind" | "edge_score_reason_ind"))
-            || acc.sources >= self.sources
+        acc.sources >= self.sources
+            && (!summary::declared_rollup(field) || summary::fields().contains(&field))
     }
 
     fn slice_acc(&mut self, cols: &Cols<'_>, i: usize) -> Option<&mut SliceAcc> {
@@ -3203,11 +3267,34 @@ impl Acc {
         }
         acc.shield_join = match cur.u8()? {
             0 => None,
-            1 if matches!(unit, Unit::Hour) => {
+            2 if matches!(unit, Unit::Hour) => {
                 let mut join = ShieldJoin {
                     settled_before: cur.i64()?,
                     ..Default::default()
                 };
+                let count = cur.u32()? as usize;
+                if count > MAX_EDGE_PREFIXES || count > cur.remaining / 5 {
+                    return Err("partial_unreadable".to_string());
+                }
+                if count > 0 {
+                    join.edges.segments.resize_with(EDGE_SEGMENTS, Vec::new);
+                    for entries in &mut join.edges.segments {
+                        let len = usize::from(cur.u8()?);
+                        if len > EDGE_SEGMENT_CAP || join.edges.count + len > count {
+                            return Err("partial_unreadable".to_string());
+                        }
+                        if len == 0 {
+                            continue;
+                        }
+                        entries.reserve_exact(len.next_power_of_two());
+                        entries.resize(len, [0; 5]);
+                        cur.read_exact_slice(entries.as_flattened_mut())?;
+                        join.edges.count += len;
+                    }
+                    if join.edges.count != count {
+                        return Err("partial_unreadable".to_string());
+                    }
+                }
                 let mut remaining = summary::SHIELD_JOIN_LIMIT;
                 for _ in 0..cur.u32()? {
                     let ts = cur.i64()?;
@@ -3285,6 +3372,7 @@ impl Acc {
         let sources = self.sources;
         let foreign = self.foreign;
         let routes = &mut self.groups[group_index("shield_routes").expect("shield group")];
+        routes.remove("!complete_v1");
         let mut joined = routes.remove("!pending").unwrap_or_default();
         if let Some(mut join) = self.shield_join.take() {
             if sources > 0
@@ -3295,7 +3383,7 @@ impl Acc {
                 joined.sources = sources;
                 routes.insert("route".into(), joined);
                 routes.insert(
-                    "!complete_v1".into(),
+                    SHIELD_ROUTE_PROOF.into(),
                     GroupAcc {
                         sources,
                         ..Default::default()
@@ -3306,7 +3394,7 @@ impl Acc {
         if !routes.get("route").is_some_and(|r| {
             r.sources == sources && !r.truncated && r.values.len() <= summary::SHIELD_ROUTE_K
         }) {
-            routes.remove("!complete_v1");
+            routes.remove(SHIELD_ROUTE_PROOF);
         }
         let mut writer = super::convert::SummaryBatchWriter::try_new(
             summary::schema(),
@@ -6152,7 +6240,7 @@ mod tests {
                 panic!("missing overhead distribution")
             };
             assert_eq!((h.count(), h.min, h.max), (3, 25_000, 40_000));
-            assert!(routes.contains_key("!complete_v1"));
+            assert!(routes.contains_key("!complete_v2"));
         }
     }
 
@@ -6165,7 +6253,7 @@ mod tests {
         let certified = |file| {
             let mut decoded = Acc::new(Unit::Day);
             decoded.fold(file, 1).unwrap();
-            decoded.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v1")
+            decoded.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v2")
         };
         assert!(certified(good.clone()));
         for bad in [
@@ -6179,6 +6267,123 @@ mod tests {
                 merge(&[&good, &hour], start, Unit::Day).unwrap()
             ));
         }
+    }
+
+    #[test]
+    fn shield_routes_reject_duplicate_edges_after_eviction_and_negative_overhead() {
+        let start = 1_800_000_000;
+        let first = shield_window(
+            0,
+            &[(true, "CHI", "a", 120_000), (false, "IAD", "a", 95_000)],
+            false,
+        );
+        let later = shield_window(300, &[(true, "SEA", "later", 100_000)], false);
+        let mut acc = Acc::new(Unit::Hour);
+        acc.fold(first, 1).unwrap();
+        acc.fold(later, 1).unwrap();
+        let partial = acc.encode_partial();
+        let mut proofs = Vec::new();
+        for legs in [
+            vec![(true, "LAX", "a", 100_000)],
+            vec![(true, "LAX", "later", 10_000), (false, "IAD", "later", 1)],
+            vec![(true, "LAX", "later", 10_000)],
+            vec![(true, "LAX", "b", 1), (false, "IAD", "b", 10_000)],
+            vec![(true, "LAX", "b", 10_000), (false, "IAD", "b", 1)],
+        ] {
+            let mut resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
+            resumed.fold(shield_window(600, &legs, false), 1).unwrap();
+            let hour = resumed.finish(start, Unit::Hour).unwrap();
+            let mut result = Acc::new(Unit::Day);
+            result.fold(hour, 1).unwrap();
+            let routes = &result.groups[group_index("shield_routes").unwrap()];
+            proofs.push((
+                routes.contains_key("!complete_v1"),
+                routes.contains_key("!complete_v2"),
+            ));
+        }
+        assert_eq!(
+            proofs,
+            [
+                (false, false),
+                (false, false),
+                (false, true),
+                (false, false),
+                (false, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn shield_partial_supports_a_full_hour_at_100_rps_within_retry_limit() {
+        let mut join = ShieldJoin::default();
+        let mut routes = GroupAcc::default();
+        let mut legs = Vec::new();
+        for minute in 0..60_i64 {
+            legs.clear();
+            for i in 0..6_000_i64 {
+                let edge = i != 5_999;
+                let id = minute * 6_000 + i.min(5_998);
+                legs.extend_from_slice(&Sha256::digest(id.to_le_bytes())[..16]);
+                legs.extend_from_slice(if edge { b"CHI" } else { b"IAD" });
+                legs.push(u8::from(edge));
+                legs.extend_from_slice(&u32::from(edge).to_le_bytes());
+            }
+            join.push(minute * 60_000, &legs, &mut routes)
+                .unwrap_or_else(|| panic!("lost join at minute {minute}"));
+        }
+        // Measure the guard alongside pruned, high-cardinality summary groups.
+        let mut acc = Acc::new(Unit::Hour);
+        for i in 0..12 {
+            acc.fold(live_window(i * 300, 400), 1).unwrap();
+            acc.prune();
+        }
+        acc.shield_join = Some(join);
+        let group = group_index("shield_routes").unwrap();
+        acc.groups[group].insert("!pending".into(), routes);
+        let packed = acc.encode_packed_ref(CDN_READ_LIMIT).unwrap();
+        let size: usize = packed.iter().map(Vec::len).sum();
+        assert!(
+            size < super::super::storage::RETRYABLE_PAYLOAD_LIMIT,
+            "{size}"
+        );
+        let mut resumed = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
+        let mut routes = resumed.groups[group].remove("!pending").unwrap();
+        resumed
+            .shield_join
+            .as_mut()
+            .unwrap()
+            .settle(i64::MAX, &mut routes)
+            .unwrap();
+        assert_eq!(routes.total, 60);
+    }
+
+    #[test]
+    fn resumed_shield_edge_index_overflow_only_drops_proof() {
+        let mut acc = Acc::new(Unit::Hour);
+        let mut legs = Vec::new();
+        let digest = Sha256::digest(b"b");
+        for n in 1..=64_u8 {
+            let mut leg = [0; summary::SHIELD_LEG_BYTES];
+            leg[..16].copy_from_slice(&digest[..16]);
+            leg[2] ^= n;
+            leg[19] = 1;
+            legs.extend_from_slice(&leg);
+        }
+        acc.shield_join
+            .as_mut()
+            .unwrap()
+            .push(0, &legs, &mut GroupAcc::default())
+            .unwrap();
+        let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+        resumed
+            .fold(shield_window(60, &[(true, "SEA", "b", 1)], false), 1)
+            .unwrap();
+        assert!(resumed.shield_join.is_none());
+        let hour = resumed.finish(1_800_000_000, Unit::Hour).unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(hour, 1).unwrap();
+        assert_eq!(result.fields["pop"].total, 1);
+        assert!(!result.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v2"));
     }
 
     #[test]
@@ -6918,7 +7123,7 @@ mod tests {
         assert!(compacted.groups[source_group].contains_key("!probe_url:errors_v1"));
         assert_eq!(
             hex::encode(Sha256::digest(&bundle)),
-            "ca54633a1450cca5bc328f0105a6bdf1954d6373a861a0ec6ce6e2749f7a3e3c"
+            "23d78169e3a418035c3271cec465e53950b750131ee56d085072065762b0d0a9"
         );
         let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
         assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -8057,6 +8262,7 @@ mod tests {
         let mut old = Acc::new(Unit::Hour);
         old.fold(window(0, false), 1).unwrap();
         old.fields.remove("method").unwrap();
+        old.fields.remove("status").unwrap();
         let legacy = old.write(start, Some(Unit::Hour), "hour").unwrap();
         let mut partial = Acc::new(Unit::Day);
         partial.fold(legacy, 1).unwrap();
@@ -8066,6 +8272,7 @@ mod tests {
         let mut output = Acc::default();
         output.fold(day, 1).unwrap();
         assert!(!output.fields.contains_key("method"));
+        assert!(!output.fields.contains_key("status"));
         assert_eq!(output.fields["resp_header_content_encoding"].total, 0);
     }
 

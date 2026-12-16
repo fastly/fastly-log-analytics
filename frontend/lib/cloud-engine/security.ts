@@ -697,7 +697,7 @@ export function buildSecurityProxiesSql(
       CAST(city AS VARCHAR) AS city
     FROM logs
     WHERE (${whereSql})
-      AND ${rttMinCol} IS NOT NULL
+      AND TRY_CAST(${rttMinCol} AS DOUBLE) > 0
     LIMIT 5000
   `.trim();
   return { sql, params };
@@ -792,9 +792,9 @@ export function evaluateImpossibleDistance(params: {
     distanceKm > (rttMin / 1000.0) * IMPOSSIBLE_DIST_SPEED_KM_PER_MS + IMPOSSIBLE_DIST_BUFFER_KM;
 
   const isTunnel =
-    rttMin !== null && tcpRtt !== null && tcpRtt > 0 && rttMin / tcpRtt < 0.1;
+    rttMin !== null && rttMin > 0 && tcpRtt !== null && tcpRtt > 0 && rttMin / tcpRtt < 0.1;
   const isMed =
-    rttMin !== null && tcpRtt !== null && tcpRtt > 0 && rttMin / tcpRtt < 0.2;
+    rttMin !== null && rttMin > 0 && tcpRtt !== null && tcpRtt > 0 && rttMin / tcpRtt < 0.2;
 
   const riskLevel: "High" | "Medium" | "Low" =
     impossibleDist || isTunnel ? "High" : isMed ? "Medium" : "Low";
@@ -826,6 +826,7 @@ export function shapeSecurityProxiesFromRawRows(
   for (const row of rows) {
     const rawIp = String(row.ip ?? row.client_ip ?? "").trim();
     const rttMinUs = row.rtt_min != null ? toNum(row.rtt_min, NaN) : null;
+    if (rttMinUs === null || !Number.isFinite(rttMinUs) || rttMinUs <= 0) continue;
     const tcpRttUs = row.tcp_rtt != null ? toNum(row.tcp_rtt, NaN) : null;
     const clientLat = row.lat != null ? toNum(row.lat, NaN) : null;
     const clientLon = row.lon != null ? toNum(row.lon, NaN) : null;
@@ -833,7 +834,7 @@ export function shapeSecurityProxiesFromRawRows(
     const pop = row.pop ? String(row.pop) : null;
 
     const evalRes = evaluateImpossibleDistance({
-      rttMinUs: rttMinUs !== null && Number.isFinite(rttMinUs) ? rttMinUs : null,
+      rttMinUs,
       tcpRttUs: tcpRttUs !== null && Number.isFinite(tcpRttUs) ? tcpRttUs : null,
       clientLat: clientLat !== null && Number.isFinite(clientLat) ? clientLat : null,
       clientLon: clientLon !== null && Number.isFinite(clientLon) ? clientLon : null,
@@ -843,15 +844,9 @@ export function shapeSecurityProxiesFromRawRows(
     if (evalRes.isTunnel) {
       tunnelCount++;
       ispCounts.set(asn, (ispCounts.get(asn) ?? 0) + 1);
-    } else if (
-      rttMinUs !== null &&
-      tcpRttUs !== null &&
-      tcpRttUs > 0 &&
-      rttMinUs / tcpRttUs < 0.7
-    ) {
-      wifiCount++;
-    } else {
-      directCount++;
+    } else if (tcpRttUs !== null && Number.isFinite(tcpRttUs) && tcpRttUs > 0) {
+      if (rttMinUs / tcpRttUs < 0.7) wifiCount++;
+      else directCount++;
     }
 
     if (evalRes.isTunnel || evalRes.impossibleDist) {
@@ -862,7 +857,7 @@ export function shapeSecurityProxiesFromRawRows(
       mismatchIps.add(rawIp);
     }
 
-    if (rttMinUs !== null && Number.isFinite(rttMinUs) && (evalRes.impossibleDist || evalRes.isMed)) {
+    if (evalRes.impossibleDist || evalRes.isMed) {
       clients.push({
         ip: maskIpValue(rawIp, maskIps),
         asn_name: asn !== null ? formatAsnLabel(asn) : "Unknown ISP",
@@ -1573,7 +1568,7 @@ function buildSecurityProxiesAggSql(
         ${cityExpr} AS city
       FROM logs
       WHERE (${whereSql})
-        AND ${rttMinCol} IS NOT NULL
+        AND TRY_CAST(${rttMinCol} AS DOUBLE) > 0
     ),
     dist_calc AS NOT MATERIALIZED (
       SELECT
@@ -1612,7 +1607,7 @@ function buildSecurityProxiesAggSql(
       FALSE AS impossible_dist, FALSE AS is_tunnel, FALSE AS is_med,
       (COUNT(*) FILTER (WHERE is_tunnel))::BIGINT AS c1,
       (COUNT(*) FILTER (WHERE is_wifi))::BIGINT AS c2,
-      (COUNT(*) FILTER (WHERE NOT is_tunnel AND NOT is_wifi))::BIGINT AS c3,
+      (COUNT(*) FILTER (WHERE tcp_rtt_us > 0 AND NOT is_tunnel AND NOT is_wifi))::BIGINT AS c3,
       (COUNT(*) FILTER (WHERE is_tunnel OR impossible_dist))::BIGINT AS c4
     FROM evaluated
     UNION ALL

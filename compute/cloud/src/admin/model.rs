@@ -622,6 +622,7 @@ fn deserialize_fields<'de, D: serde::Deserializer<'de>>(
     } else {
         value
     };
+    crate::logging::expand_log_preset(&mut parsed);
     if let Some(obj) = parsed.as_object_mut() {
         obj.entry("custom_fields").or_insert_with(|| json!([]));
         obj.entry("field_overrides").or_insert_with(|| json!({}));
@@ -706,7 +707,9 @@ pub fn service_value(service: &Service, generation: &str) -> Value {
         obj.remove("legacy_custom_slots");
     }
     let active_ids = service.active_log_field_ids();
-    let cmcd_enabled = service.cmcd.enabled || active_ids.iter().any(|id| id.starts_with("cmcd_"));
+    let cmcd_enabled = service.cmcd.enabled
+        || (service.capture == Capture::Attached
+            && active_ids.iter().any(|id| id.starts_with("cmcd_")));
     value["generation"] = generation.into();
     value["active_log_field_ids"] = json!(active_ids);
     value["rum_enabled"] = json!(service.rum.enabled);
@@ -786,6 +789,24 @@ mod tests {
     }
 
     #[test]
+    fn settings_omitted_groups_inherit_only_unset_preset_fields() {
+        let input =
+            provision(json!({"log_fields":{"preset":"security","field_overrides":{"rid":true}}}))
+                .unwrap();
+        assert!(input.log_fields["groups"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("H")));
+        assert_eq!(
+            input.log_fields["field_overrides"],
+            json!({"tls_ciphers_sha":true, "rid":true})
+        );
+        let minimal = provision(json!({"log_fields":{"preset":"security","groups":[]}})).unwrap();
+        assert_eq!(minimal.log_fields["groups"], json!([]));
+        assert_eq!(minimal.log_fields["field_overrides"], json!({}));
+    }
+
+    #[test]
     fn provision_defaults_storage_settings_to_v3() {
         let input = provision(json!({})).unwrap();
         assert!(input.delete_after);
@@ -835,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn service_value_infers_cmcd_from_committed_fields() {
+    fn settings_service_value_infers_cmcd_only_in_attached_mode() {
         let mut service = provision(json!({}))
             .map(|input| {
                 let rum = input.effective_rum();
@@ -897,5 +918,7 @@ mod tests {
         ]);
 
         assert_eq!(service_value(&service, "g")["cmcd"]["enabled"], true);
+        service.capture = Capture::Managed;
+        assert_eq!(service_value(&service, "g")["cmcd"]["enabled"], false);
     }
 }

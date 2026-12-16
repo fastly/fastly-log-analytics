@@ -6310,7 +6310,7 @@ export interface components {
             /** Request Count */
             request_count: number;
             /** Session Count */
-            session_count: number;
+            session_count: number | null;
             /** Avg Bitrate */
             avg_bitrate?: number | null;
             /** Rebuffer Rate */
@@ -6354,7 +6354,7 @@ export interface components {
         /** CmcdOverview */
         CmcdOverview: {
             /** Active Sessions */
-            active_sessions: number;
+            active_sessions: number | null;
             /** Rebuffer Rate */
             rebuffer_rate?: number | null;
             /** Avg Bitrate */
@@ -6364,7 +6364,7 @@ export interface components {
             /** Median Throughput */
             median_throughput?: number | null;
             /** Peak Viewers */
-            peak_viewers: number;
+            peak_viewers: number | null;
             /** Avg Session Duration */
             avg_session_duration?: number | null;
         } & {
@@ -6481,7 +6481,7 @@ export interface components {
             /** Stream Type */
             stream_type: string;
             /** Session Count */
-            session_count: number;
+            session_count: number | null;
             /** Request Count */
             request_count: number;
         } & {
@@ -6492,7 +6492,7 @@ export interface components {
             /** Streaming Format */
             streaming_format?: string | null;
             /** Session Count */
-            session_count: number;
+            session_count: number | null;
         } & {
             [key: string]: unknown;
         };
@@ -6514,7 +6514,7 @@ export interface components {
             /** Content Id */
             content_id?: string | null;
             /** Session Count */
-            session_count: number;
+            session_count: number | null;
             /** Rebuffer Rate */
             rebuffer_rate?: number | null;
             /** Avg Bitrate */

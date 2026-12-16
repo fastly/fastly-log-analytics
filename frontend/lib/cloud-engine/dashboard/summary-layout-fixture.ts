@@ -4,6 +4,17 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { fixtureSourceMarker } from "./parquet-fixture";
 import type { ManifestFile } from "./manifest";
 
+/** These archived fixture sets predate the recipe marker and have no zstd or query-dependent asset types. */
+export function withAssetRecipe(rows: Record<string, unknown>[]) {
+  return rows.map(row => {
+    if (row.bundle !== "assets") return row;
+    const key = JSON.parse(String(row.value)) as unknown[];
+    if (key.length !== 5) return row;
+    if (key[1] === "OTHER") key[1] = "UNKNOWN";
+    return { ...row, value: JSON.stringify([...key, 2]) };
+  });
+}
+
 export async function addFixtureCapture(
   buffers: Record<string, ArrayBuffer>, raw: readonly ManifestFile[], summaries: readonly ManifestFile[],
   captured: readonly string[],

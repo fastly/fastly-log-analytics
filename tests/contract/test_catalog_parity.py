@@ -10,6 +10,19 @@ from backend.routers.query import _get_presets
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "catalog_parity.json"
 
 
+@pytest.mark.no_postgres
+def test_presets_require_all_logged_inputs_but_not_output_aliases() -> None:
+    overrides = {"hits": False}
+    source = {"name": "svc", "log_fields": {"groups": ["A", "B"], "field_overrides": overrides}}
+    names = {preset["name"] for preset in _get_presets(source)}
+    assert {"Sample rows", "Row count", "Low-TTL cached objects"} <= names
+    assert names.isdisjoint(
+        {"Edge vs shield request split", "Top client IPs by request volume", "WAF blocked & flagged requests"}
+    )
+    overrides["age"] = False
+    assert "Low-TTL cached objects" not in {preset["name"] for preset in _get_presets(source)}
+
+
 def _snapshot_definitions(definitions: list[dict]) -> list[dict]:
     return [{key: value for key, value in definition.items() if key != "cloud_rollup"} for definition in definitions]
 

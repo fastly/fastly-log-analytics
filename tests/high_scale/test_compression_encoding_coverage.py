@@ -10,6 +10,7 @@ import pytest
 
 from backend.core.clickhouse.client import _MATERIALIZED_CF_KEYS, _SYSTEM_MATERIALIZED_CF_SPECS
 from backend.high_scale.archive.clickhouse_batch import HighScaleBatch, _extract_custom_fields, _rows_for_domain
+from backend.high_scale.capture import capture_mask
 from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
 
@@ -39,6 +40,8 @@ class _FakeCompressionClient:
                 {
                     "earliest": now - timedelta(hours=36),
                     "latest": now,
+                    "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                    "window_total": 100,
                     "hours": [],
                     "hour_rows": [],
                     "hour_checksums": [],

@@ -3,7 +3,7 @@ import type {
   ArrowTableLike, DuckDBBackend, DuckDBColumnType, DuckDBLease,
   DuckDBReadContext, IngestedFileMeta,
 } from "./duckdb";
-import type { CustomField } from "./summaries";
+import { CUSTOM_DUCKDB_TYPES, type CustomField } from "./summaries";
 import { CloudBudgetError, MAX_REGISTERED_BYTES } from "./budget";
 
 type Table = "requests" | "client_vitals" | "client_errors";
@@ -50,7 +50,6 @@ const quoteDuckIdent = (s: string): string => {
 const SOURCE_FILE_COLUMN = "__fla_source_file";
 // Custom-field identifiers cannot shadow this metric-only derived column.
 export const RETRANS_COUNTER_COLUMN = "!fla_retrans_counter_v1";
-const CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;
 
 function registrationOverBudget(needed: number): CloudBudgetError {
   return new CloudBudgetError("Cloud query registered compressed files exceed the browser byte budget",
@@ -409,7 +408,7 @@ export class ParquetBindingStore {
   lease(fields: readonly CustomField[] = [], serviceId?: string): DuckDBLease {
     const generation = this.generation;
     this.check(generation);
-    const required = fields.map((field) => [field.id, CUSTOM_TYPES[field.type]] as const);
+    const required = fields.map((field) => [field.id, CUSTOM_DUCKDB_TYPES[field.type]] as const);
     for (const [id, type] of required) this.customTypes.set(id, type);
     const held = new Map<string, Binding>();
     const deferred = new Set<Binding>();

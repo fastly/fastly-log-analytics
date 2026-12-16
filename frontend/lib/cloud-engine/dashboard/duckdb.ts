@@ -8,9 +8,9 @@ import type {
   Scalar,
 } from "./engine";
 import { cacheOutcomeInSql } from "../cache-state";
-import { numericFilterValue, type DashboardFilter } from "./filters";
+import { integerFilterTarget, numericFilterValue, type DashboardFilter } from "./filters";
 import type { ParquetQuerySchema } from "./parquet-projection";
-import { CARD_FIELDS, type CustomField } from "./summaries";
+import { CARD_FIELDS, CUSTOM_DUCKDB_TYPES, integerScalar, type CustomField } from "./summaries";
 import {
   boundedDuckDBCleanup,
   DuckDBBackendInitializationError,
@@ -70,12 +70,6 @@ const FILTERABLE_FIELDS = new Set<string>([
 ]);
 
 export const ALL_TABLE_FIELDS = Object.keys(FIELD_DUCKDB_TYPES);
-
-const CUSTOM_DUCKDB_TYPES: Record<CustomField["type"], DuckDBColumnType> = {
-  string: "VARCHAR",
-  number: "DOUBLE",
-  boolean: "BOOLEAN",
-};
 
 type CustomTypes = ReadonlyMap<string, DuckDBColumnType>;
 
@@ -221,6 +215,13 @@ function filterTextSql(colSql: string, type: DuckDBColumnType): string {
   return `CASE WHEN isfinite(${colSql}) AND ${colSql} = trunc(${colSql}) AND abs(${colSql}) < 1e21 THEN CAST(CAST(${colSql} AS HUGEINT) AS VARCHAR) ELSE CAST(${colSql} AS VARCHAR) END`;
 }
 
+function numericPredicate(col: string, type: "BIGINT" | "DOUBLE", mode: DashboardFilter["mode"], pattern: string): string {
+  const numeric = type === "BIGINT" ? integerFilterTarget(pattern, mode) : numericFilterValue(pattern);
+  if (numeric === null) return "FALSE";
+  const op = mode === ">" || mode === "<" || mode === ">=" || mode === "<=" ? mode : "=";
+  return `${col} ${op} TRY_CAST(${sqlString(String(numeric))} AS ${type === "BIGINT" ? "HUGEINT" : "DOUBLE"})`;
+}
+
 function compileTextExprMatcherSql(
   textExpr: string,
   colSql: string,
@@ -234,10 +235,7 @@ function compileTextExprMatcherSql(
   }
   if (mode === ">" || mode === "<" || mode === ">=" || mode === "<=") {
     if (type === "BIGINT" || type === "DOUBLE") {
-      const numeric = numericFilterValue(pattern);
-      return numeric === null
-        ? "FALSE"
-        : `${colSql} ${mode} TRY_CAST(${sqlString(String(numeric))} AS DOUBLE)`;
+      return numericPredicate(colSql, type, mode, pattern);
     }
     return `${textExpr} ${mode} ${sqlString(pattern)}`;
   }
@@ -248,10 +246,13 @@ function compileTextExprMatcherSql(
       if (pattern === "21+") return `${colSql} >= 21`;
     }
     if (type === "BIGINT" || type === "DOUBLE") {
-      const numeric = numericFilterValue(pattern);
-      return numeric === null
-        ? "FALSE"
-        : `TRY_CAST(${sqlString(String(numeric))} AS DOUBLE) = ${colSql}`;
+      return numericPredicate(colSql, type, mode, pattern);
+    }
+    if (type === "BOOLEAN" && !Object.hasOwn(FIELD_DUCKDB_TYPES, field)) {
+      const normalized = pattern.trim().toLowerCase();
+      if (normalized === "true" || normalized === "1") return `${colSql} = TRUE`;
+      if (normalized === "false" || normalized === "0") return `${colSql} = FALSE`;
+      return "FALSE";
     }
     return `${textExpr} = ${sqlString(pattern)}`;
   }
@@ -715,7 +716,7 @@ export type AggregateQueryOptions = {
 
 function toScalarValue(value: unknown): Scalar | null {
   if (value === null || value === undefined) return null;
-  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "bigint") return integerScalar(value);
   if (typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isNaN(value) ? null : value;
   return String(value);
@@ -907,7 +908,7 @@ export function safeBatchByteLength(data: unknown): number {
 
 export function arrowValueToJs(raw: unknown): unknown {
   if (raw === null || raw === undefined) return null;
-  if (typeof raw === "bigint") return Number(raw);
+  if (typeof raw === "bigint") return integerScalar(raw);
   if (typeof raw === "number") return Number.isNaN(raw) ? null : raw;
   if (typeof raw === "string" || typeof raw === "boolean") return raw;
   if (raw instanceof Date || ArrayBuffer.isView(raw)) return raw;

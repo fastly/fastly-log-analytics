@@ -170,7 +170,7 @@ function formatRebufferRate(value: unknown): string {
 
 export const CONTENT_COLUMNS = [
   { accessorKey: 'content_id', header: 'Content ID' },
-  { accessorKey: 'session_count', header: 'Sessions' },
+  { accessorKey: 'session_count', header: 'Sessions', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
   { accessorKey: 'rebuffer_rate', header: 'Rebuffer Rate %', cell: ({ getValue }: { getValue: () => unknown }) => formatRebufferRate(getValue()) },
   { accessorKey: 'avg_bitrate', header: 'Avg Bitrate (kbps)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
   { accessorKey: 'avg_buffer_length', header: 'Avg Buffer (ms)', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
@@ -194,7 +194,7 @@ export const REBUFFER_ASN_COLUMNS = [
 ]
 export const STREAMING_FORMAT_COLUMNS = [
   { accessorKey: 'streaming_format', header: 'Format' },
-  { accessorKey: 'session_count', header: 'Sessions' },
+  { accessorKey: 'session_count', header: 'Sessions', cell: ({ getValue }: { getValue: () => unknown }) => formatRoundedMetric(getValue()) },
 ]
 export const BITRATE_LADDER_COLUMNS = [
   { accessorKey: 'tier', header: 'Bitrate Tier' },

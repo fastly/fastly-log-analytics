@@ -15,7 +15,7 @@ from backend.high_scale.insights.sql_queries import _PROBE_PREWHERE, DETECTIONS,
 from backend.models.analytics import InsightsRequest, NetworkQualityRequest
 from backend.repositories.insights.shaping import NEW_PROBES
 from backend.repositories.utils.response_cache import client_cache_token
-from tests.high_scale._ch_test_helpers import ALL_FIELDS, make_ch_test_service
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, complete_insight_history, make_ch_test_service
 from tests.high_scale._ch_test_helpers import FakeRealCHClient as _FakeRealCHClient
 
 pytestmark = pytest.mark.no_postgres
@@ -54,9 +54,7 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
 
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in sql:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
-        if "/* insight:fields */" in sql:
-            return [{"fields": ALL_FIELDS}]
+            return [complete_insight_history()]
         return []
 
     client = _FakeRealCHClient(_handler)
@@ -160,9 +158,7 @@ def test_build_url_cache_samples_24h_window_and_evaluates_with_window_hours() ->
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
+            return [complete_insight_history()]
         return []
 
     client = _FakeRealCHClient(_handler)

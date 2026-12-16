@@ -923,12 +923,11 @@ fn validate_fields(
         .map_err(|_| Error::new(400, "invalid_log_format"))?;
     Ok(())
 }
-fn reconcile_feature_fields(service: &mut Service, previous: Option<&Service>) {
+fn reconcile_feature_fields(service: &mut Service) {
     if service.capture == Capture::Attached {
         return;
     }
-    let was_rum_enabled = previous.is_some_and(|p| p.rum.enabled);
-    if service.rum.enabled && !was_rum_enabled {
+    if service.rum.enabled {
         let enabled = crate::catalog::resolve_enabled_fields(&service.log_fields);
         if !enabled.contains("rid") {
             let obj = service
@@ -947,18 +946,16 @@ fn reconcile_feature_fields(service: &mut Service, previous: Option<&Service>) {
                 }
             }
         }
-    } else if !service.rum.enabled {
-        if let Some(owned) = service.feature_enabled_fields.remove("rum") {
-            if let Some(map) = service
-                .log_fields
-                .as_object_mut()
-                .and_then(|o| o.get_mut("field_overrides"))
-                .and_then(Value::as_object_mut)
-            {
-                for field in owned {
-                    if map.get(&field) == Some(&Value::Bool(true)) {
-                        map.remove(&field);
-                    }
+    } else if let Some(owned) = service.feature_enabled_fields.remove("rum") {
+        if let Some(map) = service
+            .log_fields
+            .as_object_mut()
+            .and_then(|o| o.get_mut("field_overrides"))
+            .and_then(Value::as_object_mut)
+        {
+            for field in owned {
+                if map.get(&field) == Some(&Value::Bool(true)) {
+                    map.remove(&field);
                 }
             }
         }
@@ -969,6 +966,7 @@ fn reconcile_system_fields(service: &mut Service, previous: Option<&Service>) ->
     if !service.log_fields.is_object() {
         service.log_fields = json!({});
     }
+    crate::logging::expand_log_preset(&mut service.log_fields);
     crate::logging::cmcd::reconcile_fields(
         &mut service.log_fields,
         &service.cmcd,
@@ -976,7 +974,10 @@ fn reconcile_system_fields(service: &mut Service, previous: Option<&Service>) ->
         false,
     )
     .map_err(|_| Error::new(400, "system_field_locked"))?;
-    reconcile_feature_fields(service, previous);
+    if service.capture == Capture::Managed && service.scoring.as_ref().is_some_and(|s| s.enabled) {
+        scoring::merge_scoring_custom_fields(&mut service.log_fields);
+    }
+    reconcile_feature_fields(service);
     Ok(())
 }
 fn validate_service(
@@ -4874,6 +4875,35 @@ mod audit_outbox_tests {
             "last_reconcile": null, "pending_job_id": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn settings_reassert_feature_fields_after_log_field_replacement() {
+        let mut previous = service();
+        previous.capture = Capture::Managed;
+        previous.rum.enabled = true;
+        previous.scoring = Some(ScoringConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        previous.log_fields =
+            json!({"groups":[], "custom_fields":[], "field_overrides":{"rid":true}});
+        previous.log_fields["custom_fields"] = json!(scoring::scoring_custom_fields());
+        previous.log_fields["custom_fields"][0]["committed"] = json!(true);
+        let mut candidate = previous.clone();
+        let mut committed = previous.log_fields["custom_fields"][0].clone();
+        committed["enabled"] = json!(false);
+        candidate.log_fields =
+            json!({"groups":["A"], "custom_fields":[committed], "field_overrides":{}});
+        reconcile_system_fields(&mut candidate, Some(&previous)).unwrap();
+        assert!(candidate
+            .active_log_field_ids()
+            .iter()
+            .any(|id| id == "rid"));
+        assert_eq!(
+            candidate.log_fields["custom_fields"],
+            previous.log_fields["custom_fields"]
+        );
     }
 
     fn job() -> Job {

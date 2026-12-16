@@ -140,7 +140,7 @@ export function TrafficChart({
   })()
 
   const emptyMessage =
-    (metric === 'ttfb' || metric === 'ttfb_client') && !areCatalogRequirementsMet('dashboard_metric_ttfb', isFieldActive)
+    (metric === 'ttfb' || metric === 'ttfb_ms') && !areCatalogRequirementsMet('dashboard_metric_ttfb', isFieldActive)
       ? (GENERATED_WIDGET_PREREQS.dashboard_metric_ttfb.prereq_message ?? 'No logs found for this period.')
       : metric === 'req_size' && !areCatalogRequirementsMet('dashboard_metric_req_size', isFieldActive)
         ? (GENERATED_WIDGET_PREREQS.dashboard_metric_req_size.prereq_message ?? 'No logs found for this period.')

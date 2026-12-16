@@ -168,7 +168,7 @@ const INSIGHT_SCANS = {
   impossibleDistance: {
     build: (t: string, s: string, c?: ReadonlySet<string>) =>
       _coalesced_impossible_distance_aggregates(t, s, "ja4", c),
-    columns: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield"],
+    columns: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield", "edge"],
     ids: ["impossible_distance"],
   },
   repeatedPatterns: {
@@ -235,7 +235,7 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
   asn_metro_performance: ["asn", "metro", "tcp_rtt", "country"],
   stale_browser_version: ["ua", "ip"],
   crawler_disparity: ["ua", "referer", "ip", "resp_bytes"],
-  impossible_distance: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield"],
+  impossible_distance: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield", "edge"],
   repeated_patterns: ["ip", "ua"],
   repeated_patterns_fp: ["ja4", "ja3", "ip", "ua"],
 };
@@ -270,7 +270,7 @@ export function insightFollowUpChunks(
   const hasCoverageFilter = options?.deferred !== undefined || options?.schemaUnevaluated !== undefined;
   const hasBaseline = options?.hasBaseline ?? true;
   const isSummaryDetector = (id: string): boolean => {
-    if (!hasBaseline || isRawFingerprintBaselineDetector(id)) return false;
+    if (!hasBaseline || id === "shield_path_degradation" || isRawFingerprintBaselineDetector(id)) return false;
     if (GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.raw_only) return false;
     if (options?.deferred?.has(id) || options?.schemaUnevaluated?.has(id)) return false;
     return true;
@@ -365,8 +365,9 @@ export async function queryCloudInsights(
     && availableIds.has(definition.id)
     && fingerprintInputForInsight(definition, fpCol) !== null,
   );
-  const alternativeDefs = options.baseline ? [] : fingerprintDefs.filter((definition) =>
-    SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id)
+  const alternativeDefs = fingerprintDefs.filter((definition) =>
+    (!options.baseline || CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id))
+    && SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(definition.id)
     && definition.required_any_fields?.includes("ja3")
     && definition.required_any_fields.includes("ja4")
     && enabledFields.has("ja3") && enabledFields.has("ja4"),
@@ -561,8 +562,11 @@ export async function queryCloudInsights(
   const missingCoverage = new Set<string>();
   const filterFields = options.filters.map((filter) => GENERATED_VIRTUAL_CSV_COLUMNS[filter.field] ?? filter.field);
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
-    const fields = [...requirement.required_fields, ...filterFields];
-    if (requirement.any?.length || id === "impossible_distance" || id === "repeated_patterns_fp") {
+    const inputs = id === "impossible_distance"
+      ? requirement.required_fields.filter((field) => field !== "is_shield")
+      : requirement.required_fields;
+    const fields = [...inputs, ...filterFields];
+    if (requirement.any?.length || SELECTABLE_FINGERPRINT_INPUT_DETECTORS.has(id)) {
       fields.push(selectedInputs[id] ?? coveredInputs[id] ?? fpCol);
     }
     const windowCovered = fields.every((field) => windowSources.has(field));
@@ -572,12 +576,16 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const fingerprintBaselineDeferred = new Set(options.baseline ? fingerprintDefs.filter((definition) =>
+  const rawBaselineDeferred = new Set(options.baseline ? fingerprintDefs.filter((definition) =>
     !CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery",
   ).map((definition) => definition.id) : []);
+  // A window-only join can miss shield legs across the baseline boundary.
+  if (options.baseline && (body.detectors || !notEvaluated.has("shield_path_degradation"))) {
+    rawBaselineDeferred.add("shield_path_degradation");
+  }
   const wanted = (id: string) => !statusUnknownFor(id) && (!samplingUnknownFor(id) || id === "impossible_distance" || id === "origin_retries")
     && !(sampled && sampledFor(id) && SAMPLED_UNEVALUATED.has(id)) && !missingCoverage.has(id)
-    && !missingFingerprintValues.has(id) && !fingerprintBaselineDeferred.has(id) && (body.detectors ? body.detectors.includes(id)
+    && !missingFingerprintValues.has(id) && !rawBaselineDeferred.has(id) && (body.detectors ? body.detectors.includes(id)
     : !(options.baseline && (deferred.has(id) || notEvaluated.has(id))));
   const needsRun = (ids: readonly string[]) =>
     hasReqs && ids.some((id) => wanted(id) && availableIds.has(id) &&
@@ -614,13 +622,13 @@ export async function queryCloudInsights(
     scan(INSIGHT_SCANS.staleBrowser),
     scan(INSIGHT_SCANS.crawlerDisparity),
     needsRun(INSIGHT_SCANS.impossibleDistance.ids)
-      ? engine.executeSql(`${baseScope} SELECT * FROM (${_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, fpCol, colArg)})`, [], options.signal)
+      ? engine.executeSql(`${baseScope} SELECT * FROM (${_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, selectedInputs.impossible_distance ?? fpCol, colArg)})`, [], options.signal)
       : Promise.resolve([]),
     scan(INSIGHT_SCANS.repeatedPatterns),
     needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, selectedInputs.repeated_patterns_fp ?? fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
       : Promise.resolve([]),
-    Object.entries(selectedInputs).some(([id, field]) => field !== fpCol && needsRun([id]))
+    INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] && selectedInputs[id] !== fpCol && needsRun([id]))
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, "ja3", colArg))})`, [], options.signal)
       : Promise.resolve([]),
   ]);
@@ -631,8 +639,8 @@ export async function queryCloudInsights(
   }, fpCol);
   const baselineSource = summarized ? {
     ...summarized.source,
-    deferred: new Set([...summarized.source.deferred, ...fingerprintBaselineDeferred]),
-    notEvaluated: new Set([...(summarized.source.notEvaluated ?? [])].filter((id) => !fingerprintBaselineDeferred.has(id))),
+    deferred: new Set([...summarized.source.deferred, ...rawBaselineDeferred]),
+    notEvaluated: new Set([...(summarized.source.notEvaluated ?? [])].filter((id) => !rawBaselineDeferred.has(id))),
   } : undefined;
   const envelope = await handleInsights(body, {
     now: new Date(end),
@@ -644,7 +652,7 @@ export async function queryCloudInsights(
     ipSecurityRows: summarized?.rows.ip ?? ipRows,
     fpAggregateRows: summarized?.rows.fp ?? fpRows,
     fpAggregateRowsByDetector: Object.fromEntries(
-      Object.entries(selectedInputs).filter(([, field]) => field !== fpCol).map(([id]) => [id, alternativeFpRows]),
+      INSIGHT_SCANS.fp.ids.filter((id) => selectedInputs[id] && selectedInputs[id] !== fpCol).map((id) => [id, alternativeFpRows]),
     ),
     selectedInputByDetector: selectedInputs,
     wafSignalRows: summarized?.rows.waf ?? wafRows,
@@ -669,7 +677,7 @@ export async function queryCloudInsights(
   });
   // A follow-up's projection hides the columns other detectors need; only its own count.
   const unavailable = availability.unavailable.filter((d) => !body.detectors || body.detectors.includes(d.id));
-  envelope.insights = envelope.insights.map((card) => fingerprintBaselineDeferred.has(card.id) && card.placeholder ? card
+  envelope.insights = envelope.insights.map((card) => rawBaselineDeferred.has(card.id) && card.placeholder ? card
     : missingCoverage.has(card.id) ? {
     ...card,
     severity: "info" as const,

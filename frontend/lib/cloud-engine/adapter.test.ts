@@ -1947,6 +1947,51 @@ describe("adapter.ts domain route dispatching", () => {
     });
     expect(result.rows[0].p95_ms).toBeGreaterThan(95);
     expect(result.rows[0].p50_ms).toBeLessThan(95);
+
+    vi.mocked(networkFromRollup).mockResolvedValueOnce({
+      shielding_partial: true, intervals,
+      routes: [[JSON.stringify(["IAD", "LHR"]), 5, hist.toBytes()]],
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "prid", "pop", "ottfb"]));
+    const updated = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], start_time: iso(start), end_time: iso(end), top_n: 1, edge_only: false }),
+    }));
+    expect((await updated!.json()).shielding_analysis.rows[0].requests).toBe(7);
+  });
+
+  it("uses the raw median when a negative residual falls into the same histogram bucket as zero", async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext()); });
+    const start = Date.parse("2026-11-01T09:00:00Z");
+    const hist = new Histogram();
+    hist.add(0, 2);
+    vi.mocked(networkFromRollup).mockResolvedValueOnce({
+      shielding_partial: true,
+      intervals: [{ startMs: start, endMs: start + 60_000 }],
+      routes: [[JSON.stringify(["IAD", "LHR"]), 2, hist.toBytes()]],
+    });
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValueOnce(new Set(["edge", "rid", "prid", "pop", "ottfb"]));
+    vi.mocked(ensureCloudRange).mockImplementation(async (_from, to, _signal, _datasets, opts) => {
+      const cols = opts?.projection?.columns ?? [];
+      return {
+        assertCurrent: () => {}, release: vi.fn(), getPresentColumns: async () => new Set(cols),
+        getCustomColumnTypes: () => new Map(),
+        forEachRow: async (_sql: string, visit: (row: Record<string, unknown>) => void) => {
+          for (const [i, id] of ["a", "b", "c"].entries()) {
+            const ts = start + i * 60_000;
+            if (ts >= Date.parse(to)) break;
+            if (cols.includes("prid")) visit({ prid: id, pop: "LHR", ottfb_us: 1_100_000, ts_ms: ts });
+            else visit({ rid: id, pop: "IAD", ottfb_us: i === 0 ? 100_000 : 1_100_000 });
+          }
+        },
+      } as unknown as DuckDBReadContext;
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/network-health", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sections: ["shielding_analysis"], edge_only: false,
+        start_time: new Date(start).toISOString(), end_time: new Date(start + 180_000).toISOString() }),
+    }));
+    expect((await response!.json()).shielding_analysis.rows).toMatchObject([{ requests: 3, p50_ms: 0 }]);
   });
 
   it("says which /network scan is over budget, the columns it reads and how to narrow it", async () => {

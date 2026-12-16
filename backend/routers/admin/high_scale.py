@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from backend import config as svcconfig
 from backend.core.request_context import RequestContext, build_request_context, require_admin
 from backend.core.share_db import (
     PII_IP_KEYS,
@@ -91,6 +92,13 @@ def _execute_request_facts_query(
     import os
 
     from backend.repositories.utils.response_cache import coalesce
+
+    filters = {"host": req.domain, "pop": req.pop, "country": req.country}
+    requested = {field for field, value in filters.items() if value and value.strip()}
+    if requested and (missing := requested.difference(svcconfig.active_log_field_ids(ctx.source))):
+        raise HTTPException(
+            status_code=400, detail=make_error("bad_request", f"Disabled log fields: {', '.join(sorted(missing))}")
+        )
 
     use_cache = "PYTEST_CURRENT_TEST" not in os.environ
     cache_key = (

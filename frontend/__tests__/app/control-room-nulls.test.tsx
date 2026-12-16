@@ -15,6 +15,13 @@ import {
 
 const capturedTraces: Array<{ title?: string; y: unknown[] }> = []
 
+let wafSignalsActive = false
+vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
+  useActiveLogFields: () => ({ ready: true, isFieldActive: (field: string) => field !== 'waf_sig' || wafSignalsActive }),
+  useNgwafCapability: () => true,
+}))
+
 vi.mock('@/components/PlotlyChart', () => ({
   PlotlyChart: ({
     data,
@@ -87,7 +94,18 @@ function Harness({
 }
 
 describe('Control room null/undefined metric handling', () => {
-  it('renders em-dash instead of 0 for null/undefined KPIs across all 4 tabs and keeps chart arrays numeric', () => {
+  it('omits only the logged WAF leaderboard when signal capture is off', () => {
+    const security = () => <Harness ticks={[]} renderTabs={(common) => <SecurityTab {...common} />} />
+    const view = render(security())
+    expect(screen.queryByText('Top WAF Signals')).toBeNull()
+    expect(screen.getByText('WAF Blocked')).toBeInTheDocument()
+    wafSignalsActive = true
+    view.rerender(security())
+    expect(screen.getByText('Top WAF Signals')).toBeInTheDocument()
+    wafSignalsActive = false
+  })
+
+  it('renders em-dashes and chart gaps for null/undefined metrics across all tabs', () => {
     capturedTraces.length = 0
     const partialTick = makeTick({
       requests_per_second: null as unknown as number,
@@ -156,8 +174,37 @@ describe('Control room null/undefined metric handling', () => {
 
     expect(capturedTraces.length).toBeGreaterThan(0)
     for (const trace of capturedTraces) {
-      expect(trace.y.every((v) => typeof v === 'number' && Number.isFinite(v))).toBe(true)
+      expect(trace.y).toEqual(Array(60).fill(null))
     }
+  })
+
+  it('preserves measured zero ratios while skipping missing samples, padding and replayed outages', () => {
+    capturedTraces.length = 0
+    const down = { ...makeTick({ cache_hit_ratio: 1 }), status: 'rt_down' as const }
+    render(
+      <Harness
+        ticks={[makeTick({ cache_hit_ratio: 0.5 }), down, makeTick({ cache_hit_ratio: 0 }), makeTick({})]}
+        renderTabs={(common) => <PerformanceTab {...common} />}
+      />,
+    )
+    const hits = capturedTraces.find((trace) => trace.title === 'Cache Hit Ratio')
+    expect(hits?.y.slice(-5)).toEqual([null, 50, null, 0, null])
+    expect(cardsByTitle('Cache Hit Ratio')[0]).toHaveTextContent('5s: 25.0%')
+  })
+
+  it('does not infer healthy PoPs, protocol mix or pass rate without inputs', () => {
+    capturedTraces.length = 0
+    render(
+      <Harness
+        ticks={[makeTick({ total_requests: 20, pop_count: 2, bot_challenges_issued: 0, bot_challenges_succeeded: 0 })]}
+        renderTabs={(common) => <><SecurityTab {...common} /><NetworkTab {...common} /></>}
+      />,
+    )
+    for (const title of ['Healthy PoPs', 'Pass Rate']) {
+      expect(within(cardsByTitle(title)[0]).getByText('—')).toBeInTheDocument()
+    }
+    const protocols = capturedTraces.filter((trace) => trace.title === 'Protocol Distribution')
+    expect(protocols.map(({ y }) => y.at(-1))).toEqual([null, null, null])
   })
 
   it('preserves genuine 0 values across all 4 tabs', () => {
@@ -175,7 +222,7 @@ describe('Control room null/undefined metric handling', () => {
       shield_fetch_body_bytes: 0,
       waf_blocked: 0,
       status_breakdown: { status_4xx: 0, status_5xx: 0 },
-      bot_challenges_issued: 0,
+      bot_challenges_issued: 1,
       bot_challenges_succeeded: 0,
       bot_challenges_failed: 0,
       bot_detected: 0,
@@ -226,7 +273,6 @@ describe('Control room null/undefined metric handling', () => {
       'Shield Hit Ratio',
       'Shield Fetch Bytes',
       'WAF Blocked',
-      'Challenges Issued',
       'Pass Rate',
       'Bots Detected',
       'DDoS Detected',

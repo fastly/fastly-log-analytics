@@ -158,7 +158,7 @@ def count_to_sum(sql: str) -> str:
 def rollup_problems(detection: Detection, shape: str) -> list[str]:
     """Why ``detection`` cannot read ``shape`` exactly; empty when it can."""
     problems: list[str] = []
-    if detection.window_only or not detection.needs_baseline:
+    if detection.window_only:
         problems.append("reads no baseline")
     missing = fields_read(detection) - set(ROLLUP_SHAPES[shape])
     if missing:

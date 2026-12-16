@@ -13,11 +13,24 @@ from typing import Any
 
 from backend.config import is_rum_enabled
 from backend.core import log_fields as lf_module
-from backend.core.catalog import get_lf_config, resolve_enabled_fields
+from backend.core.catalog import PRESETS, get_lf_config, resolve_enabled_fields
 
 FEATURE_LOG_FIELDS: dict[str, tuple[str, ...]] = {"rum": ("rid",)}
 _FEATURE_ENABLED: dict[str, Callable[[dict[str, Any]], bool]] = {"rum": is_rum_enabled}
 _OWNED_KEY = "feature_enabled_fields"
+
+
+def expand_log_preset(fields: dict[str, Any]) -> dict[str, Any]:
+    """Only omitted groups inherit a preset. An explicit empty list selects core fields."""
+    if fields.get("groups") is not None:
+        return fields
+    preset_name = fields.get("preset")
+    preset = PRESETS.get(preset_name, PRESETS["standard"]) if isinstance(preset_name, str) else PRESETS["standard"]
+    return {
+        **fields,
+        "groups": list(preset["groups"]),
+        "field_overrides": {**preset.get("field_overrides", {}), **(fields.get("field_overrides") or {})},
+    }
 
 
 def _log_fields(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -27,12 +40,12 @@ def _log_fields(cfg: dict[str, Any]) -> dict[str, Any]:
     return log_fields
 
 
-def claim_feature_fields(cfg: dict[str, Any], feature: str) -> None:
-    """Turn on ``feature``'s fields that are off, remembering which ones it turned on."""
+def claim_feature_fields(cfg: dict[str, Any], feature: str) -> bool:
+    """Claim missing fields and return whether the format was updated."""
     enabled = resolve_enabled_fields(get_lf_config(cfg))
     missing = [field for field in FEATURE_LOG_FIELDS[feature] if field not in enabled]
     if not missing:
-        return
+        return False
     log_fields = _log_fields(cfg)
     owned = cfg.setdefault(_OWNED_KEY, {}).setdefault(feature, [])
     for field in missing:
@@ -40,6 +53,7 @@ def claim_feature_fields(cfg: dict[str, Any], feature: str) -> None:
         if field not in owned:
             owned.append(field)
     log_fields["format_hash"] = lf_module.format_hash(log_fields)
+    return True
 
 
 def release_feature_fields(cfg: dict[str, Any], feature: str) -> None:

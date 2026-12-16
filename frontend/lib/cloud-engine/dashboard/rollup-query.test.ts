@@ -34,7 +34,7 @@ import {
   fixturePage,
 } from "./summary-fixtures";
 import { fixtureSource, projectingSource, rangedReadsOnly } from "./test-fixtures";
-import { editSummaryRows } from "./summary-layout-fixture";
+import { editSummaryRows, withAssetRecipe } from "./summary-layout-fixture";
 import { INSIGHTS_RESIDUAL } from "../insights-residual";
 import { INSIGHTS_BASELINE_SUMMARY_SPEC } from "../insights-rollup";
 import { MissingCloudFileError } from "./file-errors";
@@ -259,8 +259,8 @@ describe("published summary revisions", () => {
   it.each([false, true])("discovers a new Assets population across a commit (old read cancelled: %s)", async (cancelOld) => {
     const original = WINDOWS[0];
     const replacement = WINDOWS[1];
-    const beforeBytes = BUFFERS[original.key];
-    const afterBytes = BUFFERS[replacement.key];
+    const beforeBytes = await editSummaryRows(BUFFERS[original.key], withAssetRecipe);
+    const afterBytes = await editSummaryRows(BUFFERS[replacement.key], withAssetRecipe);
     const oldRequests = (await decodeRollup(beforeBytes, 300_000))!.overview!.requests;
     const newRequests = oldRequests + (await decodeRollup(afterBytes, 300_000))!.overview!.requests;
     expect(newRequests).not.toBe(oldRequests);
@@ -277,8 +277,8 @@ describe("published summary revisions", () => {
         listing();
         const files = generation === 1 ? [RAW[0]] : [RAW[0], RAW[1]];
         const summaries = [
-          { ...original, etag: revision(beforeBytes) },
-          ...(generation === 1 ? [] : [{ ...replacement, etag: revision(afterBytes) }]),
+          { ...original, size: beforeBytes.byteLength, etag: revision(beforeBytes) },
+          ...(generation === 1 ? [] : [{ ...replacement, size: afterBytes.byteLength, etag: revision(afterBytes) }]),
         ];
         const delta = url.searchParams.has("since_generation");
         return Response.json({

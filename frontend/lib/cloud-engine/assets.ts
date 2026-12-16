@@ -17,6 +17,7 @@ import { analyticsFiltersToSql, extractFilterFieldNames, rangeServiceSql } from 
 export const LARGE_UNCOMPRESSED_THRESHOLD_BYTES = 10240;
 export const LOW_TTL_THRESHOLD_SECONDS = 3600;
 export const ASSET_SOURCES = GENERATED_WIDGET_PREREQS.assets_shield_panels.required_fields ?? [];
+export const ASSET_KEY_VERSION = 2;
 
 export function missingAssetFields(
   active: ReadonlySet<string> | null,
@@ -56,7 +57,7 @@ export interface DimRowInput {
   sum_origin_ms?: number;
   origin_Count?: number;
   origin_count?: number;
-  /** High-Scale's flags: the encoding is exactly gzip/br/deflate; the URL is compressible text. */
+  /** High-Scale's flags: the encoding is exactly gzip/br/deflate/zstd; the URL is compressible text. */
   is_compressed?: number | boolean;
   is_compressible?: number | boolean;
 }
@@ -96,6 +97,7 @@ export function selectAssetsSections<T extends ReturnType<typeof emptyAssetsAggr
   }
   if (!sections?.length) return out;
   const keys = new Set(sections.flatMap((section) => SECTION_KEYS[section] ?? []));
+  if (out.missing_fields.length) keys.add("missing_fields");
   return Object.fromEntries(Object.entries(out).filter(([key]) => keys.has(key))) as T;
 }
 

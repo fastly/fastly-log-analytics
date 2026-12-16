@@ -339,18 +339,18 @@ pub fn managed_field(field: &Value) -> bool {
 }
 
 pub fn merge_scoring_custom_fields(log_fields: &mut Value) {
-    let mut existing: Vec<Value> = log_fields["custom_fields"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    existing.retain(|cf| {
-        cf["name"]
-            .as_str()
-            .is_none_or(|name| !scoring_field_names().contains(&name))
-    });
-    existing.extend(scoring_custom_fields());
-    if let Some(obj) = log_fields.as_object_mut() {
-        obj.insert("custom_fields".into(), Value::Array(existing));
+    let Some(custom) = log_fields["custom_fields"].as_array_mut() else {
+        return;
+    };
+    for field in scoring_custom_fields() {
+        if let Some(submitted) = custom.iter_mut().find(|v| v["name"] == field["name"]) {
+            // Keep the original definition and commit flag for validate_fields to check.
+            if submitted["enabled"] == false {
+                submitted["enabled"] = json!(true);
+            }
+        } else {
+            custom.push(field);
+        }
     }
 }
 
@@ -1364,6 +1364,18 @@ fn scoring_fos_prefix(service: &Service) -> String {
     format!("{}processed/scoring/", crate::ingest::scope(service))
 }
 
+fn update_scoring_snapshot(service: &mut Service) -> Result<(), Error> {
+    // A scoring-only update doesn't activate staged logging edits.
+    if let Some(snapshot) = service.deployed_snapshot.as_mut() {
+        snapshot["scoring"] = serialize(&service.scoring)?;
+        snapshot["updated_at"] = service.updated_at.into();
+        snapshot["last_activated_version"] = service.last_activated_version.into();
+    } else {
+        service.deployed_snapshot = Some(service_snapshot_value(service)?);
+    }
+    Ok(())
+}
+
 fn save_scoring_service(
     context: &Context<'_, impl Runtime>,
     record: &Record,
@@ -1371,7 +1383,7 @@ fn save_scoring_service(
     actor: &str,
     event: &str,
 ) -> Result<String, Error> {
-    service.deployed_snapshot = Some(service_snapshot_value(service)?);
+    update_scoring_snapshot(service)?;
     save_service(context, record, service, actor, event)?;
     let updated = context
         .get(&format!("svc:{}", service.service_id))?
@@ -3360,6 +3372,14 @@ pub fn route(
                 return Err(Error::new(409, "service_torn_down"));
             }
             require_scoring_mutable(context, sid, &service)?;
+            let mut fields = service.log_fields.clone();
+            merge_scoring_custom_fields(&mut fields);
+            super::validate_fields(
+                &fields,
+                Some(&service.log_fields),
+                &service.retired_custom_fields,
+                true,
+            )?;
             if super::audit_outbox_len(&record) >= super::AUDIT_OUTBOX_LIMIT {
                 return Err(Error::new(409, "audit_archive_required"));
             }
@@ -4114,7 +4134,7 @@ fn apply_scoring_snippet_change(
         };
 
         service.last_activated_version = Some(activated_draft);
-        service.deployed_snapshot = Some(service_snapshot_value(&service)?);
+        update_scoring_snapshot(&mut service)?;
         if let Err(err) = save_service_recovery_capped(context, &mid_record, &service, actor, event)
         {
             let _ = context.api(

@@ -244,6 +244,21 @@ describe("Cloud endpoint bridges", () => {
       .toEqual({ "u-guest": "2026-01-05T09:30:00Z", "u-new": "2026-01-04T00:00:00Z" });
   });
 
+  it("keeps complete days after a sampling change without comparing earlier unproven days", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      from: 0, to: 3 * 86400, days: [
+        { day: 0, requests: 1000, ingested_rows: 100 },
+        { day: 86400, requests: 1000, ingested_rows: 300 },
+        { day: 2 * 86400, requests: 1000, expected_rows: 500, ingested_rows: 500 },
+      ],
+    })));
+    const body = await (await handleCloudAnalyticalRequest(request("/api/admin/log-accounting?hours=72")))!.json();
+    expect(body).toMatchObject({
+      available: true, from_ts: new Date(2 * 86400 * 1000).toISOString(),
+      totals: { fastly_requests: 500, our_rows: 500, gap: 0 }, sustained_loss: null,
+    });
+  });
+
   it("raises a sustained-loss alert for the longest run of 2+ days at a 5% gap like High-Scale", async () => {
     const day = (n: number, expected: number, ingested: number) =>
       ({ day: n * 86400, expected_rows: expected, ingested_rows: ingested });

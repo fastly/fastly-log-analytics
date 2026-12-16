@@ -28,7 +28,7 @@ export interface StreamingSecondaryChartsProps {
   }
   durationDistData: PlotlyTrace[]
   objectTypeData: PlotlyTrace[]
-  streamingFormatRows: Array<{ streaming_format: string; session_count: number }>
+  streamingFormatRows: Array<{ streaming_format: string; session_count: number | null }>
 }
 
 export function StreamingSecondaryCharts({

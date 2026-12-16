@@ -240,10 +240,12 @@ type ScoringFieldEntry = {
 
 function SessionScoringFieldsSection({
   fields,
+  editable,
   onToggleField,
   onToggleAll,
 }: {
   fields: ScoringFieldEntry[]
+  editable: boolean
   onToggleField: (name: string, enabled: boolean) => void
   onToggleAll: (enabled: boolean) => void
 }) {
@@ -252,10 +254,12 @@ function SessionScoringFieldsSection({
   return (
     <CollapsibleSectionShell
       checked={anyEnabled}
+      disabled={!editable}
       onCheckedChange={(checked) => onToggleAll(checked)}
       headerContent={
         <>
           <h4 className="text-xs font-bold tracking-tight uppercase text-foreground/80">Session Scoring Fields</h4>
+          {!editable && <Badge variant="secondary" className="text-[9px] h-3.5 px-1 font-bold">LOCKED</Badge>}
           <span className="text-[10px] text-muted-foreground ml-1">+{totalBytes} bytes</span>
         </>
       }
@@ -273,6 +277,7 @@ function SessionScoringFieldsSection({
                 <Checkbox
                   id={`scoring-field-${field.name}`}
                   checked={enabled}
+                  disabled={!editable}
                   onCheckedChange={(c) => onToggleField(field.name, c === true)}
                   className="mt-0.5"
                 />
@@ -464,6 +469,7 @@ export function StandardFieldsStep({
           {(scoringCustomFields.length > 0 || capture === 'attached') && (
             <SessionScoringFieldsSection
               fields={scoringCustomFields}
+              editable={capture === 'attached'}
               onToggleField={toggleScoringField}
               onToggleAll={toggleAllScoringFields}
             />

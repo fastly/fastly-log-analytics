@@ -23,6 +23,7 @@ import {
 
 const FIVE_MINUTES_MS = 300_000;
 const SAMPLE_K = 300;
+const CITY_SERIES = ["city", "metro_city"] as const;
 
 const PRESENT = [
   "dims/country",
@@ -33,6 +34,7 @@ const PRESENT = [
   "series5/overall",
   "series5/asn",
   "series5/city",
+  "series5/metro_city",
   "series5/origin",
   "quality/overall",
   "quality/asn",
@@ -302,7 +304,7 @@ export const SHIELDING_PREFLIGHT_RESIDUAL: RollupResidual = {
  * `sample`) so fresh minutes stay on the summary path.
  */
 export const NETWORK_RESIDUAL: RollupResidual = {
-  id: "network-residual-v9",
+  id: "network-residual-v10",
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -443,8 +445,9 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           const lat = toFiniteNumber(latCol[i]);
           const lon = toFiniteNumber(lonCol[i]);
           const metroRaw = toFiniteNumber(metroCol[i]);
-          const metroStr =
-            metroRaw !== null && Number.isInteger(metroRaw) && metroRaw > 0 ? String(metroRaw) : null;
+          const metro = metroRaw !== null && Number.isInteger(metroRaw) && metroRaw > 0 && metroRaw < 2 ** 63
+            ? metroRaw : null;
+          const metroStr = metro?.toString() ?? null;
 
           const ttfb = toFiniteNumber(ttfbCol[i]);
           const ttfbUs = ttfb !== null ? Math.round(ttfb * 1e6) : null;
@@ -478,19 +481,23 @@ export const NETWORK_RESIDUAL: RollupResidual = {
           if (rtt !== null) (sAsn.hists.rtt ??= new Histogram()).add(Math.round(rtt));
 
           if (rawCity !== null) {
-            const sCity = getOrCreateSeriesBucket(series5, "city", cityKey, step);
-            sCity.requests += 1;
-            if (s5) sCity.status5xx += 1;
-            if (ploss !== null) { sCity.plossSum += ploss; sCity.plossCount += 1; }
-            if (lat !== null && lon !== null) {
-              sCity.latSum += lat;
-              sCity.lonSum += lon;
-              sCity.geoCount += 1;
+            const mapKey = rawCountry === null ? JSON.stringify([null, rawCity]) : cityKey;
+            for (const field of CITY_SERIES) {
+              if (field === "metro_city" && metroStr === null) continue;
+              const sCity = getOrCreateSeriesBucket(series5, field, mapKey, step);
+              sCity.requests += 1;
+              if (s5) sCity.status5xx += 1;
+              if (ploss !== null) { sCity.plossSum += ploss; sCity.plossCount += 1; }
+              if (lat !== null && lon !== null) {
+                sCity.latSum += lat;
+                sCity.lonSum += lon;
+                sCity.geoCount += 1;
+              }
+              if (metro !== null && (sCity.label === null || metro < Number(sCity.label))) {
+                sCity.label = metroStr;
+              }
+              if (rtt !== null) (sCity.hists.rtt ??= new Histogram()).add(Math.round(rtt));
             }
-            if (metroStr !== null && (sCity.label === null || metroStr < sCity.label)) {
-              sCity.label = metroStr;
-            }
-            if (rtt !== null) (sCity.hists.rtt ??= new Histogram()).add(Math.round(rtt));
           }
 
           const edge = toBoolean(edgeCol[i]);

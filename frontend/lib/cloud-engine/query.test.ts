@@ -14,6 +14,18 @@ import {
 } from "./query";
 
 describe("cloud-engine query module", () => {
+  it("filters presets by all logged inputs, not aliases like hits", () => {
+    const active = new Set(["cache", "url", "ttl", "age", "waf", "ip", "status"]);
+    const names = () => getQueryPresets("svc-1", "logs", active).map((preset) => preset.name);
+    expect(names()).toContain("Low-TTL cached objects");
+    expect(names()).not.toContain("WAF blocked & flagged requests");
+    expect(names()).not.toContain("Edge vs shield request split");
+    active.delete("age");
+    expect(names()).not.toContain("Low-TTL cached objects");
+    active.clear();
+    expect(names()).toEqual(["Sample rows", "Row count"]);
+  });
+
   it("returns 26 presets across 6 categories starting with canonical presets", () => {
     const presets = getQueryPresets("svc-1");
     expect(presets).toHaveLength(26);

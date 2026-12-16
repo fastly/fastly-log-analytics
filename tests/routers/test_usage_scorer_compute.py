@@ -12,7 +12,7 @@ HOUR1 = HOUR0 + 3600
 SENTINEL = "-".join(["scorer", "sentinel", "4242"])
 
 
-def _client(monkeypatch, scoring, metrics=None, token=SENTINEL, logged=None, sample_rate=100):
+def _client(monkeypatch, scoring, metrics=None, token=SENTINEL, logged=None, sample_rate=100, audit=()):
     calls = []
     logged_calls = []
 
@@ -26,7 +26,7 @@ def _client(monkeypatch, scoring, metrics=None, token=SENTINEL, logged=None, sam
         logged_calls.append((service_id, start_epoch, end_epoch))
         if isinstance(logged, Exception):
             raise logged
-        return logged or []
+        return [(hour, count) for hour, count in logged or [] if start_epoch <= hour < end_epoch]
 
     cfg = {"provisioning": {"sample_rate": sample_rate}}
     if scoring is not None:
@@ -36,6 +36,7 @@ def _client(monkeypatch, scoring, metrics=None, token=SENTINEL, logged=None, sam
     monkeypatch.setattr(usage, "get_fastly_api_key", lambda _sid: token)
     monkeypatch.setattr(usage, "api_key_or_mock", lambda value: value)
     monkeypatch.setattr("backend.config.load_config", lambda _sid: cfg)
+    monkeypatch.setattr("backend.core.metadata.list_audit", lambda *a, **kw: audit)
 
     app = FastAPI()
     app.include_router(usage.usage_router)
@@ -161,6 +162,51 @@ def test_scorer_compute_scales_logged_preflights_by_the_sample_rate(monkeypatch)
     assert body.requests == 1_000
     assert body.data[0].app_requests == 1_000
     assert calls == []
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("change_at", ["2026-01-01T00:45:00Z", "2026-01-01T01:00:00Z"])
+def test_logged_scorer_only_scales_whole_hours_after_rate_change(monkeypatch, change_at):
+    client, _, _ = _client(
+        monkeypatch,
+        {"scoring_service_id": "svc-scorer"},
+        token="",
+        logged=[(HOUR0, 200), (HOUR1, 250)],
+        sample_rate=25,
+        audit=[
+            {
+                "event_type": "logging_settings_update",
+                "timestamp": change_at,
+                "details": {"sample_rate": {"from": 100, "to": 25}},
+            }
+        ],
+    )
+    body = UsageComputeResponse.model_validate(client.get("/api/usage/compute", params=RANGE).json())
+    assert body.source == "logged"
+    assert body.requests == 1000
+    assert body.covered_from == "2026-01-01T01:00:00Z"
+
+
+@pytest.mark.no_postgres
+def test_logged_scorer_does_not_apply_later_settings_to_earlier_range(monkeypatch):
+    client, _, logged_calls = _client(
+        monkeypatch,
+        {"scoring_service_id": "svc-scorer"},
+        token="",
+        logged=[(HOUR0, 25)],
+        sample_rate=25,
+        audit=[
+            {
+                "event_type": "logging_settings_update",
+                "timestamp": "2026-01-02T00:00:00Z",
+                "details": {"sample_rate": {"from": 100, "to": 25}},
+            }
+        ],
+    )
+    body = UsageComputeResponse.model_validate(client.get("/api/usage/compute", params=RANGE).json())
+    assert body.source == "unavailable"
+    assert body.sample_rate is None and not body.data
+    assert logged_calls == []
 
 
 @pytest.mark.no_postgres

@@ -36,7 +36,7 @@ _FORMAT_KEY_RE = re.compile(r'"([A-Za-z0-9_]+)"\s*:')
 def _format_field_names(endpoints: list[LoggingEndpoint]) -> set[str]:
     fields: set[str] = set()
     for ep in endpoints:
-        if ep.format_string:
+        if ep.response_condition != "rum_log_condition" and ep.format_string:
             fields.update(_FORMAT_KEY_RE.findall(ep.format_string))
     return fields
 

@@ -182,6 +182,8 @@ export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix
 export function AssetsHotspotsSection({
   largeUncompressed,
   lowTtl,
+  encodingUnavailable = false,
+  ttlUnavailable = false,
   isLoading,
   isDeferred = false,
   urlFilterHrefPrefix,
@@ -189,6 +191,8 @@ export function AssetsHotspotsSection({
 }: {
   largeUncompressed: LargeUncompressedRow[]
   lowTtl: LowTtlRow[]
+  encodingUnavailable?: boolean
+  ttlUnavailable?: boolean
   isLoading: boolean
   isDeferred?: boolean
   urlFilterHrefPrefix: string
@@ -206,7 +210,7 @@ export function AssetsHotspotsSection({
           <button
             onClick={() => onSelectHelp({
               title: 'Large Uncompressed Assets',
-              calculated: 'Identified by scanning static asset requests (with text-based compressible headers like Javascript, CSS, HTML, SVG, Fonts, JSON) that were served without any gzip or Brotli (br) encoding where the file size is at least 10 KB.',
+              calculated: 'JavaScript, CSS, HTML, SVG and JSON files averaging at least 10 KiB without gzip, Brotli, deflate or zstd encoding.',
               means: 'Lists specific raw files that are being delivered completely uncompressed, consuming massive excess CDN egress bandwidth and dragging down user load speed performance.',
               action: 'Verify your Fastly Gzip/Brotli rules are active for this content-type. If the file is extremely large, check if your origin server is stripping or missing Accept-Encoding headers, or check if the asset has a Cache-Control header preventing compression.',
             })}
@@ -217,9 +221,11 @@ export function AssetsHotspotsSection({
           </button>
         </h3>
         <p className="text-xs text-muted-foreground mb-4">
-          Compressible assets served without compression (br or gzip), consuming excessive origin & CDN bandwidth.
+          Compressible assets served without gzip, Brotli, deflate or zstd encoding.
         </p>
-        <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />
+        {encodingUnavailable
+          ? <DeferredBlock message="Scan unavailable. The selected range is missing resp_header_content_encoding." />
+          : <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />}
       </div>
 
       <div
@@ -245,7 +251,9 @@ export function AssetsHotspotsSection({
         <p className="text-xs text-muted-foreground mb-4">
           Static resources receiving repeated Cache MISSes, potentially due to low/zero TTL configurations.
         </p>
-        <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />
+        {ttlUnavailable
+          ? <DeferredBlock message="Scan unavailable. The selected range is missing ttl." />
+          : <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} />}
       </div>
     </div>
   )

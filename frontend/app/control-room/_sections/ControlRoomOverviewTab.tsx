@@ -10,6 +10,7 @@ import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
 import { formatDate, buildServiceHref, CHART_COLORS } from '@/lib/utils'
 import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
+import { sparseCount, statusCount } from './useControlRoomStream'
 import {
   type MetricsData,
   type MetricsTick,
@@ -251,7 +252,7 @@ export function OverviewTab({
           yAxisSuffix=" req/s"
           helpText="Per-second request count across all PoPs. Sudden spikes may indicate traffic surges, bot activity, or DDoS events."
           traces={seriesTraces(series, [
-            ['Requests', CHART_COLORS.info, (d) => d.total_requests ?? d.requests_per_second ?? 0],
+            ['Requests', CHART_COLORS.info, (d) => d.total_requests ?? d.requests_per_second],
           ])}
         />
         <RealtimeChart
@@ -260,11 +261,11 @@ export function OverviewTab({
           stacked
           helpText="Per-second breakdown by HTTP status class. 2xx = success, 3xx = redirects, 4xx = client errors (broken links, auth failures), 5xx = origin/server errors."
           traces={seriesTraces(series, [
-            ['1xx', CHART_COLORS.neutral, (d) => d.status_breakdown?.status_1xx ?? 0],
-            ['2xx', '#22c55e', (d) => d.status_breakdown?.status_2xx ?? 0],
-            ['3xx', CHART_COLORS.info, (d) => d.status_breakdown?.status_3xx ?? 0],
-            ['4xx', '#eab308', (d) => d.status_breakdown?.status_4xx ?? 0],
-            ['5xx', CHART_COLORS.danger, (d) => d.status_breakdown?.status_5xx ?? 0],
+            ['1xx', CHART_COLORS.neutral, (d) => statusCount(d, 'status_1xx')],
+            ['2xx', '#22c55e', (d) => statusCount(d, 'status_2xx')],
+            ['3xx', CHART_COLORS.info, (d) => statusCount(d, 'status_3xx')],
+            ['4xx', '#eab308', (d) => statusCount(d, 'status_4xx')],
+            ['5xx', CHART_COLORS.danger, (d) => statusCount(d, 'status_5xx')],
           ])}
         />
       </div>
@@ -275,9 +276,9 @@ export function OverviewTab({
           stacked
           helpText="Hit = served from edge cache, Miss = fetched from origin and cached, Pass = bypassed cache entirely (uncacheable or VCL pass rules). A growing Pass ratio may indicate misconfigured cache rules."
           traces={seriesTraces(series, [
-            ['Hit', '#22c55e', (d) => d.total_hits ?? 0],
-            ['Miss', '#f97316', (d) => d.total_miss ?? 0],
-            ['Pass', CHART_COLORS.neutral, (d) => d.total_pass ?? 0],
+            ['Hit', '#22c55e', (d) => d.total_hits],
+            ['Miss', '#f97316', (d) => d.total_miss],
+            ['Pass', CHART_COLORS.neutral, (d) => d.total_pass],
           ])}
         />
         <RealtimeChart
@@ -287,8 +288,8 @@ export function OverviewTab({
           y2AxisSuffix="%"
           helpText="Left axis: requests reaching your origin per second. Right axis: cache hit ratio — when it drops, more requests flow through to origin."
           traces={seriesTraces(series, [
-            ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
-            ['Cache Hit %', '#22c55e', (d) => (d.cache_hit_ratio ?? 0) * 100, 'y2'],
+            ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second],
+            ['Cache Hit %', '#22c55e', (d) => d.cache_hit_ratio == null ? null : d.cache_hit_ratio * 100, 'y2'],
           ])}
         />
       </div>
@@ -308,7 +309,7 @@ export function OverviewTab({
                 ['302', '#93c5fd'],
                 ['304', '#6366f1'],
               ] as const
-            ).map(([c, col]) => [c, col, (d: MetricsData) => d.status_detail?.[c] ?? 0]),
+            ).map(([c, col]) => [c, col, (d: MetricsData) => sparseCount(d.status_detail, c)]),
           )}
         />
         <RealtimeChart
@@ -330,7 +331,7 @@ export function OverviewTab({
                 ['503', '#991b1b'],
                 ['504', '#7f1d1d'],
               ] as const
-            ).map(([c, col]) => [c, col, (d: MetricsData) => d.status_detail?.[c] ?? 0]),
+            ).map(([c, col]) => [c, col, (d: MetricsData) => sparseCount(d.status_detail, c)]),
           )}
         />
       </div>

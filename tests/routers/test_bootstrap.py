@@ -843,9 +843,10 @@ async def test_sse_real_metrics_shape(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.no_postgres
 async def test_sse_rt_down_payload(monkeypatch):
     frame = await _drive_sse_with_payload(monkeypatch, error_tick_payload())
-    assert frame["status"] == "rt_down" and frame["data"]["requests_per_second"] == 0
+    assert frame["status"] == "rt_down" and frame["data"]["requests_per_second"] is None
 
 
 def test_correlate_unknown_dimension_400(admin_client):

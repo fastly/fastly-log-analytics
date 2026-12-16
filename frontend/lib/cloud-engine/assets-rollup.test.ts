@@ -4,13 +4,16 @@ vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["ttl", "resp_header_content_encoding"]),
 }));
 import { queryAssetsAggregates } from "./assets";
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { ASSETS_RESIDUAL } from "./assets-residual";
+import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, type Rollup, type RollupResult } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { fixtureSource } from "./dashboard/test-fixtures";
-import { addFixtureCapture } from "./dashboard/summary-layout-fixture";
+import { addFixtureCapture, editSummaryRows, withAssetRecipe, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -26,6 +29,13 @@ beforeAll(async () => {
   const { files, buffers } = FIXTURES.origin;
   const summaries = [...files("window"), ...files("hour").filter(f => f.key.includes("-c4-")), ...files("day")];
   await addFixtureCapture(buffers, files("raw"), summaries, captured);
+  for (const fixture of Object.values(FIXTURES)) {
+    for (const entry of fixture.fixtures) {
+      if (entry.kind === "raw") continue;
+      fixture.buffers[entry.key] = await withSummaryLayout(await editSummaryRows(fixture.buffers[entry.key], withAssetRecipe));
+      entry.size = fixture.buffers[entry.key].byteLength;
+    }
+  }
 }, 60_000);
 
 async function rollupOf(fixture: Fixture, list: ManifestFile[], stepMs = 300_000): Promise<RollupResult> {
@@ -141,6 +151,38 @@ describe("assetsAggregatesFromRollup", () => {
   const empty = (): Rollup => ({ dims: new Map(), series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set() });
   const result = (rollup: Rollup): RollupResult => ({ rollup, dataFromMs: T0, dataThroughMs: T1 });
 
+  it("uses the path, not the query or fragment, and counts zstd in residual files", async () => {
+    const residual = ASSETS_RESIDUAL.accumulate(T0, T1);
+    await residual.add(parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0), new Date(T0 + 1)] },
+      { name: "url", type: "STRING", data: ["/app.JS?build=2", "/dynamic#app.css"] },
+      { name: "resp_header_content_encoding", type: "STRING", data: ["ZSTD", null] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(2).fill(fixtureSourceMarker(captured)) },
+    ] }));
+    const out = assetsAggregatesFromRollup(result(residual.finish()), body());
+    expect(out?.asset_type_breakdown).toEqual(expect.arrayContaining([
+      expect.objectContaining({ asset_type: "JavaScript/CSS", compression_rate: 1 }),
+      expect.objectContaining({ asset_type: "API/Dynamic", requests: 1 }),
+    ]));
+    expect(out?.compression_performance).toContainEqual(expect.objectContaining({ content_encoding: "zstd" }));
+  });
+
+  it("rejects a mixed range containing an old five-part key even if the request total matches", async () => {
+    const asset = { requests: 1, respBytes: 2, ttfbSum: 3, originWaitSum: 0, originRequests: 0 };
+    const full = await rollupOf("origin", FIXTURES.origin.files("window"));
+    const data = result({
+      ...empty(), overview: { ...full.rollup.overview!, requests: 2 },
+      assets: new Map([
+        [JSON.stringify(["API/Dynamic", "HIT", "zstd", 0, 0]), asset],
+        [JSON.stringify(["JavaScript/CSS", "HIT", "zstd", 1, 1, 2]), asset],
+      ]),
+    });
+    expect(assetsAggregatesFromRollup(data, body())).toBeNull();
+    data.rollup.assets!.delete(JSON.stringify(["JavaScript/CSS", "HIT", "zstd", 1, 1, 2]));
+    data.rollup.overview!.requests = 1;
+    expect(assetsAggregatesFromRollup(data, body())).toBeNull();
+  });
+
   it("falls back when a summary cut the keys, lacks them, or folds non-ASCII text", async () => {
     const full = await rollupOf("origin", FIXTURES.origin.files("window"));
     const cut = { ...full.rollup, truncated: new Set(["assets/asset"]) };
@@ -149,7 +191,7 @@ describe("assetsAggregatesFromRollup", () => {
     const asset = { requests: 1, respBytes: 2, ttfbSum: 3, originWaitSum: 0, originRequests: 0 };
     const accented: Rollup = {
       ...empty(), overview: { ...full.rollup.overview!, requests: 1 },
-      assets: new Map([[JSON.stringify(["API/Dynamic", "HÍT", "uncompressed", 0, 0]), asset]]),
+      assets: new Map([[JSON.stringify(["API/Dynamic", "HÍT", "uncompressed", 0, 0, 2]), asset]]),
     };
     expect(assetsAggregatesFromRollup(result(accented), body())).toBeNull();
     const caught: Rollup = { ...full.rollup, fields: new Map([...full.rollup.fields, ["cache_status", new Map([["HIT", 1]])]]) };
@@ -158,24 +200,24 @@ describe("assetsAggregatesFromRollup", () => {
     expect(assetsAggregatesFromRollup(result(caught), body())).not.toBeNull();
   });
 
-  it("treats the OTHER key as a null cache, which an include drops and an exclude keeps", async () => {
+  it("treats the UNKNOWN key as a null cache, which an include drops and an exclude keeps", async () => {
     const asset = (requests: number) => ({ requests, respBytes: 10 * requests, ttfbSum: 0, originWaitSum: 0, originRequests: 0 });
     const rollup: Rollup = {
       ...empty(), overview: { ...(await rollupOf("origin", FIXTURES.origin.files("window"))).rollup.overview!, requests: 5 },
       fields: new Map([["cache", new Map([["HIT", 2]])]]),
       present: new Set(captured.map(field => `ins_source/${field}`)),
-      assets: new Map([[JSON.stringify(["API/Dynamic", "HIT", "uncompressed", 0, 0]), asset(2)], [JSON.stringify(["API/Dynamic", "OTHER", "uncompressed", 0, 0]), asset(3)]]),
+      assets: new Map([[JSON.stringify(["API/Dynamic", "HIT", "uncompressed", 0, 0, 2]), asset(2)], [JSON.stringify(["API/Dynamic", "UNKNOWN", "uncompressed", 0, 0, 2]), asset(3)]]),
     };
     const total = (filters: unknown) => assetsAggregatesFromRollup(result(rollup), body({ filters }))?.summary.total_requests;
     expect(total(undefined)).toBe(5);
-    expect(total({ cache: { mode: "include", values: ["HIT", "OTHER"] } })).toBe(2);
-    expect(total({ cache: { mode: "exclude", values: ["OTHER"] } })).toBe(5);
+    expect(total({ cache: { mode: "include", values: ["HIT", "UNKNOWN"] } })).toBe(2);
+    expect(total({ cache: { mode: "exclude", values: ["UNKNOWN"] } })).toBe(5);
     expect(total({ cache: { mode: "exclude", values: ["HIT"] } })).toBe(3);
     expect(assetsAggregatesFromRollup(result(rollup), body())?.cache_performance)
       .toEqual(expect.arrayContaining([expect.objectContaining({ cache_status: "UNKNOWN", requests: 3 })]));
     expect(assetsAggregatesFromRollup(result(rollup), body())?.summary.overall_hit_ratio).toBe(100);
-    const logsOther = { ...rollup, fields: new Map([["cache", new Map([["HIT", 2], ["OTHER", 1]])]]) };
-    expect(assetsAggregatesFromRollup(result(logsOther), body({ filters: { cache: { mode: "exclude", values: ["HIT"] } } })))
+    const logsUnknown = { ...rollup, fields: new Map([["cache", new Map([["HIT", 2], ["UNKNOWN", 1]])]]) };
+    expect(assetsAggregatesFromRollup(result(logsUnknown), body({ filters: { cache: { mode: "exclude", values: ["HIT"] } } })))
       .toBeNull();
   });
 
@@ -252,12 +294,29 @@ describe("assetsFromRollup", () => {
     expect(partial!.compression_performance).toEqual(full!.compression_performance);
   });
 
+  it("repairs just the old recipe interval when current and old summaries overlap a query", async () => {
+    const windows = files("window");
+    const old = windows[0];
+    const legacy = await withSummaryLayout(await editSummaryRows(buffers[old.key], rows => rows.map(row =>
+      row.bundle === "assets" ? { ...row, value: JSON.stringify(JSON.parse(String(row.value)).slice(0, 5)) } : row,
+    )));
+    const mixed = fixtureSource(
+      [fixturePage(files("raw"))],
+      { ...buffers, [old.key]: legacy },
+      { json: [], files: [] },
+      [fixturePage([{ ...old, size: legacy.byteLength }, ...windows.slice(1)])],
+    );
+    const current = await assetsFromRollup("/api/assets/aggregates", body(), source());
+    const repaired = await assetsFromRollup("/api/assets/aggregates", body(), mixed);
+    expect(repaired).toEqual(current);
+    expect(files("raw").filter(file => mixed.log.files.includes(file.key)).map(file => file.start)).toEqual([old.start]);
+  });
+
   it("falls back to ASSETS_RESIDUAL only for a summary slice stripped of ins_source field claims", async () => {
     const net = FIXTURES.origin;
     const allWindows = net.files("window");
     const strippedWin = allWindows[0];
     const buffers = { ...net.buffers };
-    const { editSummaryRows, withSummaryLayout } = await import("./dashboard/summary-layout-fixture");
     buffers[strippedWin.key] = await withSummaryLayout(await editSummaryRows(
       buffers[strippedWin.key],
       (rows) => [
@@ -339,7 +398,7 @@ describe("queryAssetsAggregates sections", () => {
 
   it("answers only the named sections, each as the full response has it", async () => {
     const range = { start_time: body().start_time, end_time: body().end_time, engine: lease.readContext() };
-    const full = await queryAssetsAggregates(range) as Record<string, unknown>;
+    const full = await queryAssetsAggregates(range);
     expect(Object.keys(full).sort()).toEqual([
       "asset_type_breakdown", "cache_performance", "compression_performance", "large_uncompressed_assets",
       "low_ttl_assets", "missing_fields", "summary",
@@ -347,11 +406,15 @@ describe("queryAssetsAggregates sections", () => {
     // The fixture URLs carry no extension, so High-Scale's rules find no static low-TTL hotspot.
     expect(full.low_ttl_assets).toEqual([]);
     const hotspots = await queryAssetsAggregates({ ...range, sections: ["large_uncompressed_assets", "low_ttl_assets"] });
-    expect(hotspots).toEqual({ large_uncompressed_assets: full.large_uncompressed_assets, low_ttl_assets: full.low_ttl_assets });
-    const summary = await queryAssetsAggregates({ ...range, sections: ["summary"] }) as Record<string, unknown>;
+    expect(hotspots).toEqual({
+      large_uncompressed_assets: full.large_uncompressed_assets,
+      low_ttl_assets: full.low_ttl_assets,
+      ...(full.missing_fields.length ? { missing_fields: full.missing_fields } : {}),
+    });
+    const summary = await queryAssetsAggregates({ ...range, sections: ["summary"] });
     expect(Object.keys(summary).sort())
       .toEqual(["asset_type_breakdown", "cache_performance", "compression_performance", "missing_fields", "summary"]);
-    for (const key of Object.keys(summary)) expect(summary[key]).toEqual(full[key]);
+    expect(full).toMatchObject(summary);
     expect(await queryAssetsAggregates({ ...range, sections: [] })).toEqual(full);
     const none = { ...range, end_time: range.start_time };
     expect(await queryAssetsAggregates({ ...none, sections: ["low_ttl_assets"] })).toEqual({ low_ttl_assets: [] });

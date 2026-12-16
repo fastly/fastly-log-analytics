@@ -11,6 +11,7 @@ import { adminFetch, client, unwrapClient, queryKeys } from '@/lib/api'
 import { useFilterStore } from '@/stores/filterStore'
 import {
   useEffectiveServiceId,
+  useBootstrapCacheSelector,
   useBootstrapResolved,
   useFieldLabel,
   useLogFieldsCatalog,
@@ -27,7 +28,7 @@ import { QueryAccelerationBadge } from '@/components/QueryAccelerationBadge'
 import { applyUrlFiltersJsonToStore, downloadAsCsv } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { buildQueryRequest, buildStructuredSql, isNumericType } from '@/lib/sqlBuilder'
-import { NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
+import { activeLogFieldIds, NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import { parseJsonAsync } from '@/lib/workers/parseJson'
 import type { components } from '@/types/api.generated'
 import {
@@ -253,8 +254,12 @@ function QueryPageInner() {
     return structuredSql
   }, [mode, rawSql, pipeExpr, structuredTableName, extraNumericColumns, structuredSql])
 
+  const presetFields = useBootstrapCacheSelector(
+    (data) => activeLogFieldIds(data as components['schemas']['BootstrapResponse'] | undefined, activeServiceId),
+    undefined,
+  )
   const { data: presets } = useQuery({
-    queryKey: queryKeys.presets(activeServiceId),
+    queryKey: [...queryKeys.presets(activeServiceId), presetFields],
     queryFn: async ({ signal }) => (await unwrapClient(client.GET('/api/presets', { signal }))) ?? [],
     enabled: !!activeServiceId,
     staleTime: 5 * 60_000,

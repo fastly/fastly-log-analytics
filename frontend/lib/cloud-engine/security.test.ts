@@ -563,6 +563,30 @@ describe("security cloud-engine module (F20)", () => {
     expect(ACTIVE_CLIENTS_LIMIT).toBe(100);
   });
 
+  it("reports quality only for valid RTT pairs and never exports a missing minimum as a tunnel", async () => {
+    const rows = [
+      { ip: "192.0.2.1", rtt_min: 3000, tcp_rtt: 60000 },
+      { ip: "192.0.2.2", rtt_min: null, tcp_rtt: 60000 },
+      { ip: "192.0.2.3", rtt_min: 3000, tcp_rtt: null },
+      { ip: "192.0.2.4", rtt_min: 0, tcp_rtt: 60000 },
+    ];
+    const expected = [{ label: "Active Tunnel / Proxy", value: 100 }];
+    const engine = getDuckDBEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, rtt_min, tcp_rtt) VALUES
+        ${rows.map(r => `('watch', 1700000000000, epoch_ms(1700000000000), '${r.ip}', ${r.rtt_min}, ${r.tcp_rtt})`).join(",")}`);
+      const out = await securitySections(["proxies"]);
+      expect.soft(out.traffic_quality).toEqual(expected);
+      expect.soft(shapeSecurityProxiesFromRawRows(rows).traffic_quality).toEqual(expected);
+      const response = await handleSecurityRequest(new Request(
+        "https://example.test/api/security/proxies/export?start_time=2023-11-14T22:00:00Z&end_time=2023-11-14T23:00:00Z&format=plain",
+      ));
+      expect((await response!.text()).trim()).toBe("192.0.2.1");
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("shapes Watchdog proxies to the High-Scale wire contract (label/value %, tunnel_requests_count, asn_name)", () => {
     const direct = (ip: string) => ({ ip, asn: 15169, rtt_min: 20000, tcp_rtt: 20000, lat: 37.33, lon: -121.89, pop: "SJC" });
     const shaped = shapeSecurityProxiesFromRawRows(

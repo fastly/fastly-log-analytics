@@ -189,20 +189,20 @@ export function emptyCmcdAggregates(available = true) {
     _approx: true,
     _approx_note: "Throughput percentiles use approximate quantiles.",
     overview: {
-      active_sessions: 0, peak_viewers: 0, avg_session_duration: null as number | null,
+      active_sessions: 0 as number | null, peak_viewers: 0 as number | null, avg_session_duration: null as number | null,
       rebuffer_rate: null as number | null, avg_bitrate: null as number | null,
       avg_buffer_length: null as number | null, median_throughput: null as number | null,
     },
     summary: {
-      active_sessions: 0,
+      active_sessions: 0 as number | null,
       total_requests: 0,
       rebuffer_events: 0,
       rebuffer_rate: 0,
       avg_bitrate_kbps: 0,
       avg_buffer_ms: 0,
       avg_throughput_kbps: 0,
-      peak_viewers: 0,
-      avg_session_duration: 0,
+      peak_viewers: 0 as number | null,
+      avg_session_duration: 0 as number | null,
       utilization_ratio: 0,
     },
     sessions_ts: [] as Record<string, unknown>[],
@@ -244,14 +244,22 @@ function buildCmcdWhere(params: CmcdQueryParams): string {
 export const CMCD_SCAN_COLUMNS = [
   "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_cid", "cmcd_br", "cmcd_bl", "cmcd_bs", "cmcd_mtp", "cmcd_ot",
   "cmcd_sf", "cmcd_st", "cmcd_tb", "cmcd_su", "geo_country", "country", "client_asn", "asn",
-  "as_name", "ttfb_ms", "ttfb", "time_elapsed_usec", "elapsed",
+  "as_name", "ttfb_ms", "ttfb", "time_elapsed_usec", "elapsed", "_fla_source_fields_v1",
 ] as const;
+
+// Match cmcd_summary's source_marker_has_cmcd_sid: an empty SID is only a
+// measured zero when every contributing source captured the untruncated key.
+const SID_CAPTURE_SQL = `BOOL_AND(CASE WHEN NULLIF(cmcd_sid, '') IS NOT NULL THEN TRUE ELSE
+  _fla_source_fields_v1 IS NOT NULL
+  AND length(split_part(_fla_source_fields_v1, ':', 2)) <= 3200
+  AND regexp_full_match(_fla_source_fields_v1, '([0-9a-fA-F]{2}){0,32}:(!?[a-z0-9_]+,)*cmcd_sid(,!?[a-z0-9_]+)*')
+  END)`;
 
 /** A Parquet file must contain at least one of these columns to satisfy `buildCmcdWhere`. */
 export const CMCD_REQUIRED_ANY_COLUMNS = ["cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot"] as const;
 
 const CMCD_WHERE_BASE_COLUMNS = [
-  "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot",
+  "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "_fla_source_fields_v1",
 ] as const;
 
 const CMCD_BREAKDOWN_SECTION_COLUMNS: Readonly<Record<string, readonly string[]>> = {
@@ -349,6 +357,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
       `SELECT
         7::INTEGER AS grp,
         COUNT(*)::BIGINT AS total_requests,
+        ${SID_CAPTURE_SQL} AS sid_captured,
         COUNT(cmcd_bs) AS has_bs,
         COUNT(NULLIF(cmcd_ot, '')) AS has_ot,
         COUNT(cmcd_bl) AS has_bl,
@@ -368,6 +377,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
       sf_key,
       COUNT(*)::BIGINT AS total_requests,
       COUNT(DISTINCT NULLIF(cmcd_sid, ''))::BIGINT AS active_sessions,
+      ${SID_CAPTURE_SQL} AS sid_captured,
       (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuffer_events,
       COUNT(cmcd_bs) AS has_bs,
       COUNT(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuffer_sessions,
@@ -407,7 +417,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
         (floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_ms,
         NULLIF(cmcd_ot, '') AS ot_key,
         NULLIF(cmcd_sf, '') AS sf_key,
-        cmcd_sid, cmcd_cid, cmcd_br, cmcd_bl, cmcd_bs, cmcd_mtp, cmcd_ot, cmcd_st, cmcd_tb, cmcd_su,
+        cmcd_sid, _fla_source_fields_v1, cmcd_cid, cmcd_br, cmcd_bl, cmcd_bs, cmcd_mtp, cmcd_ot, cmcd_st, cmcd_tb, cmcd_su,
         ttfb_ms, ttfb, time_elapsed_usec, elapsed
       FROM requests
       WHERE ${where}
@@ -424,6 +434,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
   }
 
   const activeSessions = Number(s.active_sessions ?? 0);
+  const sessionsKnown = s.sid_captured === true;
   // Like High-Scale, quality measurements cover video segments once the window reports object types.
   const hasOt = Number(s.has_ot) > 0;
   const video = hasOt ? "cmcd_ot = 'v'" : "TRUE";
@@ -456,7 +467,8 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
   const sfRows = coreRows
     .filter((r) => Number(r.grp) === 6 && r.sf_key != null)
     .sort((a, b) => {
-      const diff = Number(b.active_sessions ?? 0) - Number(a.active_sessions ?? 0);
+      const rank = sessionsKnown ? "active_sessions" : "total_requests";
+      const diff = Number(b[rank] ?? 0) - Number(a[rank] ?? 0);
       if (diff !== 0) return diff;
       const ak = String(a.sf_key);
       const bk = String(b.sf_key);
@@ -538,13 +550,13 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     });
   }
 
-  const rebufferRateSql = hasBsEffective
+  const rebufferRateSql = sessionsKnown && hasBsEffective
     ? "COUNT(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) * 100.0 / NULLIF(COUNT(DISTINCT NULLIF(cmcd_sid, '')), 0)"
     : "NULL";
 
   const wantSection = (name: string) => !sectionSet || sectionSet.has(name);
   const wantCid = wantSection("top_content") && has("cid");
-  const wantGeo = (wantSection("rebuffer_by_country") || wantSection("rebuffer_by_asn")) && hasBsEffective;
+  const wantGeo = sessionsKnown && hasBsEffective && (wantSection("rebuffer_by_country") || wantSection("rebuffer_by_asn"));
   const wantLadder = wantSection("bitrate_ladder") && has("br");
   const wantSt = wantSection("stream_type_dist") && has("st");
   const wantSessionMetrics =
@@ -555,8 +567,8 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     axes.push({ id: "cid", expr: "content_id", groupCols: "(content_id)", having: "content_id IS NOT NULL" });
   }
   if (wantGeo) {
-    axes.push({ id: "country", expr: "country_key", groupCols: "(country_key)", having: "country_key IS NOT NULL" });
-    axes.push({ id: "asn", expr: "asn_key", groupCols: "(asn_key, asn_name_key)", having: "asn_key IS NOT NULL" });
+    axes.push({ id: "country", expr: "country_key", groupCols: "(country_key)", having: "country_key IS NOT NULL AND sessions > 0" });
+    axes.push({ id: "asn", expr: "asn_key", groupCols: "(asn_key, asn_name_key)", having: "asn_key IS NOT NULL AND sessions > 0" });
   }
   if (wantLadder) {
     axes.push({ id: "ladder", expr: "br_tier", groupCols: "(br_tier)", having: "br_tier IS NOT NULL" });
@@ -591,16 +603,16 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     const ladderGrp = grpById.ladder;
     const stGrp = grpById.st;
     const unlimitedGrps = [ladderGrp, stGrp].filter((v): v is number => v !== undefined);
-    const qualifyLimit = unlimitedGrps.length > 0
-      ? `row_number() OVER (PARTITION BY ${grpExpr} ORDER BY COUNT(DISTINCT NULLIF(cmcd_sid, '')) DESC, ${tieBreakCols.join(", ")}) <= ${topN} OR grp IN (${unlimitedGrps.join(", ")})`
-      : `row_number() OVER (PARTITION BY ${grpExpr} ORDER BY COUNT(DISTINCT NULLIF(cmcd_sid, '')) DESC, ${tieBreakCols.join(", ")}) <= ${topN}`;
+    const rank = sessionsKnown ? "sessions" : "requests";
+    const qualifyLimit = `row_number() OVER (PARTITION BY ${grpExpr} ORDER BY ${rank} DESC, ${tieBreakCols.join(", ")}) <= ${topN}`
+      + (unlimitedGrps.length ? ` OR grp IN (${unlimitedGrps.join(", ")})` : "");
     return `SELECT
       ${grpExpr} AS grp,
       ${wantCid ? "content_id" : "NULL::VARCHAR AS content_id"},
       ${wantGeo ? "country_key, asn_key, asn_name_key" : "NULL::VARCHAR AS country_key, NULL::BIGINT AS asn_key, NULL::VARCHAR AS asn_name_key"},
       ${wantLadder ? "br_tier" : "NULL::INTEGER AS br_tier"},
       ${wantSt ? "st_key" : "NULL::VARCHAR AS st_key"},
-      COUNT(DISTINCT NULLIF(cmcd_sid, ''))::BIGINT AS sessions,
+      ${sessionsKnown ? "COUNT(DISTINCT NULLIF(cmcd_sid, ''))" : "NULL"}::BIGINT AS sessions,
       COUNT(*)::BIGINT AS requests,
       (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuffer_events,
       AVG(cmcd_br) FILTER (WHERE ${video})::DOUBLE AS avg_bitrate,
@@ -634,11 +646,11 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     GROUP BY GROUPING SETS (${axes.map((a) => a.groupCols).join(", ")})
     HAVING ${havingParts.join(" OR ")}
     QUALIFY ${qualifyLimit}
-    ORDER BY grp, sessions DESC, ${tieBreakCols.join(", ")}`;
+    ORDER BY grp, ${rank} DESC, ${tieBreakCols.join(", ")}`;
   })();
 
   const [sessionAggRows, breakdownRows] = await Promise.all([
-    !wantSessionMetrics
+    !wantSessionMetrics || !sessionsKnown || activeSessions === 0
       ? Promise.resolve([] as Record<string, unknown>[])
       : engine.executeSql<Record<string, unknown>>(
       `WITH sessions AS (
@@ -733,7 +745,8 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     : breakdownRows
         .filter((r) => Number(r.grp) === grpById.st && r.st_key != null)
         .sort((a, b) => {
-          const diff = Number(b.sessions ?? 0) - Number(a.sessions ?? 0);
+          const rank = sessionsKnown ? "sessions" : "requests";
+          const diff = Number(b[rank] ?? 0) - Number(a[rank] ?? 0);
           if (diff !== 0) return diff;
           const ak = String(a.st_key);
           const bk = String(b.st_key);
@@ -746,29 +759,29 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     _approx: true,
     _approx_note: "Throughput percentiles use approximate quantiles.",
     overview: {
-      active_sessions: activeSessions,
-      peak_viewers: peakViewers,
+      active_sessions: sessionsKnown ? activeSessions : null,
+      peak_viewers: sessionsKnown ? peakViewers : null,
       avg_session_duration: totalSessions > 0 ? Math.round(totalDurationSec / totalSessions) : null,
-      rebuffer_rate: hasBsEffective && activeSessions ? roundTo(Number(s.rebuffer_sessions) * 100 / activeSessions, 2) : null,
+      rebuffer_rate: sessionsKnown && hasBsEffective && activeSessions ? roundTo(Number(s.rebuffer_sessions) * 100 / activeSessions, 2) : null,
       avg_bitrate: nullable(hasOt ? s.video_avg_bitrate : s.avg_bitrate_kbps),
       avg_buffer_length: nullable(hasOt ? s.video_avg_buffer : s.avg_buffer_ms),
       median_throughput: nullable(hasOt ? s.video_p50_throughput : s.all_p50_throughput),
     },
     summary: {
-      active_sessions: activeSessions,
+      active_sessions: sessionsKnown ? activeSessions : null,
       total_requests: totalRequests,
       rebuffer_events: rebufferEvents,
       rebuffer_rate: rebufferRate,
       avg_bitrate_kbps: roundTo(avgBitrate, 1),
       avg_buffer_ms: roundTo(Number(s.avg_buffer_ms ?? 0), 1),
       avg_throughput_kbps: roundTo(Number(s.avg_throughput_kbps ?? 0), 1),
-      peak_viewers: peakViewers,
-      avg_session_duration: avgSessionDuration,
+      peak_viewers: sessionsKnown ? peakViewers : null,
+      avg_session_duration: sessionsKnown ? avgSessionDuration : null,
       utilization_ratio: utilizationRatio,
     },
     ...padCmcdTimeseries(
       {
-        sessions_ts,
+        sessions_ts: sessionsKnown ? sessions_ts : [],
         buffer_health_ts: has("bl") ? buffer_health_ts : [],
         bitrate_ts: has("br") ? bitrate_ts : [],
         throughput_ts: has("mtp") ? throughput_ts : [],
@@ -780,8 +793,8 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     ),
     top_content: !wantCid ? [] : topContentRows.map((r) => ({
       content_id: String(r.content_id ?? "Unknown"),
-      sessions: Number(r.sessions ?? 0),
-      session_count: Number(r.sessions ?? 0),
+      sessions: sessionsKnown ? Number(r.sessions ?? 0) : null,
+      session_count: sessionsKnown ? Number(r.sessions ?? 0) : null,
       requests: Number(r.requests ?? 0),
       avg_bitrate_kbps: roundTo(Number(r.avg_bitrate ?? 0), 1),
       avg_bitrate: nullable(r.avg_bitrate),
@@ -827,7 +840,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
     streaming_format_dist: sfRows.map((r) => ({
       format: String(r.sf_key ?? "unknown"),
       streaming_format: String(r.sf_key ?? "unknown"),
-      session_count: Number(r.active_sessions ?? 0),
+      session_count: sessionsKnown ? Number(r.active_sessions ?? 0) : null,
       requests: Number(r.total_requests ?? 0),
       pct:
         totalRequests > 0
@@ -842,7 +855,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
           .map((r) => ({
             tier: BITRATE_LADDER_TIERS[Number(r.br_tier)],
             request_count: Number(r.requests ?? 0),
-            session_count: Number(r.sessions ?? 0),
+            session_count: sessionsKnown ? Number(r.sessions ?? 0) : null,
             avg_bitrate: r.avg_bitrate == null ? null : roundTo(Number(r.avg_bitrate), 2),
             rebuffer_rate: hasBsEffective && r.seg_rebuffer_rate != null ? roundTo(Number(r.seg_rebuffer_rate), 2) : null,
           })),
@@ -850,7 +863,7 @@ export async function queryCmcdAggregates(params: CmcdQueryParams = {}) {
       ? []
       : stRows.map((r) => ({
           stream_type: String(r.st_key ?? "unknown"),
-          session_count: Number(r.sessions ?? 0),
+          session_count: sessionsKnown ? Number(r.sessions ?? 0) : null,
           request_count: Number(r.requests ?? 0),
         })),
   };
@@ -894,6 +907,7 @@ export async function queryCmcdAggregatesChunked(
   };
 
   let totalRequests = 0; let rebufferEvents = 0;
+  let sessionsKnown = true;
   let hasBs = 0; let hasOt = 0; let hasBl = 0; let hasBr = 0; let hasMtp = 0; let hasSu = 0;
   let brSum = 0; let brCnt = 0; let tbSum = 0; let tbCnt = 0; let blSum = 0; let blCnt = 0; let mtpSum = 0; let mtpCnt = 0;
   let vBrSum = 0; let vBrCnt = 0; let vBlSum = 0; let vBlCnt = 0;
@@ -955,6 +969,7 @@ export async function queryCmcdAggregatesChunked(
     const otCond = hasOtCol ? "cmcd_ot = 'v'" : "FALSE";
     const core = await engine.executeSql<Record<string, unknown>>(
       `SELECT COUNT(*)::BIGINT AS total_requests,
+        ${hasCol("_fla_source_fields_v1") ? SID_CAPTURE_SQL : "BOOL_AND(NULLIF(cmcd_sid, '') IS NOT NULL)"} AS sid_captured,
         ${hasBsCol ? "(COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT" : "0::BIGINT"} AS rebuffer_events,
         ${hasBsCol ? "COUNT(cmcd_bs)" : "0::BIGINT"} AS has_bs,
         ${hasOtCol ? "COUNT(NULLIF(cmcd_ot, ''))" : "0::BIGINT"} AS has_ot,
@@ -985,6 +1000,7 @@ export async function queryCmcdAggregatesChunked(
     if (!c0 || Number(c0.total_requests ?? 0) === 0) return;
 
     totalRequests += Number(c0.total_requests ?? 0);
+    sessionsKnown &&= c0.sid_captured === true;
     rebufferEvents += Number(c0.rebuffer_events ?? 0);
     hasBs += Number(c0.has_bs ?? 0); hasOt += Number(c0.has_ot ?? 0);
     hasBl += Number(c0.has_bl ?? 0); hasBr += Number(c0.has_br ?? 0);
@@ -1124,7 +1140,8 @@ export async function queryCmcdAggregatesChunked(
         FROM requests WHERE ${where} AND NULLIF(cmcd_cid, '') IS NOT NULL GROUP BY 1`, [], params.signal);
       mergeAxisRows(rows, cidAxes, (r) => String(r.k));
     }
-    if ((wantSection("rebuffer_by_country") || wantSection("rebuffer_by_asn")) && (Number(c0.has_bs ?? 0) > 0 || Number(c0.has_bl ?? 0) > 0)) {
+    // Starvation coverage is window-wide; chunks without telemetry still contribute sessions.
+    if (sessionsKnown && wantSection("rebuffer_by_country") && (hasCol("geo_country") || hasCol("country"))) {
       const cRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) AS k, COUNT(*)::BIGINT AS reqs,
         LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
         (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
@@ -1133,6 +1150,8 @@ export async function queryCmcdAggregatesChunked(
         MAX(cmcd_mtp) FILTER (WHERE ${chunkVideo})::DOUBLE AS mtp_max
         FROM requests WHERE ${where} AND COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) IS NOT NULL GROUP BY 1`, [], params.signal);
       mergeAxisRows(cRows, countryAxes, (r) => String(r.k));
+    }
+    if (sessionsKnown && wantSection("rebuffer_by_asn") && (hasCol("client_asn") || hasCol("asn"))) {
       const aRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(client_asn, asn)::BIGINT AS k,
         COALESCE(NULLIF(as_name, ''), 'AS' || CAST(COALESCE(client_asn, asn) AS VARCHAR)) AS label,
         COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
@@ -1241,6 +1260,7 @@ export async function queryCmcdAggregatesChunked(
 
   const rebufSessCount = Math.round(rebufSid.count());
   const allMtpP50 = (hasOt_ ? vMtpDigest : allMtpDigest).quantile(0.5);
+  const rank = (axis: { sids: Hll; reqs: number }) => sessionsKnown ? axis.sids.count() : axis.reqs;
 
   return {
     available,
@@ -1248,44 +1268,46 @@ export async function queryCmcdAggregatesChunked(
     _approx: true,
     _approx_note: "Throughput percentiles use approximate quantiles.",
     overview: {
-      active_sessions: activeSessions,
-      peak_viewers: peakViewers,
-      avg_session_duration: totalSessions > 0 ? Math.round(totalDurationSec / totalSessions) : null,
-      rebuffer_rate: hasBsEffective && activeSessions ? roundTo((rebufSessCount * 100) / activeSessions, 2) : null,
+      active_sessions: sessionsKnown ? activeSessions : null,
+      peak_viewers: sessionsKnown ? peakViewers : null,
+      avg_session_duration: sessionsKnown && totalSessions > 0 ? Math.round(totalDurationSec / totalSessions) : null,
+      rebuffer_rate: sessionsKnown && hasBsEffective && activeSessions ? roundTo((rebufSessCount * 100) / activeSessions, 2) : null,
       avg_bitrate: nullable(hasOt_ ? (vBrCnt > 0 ? vBrSum / vBrCnt : null) : (brCnt > 0 ? brSum / brCnt : null)),
       avg_buffer_length: nullable(hasOt_ ? (vBlCnt > 0 ? vBlSum / vBlCnt : null) : (blCnt > 0 ? blSum / blCnt : null)),
       median_throughput: nullable(allMtpP50),
     },
     summary: {
-      active_sessions: activeSessions, total_requests: totalRequests, rebuffer_events: rebufferEvents,
+      active_sessions: sessionsKnown ? activeSessions : null, total_requests: totalRequests, rebuffer_events: rebufferEvents,
       rebuffer_rate: rebufferRate, avg_bitrate_kbps: roundTo(avgBitrate, 1),
       avg_buffer_ms: roundTo(blCnt > 0 ? blSum / blCnt : 0, 1),
       avg_throughput_kbps: roundTo(mtpCnt > 0 ? mtpSum / mtpCnt : 0, 1),
-      peak_viewers: peakViewers, avg_session_duration: totalSessions > 0 ? roundTo(totalDurationSec / totalSessions, 1) : 0,
+      peak_viewers: sessionsKnown ? peakViewers : null,
+      avg_session_duration: !sessionsKnown ? null : totalSessions > 0 ? roundTo(totalDurationSec / totalSessions, 1) : 0,
       utilization_ratio: utilizationRatio,
     },
     ...padCmcdTimeseries({
-      sessions_ts,
+      sessions_ts: sessionsKnown ? sessions_ts : [],
       buffer_health_ts: hasBl > 0 ? buffer_health_ts : [],
       bitrate_ts: hasBr > 0 ? bitrate_ts : [],
       throughput_ts: hasMtp > 0 ? throughput_ts : [],
       startup_ts: hasSu_ ? startup_ts : [],
     }, params.start_time, params.end_time, bucketMs),
     top_content: [...cidAxes.entries()]
-      .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0]))
+      .sort((a, b) => rank(b[1]) - rank(a[1]) || a[0].localeCompare(b[0]))
       .slice(0, topN)
       .map(([content_id, e]) => {
         const sCnt = Math.round(e.sids.count());
         const rCnt = Math.round(e.rebufSids.count());
         return {
-          content_id, sessions: sCnt, session_count: sCnt, requests: e.reqs,
+          content_id, sessions: sessionsKnown ? sCnt : null, session_count: sessionsKnown ? sCnt : null, requests: e.reqs,
           avg_bitrate_kbps: roundTo(e.brCnt > 0 ? e.brSum / e.brCnt : 0, 1),
           avg_bitrate: e.brCnt > 0 ? nullable(e.brSum / e.brCnt) : null,
           avg_buffer_length: e.blCnt > 0 ? nullable(e.blSum / e.blCnt) : null,
-          rebuffer_rate: hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
+          rebuffer_rate: sessionsKnown && hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
         };
       }),
-    rebuffer_by_country: [...countryAxes.entries()]
+    rebuffer_by_country: !sessionsKnown || !hasBsEffective ? [] : [...countryAxes.entries()]
+      .filter(([, e]) => e.sids.count() > 0)
       .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0]))
       .slice(0, topN)
       .map(([country, e]) => {
@@ -1297,7 +1319,8 @@ export async function queryCmcdAggregatesChunked(
           rebuffer_rate: hasBsEffective && sCnt > 0 ? nullable((rCnt * 100) / sCnt) : null,
         };
       }),
-    rebuffer_by_asn: [...asnAxes.entries()]
+    rebuffer_by_asn: !sessionsKnown || !hasBsEffective ? [] : [...asnAxes.entries()]
+      .filter(([, e]) => e.sids.count() > 0)
       .sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0] - b[0])
       .slice(0, topN)
       .map(([asn, e]) => {
@@ -1318,18 +1341,18 @@ export async function queryCmcdAggregatesChunked(
     object_type_dist: [...otMap.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([object_type, reqs]) => ({
       object_type, request_count: reqs, requests: reqs, pct: totalRequests > 0 ? roundTo((reqs * 100) / totalRequests, 2) : 0,
     })),
-    streaming_format_dist: [...sfMap.entries()].sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0])).map(([format, e]) => ({
-      format, streaming_format: format, session_count: Math.round(e.sids.count()), requests: e.reqs,
+    streaming_format_dist: [...sfMap.entries()].sort((a, b) => rank(b[1]) - rank(a[1]) || a[0].localeCompare(b[0])).map(([format, e]) => ({
+      format, streaming_format: format, session_count: sessionsKnown ? Math.round(e.sids.count()) : null, requests: e.reqs,
       pct: totalRequests > 0 ? roundTo((e.reqs * 100) / totalRequests, 2) : 0,
     })),
-    session_duration_dist,
+    session_duration_dist: sessionsKnown ? session_duration_dist : [],
     bitrate_ladder: [...ladderAxes.entries()].filter(([tier]) => tier in BITRATE_LADDER_TIERS).sort((a, b) => a[0] - b[0]).map(([tier, e]) => ({
-      tier: BITRATE_LADDER_TIERS[tier], request_count: e.reqs, session_count: Math.round(e.sids.count()),
+      tier: BITRATE_LADDER_TIERS[tier], request_count: e.reqs, session_count: sessionsKnown ? Math.round(e.sids.count()) : null,
       avg_bitrate: e.brCnt > 0 ? roundTo(e.brSum / e.brCnt, 2) : null,
       rebuffer_rate: hasBsEffective && e.reqs > 0 ? roundTo((e.rebufEvents * 100) / e.reqs, 2) : null,
     })),
-    stream_type_dist: [...stAxes.entries()].sort((a, b) => b[1].sids.count() - a[1].sids.count() || a[0].localeCompare(b[0])).map(([stream_type, e]) => ({
-      stream_type, session_count: Math.round(e.sids.count()), request_count: e.reqs,
+    stream_type_dist: [...stAxes.entries()].sort((a, b) => rank(b[1]) - rank(a[1]) || a[0].localeCompare(b[0])).map(([stream_type, e]) => ({
+      stream_type, session_count: sessionsKnown ? Math.round(e.sids.count()) : null, request_count: e.reqs,
     })),
   };
 }

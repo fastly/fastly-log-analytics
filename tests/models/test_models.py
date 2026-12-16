@@ -673,7 +673,12 @@ class TestWireInsights:
         )
         assert _dump_cards([card])[0]["items"][0]["meta"]["future"] == [1]
 
-    def test_high_scale_cards_are_the_standard_cards_and_wire_identical(self):
+    @pytest.mark.no_postgres
+    def test_high_scale_cards_are_the_standard_cards_and_wire_identical(self, monkeypatch):
+        from backend.high_scale.capture import capture_mask
+
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+
         class _Client:
             def execute(self, query, params):
                 if "insight:history" in query:
@@ -681,12 +686,11 @@ class TestWireInsights:
                         {
                             "earliest": params["window_end"].replace(year=2020),
                             "window_total": 9,
+                            "captured": capture_mask("url"),
                             "window_invalid_status": 0,
                             "baseline_invalid_status": 0,
                         }
                     ]
-                if "insight:fields" in query:
-                    return [{"fields": ["status", "elapsed", "cache"]}]
                 if "insight:group_rollup_standalone" in query:
                     return [
                         {

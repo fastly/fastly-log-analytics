@@ -1134,11 +1134,15 @@ impl Runtime for Fake {
     fn usage_agg(&self) -> Option<&UsageAgg> {
         Some(&self.usage)
     }
-    fn logged_traffic(&self, _: &str, _: u64, _: u64) -> Result<Value, String> {
+    fn logged_traffic(&self, _: &str, from: u64, to: u64) -> Result<Value, String> {
         if let Some(error) = self.logged_traffic_error.borrow().as_ref() {
             return Err(error.clone());
         }
-        Ok(json!({"days": []}))
+        let days = (from..to)
+            .step_by(86_400)
+            .map(|day| json!({"day": day, "requests": 1000, "edge_requests": 600}))
+            .collect::<Vec<_>>();
+        Ok(json!({"from": from, "to": to, "days": days}))
     }
     fn service_stats(
         &self,

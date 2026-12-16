@@ -74,7 +74,7 @@ export interface StreamingChartsGridProps {
   startupData: PlotlyTrace[]
   durationDistData: PlotlyTrace[]
   objectTypeData: PlotlyTrace[]
-  streamingFormatRows: Array<{ streaming_format: string; session_count: number }>
+  streamingFormatRows: Array<{ streaming_format: string; session_count: number | null }>
   bitrateLadderRows: CmcdBitrateLadderRow[]
   streamTypeRows: CmcdStreamTypeRow[]
 }

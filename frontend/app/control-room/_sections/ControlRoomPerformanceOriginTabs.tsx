@@ -2,6 +2,7 @@
 
 import React from 'react'
 import { CHART_COLORS } from '@/lib/utils'
+import { sparseCount } from './useControlRoomStream'
 import {
   type MetricsData,
   type TabCommonProps,
@@ -95,15 +96,15 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
           title="Cache Hit Ratio"
           yAxisSuffix="%"
           helpText="Percentage of cacheable edge responses served directly from Fastly cache over time. Drops immediately highlight purge events, cache key fragmentation, or origin bypass rules."
-          traces={seriesTraces(series, [['Hit Ratio %', '#22c55e', (d) => (d.cache_hit_ratio ?? 0) * 100]])}
+          traces={seriesTraces(series, [['Hit Ratio %', '#22c55e', (d) => d.cache_hit_ratio == null ? null : d.cache_hit_ratio * 100]])}
         />
         <RealtimeChart
           title="Origin Latency Breakdown"
           yAxisSuffix=" req/s"
           helpText="Compares live origin request rate against uncacheable PASS traffic so you can see whether origin pressure comes from dynamic passes or cache misses."
           traces={seriesTraces(series, [
-            ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
-            ['Pass', '#f97316', (d) => d.pass_requests ?? 0],
+            ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second],
+            ['Pass', '#f97316', (d) => d.pass_requests],
           ])}
         />
       </div>
@@ -112,9 +113,9 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
         yAxisSuffix=" ms"
         helpText="Time-to-first-byte by cache path. Hit latency is edge-only (fast). Miss includes origin round-trip plus caching. Pass includes origin round-trip with no caching overhead."
         traces={seriesTraces(series, [
-          ['Hit', '#22c55e', (d) => d.hit_latency_ms ?? 0],
-          ['Miss', '#f97316', (d) => d.miss_latency_ms ?? 0],
-          ['Pass', CHART_COLORS.neutral, (d) => d.pass_latency_ms ?? 0],
+          ['Hit', '#22c55e', (d) => d.hit_latency_ms],
+          ['Miss', '#f97316', (d) => d.miss_latency_ms],
+          ['Pass', CHART_COLORS.neutral, (d) => d.pass_latency_ms],
         ])}
       />
       <div className="grid gap-6 md:grid-cols-2">
@@ -136,7 +137,7 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
                 ['100MB-1GB', '#8b5cf6', '1g'],
                 ['Other', '#6b7280', 'other'],
               ] as const
-            ).map(([n, c, k]) => [n, c, (d: MetricsData) => d.object_size_distribution?.[k] ?? 0]),
+            ).map(([n, c, k]) => [n, c, (d: MetricsData) => sparseCount(d.object_size_distribution, k)]),
           )}
         />
         <RealtimeChart
@@ -156,12 +157,12 @@ export function PerformanceTab({ tick, rtDown, historicalHref, series, rollingAv
                 ['250-500ms', CHART_COLORS.danger, '500'],
                 ['500ms-1s', '#dc2626', '1000'],
               ] as const
-            ).map(([n, c, k]) => [n, c, (d: MetricsData) => d.miss_histogram?.[k] ?? 0] as const),
+            ).map(([n, c, k]) => [n, c, (d: MetricsData) => sparseCount(d.miss_histogram, k)] as const),
             [
               '>1s',
               '#7f1d1d',
               (d: MetricsData) =>
-                Object.entries(d.miss_histogram ?? {}).reduce(
+                d.miss_histogram == null ? null : Object.entries(d.miss_histogram).reduce(
                   (sum, [k, v]) => (['10', '20', '30', '60', '120', '250', '500', '1000'].includes(k) ? sum : sum + v),
                   0,
                 ),
@@ -242,8 +243,8 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         y2AxisSuffix="%"
         helpText="Plots live requests sent forward to origin (left axis) against Shield POP hit percentage (right axis). Healthy origin shielding keeps Origin req/s flat during global cache misses."
         traces={seriesTraces(series, [
-          ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second ?? 0],
-          ['Shield Hit %', '#22c55e', (d) => (d.shield_hit_ratio ?? 0) * 100, 'y2'],
+          ['Origin req/s', CHART_COLORS.info, (d) => d.origin_requests_per_second],
+          ['Shield Hit %', '#22c55e', (d) => d.shield_hit_ratio == null ? null : d.shield_hit_ratio * 100, 'y2'],
         ])}
       />
       <RealtimeChart
@@ -252,9 +253,9 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         stacked
         helpText="Fetches = full origin requests. Revalidations = conditional requests (If-Modified-Since/ETag) that are cheaper than full fetches. Cache Fetches = requests to origin that resulted in a cacheable response."
         traces={seriesTraces(series, [
-          ['Fetches', CHART_COLORS.info, (d) => d.origin_fetches ?? 0],
-          ['Revalidations', '#22c55e', (d) => d.origin_revalidations ?? 0],
-          ['Cache Fetches', '#eab308', (d) => d.origin_cache_fetches ?? 0],
+          ['Fetches', CHART_COLORS.info, (d) => d.origin_fetches],
+          ['Revalidations', '#22c55e', (d) => d.origin_revalidations],
+          ['Cache Fetches', '#eab308', (d) => d.origin_cache_fetches],
         ])}
       />
       <SectionHeading>Shield Efficiency</SectionHeading>
@@ -297,9 +298,9 @@ export function OriginTab({ tick, rtDown, historicalHref, series, rollingAvg }: 
         stacked
         helpText="Shield-tier cache breakdown. Hits = served from shield cache. Misses = forwarded to origin. Revalidations = conditional requests (304 responses) that avoid full origin fetches."
         traces={seriesTraces(series, [
-          ['Hits', '#22c55e', (d) => d.shield_hit_requests ?? 0],
-          ['Misses', '#f97316', (d) => d.shield_miss_requests ?? 0],
-          ['Revalidations', CHART_COLORS.info, (d) => d.shield_revalidations ?? 0],
+          ['Hits', '#22c55e', (d) => d.shield_hit_requests],
+          ['Misses', '#f97316', (d) => d.shield_miss_requests],
+          ['Revalidations', CHART_COLORS.info, (d) => d.shield_revalidations],
         ])}
       />
     </TabPanelShell>

@@ -1167,6 +1167,29 @@ fn an_invalid_stored_settings_record_falls_back_to_defaults() {
 }
 
 #[test]
+fn logged_traffic_omits_expectations_before_and_during_a_sampling_change() {
+    let fake = Fake::new(BASE);
+    tick_runtime(&fake);
+    let today = BASE / 86_400 * 86_400;
+    let mut svc = serde_json::to_value(service()).unwrap();
+    svc["deployed_snapshot"] = json!({"sample_rate": 50, "edge_only": true});
+    svc["_service_history"] = json!([
+        {"at": today - 2 * 86_400 + 3600, "event": "logging_settings_update",
+         "details": {"sample_rate": {"from": 10, "to": 50}}}
+    ]);
+    fake.kv.borrow_mut().insert(format!("svc:{SID}"), (2, svc));
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    let days = body["days"].as_array().unwrap();
+    assert_eq!(days[0]["requests"], 1000);
+    assert!(days[0].get("expected_rows").is_none());
+    assert!(days[1].get("expected_rows").is_none());
+    assert_eq!(days[2]["expected_rows"], 300);
+    assert_eq!(body["logging"]["sample_rate"], 50);
+    assert_eq!(body["logging"]["edge_only"], true);
+}
+
+#[test]
 fn logged_traffic_reports_the_compaction_setting() {
     let fake = Fake::new(BASE);
     tick_runtime(&fake);
@@ -1213,6 +1236,35 @@ fn service_stats_degrades_gracefully_when_fastly_stats_fail() {
     assert_eq!(body["available"], json!(false));
     assert_eq!(body["reason"], json!("fastly_stats_403"));
     assert_eq!(body["hours"], json!([]));
+}
+
+#[test]
+fn service_stats_compares_only_whole_hours_under_deployed_policy() {
+    let fake = Fake::new(BASE);
+    tick_runtime(&fake);
+    let mut svc = serde_json::to_value(service()).unwrap();
+    svc["deployed_snapshot"] = json!({"sample_rate": 50, "edge_only": true});
+    svc["_service_history"] = json!([
+        {"at": STATS_HOUR + 7200, "event": "logging_settings_update",
+         "details": {"log_period": {"from": 60, "to": 120}}},
+        {"at": STATS_HOUR + 60, "event": "logging_settings_update",
+         "details": {"sample_rate": {"from": 10, "to": 50}}}
+    ]);
+    fake.kv.borrow_mut().insert(format!("svc:{SID}"), (2, svc));
+    let path = format!(
+        "/api/admin/usage/service-stats?from={}&to={}",
+        (STATS_HOUR - 3600) * 1000,
+        (STATS_HOUR + 7200) * 1000
+    );
+    let (status, body, _) = logs_call(&fake, "GET", &path, Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["from"], STATS_HOUR + 3600);
+    assert_eq!(body["sample_rate"], 50);
+    assert_eq!(body["edge_only"], true);
+    assert_eq!(
+        body["hours"],
+        json!([{"start_time": STATS_HOUR + 3600, "requests": 600, "bandwidth_bytes": 5500, "hits": 540}])
+    );
 }
 
 #[test]

@@ -21,7 +21,7 @@ import {
 } from '@/hooks/useReportPageState'
 import { useActiveLogFields } from '@/hooks/useBootstrap'
 import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
-import { ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
+import { ChartIntervalButtons, ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { ORIGIN_SSR_SECTIONS } from '@/lib/ssr/sections'
@@ -78,14 +78,11 @@ const ORIGIN_SECTIONS: OriginSection[] = [...ORIGIN_SSR_SECTIONS]
 type OriginReportContentProps = ReportLayoutRenderProps &
   Pick<RangeWireArgs, 'relativeRange' | 'isAutoRange' | 'anchor'>
 
-const INTERVAL_MAP: Record<string, number> = Object.fromEntries(
-  Object.entries(INTERVAL_SECONDS).map(([interval, seconds]) => [interval, seconds / 60]),
-)
-const TREND_MAP: Record<string, number> = { '1m': 60, '5m': 300, '1h': 3600, '1d': 86400 }
+const TREND_MAP: Record<string, number> = { '5m': 300, '1h': 3600, '1d': 86400 }
 
 function OriginReportContent({
   startTime, endTime, timezone, activeServiceId, filterPayload, config,
-  trend, setTrend, intervalButtons, relativeRange, isAutoRange, anchor,
+  trend, setTrend, setChartInterval, relativeRange, isAutoRange, anchor,
 }: OriginReportContentProps) {
   const [originMetric, setOriginMetric] = useQueryState('metric', parseAsStringLiteral(ORIGIN_METRICS).withDefault('ttfb'))
   const [originPercentile, setOriginPercentile] = useQueryState('percentile', parseAsStringLiteral(ORIGIN_PERCENTILES).withDefault('p95'))
@@ -94,8 +91,13 @@ function OriginReportContent({
   const [popVisibility, setPopVisibility, onPopVisChange] = useColumnVisibility()
   const [ipVisibility, setIpVisibility, onIpVisChange] = useColumnVisibility()
   const cloudMode = isCloudMode()
-  const rawBucketMinutes = INTERVAL_MAP[config.effectiveInterval] || 5
-  const bucketMinutes = cloudMode ? rawBucketMinutes : Math.max(1, rawBucketMinutes)
+  const interval = config.effectiveInterval === '1 second' ? '1 minute' : config.effectiveInterval
+  const bucketMinutes = INTERVAL_SECONDS[interval] / 60
+  const validIntervals = new Set(config.validIntervals)
+  validIntervals.delete('1 second')
+  validIntervals.add(interval)
+  const validTrends = new Set(config.validTrends)
+  validTrends.delete('1m')
   const unfilteredCloud = cloudMode && !hasFilterValues(filterPayload)
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
 
@@ -246,7 +248,7 @@ function OriginReportContent({
       const windowSize =
         trend === 'auto'
           ? Math.floor(n / (n > 1000 ? 20 : n > 100 ? 10 : 5))
-          : Math.floor((TREND_MAP[trend] ?? 0) / (INTERVAL_SECONDS[config.effectiveInterval as keyof typeof INTERVAL_SECONDS] ?? 60))
+          : Math.floor((TREND_MAP[trend] ?? 0) / (bucketMinutes * 60))
 
       if (windowSize > 1) {
         const trendY = new Array(n).fill(null)
@@ -269,7 +271,7 @@ function OriginReportContent({
       }
     }
     return traces
-  }, [baseOriginTraces, originSeries, timezone, trend, config.effectiveInterval])
+  }, [baseOriginTraces, originSeries, timezone, trend, bucketMinutes])
 
   const statusRows = statusCodes.data?.rows
   const statusData = React.useMemo((): PlotlyTrace[] => {
@@ -327,8 +329,8 @@ function OriginReportContent({
         setOriginPercentile={setOriginPercentile}
         trend={trend}
         setTrend={setTrend}
-        config={config}
-        intervalButtons={intervalButtons}
+        config={{ ...config, effectiveInterval: interval, validIntervals, validTrends }}
+        intervalButtons={<ChartIntervalButtons effectiveInterval={interval} validIntervals={validIntervals} onIntervalChange={setChartInterval} />}
         startTime={startTime}
         endTime={endTime}
         timezone={timezone}

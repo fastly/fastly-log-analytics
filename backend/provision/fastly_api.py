@@ -511,11 +511,7 @@ def generate_capture_vcl(
 
 def load_log_format(log_fields_config: dict = None) -> str:
     """Return the log format as a single-line string, defaulting to standard groups when unset."""
-    cfg = dict(log_fields_config or {})
-    if not cfg.get("groups") and not cfg.get("preset"):
-        cfg["groups"] = lf.PRESETS["standard"]["groups"]
-        cfg.setdefault("field_overrides", {})
-    return lf.generate_log_format(cfg)
+    return lf.generate_log_format(log_fields_config or {})
 
 
 FASTLY_LOG_FORMAT_SAFE_MAX = int(os.environ.get("FASTLY_LOG_FORMAT_SAFE_MAX") or "12000")
@@ -936,7 +932,7 @@ def update_logging_endpoint(cfg: dict, token: str):
     yield {"type": "progress", "current": 0, "total": total_steps}
 
     from backend import config as _svcconfig
-    from backend.provision.orchestrator import reconcile_cfg_system_custom_fields
+    from backend.provision.cmcd_fields import apply_cmcd_settings, reconcile_cfg_system_custom_fields
 
     try:
         service_cfg = _svcconfig.load_config(service_id)
@@ -958,32 +954,7 @@ def update_logging_endpoint(cfg: dict, token: str):
     )
 
     def _apply_requested_changes(target: dict) -> None:
-        old_cmcd = target.get("cmcd") or {}
-        cmcd_was_enabled = bool(old_cmcd.get("enabled"))
-
-        if cmcd_enabled_req is not None:
-            from backend.provision.orchestrator import _remove_cmcd_custom_fields, reconcile_cmcd_custom_fields
-
-            want_enabled = bool(cmcd_enabled_req)
-            new_mode = cmcd_mode_req or old_cmcd.get("mode", "query_string")
-            new_version = int(cmcd_version_req) if cmcd_version_req is not None else old_cmcd.get("version", 1)
-
-            if want_enabled and not cmcd_was_enabled:
-                target["cmcd"] = {
-                    "enabled": True,
-                    "mode": new_mode,
-                    "version": new_version,
-                    "enabled_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-                }
-                lf_cfg = target.setdefault("log_fields", {})
-                lf_cfg["custom_fields"] = reconcile_cmcd_custom_fields(lf_cfg.get("custom_fields"), enabled=True)
-            elif not want_enabled and cmcd_was_enabled:
-                target.pop("cmcd", None)
-                _remove_cmcd_custom_fields(target)
-            elif want_enabled and cmcd_was_enabled:
-                if new_mode != old_cmcd.get("mode") or new_version != old_cmcd.get("version"):
-                    target["cmcd"] = {**old_cmcd, "mode": new_mode, "version": new_version}
-
+        apply_cmcd_settings(target, cmcd_enabled_req, cmcd_mode_req, cmcd_version_req)
         prov = target.setdefault("provisioning", {})
         if sample_rate is not None:
             prov["sample_rate"] = int(sample_rate)
@@ -1012,8 +983,6 @@ def update_logging_endpoint(cfg: dict, token: str):
                 existing_custom = existing_lf.get("custom_fields")
                 if existing_custom:
                     incoming_lf["custom_fields"] = list(existing_custom)
-            if "format_hash" in incoming_lf:
-                incoming_lf["format_hash"] = lf.format_hash(incoming_lf)
             target["log_fields"] = incoming_lf
         if detected_rl is not None:
             prov["rate_limiting"] = detected_rl

@@ -35,7 +35,7 @@ from backend.high_scale.aggregate_query import (
     query_clickhouse_aggregates_batch,
 )
 from backend.high_scale.archive import ServingWatermark
-from backend.high_scale.capture import ALL_CAPTURED, captured_sources
+from backend.high_scale.capture import ALL_CAPTURED, captured_sources, insight_capture_mask
 from backend.high_scale.dashboard import aggregates, bundle, header_metrics
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.insights import (
@@ -134,6 +134,54 @@ def test_request_rum_and_cmcd_facts_queries() -> None:
                 _Client([]), service_id="svc", start=t0, end=datetime(2026, 9, 11, end_hour, 0, tzinfo=UTC),
                 cursor_secret=b"secret", watermark=_watermark(), limit=limit,
             )  # fmt: skip
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(("field", "value"), [("pop", "IAD"), ("country", "US"), ("domain", "example.org")])
+def test_request_fact_filters_reject_disabled_fields(field: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from backend.models.admin import HighScaleRequestFactRequest
+    from backend.routers.admin.high_scale import request_facts
+
+    monkeypatch.setattr(config, "active_log_field_ids", lambda cfg: cfg["active_log_field_ids"])
+    client = _Client([])
+    service = SimpleNamespace(service_id="svc", client=client, cursor_secret=b"secret", watermark=_watermark)
+    registry = SimpleNamespace(resolve=lambda sid: service)
+    ctx = SimpleNamespace(
+        service_id="svc",
+        source={"active_log_field_ids": ["status"]},
+        analyst_session=None,
+        clamp=lambda start, end: (start, end),
+    )
+    req = HighScaleRequestFactRequest.model_validate(
+        {"start_time": "2026-09-11T20:00:00Z", "end_time": "2026-09-11T20:05:00Z", field: value}
+    )
+    with pytest.raises(HTTPException) as exc:
+        request_facts("svc", req, ctx, registry)
+    assert exc.value.status_code == 400
+    assert ("host" if field == "domain" else field) in exc.value.detail["message"]
+    assert not client.sql
+    ctx.source["active_log_field_ids"] = ["host", "pop", "country"]
+    request_facts("svc", req, ctx, registry)
+    assert client.params[f"filter_{field}"] == value
+
+
+@pytest.mark.no_postgres
+def test_request_fact_domain_filter_never_matches_a_path_or_query_string() -> None:
+    client = _Client([])
+    start = datetime(2026, 9, 11, 20, tzinfo=UTC)
+    query_request_facts(
+        client,
+        service_id="svc",
+        start=start,
+        end=start + timedelta(minutes=5),
+        cursor_secret=b"secret",
+        watermark=_watermark(),
+        domain_filter="example.org",
+    )
+    assert client.params["filter_domain"] == "example.org"
+    assert "url ILIKE" not in client.sql
 
 
 @pytest.mark.no_postgres
@@ -1057,6 +1105,8 @@ class PredicateClient:
             "SELECT toStartOfMinute(event_timestamp) AS bucket_start, 'url' AS dimension, url AS value, "
             "count(*) AS request_count, service_id, 'projection' AS batch_id, publication_state FROM request_facts "
             "GROUP BY bucket_start, url, service_id, publication_state UNION ALL "
+            "SELECT toStartOfMinute(event_timestamp), 'cache', 'HIT', count(*), service_id, 'projection', "
+            "publication_state FROM request_facts GROUP BY toStartOfMinute(event_timestamp), service_id, publication_state UNION ALL "
             "SELECT toStartOfMinute(event_timestamp), 'country', country, count(*), service_id, 'projection', "
             "publication_state FROM request_facts GROUP BY toStartOfMinute(event_timestamp), country, service_id, publication_state"
         )
@@ -1108,6 +1158,31 @@ def event_window(request):
         yield service, start, end
     finally:
         client.db.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("event_window", [_WINDOWS[4]], indirect=True)
+@pytest.mark.parametrize("interval", ["1 minute", "1 hour"])
+def test_dashboard_counts_requests_without_url_capture(event_window, interval: str) -> None:
+    service, start, end = event_window
+    client = service.client
+    client.enable_hourly_rollups = interval == "1 hour"
+    client.db.executescript(
+        "CREATE TEMP VIEW request_aggregates AS SELECT * FROM main.request_aggregates WHERE dimension != 'url';"
+        "CREATE VIEW request_aggregates_1h AS SELECT '2026-10-23 12:00:00.000000' AS bucket_start, "
+        "'cache' AS dimension, 'MISS' AS value, 5 AS request_count, 'svc' AS service_id, 'projection' AS batch_id;"
+    )
+    result = aggregates(
+        service,
+        AggregatesRequest(fields=["url"], chart_interval=interval, include_map_data=False),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    expected = 8 if client.enable_hourly_rollups else 3
+    assert result.total_rows == result.total_rows_total == expected
+    assert sum(point.value for point in result.time_series) == expected
+    assert not result.data["url"].top and result.data["url"].total == 0
+    assert all("request_facts" not in sql for sql in client.calls)
 
 
 @pytest.mark.parametrize("event_window", _WINDOWS, indirect=True)
@@ -1758,7 +1833,7 @@ def test_performance_dimension_sketches_merge_across_minutes_and_preserve_legacy
     assert "ceil(0.5 * toFloat64(total_w))" in sql
     assert "ceil(0.95 * toFloat64(total_w))" in sql
     assert "ceil(0.99 * toFloat64(total_w))" in sql
-    assert "if(total_w > 0 AND total_w >= lat_cnt," in sql
+    assert "if(total_w > 0 AND total_w >= req_count," in sql
     assert "sum(latency_p99_ms * latency_count)" in sql
     assert "/ 1000.0" in sql and "AS p99_ms" in sql
     assert "ORDER BY p99_ms DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, value ASC" in sql
@@ -3274,6 +3349,7 @@ FINGERPRINT_DETECTIONS = {"botnet_grouping", "repeated_patterns_fp", "impossible
 EVERY_CARD = set(DETECTIONS) | FINGERPRINT_DETECTIONS
 ALL_FIELDS = sorted({name for detection in DETECTIONS.values() for name in detection.columns} - {"signal"}) + [
     "waf_sig",
+    "ja3",
     "ja4",
     "oconnect_ms",
     "edge",
@@ -3326,13 +3402,12 @@ class _InsightsClient:
                 {
                     "earliest": params["window_end"] - timedelta(hours=self._history_hours),
                     "captured": ALL_CAPTURED,
+                    "insight_mask": insight_capture_mask(self._fields),
                     "window_total": 1234,
                     "window_invalid_status": 0,
                     "baseline_invalid_status": 0,
                 }
             ]
-        if name == "fields":
-            return [{"fields": self._fields}]
         if name.endswith("_candidates"):
             base = name.removesuffix("_candidates")
             if base in self._fail:
@@ -3656,6 +3731,7 @@ def test_insights_fall_back_to_raw_facts_when_the_rollup_cannot_be_trusted(case:
         assert "request_insight_hourly" not in sql and "rollup_start" not in params, (case, insight_id)
 
 
+@pytest.mark.no_postgres
 @pytest.mark.parametrize("fails", [False, True])
 def test_insights_detector_telemetry_survives_async_and_worker_boundaries(
     fails: bool, monkeypatch: pytest.MonkeyPatch
@@ -3666,6 +3742,7 @@ def test_insights_detector_telemetry_survives_async_and_worker_boundaries(
     from backend.core.request_telemetry import tracker
 
     monkeypatch.setattr(tracker, "_logger", structlog.get_logger(tracker.__name__))
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
 
     class Client(_InsightsClient):
         def __init__(self) -> None:
@@ -3697,7 +3774,8 @@ def test_insights_detector_telemetry_survives_async_and_worker_boundaries(
         current_attribution.reset(token)
 
     expected_detector = "error_spikes"
-    assert {"history", "fields", expected_detector} <= client.scopes.keys()
+    assert {"history", expected_detector} <= client.scopes.keys()
+    assert "fields" not in client.scopes
     for detector, (scope, thread) in client.scopes.items():
         assert scope["component"] == "insights" and scope["section"] == f"insights.{detector}"
         assert scope["source"] == "fact" and scope["service_id"] == "svc"
@@ -3721,7 +3799,7 @@ class _GatedInsightsClient(_InsightsClient):
         self._gate_meta = gate_meta
 
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-        meta = "insight:history" in sql or "insight:fields" in sql
+        meta = "insight:history" in sql
         if self._gate_meta or not meta:
             assert self.gate.wait(10)
         return super().execute(sql, params)
@@ -4005,12 +4083,23 @@ def test_insights_failures_are_retried_after_a_forced_refresh_or_once_old(
     assert _insights_body(insights_endpoint(_hs_service(other), req, None, None))["pending"] is False
 
 
+@pytest.mark.no_postgres
 def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
     client_short = _InsightsClient(history_hours=5.0)
     cards_short = _insight_cards(_run_insights(client_short))
     assert set(cards_short) == EVERY_CARD
     for insight_id, card in cards_short.items():
-        if insight_id == "impossible_distance":
+        if insight_id in {
+            "impossible_distance",
+            "repeated_patterns",
+            "repeated_patterns_fp",
+            "tail_latency",
+            "cache_ttl_mismatch",
+            "image_optimization_opportunities",
+            "origin_ip_failure",
+            "origin_retries",
+        }:
             assert card["severity"] == "clean"
         else:
             assert (
@@ -4020,7 +4109,9 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
             )
     assert {re.search(r"insight:(\w+)", sql).group(1) for sql, _ in client_short.calls} == {
         "history",
-        "fields",
+        "batch_beaconing",
+        "batch_window_url",
+        "origin_ip_failure",
         "impossible_distance",
     }  # type: ignore[union-attr]
 
@@ -4076,7 +4167,7 @@ def test_botnet_uses_enabled_ja3_even_when_ja4_is_stored(monkeypatch: pytest.Mon
         "backend.config.active_log_field_ids",
         lambda _cfg: [field["id"] for field in LOG_FIELD_CATALOG if field["id"] != "ja4"],
     )
-    client = _InsightsClient(fields=[*ALL_FIELDS, "ja3", "ja4"])
+    client = _InsightsClient()
     cards = _insight_cards(_run_insights(client))
     assert "botnet_grouping" in cards
     assert "residential_fingerprint_dispersion" not in cards

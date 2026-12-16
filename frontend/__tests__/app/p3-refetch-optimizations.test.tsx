@@ -344,7 +344,7 @@ describe('Phase 3 refetch optimizations', () => {
     expect(bundleCalls).toHaveLength(1)
   })
 
-  it('P3-4: PerformanceClient uses topUrlsOverrideQuery (sections: [top_urls]) for non-p50 sort_by without refetching other sections', async () => {
+  it('P3-4: PerformanceClient refetches only URL and ASN rankings for non-p50 sort_by', async () => {
     layoutState.enabled = true
     const qc = createTestQueryClient({ queries: { staleTime: 60_000 } })
     seedBootstrap(qc)
@@ -378,7 +378,7 @@ describe('Phase 3 refetch optimizations', () => {
     await waitFor(() => expect(screen.getByText('/high-avg')).toBeInTheDocument())
     expect(perfCalls).toHaveLength(2)
     expect(perfCalls.find((c) => c.sections === undefined)).toMatchObject({ sort_by: 'p50' })
-    expect(perfCalls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls'] })
+    expect(perfCalls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls', 'top_asns'] })
 
     const rows = screen.getAllByRole('row')
     expect(within(rows[1]).getByText('/high-avg')).toBeInTheDocument()
@@ -393,15 +393,15 @@ describe('Phase 3 refetch optimizations', () => {
     const p50Rows = screen.getAllByRole('row')
     expect(within(p50Rows[1]).getByText('/high-p50')).toBeInTheDocument()
 
-    // Changing to sort_by=p95 fetches ONLY sections: ['top_urls'] without refetching distQuery.
+    // Changing to sort_by=p95 fetches only rankings without refetching distQuery.
     cleanup()
     const NuqsP95 = withNuqsTestingAdapter({ searchParams: '?sort_by=p95' })
     renderWithQuery(<NuqsP95><PerformanceClient /></NuqsP95>, { queryClient: qc })
     await waitFor(() => expect(perfCalls).toHaveLength(3))
-    expect(perfCalls[2]).toMatchObject({ sort_by: 'p95', sections: ['top_urls'] })
+    expect(perfCalls[2]).toMatchObject({ sort_by: 'p95', sections: ['top_urls', 'top_asns'] })
   })
 
-  it('P3-5: OriginClient keeps summary sections in rollupQuery when 1 second interval is selected', async () => {
+  it('P3-5: OriginClient keeps summary sections cached when the layout suggests seconds', async () => {
     setCloudModeRuntime(true)
     layoutState.enabled = true
     layoutState.interval = '1 hour'
@@ -433,7 +433,7 @@ describe('Phase 3 refetch optimizations', () => {
     layoutState.interval = '1 second'
     rerender(<OriginClient />)
     await waitFor(() => expect(calls).toHaveLength(2))
-    expect(calls[1]?.sections).toEqual(['timeseries'])
+    expect(calls[1]).toMatchObject({ sections: ['timeseries'], bucket_minutes: 1 })
   })
 
   it('P3-6: StreamingClient disables 30s background polling on extendedQuery', async () => {

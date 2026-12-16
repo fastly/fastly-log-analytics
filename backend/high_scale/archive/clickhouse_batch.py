@@ -33,7 +33,7 @@ logger = structlog.get_logger("backend.high_scale.archive")
 from backend.high_scale._common import _parse_iso_utc_cached, recover_request_timestamp
 from backend.high_scale._common import finite_float as _finite
 from backend.high_scale.archive.manifests import PublicationResult, build_cmcd_projection_key
-from backend.high_scale.capture import WAF_RULE_FIELDS, captured_sources, covers
+from backend.high_scale.capture import WAF_RULE_FIELDS, capture_masks, covers, insight_capture_mask
 
 _SCHEMA_FILES = [
     "publication_schema.sql",
@@ -711,7 +711,7 @@ _CORE_FACT_KEYS = frozenset(
 )
 
 
-def _extract_custom_fields(row: Mapping[str, Any], *, captured: int | None = None) -> dict[str, str]:
+def _extract_custom_fields(row: Mapping[str, Any], *, masks: tuple[int, int] | None = None) -> dict[str, str]:
     nested = row.get("custom_fields") or {}
     if not isinstance(nested, Mapping):
         raise ValueError("custom_fields must be a mapping")
@@ -719,7 +719,7 @@ def _extract_custom_fields(row: Mapping[str, Any], *, captured: int | None = Non
     for key, value in nested.items():
         if not isinstance(key, str):
             raise ValueError("custom_fields keys and values must be scalar strings or numbers")
-        if key in {"_fla_capture_v1", "_fla_encoding_captured_v1"}:
+        if key in {"_fla_capture_v1", "_fla_encoding_captured_v1", "_fla_insight_capture_v1"}:
             continue
         if value is None:
             if key in WAF_RULE_FIELDS:
@@ -737,8 +737,12 @@ def _extract_custom_fields(row: Mapping[str, Any], *, captured: int | None = Non
         alias = base.get("content_encoding")
         if alias:
             base["resp_header_content_encoding"] = alias
-    if covers(captured if captured is not None else captured_sources(row), "resp_header_content_encoding"):
+    captured, insight_mask = masks if masks is not None else capture_masks(row)
+    if covers(captured, "resp_header_content_encoding"):
         base["_fla_encoding_captured_v1"] = "1"
+    # A key must exist in both the original wire record and the normalized serving map.
+    if insight_mask and (stored_mask := insight_mask & insight_capture_mask(base)):
+        base["_fla_insight_capture_v1"] = str(stored_mask)
     return base
 
 
@@ -748,15 +752,15 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str) -> list[tuple[Any, 
         if not isinstance(row, Mapping):
             raise ValueError("high-scale batch rows must be mappings")
         if batch.domain == "request":
-            captured = captured_sources(row, verify_retrans=True)
+            masks = capture_masks(row, verify_retrans=True)
             rows.append(
                 _common_values(batch, row, batch_uuid)
                 + (
-                    captured,
+                    masks[0],
                     _required_string(row, "country", default=""),
                     _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default=""),
                     _required_string(row, "url", default=""),
-                    _extract_custom_fields(row, captured=captured),
+                    _extract_custom_fields(row, masks=masks),
                     _string_map(row, "cmcd"),
                 )
             )

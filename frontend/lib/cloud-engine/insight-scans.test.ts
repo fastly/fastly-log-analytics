@@ -509,6 +509,36 @@ describe("local Parquet insight scans", () => {
     expect(card?.items[0]).toMatchObject({ label: "ja3_spike", meta: { filters: { ja3: "ja3_spike" } } });
   });
 
+  it("uses a covered JA3 window for cadence and distance, excluding shield traffic derived from edge", async () => {
+    const current = endMs - 1800_000;
+    const fields = ["timestamp", "ip", "ua", "ja3", "pop", "lat", "lon", "tcp_rtt", "country", "city", "edge"];
+    settings.ids = new Set([...fields, "ja4"]);
+    const marker = sourceMarker(fields);
+    await engine.executeSql(`INSERT INTO requests
+      (timestamp, ts_ms, ip, ua, ja3, pop, lat, lon, tcp_rtt, country, city, edge, _fla_source_fields_v1)
+      SELECT epoch_ms(${current} + range * 10000), ${current} + range * 10000,
+        '192.0.2.1', 'client', 'poller', 'IAD', -33.87, 151.21, 5000, 'AU', 'Sydney', range < 13, '${marker}'
+      FROM range(15)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["impossible_distance", "repeated_patterns_fp"] }, options);
+    expect(result.insights.find((card) => card.id === "repeated_patterns_fp")?.items)
+      .toMatchObject([{ label: "poller", meta: { filters: { ja3: "poller" } } }]);
+    expect(result.insights.find((card) => card.id === "impossible_distance")?.items)
+      .toMatchObject([{ label: "poller", meta: { hits: 13, filters: { ja3: "poller" } } }]);
+  });
+
+  it("does not report a clean cadence or distance for empty fingerprint values", async () => {
+    const current = endMs - 1800_000;
+    await insertCovered(`INSERT INTO requests (timestamp, ts_ms, ip, ja4, ja3)
+      SELECT epoch_ms(${current}), ${current}, '192.0.2.1', '', NULL FROM range(15)`);
+    const result = await queryCloudInsights({ ...body, detectors: ["impossible_distance", "repeated_patterns_fp"] }, options);
+    expect(result.insights.map((card) => card.not_evaluated?.reason)).toEqual(["value_coverage", "value_coverage"]);
+  });
+
+  it("keeps both sides of a shield join in the same raw follow-up", () => {
+    expect(insightFollowUpChunks(["shield_path_degradation"], { hasBaseline: true, deferred: new Set() }))
+      .toEqual([{ ids: ["shield_path_degradation"], windowOnly: false, summaryCovered: false }]);
+  });
+
   it.each(["ja3", "ja4"] as const)("evaluates filtered botnet findings using the covered %s alternative", async (fingerprint) => {
     const baseline = endMs - 26 * 3_600_000;
     const current = endMs - 1800_000;

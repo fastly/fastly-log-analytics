@@ -213,8 +213,7 @@ export const useFilterStore = create<FilterState>((set, get) => ({
     })),
 
   addFilter: (column, value, mode) => set((state) => {
-    const exists = state.filters.find(f => f.column === column && f.value === value)
-    if (exists) return state
+    if (state.filters.some(f => f.column === column && f.value === value && f.mode === mode)) return state
 
     return {
       filters: [

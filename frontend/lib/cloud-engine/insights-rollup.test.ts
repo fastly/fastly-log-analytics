@@ -15,7 +15,7 @@ vi.mock("./active-log-fields", async () => {
 import { DuckDBAnalyticalEngine as ParquetEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { BOUNDS, Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
-import { clearRollupQueryCache, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, type RollupResult } from "./dashboard/rollup-query";
+import { clearRollupQueryCache, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
 import {
   FIXTURE_START,
   SUMMARY_FIXTURE_BUFFERS as BUFFERS,
@@ -386,7 +386,47 @@ it("keeps the shield schema fallback when source fields are not covered", async 
   const shield = { ...rollup, present: new Set(["shield_routes/route"]) };
   expect(insightsSchemaUnevaluatedDetectors(shield).has("shield_path_degradation")).toBe(true);
   for (const field of ["rid", "prid", "edge", "pop", "ottfb"]) shield.present.add(`ins_source/${field}`);
+  expect(insightsSchemaUnevaluatedDetectors(shield).has("shield_path_degradation")).toBe(true);
+  shield.present.add("series5/origin");
+  shield.uncutGroups = new Set([SHIELD_ROUTE_PROOF]);
+  shield.series = new Map();
+  shield.groups = new Map();
   expect(insightsSchemaUnevaluatedDetectors(shield).has("shield_path_degradation")).toBe(false);
+});
+
+it.each([
+  ["method_drift", "method"], ["proxy_surge", "p_type"], ["ua_monoculture", "ua"], ["referer_monoculture", "referer"],
+])("does not infer empty %s counts from source markers alone", async (id, field) => {
+  const { rollup } = await baselineRollup();
+  rollup.present = new Set([`ins_source/${field}`]);
+  rollup.fields.delete(field);
+  rollup.fieldTotals?.delete(field);
+  rollup.uncutGroups?.delete(`all_fields/${field}`);
+  expect(insightsDeferredDetectors(rollup, "window").has(id)).toBe(true);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
+  const missing = { ...rollup, fieldTotals: undefined };
+  rollup.fieldTotals = new Map([[field, 0]]);
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(false);
+  for (const parts of [[missing, rollup], [rollup, missing]]) {
+    expect(insightsDeferredDetectors(mergeRollups(parts)).has(id)).toBe(true);
+  }
+  expect(insightsDeferredDetectors(mergeRollups([rollup, rollup])).has(id)).toBe(false);
+  rollup.fieldTotals.set(field, 50);
+  rollup.fields.set(field, new Map([["example", 20]]));
+  expect(insightsDeferredDetectors(rollup).has(id)).toBe(true);
+});
+
+it("loads a PCR-only baseline without unrelated URL counts or latency", async () => {
+  const result = await baselineRollup();
+  result.rollup.present = new Set(["ins_url/pcr", "ins_source/!status:positive_v1",
+    ...GENERATED_INSIGHT_SUMMARY_CONTRACT.payload_compression_regression.required_fields.map((field) => `ins_source/${field}`)]);
+  result.rollup.groups = new Map([["ins_url", new Map([["pcr", new Map([
+    ["/app.js", { ...emptyAgg(), requests: 80, count: 1 }],
+  ])]])]]);
+  const baseline = rollupInsightsBaseline(insightsBaselineRollup(result), {
+    city: [], dimension: [], asn: [], scalar: [], url: [{ url: "/app.js", pcr_w_total: 20, pcr_w_uncomp: 18 }],
+  });
+  expect(baseline.rows.url).toMatchObject([{ pcr_b_total: 80, pcr_b_uncomp: 1 }]);
 });
 
 it("requires source coverage for the selected botnet fingerprint even when sketches are present", async () => {
@@ -654,7 +694,8 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     expect(rolled.window_total_requests).toBe(raw.window_total_requests);
     expect(rolled.insights.map((c) => c.id)).toEqual(raw.insights.map((c) => c.id));
     expect(raw.insights.filter((c) => c.not_evaluated?.reason === "value_coverage").map((c) => c.id)).toEqual([
-      "error_spikes", "botnet_grouping", "credential_enumeration", "content_discovery", "city_error_spikes", "new_probe_urls",
+      "error_spikes", "botnet_grouping", "credential_enumeration", "content_discovery", "city_error_spikes", "repeated_patterns_fp",
+      "new_probe_urls", "impossible_distance",
       "image_optimization_opportunities", "payload_compression_regression", "residential_fingerprint_dispersion",
     ]);
     const ids = raw.insights.map((c) => c.id);
@@ -1885,9 +1926,9 @@ describe("1h + 1h Insights over fresh Parquet residuals", () => {
 });
 
 describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment", () => {
-  it("omits series5 and scopes expensive columns in INSIGHTS_SUMMARY_SPEC to their owning groups", () => {
-    expect(INSIGHTS_SUMMARY_SPEC.groups.has("series5")).toBe(false);
-    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["crawler_ua", "dims", "ins_asn", "ins_ip", "ins_url", "shield_routes"]);
+  it("projects only origin series and scopes expensive columns in INSIGHTS_SUMMARY_SPEC to their owning groups", () => {
+    expect([...(INSIGHTS_SUMMARY_SPEC.fields?.get("series5") ?? [])]).toEqual(["origin"]);
+    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["crawler_ua", "dims", "ins_asn", "ins_ip", "ins_url", "series5", "shield_routes"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])].sort()).toEqual(["crawler_ua", "dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("errors") ?? [])].sort()).toEqual(["dims", "ins_ip", "ins_url"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])].sort()).toEqual(["ins_ip", "ins_lat", "urls"]);
@@ -1904,7 +1945,7 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("pass_requests") ?? [])]).toEqual(["ins_url"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
-    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "ins_asn", "ins_ip", "ins_url"]);
+    expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
   });
 
   const makeHourlyFixture = (alignedEnd: number, extraFiles: { fromMs: number; toMs: number; key: string }[] = []) => {
@@ -2693,7 +2734,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           { bundle: "field_ip_totals", bucket: opts.fromMs, field: fingerprint, value: null, truncated: opts.truncatedIpSketch ?? false, count: opts.ja4Ips, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
           { bundle: "all_fields_ip", bucket: opts.fromMs, field: fingerprint, value: opts.nullFingerprint ? null : opts.fingerprintValue ?? "t13d_spike", truncated: null, count: ja4Reqs, requests: null, errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null, ip_sketch: ja4Hll.toBytes(), ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null, elapsed_hist: null, status_5xx: null, hit_requests: null, miss_requests: null, pass_requests: null },
         ] : []),
-        ...["asn", "country"].map((field) => ({
+        ...["asn", "country", "method", "ua", "p_type", "referer"].map((field) => ({
         bundle: "field_totals", bucket: null, field, value: null, truncated: false, count: 0, requests: null,
         errors: null, auth_attempts: null, ip_total_reqs: null, auth_path_sketch: null, not_found_path_sketch: null,
         ip_sketch: null, ost_total_count: null, ost_5xx_count: null, overhead_hist: null, elapsed_count: null,
@@ -3547,8 +3588,6 @@ describe("P2-5 summary-backed Insights detectors", () => {
           group("ins_lat", "timeout_split", "connect", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 180_000 : 20_000) });
           rows.push({ bundle: "ins_lat", bucket, field: "timeout_split", value: "read", elapsed_count: 10, elapsed_hist: hist(window ? 420_000 : 80_000) });
           group("ins_asn", "health", "64512", 100, { ploss_count: 100, ploss_sum: window ? 12 : 1 });
-          group("ins_url", "url", "/app.js", 10, {});
-          group("urls", "url", "/app.js", 10, { elapsed_count: 10, elapsed_hist: hist(window ? 900_000 : 150_000) });
           group("ins_url", "pcr", "/app.js", 10, { count: window ? 8 : 1 });
           group("crawler_ua", "ua", "ExampleBot/1.0", crawlerRequests, { resp_bytes_sum: crawlerRequests * 20_000 });
           rows.push(
@@ -3617,6 +3656,39 @@ describe("P2-5 summary-backed Insights detectors", () => {
       expect(src.log.json).toEqual([]);
       expect(src.log.summary).toHaveLength(1);
       expect(new Set([...src.log.files, ...src.ranges])).toEqual(new Set(files.map((file) => file.key)));
+    },
+  );
+
+  it.each(["complete", "legacy baseline", "legacy window", "short join", "missing source", "missing histogram"])(
+    "requires certified shield route counts in both ranges: %s", async (kind) => {
+      const buffers: Record<string, ArrayBuffer> = {};
+      const files = [W0, W1].map((bucket, index) => {
+        const key = `processed/summary_bundle/request/year=2030/month=01/day=02/hour_bundle=0${index}-c1-n100-hshield${index}.parquet`;
+        const rows = basePresenceRows(100).filter((row) =>
+          !(kind === "missing source" && index === 0 && row.value === "ins_source" && row.field === "prid"));
+        rows.push(
+          { bundle: "dim_totals", bucket, field: "!source_coverage:complete_v1", value: "ins_source" },
+          { bundle: "dim_totals", bucket, field: "origin", value: "series5", truncated: false },
+          { bundle: "series5", bucket, field: "origin", value: "false", requests: kind === "short join" && index ? 7 : 6 },
+          { bundle: "shield_routes", bucket, field: "route", value: '["IAD","DCA"]', requests: 6,
+            overhead_hist: kind === "missing histogram" && index ? null : makeHist(Array(6).fill(index ? 100_000 : 20_000)) },
+        );
+        if (kind !== (index ? "legacy window" : "legacy baseline")) {
+          rows.push({ bundle: "dim_totals", bucket, field: SHIELD_ROUTE_PROOF.split("/")[1], value: "shield_routes", truncated: false });
+        }
+        const bytes = writeSummaryParquet(rows);
+        buffers[key] = bytes;
+        return { key, start: new Date(bucket).toISOString(), end: new Date(bucket + HOUR).toISOString(),
+          size: bytes.byteLength, rows: 100, kind: "hour" as const, sources: 1 };
+      });
+      const src = fixtureSource([], buffers, { json: [], files: [] }, [fixturePage(files)]);
+      vi.useFakeTimers({ toFake: ["Date"], now: END });
+      const result = await insightsFromRollup(withSettings({
+        ...body, clamp_end: new Date(END).toISOString(), earliest_log_at: new Date(W0).toISOString(),
+      }), [], src, signal).finally(() => vi.useRealTimers());
+      const card = result!.insights.find((entry) => entry.id === "shield_path_degradation")!;
+      if (kind === "complete") expect(card.items).toMatchObject([{ label: "IAD → DCA", current_val: 100, baseline_val: 20 }]);
+      else expect(card).toMatchObject({ items: [], not_evaluated: { reason: "summary_schema" } });
     },
   );
 

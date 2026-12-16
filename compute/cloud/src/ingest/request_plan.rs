@@ -1,5 +1,5 @@
 use super::{
-    bundle::{DAY_TOP_K, HOUR_TOP_K},
+    bundle::{self, DAY_TOP_K, HOUR_TOP_K},
     convert, summary,
 };
 
@@ -21,11 +21,26 @@ pub(super) fn request_catalog_plan_id(
         })
         .collect();
     let plan = serde_json::json!({
-        "version": 3,
+        "version": 4,
         "request_schema": schema,
         "summary_version": summary::SUMMARY_VERSION,
-        "shield_route_join": summary::SHIELD_JOIN,
+        "shield_route_join": {
+            "index": summary::SHIELD_JOIN,
+            "proof": bundle::SHIELD_ROUTE_PROOF,
+            "max_bytes": summary::SHIELD_JOIN_LIMIT,
+            "segments": bundle::EDGE_SEGMENTS,
+            "segment_cap": bundle::EDGE_SEGMENT_CAP,
+            "max_edges": bundle::MAX_EDGE_PREFIXES,
+            "top_k": summary::SHIELD_ROUTE_K,
+        },
+        "asset_rules": summary::ASSET_RULE_VERSION,
+        "positive_metro_series": {
+            "field": summary::METRO_CITY,
+            "top_k": summary::SERIES_CITY_K,
+            "day_top_k": bundle::SERIES_CITY_TOP_K,
+        },
         "categorical_counts": {
+            "coverage": "all_source_totals_v1",
             "fields": fields,
             "recipes": catalog["categorical_rollups"],
             "window_top_k": summary::TOP_K,

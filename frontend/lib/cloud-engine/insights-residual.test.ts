@@ -44,6 +44,21 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("keeps covered string method counters eligible and rejects numeric impostors", async () => {
+    const marker = fixtureSourceMarker(["method"], { completeProbability: true });
+    const raw = (numeric: boolean) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1000)] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
+        numeric ? { name: "method", type: "INT64", data: [BigInt(1)] } : { name: "method", type: "STRING", data: ["POST"] },
+      ],
+    });
+    const covered = await residualOf([raw(false)]);
+    expect(covered.fields.get("method")?.get("POST")).toBe(1);
+    expect(insightsDeferredDetectors(covered).has("method_drift")).toBe(false);
+    expect(insightsDeferredDetectors(await residualOf([raw(true)])).has("method_drift")).toBe(true);
+  });
+
   it("weights exact crawler UAs and site bytes, excluding clipped rows but not null IPs", async () => {
     const uas = ["ExampleBot", "EXAMPLEBOT", "python-", "Python-requests", "Mozilla", null, "curl"];
     const raw = parquetWriteBuffer({

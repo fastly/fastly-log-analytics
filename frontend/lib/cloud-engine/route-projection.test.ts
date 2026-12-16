@@ -366,9 +366,15 @@ describe("Cloud route column projections", () => {
     run: (context) => handleCmcdRequest("/api/cmcd/aggregates", { ...RANGE, ...body, engine: context }),
   });
 
-  it("loads /api/cmcd/aggregates scans as exact projections", async () => {
+  it("loads /api/cmcd/aggregates scans as exact projections", async ({ onTestFinished }) => {
     expect(await cmcd({ service_id: "svc" }).run(read)).toMatchObject({
-      has_data: true, summary: { total_requests: expect.any(Number) }, rebuffer_by_asn: expect.any(Array),
+      has_data: true, summary: { total_requests: expect.any(Number) }, rebuffer_by_asn: [],
+    });
+    const marker = fixtureSourceMarker(["cmcd_sid"]);
+    onTestFinished(restoreSource);
+    await backend.query(`CREATE OR REPLACE VIEW source AS SELECT * REPLACE ('${marker}' AS _fla_source_fields_v1) FROM fixture`);
+    expect(await cmcd({ service_id: "svc" }).run(read)).toMatchObject({
+      rebuffer_by_asn: expect.arrayContaining([expect.objectContaining({ session_count: expect.any(Number) })]),
     });
     await guard([
       cmcd({ service_id: "svc" }),

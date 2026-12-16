@@ -267,6 +267,7 @@ def disable_scoring(logging_service_id: str, token: str, *, status_cb=None) -> N
 
     def _clear_scoring(target: dict) -> None:
         _remove_scoring_custom_fields(target)
+        target.pop("scoring_enabled", None)
         target.pop("scoring", None)
 
     if svcconfig.mutate_config(logging_service_id, _clear_scoring) is None:

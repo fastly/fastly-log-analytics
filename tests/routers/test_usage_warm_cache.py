@@ -55,6 +55,22 @@ def test_fastly_api_warm_hit_across_seconds_in_same_minute_and_misses_on_window_
     assert len(calls) == 4
 
 
+def test_prefill_excludes_stale_log_edge_ratio_without_losing_platform_counts(monkeypatch):
+    cfg = {"service_id": "svc-a", "log_fields": {"groups": []}}
+    monkeypatch.setattr(svcconfig, "load_config", lambda sid: cfg)
+    monkeypatch.setattr(svcconfig, "get_status", lambda sid: {"edge_ratio": 80})
+    monkeypatch.setattr(svcconfig, "load_usage_logging_config", lambda: {})
+    monkeypatch.setattr(usage, "_compute_prefill_metadata_averages", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_registry(set()))
+    monkeypatch.setattr(usage, "get_fastly_api_key", lambda sid: "test-token")
+    monkeypatch.setattr(usage, "api_key_or_mock", lambda key: key)
+    stats = {"data": [{"start_time": 1767225600, "requests": 1000, "edge_requests": 750}]}
+    monkeypatch.setattr(usage, "_fastly_api", lambda *args: stats)
+    result = asyncio.run(usage.prefill(svcconfig.config_to_source(cfg)))
+    assert result.edge_requests_per_day == 750
+    assert result.edge_ratio is None
+
+
 def test_prefill_caches_endpoint_chain_stats_and_edge_ratio_while_reflecting_local_config(monkeypatch):
     source_a = svcconfig.config_to_source({"service_id": "svc-a", "cdn_service_id": "cdn-a"})
     source_b = svcconfig.config_to_source({"service_id": "svc-b", "cdn_service_id": "cdn-b"})

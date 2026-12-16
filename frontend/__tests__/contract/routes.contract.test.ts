@@ -93,7 +93,10 @@ describe("generated route catalog contracts", () => {
 
     expect(areCatalogRequirementsMet("origin_pop_latency", (id) => id === "ottfb")).toBe(false);
     expect(areCatalogRequirementsMet("origin_pop_latency", (id) => id === "ottfb" || id === "pop")).toBe(true);
-    expect(areCatalogRequirementsMet("security_tls_fingerprints", (id) => id === "ja4")).toBe(true);
+    expect(areCatalogRequirementsMet("security_tls_fingerprints", (id) => id === "ja4")).toBe(false);
+    expect(areCatalogRequirementsMet("security_tls_fingerprints", (id) => id === "tls_ciphers_sha")).toBe(true);
+    expect(areCatalogRequirementsMet("dashboard_metric_req_size", (id) => id === "req_bytes")).toBe(false);
+    expect(areCatalogRequirementsMet("dashboard_metric_req_size", (id) => ["req_bytes", "req_header_bytes"].includes(id))).toBe(true);
     expect(areCatalogRequirementsMet("security_tls_fingerprints", () => false)).toBe(false);
     expect(areCatalogRequirementsMet("unknown_widget_id", () => false)).toBe(true);
 

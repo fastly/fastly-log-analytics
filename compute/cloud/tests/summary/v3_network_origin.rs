@@ -380,6 +380,48 @@ fn net_key(r: &Value, dim: &str) -> String {
 }
 
 #[test]
+fn asset_keys_match_raw_path_and_encoding_rules() {
+    let rows = [
+        json!({"timestamp": iso(BASE * 1000), "url": "/app.js?v=1", "resp_header_content_encoding": "ZSTD"}),
+        json!({"timestamp": iso(BASE * 1000), "url": "/APP.JS#part", "resp_header_content_encoding": "zstd"}),
+        json!({"timestamp": iso(BASE * 1000), "url": "/api?file=a.js", "cache": "hit"}),
+    ];
+    let out = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
+    let (assets, _) = group_rows(&out, "assets", "asset");
+    assert_eq!(
+        assets[r#"["JavaScript/CSS","UNKNOWN","zstd",1,1,2]"#]["requests"],
+        2
+    );
+    assert_eq!(
+        assets[r#"["API/Dynamic","HIT","uncompressed",0,0,2]"#]["requests"],
+        1
+    );
+}
+
+#[test]
+fn metro_city_only_counts_coded_rows_even_when_a_city_shares_a_bucket() {
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
+    let rows = [
+        json!({"timestamp": iso(BASE * 1000), "country":"US","city":"Denver","metro":751,"status":200,"tcp_rtt":1500}),
+        json!({"timestamp": iso(BASE * 1000), "country":"US","city":"Denver","metro":0,"status":503,"tcp_rtt":7000}),
+        json!({"timestamp": iso(BASE * 1000), "country":"US","city":"Denver","status":503,"tcp_rtt":9000}),
+    ];
+    let window = summary::write_summary(&[&batch(&rows)], BASE).unwrap();
+    let hour = bundles::merge(&[&window], BASE, Unit::Hour).unwrap();
+    let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+    for file in [window, hour, day] {
+        let out = read(&file);
+        let (_, total) = group_rows(&out, "series5", "city");
+        assert_eq!(total["requests"], 3);
+        let (coded, total) = group_rows(&out, "series5", "metro_city");
+        assert_eq!(total["requests"], 1);
+        let cell = coded[r#"["US","Denver"]"#];
+        assert_eq!(cell["status_5xx"], 0);
+        assert_eq!(hist_cell(cell, "rtt_hist").unwrap().max, 1500);
+    }
+}
+
+#[test]
 fn v3_rows_match_a_brute_force_computation_over_the_rows() {
     let rows = fixture_v3(0, 700);
     let b = batch(&rows);
@@ -520,11 +562,12 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
     assert_eq!(got, want);
     assert!(got.contains_key(&("verified_bot".into(), "bingbot".into())));
 
-    // assets, by High-Scale's rules: URL-extension type, upper cache, normalized encoding,
+    // assets, by raw query rules: path-extension type, upper cache, normalized encoding,
     // compressed and compressible flags, then the /assets sums.
     let mut want: BTreeMap<String, (i64, i64, f64)> = BTreeMap::new();
     for r in &rows {
         let url = s(r, "url").unwrap().to_lowercase();
+        let url = url.split(['?', '#']).next().unwrap();
         let ends = |exts: &[&str]| exts.iter().any(|e| url.ends_with(e));
         let kind = if ends(&[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"]) {
             "Images"
@@ -550,10 +593,12 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
             "br".to_owned()
         } else if lower.contains("gzip") {
             "gzip".to_owned()
+        } else if lower.contains("zstd") {
+            "zstd".to_owned()
         } else {
             raw.to_owned()
         };
-        let compressed = u8::from(["gzip", "br", "deflate"].contains(&lower.as_str()));
+        let compressed = u8::from(["gzip", "br", "deflate", "zstd"].contains(&lower.as_str()));
         let compressible = u8::from(ends(&[".js", ".mjs", ".css", ".svg", ".html", ".json"]));
         let key = serde_json::to_string(&(
             kind,
@@ -561,6 +606,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
             encoding,
             compressed,
             compressible,
+            2,
         ))
         .unwrap();
         let ttfb_ms = f(r, "ttfb").map_or(f(r, "elapsed").unwrap() / 1000.0, |t| t * 1000.0);
@@ -1121,7 +1167,7 @@ fn without_new_rows(bytes: &[u8]) -> Vec<u8> {
                     | "tls_fp"
                     | "value"
                     | "proxy"
-            ) || (g == "series5" && matches!(f, Some("origin" | "city")))
+            ) || (g == "series5" && matches!(f, Some("origin" | "city" | "metro_city")))
                 || g == "series1"
                 || f == Some(summary::REF_STEM)
         };
@@ -1176,7 +1222,7 @@ fn bundles_drop_new_rows_unless_every_source_has_them() {
                         | "tls_fp"
                         | "value"
                         | "proxy"
-                ) || (g == "series5" && matches!(f.as_str(), "origin" | "city"))
+                ) || (g == "series5" && matches!(f.as_str(), "origin" | "city" | "metro_city"))
                     || g == "series1"
             })
             .collect()
@@ -1190,7 +1236,7 @@ fn bundles_drop_new_rows_unless_every_source_has_them() {
     };
     let both = read(&bundles::merge(&[&w1, &w2], BASE, Unit::Hour).unwrap());
     let fields = new_fields(&both);
-    assert_eq!(fields.len(), 27);
+    assert_eq!(fields.len(), 28);
     assert!(fields.contains(&("transport".to_owned(), "connection".to_owned())));
     assert!(bundle(&both, "transport")
         .iter()
@@ -1234,7 +1280,7 @@ fn bundles_drop_new_rows_unless_every_source_has_them() {
     assert_eq!(stems(&day), 0);
     let day = read(&bundles::merge(&[&full_hour], BASE, Unit::Day).unwrap());
     let fields = new_fields(&day);
-    assert_eq!(fields.len(), 26);
+    assert_eq!(fields.len(), 27);
     assert!(fields.contains(&("transport".to_owned(), "connection".to_owned())));
     assert!(bundle(&day, "transport")
         .iter()

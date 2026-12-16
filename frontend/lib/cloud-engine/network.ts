@@ -64,8 +64,8 @@ export interface MetroRow {
   reqs?: number;
   total_reqs?: number;
   health_score?: number | null;
-  rtt_med_us?: number;
-  rtt_med_ms?: number;
+  rtt_med_us?: number | null;
+  rtt_med_ms?: number | null;
   avg_ploss?: number;
   avg_ploss_pct?: number;
   error_pct?: number;
@@ -102,6 +102,25 @@ export interface NetworkQueryParams {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+export function rttMs(us: unknown): number | null {
+  return us == null ? null : roundTo(Number(us) / 1000, 2);
+}
+
+export function medianRtt(us: number | null) {
+  return { rtt_med_us: us == null ? null : roundTo(us, 1), rtt_med_ms: rttMs(us) };
+}
+
+export function popRtt(p50: number | null, p95: number | null, p10: number | null) {
+  const baseline = p10 == null ? null : Math.max(0.1, p10 / 1000);
+  return {
+    p50_rtt_us: p50,
+    p50_ms: rttMs(p50),
+    p95_ms: rttMs(p95),
+    baseline_p50_ms: baseline == null ? null : roundTo(baseline, 2),
+    is_elevated: p50 != null && baseline != null && p50 / 1000 > baseline * 1.5,
+  };
 }
 
 /**
@@ -178,6 +197,7 @@ export function deduplicateMetroLeaderboard(
     "avg_ploss_pct",
     "error_pct",
   ] as const;
+  const weights = new Map<string, Partial<Record<typeof weightedFields[number], number>>>();
 
   for (const row of rows) {
     const city = String(row.city ?? row.metro ?? "").trim();
@@ -206,16 +226,17 @@ export function deduplicateMetroLeaderboard(
     } else {
       const prevReqs = existing.reqs;
       const totalReqs = prevReqs + reqs;
+      const observed = weights.get(key) ?? {};
       for (const field of weightedFields) {
-        if (field in row || field in existing) {
-          const prevVal = Number(existing[field] ?? 0);
-          const curVal = Number(row[field] ?? 0);
-          existing[field] =
-            totalReqs > 0
-              ? roundTo((prevVal * prevReqs + curVal * reqs) / totalReqs, 2)
-              : 0;
+        const prevWeight = observed[field] ?? (existing[field] == null ? 0 : prevReqs);
+        const value = row[field];
+        const weight = prevWeight + (value == null ? 0 : reqs);
+        observed[field] = weight;
+        if (value != null && weight > 0) {
+          existing[field] = roundTo(((existing[field] ?? 0) * prevWeight + value * reqs) / weight, 2);
         }
       }
+      weights.set(key, observed);
       existing.reqs = totalReqs;
       existing.total_reqs = totalReqs;
     }
@@ -241,6 +262,27 @@ export function normalizeProtocolBucket(raw: unknown): string {
     return "HTTP/1.0";
   }
   return "Other";
+}
+
+export function qualityProtocols(
+  rows: readonly { proto: unknown; requests: number; rttSum: number; rttCount: number }[],
+  total: number,
+) {
+  const totals = new Map<string, { requests: number; rttSum: number; rttCount: number }>(
+    PROTOCOL_BUCKETS.map(protocol => [protocol, { requests: 0, rttSum: 0, rttCount: 0 }]),
+  );
+  for (const row of rows) {
+    const into = totals.get(normalizeProtocolBucket(row.proto))!;
+    into.requests += row.requests;
+    into.rttSum += row.rttSum;
+    into.rttCount += row.rttCount;
+  }
+  return [...totals].map(([protocol, { requests, rttSum, rttCount }]) => ({
+    protocol,
+    requests,
+    pct: total > 0 ? roundTo((requests * 100) / total, 2) : 0,
+    avg_rtt_ms: rttMs(rttCount ? rttSum / rttCount : null),
+  }));
 }
 
 export function normalizeProtocolDistribution(
@@ -372,8 +414,8 @@ export function emptyNetworkHealth(missingTcpFields: string[] = []) {
       total_requests: 0,
       total_reqs: 0,
       avg_rtt_ms: null,
-      median_rtt_ms: 0,
-      p95_rtt_ms: 0,
+      median_rtt_ms: null,
+      p95_rtt_ms: null,
       avg_ploss_pct: 0,
       health_score: null as number | null,
       global_health_score: null,
@@ -400,19 +442,14 @@ export function emptyNetworkQuality(missingTcpFields: string[] = [], regionCount
       total_requests: 0,
       avg_throughput_mbps: 0,
       avg_cwnd: 0,
-      avg_rtt_ms: 0,
+      avg_rtt_ms: null,
       avg_rttvar_ms: 0,
       retrans_rate_pct: 0,
     },
     scatter: [] as Record<string, unknown>[],
     by_region: [] as Record<string, unknown>[],
     by_asn: [] as Record<string, unknown>[],
-    protocol_distribution: PROTOCOL_BUCKETS.map((protocol) => ({
-      protocol,
-      requests: 0,
-      pct: 0,
-      avg_rtt_ms: 0,
-    })),
+    protocol_distribution: qualityProtocols([], 0),
     missing_tcp_fields: missingTcpFields,
   };
 }
@@ -828,11 +865,11 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
     return emptyNetworkHealth(missingTcpFields);
   }
 
-  const medRttUs = Number(s.med_rtt_us ?? 0);
+  const medRttUs = s.med_rtt_us == null ? null : Number(s.med_rtt_us);
   const baseRttUs = Math.max(1, Number(s.p10_rtt_us ?? medRttUs ?? 1));
   const avgPloss = Number(s.avg_ploss ?? 0);
   const errorPct = Number(s.error_pct ?? 0);
-  const healthScore = s.med_rtt_us == null ? null : computeNetworkHealthScore(
+  const healthScore = medRttUs == null ? null : computeNetworkHealthScore(
     medRttUs,
     baseRttUs,
     avgPloss,
@@ -844,7 +881,7 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
   }));
 
   const by_country = byCountryRows.map((row) => {
-    const rttMedUs = Number(row.rtt_med_us ?? 0);
+    const rttMedUs = row.rtt_med_us == null ? null : Number(row.rtt_med_us);
     const rttBaseUs = Math.max(1, Number(row.rtt_base_us ?? rttMedUs ?? 1));
     const ploss = Number(row.avg_ploss ?? 0);
     const errPct = Number(row.error_pct ?? 0);
@@ -852,12 +889,11 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
       country: String(row.country ?? "Unknown"),
       reqs: Number(row.reqs ?? 0),
       total_reqs: Number(row.total_reqs ?? 0),
-      rtt_med_us: roundTo(rttMedUs, 1),
-      rtt_med_ms: roundTo(rttMedUs / 1000, 2),
+      ...medianRtt(rttMedUs),
       avg_ploss: roundTo(ploss, 4),
       avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
       error_pct: roundTo(errPct, 2),
-      health_score: row.rtt_med_us == null ? null : computeNetworkHealthScore(
+      health_score: rttMedUs == null ? null : computeNetworkHealthScore(
         rttMedUs,
         rttBaseUs,
         ploss,
@@ -875,7 +911,7 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
   await asnNamesReady;
 
   const by_asn = byAsnRows.map((row) => {
-    const rttMedUs = Number(row.rtt_med_us ?? 0);
+    const rttMedUs = row.rtt_med_us == null ? null : Number(row.rtt_med_us);
     const rttBaseUs = Math.max(1, Number(row.rtt_base_us ?? rttMedUs ?? 1));
     const ploss = Number(row.avg_ploss ?? 0);
     const errPct = Number(row.error_pct ?? 0);
@@ -884,13 +920,12 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
       asn: asnNum,
       as_name: formatAsnDisplayLabel(asnNum, row.as_name == null ? null : String(row.as_name)),
       reqs: Number(row.reqs ?? 0),
-      rtt_med_us: roundTo(rttMedUs, 1),
-      rtt_med_ms: roundTo(rttMedUs / 1000, 2),
+      ...medianRtt(rttMedUs),
       p95_rtt_us: row.p95_rtt_us == null ? null : roundTo(Number(row.p95_rtt_us), 1),
       p99_rtt_us: row.p99_rtt_us == null ? null : roundTo(Number(row.p99_rtt_us), 1),
       avg_ploss: roundTo(ploss, 4),
       error_pct: roundTo(errPct, 2),
-      health_score: row.rtt_med_us == null ? null : computeNetworkHealthScore(
+      health_score: rttMedUs == null ? null : computeNetworkHealthScore(
         rttMedUs,
         rttBaseUs,
         ploss,
@@ -904,7 +939,7 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
   })) as unknown as MetroRow[];
 
   const scoredMetros: MetroRow[] = metroRawRows.map((row) => {
-    const rttMedUs = Number(row.rtt_med_us ?? 0);
+    const rttMedUs = row.rtt_med_us == null ? null : Number(row.rtt_med_us);
     const rttBaseUs = Math.max(
       1,
       Number((row as Record<string, unknown>).rtt_base_us ?? rttMedUs ?? 1),
@@ -919,12 +954,11 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
       region: "",
       reqs,
       total_reqs: reqs,
-      rtt_med_us: roundTo(rttMedUs, 1),
-      rtt_med_ms: roundTo(rttMedUs / 1000, 2),
+      ...medianRtt(rttMedUs),
       avg_ploss: roundTo(ploss, 4),
       avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
       error_pct: roundTo(errPct, 2),
-      health_score: row.rtt_med_us == null ? null : computeNetworkHealthScore(
+      health_score: rttMedUs == null ? null : computeNetworkHealthScore(
         rttMedUs,
         rttBaseUs,
         ploss,
@@ -992,8 +1026,8 @@ export async function queryNetworkHealth(params: NetworkQueryParams = {}) {
       worst_asn: worstAsn ? { label: worstAsn.as_name, score: worstAsn.health_score } : null,
       worst_country: worstCountry ? { label: resolveCountryName(worstCountry.country), score: worstCountry.health_score } : null,
       avg_rtt_ms: s.avg_rtt_us == null ? null : roundTo(Number(s.avg_rtt_us) / 1000, 2),
-      median_rtt_ms: roundTo(medRttUs / 1000, 2),
-      p95_rtt_ms: roundTo(Number(s.p95_rtt_us ?? 0) / 1000, 2),
+      median_rtt_ms: rttMs(medRttUs),
+      p95_rtt_ms: rttMs(s.p95_rtt_us),
       avg_ploss_pct: roundTo(avgPloss <= 1 ? avgPloss * 100 : avgPloss, 2),
       health_score: healthScore,
     },
@@ -1191,6 +1225,7 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
         COUNT(*) AS reqs,
         AVG(client_cwnd)::DOUBLE AS avg_cwnd,
         AVG(rtt_us)::DOUBLE AS avg_rtt_us,
+        COUNT(rtt_us)::BIGINT AS rtt_n,
         AVG(rtt_us) / 1000.0 AS rtt_ms,
         AVG(rttvar_us)::DOUBLE AS avg_any_rttvar_us,
         AVG(client_tcpi_rttvar)::DOUBLE AS avg_rttvar_us,
@@ -1201,7 +1236,8 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
       GROUP BY GROUPING SETS ((), (country_key), (asn_key, as_name_key), (proto_key), (pop_key), (region_key))
     )
     SELECT * FROM grouped
-    WHERE grouping_set <> 'region_country' OR region_key IS NOT NULL
+    WHERE (grouping_set <> 'region_country' OR region_key IS NOT NULL)
+      AND (grouping_set NOT IN ('region', 'asn') OR rtt_n > 0)
     QUALIFY grouping_set NOT IN ('region', 'asn') OR ROW_NUMBER() OVER (PARTITION BY grouping_set ORDER BY requests DESC) <= 100
     ORDER BY grouping_set, requests DESC`,
     [],
@@ -1222,7 +1258,7 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
   const by_region = byRegionRows.map((r) => ({
     region: String(r.region ?? "Unknown"),
     requests: Number(r.requests ?? 0),
-    avg_rtt_ms: roundTo(Number(r.avg_rtt_us ?? 0) / 1000, 2),
+    avg_rtt_ms: roundTo(Number(r.avg_rtt_us) / 1000, 2),
     avg_rttvar_ms: roundTo(Number(r.avg_rttvar_us ?? 0) / 1000, 2),
     avg_ploss_pct: roundTo(Number(r.avg_ploss ?? 0) * 100, 2),
     avg_cwnd: roundTo(Number(r.avg_cwnd ?? 0), 1),
@@ -1238,7 +1274,7 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
       asn: asnNum,
       as_name: formatAsnDisplayLabel(asnNum, r.as_name == null ? null : String(r.as_name)),
       requests: Number(r.requests ?? 0),
-      avg_rtt_ms: roundTo(Number(r.avg_rtt_us ?? 0) / 1000, 2),
+      avg_rtt_ms: roundTo(Number(r.avg_rtt_us) / 1000, 2),
       avg_rttvar_ms: roundTo(Number(r.avg_rttvar_us ?? 0) / 1000, 2),
       avg_ploss_pct: roundTo(Number(r.avg_ploss ?? 0) * 100, 2),
       avg_cwnd: roundTo(Number(r.avg_cwnd ?? 0), 1),
@@ -1252,41 +1288,10 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
     WHERE ${where} AND COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) IS NOT NULL
       AND COALESCE(ttfb_ms, ttfb * 1000.0) IS NOT NULL LIMIT 2000`, [], params.signal);
 
-  const protoRows = qualitySet("proto").map((row) => ({
-    proto: row.proto_key as string | null, requests: Number(row.requests), avg_rtt_us: row.avg_rtt_us as number | null,
-  }));
-
-  const protoMap = new Map<
-    string,
-    { requests: number; rttWeightedUs: number }
-  >();
-  for (const b of PROTOCOL_BUCKETS) {
-    protoMap.set(b, { requests: 0, rttWeightedUs: 0 });
-  }
-  for (const row of protoRows) {
-    const bucket = normalizeProtocolBucket(row.proto);
-    const cur = protoMap.get(bucket)!;
-    const reqs = Number(row.requests ?? 0);
-    const rtt = Number(row.avg_rtt_us ?? 0);
-    cur.requests += reqs;
-    cur.rttWeightedUs += rtt * reqs;
-  }
-
-  const protocol_distribution = PROTOCOL_BUCKETS.map((protocol) => {
-    const entry = protoMap.get(protocol)!;
-    return {
-      protocol,
-      requests: entry.requests,
-      pct:
-        totalRequests > 0
-          ? roundTo((entry.requests * 100) / totalRequests, 2)
-          : 0,
-      avg_rtt_ms:
-        entry.requests > 0
-          ? roundTo(entry.rttWeightedUs / entry.requests / 1000, 2)
-          : 0,
-    };
-  });
+  const protocol_distribution = qualityProtocols(qualitySet("proto").map(row => ({
+    proto: row.proto_key, requests: Number(row.requests),
+    rttCount: Number(row.rtt_n), rttSum: Number(row.avg_rtt_us) * Number(row.rtt_n),
+  })), totalRequests);
 
   const s = { ...summaryRow, avg_rttvar_us: summaryRow.avg_any_rttvar_us } as Record<string, unknown>;
   const bar = (value: string, label: string, row: { avg_rtt_ms: number; requests: number }) => ({
@@ -1308,7 +1313,7 @@ export async function queryNetworkQuality(params: NetworkQueryParams = {}) {
       total_requests: totalRequests,
       avg_throughput_mbps: roundTo(Number(s.avg_throughput_mbps ?? 0), 2),
       avg_cwnd: roundTo(Number(s.avg_cwnd ?? 0), 1),
-      avg_rtt_ms: roundTo(Number(s.avg_rtt_us ?? 0) / 1000, 2),
+      avg_rtt_ms: rttMs(s.avg_rtt_us),
       avg_rttvar_ms: roundTo(Number(s.avg_rttvar_us ?? 0) / 1000, 2),
       retrans_rate_pct: roundTo(Number(s.retrans_rate_pct ?? 0), 2),
     },
@@ -1357,11 +1362,12 @@ export async function queryPopHealth(params: NetworkQueryParams = {}) {
 
   let elevatedCount = 0;
   const pops = rows.map((r) => {
-    const p50Ms = Number(r.p50_us ?? 0) / 1000;
-    const p95Ms = Number(r.p95_us ?? 0) / 1000;
-    const baselineMs = Math.max(0.1, Number(r.baseline_p50_us ?? 0) / 1000);
-    const isElevated = baselineMs > 0 && p50Ms > baselineMs * 1.5;
-    if (isElevated) elevatedCount++;
+    const latency = popRtt(
+      r.p50_us == null ? null : Number(r.p50_us),
+      r.p95_us == null ? null : Number(r.p95_us),
+      r.baseline_p50_us == null ? null : Number(r.baseline_p50_us),
+    );
+    if (latency.is_elevated) elevatedCount++;
     return {
       pop: String(r.pop ?? "Unknown"),
       requests: Number(r.requests ?? 0),
@@ -1371,14 +1377,10 @@ export async function queryPopHealth(params: NetworkQueryParams = {}) {
       cache_hit_rate: Number(r.cache_hit_rate ?? 0),
       cache_hits: Number(r.cache_hits ?? 0),
       cache_cacheable: Number(r.cache_cacheable ?? 0),
-      p50_rtt_us: r.p50_us == null ? null : Number(r.p50_us),
+      ...latency,
       p95_ttfb_ms: r.p95_ttfb_ms == null ? null : Number(r.p95_ttfb_ms),
-      p50_ms: roundTo(p50Ms, 2),
-      p95_ms: roundTo(p95Ms, 2),
-      baseline_p50_ms: roundTo(baselineMs, 2),
       avg_ploss_pct: roundTo(Number(r.avg_ploss ?? 0) * 100, 2),
       error_pct: roundTo(Number(r.error_pct ?? 0), 2),
-      is_elevated: isElevated,
     };
   });
 
@@ -1993,11 +1995,8 @@ export async function handleNetworkRequestChunked(
       const p50Us = e.rtt.quantile(0.5);
       const p95Us = e.rtt.quantile(0.95);
       const p10Us = e.rtt.quantile(0.1);
-      const p50Ms = (p50Us ?? 0) / 1000;
-      const p95Ms = (p95Us ?? 0) / 1000;
-      const baselineMs = Math.max(0.1, (p10Us ?? 0) / 1000);
-      const isElevated = baselineMs > 0 && p50Ms > baselineMs * 1.5;
-      if (isElevated) elevatedCount++;
+      const latency = popRtt(p50Us, p95Us, p10Us);
+      if (latency.is_elevated) elevatedCount++;
       const avgPloss = e.plossCount > 0 ? e.plossSum / e.plossCount : 0;
       const errorPct = e.requests > 0 ? (e.errors5xx * 100) / e.requests : 0;
       const cache = { hit: e.hits, miss: e.misses };
@@ -2011,14 +2010,10 @@ export async function handleNetworkRequestChunked(
         cache_hit_rate: cacheRatio(cache, "hit_ratio", 100) ?? 0,
         cache_hits: cacheHits,
         cache_cacheable: cacheCacheable,
-        p50_rtt_us: p50Us,
+        ...latency,
         p95_ttfb_ms: e.ttfb.quantile(0.95),
-        p50_ms: roundTo(p50Ms, 2),
-        p95_ms: roundTo(p95Ms, 2),
-        baseline_p50_ms: roundTo(baselineMs, 2),
         avg_ploss_pct: roundTo(avgPloss * 100, 2),
         error_pct: roundTo(errorPct, 2),
-        is_elevated: isElevated,
       };
     });
     return { data: pops, pops, by_pop: pops, elevated_count: elevatedCount, total_pops: pops.length };
@@ -2132,7 +2127,7 @@ export async function handleNetworkRequestChunked(
         const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
         return {
           country, reqs: e.reqs, total_reqs: e.reqs,
-          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          ...medianRtt(med),
           avg_ploss: roundTo(ploss, 4), avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
           error_pct: roundTo(err, 2),
           health_score: med == null ? null : computeNetworkHealthScore(med, base, ploss, err),
@@ -2150,7 +2145,7 @@ export async function handleNetworkRequestChunked(
         const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
         return {
           asn, as_name: formatAsnDisplayLabel(asn, e.asName), reqs: e.reqs,
-          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          ...medianRtt(med),
           p95_rtt_us: p95 == null ? null : roundTo(p95, 1),
           p99_rtt_us: p99 == null ? null : roundTo(p99, 1),
           avg_ploss: roundTo(ploss, 4), error_pct: roundTo(err, 2),
@@ -2167,7 +2162,7 @@ export async function handleNetworkRequestChunked(
         const err = e.reqs > 0 ? (e.errors5xx * 100) / e.reqs : 0;
         return {
           city: e.city, country: e.country, raw_city: e.city, region: "", reqs: e.reqs, total_reqs: e.reqs,
-          rtt_med_us: roundTo(med ?? 0, 1), rtt_med_ms: roundTo((med ?? 0) / 1000, 2),
+          ...medianRtt(med),
           avg_ploss: roundTo(ploss, 4), avg_ploss_pct: roundTo(ploss <= 1 ? ploss * 100 : ploss, 2),
           error_pct: roundTo(err, 2),
           health_score: med == null ? null : computeNetworkHealthScore(med, base, ploss, err),
@@ -2203,8 +2198,8 @@ export async function handleNetworkRequestChunked(
         worst_asn: worstAsn ? { label: worstAsn.as_name, score: worstAsn.health_score } : null,
         worst_country: worstCountry ? { label: resolveCountryName(worstCountry.country), score: worstCountry.health_score } : null,
         avg_rtt_ms: hSummary.rttCount > 0 ? roundTo(hSummary.rttSum / hSummary.rttCount / 1000, 2) : null,
-        median_rtt_ms: roundTo((medRttUs ?? 0) / 1000, 2),
-        p95_rtt_ms: roundTo((hSummary.rtt.quantile(0.95) ?? 0) / 1000, 2),
+        median_rtt_ms: rttMs(medRttUs),
+        p95_rtt_ms: rttMs(hSummary.rtt.quantile(0.95)),
         avg_ploss_pct: roundTo(avgPloss <= 1 ? avgPloss * 100 : avgPloss, 2),
         health_score: healthScore,
       },
@@ -2237,40 +2232,28 @@ export async function handleNetworkRequestChunked(
     }
     if (qReqs === 0) return { ...emptyNetworkQuality(missingTcpFields, regionCountry), available: hasRtt };
     const by_region = [...qCountries.entries()]
+      .filter(([, e]) => e.rttCnt > 0)
       .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
       .map(([region, e]) => ({
         region, requests: e.reqs,
-        avg_rtt_ms: roundTo((e.rttCnt > 0 ? e.rttSum / e.rttCnt : 0) / 1000, 2),
+        avg_rtt_ms: roundTo(e.rttSum / e.rttCnt / 1000, 2),
         avg_rttvar_ms: roundTo((e.rttvarCnt > 0 ? e.rttvarSum / e.rttvarCnt : 0) / 1000, 2),
         avg_ploss_pct: roundTo((e.plossCnt > 0 ? e.plossSum / e.plossCnt : 0) * 100, 2),
         avg_cwnd: roundTo(e.cwndCnt > 0 ? e.cwndSum / e.cwndCnt : 0, 1),
       }));
     const by_asn = [...qAsns.entries()]
+      .filter(([, e]) => e.rttCnt > 0)
       .sort((a, b) => b[1].reqs - a[1].reqs).slice(0, 100)
       .map(([asn, e]) => ({
         asn, as_name: formatAsnDisplayLabel(asn, e.asName), requests: e.reqs,
-        avg_rtt_ms: roundTo((e.rttCnt > 0 ? e.rttSum / e.rttCnt : 0) / 1000, 2),
+        avg_rtt_ms: roundTo(e.rttSum / e.rttCnt / 1000, 2),
         avg_rttvar_ms: roundTo((e.rttvarCnt > 0 ? e.rttvarSum / e.rttvarCnt : 0) / 1000, 2),
         avg_ploss_pct: roundTo((e.plossCnt > 0 ? e.plossSum / e.plossCnt : 0) * 100, 2),
         avg_cwnd: roundTo(e.cwndCnt > 0 ? e.cwndSum / e.cwndCnt : 0, 1),
       }));
-    const protoMap = new Map<string, { requests: number; rttWeightedUs: number }>();
-    for (const b of PROTOCOL_BUCKETS) protoMap.set(b, { requests: 0, rttWeightedUs: 0 });
-    for (const [proto, e] of qProtos) {
-      const bucket = normalizeProtocolBucket(proto);
-      const cur = protoMap.get(bucket)!;
-      cur.requests += e.reqs;
-      cur.rttWeightedUs += e.rttCnt > 0 ? e.rttSum : 0;
-    }
-    const protocol_distribution = PROTOCOL_BUCKETS.map((protocol) => {
-      const entry = protoMap.get(protocol)!;
-      return {
-        protocol,
-        requests: entry.requests,
-        pct: qReqs > 0 ? roundTo((entry.requests * 100) / qReqs, 2) : 0,
-        avg_rtt_ms: entry.requests > 0 ? roundTo(entry.rttWeightedUs / entry.requests / 1000, 2) : 0,
-      };
-    });
+    const protocol_distribution = qualityProtocols([...qProtos].map(([proto, e]) => ({
+      proto, requests: e.reqs, rttSum: e.rttSum, rttCount: e.rttCnt,
+    })), qReqs);
     const bar = (value: string, label: string, row: { avg_rtt_ms: number; requests: number }) => ({
       value, label, rtt_ms: row.avg_rtt_ms, reqs: row.requests,
     });
@@ -2286,7 +2269,7 @@ export async function handleNetworkRequestChunked(
         total_requests: qReqs,
         avg_throughput_mbps: roundTo(qTpCnt > 0 ? qTpSum / qTpCnt : 0, 2),
         avg_cwnd: roundTo(qCwndCnt > 0 ? qCwndSum / qCwndCnt : 0, 1),
-        avg_rtt_ms: roundTo((qRttCnt > 0 ? qRttSum / qRttCnt : 0) / 1000, 2),
+        avg_rtt_ms: rttMs(qRttCnt ? qRttSum / qRttCnt : null),
         avg_rttvar_ms: roundTo((qRttvarAnyCnt > 0 ? qRttvarAnySum / qRttvarAnyCnt : 0) / 1000, 2),
         retrans_rate_pct: roundTo(qReqs > 0 ? (qRetransCnt * 100) / qReqs : 0, 2),
       },

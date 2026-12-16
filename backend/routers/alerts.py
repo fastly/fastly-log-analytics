@@ -241,6 +241,17 @@ def _required_fields_for_alert(metric: str, eval_scope: str) -> tuple[str, ...]:
     return tuple(req_fields)
 
 
+def _missing_fields_for_alert(service_id: str, metric: str, eval_scope: str) -> list[str]:
+    required = _required_fields_for_alert(metric, eval_scope)
+    if not required:
+        return []
+    cfg = svcconfig.load_config(service_id)
+    if cfg is None:
+        return []
+    active = set(svcconfig.active_log_field_ids(cfg))
+    return [field for field in required if field not in active]
+
+
 def _evaluate_alert(
     service_id: str,
     src: dict[str, Any],
@@ -266,26 +277,17 @@ def _evaluate_alert(
     comp_period = alert.get("comparison_period_min")
     status_codes = alert.get("status_codes")
 
-    required_fields = _required_fields_for_alert(metric, eval_scope)
-    if required_fields:
-        try:
-            cfg = svcconfig.load_config(service_id)
-        except Exception:
-            cfg = None
-        if cfg is not None:
-            active_fields = set(svcconfig.active_log_field_ids(cfg))
-            missing_fields = [f for f in required_fields if f not in active_fields]
-            if missing_fields:
-                logger.info(
-                    "Skipping alert %s (%s) for %s: required log field(s) %s not enabled",
-                    alert.get("id"),
-                    metric,
-                    service_id,
-                    missing_fields,
-                )
-                return False, None, None, None
-
     try:
+        missing_fields = _missing_fields_for_alert(service_id, metric, eval_scope)
+        if missing_fields:
+            logger.info(
+                "Skipping alert %s (%s) for %s: required log field(s) %s not enabled",
+                alert.get("id"),
+                metric,
+                service_id,
+                missing_fields,
+            )
+            return False, None, None, None
         client = _resolve_ch_client(service_id)
         fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
         now_utc = datetime.now(UTC)
@@ -793,10 +795,13 @@ def preview_alert(
     table_name = _safe_table_name(src["name"])
 
     try:
-        cached_res = get_cached_alert_preview(src, table_name, alert, lookback_hours, clamp_key=clamp_key)
-        if cached_res is not None:
-            cached_resp: AlertPreviewResponse = AlertPreviewResponse.with_telemetry(data=cached_res)
-            return cached_resp
+        if alert.alert_type != "slo_burn":
+            missing = _missing_fields_for_alert(alert.service_id, alert.metric, alert.evaluation_scope)
+            if missing:
+                unavailable: AlertPreviewResponse = AlertPreviewResponse.with_telemetry(
+                    error=f"Disabled log fields: {', '.join(missing)}"
+                )
+                return unavailable
         res = _preview_alert_series(
             alert.service_id,
             src,

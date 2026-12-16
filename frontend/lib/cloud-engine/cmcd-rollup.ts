@@ -706,8 +706,7 @@ async function cmcdFromFiles(
     }
     return { present: true, reqs: total };
   };
-  const sidCaptured = allFilesHaveDim("cmcd_sid").present;
-  const sessionsKnown = sidCaptured || activeSessions > 0;
+  const sessionsKnown = allFilesHaveDim("cmcd_sid").present;
   const hasOt = overall.hasOt > 0;
   const has = (key: keyof Pick<BucketAgg, "hasBs" | "hasSu" | "hasBl" | "hasBr" | "hasMtp" | "hasCid">) =>
     overall[key] > 0;
@@ -880,19 +879,19 @@ async function cmcdFromFiles(
           const blAvg = hasOt ? (c.vBlN > 0 ? c.vBlSum / c.vBlN : null) : (c.blN > 0 ? c.blSum / c.blN : null);
           return {
             content_id,
-            sessions: sess,
-            session_count: sess,
+            sessions: sessionsKnown ? sess : null,
+            session_count: sessionsKnown ? sess : null,
             requests: c.reqs,
             avg_bitrate_kbps: roundTo(brAvg ?? 0, 1),
             avg_bitrate: round2(brAvg),
             avg_buffer_length: round2(blAvg),
-            rebuffer_rate: round2(hasBsEffective && sess > 0 ? (rebSess * 100) / sess : null),
+            rebuffer_rate: round2(sessionsKnown && hasBsEffective && sess > 0 ? (rebSess * 100) / sess : null),
           };
         })
-        .sort((a, b) => b.sessions - a.sessions || a.content_id.localeCompare(b.content_id))
+        .sort((a, b) => (b.sessions ?? b.requests) - (a.sessions ?? a.requests) || a.content_id.localeCompare(b.content_id))
         .slice(0, topN);
 
-  const rebuffer_by_country = !hasBsEffective
+  const rebuffer_by_country = !sessionsKnown || !hasBsEffective
     ? []
     : [...countries.entries()]
         .map(([country, c]) => {
@@ -914,7 +913,7 @@ async function cmcdFromFiles(
         .slice(0, topN);
 
   await asnNamesReady;
-  const rebuffer_by_asn = !hasBsEffective
+  const rebuffer_by_asn = !sessionsKnown || !hasBsEffective
     ? []
     : [...asns.entries()]
         .map(([asn, a]) => {
@@ -956,11 +955,11 @@ async function cmcdFromFiles(
     .map(([format, s]) => ({
       format,
       streaming_format: format,
-      session_count: Math.round(s.sidHll.count()),
+      session_count: sessionsKnown ? Math.round(s.sidHll.count()) : null,
       requests: s.reqs,
       pct: totalRequests > 0 ? roundTo((s.reqs * 100) / totalRequests, 2) : 0,
     }))
-    .sort((a, b) => b.session_count - a.session_count || a.format.localeCompare(b.format));
+    .sort((a, b) => (b.session_count ?? b.requests) - (a.session_count ?? a.requests) || a.format.localeCompare(b.format));
 
   const ladderMarker = allFilesHaveDim("bitrate_ladder");
   const streamTypeMarker = allFilesHaveDim("stream_type_dist");
@@ -980,8 +979,8 @@ async function cmcdFromFiles(
     overview: {
       active_sessions: sessionsKnown ? activeSessions : null,
       peak_viewers: sessionsKnown ? peakViewers : null,
-      avg_session_duration: sessions.size > 0 ? Math.round(totalDurationSec / sessions.size) : null,
-      rebuffer_rate: hasBsEffective && activeSessions ? roundTo((rebufferSessions * 100) / activeSessions, 2) : null,
+      avg_session_duration: sessionsKnown && sessions.size > 0 ? Math.round(totalDurationSec / sessions.size) : null,
+      rebuffer_rate: sessionsKnown && hasBsEffective && activeSessions ? roundTo((rebufferSessions * 100) / activeSessions, 2) : null,
       avg_bitrate: round2(hasOt ? (overall.vBrN > 0 ? overall.vBrSum / overall.vBrN : null) : (overall.brN > 0 ? overall.brSum / overall.brN : null)),
       avg_buffer_length: round2(hasOt ? (overall.vBlN > 0 ? overall.vBlSum / overall.vBlN : null) : (overall.blN > 0 ? overall.blSum / overall.blN : null)),
       median_throughput: histQuantile(hasOt ? overall.vMtpHist : overall.mtpHist, 0.5),
@@ -995,7 +994,7 @@ async function cmcdFromFiles(
       avg_buffer_ms: roundTo(overall.blN > 0 ? overall.blSum / overall.blN : 0, 1),
       avg_throughput_kbps: roundTo(overall.mtpN > 0 ? overall.mtpSum / overall.mtpN : 0, 1),
       peak_viewers: sessionsKnown ? peakViewers : null,
-      avg_session_duration: avgSessionDuration,
+      avg_session_duration: sessionsKnown ? avgSessionDuration : null,
       utilization_ratio: utilizationRatio,
     },
     ...padCmcdTimeseries(
@@ -1015,7 +1014,7 @@ async function cmcdFromFiles(
     rebuffer_by_asn,
     object_type_dist,
     streaming_format_dist,
-    session_duration_dist,
+    session_duration_dist: sessionsKnown ? session_duration_dist : [],
     bitrate_ladder: [],
     stream_type_dist: [],
     partial_sections: partialSections,

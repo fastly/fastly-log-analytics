@@ -108,7 +108,7 @@ export function CreateAlertForm({
   } = useWatch({ control }) as AlertFormValues
 
   const missingFields = React.useMemo(() => {
-    if (!activeFieldsReady) return []
+    if (!activeFieldsReady || alertType === 'slo_burn') return []
     const metricReqs: Record<string, string[]> = {
       p95_latency: ['elapsed'],
       hit_rate: ['cache'],
@@ -118,7 +118,7 @@ export function CreateAlertForm({
     const reqs = [...(metricReqs[metric] ?? [])]
     if (evalScope === 'edge' || evalScope === 'origin') reqs.push('edge')
     return reqs.filter((f) => !isFieldActive(f))
-  }, [activeFieldsReady, metric, evalScope, isFieldActive])
+  }, [activeFieldsReady, alertType, metric, evalScope, isFieldActive])
 
   const [channels, setChannels] = React.useState<AlertChannel[]>(initialAlert?.channels || [])
   const [newChannelType, setNewChannelType] = React.useState<ChannelType>('slack')
@@ -188,7 +188,8 @@ export function CreateAlertForm({
 
   const previewQuery = useQuery<AlertPreviewData | null>({
     queryKey: queryKeys.alertPreview(debouncedPreviewParams),
-    enabled: Boolean(debouncedPreviewParams.activeServiceId) && !isAnalyst && sloPreviewInputsValid,
+    enabled: Boolean(debouncedPreviewParams.activeServiceId) && !isAnalyst && sloPreviewInputsValid &&
+      missingFields.length === 0 && debouncedPreviewParams === previewParams,
     retry: false,
     queryFn: async () => {
       const p = debouncedPreviewParams
@@ -560,21 +561,23 @@ export function CreateAlertForm({
           </div>
         </div>
 
-        <AlertPreview
-          previewData={previewQuery.data ?? null}
-          isPreviewLoading={previewQuery.isFetching}
-          lookbackHours={lookbackHours}
-          setLookbackHours={setLookbackHours}
-          metric={alertType === 'slo_burn' ? '5xx_rate' : metric}
-          evalType={alertType === 'slo_burn' ? 'absolute' : evalType}
-          threshold={
-            alertType === 'slo_burn'
-              ? String(14.4 * (1 - (parseFloat(sloObjective || '0.999') || 0.999)) * 100)
-              : evalType === 'anomaly_zscore'
-                ? zscoreThreshold
-                : threshold
-          }
-        />
+        {missingFields.length === 0 && (
+          <AlertPreview
+            previewData={debouncedPreviewParams === previewParams ? previewQuery.data ?? null : null}
+            isPreviewLoading={previewQuery.isFetching || debouncedPreviewParams !== previewParams}
+            lookbackHours={lookbackHours}
+            setLookbackHours={setLookbackHours}
+            metric={alertType === 'slo_burn' ? '5xx_rate' : metric}
+            evalType={alertType === 'slo_burn' ? 'absolute' : evalType}
+            threshold={
+              alertType === 'slo_burn'
+                ? String(14.4 * (1 - (parseFloat(sloObjective || '0.999') || 0.999)) * 100)
+                : evalType === 'anomaly_zscore'
+                  ? zscoreThreshold
+                  : threshold
+            }
+          />
+        )}
       </div>
 
       <DialogFooter className="pt-4 mt-auto border-t">

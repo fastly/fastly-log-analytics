@@ -78,7 +78,9 @@ export const CLOUD_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "repeated_patterns_fp", "residential_fingerprint_dispersion", "session_harvesting",
 ]);
 
-export const SELECTABLE_FINGERPRINT_INPUT_DETECTORS: ReadonlySet<string> = new Set(["botnet_grouping"]);
+export const SELECTABLE_FINGERPRINT_INPUT_DETECTORS: ReadonlySet<string> = new Set([
+  "botnet_grouping", "impossible_distance", "repeated_patterns_fp",
+]);
 
 export function fingerprintInputForInsight(
   definition: InsightDefinitionMeta, preferred: "ja3" | "ja4",
@@ -791,8 +793,10 @@ export function _coalesced_impossible_distance_aggregates(
   if (!popValues) {
     return "SELECT NULL::VARCHAR AS fp WHERE FALSE";
   }
+  const edge = !columns || columns.has("edge") ? `t."edge"` : "NULL";
   const edgeFilter = !columns || columns.has("is_shield")
-    ? `AND NOT COALESCE(t."is_shield", FALSE)`
+    ? `AND COALESCE(NOT t."is_shield", ${edge}, TRUE)`
+    : columns.has("edge") ? `AND COALESCE(${edge}, TRUE)`
     : "";
   return `
     WITH pop_coords(pop_code, pop_lat, pop_lon) AS (VALUES ${popValues}),
@@ -1791,7 +1795,7 @@ export async function handleInsights(
         }
         break;
       case "impossible_distance": {
-        const fpCol = ctx.availableColumns?.has("ja4") ? "ja4" : "ja3";
+        const fpCol = ctx.selectedInputByDetector?.[d.id] ?? (ctx.availableColumns?.has("ja4") ? "ja4" : "ja3");
         for (const r of scan(ctx.impossibleDistanceRows)) {
           const fp = r.fp == null ? "" : String(r.fp);
           const hits = n(r, "hits");
@@ -1821,7 +1825,7 @@ export async function handleInsights(
       case "repeated_patterns":
       case "repeated_patterns_fp": {
         const isIp = d.id === "repeated_patterns";
-        const fpCol = ctx.availableColumns?.has("ja4") ? "ja4" : "ja3";
+        const fpCol = ctx.selectedInputByDetector?.[d.id] ?? (ctx.availableColumns?.has("ja4") ? "ja4" : "ja3");
         const rows = scan(isIp ? ctx.repeatedPatternsRows : ctx.repeatedPatternsFpRows);
         for (const r of rows) {
           const rawEntity = r.entity == null ? "" : String(r.entity);

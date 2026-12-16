@@ -271,6 +271,33 @@ describe("valueSummaryFromRollup", () => {
     expect(answer!.network!.ipv6_pct).toBe(expected);
   });
 
+  it.each([true, false])("matches decimal protocol and TLS coverage in summaries (complete: %s)", async (complete) => {
+    const accumulator = VALUE_SUMMARY_TAB_RESIDUAL.accumulate(T0, T1);
+    await accumulator.add(parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0), new Date(T0 + 1000)] },
+      { name: "proto", type: "STRING", data: ["2.0", complete ? "3.0" : null] },
+      { name: "tls", type: "STRING", data: ["TLSv1.3", complete ? "" : "-"] },
+    ] }));
+    const result = valueSummaryFromRollup(
+      { rollup: mergeRollups([accumulator.finish()]), dataFromMs: T0, dataThroughMs: T1 },
+      body({ sections: ["network"] }),
+    );
+    expect(result?.network).toMatchObject({
+      http3_pct: complete ? 50 : 0, h2_pct: 50, tls_pct: complete ? 50 : null,
+    });
+    expect(result?.network?.protocol_time_series?.map((p) => p.category)).toEqual(
+      complete ? ["HTTP/3", "HTTP/2"] : ["HTTP/2", "Other"],
+    );
+  });
+
+  it("falls back rather than returning zero security blocks when the summary records blocked requests", async () => {
+    const result = await rollupOf("securityValue", FIXTURES.securityValue.files("window"));
+    result.rollup.fields.set("waf", new Map([["false", 20]]));
+    result.rollup.overview!.threatsBlocked = 2;
+    expect(valueSummaryFromRollup(result, body({ sections: ["overview"] }))).toBeNull();
+    expect(valueSummaryFromRollup(result, body({ sections: ["security"] }))).toBeNull();
+  });
+
   it("accepts a trusted residual with sampling disabled and no probability column", async () => {
     const tail = parquetWriteBuffer({ columnData: [
       { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0)] },

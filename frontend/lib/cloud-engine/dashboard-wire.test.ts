@@ -113,6 +113,49 @@ describe("Cloud dashboard response contract", () => {
     });
   });
 
+  it("keeps bundle dependencies separate from requested cards without caching partial rollups", async () => {
+    const key = "pq/projected-cards.parquet";
+    const bytes = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(Date.parse(from) + 1000)] },
+      { name: "country", type: "STRING", data: ["CA"] },
+      { name: "ip", type: "STRING", data: ["192.0.2.1"] },
+      { name: "host", type: "STRING", data: ["cdn.example.test"] },
+      { name: "status", type: "INT32", data: [204] },
+    ] });
+    const source = fixtureSource([{
+      files: [{ ...manifestEntry(key, from, to, 1), size: bytes.byteLength }],
+      next_cursor: null, complete: true,
+    }], { [key]: bytes });
+    const counted: string[][] = [];
+    vi.mocked(runInWorker).mockImplementation(async (options: unknown) => {
+      const result = await runDashboard(source, options as Parameters<typeof runDashboard>[1]);
+      counted.push(Object.keys(result.cards));
+      return result;
+    });
+    const post = async (path: string, params: Record<string, unknown>) => {
+      const response = await handleCloudAnalyticalRequest(new Request(`http://localhost/api/${path}`, {
+        method: "POST", body: JSON.stringify({ start_time: from, end_time: to, ...params }),
+      }));
+      return response!.json();
+    };
+    const bundle = await post("dashboard/bundle", { fields: ["host", "host"] });
+    expect(counted[0].sort()).toEqual(["country", "host", "ip", "ua"]);
+    expect(bundle.summary.unique_visitors).toBe(1);
+    expect(bundle.aggregates.map_data).toEqual([{ country: "CA", count: 1 }]);
+    expect(Object.keys(bundle.fields)).toEqual(["host"]);
+    expect(Object.keys(bundle.aggregates.data)).toEqual(["host"]);
+    vi.mocked(ensureCloudRange).mockClear();
+    await post("dashboard/bundle", { fields: ["host", "plan"], sections: ["bots"], chart_metric: "ttfb" });
+    expect(counted[1]).toEqual(["ua"]);
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+    const chart = await post("dashboard/aggregates", { fields: [], include_map_data: false, include_time_series: true });
+    expect(counted[2]).toEqual([]);
+    expect(chart.time_series).toMatchObject([{ value: 1 }]);
+    expect(await source.readRollup!(key)).toBeNull();
+    const full = await post("dashboard/aggregates", {});
+    expect(full.data.status.top).toEqual([{ value: 204, count: 1 }]);
+  });
+
   it.each([
     ["requests", 6],
     ["5xx", 2],
@@ -152,6 +195,20 @@ describe("Cloud dashboard response contract", () => {
     expect(body.aggregates.time_series).toEqual([{ time: new Date(pure.t).toISOString(), value: 50, category: null }]);
     expect(body.summary.cache_hit_ratio).toBeNull();
     expect(body.summary.total_requests).toBe(6);
+  });
+
+  it("leaves the hit ratio undefined when all requests bypass the cache", async () => {
+    vi.mocked(runInWorker).mockResolvedValueOnce({
+      ...result,
+      buckets: [{ ...result.buckets[0], hits: 0, misses: 0 }],
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/bundle", {
+      method: "POST",
+      body: JSON.stringify({ start_time: from, end_time: to, chart_metric: "hit_rate", chart_interval: "5 minutes" }),
+    }));
+    const body = await response!.json();
+    expect(body.aggregates.time_series).toEqual([]);
+    expect(body.summary.cache_hit_ratio).toBeNull();
   });
 
   it("reports the hit ratio when every bucket's cache outcomes are known", async () => {
@@ -422,7 +479,7 @@ describe("Cloud dashboard response contract", () => {
       { name: "status", type: "INT32", data: [200, 200, 200, 503] },
       { name: "response_1", type: "STRING", data: ["alpha", "alpha", "beta", "gamma"] },
       { name: "score", type: "DOUBLE", data: [0, 1.5, 0, 2.5] },
-      { name: "probe_len", type: "INT64", data: [42, 42, 43, 44].map(BigInt) },
+      { name: "probe_len", type: "INT64", data: ["42", "42", "9007199254740992", "9007199254740993"].map(BigInt) },
       { name: "_fla_source_fields_v1", type: "STRING", data: Array(4).fill(fixtureSourceMarker(["timestamp", "status", ...fields])) },
     ] });
     const source = fixtureSource([{
@@ -453,6 +510,13 @@ describe("Cloud dashboard response contract", () => {
     const exclude = { id: "excluded", column: "response_1", value: "alpha", mode: "exclude" as const };
     expect((await bundle(buildFiltersPayload(includes))).summary.total_requests).toBe(3);
     expect((await bundle(buildFiltersPayload([exclude]))).summary.total_requests).toBe(2);
+    for (const pills of [[...includes, exclude], [exclude, ...includes]]) {
+      const onlyBeta = await bundle(buildFiltersPayload(pills));
+      expect(onlyBeta.aggregates.data.response_1.top).toMatchObject([{ value: "beta", count: 1 }]);
+    }
+    const large = await bundle({ probe_len: { mode: "include", values: ["9007199254740993.00"] } });
+    expect(large.summary.total_requests).toBe(1);
+    expect(large.aggregates.data.probe_len.top).toMatchObject([{ value: "9007199254740993", count: 1 }]);
     const filtered = await bundle(buildFiltersPayload([
       ...includes, exclude, { id: "score", column: "score", value: "0", mode: "include" },
     ]));

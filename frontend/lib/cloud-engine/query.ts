@@ -29,7 +29,7 @@ import type { Schema, components } from "@/types/api";
 import type { ProductRole } from "@/types/product-role";
 import catalogData from "../../../catalog_data/catalogs.json";
 import requestLogSchema from "../../../catalog_data/request_log_schema.json";
-import { GENERATED_IP_PII_FIELDS, GENERATED_SESSION_PII_FIELDS } from "../generated/catalogMeta.generated";
+import { GENERATED_CLOUD_WIRE_SLOTS, GENERATED_IP_PII_FIELDS, GENERATED_SESSION_PII_FIELDS } from "../generated/catalogMeta.generated";
 
 export {
   MAX_QUERY_ROWS,
@@ -149,23 +149,29 @@ export function isSessionPiiColumn(rawName: string): boolean {
   return isSessionPiiCol(rawName.trim().toLowerCase());
 }
 
-/**
- * Build the 26 query console presets across 6 categories (`Traffic`, `Performance`,
- * `Cache`, `Origin`, `Security`, `Network`), starting with the 3 canonical presets
- * (`Sample rows`, `Row count`, `Column stats`).
- */
+/** Only fixed catalog templates use this check, never user SQL. */
 export function getQueryPresets(
   serviceId?: string,
   tableName = "logs",
+  activeFieldIds?: Iterable<string>,
 ): PresetQueryItem[] {
   if (serviceId !== undefined && serviceId.trim() === "") {
     return [];
   }
   const tbl = tableName || "logs";
-  return (catalogData.query_presets as readonly PresetQueryItem[]).map((preset) => ({
-    ...preset,
-    sql: preset.sql.replace("{table}", tbl),
-  }));
+  const active = activeFieldIds ? new Set(activeFieldIds) : undefined;
+  return (catalogData.query_presets as readonly PresetQueryItem[])
+    .filter(({ sql }) => {
+      if (!active) return true;
+      const aliases = new Set(Array.from(sql.matchAll(/\bAS\s+(\w+)/gi), (match) => match[1]));
+      return (sql.match(/\b\w+\b/g) ?? []).every(
+        (word) => !Object.hasOwn(GENERATED_CLOUD_WIRE_SLOTS, word) || aliases.has(word) || active.has(word),
+      );
+    })
+    .map((preset) => ({
+      ...preset,
+      sql: preset.sql.replace("{table}", tbl),
+    }));
 }
 
 export function isPiiSchemaColumn(rawName: string): boolean {

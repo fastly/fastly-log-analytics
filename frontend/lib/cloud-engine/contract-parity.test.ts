@@ -11,6 +11,29 @@ describe("Cloud contract parity fixes", () => {
     vi.unstubAllGlobals();
   });
 
+  it("defaults user fields and lint candidates to edge without overriding origin", async () => {
+    const stages: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url === "/api/admin/log-fields/custom/validate") {
+        stages.push(JSON.parse(String(init.body)).field.collection_stage);
+        return Response.json({ valid: false, errors: ["invalid expression"] });
+      }
+      if (url === "/api/admin/services/svc-1") {
+        return Response.json({ service: { log_fields: { custom_fields: [] } }, generation: "gen-1" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    for (const path of ["", "/validate-vcl"]) {
+      for (const collection_stage of [undefined, "origin"]) {
+        await cloudCustomFields(new Request(`http://localhost/api/services/svc-1/custom-fields${path}`, {
+          method: "POST",
+          body: JSON.stringify({ name: "probe", collection_stage }),
+        }));
+      }
+    }
+    expect(stages).toEqual(["edge", "origin", "edge", "origin"]);
+  });
+
   it("wraps custom-fields 422 validation errors in ErrorEnvelope shape", async () => {
     vi.stubGlobal(
       "fetch",

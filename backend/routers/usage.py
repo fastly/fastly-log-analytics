@@ -43,6 +43,7 @@ from backend.repositories.utils.response_cache import (
     register_service_cache_invalidator,
 )
 from backend.repositories.utils.response_shaping import SectionTimer
+from backend.repositories.value import logging_policy_start
 from backend.utils.bounded_cache import BoundedTTLCache, SWRTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import window_to_epoch
@@ -561,6 +562,8 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
     cached_edge_ratio = cached_status.get("edge_ratio")
 
     async def _fetch_edge_ratio() -> float | None:
+        if "edge" not in svcconfig.active_log_field_ids(source):
+            return None
         if cached_edge_ratio is not None:
             return float(cached_edge_ratio)
 
@@ -578,7 +581,8 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
             fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
             start_time = now - timedelta(days=7)
             rows = client.execute(
-                f"SELECT countIf(lower(custom_fields['edge']) IN ('true', '1')) * 100.0 / nullIf(count(), 0) AS edge_ratio "
+                f"SELECT countIf(lower(custom_fields['edge']) IN ('true', '1')) * 100.0 "
+                f"/ nullIf(countIf(lower(custom_fields['edge']) IN ('true', '1', 'false', '0')), 0) AS edge_ratio "
                 f"FROM request_facts WHERE service_id={{service_id:String}} "
                 f"AND event_timestamp >= {{start_time:DateTime64(3, 'UTC')}} AND {fence}",
                 {"service_id": service_id, "start_time": start_time},
@@ -1735,11 +1739,17 @@ def _logged_scorer_compute(
     service_id: str, cfg: dict[str, Any], from_epoch: int, to_epoch: int, reason: str
 ) -> UsageComputeResponse:
     try:
+        policy_start = logging_policy_start(
+            service_id, cfg, datetime.fromtimestamp(from_epoch, UTC), datetime.fromtimestamp(to_epoch, UTC)
+        )
+        from_epoch = int(policy_start.timestamp())
+        if from_epoch >= to_epoch:
+            return UsageComputeResponse.with_telemetry(source="unavailable", reason="sampling_history", scope="scorer")
         hours = _logged_scorer_hours(service_id, from_epoch, to_epoch)
     except Exception:
         logger.warning("[usage] logged scorer request count failed for %s", service_id)
         return UsageComputeResponse.with_telemetry(source="unavailable", reason=reason, scope="scorer")
-    sample_rate = int((cfg.get("provisioning") or {}).get("sample_rate") or 100)
+    sample_rate = int((cfg.get("provisioning") or {}).get("sample_rate", cfg.get("sample_rate")) or 100)
     # Sampled logging keeps sample_rate% of requests; scale back up to the requests the scorer served.
     scale = 100 / sample_rate if 0 < sample_rate < 100 else 1
     points = [UsageComputePoint(time=_iso_epoch(start), app_requests=round(count * scale)) for start, count in hours]

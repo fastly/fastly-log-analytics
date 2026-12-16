@@ -937,17 +937,35 @@ pub fn format_hash(config: &Value) -> Result<String, String> {
     ))
 }
 
+pub(crate) fn expand_log_preset(fields: &mut Value) {
+    if !fields.is_object() || !fields["groups"].is_null() {
+        return;
+    }
+    let presets = &crate::catalog::data()["presets"];
+    let preset = fields["preset"]
+        .as_str()
+        .and_then(|name| presets.get(name))
+        .unwrap_or(&presets["standard"]);
+    fields["groups"] = preset["groups"].clone();
+    if let Some(defaults) = preset["field_overrides"].as_object() {
+        if fields.get("field_overrides").is_none() {
+            fields["field_overrides"] = json!({});
+        }
+        if let Some(overrides) = fields["field_overrides"].as_object_mut() {
+            for (key, value) in defaults {
+                overrides.entry(key).or_insert_with(|| value.clone());
+            }
+        }
+    }
+}
+
 pub fn load_log_format(config: &Value) -> Result<String, String> {
     let mut config = if config.is_object() {
         config.clone()
     } else {
         json!({})
     };
-    if config["groups"].as_array().is_none_or(Vec::is_empty)
-        && config["preset"].as_str().is_none_or(str::is_empty)
-    {
-        config["groups"] = crate::catalog::data()["presets"]["standard"]["groups"].clone();
-    }
+    expand_log_preset(&mut config);
     generate_log_format(&config)
 }
 
@@ -1251,6 +1269,7 @@ fn effective_log_fields(config: &Value, rum_enabled: bool) -> Value {
     } else {
         json!({})
     };
+    expand_log_preset(&mut lf);
     if rum_enabled {
         let existing = lf
             .as_object_mut()
@@ -1537,7 +1556,7 @@ pub fn desired_logging_endpoints(state: &Value) -> Result<Value, String> {
             return Err("log_period must be in range [1, 3600]".into());
         }
         let period = period.max(MIN_LOG_PERIOD);
-        let mut request_log_fields = state["log_fields"].clone();
+        let mut request_log_fields = effective_log_fields(&state["log_fields"], false);
         if array_wire {
             if let Some(obj) = request_log_fields.as_object_mut() {
                 obj.insert("wire_format".into(), "array".into());
@@ -1573,19 +1592,9 @@ pub fn desired_logging_endpoints(state: &Value) -> Result<Value, String> {
         let known_unsampled_condition = number(&state["sample_rate"], 100)? == 100
             && text(state, "custom_condition", "").trim().is_empty();
         let request_format = if array_wire && known_unsampled_condition {
-            if request_log_fields["groups"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-                && request_log_fields["preset"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-            {
-                request_log_fields["groups"] =
-                    crate::catalog::data()["presets"]["standard"]["groups"].clone();
-            }
             generate_compact_log_format_with_capture(&request_log_fields, true)?
         } else {
-            load_log_format(&request_log_fields)?
+            generate_log_format(&request_log_fields)?
         };
         let ep = json!({
             "name":text(state,"logging_endpoint_name","Fastly Log Analytics"), "type":"s3",
@@ -1810,6 +1819,27 @@ mod edge_capture_tests {
         field["edge_http_header"] = json!("X-Region");
         field["default_limit"] = json!(60);
         fields
+    }
+
+    #[test]
+    fn settings_empty_groups_do_not_expand_in_either_wire_format() {
+        for wire in ["object", "array"] {
+            for rate in [100, 10] {
+                let endpoint = |fields: Value| {
+                    desired_logging_endpoints(&json!({
+                        "log_fields":fields, "wire_format":wire, "sample_rate":rate
+                    }))
+                    .unwrap()[0]["format"]
+                        .clone()
+                };
+                assert_eq!(
+                    endpoint(json!({"groups":[]})),
+                    endpoint(json!({"preset":"minimal"}))
+                );
+                assert_eq!(endpoint(json!({})), endpoint(json!({"preset":"standard"})));
+                assert_ne!(endpoint(json!({"groups":[]})), endpoint(json!({})));
+            }
+        }
     }
 
     #[test]

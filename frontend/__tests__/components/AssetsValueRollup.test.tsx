@@ -93,6 +93,42 @@ afterEach(() => {
 })
 
 describe('AssetsClient on Cloud', () => {
+  it('does not report a clean scan or run URL queries without TTL and encoding capture', async () => {
+    setCloudModeRuntime(true)
+    const sections = recordPosts('/api/assets/aggregates', () => ({
+      ...assetsSummary, missing_fields: ['ttl', 'resp_header_content_encoding'],
+    }))
+    renderBootstrapped(<AssetsClient />)
+    expect(await screen.findByText('4,321 reqs')).toBeInTheDocument()
+    expect(screen.getByTestId('assets-overview-grid')).toHaveTextContent('Compression—')
+    expect(screen.getByTestId('assets-compression-card')).toHaveTextContent(/unavailable.*resp_header_content_encoding/i)
+    expect(screen.getByTestId('assets-uncompressed-card')).toHaveTextContent(/unavailable.*resp_header_content_encoding/i)
+    expect(screen.getByTestId('assets-low-ttl-card')).toHaveTextContent(/unavailable.*ttl/i)
+    expect(sections).toEqual([['summary']])
+  })
+
+  it('still scans for uncompressed assets when only TTL is missing', async () => {
+    setCloudModeRuntime(true)
+    const sections = recordPosts('/api/assets/aggregates', (asked) => asked?.includes('summary')
+      ? { ...assetsSummary, missing_fields: ['ttl'] }
+      : { large_uncompressed_assets: [] })
+    renderBootstrapped(<AssetsClient />)
+    expect(await screen.findByText('No uncompressed static assets detected! Nice work.')).toBeInTheDocument()
+    expect(screen.getByTestId('assets-low-ttl-card')).toHaveTextContent(/unavailable.*ttl/i)
+    expect(sections).toEqual([['summary'], ['large_uncompressed_assets']])
+  })
+
+  it('keeps the raw scan coverage warning even when the earlier summary reported full capture', async () => {
+    setCloudModeRuntime(true)
+    recordPosts('/api/assets/aggregates', (asked) => asked?.includes('summary')
+      ? assetsSummary
+      : { missing_fields: ['ttl'], large_uncompressed_assets: [], low_ttl_assets: [] })
+    renderBootstrapped(<AssetsClient />)
+    expect(await screen.findByText('No uncompressed static assets detected! Nice work.')).toBeInTheDocument()
+    expect(screen.getByTestId('assets-low-ttl-card')).toHaveTextContent(/unavailable.*ttl/i)
+    expect(screen.queryByText('No cache miss hot spots detected.')).not.toBeInTheDocument()
+  })
+
   it('paints the summary-served breakdowns while the URL hotspots load raw', async () => {
     setCloudModeRuntime(true)
     const sections = recordPosts('/api/assets/aggregates', (asked) => asked?.includes('summary') ? { ...assetsSummary, rollup: meta } : never())

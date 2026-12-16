@@ -2,9 +2,10 @@
  * @vitest-environment jsdom
  */
 import { createTestQueryClient, renderWithQuery } from '@/__tests__/helpers/page-smoke'
-import { cleanup, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw/http'
+import { withNuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase, queryKeys } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
@@ -42,8 +43,6 @@ const meta = (approximate: string[], lowerBound: string[]) => ({
   data_from: '2027-01-15T08:00:00.000Z', data_through: '2027-01-15T09:45:00.000Z',
   approximate, lower_bound: lowerBound,
 })
-
-const never = () => new Promise<never>(() => {})
 
 function recordPosts(path: string, answer: (sections: string[] | undefined) => Promise<unknown> | unknown) {
   const sections: (string[] | undefined)[] = []
@@ -106,18 +105,20 @@ describe('OriginClient on Cloud', () => {
     expect(sections[0]!.toSorted()).toEqual(ORIGIN_SECTIONS.toSorted())
   })
 
-  it('reads the latency series raw when its bucket does not tile summary steps, and the rest from summaries', async () => {
-    setCloudModeRuntime(true)
+  it.each([true, false])('shows and requests one minute for short ranges, not unsupported seconds (Cloud: %s)', async (cloud) => {
+    setCloudModeRuntime(cloud)
     layout.interval = '1 second'
-    const sections = recordPosts('/api/origin/aggregates', (asked) => asked?.includes('timeseries') ? never() : {
-      ...originRaw,
-      rollup: meta(['ip_health.p50_ms', 'ip_health.p95_ms'], []),
-    })
+    const requests: unknown[] = []
+    server.use(http.post(`${getApiBase()}/api/origin/aggregates`, async ({ request }) => {
+      requests.push(await request.json())
+      return HttpResponse.json(originRaw)
+    }))
     renderWithQuery(<OriginClient />, { withNuqs: true })
 
-    expect(await screen.findByText('≈45.0ms')).toBeInTheDocument()
-    expect(sections).toEqual(expect.arrayContaining([['timeseries'], ORIGIN_SECTIONS.filter((s) => s !== 'timeseries')]))
-    expect(await screen.findByText('Loading origin latency timeseries...')).toBeInTheDocument()
+    await screen.findByText('203.0.113.1')
+    expect(screen.getByRole('button', { name: 'Chart bucket size: 1s' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Chart bucket size: 1m', pressed: true })).toBeEnabled()
+    expect(requests).toEqual([expect.objectContaining({ bucket_minutes: 1, sections: expect.arrayContaining(ORIGIN_SECTIONS) })])
   })
 
   it('keeps one raw read, with no summary labels, when a filter is applied', async () => {
@@ -312,7 +313,7 @@ describe('PerformanceClient on Cloud', () => {
     expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
   })
 
-  it('uses topUrlsOverrideQuery for non-p50 sort_by without refetching the other 4 sections', async () => {
+  it('refetches both rankings for non-p50 sort_by without refetching the other three sections', async () => {
     setCloudModeRuntime(true)
     window.history.replaceState(null, '', '/performance?sort_by=avg')
     const calls: Array<{ sections?: string[]; sort_by?: string }> = []
@@ -344,7 +345,30 @@ describe('PerformanceClient on Cloud', () => {
     expect(screen.queryByText('/high-p50')).not.toBeInTheDocument()
     expect(calls).toHaveLength(2)
     expect(calls.find((c) => c.sections === undefined)).toMatchObject({ sort_by: 'p50' })
-    expect(calls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls'] })
+    expect(calls.find((c) => c.sections?.includes('top_urls'))).toMatchObject({ sort_by: 'avg', sections: ['top_urls', 'top_asns'] })
+  })
+
+  it('selects a new server shortlist when the network P99 header is clicked', async () => {
+    setCloudModeRuntime(true)
+    server.use(http.post(`${getApiBase()}/api/performance/aggregates`, async ({ request }) => {
+      const body = await request.json() as { sections?: string[]; sort_by?: string }
+      const tail = body.sort_by === 'p99' && body.sections?.includes('top_asns')
+      return HttpResponse.json({
+        ttl_dist: ttlDist, waterfall, top_urls: [], scatter: [],
+        top_asns: [{
+          asn: tail ? '64513' : '64512', label: tail ? 'Tail network' : 'Median network',
+          requests: 50, avg: 100, p50: 80, p95: 400, p99: tail ? 1200 : 900,
+        }],
+      })
+    }))
+    renderWithQuery(<PerformanceClient />, {
+      wrapper: withNuqsTestingAdapter({ hasMemory: true }),
+      queryClient: seededCloudQueryClient(),
+    })
+    const table = (await screen.findByText('Median network')).closest('table')!
+    fireEvent.click(within(table).getByText('P99'))
+    expect(await screen.findByText('Tail network')).toBeInTheDocument()
+    expect(screen.queryByText('Median network')).not.toBeInTheDocument()
   })
 
   it('re-sorts Slowest Networks by sort_by with asn ascending tiebreaker', async () => {
@@ -352,8 +376,8 @@ describe('PerformanceClient on Cloud', () => {
     window.history.replaceState(null, '', '/performance?sort_by=avg')
     server.use(http.post(`${getApiBase()}/api/performance/aggregates`, async ({ request }) => {
       const body = await request.json() as { sections?: string[] }
-      if (body.sections?.includes('top_urls')) {
-        return HttpResponse.json({ top_urls: [], _approx: false })
+      if (!body.sections?.includes('top_asns')) {
+        return HttpResponse.json({ top_urls: [], top_asns: [], _approx: false })
       }
       return HttpResponse.json({
         ttl_dist: ttlDist,

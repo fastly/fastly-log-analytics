@@ -1,5 +1,5 @@
 import { parquetMetadata } from "hyparquet";
-import { ASSET_SOURCES } from "./assets";
+import { ASSET_KEY_VERSION, ASSET_SOURCES } from "./assets";
 import { rangeSources } from "./source-coverage";
 import { asciiUpper } from "./cache-state";
 import { readColumns } from "./dashboard/parquet";
@@ -72,8 +72,7 @@ function endsWithAny(lower: string, exts: readonly string[]): boolean {
   return false;
 }
 
-function urlAssetType(url: string): string {
-  const lower = url.toLowerCase();
+function urlAssetType(lower: string): string {
   if (endsWithAny(lower, IMAGE_EXTS)) return "Images";
   if (endsWithAny(lower, DOC_EXTS)) return "Documents";
   if (endsWithAny(lower, JS_CSS_EXTS)) return "JavaScript/CSS";
@@ -82,22 +81,19 @@ function urlAssetType(url: string): string {
   return "API/Dynamic";
 }
 
-function urlCompressible(url: string): number {
-  return endsWithAny(url.toLowerCase(), COMPRESSIBLE_EXTS) ? 1 : 0;
-}
-
 function encodingNorm(encoding: string | null): string {
   if (!encoding) return "uncompressed";
   const lower = encoding.toLowerCase();
   if (lower.includes("br")) return "br";
   if (lower.includes("gzip")) return "gzip";
+  if (lower.includes("zstd")) return "zstd";
   return encoding;
 }
 
 function encodingCompressed(encoding: string | null): number {
   if (!encoding) return 0;
   const lower = encoding.toLowerCase();
-  return lower === "gzip" || lower === "br" || lower === "deflate" ? 1 : 0;
+  return lower === "gzip" || lower === "br" || lower === "deflate" || lower === "zstd" ? 1 : 0;
 }
 
 /**
@@ -106,7 +102,7 @@ function encodingCompressed(encoding: string | null): number {
  * minutes stay on the summary path instead of falling back to raw DuckDB.
  */
 export const ASSETS_RESIDUAL: RollupResidual = {
-  id: "assets-residual-v1",
+  id: `assets-residual-v${ASSET_KEY_VERSION}`,
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
@@ -166,15 +162,17 @@ export const ASSETS_RESIDUAL: RollupResidual = {
           if (rawCache !== null) incrementFieldCount(fields, "cache", rawCache);
 
           const url = strOrNull(urlCol[i]) ?? strOrNull(pathCol[i]) ?? "";
-          const cacheEff = strOrNull(cacheStatusCol[i], true) ?? strOrNull(cacheCol[i], true) ?? "OTHER";
+          const path = url.split(/[?#]/, 1)[0].toLowerCase();
+          const cacheEff = strOrNull(cacheStatusCol[i], true) ?? strOrNull(cacheCol[i], true) ?? "UNKNOWN";
           const enc = strOrNull(encCol[i], true) ?? strOrNull(respEncCol[i], true);
 
           const key = JSON.stringify([
-            urlAssetType(url),
+            urlAssetType(path),
             asciiUpper(cacheEff),
             encodingNorm(enc),
             encodingCompressed(enc),
-            urlCompressible(url),
+            Number(endsWithAny(path, COMPRESSIBLE_EXTS)),
+            ASSET_KEY_VERSION,
           ]);
           let agg = assets.get(key);
           if (!agg) {

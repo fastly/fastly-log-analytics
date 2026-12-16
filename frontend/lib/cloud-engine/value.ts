@@ -13,6 +13,23 @@ import { CHART_INTERVAL_SECONDS } from "@/lib/chart-intervals";
 
 export const IO_LARGE_IMAGE_THRESHOLD_BYTES = 51200;
 
+const NETWORK_COLUMNS = [
+  `UPPER(TRIM(COALESCE(NULLIF(proto, ''), protocol, ''))) AS protocol_name`,
+  `COALESCE(is_ssl, CASE WHEN COALESCE(tls_version, tls) = '' THEN FALSE
+    WHEN LOWER(TRIM(COALESCE(tls_version, tls))) NOT IN ('', '-', 'null') THEN TRUE END) AS encrypted`,
+  `COALESCE(is_ipv6, ipv6) AS ipv6_flag`,
+];
+const NETWORK_COUNTS = [
+  `COUNT(*) FILTER (WHERE protocol_name NOT IN ('', '-', 'NULL')) AS protocol_samples`,
+  `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/3%' OR protocol_name IN ('H3', '3', '3.0')) AS h3`,
+  `COUNT(*) FILTER (WHERE protocol_name IN ('HTTP/2', 'HTTP/2.0', 'H2', '2', '2.0')) AS h2`,
+  `COUNT(*) FILTER (WHERE protocol_name IN ('HTTP/1.1', '1.1')) AS h11`,
+  `COUNT(*) FILTER (WHERE encrypted) AS tls_count`,
+  `COUNT(encrypted) AS tls_samples`,
+  `COUNT(ipv6_flag) AS ipv6_samples`,
+  `COUNT(*) FILTER (WHERE ipv6_flag) AS ipv6_count`,
+];
+
 type ValueSection = NonNullable<components["schemas"]["ValueSummaryRequest"]["sections"]>[number];
 type ValueSections = {
   [Section in ValueSection]: NonNullable<components["schemas"]["ValueSummaryResponse"][Section]>;
@@ -138,13 +155,7 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
   );
   if (needBytes) normCols.push(`COALESCE(resp_body_size, resp_body_bytes, resp_bytes) AS body_bytes`);
   if (needLatency) normCols.push(`COALESCE(time_elapsed_usec, elapsed) / 1000.0 AS latency_ms`);
-  if (needNet) {
-    normCols.push(
-      `UPPER(COALESCE(NULLIF(protocol, ''), proto, '')) AS protocol_name`,
-      `COALESCE(is_ssl, CASE WHEN COALESCE(tls_version, tls) IS NOT NULL THEN NULLIF(COALESCE(tls_version, tls), '') IS NOT NULL END) AS encrypted`,
-      `COALESCE(is_ipv6, ipv6) AS ipv6_flag`,
-    );
-  }
+  if (needNet) normCols.push(...NETWORK_COLUMNS);
   if (needShield) normCols.push(`COALESCE(fastly_is_shield, is_shield, NOT edge) AS shield_flag`);
   if (needIo) normCols.push(`LOWER(COALESCE(NULLIF(content_type, ''), resp_header_content_type, '')) AS content_type`);
   if (needWaf) {
@@ -252,18 +263,7 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
       `COUNT(ua_norm) AS ua_samples`,
     );
   }
-  if (needNet) {
-    aggCols.push(
-      `COUNT(NULLIF(protocol_name, '')) AS protocol_samples`,
-      `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/3%' OR protocol_name IN ('H3', '3')) AS h3`,
-      `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/2%' OR protocol_name IN ('H2', '2')) AS h2`,
-      `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/1.1%' OR protocol_name = '1.1') AS h11`,
-      `COUNT(*) FILTER (WHERE encrypted) AS tls_count`,
-      `COUNT(encrypted) AS tls_samples`,
-      `COUNT(ipv6_flag) AS ipv6_samples`,
-      `COUNT(*) FILTER (WHERE ipv6_flag) AS ipv6_count`,
-    );
-  }
+  if (needNet) aggCols.push(...NETWORK_COUNTS);
   const urlImgExt = `(${[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
   const isImageExpr = `(starts_with(content_type, 'image/') OR (content_type = '' AND ${urlImgExt}))`;
   if (needIo) {
@@ -345,12 +345,12 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
     verified_bots: sumKey("verified_samples") ? sumKey("verified") : null,
     top_bots: [],
   };
-  const protocolSamples = sumKey("protocol_samples");
+  const hasProtocol = sumKey("protocol_samples") > 0;
   result.network = {
     total_requests: total,
-    http3_pct: protocolSamples ? roundTo(sumKey("h3") * 100 / total, 1) : null,
-    h2_pct: protocolSamples ? roundTo(sumKey("h2") * 100 / total, 1) : null,
-    tls_pct: sumKey("tls_samples") ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
+    http3_pct: hasProtocol ? roundTo(sumKey("h3") * 100 / total, 1) : null,
+    h2_pct: hasProtocol ? roundTo(sumKey("h2") * 100 / total, 1) : null,
+    tls_pct: sumKey("tls_samples") === total ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
     ipv6_pct: sumKey("ipv6_samples") === total ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
     protocol_time_series: [],
   };
@@ -389,7 +389,7 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
         if (bHitCnt > 0) result.performance.latency_time_series!.push(point(count(b, "sum_hit_latency") / bHitCnt, "hit"));
         if (bMissCnt > 0) result.performance.latency_time_series!.push(point(count(b, "sum_miss_latency") / bMissCnt, "miss"));
       }
-      if (needNet && protocolSamples) {
+      if (needNet && hasProtocol) {
         for (const [key, category] of [["h3", "HTTP/3"], ["h2", "HTTP/2"], ["h11", "HTTP/1.1"]] as const) {
           if (count(b, key)) result.network.protocol_time_series!.push(point(count(b, key), category));
         }
@@ -564,13 +564,7 @@ export async function queryValueSummaryChunked(
     );
     if (needBytes) normCols.push(`COALESCE(resp_body_size, resp_body_bytes, resp_bytes) AS body_bytes`);
     if (needLatency) normCols.push(`COALESCE(time_elapsed_usec, elapsed) / 1000.0 AS latency_ms`);
-    if (needNet) {
-      normCols.push(
-        `UPPER(COALESCE(NULLIF(protocol, ''), proto, '')) AS protocol_name`,
-        `COALESCE(is_ssl, CASE WHEN COALESCE(tls_version, tls) IS NOT NULL THEN NULLIF(COALESCE(tls_version, tls), '') IS NOT NULL END) AS encrypted`,
-        `COALESCE(is_ipv6, ipv6) AS ipv6_flag`,
-      );
-    }
+    if (needNet) normCols.push(...NETWORK_COLUMNS);
     if (needShield) normCols.push(`COALESCE(fastly_is_shield, is_shield, NOT edge) AS shield_flag`);
     if (needIo) normCols.push(`LOWER(COALESCE(NULLIF(content_type, ''), resp_header_content_type, '')) AS content_type`);
     if (needWaf) {
@@ -677,18 +671,7 @@ export async function queryValueSummaryChunked(
         `COUNT(ua_norm) AS ua_samples`,
       );
     }
-    if (needNet) {
-      aggCols.push(
-        `COUNT(NULLIF(protocol_name, '')) AS protocol_samples`,
-        `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/3%' OR protocol_name IN ('H3', '3')) AS h3`,
-        `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/2%' OR protocol_name IN ('H2', '2')) AS h2`,
-        `COUNT(*) FILTER (WHERE protocol_name LIKE 'HTTP/1.1%' OR protocol_name = '1.1') AS h11`,
-        `COUNT(*) FILTER (WHERE encrypted) AS tls_count`,
-        `COUNT(encrypted) AS tls_samples`,
-        `COUNT(ipv6_flag) AS ipv6_samples`,
-        `COUNT(*) FILTER (WHERE ipv6_flag) AS ipv6_count`,
-      );
-    }
+    if (needNet) aggCols.push(...NETWORK_COUNTS);
     if (needIo) {
       aggCols.push(
         `COUNT(*) FILTER (WHERE ${isImageExpr}) AS images`,
@@ -880,12 +863,12 @@ export async function queryValueSummaryChunked(
     verified_bots: sumKey("verified_samples") ? sumKey("verified") : null,
     top_bots: [],
   };
-  const protocolSamples = sumKey("protocol_samples");
+  const hasProtocol = sumKey("protocol_samples") > 0;
   result.network = {
     total_requests: total,
-    http3_pct: protocolSamples ? roundTo(sumKey("h3") * 100 / total, 1) : null,
-    h2_pct: protocolSamples ? roundTo(sumKey("h2") * 100 / total, 1) : null,
-    tls_pct: sumKey("tls_samples") ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
+    http3_pct: hasProtocol ? roundTo(sumKey("h3") * 100 / total, 1) : null,
+    h2_pct: hasProtocol ? roundTo(sumKey("h2") * 100 / total, 1) : null,
+    tls_pct: sumKey("tls_samples") === total ? roundTo(sumKey("tls_count") * 100 / total, 1) : null,
     ipv6_pct: sumKey("ipv6_samples") === total ? roundTo(sumKey("ipv6_count") * 100 / total, 1) : null,
     protocol_time_series: [],
   };
@@ -923,7 +906,7 @@ export async function queryValueSummaryChunked(
         if (bHitCnt > 0) result.performance.latency_time_series!.push(point(count(b, "sum_hit_latency") / bHitCnt, "hit"));
         if (bMissCnt > 0) result.performance.latency_time_series!.push(point(count(b, "sum_miss_latency") / bMissCnt, "miss"));
       }
-      if (needNet && protocolSamples) {
+      if (needNet && hasProtocol) {
         for (const [key, category] of [["h3", "HTTP/3"], ["h2", "HTTP/2"], ["h11", "HTTP/1.1"]] as const) {
           if (count(b, key)) result.network.protocol_time_series!.push(point(count(b, key), category));
         }

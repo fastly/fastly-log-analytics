@@ -21,7 +21,7 @@ from backend.high_scale.insights.rollup import ROLLUP_SHAPES, rollup_base_sql
 from backend.high_scale.insights.sql_queries import DETECTIONS, _base_sql, impossible_distance
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
 from backend.models.analytics import CmcdRequest, InsightsRequest
-from tests.high_scale._ch_test_helpers import ALL_FIELDS
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, complete_insight_history
 from tests.high_scale._ch_test_helpers import RecordingCHClient as _RecordingCHClient
 
 pytestmark = pytest.mark.no_postgres
@@ -56,17 +56,13 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
             hours = _hours(params["baseline_start"], params["window_end"])
             return [
                 {
-                    "earliest": datetime.now(UTC) - timedelta(days=10),
+                    **complete_insight_history(),
                     "window_total": 5000,
-                    "window_invalid_status": 0,
-                    "baseline_invalid_status": 0,
                     "hours": hours,
                     "hour_rows": [10] * len(hours),
                     "hour_checksums": [str(h * 7) for h in hours],
                 }
             ]
-        if "/* insight:fields */" in sql:
-            return [{"fields": ALL_FIELDS}]
         if "/* insight:rollup_coverage */" in sql:
             hours = _hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
             return [
@@ -270,9 +266,7 @@ def test_impossible_distance_uses_join_free_transform_and_early_filter() -> None
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
+            return [complete_insight_history()]
         if "/* insight:impossible_distance */" in q:
             return [
                 {

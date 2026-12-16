@@ -487,6 +487,24 @@ def test_disable_strips_scoring_fields_and_block_and_keeps_concurrent_writes(dis
     assert disable_stubs.delete.call_args.kwargs["scoring_keys_store_id"] == "k"
 
 
+@pytest.mark.no_postgres
+def test_settings_teardown_does_not_reenable_legacy_scoring(disable_stubs, scoring_not_desired, monkeypatch):
+    cfg = {"scoring_enabled": True, "scoring": {"enabled": False}}
+
+    def mutate(_sid, update):
+        update(cfg)
+        return cfg
+
+    monkeypatch.setattr(svcconfig, "snapshot_config", lambda _: json.dumps(cfg))
+    monkeypatch.setattr(svcconfig, "mutate_config", mutate)
+    monkeypatch.setattr(svcconfig, "record_deployed_config", MagicMock())
+    monkeypatch.setattr(fi.fastly_integration, "fetch_active_version", lambda *_: 5)
+    monkeypatch.setattr(fi, "acquire_vcl_lock", MagicMock())
+    reconcile_infrastructure(SID, "tok")
+    assert "scoring" not in cfg
+    assert not svcconfig.is_scoring_enabled(cfg)
+
+
 def test_disable_failure_restores_full_config_snapshot(disable_stubs, scoring_not_desired):
     original_scoring = {"enabled": True, "scoring_keys_store_id": "k"}
     _seed(scoring=original_scoring, log_fields={"custom_fields": [dict(SCORING_FIELD), dict(USER_FIELD)]})
@@ -521,6 +539,20 @@ def _endpoint(fmt: str) -> LoggingEndpoint:
         placement=None,
         response_object_name="",
     )
+
+
+@pytest.mark.no_postgres
+def test_settings_history_ignores_beacon_fields_when_request_fields_change(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(metadata_db, "record_audit", lambda _sid, _event, details, **_: recorded.append(details))
+    beacon = _endpoint('{"rid":"beacon","vitals":true}')
+    beacon.response_condition = "rum_log_condition"
+    before = [_endpoint('{"rid":"request","ip":"x"}'), beacon]
+    after = [_endpoint('{"ip":"x"}'), beacon]
+    _record_reconcile_audit("svc", DiffResult(), before, after, 2)
+    assert recorded[0]["fields_removed"] == ["rid"]
+    _record_reconcile_audit("svc", DiffResult(), after, after[:1], 3)
+    assert len(recorded) == 1
 
 
 def test_reconcile_records_added_and_removed_fields():
@@ -807,9 +839,20 @@ class TestFeatureStateDualFormatBackwardCompat:
         assert d["scoring_enabled"] is True and d["scoring_domain"] == "scorer.example.com"
         assert d["log_groups"] == ["test_group"] and len(d["custom_fields"]) >= 1
 
-    def test_featurestate_flat_override_beats_nested(self):
-        state = _state(cmcd_enabled=True, cmcd={"enabled": False}, log_fields={"custom_fields": []})
-        assert state.cmcd.enabled is True
+    @pytest.mark.no_postgres
+    def test_featurestate_nested_settings_beat_legacy_flags_and_stale_fields(self):
+        state = _state(
+            cmcd_enabled=True,
+            cmcd_mode="query_string",
+            cmcd_version=1,
+            cmcd={"enabled": False, "mode": "headers", "version": 2},
+            scoring_enabled=True,
+            scoring={"enabled": False},
+            log_fields={"custom_fields": [{"name": "cmcd_sid"}, {"name": "edge_score"}]},
+        )
+        assert (state.cmcd.enabled, state.cmcd.mode, state.cmcd.version) == (False, "headers", 2)
+        assert not state.scoring.enabled
+        assert state.log_fields.custom_fields == []
 
     def test_featurestate_extracts_rum_log_period(self):
         assert _state(rum={"enabled": True, "log_period": 300}).rum_log_period == 300

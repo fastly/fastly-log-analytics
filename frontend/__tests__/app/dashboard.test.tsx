@@ -301,6 +301,21 @@ describe('Dashboard page & chart helpers', () => {
     expect(screen.queryByTestId('total-requests')).not.toBeInTheDocument()
   })
 
+  test('explains the Infrastructure prerequisite for an empty ttfb_ms chart', async () => {
+    useFilterStore.setState({ edgeOnly: false, relativeRange: null })
+    useSecurityActiveFields = true
+    securityActiveFields.clear()
+    mockGet.mockImplementation(async (url: string) => getOk(url.includes('/api/log-fields/catalog')
+      ? { fields: [{ id: 'ttfb_ms', label: 'TTFB', group: 'METRICS' }], groups: [], presets: {} }
+      : { active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] }))
+    mockPost.mockResolvedValue(postOk({
+      aggregates: { metric: 'ttfb_ms', data: {}, time_series: [], total_rows: 42, total_rows_total: 42 },
+    }))
+    const NuqsWrapper = withNuqsTestingAdapter({ searchParams: '?metric=ttfb_ms' })
+    renderWithQuery(<NuqsWrapper><DashboardPageClient /></NuqsWrapper>, { queryClient })
+    expect(await screen.findByText(/Requires Infrastructure \(Group C\)/)).toBeInTheDocument()
+  })
+
   test.each([
     ['ttfb', 'TTFB'],
     ['req_size', 'Req Size'],
@@ -657,7 +672,23 @@ describe('Assets & Shield page', () => {
     expect(await screen.findByTestId('missing-asset-fields-banner')).toHaveTextContent('ttl')
   })
 
-  test('renders zero-CLS loading skeletons, full breakdown data, drill-down links, missing fields banner, and empty state', async () => {
+  test('hides stale hotspot results when their fields are disabled', async () => {
+    useSecurityActiveFields = true
+    securityActiveFields.clear()
+    securityActiveFields.add('url')
+    mockPost.mockResolvedValue({ data: MOCK_ASSETS_DATA })
+    renderWithQuery(<AssetsClient />, { queryClient })
+    const banner = await screen.findByTestId('missing-asset-fields-banner')
+    expect(within(banner).getByText(/ttl, resp_header_content_encoding/i)).toBeInTheDocument()
+    expect(within(banner).getByRole('link', { name: /Configure Service Log Fields/i }).getAttribute('href')).toContain('/admin')
+    await waitFor(() => {
+      expect(within(screen.getByTestId('assets-overview-grid')).getByText('Images')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('/static/bundle-huge.js')).not.toBeInTheDocument()
+    expect(screen.queryByText('/feed.json')).not.toBeInTheDocument()
+  })
+
+  test('renders zero-CLS loading skeletons, full breakdown data, drill-down links, and empty state', async () => {
     mockPost.mockReturnValue(new Promise(() => {}))
     const { unmount } = renderWithQuery(<AssetsClient />, { queryClient })
     expect(screen.getByText('Assets & Shield')).toBeInTheDocument()
@@ -674,6 +705,8 @@ describe('Assets & Shield page', () => {
     useSecurityActiveFields = true
     securityActiveFields.clear()
     securityActiveFields.add('url')
+    securityActiveFields.add('ttl')
+    securityActiveFields.add('resp_header_content_encoding')
     mockPost.mockResolvedValue({ data: MOCK_ASSETS_DATA })
     const { unmount: unmount2 } = renderWithQuery(<AssetsClient />, { queryClient })
     expect(await screen.findByText('/static/bundle-huge.js')).toBeInTheDocument()
@@ -684,9 +717,7 @@ describe('Assets & Shield page', () => {
       expect(screen.getAllByRole('columnheader', { name }).length).toBeGreaterThan(0)
     }
     expect(screen.getByText('60.0s')).toBeInTheDocument()
-    const banner = await screen.findByTestId('missing-asset-fields-banner')
-    expect(within(banner).getByText(/ttl, resp_header_content_encoding/i)).toBeInTheDocument()
-    expect(within(banner).getByRole('link', { name: /Configure Service Log Fields/i }).getAttribute('href')).toContain('/admin')
+    expect(screen.queryByTestId('missing-asset-fields-banner')).not.toBeInTheDocument()
     unmount2()
 
     queryClient.clear()

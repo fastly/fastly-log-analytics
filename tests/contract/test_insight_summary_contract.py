@@ -26,6 +26,24 @@ def test_backend_detector_requirements_are_declared_in_availability_catalog() ->
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("detector_id", ["repeated_patterns_fp", "impossible_distance"])
+def test_raw_fingerprint_detectors_require_one_enabled_fingerprint(
+    detector_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.routers.bootstrap import insight_availability
+
+    monkeypatch.setattr("backend.routers.bootstrap.require_service_in_scope", lambda *_: None)
+    monkeypatch.setattr("backend.config.load_config", lambda *_: {})
+    monkeypatch.setattr("backend.config.is_edge_only", lambda *_: False)
+    definition = next(item for item in INSIGHT_DEFINITIONS if item["id"] == detector_id)
+    enabled = set(definition["required_fields"])
+    for extra, expected in [(set(), False), ({"ja3"}, True), ({"ja4"}, True)]:
+        monkeypatch.setattr("backend.config.active_log_field_ids", MagicMock(return_value=enabled | extra))
+        result = insight_availability(MagicMock(), {"name": "test"})
+        assert next(item for item in result["insights"] if item["id"] == detector_id)["available"] is expected
+
+
+@pytest.mark.no_postgres
 def test_missing_backend_detector_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
     detectors = registry.get_all()
     monkeypatch.setattr(registry, "get_all", lambda: detectors[:-1])

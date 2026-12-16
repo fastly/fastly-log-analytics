@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
@@ -18,6 +18,7 @@ from backend.models.admin import (
     SustainedLossAlert,
 )
 from backend.repositories.utils.response_cache import register_service_cache_invalidator as _register_cache_invalidator
+from backend.repositories.value import logging_policy_start
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.bounded_cache import SWRTTLCache
 from backend.utils.date_utils import floor_utc_hour, parse_iso_utc
@@ -214,8 +215,6 @@ def _clickhouse_row_counts_per_bucket(
 
 def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "hour") -> dict[str, Any]:
     """Pure compute path for ingest accounting (Fastly ``requests`` vs our rows)."""
-    from datetime import timedelta
-
     from backend import config as svcconfig
     from backend.core import metadata as metadata_db
     from backend.repositories.utils.response_shaping import SectionTimer
@@ -252,24 +251,13 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
     except (TypeError, ValueError):
         sample_rate = 100.0
 
-    created_at_str = cfg.get("created_at")
-    if created_at_str:
-        try:
-            created_at = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
-            created_at_aligned = floor_utc_hour(created_at)
-            if by == "day":
-                created_at_aligned = created_at_aligned.replace(hour=0)
-            if start < created_at_aligned:
-                start = created_at_aligned
-        except Exception as e:
-            logger.warning("Failed to parse created_at '%s' for service %s: %s", created_at_str, service_id, e)
-
+    end_clamp = now + timedelta(hours=1 if by == "hour" else 24)
+    start = timer.call("logging_policy", logging_policy_start, service_id, cfg, start, end_clamp, by)
     from_ts = int(start.timestamp())
-    to_ts = int((now + timedelta(hours=1 if by == "hour" else 24)).timestamp())
+    to_ts = int(end_clamp.timestamp())
 
     width = 13 if by == "hour" else 10
     start_iso = start.strftime("%Y-%m-%dT%H:%M:%S")
-    end_clamp = now + timedelta(hours=1 if by == "hour" else 24)
     end_iso = end_clamp.strftime("%Y-%m-%dT%H:%M:%S")
     sql_window_pad = timedelta(hours=2)
     sql_start_iso = (start - sql_window_pad).strftime("%Y-%m-%dT%H:%M:%S")
@@ -289,6 +277,8 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
         high_scale_control = PostgresControlPlane()
 
     def _local_counts() -> dict[str, tuple[int, int]]:
+        if from_ts >= to_ts:
+            return {}
         cache_key = (
             service_id,
             high_scale_control is not None,
@@ -344,7 +334,11 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
         fut_fastly = pool.submit(
             contextvars.copy_context().run,
             _run_timed,
-            lambda: _fetch_fastly_request_counts(logging_svc_id, api_key, from_ts, to_ts, by, edge_only=edge_only),
+            lambda: (
+                _fetch_fastly_request_counts(logging_svc_id, api_key, from_ts, to_ts, by, edge_only=edge_only)
+                if from_ts < to_ts
+                else {}
+            ),
         )
         fut_sqlite = pool.submit(
             contextvars.copy_context().run,
@@ -354,7 +348,7 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
         fut_ch = pool.submit(
             contextvars.copy_context().run,
             _run_timed,
-            lambda: _clickhouse_row_counts_per_bucket(source, start, end_clamp, by),
+            lambda: _clickhouse_row_counts_per_bucket(source, start, end_clamp, by) if from_ts < to_ts else {},
         )
         fut_latest = pool.submit(
             contextvars.copy_context().run,
@@ -390,6 +384,8 @@ def compute_log_accounting(source: dict[str, Any], hours: int = 24, by: str = "h
     worst_ts: str | None = None
     worst_gap_pct: float | None = None
     for b in all_buckets:
+        if b < start_bucket or b >= end_bucket:
+            continue
         reported_count = int(fastly_counts.get(b, 0))
         req_count = round(reported_count * sample_rate / 100.0)
         _meta_rows, fcount = local_counts.get(b, (0, 0))

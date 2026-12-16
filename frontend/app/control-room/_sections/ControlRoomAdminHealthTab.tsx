@@ -32,8 +32,8 @@ export function AdminHealthTab({
       sub: 'recv',
       color: CHART_COLORS.info,
       timeMs: data?.vcl_recv_time_ms,
-      timeFn: (d: MetricsData) => d.vcl_recv_time_ms ?? 0,
-      countFn: (d: MetricsData) => d.vcl_recv_count ?? 0,
+      timeFn: (d: MetricsData) => d.vcl_recv_time_ms,
+      countFn: (d: MetricsData) => d.vcl_recv_count,
       helpText:
         'Time in vcl_recv — request routing, ACL checks, header manipulation. High values may indicate complex routing logic or excessive table lookups.',
     },
@@ -41,8 +41,8 @@ export function AdminHealthTab({
       sub: 'fetch',
       color: '#f97316',
       timeMs: data?.vcl_fetch_time_ms,
-      timeFn: (d: MetricsData) => d.vcl_fetch_time_ms ?? 0,
-      countFn: (d: MetricsData) => d.vcl_fetch_count ?? 0,
+      timeFn: (d: MetricsData) => d.vcl_fetch_time_ms,
+      countFn: (d: MetricsData) => d.vcl_fetch_count,
       helpText:
         'Time in vcl_fetch — origin response processing, cache TTL setting, header rewriting. Only runs on cache misses.',
     },
@@ -50,8 +50,8 @@ export function AdminHealthTab({
       sub: 'deliver',
       color: '#22c55e',
       timeMs: data?.vcl_deliver_time_ms,
-      timeFn: (d: MetricsData) => d.vcl_deliver_time_ms ?? 0,
-      countFn: (d: MetricsData) => d.vcl_deliver_count ?? 0,
+      timeFn: (d: MetricsData) => d.vcl_deliver_time_ms,
+      countFn: (d: MetricsData) => d.vcl_deliver_count,
       helpText:
         'Time in vcl_deliver — final response modification before sending to the client. Runs on every request (hits and misses).',
     },
@@ -59,8 +59,8 @@ export function AdminHealthTab({
       sub: 'error',
       color: CHART_COLORS.danger,
       timeMs: data?.vcl_error_time_ms,
-      timeFn: (d: MetricsData) => d.vcl_error_time_ms ?? 0,
-      countFn: (d: MetricsData) => d.vcl_error_count ?? 0,
+      timeFn: (d: MetricsData) => d.vcl_error_time_ms,
+      countFn: (d: MetricsData) => d.vcl_error_count,
       helpText:
         'Time in vcl_error — synthetic error response generation. Only runs when VCL explicitly triggers an error or the origin is unreachable.',
     },
@@ -167,8 +167,8 @@ export function AdminHealthTab({
           yAxisSuffix=" ms"
           helpText="Execution = Wasm CPU time only. Request = total time including I/O waits. The gap between them is I/O wait (backend fetches, KV lookups). Watch for execution time creep after scorer code changes."
           traces={seriesTraces(series, [
-            ['Execution', CHART_COLORS.info, (d) => d.compute_exec_time_ms ?? 0],
-            ['Request', '#f97316', (d) => d.compute_req_time_ms ?? 0],
+            ['Execution', CHART_COLORS.info, (d) => d.compute_exec_time_ms],
+            ['Request', '#f97316', (d) => d.compute_req_time_ms],
           ])}
         />
         <RealtimeChart
@@ -177,9 +177,9 @@ export function AdminHealthTab({
           stacked
           helpText="Backend = origin request failures. Guest = Wasm runtime panics/traps. Resource Limit = CPU or memory exceeded. Any sustained non-zero errors mean the scorer is degraded and sessions are failing open."
           traces={seriesTraces(series, [
-            ['Backend', CHART_COLORS.danger, (d) => d.compute_bereq_errors ?? 0],
-            ['Guest', '#eab308', (d) => d.compute_guest_errors ?? 0],
-            ['Resource Limit', '#8b5cf6', (d) => d.compute_resource_exceeded ?? 0],
+            ['Backend', CHART_COLORS.danger, (d) => d.compute_bereq_errors],
+            ['Guest', '#eab308', (d) => d.compute_guest_errors],
+            ['Resource Limit', '#8b5cf6', (d) => d.compute_resource_exceeded],
           ])}
         />
       </div>

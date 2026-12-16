@@ -99,6 +99,7 @@ _DIRECT_PREWHERE_FILTER_COLUMNS = frozenset({"country", "asn"})
 _EVENT_COL_EXPRS: dict[str, str] = {
     "ts": "event_timestamp AS ts",
     "sid": "cmcd['sid'] AS sid",
+    "sid_missing": "cmcd['sid'] = '' AS sid_missing",
     "sid_h": "cityHash64(cmcd['sid']) AS sid_h",
     "cid": "cmcd['cid'] AS cid",
     "ot": "cmcd['ot'] AS ot",
@@ -272,23 +273,27 @@ def _cmcd_scope(
         "event_timestamp < {end:DateTime64(3)}",
         *prewhere_filters,
     ]
-    sample_clause = f"cityHash64(cmcd['sid']) % {int(sample_stride)} = 0" if sample_stride > 1 else ""
+    cmcd_clause = "(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))"
+    # Always include SID-less events in the probe; their presence invalidates session-hash sampling.
+    sample_clause = (
+        f"(cmcd['sid'] = '' OR cityHash64(cmcd['sid']) % {int(sample_stride)} = 0)" if sample_stride > 1 else ""
+    )
     if use_request_facts:
         prewhere = " AND ".join(prewhere_parts)
         clauses = [
             batch_clause,
-            "cmcd['sid'] != ''",
+            cmcd_clause,
             *([sample_clause] if sample_clause else []),
             *where_filters,
         ]
     else:
         if live_ch:
-            prewhere_parts.append("cmcd['sid'] != ''")
+            prewhere_parts.append(cmcd_clause)
             if sample_clause:
                 prewhere_parts.append(sample_clause)
             clauses = [batch_clause, *where_filters]
         else:
-            clauses = [batch_clause, "cmcd['sid'] != ''", *([sample_clause] if sample_clause else []), *where_filters]
+            clauses = [batch_clause, cmcd_clause, *([sample_clause] if sample_clause else []), *where_filters]
         prewhere = " AND ".join(prewhere_parts)
     params = {
         "service_id": service.service_id,
@@ -467,6 +472,7 @@ def _cmcd_aggregates_compute(
         sid_probe_expr = "sid_h" if live_ch else "sid"
         probe_select = [
             "count() AS events",
+            "max(sid_missing) AS missing_sid" if live_ch else "max(sid = '') AS missing_sid",
             f"uniqExact({sid_probe_expr}) AS sessions",
             "countIf(bl IS NOT NULL) AS has_bl",
             "countIf(br IS NOT NULL) AS has_br",
@@ -493,7 +499,22 @@ def _cmcd_aggregates_compute(
             ]
         probe_from = (
             _events_sql(
-                ("sid_h", "cid", "ot", "sf", "st", "country", "asn", "bl", "br", "mtp", "tb", "bs", "su"),
+                (
+                    "sid_h",
+                    "sid_missing",
+                    "cid",
+                    "ot",
+                    "sf",
+                    "st",
+                    "country",
+                    "asn",
+                    "bl",
+                    "br",
+                    "mtp",
+                    "tb",
+                    "bs",
+                    "su",
+                ),
                 from_table=from_table,
                 asn_expr=asn_expr,
                 prewhere_clause=prewhere_clause,
@@ -554,7 +575,8 @@ def _cmcd_aggregates_compute(
     if any(req_ts.values()):
         if fold_probe_into_ts:
             ts_proj = [
-                "toUnixTimestamp(toStartOfInterval(event_timestamp, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts"
+                "toUnixTimestamp(toStartOfInterval(event_timestamp, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts",
+                _EVENT_COL_EXPRS["sid_missing"],
             ]
             if req_ts["sessions_ts"] or want_overview:
                 ts_proj.append("cityHash64(cmcd['sid']) AS sid_h")
@@ -615,6 +637,7 @@ def _cmcd_aggregates_compute(
                     "grouping(bucket_ts) AS is_probe",
                     "bucket_ts",
                     "count() AS events",
+                    "max(sid_missing) AS missing_sid",
                 ]
                 if need_bl_ts:
                     select.append("max(bl IS NOT NULL) AS has_bl")
@@ -1258,6 +1281,7 @@ def _cmcd_aggregates_compute(
             )
         if (
             not early_events
+            or int(probe_early.get("missing_sid") or 0)
             or (sampled_sessions_early is not None and sampled_sessions_early < _SPARSE_SAMPLED_SESSIONS_FLOOR)
             or (peak_early is not None and peak_early < _SPARSE_SAMPLED_PEAK_VIEWERS_FLOOR)
         ):
@@ -1291,6 +1315,7 @@ def _cmcd_aggregates_compute(
             )
         return empty_cmcd_aggregates(available=cmcd_available, section_timings=trace.timings())
 
+    sessions_known = not int(probe.get("missing_sid") or 0)
     if sample_stride > 1:
         sampled_sessions = int(probe.get("sessions") or 0) if probe.get("sessions") is not None else None
         peak_sampled_viewers: int | None = None
@@ -1301,8 +1326,10 @@ def _cmcd_aggregates_compute(
             )
         elif "_peak_viewers" in raw_results:
             peak_sampled_viewers = int(raw_results["_peak_viewers"] or 0)
-        if (sampled_sessions is not None and sampled_sessions < _SPARSE_SAMPLED_SESSIONS_FLOOR) or (
-            peak_sampled_viewers is not None and peak_sampled_viewers < _SPARSE_SAMPLED_PEAK_VIEWERS_FLOOR
+        if (
+            not sessions_known
+            or (sampled_sessions is not None and sampled_sessions < _SPARSE_SAMPLED_SESSIONS_FLOOR)
+            or (peak_sampled_viewers is not None and peak_sampled_viewers < _SPARSE_SAMPLED_PEAK_VIEWERS_FLOOR)
         ):
             return _cmcd_aggregates_compute(
                 service, req, start_time, end_time, sections, mask_ips, allow_sampling=False
@@ -1369,7 +1396,7 @@ def _cmcd_aggregates_compute(
                 ),
                 sample_stride,
             )
-        if req_ts["sessions_ts"]:
+        if req_ts["sessions_ts"] and sessions_known:
             raw_new_sessions = raw_results.get("_new_sessions", {})
             if sample_stride > 1:
                 scaled_ts_rows = [
@@ -1423,7 +1450,7 @@ def _cmcd_aggregates_compute(
                 CMCD_TS_DEFAULTS["startup_ts"],
             )
 
-    if "session_duration_dist" in raw_results:
+    if sessions_known and "session_duration_dist" in raw_results:
         result["session_duration_dist"] = raw_results["session_duration_dist"]
 
     if "_session_breakdown_rows" in raw_results or "_breakdown_rows" in raw_results:
@@ -1447,14 +1474,14 @@ def _cmcd_aggregates_compute(
             result["top_content"] = [
                 {
                     "content_id": row["k"],
-                    "session_count": _scale_count(row["session_count"], sample_stride),
-                    "rebuffer_rate": _round(row.get("rebuffer_rate")) if has_bs_effective else None,
+                    "session_count": _scale_count(row["session_count"], sample_stride) if sessions_known else None,
+                    "rebuffer_rate": _round(row.get("rebuffer_rate")) if sessions_known and has_bs_effective else None,
                     "avg_bitrate": _round(_pick_bd(row, "avg_br")),
                     "avg_buffer_length": _round(_pick_bd(row, "avg_bl")),
                 }
                 for row in c_rows
             ]
-        if req_country and has_country and has_bs_effective:
+        if req_country and has_country and has_bs_effective and sessions_known:
             co_rows = sorted(
                 by_kind.get("country", []),
                 key=lambda r: (-int(r["session_count"]), str(r["k"])),
@@ -1468,7 +1495,7 @@ def _cmcd_aggregates_compute(
                 }
                 for row in co_rows
             ]
-        if req_asn and has_asn and has_bs_effective:
+        if req_asn and has_asn and has_bs_effective and sessions_known:
             a_rows = sorted(
                 by_kind.get("asn", []),
                 key=lambda r: (-int(r["session_count"]), int(r["k"])),
@@ -1493,7 +1520,7 @@ def _cmcd_aggregates_compute(
                 {"object_type": row["k"], "request_count": _scale_count(row["session_count"], sample_stride)}
                 for row in ot_rows
             ]
-        if req_sf and has["sf"]:
+        if req_sf and has["sf"] and sessions_known:
             sf_rows = sorted(
                 by_kind.get("sf", []),
                 key=lambda r: (-int(r["session_count"]), str(r["k"])),
@@ -1517,7 +1544,7 @@ def _cmcd_aggregates_compute(
                 {
                     "tier": _BITRATE_LADDER_TIERS[int(str(row["k"]).removeprefix("all:"))],
                     "request_count": _scale_count(row.get("request_count") or 0, sample_stride),
-                    "session_count": _scale_count(row["session_count"], sample_stride),
+                    "session_count": _scale_count(row["session_count"], sample_stride) if sessions_known else None,
                     "avg_bitrate": _round(row.get("avg_br")),
                     "rebuffer_rate": _round(row.get("rebuffer_rate")) if has_bs_effective else None,
                 }
@@ -1532,7 +1559,7 @@ def _cmcd_aggregates_compute(
             result["stream_type_dist"] = [
                 {
                     "stream_type": row["k"],
-                    "session_count": _scale_count(row["session_count"], sample_stride),
+                    "session_count": _scale_count(row["session_count"], sample_stride) if sessions_known else None,
                     "request_count": _scale_count(row.get("request_count") or 0, sample_stride),
                 }
                 for row in st_rows
@@ -1545,8 +1572,8 @@ def _cmcd_aggregates_compute(
         active_sessions = _scale_count(raw_sessions, sample_stride)
         avg_duration = overview_extras.get("avg_duration")
         result["overview"] = {
-            "active_sessions": active_sessions,
-            "rebuffer_rate": _round(rebuffer_rate) if has_bs_effective else None,
+            "active_sessions": active_sessions if sessions_known else None,
+            "rebuffer_rate": _round(rebuffer_rate) if sessions_known and has_bs_effective else None,
             "avg_bitrate": _round(probe.get("avg_br_v" if has_video_filter else "avg_br_all")) if has["br"] else None,
             "avg_buffer_length": (
                 _round(probe.get("avg_bl_v" if has_video_filter else "avg_bl_all")) if has["bl"] else None
@@ -1554,8 +1581,10 @@ def _cmcd_aggregates_compute(
             "median_throughput": (
                 _round(probe.get("med_mtp_v" if has_video_filter else "med_mtp_all")) if has["mtp"] else None
             ),
-            "peak_viewers": int(overview_extras.get("peak_viewers") or 0),
-            "avg_session_duration": int(round(float(avg_duration))) if avg_duration is not None else None,
+            "peak_viewers": int(overview_extras.get("peak_viewers") or 0) if sessions_known else None,
+            "avg_session_duration": int(round(float(avg_duration)))
+            if sessions_known and avg_duration is not None
+            else None,
         }
     if "rebuffer_by_asn" in result:
 

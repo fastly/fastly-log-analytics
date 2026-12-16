@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS request_facts
 -- CF_MATERIALIZED_BEGIN
     `_cf__bot_name` LowCardinality(String) MATERIALIZED custom_fields['_bot_name'],
     `_cf__fla_encoding_captured_v1` LowCardinality(String) MATERIALIZED custom_fields['_fla_encoding_captured_v1'],
+    `_cf__fla_insight_capture_v1` LowCardinality(String) MATERIALIZED custom_fields['_fla_insight_capture_v1'],
     `_cf_age` String MATERIALIZED custom_fields['age'],
     `_cf_asn` LowCardinality(String) MATERIALIZED custom_fields['asn'],
     `_cf_backend` LowCardinality(String) MATERIALIZED custom_fields['backend'],

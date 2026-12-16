@@ -275,6 +275,41 @@ def test_custom_integer_filters_follow_the_service_across_fact_readers(monkeypat
     ) not in {key}
 
 
+def test_custom_predicates_on_stored_map_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    chdb = pytest.importorskip("chdb")
+    fields = [
+        {"name": f"probe_{name}", "sql_type": name.upper()} for name in ("bigint", "double", "boolean", "varchar")
+    ]
+    monkeypatch.setattr("backend.config.load_config", lambda _: {"log_fields": {"custom_fields": fields}})
+
+    def matches(field: str, mode: str, values: list[str]) -> list[str]:
+        clauses, params = request_filter_clauses(
+            {f"probe_{field}": {"mode": mode, "values": values}}, service_id="svc-cards"
+        )
+        sql = f"""
+            SELECT id FROM (
+                SELECT id, map('probe_boolean', b, 'probe_double', d, 'probe_bigint', i, 'probe_varchar', s) AS custom_fields
+                FROM values('id String, b String, d String, i String, s String',
+                    ('a', '1', '1.2500', '9007199254740993.00', 'a.b[1]_x%'),
+                    ('b', 'TRUE', '125e-2', '9007199254740992', 'axb[1]_x%'),
+                    ('c', '0', '1.26', '9007199254740994', 'literal'),
+                    ('d', '', '', '', ''))
+            ) WHERE {clauses[0]} ORDER BY id
+        """
+        return str(chdb.query(sql, "TSV", params=params)).splitlines()
+
+    assert matches("bigint", ">", ["9007199254740992"]) == ["a", "c"]
+    assert matches("bigint", "<", ["9007199254740993"]) == ["b"]
+    assert matches("bigint", ">=", ["9007199254740992.5"]) == ["a", "c"]
+    assert matches("boolean", "include", ["true"]) == ["a", "b"]
+    assert matches("boolean", "exclude", ["0"]) == ["a", "b", "d"]
+    assert matches("double", "include", ["1.25"]) == ["a", "b"]
+    assert matches("double", "exclude", ["1.25"]) == ["c", "d"]
+    assert matches("varchar", "include", ["a.b[1]_*%", "literal"]) == ["a", "c"]
+    assert matches("varchar", "exclude", ["a.b[1]_*%", "literal"]) == ["b", "d"]
+    assert matches("varchar", "include", ["*"]) == ["a", "b", "c"]
+
+
 def test_dashboard_custom_integer_filters_match_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
     fields = [
         {"name": "probe_len", "sql_type": "BIGINT", "value_type": "numeric"},
@@ -477,7 +512,7 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
         _HourlyClient(),  # type: ignore[arg-type]
         service_id="svc-hourly",
         domain="request",
-        dimensions=["url", "country", "ttl", "age"],
+        dimensions=["url", "country", "ttl", "age", "city"],
         start=start,
         end=end,
         watermark=wm,
@@ -497,6 +532,8 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
     assert len(res["age"].top_values) == 12
     assert res["ttl"].request_count == 900
     assert res["age"].request_count == 850
+    assert res["city"].request_count == 0
+    assert res["city"].top_values == ()
 
 
 def test_field_values_asn_limit_forwarding_and_name_search(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -750,6 +787,61 @@ def test_field_values_falls_back_to_request_facts_when_watermark_is_none_and_no_
                 raise AssertionError(f"Silent except Exception: pass in {label}:{node.lineno}")
 
 
+def test_projection_custom_cards_share_bounded_exact_fact_scans() -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query("""
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, batch_id UInt64, publication_state String)
+                ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request', 1, 'visible');
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            INSERT INTO request_facts
+                SELECT if(number = 12, 'other', 'svc-cards'),
+                       toDateTime64('2026-09-15 00:00:00', 3) + if(number = 13, 3600, 0),
+                       if(number = 14, 2, 1), if(number = 15, 'pending', 'visible'),
+                       map('probe_id', toString(number % 11), 'probe_plan', if(number < 3, 'paid', ''),
+                           'probe_tail', 'last')
+                FROM numbers(16)
+        """)
+        embedded = EmbeddedInsightClient(db)
+
+        def execute(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "request_aggregates" in sql:
+                return [{"total_count": 12, "value": "HIT", "aggregate_count": 12}]
+            return embedded.execute(sql, params)
+
+        client = FakeRealCHClient(execute)
+        svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+        empty = [f"probe_empty_{i}" for i in range(6)]
+        req = AggregatesRequest(
+            fields=["probe_id", "probe_plan", *empty, "probe_id", "probe_tail"], sections=["topten"]
+        )
+        resp = aggregates(svc, req, _START, _END)
+
+    scans = [sql for sql, _, _ in client.calls if "FROM request_facts" in sql]
+    assert len(scans) == 2
+    assert resp.total_rows == resp.total_rows_total == 12
+    assert resp.earliest_log_at == "2026-09-14T00:00:00+00:00"
+    assert resp.latest_log_at == "2026-09-16T00:00:00+00:00"
+    assert resp.data["probe_id"].total == 12
+    assert [(r.value, r.count) for r in resp.data["probe_id"].top] == [
+        ("0", 2),
+        *((v, 1) for v in ("1", "10", "2", "3", "4", "5", "6", "7", "8")),
+    ]
+    assert resp.data["probe_plan"].total == 3
+    assert [(r.value, r.count) for r in resp.data["probe_plan"].top] == [("paid", 3)]
+    assert all(resp.data[f].total == 0 and not resp.data[f].top for f in empty)
+    assert resp.data["probe_tail"].total == 12
+
+
 def test_unfiltered_real_ch_extra_fact_virtual_csv_separates_prewhere_from_array_join(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -774,7 +866,10 @@ def test_unfiltered_real_ch_extra_fact_virtual_csv_separates_prewhere_from_array
     monkeypatch.setattr("backend.high_scale.dashboard.is_real_clickhouse_client", lambda _c: True)
     monkeypatch.setattr(
         "backend.high_scale.dashboard.query_clickhouse_aggregates_batch",
-        lambda *_args, **_kwargs: {"url": SimpleNamespace(top_values=(("/a", 10),), request_count=10)},
+        lambda *_args, **_kwargs: {
+            "url": SimpleNamespace(top_values=(("/a", 10),), request_count=10),
+            "cache": SimpleNamespace(top_values=(("HIT", 10),), request_count=10),
+        },
     )
 
     svc = HighScaleService(

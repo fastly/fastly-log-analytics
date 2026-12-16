@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@/lib/table'
 import { DataTableReadonly } from '@/components/DataTable'
 import { AlertCircle, ArrowLeft, ArrowRight, Database, Filter, X } from 'lucide-react'
-import { useEffectiveServiceId, useBootstrapResolved } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useEffectiveServiceId, useBootstrapResolved } from '@/hooks/useBootstrap'
 import { keepPreviousWithinService, useTimeRange } from '@/hooks/useDashboardCards'
 import { client, extractApiError, queryKeys } from '@/lib/api'
 import type { components } from '@/types/api.generated'
@@ -231,14 +231,19 @@ function Metadata({ metadata }: { metadata: NonNullable<ReturnType<typeof useHig
 
 export function HighScaleRequestFactsPanel() {
   const serviceId = useEffectiveServiceId()
+  const { isFieldActive } = useActiveLogFields(serviceId)
   const bootstrapResolved = useBootstrapResolved()
   const { startTime, endTime } = useTimeRange()
 
   const [statusFilter, setStatusFilter] = useState('')
-  const [domainFilter, setDomainFilter] = useState('')
-  const [popFilter, setPopFilter] = useState('')
-  const [countryFilter, setCountryFilter] = useState('')
+  const [domain, setDomainFilter] = useState('')
+  const [pop, setPopFilter] = useState('')
+  const [country, setCountryFilter] = useState('')
   const [batchIdFilter, setBatchIdFilter] = useState('')
+
+  const domainFilter = isFieldActive('host') ? domain : ''
+  const popFilter = isFieldActive('pop') ? pop : ''
+  const countryFilter = isFieldActive('country') ? country : ''
 
   const parsedStatus = statusFilter.trim() !== '' && !Number.isNaN(Number(statusFilter.trim()))
     ? Number(statusFilter.trim())
@@ -369,30 +374,36 @@ export function HighScaleRequestFactsPanel() {
               className="h-8 text-xs"
             />
           </div>
-          <Input
-            aria-label="Filter by domain or host"
-            data-testid="filter-domain"
-            placeholder="Host / Domain"
-            value={domainFilter}
-            onChange={(e) => setDomainFilter(e.target.value)}
-            className="h-8 text-xs sm:col-span-1"
-          />
-          <Input
-            aria-label="Filter by edge POP"
-            data-testid="filter-pop"
-            placeholder="POP (e.g. IAD)"
-            value={popFilter}
-            onChange={(e) => setPopFilter(e.target.value)}
-            className="h-8 text-xs sm:col-span-1"
-          />
-          <Input
-            aria-label="Filter by country"
-            data-testid="filter-country"
-            placeholder="Country (e.g. US)"
-            value={countryFilter}
-            onChange={(e) => setCountryFilter(e.target.value)}
-            className="h-8 text-xs sm:col-span-1"
-          />
+          {isFieldActive('host') && (
+            <Input
+              aria-label="Filter by domain or host"
+              data-testid="filter-domain"
+              placeholder="Host / Domain"
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value)}
+              className="h-8 text-xs sm:col-span-1"
+            />
+          )}
+          {isFieldActive('pop') && (
+            <Input
+              aria-label="Filter by edge POP"
+              data-testid="filter-pop"
+              placeholder="POP (e.g. IAD)"
+              value={popFilter}
+              onChange={(e) => setPopFilter(e.target.value)}
+              className="h-8 text-xs sm:col-span-1"
+            />
+          )}
+          {isFieldActive('country') && (
+            <Input
+              aria-label="Filter by country"
+              data-testid="filter-country"
+              placeholder="Country (e.g. US)"
+              value={countryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+              className="h-8 text-xs sm:col-span-1"
+            />
+          )}
           <Input
             aria-label="Filter by batch ID"
             data-testid="filter-batch-id"

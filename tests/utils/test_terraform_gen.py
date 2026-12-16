@@ -549,6 +549,34 @@ def test_safe_filename_stem_and_readme_hcl_escaping(monkeypatch):
     assert "\n" not in cloud_tf["resource"]["fastly_service_compute"]["fla"]["name"]
 
 
+@pytest.mark.parametrize("service_only", [False, True])
+def test_terraform_export_prefers_nested_feature_settings(service_only):
+    cfg = {
+        **_baseline_cfg(),
+        "cmcd_mode": "query_string",
+        "cmcd_version": 1,
+        "cmcd": {"enabled": True, "mode": "headers", "version": 2},
+        "scoring_domain": "legacy.example.com",
+        "scoring_exclude_url_regex": "^/legacy/",
+        "scoring_enforce_status_code": 429,
+        "scoring": {
+            "enabled": True,
+            "domain": "old-nested.example.com",
+            "scoring_domain": "active.example.com",
+            "exclude_url_regex": "^/assets/",
+            "enforce_status_code": 403,
+        },
+    }
+    out = generate_terraform(cfg, "", "", service_only=service_only)
+    recv = out["capture_snippets/recv.vcl"]
+    assert 'subfield(req.http.CMCD-Request, "su", ",") == "?1"' in recv
+    assert '"^/assets/"' in recv and "^/legacy/" not in recv
+    if service_only:
+        assert 'error 403 "' in recv
+    backend = next(b for b in _logging_service_block(out)["backend"] if b["name"] == "session_scorer")
+    assert backend["address"] == "active.example.com"
+
+
 @pytest.mark.security_regression
 def test_terraform_gen_resolves_scoring_domain_variants_and_pins_cdn_proxy_tls():
     cfg_nested = {

@@ -59,6 +59,70 @@ fn enable_scoring_on(platform: &Platform) -> Value {
 }
 
 #[test]
+fn settings_scoring_update_does_not_deploy_staged_log_fields() {
+    let platform = Platform::new();
+    platform.drain(platform.provision()["job"].clone());
+    enable_scoring_on(&platform);
+    let before = platform.service();
+    let mut fields = before["service"]["log_fields"].clone();
+    fields["groups"] = json!([]);
+    platform.json(
+        "PATCH",
+        "/api/admin/services/fixtureService",
+        json!({"generation":before["generation"], "log_fields":fields}),
+    );
+    platform.json(
+        "PUT",
+        "/api/services/fixtureService/scoring/threshold",
+        json!({"threshold":75}),
+    );
+    let started = platform.json(
+        "POST",
+        "/api/admin/services/fixtureService/reconcile",
+        json!({"generation":platform.service()["generation"]}),
+    );
+    platform.drain(started["job"].clone());
+    let deployed = platform.service();
+    let event = &deployed["service"]["log_format_history"][0];
+    assert_eq!(event["groups_before"], json!(["A", "C"]));
+    assert_eq!(event["groups_after"], json!([]));
+    assert!(event["fields_removed"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("url")));
+}
+
+#[test]
+fn settings_scoring_enable_checks_slot_cap_before_starting_job() {
+    let platform = Platform::new();
+    platform.drain(platform.provision()["job"].clone());
+    let original = platform.service();
+    let mut fields = original["service"]["log_fields"].clone();
+    let count = 65 - admin::scoring::scoring_field_names().len();
+    fields["custom_fields"] = (0..count)
+        .map(|i| {
+            json!({
+                "name":format!("extra_{i}"), "vcl":"req.http.X-Example",
+                "parquet_type":"VARCHAR", "enabled":false
+            })
+        })
+        .collect();
+    platform.json(
+        "PATCH",
+        "/api/admin/services/fixtureService",
+        json!({"generation":original["generation"], "log_fields":fields}),
+    );
+    let response = platform.call(
+        "POST",
+        "/api/services/fixtureService/scoring/enable",
+        json!({}),
+    );
+    assert_eq!(response.status, 400);
+    assert!(String::from_utf8_lossy(&response.body).contains("too_many_custom_fields"));
+    assert!(platform.service()["service"]["pending_job_id"].is_null());
+}
+
+#[test]
 fn log_field_history_tracks_only_activated_changes_across_staged_edits() {
     let platform = Platform::new();
     platform.drain(platform.provision()["job"].clone());

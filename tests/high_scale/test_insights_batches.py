@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from backend.high_scale.capture import ALL_CAPTURED, capture_mask
+from backend.high_scale.capture import ALL_CAPTURED, capture_mask, insight_capture_mask
 from backend.high_scale.insights import batches, evaluator, sql_queries
 from backend.high_scale.insights.rollup import ROLLUP_SHAPES
 from backend.high_scale.sampling import weight_clickhouse_counts
@@ -63,13 +63,12 @@ class _BatchFakeClient:
                 "window_invalid_status": 0,
                 "baseline_invalid_status": 0,
                 "captured": ALL_CAPTURED,
+                "insight_mask": insight_capture_mask(ALL_FIELDS),
             }
             if self._with_rollup and "groupArray(hour)" in sql:
                 hours = self._hours(params["baseline_start"], params["window_end"])
                 row |= {"hours": hours, "hour_rows": [10] * len(hours), "hour_checksums": [str(h * 7) for h in hours]}
             return [row]
-        if name == "fields":
-            return [{"fields": ALL_FIELDS}]
         if name == "rollup_coverage" and self._with_rollup:
             hours = self._hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
             return [
@@ -168,22 +167,111 @@ def test_missing_status_is_not_a_clean_error_spike(window_invalid: int | None, b
     assert "error_spikes" not in client.queries()
 
 
-def test_uncaptured_history_skips_only_affected_insights_despite_complete_sample() -> None:
+def test_uncaptured_history_cannot_report_new_traffic_or_a_clean_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
+
     class MissingSources(_BatchFakeClient):
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             rows = super().execute(sql, params)
             if "/* insight:history */" in sql:
-                rows[0]["captured"] = 0
+                rows[0].update(captured=0, window_captured=ALL_CAPTURED)
             return rows
 
-    client = MissingSources()
+    client = MissingSources(
+        {
+            "batch_geo": [
+                dict(g_city=1, country="US", w_cnt=5, b_cnt=0),
+                dict(g_city=0, city="Denver", region="CO", country="US", w_cnt=5, b_cnt=0),
+            ],
+            "batch_asn": [dict(asn=64500, w_cnt=25, b_cnt=0)],
+        }
+    )
     cards = _cards(_run(client))
-    for name in ("origin_latency_spike", "timeout_split", "region_latency", "network_asn_health", "crawler_disparity"):
+    for name in (
+        "new_country_traffic",
+        "new_city_traffic",
+        "new_asn_traffic",
+        "origin_latency_spike",
+        "timeout_split",
+        "region_latency",
+        "network_asn_health",
+        "crawler_disparity",
+        "error_spikes",
+        "latency_regression",
+    ):
         assert cards[name]["severity"] == "info" and cards[name]["items"] == []
         assert cards[name]["not_evaluated"] == {"reason": "source_coverage"}
-    assert cards["error_spikes"]["severity"] == "clean"
+    assert cards["tail_latency"]["severity"] == "clean"
+    assert "batch_geo" not in client.queries()
     assert "batch_origin_perf_candidates" not in client.queries()
     assert "groupBitAnd(capture_v1)" in client.queries()["history"][0]
+
+
+def test_window_only_checks_use_window_evidence_even_without_baseline() -> None:
+    class RecentClient(_BatchFakeClient):
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rows = super().execute(sql, params)
+            if "/* insight:history */" in sql:
+                assert params
+                rows[0].update(
+                    earliest=params["window_start"],
+                    captured=0,
+                    window_captured=ALL_CAPTURED ^ capture_mask("ua"),
+                )
+            return rows
+
+    client = RecentClient()
+    cards = _cards(_run(client))
+    assert cards["tail_latency"]["severity"] == "clean"
+    for name in ("image_optimization_opportunities", "repeated_patterns", "repeated_patterns_fp"):
+        assert cards[name]["not_evaluated"] == {"reason": "source_coverage"}
+    assert "Requires 168h" in cards["latency_regression"]["summary"]
+    assert "fields" not in client.queries()
+
+
+def test_missing_fingerprint_does_not_mix_cross_period_sources() -> None:
+    class Fingerprints(_BatchFakeClient):
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rows = super().execute(sql, params)
+            if "/* insight:history */" in sql:
+                rows[0].update(
+                    insight_mask=insight_capture_mask(set(ALL_FIELDS) - {"ja3", "ja4"}),
+                    window_captured=ALL_CAPTURED,
+                    window_mask=insight_capture_mask(set(ALL_FIELDS) - {"ja4"}),
+                )
+            return rows
+
+    client = Fingerprints()
+    cards = _cards(_run(client))
+    assert cards["botnet_grouping"]["not_evaluated"] == {"reason": "source_coverage"}
+    assert cards["residential_fingerprint_dispersion"]["not_evaluated"] == {"reason": "source_coverage"}
+    assert cards["repeated_patterns_fp"]["severity"] == "clean"
+    for marker in ("batch_beaconing", "impossible_distance"):
+        sql = client.queries()[marker][0]
+        assert "custom_fields['ja3']" in sql and "custom_fields['ja4']" not in sql
+
+
+def test_disabled_grouping_keys_do_not_reuse_stored_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: set(ALL_FIELDS) - {"region", "url"})
+    cards = _cards(_run(_BatchFakeClient()))
+    for name in ("new_city_traffic", "origin_retries", "origin_latency_spike", "cache_ttl_mismatch"):
+        assert cards[name]["not_evaluated"] == {"reason": "source_coverage"}
+    assert cards["new_country_traffic"]["severity"] == "clean"
+
+
+def test_window_rows_alone_cannot_prove_an_equal_length_baseline() -> None:
+    class WindowOnly(_BatchFakeClient):
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rows = super().execute(sql, params)
+            if "/* insight:history */" in sql:
+                assert params
+                rows[0]["earliest"] = params["window_start"]
+            return rows
+
+    client = WindowOnly()
+    cards = _cards(_run(client, baseline=24))
+    assert cards["new_country_traffic"]["not_evaluated"] == {"reason": "source_coverage"}
+    assert cards["tail_latency"]["severity"] == "clean"
 
 
 def test_mixed_origin_capture_does_not_contaminate_complete_region_latency() -> None:
@@ -1172,14 +1260,11 @@ def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_en
     evaluator.insights_endpoint(service, req, None, None)  # type: ignore[arg-type]
 
     cf_queries = cf_client.queries()
-    assert "fields" in cf_queries
-    assert "mapKeys(custom_fields)" in cf_queries["fields"][0]
-    assert "custom_fields[" not in cf_queries["fields"][0]
-    assert f"LIMIT {evaluator._FIELD_SAMPLE_ROWS}" in cf_queries["fields"][0]
+    assert "fields" not in cf_queries
     assert "`_cf_sample_prob`" in cf_queries["history"][0]
 
     for name, (sql, _params) in cf_queries.items():
-        if name in ("fields", "rollup_coverage"):
+        if name == "rollup_coverage":
             continue
         assert "custom_fields[" not in sql, f"Unrewritten custom_fields in {name}: {sql}"
 

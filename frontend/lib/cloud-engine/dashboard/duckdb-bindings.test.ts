@@ -12,6 +12,31 @@ import { GENERATED_CLOUD_WIRE_SLOTS } from "../../generated/catalogMeta.generate
 import { SourceCoverageError } from "../source-coverage";
 
 describe("bounded complete Parquet bindings", () => {
+  it("retains adjacent BIGINT custom values in the resident view and filtered cards", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    const lease = engine.lease([{ id: "probe_id", type: "bigint" }]);
+    const ts = 1700000000000;
+    const ids = ["9007199254740992", "9007199254740993", "9223372036854775807"];
+    const bytes = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: ids.map(() => new Date(ts)) },
+      { name: "probe_id", type: "INT64", data: ids.map(BigInt) },
+    ] });
+    try {
+      await lease.ingestFile("probe", "probe.parquet", bytes);
+      const context = lease.readContext();
+      expect(await context.executeSql("SELECT probe_id FROM logs ORDER BY probe_id"))
+        .toEqual(ids.map(probe_id => ({ probe_id })));
+      const agg = new Aggregator(ts, ts + 1000, ["probe_id"]);
+      await engine.queryIntoAggregator(["probe"], ts, ts + 1000, [
+        { field: "probe_id", mode: "include", value: "9007199254740993.0" },
+      ], agg, { context });
+      expect(agg.counts.get("probe_id")).toEqual(new Map([["9007199254740993", 1]]));
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  });
+
   it("keeps same-shaped request files tied to their own service, including unscoped files", async () => {
     const engine = new DuckDBAnalyticalEngine();
     const leases = [engine.lease([], "first"), engine.lease([], "second"), engine.lease()];

@@ -26,6 +26,8 @@ const TICK_TIMEOUT: Duration = Duration::from_millis(1200);
 
 #[derive(Default)]
 struct PopCounter {
+    incomplete_cache: bool,
+    missing_errors: bool,
     requests: i64,
     errors: i64,
     hits: i64,
@@ -168,6 +170,7 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
 
     let mut miss_histogram: BTreeMap<String, i64> = BTreeMap::new();
     let empty_map = Map::new();
+    let mut aggregates = Vec::with_capacity(data_points.len());
 
     for point in data_points {
         let dc_data = point.get("datacenter").and_then(Value::as_object);
@@ -179,6 +182,10 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
                 let pop_reqs = json_i64(pop_obj, "requests");
                 if pop_reqs > 0 {
                     let entry = pop_counters.entry(pop_name.clone()).or_default();
+                    entry.incomplete_cache |= !pop_obj.get("hits").is_some_and(Value::is_number)
+                        || !pop_obj.get("miss").is_some_and(Value::is_number);
+                    entry.missing_errors |=
+                        !pop_obj.get("status_5xx").is_some_and(Value::is_number);
                     entry.requests += pop_reqs;
                     entry.errors += json_i64(pop_obj, "status_5xx");
                     entry.hits += json_i64(pop_obj, "hits");
@@ -200,6 +207,7 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
             }
         }
 
+        aggregates.push(agg);
         let requests = json_i64(agg, "requests");
         total_requests += requests;
         total_errors += json_i64(agg, "status_5xx") + json_i64(agg, "status_4xx");
@@ -306,15 +314,22 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
         }
     }
 
-    let cache_hit_ratio = cache_state::hit_ratio(total_hits, total_miss).unwrap_or(0.0);
-    let error_rate = if total_requests > 0 {
-        total_errors as f64 / total_requests as f64
-    } else {
-        0.0
+    let measured = |key: &str| {
+        !aggregates.is_empty()
+            && aggregates
+                .iter()
+                .all(|agg| agg.get(key).is_some_and(Value::is_number))
     };
+    let cache_hit_ratio = cache_state::hit_ratio(total_hits, total_miss)
+        .filter(|_| measured("hits") && measured("miss"));
+    let error_rate = (total_requests > 0
+        && measured("requests")
+        && measured("status_4xx")
+        && measured("status_5xx"))
+    .then(|| total_errors as f64 / total_requests as f64);
     let shield_hit_ratio =
         cache_state::hit_ratio(total_shield_hit_requests, total_shield_miss_requests)
-            .unwrap_or(0.0);
+            .filter(|_| measured("shield_hit_requests") && measured("shield_miss_requests"));
 
     let degraded_pops: Vec<String> = pop_counters
         .iter()
@@ -360,12 +375,11 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
         .into_iter()
         .take(15)
         .map(|(name, c)| {
-            let hit_ratio = round_dp(cache_state::hit_ratio(c.hits, c.miss).unwrap_or(0.0), 4);
-            let pop_err_rate = if c.requests > 0 {
-                round_dp(c.errors as f64 / c.requests as f64, 4)
-            } else {
-                0.0
-            };
+            let hit_ratio = cache_state::hit_ratio(c.hits, c.miss)
+                .filter(|_| !c.incomplete_cache)
+                .map(|value| round_dp(value, 4));
+            let pop_err_rate = (!c.missing_errors && c.requests > 0)
+                .then(|| round_dp(c.errors as f64 / c.requests as f64, 4));
             json!({
                 "name": name,
                 "requests": c.requests,
@@ -392,19 +406,22 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
     let mut data = Map::new();
     data.insert(
         "requests_per_second".into(),
-        json!(round_dp(total_requests as f64 / n, 2)),
+        json!(measured("requests").then(|| round_dp(total_requests as f64 / n, 2))),
     );
-    data.insert("error_rate".into(), json!(round_dp(error_rate, 4)));
+    data.insert(
+        "error_rate".into(),
+        json!(error_rate.map(|v| round_dp(v, 4))),
+    );
     data.insert(
         "cache_hit_ratio".into(),
-        json!(round_dp(cache_hit_ratio, 4)),
+        json!(cache_hit_ratio.map(|v| round_dp(v, 4))),
     );
     data.insert(
         "bandwidth_mbps".into(),
-        json!(round_dp(
-            (total_bandwidth as f64 / n) * 8.0 / 1_000_000.0,
-            3
-        )),
+        json!(
+            (measured("resp_body_bytes") && measured("resp_header_bytes"))
+                .then(|| round_dp((total_bandwidth as f64 / n) * 8.0 / 1_000_000.0, 3))
+        ),
     );
     data.insert("total_requests".into(), json!(total_requests));
     data.insert("total_hits".into(), json!(total_hits));
@@ -430,7 +447,7 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
     data.insert("shield_requests".into(), json!(total_shield));
     data.insert(
         "shield_hit_ratio".into(),
-        json!(round_dp(shield_hit_ratio, 4)),
+        json!(shield_hit_ratio.map(|v| round_dp(v, 4))),
     );
     data.insert("pass_requests".into(), json!(total_pass));
     data.insert("synth_requests".into(), json!(total_synth));
@@ -438,7 +455,11 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
     data.insert("waf_logged".into(), json!(total_waf_logged));
     data.insert("waf_passed".into(), json!(total_waf_passed));
     data.insert("pop_count".into(), json!(pop_counters.len()));
-    data.insert("degraded_pops".into(), json!(degraded_pops));
+    if pop_counters.values().all(|c| !c.missing_errors)
+        && (!pop_counters.is_empty() || total_requests == 0)
+    {
+        data.insert("degraded_pops".into(), json!(degraded_pops));
+    }
     data.insert("origin_offload".into(), json!(origin_offload));
     data.insert("hit_latency_ms".into(), json!(hit_latency_ms));
     data.insert("miss_latency_ms".into(), json!(miss_latency_ms));
@@ -558,6 +579,66 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
     data.insert("top_pops".into(), json!(top_pops));
     data.insert("all_pops".into(), json!(all_pops));
 
+    // A zero accumulator is not evidence that Fastly reported the counter.
+    data.retain(|key, _| match key.as_str() {
+        "requests_per_second"
+        | "error_rate"
+        | "cache_hit_ratio"
+        | "shield_hit_ratio"
+        | "bandwidth_mbps" => true,
+        "total_requests" => measured("requests"),
+        "total_hits" => measured("hits"),
+        "total_miss" | "origin_requests_per_second" => measured("miss"),
+        "total_pass" | "pass_requests" => measured("pass"),
+        "total_errors" | "status_breakdown" => measured("status_4xx") && measured("status_5xx"),
+        "status_detail" => STATUS_CODES
+            .iter()
+            .any(|code| measured(&format!("status_{code}"))),
+        "object_size_distribution" => OBJ_SIZE_KEYS
+            .iter()
+            .any(|size| measured(&format!("object_size_{size}"))),
+        "estimated_cost_usd" => {
+            measured("requests") && measured("resp_body_bytes") && measured("resp_header_bytes")
+        }
+        "origin_bandwidth_mbps" => measured("bereq_body_bytes") && measured("bereq_header_bytes"),
+        "shield_requests" => measured("shield"),
+        "synth_requests" => measured("synth"),
+        "pop_count" | "top_pops" | "all_pops" | "degraded_pops" => !data_points.is_empty(),
+        "hit_latency_ms" => measured("hit_time"),
+        "miss_latency_ms" => measured("miss_time"),
+        "pass_latency_ms" => measured("pass_time"),
+        "h2_pct" => total_requests > 0 && measured("requests") && measured("http2"),
+        "h3_pct" => total_requests > 0 && measured("requests") && measured("http3"),
+        "ipv6_pct" => total_requests > 0 && measured("requests") && measured("ipv6"),
+        "tls12_pct" => total_requests > 0 && measured("requests") && measured("tls_v12"),
+        "tls13_pct" => total_requests > 0 && measured("requests") && measured("tls_v13"),
+        "ddos_detect" => measured("ddos_protection_requests_detect_count"),
+        "ddos_mitigate" => measured("ddos_protection_requests_mitigate_count"),
+        "request_collapse_usable" => measured("request_collapse_usable_count"),
+        "request_collapse_unusable" => measured("request_collapse_unusable_count"),
+        "bot_detected" => measured("bot_edge_requests_detected_count"),
+        "bot_verified" => measured("bot_edge_requests_verified_count"),
+        "bot_ai_crawlers" => measured("bot_edge_requests_ai_crawler_count"),
+        "compute_exec_time_ms" => measured("compute_execution_time_ms"),
+        "compute_req_time_ms" => measured("compute_request_time_ms"),
+        "compute_resource_exceeded" => measured("compute_resource_limit_exceeded"),
+        "vcl_recv_count" => measured("recv_sub_count"),
+        "vcl_recv_time_ms" => measured("recv_sub_time"),
+        "vcl_fetch_count" => measured("fetch_sub_count"),
+        "vcl_fetch_time_ms" => measured("fetch_sub_time"),
+        "vcl_deliver_count" => measured("deliver_sub_count"),
+        "vcl_deliver_time_ms" => measured("deliver_sub_time"),
+        "vcl_error_count" => measured("error_sub_count"),
+        "vcl_error_time_ms" => measured("error_sub_time"),
+        "miss_histogram" => {
+            !aggregates.is_empty()
+                && aggregates
+                    .iter()
+                    .all(|agg| agg.get("miss_histogram").is_some_and(Value::is_object))
+        }
+        source => measured(source),
+    });
+
     json!({
         "event": "metrics_tick",
         "event_schema_version": 2,
@@ -569,18 +650,14 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
 }
 
 pub fn gap_tick_payload(now: u64) -> Value {
-    let mut payload = transform_rt_response(
+    transform_rt_response(
         &json!({
             "Data": [],
             "Timestamp": 0,
             "AggregateDelay": 0,
         }),
         now,
-    );
-    if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
-        data.insert("requests_per_second".into(), json!(0.0));
-    }
-    payload
+    )
 }
 
 pub fn error_tick_payload(last_good: Option<&Value>, now: u64) -> Value {
@@ -589,12 +666,10 @@ pub fn error_tick_payload(last_good: Option<&Value>, now: u64) -> Value {
         .cloned()
         .unwrap_or_else(|| {
             json!({
-                "requests_per_second": 0,
-                "error_rate": 0.0,
-                "cache_hit_ratio": 0.0,
-                "bandwidth_mbps": 0.0,
-                "status_breakdown": {},
-                "estimated_cost_usd": 0.0,
+                "requests_per_second": null,
+                "error_rate": null,
+                "cache_hit_ratio": null,
+                "bandwidth_mbps": null,
             })
         });
     json!({
@@ -928,6 +1003,31 @@ mod tests {
     }
 
     #[test]
+    fn undefined_ratios_are_not_zero_or_perfect_hits() {
+        let tick = transform_rt_response(
+            &json!({"Data": [{
+                "aggregated": {"requests": 2, "hits": 2, "shield_hit_requests": 0, "shield_miss_requests": 0},
+                "datacenter": {"SJC": {"requests": 2, "hits": 0, "miss": 0}}
+            }]}),
+            0,
+        );
+        assert!(tick["data"]["cache_hit_ratio"].is_null());
+        assert!(tick["data"]["shield_hit_ratio"].is_null());
+        assert!(tick["data"]["top_pops"][0]["hit_ratio"].is_null());
+        assert!(tick["data"]["error_rate"].is_null());
+        assert!(tick["data"]["degraded_pops"].is_null());
+        assert!(tick["data"]["status_breakdown"].is_null());
+        assert!(tick["data"]["waf_blocked"].is_null());
+        let misses = transform_rt_response(
+            &json!({"Data": [{"aggregated": {"requests": 1, "hits": 0, "miss": 1}}]}),
+            0,
+        );
+        assert_eq!(misses["data"]["cache_hit_ratio"], 0.0);
+        assert!(gap_tick_payload(0)["data"]["cache_hit_ratio"].is_null());
+        assert!(error_tick_payload(None, 0)["data"]["cache_hit_ratio"].is_null());
+    }
+
+    #[test]
     fn transform_rt_response_aggregates_metrics_and_pops() {
         let rt_json = json!({
             "Timestamp": 1_700_000_120,
@@ -1061,7 +1161,7 @@ mod tests {
         let gap_tick = tick_response(&rt, &service, 1_700_000_105, 1_700_000_106);
         assert_eq!(gap_tick["cursor"], 1_700_000_105);
         assert_eq!(gap_tick["tick"]["status"], "ok");
-        assert_eq!(gap_tick["tick"]["data"]["requests_per_second"], 0.0);
+        assert!(gap_tick["tick"]["data"]["requests_per_second"].is_null());
         assert_eq!(rt.calls.borrow()[1].0, "/v1/channel/svc-1/ts/1700000105");
 
         let err_tick = tick_response(&rt, &service, 1_700_000_106, 1_700_000_107);

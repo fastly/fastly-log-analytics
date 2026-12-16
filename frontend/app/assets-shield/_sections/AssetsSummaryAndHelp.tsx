@@ -40,6 +40,8 @@ export function cacheStateColor(state: string | null | undefined): string {
 export const COMPRESSION_COLORS: Record<string, string> = {
   br: 'bg-indigo-500',
   gzip: 'bg-blue-500',
+  zstd: 'bg-teal-600',
+  deflate: 'bg-violet-600',
   uncompressed: 'bg-slate-300 dark:bg-slate-700',
 }
 
@@ -177,7 +179,7 @@ export function AssetsOverviewGrid({
                   <button
                     onClick={() => onSelectHelp({
                       title: `${row.asset_type} Overview Details`,
-                      calculated: `Requests are categorized as "${row.asset_type}" based on extension pattern matching against the lowercase request URL. Images: (.png, .jpg, .jpeg, .gif, .svg, .webp, .ico). Documents: (.pdf, .doc, .docx, .xls, .xlsx, .ppt, .pptx, .txt, .csv, .zip, .tar, .gz, .tgz, .rar, .7z). JavaScript/CSS: (.js, .mjs, .css). Fonts: (.woff, .woff2, .ttf, .otf, .eot). Video: (.m3u8, .ts, .mp4, .m4s, .webm). Fallback: API/Dynamic. Values represent aggregate metrics for this group.`,
+                      calculated: `Requests are categorized as "${row.asset_type}" by the lowercase URL path extension, ignoring the query and fragment. Images: (.png, .jpg, .jpeg, .gif, .svg, .webp, .ico). Documents: (.pdf, .doc, .docx, .xls, .xlsx, .ppt, .pptx, .txt, .csv, .zip, .tar, .gz, .tgz, .rar, .7z). JavaScript/CSS: (.js, .mjs, .css). Fonts: (.woff, .woff2, .ttf, .otf, .eot). Video: (.m3u8, .ts, .mp4, .m4s, .webm). Fallback: API/Dynamic. Values represent aggregate metrics for this group.`,
                       means: 'Shows high-level volume, cache absorption, and network payload optimization for this asset group. Highly valuable for checking general content-type health.',
                       action: "Aim for a Cache Hit Ratio > 90% for Images, JS/CSS, and Fonts. If the compression rate is low, double-check that Fastly's dynamic compression features (Gzip and Brotli) are enabled, and verify that origin server headers correctly classify the Content-Type.",
                     })}
@@ -225,6 +227,7 @@ export function AssetsEfficiencySection({
   breakdown,
   cachePerf,
   compPerf,
+  encodingUnavailable = false,
   isLoading,
   activeServiceId,
   getTimeQueryString,
@@ -234,6 +237,7 @@ export function AssetsEfficiencySection({
   breakdown: AssetTypeBreakdownRow[]
   cachePerf: CachePerformanceRow[]
   compPerf: CompressionPerformanceRow[]
+  encodingUnavailable?: boolean
   isLoading: boolean
   activeServiceId: string | null
   getTimeQueryString: () => string
@@ -345,7 +349,7 @@ export function AssetsEfficiencySection({
           <button
             onClick={() => onSelectHelp({
               title: 'Payload Compression Breakdown',
-              calculated: 'Calculated by reading the returned Content-Encoding headers from the delivery log (br = Brotli, gzip = Gzip, uncompressed = none) for all requests in each category.',
+              calculated: 'The chart groups requests by the response Content-Encoding header. The compression rate counts gzip, Brotli (br), deflate and zstd on compressible paths.',
               means: 'Indicates how successfully payload sizes are minimized. Brotli is the gold standard for text assets, followed closely by Gzip. Uncompressed assets waste heavy network bandwidth.',
               action: 'Ensure your Fastly service features Brotli and Gzip compression rules enabled for text types. If dynamic content has uncompressed segments, verify that origin responses carry a valid Content-Type so the edge can compress it.',
             })}
@@ -360,6 +364,10 @@ export function AssetsEfficiencySection({
             <Loader2 className="h-6 w-6 animate-spin text-primary" />
             <span className="text-sm font-medium">Evaluating payload compression efficiency...</span>
           </div>
+        ) : encodingUnavailable ? (
+          <p className="py-16 text-center text-muted-foreground text-sm">
+            Compression unavailable. The selected range is missing resp_header_content_encoding.
+          </p>
         ) : (!compPerf || compPerf.length === 0) ? (
           <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground text-sm">
             No compression performance metrics recorded in this window.

@@ -38,12 +38,12 @@ class CmcdRequest(RangeKeyedRequest):
 
 
 class CmcdOverview(WireSafeModel):
-    active_sessions: int
+    active_sessions: int | None
     rebuffer_rate: float | None = None
     avg_bitrate: float | None = None
     avg_buffer_length: float | None = None
     median_throughput: float | None = None
-    peak_viewers: int
+    peak_viewers: int | None
     avg_session_duration: int | None = None
 
 
@@ -92,7 +92,7 @@ class _CmcdBitrateBufferMixin(WireSafeModel):
 
 class CmcdTopContentRow(_CmcdBitrateBufferMixin):
     content_id: str | None = None
-    session_count: int
+    session_count: int | None
 
 
 class CmcdRebufferByCountryRow(WireSafeModel):
@@ -115,7 +115,7 @@ class CmcdObjectTypeRow(WireSafeModel):
 
 class CmcdStreamingFormatRow(WireSafeModel):
     streaming_format: str | None = None
-    session_count: int
+    session_count: int | None
 
 
 class CmcdSessionDurationRow(WireSafeModel):
@@ -126,14 +126,14 @@ class CmcdSessionDurationRow(WireSafeModel):
 class CmcdBitrateLadderRow(WireSafeModel):
     tier: str
     request_count: int
-    session_count: int
+    session_count: int | None
     avg_bitrate: float | None = None
     rebuffer_rate: float | None = None
 
 
 class CmcdStreamTypeRow(WireSafeModel):
     stream_type: str
-    session_count: int
+    session_count: int | None
     request_count: int
 
 

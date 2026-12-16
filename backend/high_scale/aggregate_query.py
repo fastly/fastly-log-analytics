@@ -645,9 +645,8 @@ def query_clickhouse_aggregates_batch(
                             d = str(r.get("dimension") or "")
                             if d and d not in heavy_tot_by_dim and r.get("total_count") is not None:
                                 heavy_tot_by_dim[d] = int(r["total_count"])
-                        max_tot = max((int(r.get("total_count") or 0) for r in totals_rows), default=0)
-                        for d in heavy_dims:
-                            totals_rows.append({"dimension": d, "total_count": heavy_tot_by_dim.get(d, max_tot)})
+                        for d, total in heavy_tot_by_dim.items():
+                            totals_rows.append({"dimension": d, "total_count": total})
                     else:
                         h_fast_sql, h_fast_params = _build_hourly_fast_query(tuple(unique_dims))
                         fast_res = list(client.execute(h_fast_sql, h_fast_params))

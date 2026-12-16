@@ -1083,13 +1083,15 @@ def sync_catalog_and_templates(
                 old_fmt = case.get("format", "")
                 old_loaded = case.get("loaded_format", "")
                 old_routed = case.get("routed_format")
-                new_loaded = load_log_format(cfg)
+                # The direct endpoint preserves omission; FeatureState materializes an empty list.
+                new_loaded = load_log_format(raw_cfg)
                 routed_cfg = {k: raw_cfg[k] for k in ("groups", "custom_fields", "field_overrides") if k in raw_cfg}
-                new_routed = load_log_format(routed_cfg) if old_routed else None
+                routed_cfg.setdefault("groups", [])
+                new_routed = load_log_format(routed_cfg)
                 case["format"] = new_fmt
                 case["loaded_format"] = new_loaded
                 case["hash"] = namespace["format_hash"](cfg)
-                if new_routed is not None:
+                if old_routed is not None or new_routed != new_loaded:
                     case["routed_format"] = new_routed
                 for ep in case.get("endpoints", []):
                     if ep.get("format_string") == old_fmt:

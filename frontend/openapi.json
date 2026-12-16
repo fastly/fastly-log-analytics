@@ -44786,7 +44786,14 @@
             "title": "Request Count"
           },
           "session_count": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Session Count"
           },
           "avg_bitrate": {
@@ -44932,7 +44939,14 @@
       "CmcdOverview": {
         "properties": {
           "active_sessions": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Active Sessions"
           },
           "rebuffer_rate": {
@@ -44980,7 +44994,14 @@
             "title": "Median Throughput"
           },
           "peak_viewers": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Peak Viewers"
           },
           "avg_session_duration": {
@@ -45342,7 +45363,14 @@
             "title": "Stream Type"
           },
           "session_count": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Session Count"
           },
           "request_count": {
@@ -45373,7 +45401,14 @@
             "title": "Streaming Format"
           },
           "session_count": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Session Count"
           }
         },
@@ -45445,7 +45480,14 @@
             "title": "Content Id"
           },
           "session_count": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Session Count"
           },
           "rebuffer_rate": {

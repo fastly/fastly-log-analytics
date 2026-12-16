@@ -20,6 +20,32 @@ from backend.utils.http import make_client
 
 logger = logging.getLogger(__name__)
 
+_RT_SOURCES = {
+    "total_requests": "requests",
+    "total_hits": "hits",
+    "total_miss": "miss",
+    "total_pass": "pass",
+    "origin_requests_per_second": "miss",
+    "shield_requests": "shield",
+    "pass_requests": "pass",
+    "synth_requests": "synth",
+    "hit_latency_ms": "hit_time",
+    "miss_latency_ms": "miss_time",
+    "pass_latency_ms": "pass_time",
+    "ddos_detect": "ddos_protection_requests_detect_count",
+    "ddos_mitigate": "ddos_protection_requests_mitigate_count",
+    "request_collapse_usable": "request_collapse_usable_count",
+    "request_collapse_unusable": "request_collapse_unusable_count",
+    "bot_detected": "bot_edge_requests_detected_count",
+    "bot_verified": "bot_edge_requests_verified_count",
+    "bot_ai_crawlers": "bot_edge_requests_ai_crawler_count",
+    "compute_exec_time_ms": "compute_execution_time_ms",
+    "compute_req_time_ms": "compute_request_time_ms",
+    "compute_resource_exceeded": "compute_resource_limit_exceeded",
+    **{f"vcl_{sub}_count": f"{sub}_sub_count" for sub in ("recv", "fetch", "deliver", "error")},
+    **{f"vcl_{sub}_time_ms": f"{sub}_sub_time" for sub in ("recv", "fetch", "deliver", "error")},
+}
+
 
 def transform_single_second(data_point: dict, timestamp: str) -> dict:
     """Transform one entry from the RT API ``Data[]`` array into a ``metrics_tick`` payload.
@@ -30,6 +56,11 @@ def transform_single_second(data_point: dict, timestamp: str) -> dict:
     tick = transform_rt_response({"Data": [data_point], "Timestamp": 0, "AggregateDelay": 0})
     tick["timestamp"] = timestamp
     return tick
+
+
+def _hit_ratio(hits: int, misses: int, complete: bool) -> float | None:
+    value = ratio("hit_ratio", {"hit": hits, "miss": misses}) if complete else None
+    return round(value, 4) if value is not None else None
 
 
 def transform_rt_response(rt_json: dict) -> dict:
@@ -56,6 +87,9 @@ def transform_rt_response(rt_json: dict) -> dict:
     total_bereq_bytes = 0
     status_breakdown: dict[str, int] = {}
     pop_counters: dict[str, dict[str, int]] = {}
+    incomplete_cache: set[str] = set()
+    missing_errors: set[str] = set()
+    aggregates: list[dict] = []
 
     total_origin_offload = 0.0
 
@@ -130,13 +164,17 @@ def transform_rt_response(rt_json: dict) -> dict:
             for pop_name, pop_stats in dc_data.items():
                 if not isinstance(pop_stats, dict):
                     continue
-                pop_reqs = int(pop_stats.get("requests", 0))
+                pop_reqs = int(pop_stats.get("requests") or 0)
                 if pop_reqs > 0:
+                    if pop_stats.get("hits") is None or pop_stats.get("miss") is None:
+                        incomplete_cache.add(pop_name)
+                    if pop_stats.get("status_5xx") is None:
+                        missing_errors.add(pop_name)
                     existing = pop_counters.get(pop_name, {"requests": 0, "errors": 0, "hits": 0, "miss": 0})
                     existing["requests"] = existing["requests"] + pop_reqs
-                    existing["errors"] = existing["errors"] + int(pop_stats.get("status_5xx", 0))
-                    existing["hits"] = existing["hits"] + int(pop_stats.get("hits", 0))
-                    existing["miss"] = existing["miss"] + int(pop_stats.get("miss", 0))
+                    existing["errors"] += int(pop_stats.get("status_5xx") or 0)
+                    existing["hits"] += int(pop_stats.get("hits") or 0)
+                    existing["miss"] += int(pop_stats.get("miss") or 0)
                     pop_counters[pop_name] = existing
 
         agg = point.get("aggregated") or dc_data
@@ -148,6 +186,8 @@ def transform_rt_response(rt_json: dict) -> dict:
                 if isinstance(first, dict):
                     agg = first
 
+        agg = {k: v for k, v in agg.items() if v is not None}
+        aggregates.append(agg)
         requests = int(agg.get("requests", 0))
         total_requests += requests
         total_errors += int(agg.get("status_5xx", 0)) + int(agg.get("status_4xx", 0))
@@ -242,9 +282,18 @@ def transform_rt_response(rt_json: dict) -> dict:
             if count:
                 status_breakdown[code_key] = status_breakdown.get(code_key, 0) + count
 
-    cache_hit_ratio = ratio("hit_ratio", {"hit": total_hits, "miss": total_miss}) or 0.0
-    error_rate = (total_errors / total_requests) if total_requests > 0 else 0.0
-    shield_hit_ratio = ratio("hit_ratio", {"hit": total_shield_hit_requests, "miss": total_shield_miss_requests}) or 0.0
+    def measured(*keys: str) -> bool:
+        return bool(aggregates) and all(key in agg for agg in aggregates for key in keys)
+
+    cache_hit_ratio = _hit_ratio(total_hits, total_miss, measured("hits", "miss"))
+    error_rate = (
+        round(total_errors / total_requests, 4)
+        if total_requests > 0 and measured("requests", "status_4xx", "status_5xx")
+        else None
+    )
+    shield_hit_ratio = _hit_ratio(
+        total_shield_hit_requests, total_shield_miss_requests, measured("shield_hit_requests", "shield_miss_requests")
+    )
 
     degraded_pops = [
         name
@@ -286,8 +335,8 @@ def transform_rt_response(rt_json: dict) -> dict:
                 "errors": c["errors"],
                 "hits": c.get("hits", 0),
                 "miss": c.get("miss", 0),
-                "hit_ratio": round(ratio("hit_ratio", {"hit": c.get("hits", 0), "miss": c.get("miss", 0)}) or 0.0, 4),
-                "error_rate": round(c["errors"] / c["requests"], 4) if c["requests"] > 0 else 0.0,
+                "hit_ratio": _hit_ratio(c["hits"], c["miss"], name not in incomplete_cache),
+                "error_rate": round(c["errors"] / c["requests"], 4) if name not in missing_errors else None,
             }
             for name, c in pop_counters.items()
         ],
@@ -297,16 +346,18 @@ def transform_rt_response(rt_json: dict) -> dict:
 
     all_pops = {name: {"r": c["requests"], "e": c["errors"]} for name, c in pop_counters.items() if c["requests"] > 0}
 
-    return {
+    payload: dict[str, Any] = {
         "event": "metrics_tick",
         "event_schema_version": 2,
         "timestamp": datetime.now(UTC).isoformat(),
         "status": "ok",
         "data": {
-            "requests_per_second": round(total_requests / n, 2),
-            "error_rate": round(error_rate, 4),
-            "cache_hit_ratio": round(cache_hit_ratio, 4),
-            "bandwidth_mbps": round((total_bandwidth / n) * 8 / 1_000_000, 3),
+            "requests_per_second": round(total_requests / n, 2) if measured("requests") else None,
+            "error_rate": error_rate,
+            "cache_hit_ratio": cache_hit_ratio,
+            "bandwidth_mbps": round((total_bandwidth / n) * 8 / 1_000_000, 3)
+            if measured("resp_body_bytes", "resp_header_bytes")
+            else None,
             "total_requests": total_requests,
             "total_hits": total_hits,
             "total_miss": total_miss,
@@ -317,7 +368,7 @@ def transform_rt_response(rt_json: dict) -> dict:
             "origin_requests_per_second": round(total_miss / n, 2),
             "origin_bandwidth_mbps": round((total_bereq_bytes / n) * 8 / 1_000_000, 3),
             "shield_requests": total_shield,
-            "shield_hit_ratio": round(shield_hit_ratio, 4),
+            "shield_hit_ratio": shield_hit_ratio,
             "pass_requests": total_pass,
             "synth_requests": total_synth,
             "waf_blocked": total_waf_blocked,
@@ -387,15 +438,43 @@ def transform_rt_response(rt_json: dict) -> dict:
         "aggregate_delay": rt_json.get("AggregateDelay", 0),
     }
 
+    # A zero accumulator is not evidence that Fastly reported the counter.
+    available = {
+        "requests_per_second": True,
+        "error_rate": True,
+        "cache_hit_ratio": True,
+        "shield_hit_ratio": True,
+        "bandwidth_mbps": True,
+        "total_errors": measured("status_4xx", "status_5xx"),
+        "status_breakdown": measured("status_4xx", "status_5xx"),
+        "status_detail": any(measured(f"status_{code}") for code in _status_codes),
+        "object_size_distribution": any(measured(f"object_size_{key}") for key in _obj_size_keys),
+        "estimated_cost_usd": measured("requests", "resp_body_bytes", "resp_header_bytes"),
+        "origin_bandwidth_mbps": measured("bereq_body_bytes", "bereq_header_bytes"),
+        "pop_count": bool(data_points),
+        "degraded_pops": bool(data_points) and not missing_errors and bool(pop_counters or not total_requests),
+        "top_pops": bool(data_points),
+        "all_pops": bool(data_points),
+        "h2_pct": total_requests > 0 and measured("requests", "http2"),
+        "h3_pct": total_requests > 0 and measured("requests", "http3"),
+        "ipv6_pct": total_requests > 0 and measured("requests", "ipv6"),
+        "tls12_pct": total_requests > 0 and measured("requests", "tls_v12"),
+        "tls13_pct": total_requests > 0 and measured("requests", "tls_v13"),
+    }
+    data = payload["data"]
+    for key in tuple(data):
+        if not (available[key] if key in available else measured(_RT_SOURCES.get(key, key))):
+            del data[key]
+    return payload
+
 
 def gap_tick_payload(ts: int = 0) -> dict:
-    """Zero-value tick emitted when the rt.fastly.com long-poll hasn't
+    """Empty tick emitted when the rt.fastly.com long-poll hasn't
     responded within 1 second.  Keeps the SSE cadence at 1 tick/s so the
     frontend chart scrolls smoothly even during low-traffic lulls."""
     payload = transform_rt_response({"Data": [], "Timestamp": ts, "AggregateDelay": 0})
     if ts > 0:
         payload["timestamp"] = datetime.fromtimestamp(ts, tz=UTC).isoformat()
-    payload["data"]["requests_per_second"] = 0
     return payload
 
 
@@ -406,12 +485,10 @@ def error_tick_payload(last_good: dict | None = None) -> dict:
     values rather than showing blanks.
     """
     fallback_data = {
-        "requests_per_second": 0,
-        "error_rate": 0.0,
-        "cache_hit_ratio": 0.0,
-        "bandwidth_mbps": 0.0,
-        "status_breakdown": {},
-        "estimated_cost_usd": 0.0,
+        "requests_per_second": None,
+        "error_rate": None,
+        "cache_hit_ratio": None,
+        "bandwidth_mbps": None,
     }
     if last_good and "data" in last_good:
         fallback_data = last_good["data"]

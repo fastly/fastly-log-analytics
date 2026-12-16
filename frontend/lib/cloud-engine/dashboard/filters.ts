@@ -1,4 +1,4 @@
-import { CARD_FIELDS } from "./summaries";
+import { CARD_FIELDS, type CustomField } from "./summaries";
 import {
   GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
   GENERATED_VIRTUAL_CSV_COLUMNS,
@@ -27,6 +27,7 @@ export type DashboardFilter = {
   field: string;
   value: string;
   mode: FilterMode;
+  customType?: CustomField["type"];
 };
 
 /** URL form: `+field:value` includes, `-field:value` excludes. */
@@ -92,6 +93,25 @@ export function numericFilterValue(pattern: string): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/** Compare integer cells without rounding either side through a JavaScript number. */
+export function integerFilterTarget(pattern: string, mode: FilterMode): bigint | null {
+  const parsed = numericFilterValue(pattern);
+  if (parsed === null) return null;
+  if (Math.abs(parsed) >= 1e19) return BigInt(Math.sign(parsed) * 1e19);
+  const negative = pattern.startsWith("-");
+  const [mantissa, exponent = "0"] = pattern.replace(/^[+-]/, "").split(/[eE]/);
+  const [whole, fraction = ""] = mantissa.split(".");
+  const digits = whole + fraction;
+  if (!/[1-9]/.test(digits)) return BigInt(0);
+  const point = Math.max(0, whole.length + Number(exponent));
+  const integral = BigInt(digits.slice(0, point).padEnd(point, "0") || "0");
+  const truncated = negative ? -integral : integral;
+  if (!/[1-9]/.test(digits.slice(point))) return truncated;
+  if (mode === ">" || mode === "<=") return negative ? truncated - BigInt(1) : truncated;
+  if (mode === "<" || mode === ">=") return negative ? truncated : truncated + BigInt(1);
+  return null;
+}
+
 /**
  * Exact patterns compare numeric cells numerically; wildcard patterns and
  * non-numeric cells compare against `filterText`.
@@ -99,10 +119,10 @@ export function numericFilterValue(pattern: string): number | null {
 export function createValueMatcher(pattern: string): Matcher {
   if (!pattern.includes("*")) {
     const numeric = numericFilterValue(pattern);
+    const integer = numeric === null ? null : integerFilterTarget(pattern, "include");
     return (value) => {
-      if (typeof value === "number" || typeof value === "bigint") {
-        return numeric !== null && Number(value) === numeric;
-      }
+      if (typeof value === "bigint") return value === integer;
+      if (typeof value === "number") return value === numeric;
       return filterText(value) === pattern;
     };
   }
@@ -159,6 +179,7 @@ export function createFieldFilterMatcher(
   field: string,
   pattern: string,
   mode: FilterMode = "include",
+  customType?: CustomField["type"],
 ): Matcher {
   if (mode === "~" || mode === "!~") {
     try {
@@ -171,10 +192,24 @@ export function createFieldFilterMatcher(
       return () => false;
     }
   }
-  if (mode === ">" || mode === "<" || mode === ">=" || mode === "<=") {
+  if (customType === "boolean" && (mode === "include" || mode === "exclude")) {
+    const normalized = pattern.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true") return (value) => value === true;
+    if (normalized === "0" || normalized === "false") return (value) => value === false;
+  }
+  const comparison = mode === ">" || mode === "<" || mode === ">=" || mode === "<=";
+  if (comparison || (customType === "bigint" && !pattern.includes("*"))) {
     const numTarget = numericFilterValue(pattern);
+    const integer = integerFilterTarget(pattern, mode);
     return (value) => {
-      if (typeof value === "number" || typeof value === "bigint") {
+      if (typeof value === "bigint" || customType === "bigint") {
+        if (integer === null || value == null) return false;
+        if (typeof value !== "bigint" && !/^-?\d+$/.test(String(value))) return false;
+        const n = typeof value === "bigint" ? value : BigInt(String(value));
+        return mode === ">" ? n > integer : mode === "<" ? n < integer
+          : mode === ">=" ? n >= integer : mode === "<=" ? n <= integer : n === integer;
+      }
+      if (typeof value === "number") {
         if (numTarget === null) return false;
         const n = Number(value);
         if (Number.isNaN(n)) return false;
@@ -227,10 +262,10 @@ export function compileFilters(
   if (filters.length === 0) return null;
   const includes = new Map<string, Matcher[]>();
   const excludes = new Map<string, Matcher[]>();
-  for (const { field, value, mode } of filters) {
+  for (const { field, value, mode, customType } of filters) {
     const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldFilterMatcher(field, value, mode));
+    list.push(createFieldFilterMatcher(field, value, mode, customType));
     target.set(field, list);
   }
   const fields = [

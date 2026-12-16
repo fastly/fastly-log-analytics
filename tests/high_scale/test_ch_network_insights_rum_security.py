@@ -10,7 +10,7 @@ import pytest
 from backend.high_scale import network as hs_network
 from backend.high_scale import rum as hs_rum
 from backend.high_scale import security as hs_security
-from backend.high_scale.capture import ALL_CAPTURED
+from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.batches import (
@@ -489,14 +489,13 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
                 {
                     "earliest": datetime.now(UTC) - timedelta(days=10),
                     "captured": ALL_CAPTURED,
+                    "insight_mask": insight_capture_mask(ALL_FIELDS),
                     "window_total": 1000,
                     "hours": [],
                     "window_invalid_status": 0,
                     "baseline_invalid_status": 0,
                 }
             ]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
         return []
 
     eval_client = _FakeRealCHClient(_eval_handler)

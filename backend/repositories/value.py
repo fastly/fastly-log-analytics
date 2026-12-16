@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,7 @@ from typing import Any
 from backend.core.cache_state import ratio_value
 from backend.repositories.utils.response_shaping import SectionTimer
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.date_utils import iso_z, safe_iso
+from backend.utils.date_utils import ceil_utc_hour, iso_z, parse_iso_utc, safe_iso
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,6 @@ def _fetch_io_stats(
     """Fetch Image Optimizer metrics from Fastly Platform Metrics."""
     from backend.config import get_fastly_api_key, get_fastly_logging_service_id
     from backend.core.fastly.client import fastly_platform_metrics
-    from backend.utils.date_utils import parse_iso_utc
 
     cdn_svc = get_fastly_logging_service_id(service_id)
     api_key = get_fastly_api_key(service_id)
@@ -155,6 +155,46 @@ def fastly_reported_from_stats(
     }
 
 
+def logging_policy_start(
+    service_id: str, cfg: dict[str, Any], start: datetime, end: datetime, by: str = "hour"
+) -> datetime:
+    """Bound comparisons to buckets after the last recorded change, even if it postdates the range."""
+    from backend.core import metadata
+
+    changed = parse_iso_utc(cfg.get("created_at"))
+    limit = 200
+    events = metadata.list_audit(service_id, since=start.strftime("%Y-%m-%d %H:%M:%S"), limit=limit)
+    for event in events:
+        if event["event_type"] == "logging_settings_update":
+            details = event["details"] or {}
+            if isinstance(details, str):
+                try:
+                    details = json.loads(details)
+                except json.JSONDecodeError:
+                    return end
+            if not isinstance(details, dict) or details.get("terraform_managed"):
+                # Terraform saves desired settings, not the time they took effect.
+                return end
+            if "sample_rate" not in details and "edge_only" not in details:
+                continue
+        elif event["event_type"] != "provision":
+            continue
+        at = parse_iso_utc(event["timestamp"])
+        if at is None:
+            return end
+        changed = max(changed, at) if changed else at
+        break
+    else:
+        if len(events) == limit:
+            return end
+    if changed is None:
+        return start
+    boundary = ceil_utc_hour(changed)
+    if by == "day" and boundary.hour:
+        boundary = boundary.replace(hour=0) + timedelta(days=1)
+    return min(end, max(start, boundary))
+
+
 def fetch_fastly_reported(
     service_id: str,
     start_time: str | None,
@@ -166,13 +206,13 @@ def fetch_fastly_reported(
     """Fastly Platform Metrics totals for the whole closed UTC hours of the range, or None when unavailable."""
     from backend import config
     from backend.core.fastly import client
-    from backend.utils.date_utils import parse_iso_utc
 
     start_dt, end_dt = parse_iso_utc(start_time), parse_iso_utc(end_time)
     if start_dt is None or end_dt is None:
         return None
     now = now or datetime.now(UTC)
-    from_s = -(-int(start_dt.timestamp()) // 3600) * 3600
+    start_dt = ceil_utc_hour(start_dt)
+    from_s = int(start_dt.timestamp())
     to_s = min(int(end_dt.timestamp()), int(now.timestamp()))
     if coverage_end is not None:
         to_s = min(to_s, int(coverage_end.timestamp()))
@@ -185,6 +225,10 @@ def fetch_fastly_reported(
     if not api_key or not cdn_svc:
         return None
     cfg = config.load_config(service_id) or {}
+    policy_start = logging_policy_start(service_id, cfg, start_dt, datetime.fromtimestamp(to_s, UTC))
+    from_s = int(policy_start.timestamp())
+    if from_s >= to_s:
+        return None
     prov = cfg.get("provisioning") or {}
     sample_raw = prov.get("sample_rate") if "sample_rate" in prov else cfg.get("sample_rate")
     edge_only = bool(prov.get("edge_only") if "edge_only" in prov else cfg.get("edge_only", False))

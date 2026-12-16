@@ -520,6 +520,33 @@ const SERVICE_STATS_FIELDS: [[&str; 4]; 2] = [
     ],
 ];
 
+/// Pending edits and unrelated saves are not changes to the logging policy at the edge.
+fn accounting_policy(service: &Service, record: &super::Record) -> (u64, bool, u64) {
+    let deployed = service.deployed_snapshot.as_ref().unwrap_or(&Value::Null);
+    let rate = deployed["sample_rate"]
+        .as_u64()
+        .unwrap_or(u64::from(service.sample_rate))
+        .clamp(1, 100);
+    let edge_only = deployed["edge_only"].as_bool().unwrap_or(service.edge_only);
+    let mut since = service.created_at;
+    for entry in record.value["_service_history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let details = &entry["details"];
+        if entry["event"] == "provision"
+            || (entry["event"] == "logging_settings_update"
+                && (details.get("sample_rate").is_some() || details.get("edge_only").is_some()))
+        {
+            if let Some(at) = entry["at"].as_u64() {
+                since = since.max(at);
+            }
+        }
+    }
+    (rate, edge_only, since)
+}
+
 /// The logged service's Fastly-reported requests, bytes and hits per whole UTC hour inside
 /// `from`..`to` (epoch ms), with the sampling settings that relate them to the logged rows.
 fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
@@ -533,13 +560,15 @@ fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
     if from >= to || to - from > BILLING_MAX_SPAN_S {
         return fail(400, "invalid_range");
     }
-    let service = match load_installed_service(runtime) {
-        Ok((_, Some(service), _)) => service,
+    let (record, service) = match load_installed_service(runtime) {
+        Ok((Some(record), Some(service), _)) => (record, service),
         Ok(_) => return fail(409, "service_not_configured"),
         Err(error) => return fail(503, &error),
     };
-    let (from, to) = (from.div_ceil(3600) * 3600, to / 3600 * 3600);
-    let [requests, body, header, hits] = SERVICE_STATS_FIELDS[usize::from(service.edge_only)];
+    let (sample_rate, edge_only, since) = accounting_policy(&service, &record);
+    let to = to / 3600 * 3600;
+    let from = from.max(since).min(to).div_ceil(3600) * 3600;
+    let [requests, body, header, hits] = SERVICE_STATS_FIELDS[usize::from(edge_only)];
     let rows = if from < to {
         match runtime.service_stats(
             &service.service_id,
@@ -554,8 +583,8 @@ fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
                         "service_id": service.service_id,
                         "from": from,
                         "to": to,
-                        "sample_rate": service.sample_rate.clamp(1, 100),
-                        "edge_only": service.edge_only,
+                        "sample_rate": sample_rate,
+                        "edge_only": edge_only,
                         "hours": [],
                         "available": false,
                         "reason": error,
@@ -587,7 +616,7 @@ fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
     done(
         json!({
             "service_id": service.service_id, "from": from, "to": to,
-            "sample_rate": service.sample_rate.clamp(1, 100), "edge_only": service.edge_only,
+            "sample_rate": sample_rate, "edge_only": edge_only,
             "hours": hours,
         }),
         None,
@@ -600,16 +629,17 @@ const TRAFFIC_DAYS: u64 = 3;
 /// The logged service's daily Fastly-reported requests over the last complete UTC days, with the
 /// logging settings that turn them into raw files and per-day ingested Parquet row accounting.
 fn logged_traffic(runtime: &impl Runtime) -> Outcome {
-    let service = match load_installed_service(runtime) {
-        Ok((_, Some(service), _)) => service,
+    let (record, service) = match load_installed_service(runtime) {
+        Ok((Some(record), Some(service), _)) => (record, service),
         Ok(_) => return fail(409, "service_not_configured"),
         Err(error) => return fail(503, &error),
     };
+    let (sample_rate, edge_only, since) = accounting_policy(&service, &record);
     let today = runtime.now() / 86_400 * 86_400;
     let from = today - TRAFFIC_DAYS * 86_400;
     let logging = json!({
-        "log_period": service.log_period, "sample_rate": service.sample_rate,
-        "edge_only": service.edge_only, "delete_after": service.delete_after,
+        "log_period": service.log_period, "sample_rate": sample_rate,
+        "edge_only": edge_only, "delete_after": service.delete_after,
         "log_retention_days": service.log_retention_days,
         "fos_region": service.fos_region,
         "rum_enabled": service.rum.enabled, "rum_log_period": service.rum.log_period,
@@ -628,20 +658,21 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                 started: Instant::now(),
                 vcpu_start: 0,
             });
-            let sample = service.sample_rate.clamp(1, 100) as f64 / 100.0;
+            let sample = sample_rate as f64 / 100.0;
+            let field = if edge_only {
+                "edge_requests"
+            } else {
+                "requests"
+            };
             if let Some(days) = traffic["days"].as_array_mut() {
                 for day in days {
-                    let base = if service.edge_only {
-                        day["edge_requests"]
-                            .as_f64()
-                            .or_else(|| day["requests"].as_f64())
-                            .unwrap_or(0.0)
-                    } else {
-                        day["requests"].as_f64().unwrap_or(0.0)
+                    let Some(day_ts) = day["day"].as_u64() else {
+                        continue;
                     };
-                    let expected = (base * sample).round() as u64;
-                    day["expected_rows"] = json!(expected);
-                    if let (Some(store), Some(day_ts)) = (store.as_ref(), day["day"].as_u64()) {
+                    if let Some(base) = day[field].as_f64().filter(|_| day_ts >= since) {
+                        day["expected_rows"] = json!((base * sample).round() as u64);
+                    }
+                    if let Some(store) = store.as_ref() {
                         let min_dir = crate::ingest::minute_dir(day_ts as i64);
                         let day_dir = min_dir.split("/hour=").next().unwrap_or(&min_dir);
                         let prefix = format!("{}processed/request/{day_dir}/", scope(&service));

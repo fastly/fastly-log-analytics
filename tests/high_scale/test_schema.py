@@ -52,6 +52,7 @@ from backend.high_scale.archive import (
     validate_archive_transition,
     write_batch_archive_checkpoint,
 )
+from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
 from backend.high_scale.capture import captured_sources
 from backend.high_scale.cmcd import cmcd_aggregates, project_cmcd
 from backend.high_scale.dashboard import aggregates as dashboard_aggregates
@@ -1131,8 +1132,10 @@ class _Fixture:
             "country": country,
             "client_ip": ip,
             "url": url,
-            "capture_v1": captured_sources({"url": url, "client_ip": ip, **fields}, verify_retrans=True),
-            "custom_fields": {k: str(v) for k, v in fields.items()},
+            "capture_v1": captured_sources(
+                {"url": url, "client_ip": ip, "country": country, **fields}, verify_retrans=True
+            ),
+            "custom_fields": _extract_custom_fields({"custom_fields": fields}),
             "cmcd": cmcd,
         }
 
@@ -1596,6 +1599,17 @@ def traffic(fixture: _Fixture) -> _Fixture:
     )  # fmt: skip
     for index in range(5):
         add(fixture.request(NOW - timedelta(seconds=30 + index), "/all-fields", **full))
+    # Use the same log format throughout both periods, including empty values on nonmatching requests.
+    defaults = {**dict.fromkeys(full, ""), "resp_bytes": "2048"}
+    for row in rows:
+        wire = {
+            "url": row["url"],
+            "country": row["country"],
+            "client_ip": row["client_ip"],
+            "custom_fields": defaults | row["custom_fields"],
+        }
+        row["capture_v1"] = captured_sources(wire, verify_retrans=True)
+        row["custom_fields"] = _extract_custom_fields(wire)
     fixture.insert("request_facts", "request", rows)
     return fixture
 
@@ -1603,6 +1617,28 @@ def traffic(fixture: _Fixture) -> _Fixture:
 def _insight_cards(service: SimpleNamespace) -> dict[str, dict[str, Any]]:
     response = insights_endpoint(service, InsightsRequest(window_size_hrs=2, baseline_hours=10), None, None, False)  # type: ignore[arg-type]
     return {card["id"]: card for card in json.loads(response.model_dump_json(by_alias=True))["insights"]}
+
+
+@pytest.mark.no_postgres
+def test_complete_capture_evaluates_every_insight(traffic: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import ALL_FIELDS, EmbeddedInsightClient
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
+    monkeypatch.setattr("backend.utils.pop_utils.get_pop_lat_lon_map", lambda: {"SJC": (37.36, -121.93)})
+    with Session() as db:
+        db.query(
+            "SET session_timezone='UTC'; SET date_time_input_format='best_effort'; "
+            "SET max_threads=1; SET output_format_json_quote_64bit_integers=0"
+        )
+        db.query(traffic.seed)
+        cards = _insight_cards(SimpleNamespace(service_id=SERVICE, client=EmbeddedInsightClient(db)))
+    assert set(cards) == {definition.id for definition in registry.get_all()}
+    assert not {k: c["summary"] for k, c in cards.items() if c.get("not_evaluated") or c["severity"] == "error"}
+    _assert_planted_anomalies(cards)
 
 
 @_CH_SKIP
@@ -1620,6 +1656,10 @@ def test_every_ported_detection_executes_and_planted_anomalies_are_found(
     every_field = [str(f["id"]) for f in LOG_FIELD_CATALOG] + sorted(_RUM_FIELD_NAMES | _SCORING_FIELD_NAMES)
     monkeypatch.setattr(svcconfig, "active_log_field_ids", lambda _cfg: every_field)
     cards = _insight_cards(service)
+    _assert_planted_anomalies(cards)
+
+
+def _assert_planted_anomalies(cards: dict[str, dict[str, Any]]) -> None:
     assert {card_id: card["summary"] for card_id, card in cards.items() if card["severity"] == "error"} == {}
     fired = {card_id for card_id, card in cards.items() if card["items"]}
     assert {

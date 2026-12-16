@@ -5,7 +5,7 @@ import { ASSETS_SUMMARY_SPEC, assetsFromRollup, type AssetsRollupBody } from "./
 import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, rollupGroup } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
-import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
+import { editSummaryRows, withAssetRecipe, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import {
   defineSummarySpec, readSummaryColumns, readSummaryProjection, summaryProjectionLimits, type SummarySpec,
 } from "./dashboard/summary-projection";
@@ -44,12 +44,12 @@ const FIXTURES = {
 type FixtureName = keyof typeof FIXTURES;
 const EDITS: Partial<Record<FixtureName, (rows: Record<string, unknown>[]) => Record<string, unknown>[]>> = {
   dashboard: (rows) => [
-    ...rows,
+    ...withAssetRecipe(rows),
     { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
     { ...rows[0], bundle: "dim_totals", field: "!source_coverage:complete_v1", value: "ins_source", requests: BigInt(0), truncated: false },
   ],
   origin: (rows) => [
-    ...rows,
+    ...withAssetRecipe(rows),
     ...["ottfb", "ottlb", "cache", "elapsed", "obytes", "ost", "url", "edge", "pop", "oip", "ttl", "resp_header_content_encoding"]
       .map(field => ({ ...rows[0], bundle: "dim_totals", field, value: "ins_source", requests: BigInt(0), truncated: false })),
     { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
@@ -210,6 +210,7 @@ const PAGES: Record<string, Page> = {
     answers: [insights],
     elsewhere: [
       "group ins_source",
+      "group series5",
       "column ploss_count",
       "column ploss_sum",
       "column retrans_count",

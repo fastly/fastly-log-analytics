@@ -189,6 +189,7 @@ function removeGroupsWithDependents(
 }
 
 function stripOrphanedOverrides(
+  previousGroups: string[],
   nextGroups: Set<string>,
   catalog: LogFieldsCatalogLike,
   overrides: Record<string, boolean> | undefined,
@@ -200,6 +201,7 @@ function stripOrphanedOverrides(
     if (
       field.id in updated &&
       field.group != null &&
+      previousGroups.includes(field.group) &&
       !nextGroups.has(field.group)
     ) {
       delete updated[field.id];
@@ -222,7 +224,7 @@ export function toggleLogFieldGroup(
     applyGroupDependencies(nextGroups, catalog);
   } else {
     removeGroupsWithDependents(nextGroups, catalog, [groupId]);
-    nextOverrides = stripOrphanedOverrides(nextGroups, catalog, prev.field_overrides);
+    nextOverrides = stripOrphanedOverrides(prev.groups ?? [], nextGroups, catalog, prev.field_overrides);
   }
   return { ...prev, groups: Array.from(nextGroups), field_overrides: nextOverrides };
 }
@@ -329,7 +331,7 @@ export function toggleLogFieldPreset(
         }
       }
     }
-    nextOverrides = stripOrphanedOverrides(nextGroups, catalog, nextOverrides);
+    nextOverrides = stripOrphanedOverrides(prev.groups ?? [], nextGroups, catalog, nextOverrides);
   } else {
     presetGroups.forEach((g) => nextGroups.add(g));
     applyGroupDependencies(nextGroups, catalog);

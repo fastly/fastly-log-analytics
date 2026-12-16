@@ -14,7 +14,7 @@ from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.rollup import ROLLUP_DETECTIONS, ROLLUP_SHAPES, rollup_base_sql
 from backend.high_scale.insights.sql_queries import DETECTIONS
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
-from tests.high_scale._ch_test_helpers import ALL_FIELDS
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, complete_insight_history
 
 pytestmark = pytest.mark.no_postgres
 
@@ -86,17 +86,14 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
             hours = _hours(params["baseline_start"], params["window_end"])
             return [
                 {
+                    **complete_insight_history(),
                     "earliest": now - timedelta(days=10),
                     "window_total": 5000,
-                    "window_invalid_status": 0,
-                    "baseline_invalid_status": 0,
                     "hours": hours,
                     "hour_rows": [10] * len(hours),
                     "hour_checksums": [str(h * 7) for h in hours],
                 }
             ]
-        if "/* insight:fields */" in sql:
-            return [{"fields": ALL_FIELDS}]
         if "/* insight:rollup_coverage */" in sql:
             hours = _hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
             return [

@@ -79,6 +79,17 @@ const CATALOG = {
 } as unknown as LogFieldsCatalogLike;
 
 describe("apiLogFields opt-in and preset helpers", () => {
+  it("retains standalone RUM capture when removing an unrelated group or preset", () => {
+    const catalog = {
+      ...CATALOG,
+      fields: [...CATALOG!.fields!, { id: "rid", group: "L" }],
+    } as LogFieldsCatalogLike;
+    const cfg = { groups: ["H"], field_overrides: { rid: true, tls_ciphers_sha: true } };
+    expect(toggleLogFieldGroup(cfg, catalog, "H", false).field_overrides).toEqual({ rid: true });
+    expect(toggleLogFieldPreset(cfg, catalog, ["H"], undefined, { tls_ciphers_sha: true }).field_overrides)
+      .toEqual({ rid: true });
+  });
+
   it("excludes default_off fields and non-loggable groups unless opted in", () => {
     const cfg: LogFieldsConfig = { groups: ["H", "L"], custom_fields: [] };
     const fields = CATALOG!.fields!;

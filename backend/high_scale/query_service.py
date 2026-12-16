@@ -188,12 +188,8 @@ def _query_facts(
         params["filter_pop"] = str(pop).strip()
         filter_clauses.append(" AND custom_fields['pop'] = {filter_pop:String}")
     if domain_filter is not None and str(domain_filter).strip():
-        dom_val = str(domain_filter).strip()
-        params["filter_domain"] = dom_val
-        params["filter_domain_like"] = f"%{dom_val}%"
-        filter_clauses.append(
-            " AND (custom_fields['host'] = {filter_domain:String} OR url ILIKE {filter_domain_like:String})"
-        )
+        params["filter_domain"] = str(domain_filter).strip()
+        filter_clauses.append(" AND custom_fields['host'] = {filter_domain:String}")
     if batch_id is not None and str(batch_id).strip():
         params["filter_batch_id"] = str(batch_id).strip()
         filter_clauses.append(" AND toString(batch_id) = {filter_batch_id:String}")

@@ -1,16 +1,50 @@
 from __future__ import annotations
 
+import json
+import threading
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 from backend.core.catalog import LOG_FIELD_CATALOG
 from backend.core.clickhouse.client import ClickHouseClient, PendingBatchSnapshot
+from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.network import _network_json_cache, _network_memo, _network_model_cache
 
 ALL_FIELDS = [*(f["id"] for f in LOG_FIELD_CATALOG), "edge_sid"]
+
+
+def complete_insight_history() -> dict[str, Any]:
+    return {
+        "earliest": datetime.now(UTC) - timedelta(days=10),
+        "window_total": 1000,
+        "hours": [],
+        "captured": ALL_CAPTURED,
+        "insight_mask": insight_capture_mask(ALL_FIELDS),
+        "window_invalid_status": 0,
+        "baseline_invalid_status": 0,
+    }
+
+
+class EmbeddedInsightClient:
+    _enable_cf_rewrite_in_tests = True
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+        self.lock = threading.Lock()
+
+    def execute(
+        self, sql: str, params: dict[str, Any], *, settings: Mapping[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        from backend.core.clickhouse.params import _date_value
+
+        bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        if settings:
+            sql += " SETTINGS " + ", ".join(f"{k}='{v}'" for k, v in settings.items())
+        with self.lock:
+            return json.loads(str(self.db.query(sql, "JSON", params=bound)))["data"]
 
 
 class RecordingCHClient:

@@ -150,7 +150,7 @@ export function fastlyReportedFromStats(
   serviceId?: string,
 ): FastlyReported | null {
   if (!Array.isArray(stats?.hours) || (serviceId && serviceId !== stats.service_id)) return null;
-  const start = Math.ceil(fromMs / HOUR_MS) * HOUR_MS;
+  const start = Math.max(Math.ceil(fromMs / HOUR_MS) * HOUR_MS, stats.from * 1000);
   const limit = Math.floor(throughMs / HOUR_MS) * HOUR_MS;
   let requests = 0;
   let bandwidth = 0;

@@ -102,6 +102,7 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
 
 _SYSTEM_MATERIALIZED_CF_SPECS: Mapping[str, str] = {
     "_fla_encoding_captured_v1": "LowCardinality(String)",
+    "_fla_insight_capture_v1": "LowCardinality(String)",
     "bytes": "String",
     "cid": "LowCardinality(String)",
     "edge_score_reason": "LowCardinality(String)",
@@ -462,7 +463,7 @@ class ClickHouseClient:
                     "execute",
                     data={
                         "query": (
-                            "SELECT name FROM system.columns "
+                            "SELECT name, default_kind, default_expression FROM system.columns "
                             "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
                         ),
                     },
@@ -538,6 +539,20 @@ class ClickHouseClient:
                     and int(r.get("with_col") or 0) >= active_parts
                     and str(r.get("column") or "").startswith("_cf_")
                 }
+                # Old parts predate this marker. ClickHouse evaluates its map lookup lazily on
+                # those parts (missing = ''), while new parts can read just the stored mask.
+                if any(
+                    isinstance(r, Mapping)
+                    and r.get("name") == "_cf__fla_insight_capture_v1"
+                    and r.get("default_kind") == "MATERIALIZED"
+                    and r.get("default_expression")
+                    in (
+                        "custom_fields['_fla_insight_capture_v1']",
+                        "arrayElement(custom_fields, '_fla_insight_capture_v1')",
+                    )
+                    for r in col_rows
+                ):
+                    part_ready.add("_fla_insight_capture_v1")
                 candidate = present_cols & part_ready
             else:
                 candidate = present_cols

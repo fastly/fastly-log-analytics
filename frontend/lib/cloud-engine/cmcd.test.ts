@@ -27,8 +27,14 @@ import { Hll } from "./dashboard/hll";
 import {
   DuckDBAnalyticalEngine,
   fixtureSource,
+  fixtureSourceMarker,
   manifestEntry,
 } from "./dashboard/test-fixtures";
+
+function withSidTotals(columns: Parameters<typeof parquetWriteBuffer>[0]["columnData"], requests: number) {
+  const row: Record<string, string | bigint> = { kind: "dim_totals", key: "cmcd_sid", reqs: BigInt(requests) };
+  return columns.map((column) => ({ ...column, data: [...column.data, row[column.name] ?? null] }));
+}
 
 describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
   it("projects CMCD columns plus filter columns without filter_mode and names required CMCD columns", () => {
@@ -50,6 +56,102 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       expect(data.bitrate_ts).toEqual([]);
     } finally {
       await engine.reset();
+    }
+  });
+
+  it.each([
+    ["uncaptured", null, null],
+    ["truncated", fixtureSourceMarker(["!cmcd_sid"]), null],
+    ["invalid", "nothex:cmcd_sid", null],
+    ["captured but empty", fixtureSourceMarker(["cmcd_br", "cmcd_sid", "cmcd_bl"]), 0],
+  ] as const)("matches summary session availability for %s SIDs in raw and chunked reads", async (_, marker, expected) => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_br, _fla_source_fields_v1)
+        VALUES ('native', 1700000100000, '', 1200, ?)`, [marker]);
+      const results = [
+        await queryCmcdAggregates({ engine }),
+        await cmcdModule.queryCmcdAggregatesChunked({}, (read) => read(engine.readContext())),
+      ];
+      for (const data of results) {
+        const counts = { active_sessions: expected, peak_viewers: expected };
+        expect.soft(data.overview).toMatchObject({ ...counts, avg_bitrate: 1200 });
+        expect.soft(data.summary).toMatchObject(counts);
+        expect.soft(data.sessions_ts).toHaveLength(expected == null ? 0 : 1);
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("withholds partial session metrics but retains request metrics across mixed SID coverage", async () => {
+    const early = new DuckDBAnalyticalEngine();
+    const late = new DuckDBAnalyticalEngine();
+    try {
+      const insert = `INSERT INTO requests (scoped_key, ts_ms, geo_country, client_asn, cmcd_sid, cmcd_br, cmcd_bs, cmcd_bl, cmcd_cid, cmcd_st, cmcd_sf) VALUES `;
+      const first = "('early', 1700000100000, 'US', 15169, 's1', 1500, TRUE, 0, 'show', 'l', 'h')";
+      const second = "('late', 1700000110000, 'US', 15169, NULL, 2000, NULL, 5000, 'show', 'l', 'h')";
+      await early.executeSql(insert + first);
+      await late.executeSql(insert + second);
+      const residual = { sections: ["bitrate_ladder", "stream_type_dist"] };
+      const chunks = (params: cmcdModule.CmcdQueryParams) =>
+        cmcdModule.queryCmcdAggregatesChunked(params, async (read) => {
+          await read(early.readContext());
+          await read(late.readContext());
+        });
+      const chunked = await chunks({});
+      const extended = await chunks(residual);
+      await early.executeSql(insert + second);
+      const raw = await queryCmcdAggregates({ engine: early });
+      for (const data of [raw, chunked]) {
+        expect.soft(data.overview).toMatchObject({
+          active_sessions: null, peak_viewers: null, avg_session_duration: null, rebuffer_rate: null, avg_bitrate: 1750,
+        });
+        expect.soft(data.summary).toMatchObject({ active_sessions: null, avg_session_duration: null, total_requests: 2, rebuffer_rate: 50 });
+        expect.soft(data.buffer_health_ts[0]).toMatchObject({ starvation_rate: 50 });
+        expect.soft(data.sessions_ts).toEqual([]);
+        expect.soft(data.session_duration_dist).toEqual([]);
+        expect.soft(data.rebuffer_by_country).toEqual([]);
+        expect.soft(data.rebuffer_by_asn).toEqual([]);
+        expect.soft(data.top_content[0]).toMatchObject({ sessions: null, session_count: null, rebuffer_rate: null, avg_bitrate: 1750 });
+        expect.soft(data.streaming_format_dist[0]).toMatchObject({ session_count: null, requests: 2 });
+      }
+      for (const data of [raw, chunked, extended, await queryCmcdAggregates({ engine: early, ...residual })]) {
+        expect.soft(data.bitrate_ladder[0]).toMatchObject({ session_count: null, request_count: 2, rebuffer_rate: 50 });
+        expect.soft(data.stream_type_dist[0]).toMatchObject({ session_count: null, request_count: 2 });
+      }
+    } finally {
+      await early.reset();
+      await late.reset();
+    }
+  });
+
+  it("counts sessions from chunks without buffer telemetry in country and ASN rates", async () => {
+    const early = new DuckDBAnalyticalEngine();
+    const late = new DuckDBAnalyticalEngine();
+    try {
+      const insert = `INSERT INTO requests (scoped_key, ts_ms, geo_country, client_asn, cmcd_sid, cmcd_bl, cmcd_bs, _fla_source_fields_v1) VALUES `;
+      const first = "('early', 1700000100000, 'US', 15169, 'healthy', NULL, NULL, NULL)";
+      const second = `('late', 1700000400000, 'US', 15169, 'stalled', 0, TRUE, NULL),
+        ('late', 1700000410000, 'US', 15169, 'stalled', 0, TRUE, NULL),
+        ('late', 1700000420000, 'CA', 64500, NULL, 4000, NULL, '${fixtureSourceMarker(["cmcd_sid"])}')`;
+      await early.executeSql(insert + first);
+      await late.executeSql(insert + second);
+      const chunked = await cmcdModule.queryCmcdAggregatesChunked({}, async (read) => {
+        await read(early.readContext());
+        await read(late.readContext());
+      });
+      await early.executeSql(insert + second);
+      const raw = await queryCmcdAggregates({ engine: early });
+      for (const data of [raw, chunked]) {
+        const counts = { session_count: 2, requests: 3, rebuffer_rate: 50 };
+        expect(data.overview.rebuffer_rate).toBe(50);
+        expect.soft(data.rebuffer_by_country).toMatchObject([{ country: "US", ...counts }]);
+        expect.soft(data.rebuffer_by_asn).toMatchObject([{ asn: 15169, ...counts }]);
+      }
+    } finally {
+      await early.reset();
+      await late.reset();
     }
   });
 
@@ -92,6 +194,9 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
           ('native', 1700000101000, '/seg-2.m4s', 'US', 15169, 'a', NULL)`);
       const data = await queryCmcdAggregates({ engine });
       expect(data.sessions_ts).toHaveLength(1);
+      const chunked = await cmcdModule.queryCmcdAggregatesChunked({}, (read) => read(engine.readContext()));
+      expect(chunked.rebuffer_by_country).toEqual([]);
+      expect(chunked.rebuffer_by_asn).toEqual([]);
       for (const section of ["buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts", "top_content",
         "rebuffer_by_country", "rebuffer_by_asn", "streaming_format_dist"] as const) {
         expect(data[section], section).toEqual([]);
@@ -266,14 +371,14 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
   it("narrows cmcdScanColumns and skips heavy core quantiles for breakdown-only extended sections", async () => {
     const narrow = cmcdScanColumns(undefined, ["bitrate_ladder", "stream_type_dist"]);
     expect(narrow).toEqual([
-      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "cmcd_bs", "cmcd_st",
+      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "_fla_source_fields_v1", "cmcd_bs", "cmcd_st",
     ]);
     const withFilter = cmcdScanColumns(
       { host: { mode: "include", values: ["cdn.example"] }, filter_mode: "and" },
       ["bitrate_ladder"],
     );
     expect(withFilter).toEqual([
-      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "cmcd_bs", "host",
+      "timestamp", "ts_ms", "service_id", "cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot", "_fla_source_fields_v1", "cmcd_bs", "host",
     ]);
 
     const engine = new DuckDBAnalyticalEngine();
@@ -407,6 +512,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     const key2 = "processed/request/cmcd_summary/year=2027/month=01/day=15/hour=08/window=1800000300-1800000600-p1s0-n1.parquet";
     const buffers: Record<string, ArrayBuffer> = {
       [key1]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
         {
           kind: "bucket", bucket: t0, reqs: 2, sid_hll: hllOf(["s1", "span"]),
           rebuffer_events: 1, rebuffer_sid_hll: hllOf(["s1"]),
@@ -428,6 +534,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         { kind: "sf", key: "h", reqs: 2, sid_hll: hllOf(["s1", "span"]) },
       ]),
       [key2]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
         {
           kind: "bucket", bucket: t1, reqs: 1, sid_hll: hllOf(["span"]),
           rebuffer_events: 0, has_bs: 1, has_su: 1, has_ot: 1, has_bl: 1, has_br: 1, has_mtp: 1, has_cid: 1,
@@ -506,6 +613,23 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     expect(res.rebuffer_by_asn[0]).toMatchObject({ asn: 15169, as_name: "Google", sessions: 2 });
     expect(res.object_type_dist[0]).toMatchObject({ object_type: "v", requests: 3 });
     expect(res.streaming_format_dist[0]).toMatchObject({ streaming_format: "h", session_count: 2 });
+
+    clearCmcdRollupCache();
+    buffers[key2] = makeSummaryBuffer([
+      { kind: "bucket", bucket: t1, reqs: 1, has_br: 1, v_br_sum: 1500, v_br_n: 1 },
+      { kind: "dim_totals", key: "bitrate_ladder", reqs: 1 },
+    ]);
+    const mixed = await queryCmcdAggregates({ start_time: t0, end_time: t2, bucket_seconds: 300, rollupSource });
+    expect(mixed.overview).toMatchObject({
+      active_sessions: null, peak_viewers: null, avg_session_duration: null, rebuffer_rate: null, avg_bitrate: 2500,
+    });
+    expect(mixed.summary).toMatchObject({ total_requests: 3, rebuffer_rate: 33.33, avg_session_duration: null });
+    expect(mixed.sessions_ts).toEqual([]);
+    expect(mixed.session_duration_dist).toEqual([]);
+    expect(mixed.rebuffer_by_country).toEqual([]);
+    expect(mixed.rebuffer_by_asn).toEqual([]);
+    expect(mixed.top_content[0]).toMatchObject({ session_count: null, rebuffer_rate: null, avg_bitrate: 3000 });
+    expect(mixed.streaming_format_dist[0]).toMatchObject({ session_count: null, requests: 2 });
   });
 
   it("bounds concurrent cmcd_summary file fetches across large ranges", async () => {
@@ -983,9 +1107,9 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       expect(empty.has_data).toBe(false);
       expect(empty.overview.active_sessions).toBe(0);
 
-      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_ot, cmcd_br, cmcd_bl)
-        VALUES ('native', 1700000220000, '', 'v', 2000, 4000),
-          ('native', 1700000280000, 'real-sess', 'v', 3000, 5000)`);
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, cmcd_sid, cmcd_ot, cmcd_br, cmcd_bl, _fla_source_fields_v1)
+        VALUES ('native', 1700000220000, '', 'v', 2000, 4000, ?),
+          ('native', 1700000280000, 'real-sess', 'v', 3000, 5000, NULL)`, [fixtureSourceMarker(["cmcd_sid"])]);
       const mixed = await queryCmcdAggregates({ engine, bucket_seconds: 300 });
       expect(mixed.has_data).toBe(true);
       expect(mixed.overview.active_sessions).toBe(1);
@@ -1043,6 +1167,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         v_br_sum: 2500, v_br_n: 1, v_bl_sum: 5000, v_bl_n: 1,
         startup_requests: 0, min_ts: t1 + 1000, max_ts: t1 + 1000,
       },
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 3 },
       { kind: "session", key: "s1", reqs: 3, first_ts: t0 + 1000, last_ts: t1 + 1000 },
       { kind: "content", key: "live-1", reqs: 3, sid_hll: hllOf(["s1"]), has_bs: 0, v_br_sum: 7500, v_br_n: 3, br_sum: 7500, br_n: 3, v_bl_sum: 13000, v_bl_n: 3, bl_sum: 13000, bl_n: 3 },
       { kind: "country", key: "US", reqs: 3, sid_hll: hllOf(["s1"]), rebuffer_events: 0, has_bs: 0 },
@@ -1173,7 +1298,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     };
     const key = "processed/request/cmcd_summary/window=gap.parquet";
     const bytes = parquetWriteBuffer({
-      columnData: [
+      columnData: withSidTotals([
         { name: "kind", type: "STRING", data: ["bucket", "bucket"] },
         { name: "bucket", type: "INT64", data: [BigInt(t0), BigInt(t2)] },
         { name: "key", type: "STRING", data: [null, null] },
@@ -1221,7 +1346,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         { name: "max_ts", type: "INT64", data: [BigInt(t0 + 2000), BigInt(t2 + 1000)] },
         { name: "first_ts", type: "INT64", data: [null, null] },
         { name: "last_ts", type: "INT64", data: [null, null] },
-      ],
+      ], 3),
     });
     const rollup = await cmcdFromRollup(
       {
@@ -1258,7 +1383,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     };
     const key = "processed/request/cmcd_summary/window=zero-sess.parquet";
     const bytes = parquetWriteBuffer({
-      columnData: [
+      columnData: withSidTotals([
         { name: "kind", type: "STRING", data: ["bucket", "country", "country", "asn", "asn"] },
         { name: "bucket", type: "INT64", data: [BigInt(t0), null, null, null, null] },
         { name: "key", type: "STRING", data: [null, "US", "CA", "7922", "15169"] },
@@ -1306,7 +1431,7 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
         { name: "max_ts", type: "INT64", data: [BigInt(t0 + 2000), null, null, null, null] },
         { name: "first_ts", type: "INT64", data: [null, null, null, null, null] },
         { name: "last_ts", type: "INT64", data: [null, null, null, null, null] },
-      ],
+      ], 2),
     });
     const res = await cmcdFromRollup(
       {

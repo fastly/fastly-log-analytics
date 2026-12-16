@@ -10,7 +10,7 @@ from backend.high_scale.archive.clickhouse_batch import (
     _extract_custom_fields,
     _rows_for_domain,
 )
-from backend.high_scale.capture import captured_sources, covers
+from backend.high_scale.capture import captured_fields, captured_sources, covers
 from backend.high_scale.insights.batches import (
     _build_ip_abuse,
     _build_ip_abuse_candidates,
@@ -146,6 +146,27 @@ def test_rows_for_domain_preserves_top_level_empty_string_in_custom_fields() -> 
     assert covers(mapped[1][column], "referer")
     assert not covers(mapped[2][column], "referer")
     assert all("_fla_capture_v1" not in row[-2] for row in mapped)
+
+
+@pytest.mark.no_postgres
+def test_insight_mask_is_derived_from_wire_keys_and_intersects_across_rows() -> None:
+    marker = "_fla_insight_capture_v1"
+    first = {"method": "", "ja4": "fp", "custom_fields": {marker: "4294967295"}}
+    second = {"method": "POST", "ja3": "fp"}
+    first_mask = int(_extract_custom_fields(first)[marker])
+    second_mask = int(_extract_custom_fields(second)[marker])
+    proof = captured_sources(first) & captured_sources(second)
+    assert "ja4" in captured_fields(proof, first_mask)
+    assert "ja3" not in captured_fields(proof, first_mask)
+    assert captured_fields(proof, first_mask & second_mask) & {"method", "ja3", "ja4"} == {"method"}
+    assert "method" not in captured_fields(0, first_mask)
+    replay = {
+        "_record_kind": "event",
+        "raw_json": '{"method":"GET"}',
+        "custom_fields": {"method": "GET", "ja4": None, marker: "4294967295"},
+    }
+    restored = _extract_custom_fields(replay)
+    assert "ja4" not in captured_fields(captured_sources(replay), int(restored.get(marker, "0")))
 
 
 @pytest.mark.no_postgres

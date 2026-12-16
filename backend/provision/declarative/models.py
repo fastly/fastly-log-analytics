@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
-from backend.config import is_rum_enabled
+from backend.config import is_cmcd_enabled, is_rum_enabled, is_scoring_enabled
 from backend.core.catalog import (
     get_canonical_system_field_names,
     validate_custom_field_entry,
@@ -17,6 +17,7 @@ from backend.core.catalog import (
     validate_vcl_log_expression,
 )
 from backend.core.fastly.client import validate_timing_allow_origins
+from backend.provision.feature_fields import expand_log_preset
 
 _AUTO_INJECTED_NAMES: frozenset[str] = get_canonical_system_field_names()
 
@@ -350,34 +351,30 @@ class FeatureState:
                 raise ValueError(f"cdn_shield must match ^[A-Za-z0-9_-]{{1,64}}$, got {sh!r}")
         cdn_shield = shield_aliases[0] or shield_aliases[1] or shield_aliases[2] or ""
 
-        cmcd_enabled = bool(
-            cfg["cmcd_enabled"] if cfg.get("cmcd_enabled") is not None else cmcd_cfg.get("enabled", False)
-        )
-        cmcd_mode = _cfg_str(cfg.get("cmcd_mode"), "cmcd_mode") or _cfg_str(cmcd_cfg.get("mode"), "cmcd.mode")
+        cmcd_enabled = is_cmcd_enabled(cfg)
+        cmcd_mode = _cfg_str(cmcd_cfg.get("mode"), "cmcd.mode") or _cfg_str(cfg.get("cmcd_mode"), "cmcd_mode")
         top_cv = _cfg_int(cfg["cmcd_version"], "cmcd_version") if cfg.get("cmcd_version") is not None else None
         nested_cv = _cfg_int(cmcd_cfg["version"], "cmcd.version") if cmcd_cfg.get("version") is not None else None
         cmcd_config = CmcdConfig(
             enabled=cmcd_enabled,
             mode=cmcd_mode or "query_string",  # type: ignore[arg-type]
-            version=top_cv if top_cv is not None else (nested_cv if nested_cv is not None else 1),  # type: ignore[arg-type]
+            version=nested_cv if nested_cv is not None else (top_cv if top_cv is not None else 1),  # type: ignore[arg-type]
         )
 
-        scoring_enabled = bool(
-            cfg["scoring_enabled"] if cfg.get("scoring_enabled") is not None else scoring_cfg.get("enabled", False)
-        )
+        scoring_enabled = is_scoring_enabled(cfg)
         top_sec = _cfg_str(cfg.get("scoring_request_secret"), "scoring_request_secret")
         nested_sec = _cfg_str(scoring_cfg.get("request_secret"), "scoring.request_secret")
         for sv in (top_sec, nested_sec):
             if sv:
                 validate_quoted_literal(sv, field="scoring.request_secret")
-        req_sec = top_sec if cfg.get("scoring_request_secret") is not None else nested_sec
+        req_sec = nested_sec if scoring_cfg.get("request_secret") is not None else top_sec
 
         top_excl = _cfg_str(cfg.get("scoring_exclude_url_regex"), "scoring_exclude_url_regex")
         nested_excl = _cfg_str(scoring_cfg.get("exclude_url_regex"), "scoring.exclude_url_regex")
         for ev in (top_excl, nested_excl):
             if ev:
                 validate_url_exclusion_regex(ev)
-        excl_re = top_excl if cfg.get("scoring_exclude_url_regex") is not None else nested_excl
+        excl_re = nested_excl if scoring_cfg.get("exclude_url_regex") is not None else top_excl
 
         dom_aliases = (
             _cfg_str(cfg.get("scoring_domain"), "scoring_domain"),
@@ -390,15 +387,15 @@ class FeatureState:
                 if ".." in dv or not re.fullmatch(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", dv):
                     raise ValueError(f"scoring.domain must be a valid hostname, got {dv!r}")
         raw_enf_code = (
-            cfg.get("scoring_enforce_status_code")
-            if cfg.get("scoring_enforce_status_code") is not None
-            else scoring_cfg.get("enforce_status_code")
+            scoring_cfg.get("enforce_status_code")
+            if scoring_cfg.get("enforce_status_code") is not None
+            else cfg.get("scoring_enforce_status_code")
         )
         if raw_enf_code is not None and (not isinstance(raw_enf_code, int) or isinstance(raw_enf_code, bool)):
             raise ValueError(f"scoring.enforce_status_code must be an integer, got {raw_enf_code!r}")
         scoring_config = ScoringConfig(
             enabled=scoring_enabled,
-            domain=dom_aliases[0] or dom_aliases[1] or dom_aliases[2] or "",
+            domain=dom_aliases[2] or dom_aliases[1] or dom_aliases[0] or "",
             request_secret=req_sec,
             exclude_url_regex=excl_re,
             enforce_status_code=429 if raw_enf_code is None else raw_enf_code,
@@ -407,11 +404,7 @@ class FeatureState:
         log_groups = (
             lf_cfg["groups"]
             if lf_cfg.get("groups") is not None
-            else (
-                cfg["log_groups"]
-                if cfg.get("log_groups") is not None
-                else (cfg["groups"] if cfg.get("groups") is not None else [])
-            )
+            else (cfg["log_groups"] if cfg.get("log_groups") is not None else cfg.get("groups"))
         )
         custom_fields = (
             lf_cfg["custom_fields"]
@@ -470,26 +463,27 @@ class FeatureState:
                     cf_copy["description"] = ""
                 injected_fields.append(cf_copy)
         from backend.core.system_custom_fields import SYSTEM_FEATURE_CUSTOM_FIELDS
+        from backend.provision.cmcd_fields import reconcile_system_custom_fields
 
-        for feat_on, feat_key, as_copy in (
-            (rum_enabled, "rum", False),
-            (scoring_enabled, "scoring", True),
-            (cmcd_enabled, "cmcd", True),
-        ):
-            if feat_on:
-                existing_names = {f.get("name") for f in injected_fields}
-                for f in SYSTEM_FEATURE_CUSTOM_FIELDS[feat_key]:
-                    if f["name"] not in existing_names:
-                        injected_fields.append(dict(f) if as_copy else f)
+        injected_fields = reconcile_system_custom_fields(
+            injected_fields, scoring_enabled=scoring_enabled, cmcd_enabled=cmcd_enabled, rum_enabled=rum_enabled
+        )
+        if rum_enabled:
+            existing_names = {f.get("name") for f in injected_fields}
+            injected_fields.extend(
+                dict(f) for f in SYSTEM_FEATURE_CUSTOM_FIELDS["rum"] if f["name"] not in existing_names
+            )
         log_fields_config = TypeAdapter(LogFieldsConfig).validate_python(
-            {
-                "groups": log_groups,
-                "custom_fields": injected_fields,
-                "field_overrides": field_overrides,
-                "field_limits": field_limits,
-                "preset": preset,
-                "pii_query_params": pii_query_params,
-            }
+            expand_log_preset(
+                {
+                    "groups": log_groups,
+                    "custom_fields": injected_fields,
+                    "field_overrides": field_overrides,
+                    "field_limits": field_limits,
+                    "preset": preset,
+                    "pii_query_params": pii_query_params,
+                }
+            )
         )
         return cls(
             service_id=service_id,

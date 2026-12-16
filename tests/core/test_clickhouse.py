@@ -2256,6 +2256,37 @@ def _cf_probe_rows(sql: str) -> list[dict]:
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize("expression", ["custom_fields['_fla_insight_capture_v1']", "custom_fields['other']"])
+def test_mixed_parts_use_only_the_verified_insight_capture_expression(settings, monkeypatch, expression: str) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._enable_cf_rewrite_in_tests = True
+    marker = "_cf__fla_insight_capture_v1"
+
+    def request(_op: str, *, data, settings):
+        sql = data["query"]
+        if "system.columns" in sql:
+            return [
+                {"name": marker, "default_kind": "MATERIALIZED", "default_expression": expression},
+                {"name": "_cf_method"},
+            ]
+        if "system.parts_columns" in sql:
+            return [{"column": name, "with_col": 1} for name in (marker, "_cf_method")]
+        if "system.mutations" in sql:
+            return []
+        return [{"active_parts": 2}]
+
+    monkeypatch.setattr(c, "_request", request)
+    try:
+        sql = c.rewrite_publication_fence(
+            "SELECT custom_fields['_fla_insight_capture_v1'], custom_fields['method'] FROM request_facts"
+        )
+        assert (marker in sql) == (expression == "custom_fields['_fla_insight_capture_v1']")
+        assert "custom_fields['method']" in sql
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
 def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_closed(settings, monkeypatch) -> None:
     c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
     c._enable_cf_rewrite_in_tests = True

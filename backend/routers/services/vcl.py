@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from backend.config import is_cmcd_enabled, is_rum_enabled, is_scoring_enabled
 from backend.core import log_fields as lf_module
 from backend.core import metadata as metadata_db
 from backend.core.request_context import require_admin
@@ -24,6 +25,12 @@ from backend.models.common import (
     LoggingSettingsUpdateBody,
     TerraformPreviewResponse,
 )
+from backend.provision.cmcd_fields import (
+    apply_cmcd_settings,
+    reconcile_cfg_system_custom_fields,
+    reconcile_system_custom_fields,
+)
+from backend.provision.feature_fields import expand_log_preset
 from backend.repositories.utils.response_shaping import SectionTimer
 from backend.utils.auth import require_service_in_scope
 from backend.utils.bounded_cache import BoundedTTLCache
@@ -57,17 +64,17 @@ def _cmcd_settings_response(
 ) -> CmcdSettingsResponse:
     cmcd_block = cfg.get("cmcd") or {}
     return CmcdSettingsResponse(
-        enabled=bool(enabled) if enabled is not None else bool(cmcd_block.get("enabled")),
-        mode=mode if mode is not None else cmcd_block.get("mode"),
-        version=version if version is not None else cmcd_block.get("version"),
+        enabled=bool(enabled) if enabled is not None else is_cmcd_enabled(cfg),
+        mode=mode if mode is not None else cmcd_block.get("mode", cfg.get("cmcd_mode")),
+        version=version if version is not None else cmcd_block.get("version", cfg.get("cmcd_version")),
     )
 
 
 def _persist_log_fields(lf: dict, new_custom: list, candidate_lf: dict, now: str, *, full: bool = True) -> dict:
     out: dict = {**lf, "custom_fields": new_custom}
     if full:
-        out["groups"] = lf.get("groups", [])
-        out["field_overrides"] = lf.get("field_overrides", {})
+        out = expand_log_preset(out)
+        out.setdefault("field_overrides", {})
         out["field_limits"] = lf.get("field_limits", {})
     out["format_hash"] = lf_module.format_hash(candidate_lf)
     out["format_updated_at"] = now
@@ -114,16 +121,7 @@ def api_service_logging_settings(request: Request, service_id: str):
 def api_service_log_fields_get(request: Request, service_id: str):
     require_service_in_scope(request, service_id)
     cfg = load_service_config(service_id)
-    log_fields_config = lf_module.get_lf_config(cfg)
-    if "groups" not in log_fields_config:
-        preset_key = log_fields_config.get("preset")
-        preset_spec = lf_module.PRESETS.get(preset_key) if isinstance(preset_key, str) else None
-        default_groups = (preset_spec or lf_module.PRESETS["standard"])["groups"]
-        log_fields_config = {
-            "field_overrides": {},
-            **log_fields_config,
-            "groups": list(default_groups),
-        }
+    log_fields_config = expand_log_preset(lf_module.get_lf_config(cfg))
     waf_warning = False
     history = []
     try:
@@ -154,15 +152,16 @@ def api_service_log_fields_get(request: Request, service_id: str):
 
 
 def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
-    from backend.config import is_rum_enabled
     from backend.core.catalog import get_canonical_system_field_names, validate_custom_field_entry
-    from backend.provision.cmcd_fields import reconcile_system_custom_fields
 
     new_lf: dict = (
-        raw_lf.model_dump(exclude_none=True) if hasattr(raw_lf, "model_dump") else (dict(raw_lf) if raw_lf else {})
+        raw_lf.model_dump(exclude_none=True, exclude_unset=True)
+        if hasattr(raw_lf, "model_dump")
+        else (dict(raw_lf) if raw_lf else {})
     )
-    if not new_lf:
+    if not new_lf and not hasattr(raw_lf, "model_dump"):
         raise HTTPException(status_code=400, detail={"error": "log_fields is required"})
+    new_lf = expand_log_preset(new_lf)
     caller_cfs = (
         raw_lf.custom_fields
         if hasattr(raw_lf, "custom_fields")
@@ -190,8 +189,8 @@ def _normalize_log_fields_payload(raw_lf: Any, cfg: dict) -> dict:
         new_lf["custom_fields"] = old_lf["custom_fields"]
     new_lf["custom_fields"] = reconcile_system_custom_fields(
         new_lf.get("custom_fields"),
-        scoring_enabled=bool(cfg.get("scoring", {}).get("enabled")),
-        cmcd_enabled=bool(cfg.get("cmcd", {}).get("enabled")),
+        scoring_enabled=is_scoring_enabled(cfg),
+        cmcd_enabled=is_cmcd_enabled(cfg),
         rum_enabled=is_rum_enabled(cfg),
     )
     if isinstance(new_lf.get("custom_fields"), list):
@@ -255,7 +254,6 @@ def api_service_update_logging_settings(
     raw_body_log_fields = getattr(body, "log_fields", None)
     if raw_body_log_fields is not None:
         body_log_fields = _normalize_log_fields_payload(raw_body_log_fields, cfg)
-        body_log_fields["format_hash"] = lf_module.format_hash(body_log_fields)
         body_log_fields["format_updated_at"] = datetime.now(UTC).isoformat()
 
     effective_update_format = bool(update_format or body_log_fields is not None)
@@ -275,16 +273,10 @@ def api_service_update_logging_settings(
                         old_lf = c.get("log_fields") or {}
                         if "pii_query_params" in old_lf:
                             new_lf.setdefault("pii_query_params", old_lf["pii_query_params"])
-                        new_lf["format_hash"] = lf_module.format_hash(new_lf)
                         c["log_fields"] = new_lf
-                    if cmcd_enabled is not None or cmcd_mode is not None or cmcd_version is not None:
-                        cmcd_cfg = c.setdefault("cmcd", {})
-                        if cmcd_enabled is not None:
-                            cmcd_cfg["enabled"] = cmcd_enabled
-                        if cmcd_mode is not None:
-                            cmcd_cfg["mode"] = cmcd_mode
-                        if cmcd_version is not None:
-                            cmcd_cfg["version"] = cmcd_version
+                    apply_cmcd_settings(c, cmcd_enabled, cmcd_mode, cmcd_version)
+                    if body_log_fields is not None or cmcd_enabled is not None:
+                        reconcile_cfg_system_custom_fields(c)
 
                 mutate_service_config(service_id, _apply_tf_settings)
                 _logging_settings_cache.pop(service_id, None)

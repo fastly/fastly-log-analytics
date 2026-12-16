@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from backend.core import json_compat
@@ -38,9 +38,40 @@ _FIELDS_V1 = (
     "resp_header_content_encoding",
     *WAF_RULE_FIELDS,
     "retrans_verified",
+    "country",
+    "city",
+    "region",
+    "map_verified",
 )
 _BITS = {name: 1 << index for index, name in enumerate(_FIELDS_V1)}
-_PRESENCE_BITS = {name: bit for name, bit in _BITS.items() if name not in (*WAF_RULE_FIELDS, "retrans_verified")}
+_PRESENCE_BITS = {
+    name: bit for name, bit in _BITS.items() if name not in (*WAF_RULE_FIELDS, "retrans_verified", "map_verified")
+}
+# Append only. The original UInt32 is full; store the extra bits alongside the serving map.
+_INSIGHT_FIELDS_V1 = (
+    "age",
+    "c_speed",
+    "c_type",
+    "conn_requests",
+    "delivery_rate",
+    "edge_sid",
+    "hits",
+    "ja3",
+    "ja4",
+    "lat",
+    "lon",
+    "method",
+    "metro",
+    "oretries",
+    "p_type",
+    "prid",
+    "rid",
+    "tcp_rtt",
+    "tls_ciphers_sha",
+    "transport",
+    "waf_sig",
+)
+_INSIGHT_BITS = {name: 1 << index for index, name in enumerate(_INSIGHT_FIELDS_V1)}
 ALL_CAPTURED = (1 << len(_FIELDS_V1)) - 1
 _WIRE_COUNTERS = json.JSONDecoder(parse_float=str, parse_int=str)
 _COUNTER = re.compile(r" *0*([0-9]{1,19})(?:\.0+)? *")
@@ -48,6 +79,17 @@ _COUNTER = re.compile(r" *0*([0-9]{1,19})(?:\.0+)? *")
 
 def capture_mask(*fields: str) -> int:
     return sum(_BITS[field] for field in fields)
+
+
+def insight_capture_mask(keys: Iterable[str]) -> int:
+    return sum(_INSIGHT_BITS[name] for name in _INSIGHT_BITS.keys() & keys)
+
+
+def captured_fields(mask: int, insight_mask: int) -> set[str]:
+    fields = {name for name, bit in _BITS.items() if mask & bit}
+    if "map_verified" in fields:
+        fields.update(name for name, bit in _INSIGHT_BITS.items() if insight_mask & bit)
+    return fields
 
 
 def _retrans_counter(row: Mapping[str, Any]) -> int | None:
@@ -65,6 +107,10 @@ def _retrans_counter(row: Mapping[str, Any]) -> int | None:
 
 
 def captured_sources(row: Mapping[str, Any], *, verify_retrans: bool = False) -> int:
+    return capture_masks(row, verify_retrans=verify_retrans)[0]
+
+
+def capture_masks(row: Mapping[str, Any], *, verify_retrans: bool = False) -> tuple[int, int]:
     # Parquet checkpoints pad omitted keys with null. Only the original wire keys prove capture on replay.
     replay = row.get("_record_kind") == "event"
     counter = _retrans_counter(row) if verify_retrans else None
@@ -79,14 +125,17 @@ def captured_sources(row: Mapping[str, Any], *, verify_retrans: bool = False) ->
                 source = None
         if replay:
             if not isinstance(source, dict):
-                return 0
+                return 0, 0
             row = source
         if counter is not None and (not isinstance(source, dict) or _retrans_counter(source) != counter):
             counter = None
     nested = row.get("custom_fields") or {}
     if not isinstance(nested, Mapping):
-        return 0
+        return 0, 0
     mask = sum(bit for name, bit in _PRESENCE_BITS.items() if name in row or name in nested)
+    insight_mask = sum(bit for name, bit in _INSIGHT_BITS.items() if name in row or name in nested)
+    if insight_mask:
+        mask |= _BITS["map_verified"]
     # A null WAF list is unknown, unlike a captured empty list. Legacy maps collapsed both to ''.
     for name in WAF_RULE_FIELDS:
         if row.get(name, nested.get(name)) is not None:
@@ -97,7 +146,7 @@ def captured_sources(row: Mapping[str, Any], *, verify_retrans: bool = False) ->
         mask |= _BITS["resp_header_content_encoding"]
     if counter is not None:
         mask |= _BITS["retrans_verified"]
-    return mask
+    return mask, insight_mask
 
 
 def covers(mask: int, *fields: str) -> bool:

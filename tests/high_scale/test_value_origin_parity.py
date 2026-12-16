@@ -66,6 +66,21 @@ def test_value_summary_ipv6_coverage_across_buckets(buckets, expected) -> None:
     ],
 )
 def test_value_summary_ipv6_requires_complete_coverage(records, expected) -> None:
+    assert _network_from_records(records).ipv6_pct == expected
+
+
+def test_value_network_requires_protocol_and_tls_evidence() -> None:
+    missing = _network_from_records([("16:00", {}), ("16:01", {"proto": "-", "tls": "-"})])
+    assert (missing.http3_pct, missing.h2_pct, missing.tls_pct) == (None, None, None)
+    assert missing.protocol_time_series == []
+    first = ("16:00", {"proto": "2.0", "tls": "TLSv1.3"})
+    partial = _network_from_records([first, ("16:01", {})])
+    assert (partial.http3_pct, partial.h2_pct, partial.tls_pct) == (0, 50, None)
+    logged = _network_from_records([first, ("16:01", {"protocol": "3.0", "is_ssl": False})])
+    assert (logged.http3_pct, logged.h2_pct, logged.tls_pct) == (50, 50, 50)
+
+
+def _network_from_records(records: list[tuple[str, dict[str, Any]]]) -> Any:
     chdb = pytest.importorskip("chdb")
     from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
 
@@ -95,7 +110,36 @@ def test_value_summary_ipv6_requires_complete_coverage(records, expected) -> Non
     )
     assert result.network is not None
     assert result.network.total_requests == len(records)
-    assert result.network.ipv6_pct == expected
+    return result.network
+
+
+def test_value_waf_uses_historical_observations_not_current_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _: [])
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            return [
+                {
+                    "bucket": "2026-11-24T16:00:00Z",
+                    "total": 4,
+                    "hit_cnt": 2,
+                    "miss_cnt": 2,
+                    "pass_cnt": 0,
+                    "waf_sample_cnt": 4,
+                    "waf_inspected": 3,
+                    "threats_cnt": 2,
+                    "waf_blocked": 2,
+                    "waf_logged": 1,
+                }
+            ]
+
+    req = ValueSummaryRequest(filters={}, sections=["overview", "security"])
+    result = value_summary(_empty_service(_Client()), req, None, None, sections={"overview", "security"})
+    assert result.overview and result.security
+    assert result.overview.threats_blocked == result.security.waf_blocked == 2
+    assert result.security.waf_logged == 1
+    assert [point.value for point in result.security.threat_time_series] == [2, 1]
 
 
 def test_projection_where_uses_half_open_end_bound() -> None:

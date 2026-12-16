@@ -45,7 +45,7 @@ const RUM_FIELDS = [
   { name: 'rum_ttfb_ms', bytes: 5, categories: ['performance'] },
   { name: 'rum_error_message', bytes: 200, categories: ['errors'] },
   { name: 'rum_error_stack', bytes: 400, categories: ['errors'] },
-  { name: 'rum_raw_query', bytes: 800, categories: ['events'] },
+  { name: 'rum_raw_query', bytes: 800, categories: ['events', 'resources'] },
   { name: 'rum_body', bytes: 1024, categories: ['events'] },
 ]
 
@@ -147,6 +147,7 @@ function RumSettingsDialogBody({
     if (capturePerformance) activeCategories.add('performance')
     if (captureErrors) activeCategories.add('errors')
     if (captureEvents) activeCategories.add('events')
+    if (captureResources) activeCategories.add('resources')
 
     if (activeCategories.size > 0) {
       activeCategories.add('base')
@@ -161,7 +162,7 @@ function RumSettingsDialogBody({
     const fieldBytes = activeFields.reduce((sum, field) => sum + field.bytes, 0)
     const structural = 2 + activeFields.length * 5
     return fieldBytes + structural
-  }, [captureVitals, capturePerformance, captureErrors, captureEvents])
+  }, [captureVitals, capturePerformance, captureErrors, captureEvents, captureResources])
 
   const { data: statusData, isLoading: isStatusLoading } = useRumStatus(serviceId, { enabled: open })
 
@@ -290,7 +291,7 @@ function RumSettingsDialogBody({
       headerRight={
         !isExecuting && !isStatusLoading ? (
           <div className="text-xs font-mono text-muted-foreground bg-muted/50 px-2.5 py-1 rounded-md border shrink-0">
-            Est. ~{formatBytes(estimatedBytes)} / line (~{formatBytes(Math.max(1, Math.round(estimatedBytes / 15)))} .zst)
+            Est. ~{formatBytes(estimatedBytes)} / line (~{formatBytes(Math.round(estimatedBytes / 15))} .zst)
           </div>
         ) : undefined
       }

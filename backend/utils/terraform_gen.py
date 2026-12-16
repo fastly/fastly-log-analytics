@@ -183,15 +183,15 @@ def generate_terraform(
 
     top_cmcd_ver = _tf_int(cfg["cmcd_version"], "cmcd_version") if cfg.get("cmcd_version") is not None else None
     nested_cmcd_ver = _tf_int(cmcd_cfg["version"], "cmcd.version") if cmcd_cfg.get("version") is not None else None
-    cmcd_version = top_cmcd_ver if top_cmcd_ver is not None else (nested_cmcd_ver if nested_cmcd_ver is not None else 1)
+    cmcd_version = nested_cmcd_ver if nested_cmcd_ver is not None else (top_cmcd_ver if top_cmcd_ver is not None else 1)
     top_cmcd_mode = _tf_str(cfg.get("cmcd_mode"), "cmcd_mode")
     nested_cmcd_mode = _tf_str(cmcd_cfg.get("mode"), "cmcd.mode")
-    cmcd_mode = top_cmcd_mode or nested_cmcd_mode or "query_string"
+    cmcd_mode = nested_cmcd_mode or top_cmcd_mode or "query_string"
 
     scoring_enabled = is_scoring_enabled(cfg)
     dom_aliases = (
-        _tf_str(scoring_cfg.get("domain"), "scoring.domain"),
         _tf_str(scoring_cfg.get("scoring_domain"), "scoring.scoring_domain"),
+        _tf_str(scoring_cfg.get("domain"), "scoring.domain"),
         _tf_str(cfg.get("scoring_domain"), "scoring_domain"),
     )
     for dv in dom_aliases:
@@ -213,15 +213,15 @@ def generate_terraform(
     for ev in (top_excl_re, nested_excl_re):
         if ev:
             validate_url_exclusion_regex(ev)
-    resolved_excl_re = top_excl_re if cfg.get("scoring_exclude_url_regex") is not None else nested_excl_re
+    resolved_excl_re = nested_excl_re if scoring_cfg.get("exclude_url_regex") is not None else top_excl_re
 
     for enf_alias in (cfg.get("scoring_enforce_status_code"), scoring_cfg.get("enforce_status_code")):
         if enf_alias is not None and (not isinstance(enf_alias, int) or isinstance(enf_alias, bool)):
             raise ValueError(f"scoring.enforce_status_code must be an integer, got {enf_alias!r}")
     raw_enf_code = (
-        cfg.get("scoring_enforce_status_code")
-        if cfg.get("scoring_enforce_status_code") is not None
-        else scoring_cfg.get("enforce_status_code")
+        scoring_cfg.get("enforce_status_code")
+        if scoring_cfg.get("enforce_status_code") is not None
+        else cfg.get("scoring_enforce_status_code")
     )
 
     rum_for_fs = {**rum_dict, "custom_condition": rum_cond}

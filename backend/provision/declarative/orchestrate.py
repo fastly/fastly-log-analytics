@@ -88,6 +88,8 @@ def _record_reconcile_audit(
 ) -> None:
     before = _format_field_names(current_endpoints)
     after = _format_field_names(desired_endpoints)
+    if before == after:
+        return
     details = {
         "source": "reconciler",
         "version": version,
@@ -950,6 +952,8 @@ def reconcile_infrastructure(
 
                 def _disable_scoring_keys(disk_cfg: dict[str, Any]) -> None:
                     _remove_scoring_custom_fields(disk_cfg)
+                    if "scoring_enabled" in disk_cfg:
+                        disk_cfg["scoring_enabled"] = False
                     if "scoring" in disk_cfg:
                         disk_cfg["scoring"]["enabled"] = False
 

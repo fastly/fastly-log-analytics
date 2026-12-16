@@ -30,6 +30,13 @@ export const INSIGHTS_RESIDUAL_FIELDS = [
   "ost", "waf_sig_ind", "tls_ciphers_sha", "ja4", "ja3", "c_type", "metro",
 ] as const;
 
+export const INSIGHT_DIMENSION_COUNTERS: Readonly<Record<string, string>> = {
+  method_drift: "method",
+  proxy_surge: "p_type",
+  ua_monoculture: "ua",
+  referer_monoculture: "referer",
+};
+
 const IP_SKETCH_FIELDS = ["tls_ciphers_sha", "ja4", "ja3", REF_STEM] as const;
 
 const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).flatMap((requirement) => [
@@ -38,6 +45,7 @@ const SOURCE_FIELDS = new Set(Object.values(GENERATED_INSIGHT_SUMMARY_CONTRACT).
 ]).concat([...INSIGHTS_RESIDUAL_FIELDS]));
 
 const KEYS = new Set([
+  "field_totals",
   UNSAMPLED_INSIGHT_COVERAGE,
   POSITIVE_STATUS_COVERAGE,
   PROBE_URL_ERRORS_COVERAGE,
@@ -207,7 +215,7 @@ const isCompressedEncoding = (enc: string): boolean => {
 };
 
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v12",
+  id: "insights-residual-v13",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
@@ -257,7 +265,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             parquetKind(element, PARQUET_KIND_POLICY),
           ]),
         );
-        const strings = new Set(["ip", "url", "cache", "city", "region", "country", "pop", "server_region", "p_type", "c_type", "c_speed", "ua", "referer", "ja3", "ja4", "edge_sid", "rid", "prid"]);
+        const strings = new Set(["ip", "url", "cache", "city", "region", "country", "pop", "server_region", "p_type", "method", "c_type", "c_speed", "ua", "referer", "ja3", "ja4", "edge_sid", "rid", "prid"]);
         const covered = new Set([...SOURCE_FIELDS].filter((field) => {
           const kind = kinds.get(field);
           if (field === "timestamp") return kind === "ts";
@@ -690,6 +698,11 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           series: new Map(),
           seriesStepMs: SERIES_STEP_MS,
           fields,
+          fieldTotals: new Map(Object.values(INSIGHT_DIMENSION_COUNTERS).map((field) => {
+            let total = 0;
+            for (const count of fields.get(field)!.values()) total += count;
+            return [field, total];
+          })),
           fieldIpSketches,
           truncated: new Set(),
           uncutGroups: new Set([...PRESENT, ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`)]),

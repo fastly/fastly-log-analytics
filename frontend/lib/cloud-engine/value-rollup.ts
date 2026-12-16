@@ -17,7 +17,7 @@ import {
   rollupGroup,
   sumAggs,
 } from "./dashboard/rollup-query";
-import { parseEpochMs, roundTo } from "./network";
+import { normalizeProtocolBucket, parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {
   hasFilterValues, singleLowCardFilter, VALUE_ROLLUP_SECTIONS, type FilteredRollupFilter,
@@ -153,9 +153,7 @@ function topByRequests(totals: Map<string, RollupValue>, limit: number): [string
     .slice(0, limit);
 }
 
-const isH3 = (p: string) => p.startsWith("HTTP/3") || p === "H3" || p === "3";
-const isH2 = (p: string) => p.startsWith("HTTP/2") || p === "H2" || p === "2";
-const isH11 = (p: string) => p.startsWith("HTTP/1.1") || p === "1.1";
+const observed = (value: string) => !["", "-", "null"].includes(value.trim().toLowerCase());
 
 /**
  * The requested /fastly-value sections from merged summaries, shaped like
@@ -201,7 +199,10 @@ export function valueSummaryFromRollup(
   const wafMap = fields.get("waf");
   const hasWafField = (wafMap?.size ?? 0) > 0;
   if ((want("overview") || want("security")) && truncated.has("all_fields/waf")) return null;
-  if (want("security") && (wafMap?.get("true") ?? 0) > 0) return null;
+  if (want("overview") || want("security")) {
+    const inspected = countWhere(wafMap, (v) => /^(true|1)$/i.test(v));
+    if (overview.threatsBlocked > inspected || (want("security") && inspected > 0)) return null;
+  }
   const needed = [
     ...(want("overview") && !byClass ? ["cache"] : []),
     ...(want("network") ? ["proto", "tls", "is_ipv6"] : []),
@@ -439,8 +440,8 @@ export function valueSummaryFromRollup(
     const proto = fields.get("proto");
     const tls = fields.get("tls");
     const ipv6 = fields.get("is_ipv6");
-    const protocolSamples = countWhere(proto, (value) => value !== "");
-    const tlsSamples = countWhere(tls, () => true);
+    const protocolSamples = countWhere(proto, observed);
+    const tlsSamples = countWhere(tls, (value) => value === "" || observed(value));
     const ipv6Samples = countWhere(ipv6, () => true);
     const pct = (samples: number, n: number) => (samples ? roundTo(n * 100 / total, 1) : null);
     const series: ValuePoint[] = [];
@@ -453,8 +454,8 @@ export function valueSummaryFromRollup(
       const buckets = new Map<number, { total: number; h3: number; h2: number; h11: number }>();
       for (const [t, agg] of overall.get("") ?? []) buckets.set(t, { total: agg.requests, h3: 0, h2: 0, h11: 0 });
       for (const [value, byBucket] of byProto) {
-        const upper = value.toUpperCase();
-        const key = isH3(upper) ? "h3" : isH2(upper) ? "h2" : isH11(upper) ? "h11" : null;
+        const protocol = normalizeProtocolBucket(value);
+        const key = protocol === "HTTP/3" ? "h3" : protocol === "HTTP/2" ? "h2" : protocol === "HTTP/1.1" ? "h11" : null;
         if (!key) continue;
         for (const [t, agg] of byBucket) {
           const bucket = buckets.get(t);
@@ -473,9 +474,9 @@ export function valueSummaryFromRollup(
     }
     out.network = {
       total_requests: total,
-      http3_pct: pct(protocolSamples, countWhere(proto, (value) => isH3(value.toUpperCase()))),
-      h2_pct: pct(protocolSamples, countWhere(proto, (value) => isH2(value.toUpperCase()))),
-      tls_pct: pct(tlsSamples, countWhere(tls, (value) => value !== "")),
+      http3_pct: pct(protocolSamples, countWhere(proto, (value) => normalizeProtocolBucket(value) === "HTTP/3")),
+      h2_pct: pct(protocolSamples, countWhere(proto, (value) => normalizeProtocolBucket(value) === "HTTP/2")),
+      tls_pct: tlsSamples === total ? pct(tlsSamples, countWhere(tls, observed)) : null,
       ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && ipv6Samples === total
         ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
       protocol_time_series: series,

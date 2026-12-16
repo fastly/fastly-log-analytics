@@ -82,10 +82,13 @@ vi.mock('@/components/PlotlyChart', async () =>
 
 vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
+  useActiveLogFields: () => ({ ready: true, isFieldActive: (id: string) => id !== 'ottfb' }),
   useLogFieldsCatalog: vi.fn(() => ({
     data: {
       fields: [
         { id: 'requests', unit: '', precision: 0 },
+        { id: 'ttfb', unit: 's', precision: 3 },
+        { id: 'ttfb_ms', unit: 'ms', precision: 1 },
         { id: 'origin_latency_ms', unit: 'ms', precision: 1 },
       ],
     },
@@ -409,6 +412,13 @@ describe('Alerts & Insights Pages', () => {
   }
 
   describe('AlertPreview', () => {
+    test('labels origin TTFB in the milliseconds used by alert thresholds', () => {
+      render(<AlertPreview {...basePreviewProps} metric="ttfb" previewData={samplePreviewData} />)
+      const chart = plotlyChartCalls[plotlyChartCalls.length - 1]
+      expect(chart.layout?.yaxis?.ticksuffix).toBe('ms')
+      expect(chart.data[0].hovertemplate).toContain('}ms')
+    })
+
     test('renders the empty placeholder when previewData has no points', () => {
       render(<AlertPreview {...basePreviewProps} previewData={{ times: [], values: [], type: 'absolute' }} />)
       expect(screen.getByText('No data available for preview.')).toBeInTheDocument()
@@ -525,6 +535,16 @@ describe('Alerts & Insights Pages', () => {
     }
 
     describe('CreateAlertForm validation', () => {
+      it('does not show a preview when origin TTFB is disabled despite edge TTFB', () => {
+        renderForm({
+          id: 'a-ttfb', service_id: FORM_SVC, name: 'Origin', category: 'performance', metric: 'ttfb',
+          evaluation_type: 'absolute', evaluation_scope: 'all', operator: '>', threshold: 100,
+          window_min: 5, enabled: true,
+        } as Alert)
+        expect(screen.getByText(/Disabled log field: ottfb/)).toBeInTheDocument()
+        expect(screen.queryByTestId('alert-preview')).toBeNull()
+      })
+
       it('disables Create until name and threshold are filled', async () => {
         const user = userEvent.setup()
         renderForm()

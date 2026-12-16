@@ -576,6 +576,11 @@ describe("summary readers", () => {
       ["all_fields", "tenant", "beta", 2],
       ["field_totals", "score", null, 6],
       ["all_fields", "score", "1", 6],
+      ["field_totals", "probe_id", null, 6],
+      ["all_fields", "probe_id", "42", 3],
+      ["all_fields", "probe_id", "9007199254740992", 2],
+      ["all_fields", "probe_id", "9007199254740993", 1],
+      ["dim_totals", "probe_id", "ins_source", 0],
       ["field_totals", "flag", null, 2],
       ["all_fields", "flag", "true", 2],
       ["field_totals", "cmcd_br", null, 6],
@@ -613,6 +618,7 @@ describe("summary readers", () => {
     const custom = [
       { id: "tenant", type: "string" },
       { id: "score", type: "number" },
+      { id: "probe_id", type: "bigint" },
       { id: "flag", type: "boolean" },
     ] as const;
     const decoded = await decodeSummary(summary, t, t + 3_600_000, custom);
@@ -621,6 +627,13 @@ describe("summary readers", () => {
       ["beta", 2],
     ]);
     expect(decoded?.rollup.counts.score).toEqual([[1, 6]]);
+    expect(decoded?.rollup.counts.probe_id).toEqual([[42, 3], ["9007199254740992", 2], ["9007199254740993", 1]]);
+    expect(classifySummaryAgainstFilters(decoded!, [
+      { field: "probe_id", value: "9007199254740993.0", mode: "include", customType: "bigint" },
+    ])).toBe("partial");
+    expect(classifySummaryAgainstFilters(decoded!, [
+      { field: "probe_id", value: "10000000000000000", mode: ">", customType: "bigint" },
+    ])).toBe("none");
     expect(decoded?.rollup.counts.flag).toEqual([[true, 2]]);
     expect(decoded?.rollup.nonNull).toMatchObject({ tenant: 6, flag: 2 });
     expect(decoded?.rollup.counts.cmcd_br).toBeUndefined();
@@ -1220,11 +1233,25 @@ describe("pivot slices", () => {
     expect(classifySummaryAgainstFilters(empty, [{ field: "country", value: "US", mode: "include" }])).toBe("none");
   });
 
+  it("does not prune captured filters when the summary omitted their counts, even on a pivot", async () => {
+    const [hour] = pick("hour", (e) => !e.early);
+    const stale = await editSummaryRows(BUFFERS[hour.key], (rows) =>
+      rows.filter((row) => row.field !== "country" || row.bundle === "dim_totals"),
+    );
+    const summary = (await decodeSummary(stale, 0, 4e12, [], { slices: true }))!;
+    const country = { field: "country", value: "US", mode: "include" } as const;
+    expect(summary.missingFields).toContain("country");
+    expect(classifySummaryAgainstFilters(summary, [country])).toBe("partial");
+    expect(classifySummaryAgainstFilters(summary, [{ ...country, mode: "exclude" }])).toBe("partial");
+    expect(resolveSummaryFromSlices(summary, [status("200"), country])).toBeNull();
+  });
+
   it("treats a covered empty field as empty, but a legacy part makes its coverage unknown", async () => {
     const [hour] = pick("hour", (e) => !e.early);
     const covered = await editSummaryRows(LEGACY_BUFFERS[hour.key], (rows) => [
       ...rows.filter((row) => row.field !== "country"),
       { ...rows[0], bundle: "dim_totals", field: "country", value: "ins_source", truncated: false },
+      { ...rows[0], bundle: "field_totals", field: "country", count: BigInt(0), truncated: false },
     ]);
     const legacy = await editSummaryRows(LEGACY_BUFFERS[hour.key], (rows) =>
       rows.filter((row) => row.field !== "country"),
@@ -2581,6 +2608,7 @@ describe("projected dashboard summaries", () => {
         { name: "country", type: "STRING", data: ["US", "US"] },
         { name: "waf_sig", type: "STRING", data: ["sig-a,sig-b", "sig-b"] },
         { name: "edge_score_reason", type: "STRING", data: ["cookie-missing,rare-transition", "cookie-missing"] },
+        { name: "probe_id", type: "INT64", data: [BigInt(42), BigInt("9007199254740993")] },
         {
           name: "_fla_source_fields_v1",
           type: "STRING",
@@ -2636,11 +2664,31 @@ describe("projected dashboard summaries", () => {
     const rawPages = [{ files: [rawFile], next_cursor: null, complete: true }];
     const summaryPages = [{ files: [sumFile], next_cursor: null, complete: true }];
     const buffers = { [rawKey]: rawBuf, [sumKey]: summaryBuf };
-    const source = projectingSource(
+    const makeSource = () => projectingSource(
       fixtureSource(rawPages, buffers, { json: [], files: [] }, summaryPages),
       buffers,
     );
 
+    const narrow = makeSource();
+    const chart = await runDashboard(narrow, { from, to, builtinFields: [] });
+    expect(chart.totalRequests).toBe(2);
+    expect(chart.cards).toEqual({});
+    expect(narrow.ranges).not.toContain(rawKey);
+    expect(narrow.log.files).not.toContain(rawKey);
+
+    const custom = await runDashboard(narrow, {
+      from, to, builtinFields: ["country"], customFields: [{ id: "probe_id", type: "bigint" }],
+    });
+    expect(custom.totalRequests).toBe(2);
+    expect(custom.cards.country.top).toEqual([{ value: "US", count: 2 }]);
+    expect(custom.cards.probe_id.top).toEqual(expect.arrayContaining([
+      { value: 42, count: 1 }, { value: "9007199254740993", count: 1 },
+    ]));
+    expect(narrow.ranges).toContain(rawKey);
+    expect(narrow.log.files).not.toContain(rawKey);
+    expect(custom.stats).toMatchObject({ listed: 2, cached: 1, fetched: 1 });
+
+    const source = makeSource();
     const cold = await runDashboard(source, { from, to });
     expect(cold.stats.summaryFiles).toBe(1);
     expect(source.ranges).toContain(rawKey);

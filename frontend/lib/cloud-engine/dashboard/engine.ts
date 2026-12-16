@@ -36,6 +36,7 @@ import { canonicalSampleProb } from "./sampling";
 import {
   CARD_FIELDS,
   customFieldsKey,
+  integerScalar,
   normalizeDashboardValue,
   groupByCovers,
   planCoarsestFirst,
@@ -304,7 +305,9 @@ export type EngineOptions = {
   concurrency?: number;
   now?: () => number;
   wallNow?: () => number;
-  /** Custom card fields counted next to `CARD_FIELDS`. */
+  /** Omitted counts every built-in card; an empty list counts none. */
+  builtinFields?: readonly string[];
+  /** Custom card fields counted next to the selected built-ins. */
   customFields?: readonly CustomField[];
   /** Custom fields only filters name: read to filter, never counted as cards. */
   filterFields?: readonly CustomField[];
@@ -494,7 +497,7 @@ function toNumber(value: unknown): number | null {
 
 function toScalar(value: unknown): Scalar | null {
   if (value === null || value === undefined) return null;
-  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "bigint") return integerScalar(value);
   if (typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isNaN(value) ? null : value;
   return String(value);
@@ -1063,11 +1066,11 @@ export function classifyRollupAgainstFilters(
 
   const includes = new Map<string, Matcher[]>();
   const excludes = new Map<string, Matcher[]>();
-  for (const { field, value, mode } of filters) {
+  for (const { field, value, mode, customType } of filters) {
     if (!field || value === "") continue;
     const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldFilterMatcher(field, value, mode));
+    list.push(createFieldFilterMatcher(field, value, mode, customType));
     target.set(field, list);
   }
 
@@ -1155,11 +1158,11 @@ export function classifySummaryAgainstFilters(
 
   const includes = new Map<string, Matcher[]>();
   const excludes = new Map<string, Matcher[]>();
-  for (const { field, value, mode } of filters) {
+  for (const { field, value, mode, customType } of filters) {
     if (!field || value === "") continue;
     const target = isExcludeFilterMode(mode) ? excludes : includes;
     const list = target.get(field) ?? [];
-    list.push(createFieldFilterMatcher(field, value, mode));
+    list.push(createFieldFilterMatcher(field, value, mode, customType));
     target.set(field, list);
   }
 
@@ -1216,7 +1219,8 @@ function summaryCoversFilters(
 ): boolean {
   return filters.every(({ field, value }) =>
     !field || value === "" ||
-    Boolean(summary.sourceFields?.has(GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field)),
+    (!summary.missingFields?.includes(field) &&
+      Boolean(summary.sourceFields?.has(GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field))),
   );
 }
 
@@ -1517,8 +1521,8 @@ async function collectAggregator(
     signal?.throwIfAborted();
   };
   const cardFields = [...CARD_FIELDS, ...customFields.map((field) => field.id)];
-  const summaryEligibleFields =
-    fields.length > 0 && fields.every((field) => cardFields.includes(field));
+  const summaryEligibleFields = fields.every((field) => cardFields.includes(field));
+  const fullCards = fields.length === cardFields.length && summaryEligibleFields;
   const canSupplementMissing = !hasFilters && !edgeOnly && searchQuery === undefined;
   const supplementReaders = new Map<string, ReturnType<typeof projectedReader>>();
   const getSupplementReader = (suppCols: readonly string[]) => {
@@ -1551,6 +1555,10 @@ async function collectAggregator(
       !fields.some((field) => summary.truncated.includes(field)));
   const variant = customFieldsKey(customFields);
   const readFields = columnFields(options);
+  const filterList = (options.filters ?? []).map(filter => {
+    const customType = readFields.find(field => field.id === filter.field)?.type;
+    return customType ? { ...filter, customType } : filter;
+  });
   const unknownFilter = (options.filters ?? []).find(
     (filter) =>
       !Object.hasOwn(FIELD_DUCKDB_TYPES, filter.field) &&
@@ -1560,13 +1568,11 @@ async function collectAggregator(
   if (unknownFilter) {
     throw new Error(`Unknown dashboard filter field: ${unknownFilter.field}`);
   }
-  // Whole-file filtered results are cached per file, so a repeat view reads
-  // only files it has not seen; field search reads one column, so it doesn't.
+  // Unlike full rollups, filtered results include the card selection in their key.
   const filteredCaching =
-    (hasFilters || edgeOnly) &&
+    (hasFilters || edgeOnly || !fullCards) &&
     topK !== null &&
     searchQuery === undefined &&
-    fields.length === cardFields.length &&
     Boolean(
       source.openParquet &&
         source.readFilteredResult &&
@@ -1743,7 +1749,7 @@ async function collectAggregator(
     !source.openParquet &&
     !hasFilters &&
     !edgeOnly &&
-    fields.length === cardFields.length &&
+    fullCards &&
     Boolean(source.readRollup && source.writeRollup);
   let listed = files.length + summaryUses.length;
   let memo: Memo | null = null;
@@ -1767,7 +1773,7 @@ async function collectAggregator(
   }
   const aggregator =
     memo?.aggregator ??
-    new Aggregator(from, to, fields, options.filters, edgeOnly);
+    new Aggregator(from, to, fields, filterList, edgeOnly);
   memo ??= incremental
     ? {
         aggregator,
@@ -1833,7 +1839,6 @@ async function collectAggregator(
       const triedSummaries = new Set<string>();
       const queue: SummaryUse[][] = [];
       let resolvedSummaries = 0;
-      const filterList = options.filters ?? [];
       const baseSpec = sliceable
         ? DASHBOARD_FILTERED_SUMMARY_SPEC
         : DASHBOARD_SUMMARY_SPEC;
@@ -2044,13 +2049,13 @@ async function collectAggregator(
     });
     listed += group.length;
   }
-  const buildFullRollup =
-    topK !== null &&
-    (fields.length === cardFields.length || Boolean(source.writeRollup));
+  // File rollups and incremental memos are keyed by custom schema, not card selection.
+  const buildFullRollup = topK !== null && fullCards;
   const wanted = [
     ...new Set([
       ...BASE_COLUMNS,
-      ...(buildFullRollup ? cardFields : fields).map(
+      ...(edgeOnly ? ["edge"] : []),
+      ...fields.map(
         (field) => GENERATED_VIRTUAL_CSV_COLUMNS[field] ?? field,
       ),
       ...(sourceCoverageFields.length || buildFullRollup ? ["_fla_source_fields_v1"] : []),
@@ -2188,7 +2193,6 @@ async function collectAggregator(
       : null;
 
     if (hasFilters) {
-      const filterList = options.filters ?? [];
       if (cachedRollup && countedFilters &&
           sourceCoverageFields.every((field) => cachedRollup.sourceFields?.includes(field))) {
         const matchClass = activeRollup
@@ -2352,6 +2356,7 @@ async function collectAggregator(
         toMs,
         customFields,
         signal,
+        { allowMissingCustom: canSupplementMissing },
       );
       assertActive();
       summaryBytes = read.byteLength;
@@ -2380,26 +2385,15 @@ async function collectAggregator(
             async (cover) => {
               assertActive();
               let bytes: ArrayBuffer;
+              let downloaded: number;
+              let empty = false;
               if (reader) {
                 const proj = await reader(cover);
                 assertActive();
-                if (proj.empty) {
-                  const emptyRead = await proj.read();
-                  assertActive();
-                  const dl = emptyRead.downloaded ?? 0;
-                  if (dl > 0) {
-                    stats.bytes += dl;
-                    progress.downloadedBytes += dl;
-                  }
-                  return;
-                }
                 const readProj = await proj.read();
                 assertActive();
-                if (!readProj.cached) {
-                  const dl = readProj.downloaded ?? readProj.bytes.byteLength;
-                  stats.bytes += dl;
-                  progress.downloadedBytes += dl;
-                }
+                downloaded = readProj.downloaded;
+                empty = Boolean(proj.empty);
                 bytes = readProj.bytes;
               } else {
                 const lane = rawLaneForBytes(cover.size);
@@ -2414,21 +2408,30 @@ async function collectAggregator(
                   signal,
                 );
                 assertActive();
-                if (!whole.cached) {
-                  const dl = whole.bytes.byteLength;
-                  stats.bytes += dl;
-                  progress.downloadedBytes += dl;
-                }
+                downloaded = whole.cached ? 0 : whole.bytes.byteLength;
+                if (isCdnHit(whole.cdn)) stats.cdnHits++;
                 bytes = whole.bytes;
               }
+              stats.listed++;
+              if (downloaded > 0) stats.fetched++;
+              else stats.cached++;
+              stats.bytes += downloaded;
+              countRead(!downloaded, downloaded || bytes.byteLength);
+              if (empty) return;
               const rawDecoded = await readColumns(bytes, suppCols);
               assertActive();
+              if (rawDecoded.rows && !rawDecoded.columns.has("timestamp")) {
+                throw new Error("Dashboard supplement has no timestamp column");
+              }
               suppAgg.add(rawDecoded.rows, rawDecoded.columns);
             },
             options.concurrency ?? FETCH_CONCURRENCY,
           );
           assertActive();
           const suppRollup = suppAgg.toRollupData();
+          if (suppRollup.totalRequests !== decoded.rollup.totalRequests) {
+            throw new Error("Dashboard supplement does not cover the summary");
+          }
           const counts = { ...decoded.rollup.counts };
           const nonNull = { ...decoded.rollup.nonNull };
           for (const f of missing) {
@@ -2595,7 +2598,7 @@ async function collectAggregator(
     ? [...projectionColumns, ...(sourceCoverageFields.length ? ["_fla_source_fields_v1"] : [])]
     : null;
   const scanColumns =
-    (hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
+    (!fullCards || hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
       ? coverageProjection
       : null;
   const readProjected = scanColumns
@@ -2743,7 +2746,7 @@ async function collectAggregator(
       let released = false;
       try {
         const completeRollup =
-          topK !== null &&
+          buildFullRollup &&
           !hasFilters &&
           !edgeOnly &&
           Boolean(source.writeRollup) &&
@@ -3068,10 +3071,14 @@ export async function runDashboard(
   generation.assertCurrent();
   options.signal?.throwIfAborted();
   const lease = duckdb.lease(columnFields(options));
+  const { builtinFields } = options;
+  const builtins = builtinFields
+    ? CARD_FIELDS.filter((field) => builtinFields.includes(field))
+    : CARD_FIELDS;
   const { aggregator, stats, started, now } = await collectAggregator(
     source,
     options,
-    [...CARD_FIELDS, ...(options.customFields ?? []).map((field) => field.id)],
+    [...builtins, ...(options.customFields ?? []).map((field) => field.id)],
     TOP_N,
     lease,
   ).finally(() => lease.release());

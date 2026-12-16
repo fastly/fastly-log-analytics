@@ -26,7 +26,7 @@ from backend.high_scale.sampling import clickhouse_sample_weight_sql
 from backend.models.analytics import InsightsRequest
 from backend.repositories.insights.shaping import NEW_PROBES
 from backend.utils.bounded_cache import CacheRegistry
-from tests.high_scale._ch_test_helpers import ALL_FIELDS, make_ch_test_service
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, complete_insight_history, make_ch_test_service
 from tests.high_scale._ch_test_helpers import FakeRealCHClient as _FakeRealClickHouseClient
 
 pytestmark = pytest.mark.no_postgres
@@ -111,6 +111,7 @@ def test_coverage_cache_reuses_when_checksums_match_and_invalidates_on_change() 
             hours = _hours(params["baseline_start"], params["window_end"])
             return [
                 {
+                    **complete_insight_history(),
                     "earliest": datetime(2026, 11, 26, 12, 0, tzinfo=UTC) - timedelta(days=10),
                     "window_total": 5000,
                     "hours": hours,
@@ -118,8 +119,6 @@ def test_coverage_cache_reuses_when_checksums_match_and_invalidates_on_change() 
                     "hour_checksums": [str(h * state["checksum_mult"]) for h in hours],
                 }
             ]
-        if "/* insight:fields */" in sql:
-            return [{"fields": ALL_FIELDS}]
         if "/* insight:rollup_coverage */" in sql:
             if state["fail_coverage"]:
                 raise RuntimeError("coverage boom")
@@ -257,9 +256,7 @@ def test_ip_outlier_samples_24h_and_48h_windows() -> None:
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
-            return [{"earliest": datetime.now(UTC) - timedelta(days=10), "window_total": 1000, "hours": []}]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
+            return [complete_insight_history()]
         if "/* insight:batch_ip_outlier_candidates */" in q:
             return [{"k": "198.51.100.1"}]
         return []

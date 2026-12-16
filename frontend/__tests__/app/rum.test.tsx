@@ -1242,6 +1242,7 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
       await user.click(screen.getByRole('switch', { name: /javascript errors/i }))
       await user.click(screen.getByRole('switch', { name: /custom events/i }))
       await user.click(screen.getByRole('switch', { name: /performance timings/i }))
+      await user.click(screen.getByRole('switch', { name: /resource timing/i }))
 
       expect(screen.getByText(/423 B/i)).toBeInTheDocument()
     })
@@ -1253,6 +1254,8 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
       for (const label of [/core web vitals/i, /performance timings/i, /javascript errors/i, /custom events/i]) {
         await user.click(screen.getByRole('switch', { name: label }))
       }
+      expect(screen.getByText(/Est\. ~1\.15 KB/i)).toBeInTheDocument()
+      await user.click(screen.getByRole('switch', { name: /resource timing/i }))
       expect(screen.getByText(/Est\. ~0 B/i)).toBeInTheDocument()
 
       mockAdminFetch.mockResolvedValueOnce({
@@ -1268,7 +1271,7 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
           capture_performance: false,
           capture_errors: false,
           capture_events: false,
-          capture_resources: true,
+          capture_resources: false,
           sample_rate: 1,
           error_sample_rate: 1,
           resource_sample_rate: 0.1,
@@ -1366,6 +1369,23 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
     beforeEach(() => {
       useMockAdminFetch = false
       useServiceStore.setState({ activeServiceId: null, services: [], isInitialized: false })
+    })
+
+    it('lists resource timing when it is the only enabled collector', async () => {
+      useServiceStore.setState({
+        activeServiceId: SVC_PANEL,
+        services: [{ id: SVC_PANEL, name: 'Test Service' }],
+        isInitialized: true,
+      })
+      mockRumStatus(true)
+      server.use(http.get('/api/services/:service_id/rum/status', () =>
+        HttpResponse.json({
+          enabled: true, capture_vitals: false, capture_performance: false,
+          capture_errors: false, capture_events: false, capture_resources: true,
+        }),
+      ))
+      renderPanel()
+      expect(await screen.findByTestId('admin-rum-capture-summary')).toHaveTextContent('Collectors: Resource Timing')
     })
 
     it('analyst + RUM not enabled: shows the empty state, not Enable/Disable controls', async () => {

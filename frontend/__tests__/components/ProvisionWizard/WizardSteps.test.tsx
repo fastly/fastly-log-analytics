@@ -1338,7 +1338,7 @@ test('LogSettingsModal Deploy POSTs body wrapped in { log_fields }', async () =>
   expect(logFieldsCall).toBeUndefined()
 })
 
-test('LogSettingsModal shows and preserves Session Scoring Fields (edge_*) when present', async () => {
+test.each(['attached', 'managed'])('LogSettingsModal preserves scoring fields and respects %s capture', async (capture) => {
   const user = userEvent.setup()
   sseState.start.mockClear()
 
@@ -1366,13 +1366,24 @@ test('LogSettingsModal shows and preserves Session Scoring Fields (edge_*) when 
 
   renderWithQuery(
     <LogSettingsModal
-      service={{ service_id: 'test-svc', name: 'Test Service', capture: 'attached' } as ServiceConfig}
+      service={{ service_id: 'test-svc', name: 'Test Service', capture } as ServiceConfig}
       open={true}
       onOpenChange={vi.fn()}
     />,
   )
 
   await waitFor(() => expect(screen.getByText('Session Scoring Fields')).toBeInTheDocument())
+  const heading = screen.getByText('Session Scoring Fields')
+  const toggle = heading.closest('div')!.querySelector('[role="checkbox"]')
+  await user.click(heading)
+  const field = screen.getByRole('checkbox', { name: /Edge Score/ })
+  if (capture === 'attached') {
+    await user.click(field)
+    expect(toggle).not.toBeChecked()
+  } else {
+    expect(toggle).toHaveAttribute('aria-disabled', 'true')
+    expect(field).toHaveAttribute('aria-disabled', 'true')
+  }
   await user.click(screen.getAllByRole('button', { name: /Next Step/i })[0])
   await waitFor(() => expect(screen.getAllByText('Define Custom Log Fields').length).toBeGreaterThan(0))
   await user.click(screen.getAllByRole('button', { name: /Next Step/i })[0])
@@ -1382,7 +1393,7 @@ test('LogSettingsModal shows and preserves Session Scoring Fields (edge_*) when 
   await waitFor(() => expect(sseState.start).toHaveBeenCalledTimes(1))
   const [, body] = sseState.start.mock.calls[0]
   expect(body.log_fields.custom_fields).toEqual([
-    expect.objectContaining({ name: 'edge_score', enabled: true }),
+    expect.objectContaining({ name: 'edge_score', enabled: capture !== 'attached' }),
   ])
 })
 

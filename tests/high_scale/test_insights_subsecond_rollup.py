@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -12,14 +11,14 @@ import pytest
 
 from backend.core.clickhouse.client import ClickHouseClient, PendingBatchSnapshot
 from backend.core.clickhouse.constants import _QUERY_SETTINGS
-from backend.high_scale.capture import ALL_CAPTURED, capture_mask
+from backend.high_scale.capture import ALL_CAPTURED, capture_mask, insight_capture_mask
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.batches import _build_network_asn
 from backend.high_scale.insights.rollup import ROLLUP_SHAPES, rollup_base_sql
 from backend.high_scale.insights.sql_queries import DETECTIONS
 from backend.repositories.utils.response_cache import invalidate_service_cache
-from tests.high_scale._ch_test_helpers import ALL_FIELDS
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, EmbeddedInsightClient
 
 pytestmark = pytest.mark.no_postgres
 
@@ -59,6 +58,7 @@ class _FakeClickHouseClient(ClickHouseClient):
                 row.setdefault("window_invalid_status", 0)
                 row.setdefault("baseline_invalid_status", 0)
                 row.setdefault("captured", ALL_CAPTURED)
+                row.setdefault("insight_mask", insight_capture_mask(ALL_FIELDS))
         return rows
 
 
@@ -654,7 +654,7 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
 @pytest.mark.parametrize("layer", ["history", "admin", "analyst"])
 def test_history_coverage_cache_distinguishes_subsecond_windows(monkeypatch: pytest.MonkeyPatch, layer: str) -> None:
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
-    enabled = frozenset({"timestamp", "ottfb"})
+    enabled = frozenset({"timestamp", "url", "ottfb"})
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: enabled)
     end = datetime(2026, 11, 28, 12, 0, 5, 100000, tzinfo=UTC)
     history_ends = []
@@ -856,11 +856,129 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
     assert res.model_dump()["fingerprint_coverage"]["tls_ciphers_sha"] == 0.4
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cached_hours_reject_unproven_map_fields(monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+    from backend.high_scale.capture import captured_sources
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    end = datetime(2025, 1, 9, 12, tzinfo=UTC)
+    fx = _Fixture()
+    fields = {"method": "GET", "city": "Denver", "region": "CO", "elapsed": 1000, "oretries": 0}
+    events = []
+    for age in (12, 10, 5, 1):
+        row = fx.request(end - timedelta(hours=age), **fields)
+        wire = {"url": row["url"], "country": "US", **fields}
+        if age == 10:
+            if legacy:
+                row["capture_v1"] = 0
+            else:
+                del wire["method"]
+                del wire["region"]
+                replay = {
+                    **wire,
+                    "_record_kind": "event",
+                    "raw_json": json.dumps(wire),
+                    "custom_fields": {"method": None, "region": None},
+                }
+                row["custom_fields"] = _extract_custom_fields(replay)
+                row["capture_v1"] = captured_sources(replay)
+        else:
+            if age == 5:
+                del wire["oretries"]
+            row["custom_fields"] = _extract_custom_fields(wire)
+            row["capture_v1"] = captured_sources(wire)
+        events.append(row)
+    fx.insert("request_facts", "request", events)
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        service = make_ch_test_service(EmbeddedInsightClient(db), SERVICE, b"")
+        for refresh in (True, False):
+            evaluator._INSIGHTS_HISTORY_CACHE.clear()
+            payload, partial = evaluator._evaluate(
+                service,
+                6,
+                6,
+                None,
+                end.isoformat(),
+                False,
+                "",
+                {},
+                frozenset({"timestamp", "url", "country", *fields}),
+                max_workers=1,
+                bypass_history_cache=refresh,
+            )
+            assert not partial
+            cards = {card["id"]: card for card in payload["insights"]}
+            for name in ("method_drift", "new_city_traffic", "origin_retries"):
+                assert cards[name]["not_evaluated"] == {"reason": "source_coverage"}, name
+            assert cards["tail_latency"]["severity"] == "clean"
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_capture_toggles_within_the_boundary_hour(monkeypatch: pytest.MonkeyPatch, filtered: bool) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
+    from backend.high_scale.capture import captured_sources
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
+    monkeypatch.setattr("backend.utils.pop_utils.get_pop_lat_lon_map", lambda: {"SJC": (37.36, -121.93)})
+    end = datetime(2025, 1, 9, 12, 30, tzinfo=UTC)
+    split = end - timedelta(hours=1)
+    fx = _Fixture()
+    fields = dict(city="Denver", region="CO", asn=64500, elapsed=1000, ja3="alpha", ja4="beta", ua="Browser")
+    rows = []
+    for when in [split - timedelta(hours=2), split - timedelta(milliseconds=1), *[split] * 25]:
+        row = fx.request(when, **fields)
+        wire = {"country": "US", "ip": row["client_ip"], "url": row["url"], **fields}
+        if when == split - timedelta(milliseconds=1):
+            for name in ("region", "asn", "elapsed", "ja4"):
+                del wire[name]
+            del wire["country"]
+            row["country"] = ""
+        row["custom_fields"] = _extract_custom_fields(wire)
+        row["capture_v1"] = captured_sources(wire)
+        rows.append(row)
+    fx.insert("request_facts", "request", rows)
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        service = make_ch_test_service(EmbeddedInsightClient(db), SERVICE, b"")
+        payload, partial = evaluator._evaluate(
+            service,
+            1,
+            2,
+            None,
+            end.isoformat(),
+            False,
+            "url != ''" if filtered else "",
+            {},
+            frozenset({"timestamp", "url", "country", "ip", *fields}),
+            max_workers=1,
+            bypass_history_cache=True,
+        )
+    assert not partial
+    cards = {card["id"]: card for card in payload["insights"]}
+    for name in ("new_country_traffic", "new_city_traffic", "new_asn_traffic", "latency_regression"):
+        assert cards[name]["not_evaluated"] == {"reason": "source_coverage"}, name
+    assert cards["tail_latency"]["severity"] == "clean"
+    assert cards["repeated_patterns_fp"]["severity"] == "clean"
+    assert cards["botnet_grouping"]["severity"] == "clean"
+
+
 @pytest.mark.parametrize("legacy_baseline", [False, True], ids=["complete", "mixed"])
 def test_insights_full_week_capture_evaluation(monkeypatch: pytest.MonkeyPatch, legacy_baseline: bool) -> None:
     from chdb.session import Session
 
-    from backend.core.clickhouse.params import _date_value
     from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields
     from backend.models.analytics import InsightsResponse
     from tests.high_scale._ch_test_helpers import make_ch_test_service
@@ -905,27 +1023,13 @@ def test_insights_full_week_capture_evaluation(monkeypatch: pytest.MonkeyPatch, 
     rows.extend([fx.request(start - timedelta(milliseconds=1)), fx.request(end)])
     fx.insert("request_facts", "request", rows)
     enabled = frozenset({"timestamp", "ip", "url", *fields})
-    lock = threading.Lock()
-
-    class EmbeddedClient:
-        _enable_cf_rewrite_in_tests = True
-
-        def execute(
-            self, sql: str, params: dict[str, Any], *, settings: Mapping[str, str] | None = None
-        ) -> list[dict[str, Any]]:
-            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in params.items()}
-            if settings:
-                sql += " SETTINGS " + ", ".join(f"{k}='{v}'" for k, v in settings.items())
-            with lock:
-                return json.loads(str(db.query(sql, "JSON", params=bound)))["data"]
-
     with Session() as db:
         db.query(
             "SET session_timezone='UTC'; SET date_time_input_format='best_effort'; "
             "SET max_threads=1; SET output_format_json_quote_64bit_integers=0"
         )
         db.query(fx.seed)
-        service = make_ch_test_service(EmbeddedClient(), SERVICE, b"")
+        service = make_ch_test_service(EmbeddedInsightClient(db), SERVICE, b"")
         payload, partial = evaluator._evaluate(
             service, 24, 168, None, end.isoformat(), False, "", {}, enabled, max_workers=1, bypass_history_cache=True
         )

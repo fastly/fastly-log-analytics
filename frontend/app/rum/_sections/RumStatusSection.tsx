@@ -218,6 +218,7 @@ export function RumStatusPanel() {
         status.capture_performance !== false && 'Performance',
         status.capture_errors !== false && 'Errors',
         status.capture_events !== false && 'Events',
+        status.capture_resources !== false && 'Resource Timing',
       ].filter(Boolean)
     : []
 

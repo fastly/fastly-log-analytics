@@ -175,7 +175,7 @@ export function RealtimeMetricCard({
 
 interface RealtimeChartProps {
   title: string
-  traces: Array<{ y: number[]; name: string; color?: string; yaxis?: 'y' | 'y2' }>
+  traces: Array<{ y: (number | null)[]; name: string; color?: string; yaxis?: 'y' | 'y2' }>
   height?: number
   className?: string
   stacked?: boolean

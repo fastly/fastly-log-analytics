@@ -25,6 +25,13 @@ const logged: LoggedHour[] = [
 ];
 
 describe("fastlyReportedFromStats", () => {
+  it("excludes earlier logged rows when Compute narrows the comparison after a sampling change", () => {
+    const reported = stats([[H0 + HOUR, 100, 1000, 90]], { from: (H0 + HOUR) / 1000 });
+    expect(fastlyReportedFromStats(reported, logged, H0, H0 + 2 * HOUR)).toMatchObject({
+      window_start: "2026-11-05T11:00:00Z", logged_requests: 95, logged_bandwidth_bytes: 950,
+    });
+  });
+
   it("compares the whole hours Fastly reported, up to the logs' coverage, with the logs over the same hours", () => {
     const got = fastlyReportedFromStats(
       stats([[H0, 100, 1000, 80], [H0 + HOUR, 100, 1000, 90], [H0 + 2 * HOUR, 100, 1000, 90]]),

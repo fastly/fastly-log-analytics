@@ -33,9 +33,10 @@ export function AlertPreview({
   threshold,
 }: AlertPreviewProps) {
   const { data: catalog } = useLogFieldsCatalog()
+  const displayField = metric === 'ttfb' ? 'ttfb_ms' : metric
   const metricField = React.useMemo(
-    () => catalog?.fields?.find((f) => f.id === metric),
-    [catalog, metric],
+    () => catalog?.fields?.find((f) => f.id === displayField),
+    [catalog, displayField],
   )
   const { timezone } = useTimezoneStore()
   const startTime = React.useMemo(() => previewData?.times?.[0], [previewData])

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
+from backend.config import is_cmcd_enabled, is_rum_enabled, is_scoring_enabled
 from backend.core.system_custom_fields import _CMCD_CUSTOM_FIELDS
 
 _CMCD_FIELD_NAMES = {cf["name"] for cf in _CMCD_CUSTOM_FIELDS}
@@ -156,9 +158,24 @@ def cmcd_snippet_names() -> list[str]:
 
 def system_feature_flags(cfg: dict[str, Any]) -> tuple[bool, bool]:
     """Return ``(scoring_enabled, cmcd_enabled)`` for a service config."""
-    scoring_enabled = bool((cfg.get("scoring") or {}).get("enabled"))
-    cmcd_enabled = bool((cfg.get("cmcd") or {}).get("enabled"))
-    return scoring_enabled, cmcd_enabled
+    return is_scoring_enabled(cfg), is_cmcd_enabled(cfg)
+
+
+def apply_cmcd_settings(cfg: dict, enabled: bool | None, mode: str | None, version: int | None) -> None:
+    if enabled is None and mode is None and version is None:
+        return
+    was_enabled = is_cmcd_enabled(cfg)
+    cmcd = dict(cfg.get("cmcd") or {})
+    cmcd["enabled"] = was_enabled if enabled is None else bool(enabled)
+    cmcd["mode"] = mode or cmcd.get("mode") or cfg.get("cmcd_mode") or "query_string"
+    cmcd["version"] = int(version) if version is not None else cmcd.get("version", cfg.get("cmcd_version", 1))
+    if cmcd["enabled"] and not was_enabled:
+        cmcd["enabled_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    elif not cmcd["enabled"]:
+        cmcd.pop("enabled_at", None)
+    cfg["cmcd"] = cmcd
+    for key in ("cmcd_enabled", "cmcd_mode", "cmcd_version"):
+        cfg.pop(key, None)
 
 
 def reconcile_system_custom_fields(
@@ -201,13 +218,22 @@ def reconcile_system_custom_fields(
 
 def reconcile_cfg_system_custom_fields(cfg: dict[str, Any]) -> list[dict]:
     """Re-assert system fields on ``cfg['log_fields']['custom_fields']`` in place."""
+    from backend.core.log_fields import format_hash
+    from backend.provision.feature_fields import claim_feature_fields
+
     scoring_enabled, cmcd_enabled = system_feature_flags(cfg)
     lf_dict = cfg.get("log_fields")
     if not isinstance(lf_dict, dict):
         lf_dict = {"schema_version": 2, "custom_fields": []}
         cfg["log_fields"] = lf_dict
+    rum_enabled = is_rum_enabled(cfg)
     reconciled = reconcile_system_custom_fields(
-        lf_dict.get("custom_fields"), scoring_enabled=scoring_enabled, cmcd_enabled=cmcd_enabled
+        lf_dict.get("custom_fields"),
+        scoring_enabled=scoring_enabled,
+        cmcd_enabled=cmcd_enabled,
+        rum_enabled=rum_enabled,
     )
     lf_dict["custom_fields"] = reconciled
+    if not rum_enabled or not claim_feature_fields(cfg, "rum"):
+        lf_dict["format_hash"] = format_hash(lf_dict)
     return reconciled

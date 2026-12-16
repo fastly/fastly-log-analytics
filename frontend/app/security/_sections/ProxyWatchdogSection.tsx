@@ -162,6 +162,7 @@ const WATCHDOG_HELP_MODAL_CONTENT: Record<
 }
 
 export interface ProxyWatchdogSectionProps {
+  enabled?: boolean
   data: SecurityData | undefined
   isLoading: boolean
   error?: Error | null
@@ -174,6 +175,7 @@ export interface ProxyWatchdogSectionProps {
 }
 
 export function ProxyWatchdogSection({
+  enabled = true,
   data,
   isLoading,
   error = null,
@@ -246,6 +248,10 @@ export function ProxyWatchdogSection({
     [buildFilteredDashboardUrl],
   )
 
+  if (!enabled) {
+    return <Card className="p-6 text-center text-muted-foreground">Proxy Watchdog unavailable. Enable rtt_min in Fastly logging.</Card>
+  }
+
   if (error) {
     return (
       <Card className="border-destructive/50 bg-destructive/5 p-6 text-center">
@@ -266,6 +272,13 @@ export function ProxyWatchdogSection({
   const trafficQuality = data?.traffic_quality ?? []
   const suspiciousIsps = data?.suspicious_isps ?? []
   const activeClients = data?.active_clients ?? []
+  if (!isLoading && !trafficQuality.length && !activeClients.length && !tunnelRequestsCount) {
+    return (
+      <Card className="p-6 text-center text-muted-foreground">
+        Proxy Watchdog unavailable. No usable rtt_min and tcp_rtt measurements in this range.
+      </Card>
+    )
+  }
 
   return (
     <div className="space-y-6">

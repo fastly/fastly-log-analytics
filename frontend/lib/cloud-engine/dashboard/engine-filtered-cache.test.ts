@@ -123,6 +123,21 @@ const range = (from: number, to: number, extra: Partial<EngineOptions> = {}): En
 });
 
 describe("filtered result cache", () => {
+  it("reuses narrow cards by selection without satisfying another dashboard", async () => {
+    const store: Store = new Map();
+    const options = range(0, 10, { filters: [], builtinFields: ["country"] });
+    const cold = await runDashboard(await selectiveSource(windows, store), options);
+    expect(Object.keys(cold.cards)).toEqual(["country"]);
+    const warm = await selectiveSource(windows, store);
+    expect(withoutStats(await runDashboard(warm, options))).toEqual(withoutStats(cold));
+    expect(warm.opened).toEqual([]);
+    const chart = await selectiveSource(windows, store);
+    const result = await runDashboard(chart, { ...options, builtinFields: [] });
+    expect(chart.opened.sort()).toEqual(["a", "b", "c", "d"]);
+    expect(result.cards).toEqual({});
+    expect(result.totalRequests).toBe(cold.totalRequests);
+  });
+
   it("scans only files without a cached filtered result and merges to the fresh scan", async () => {
     const store: Store = new Map();
     const cold = await selectiveSource(windows.slice(0, 3), store);

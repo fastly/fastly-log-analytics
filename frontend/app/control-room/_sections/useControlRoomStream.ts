@@ -9,10 +9,10 @@ import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
 
 export interface MetricsData {
-  requests_per_second: number
-  error_rate: number
-  cache_hit_ratio: number
-  bandwidth_mbps: number
+  requests_per_second: number | null
+  error_rate: number | null
+  cache_hit_ratio: number | null
+  bandwidth_mbps: number | null
   total_requests?: number
   total_hits?: number
   total_miss?: number
@@ -24,7 +24,7 @@ export interface MetricsData {
   origin_bandwidth_mbps?: number
   origin_offload?: number
   shield_requests?: number
-  shield_hit_ratio?: number
+  shield_hit_ratio?: number | null
   pass_requests?: number
   synth_requests?: number
   waf_blocked?: number
@@ -93,8 +93,8 @@ export interface MetricsData {
     errors: number
     hits: number
     miss: number
-    hit_ratio: number
-    error_rate: number
+    hit_ratio: number | null
+    error_rate: number | null
   }>
   all_pops?: Record<string, { r: number; e: number }>
 }
@@ -124,7 +124,7 @@ const EMPTY_DATA: MetricsData = {
 export function useTickHistory(allTicks: MetricsTick[]) {
   const history = useMemo<TickEntry[]>(() => {
     const entries = (allTicks.length > MAX_ENTRIES ? allTicks.slice(-MAX_ENTRIES) : allTicks).map((t) => ({
-      timestamp: new Date(t.timestamp).getTime(),
+      timestamp: t.status === 'rt_down' ? 0 : new Date(t.timestamp).getTime(),
       data: t.data,
     }))
     return entries.length < MAX_ENTRIES
@@ -133,10 +133,16 @@ export function useTickHistory(allTicks: MetricsTick[]) {
   }, [allTicks])
 
   const prevTick = allTicks.length >= 2 ? allTicks[allTicks.length - 2] : null
-  const series = useCallback((extractor: (d: MetricsData) => number): number[] => history.map((e) => extractor(e.data)), [history])
+  const series = useCallback<SeriesFn>(
+    (extractor) => history.map((entry) => {
+      const value = entry.timestamp > 0 ? extractor(entry.data) : null
+      return value != null && Number.isFinite(value) ? value : null
+    }),
+    [history],
+  )
   const rollingAvg = useCallback(
     (extractor: (d: MetricsData) => number | null | undefined, windowSize: number): number | null => {
-      const window = history.filter((e) => e.timestamp > 0).slice(-windowSize)
+      const window = history.slice(-windowSize).filter((e) => e.timestamp > 0)
       const values = window
         .map((e) => extractor(e.data))
         .filter((v): v is number => v != null && Number.isFinite(v))
@@ -509,7 +515,16 @@ export function useRealtimeStream(): RealtimeStreamState {
 }
 
 export type RollingAvgFn = (extractor: (d: MetricsData) => number | null | undefined, windowSize: number) => number | null
-export type SeriesFn = (extractor: (d: MetricsData) => number) => number[]
+type MetricExtractor = (d: MetricsData) => number | null | undefined
+export type SeriesFn = (extractor: MetricExtractor) => (number | null)[]
+
+export function statusCount(data: MetricsData, key: string) {
+  return data.status_breakdown?.[key] ?? (data.status_breakdown != null && data.total_requests != null ? 0 : null)
+}
+
+export function sparseCount(counts: Record<string, number> | undefined, key: string) {
+  return counts == null ? null : (counts[key] ?? 0)
+}
 export interface TabCommonProps {
   tick: MetricsTick | null
   rtDown: boolean
@@ -539,7 +554,7 @@ export function makeRates(rollingAvg: RollingAvgFn, fn: (d: MetricsData) => numb
 
 export function seriesTraces(
   series: SeriesFn,
-  specs: ReadonlyArray<readonly [name: string, color: string, fn: (d: MetricsData) => number, yaxis?: 'y' | 'y2']>,
+  specs: ReadonlyArray<readonly [name: string, color: string, fn: MetricExtractor, yaxis?: 'y' | 'y2']>,
 ) {
   return specs.map(([name, color, fn, yaxis]) => ({ y: series(fn), name, color, ...(yaxis ? { yaxis } : {}) }))
 }

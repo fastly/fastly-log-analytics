@@ -613,6 +613,8 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     })
 
     it('routes the TLS-fingerprint empty copy on field-active state', () => {
+      securityActiveFields.add('ja3')
+      securityActiveFields.add('ja4')
       const emptyData = partial<BotsData>({
         ngwaf_configured: true,
         ngwaf_verified_bots_ts: [],
@@ -630,7 +632,7 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       unmount()
       dataTableMock.mockClear()
 
-      securityActiveFields.add('ja3')
+      securityActiveFields.add('tls_ciphers_sha')
       render(<BotsSection {...baseProps({ data: emptyData })} />)
       expect(screen.getByText('No TLS fingerprints in this time range.')).toBeInTheDocument()
       expect(
@@ -1041,6 +1043,16 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
   })
 
   describe('ProxyWatchdogSection', () => {
+    it('does not present zero detections or offer an export without minimum RTT observations', () => {
+      securityActiveFields.add('rtt_min')
+      render(<ProxyWatchdogSection data={securityData({
+        active_proxies_count: 0, tunnel_requests_count: 0, distance_mismatches_count: 0,
+      })} isLoading={false} />)
+      expect(screen.getByText(/watchdog unavailable.*rtt_min/i)).toBeInTheDocument()
+      expect(screen.queryByText('VPN/Proxy Export Center')).not.toBeInTheDocument()
+      expect(screen.queryByText('No suspicious ISPs detected.')).not.toBeInTheDocument()
+    })
+
     it('renders stats and all card headers correctly', () => {
       const mockData = securityData()
       render(<ProxyWatchdogSection data={mockData} isLoading={false} />)

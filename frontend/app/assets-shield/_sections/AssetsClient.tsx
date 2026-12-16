@@ -111,19 +111,27 @@ export function AssetsReportContent({
     queryFn: ({ rangeBody, signal }) => postAssets(ASSETS_ROLLUP_SECTIONS, rangeBody, signal),
   })
 
+  const logFields = useActiveLogFields(activeServiceId)
+  const inactive = (field: string) =>
+    logFields.ready && !logFields.isFieldActive(field) &&
+    !(field === 'resp_header_content_encoding' && logFields.isFieldActive('content_encoding'))
+  const hotspots = ASSETS_RAW_SECTIONS.filter((section) => {
+    const field = section === 'low_ttl_assets' ? 'ttl' : 'resp_header_content_encoding'
+    return !inactive(field) && !rollupQuery.data?.missing_fields?.includes(field)
+  })
   // The URL tables always read raw rows; wait until summaries paint and their panel enters the viewport.
   const deferHotspots = rollupFirst
   const hotspotsRef = React.useRef<HTMLDivElement>(null)
   const hotspotsNear = useInViewOnce(hotspotsRef, { rootMargin: '0px', enabled: deferHotspots && rollupQuery.isSuccess })
-  const hotspotsEnabled = !rollupFirst || (rollupQuery.isSuccess && (!deferHotspots || hotspotsNear))
+  const hotspotsEnabled = !rollupFirst || (rollupQuery.isSuccess && hotspots.length > 0 && hotspotsNear)
   const bundle = useAnalyticsReportQuery<AssetsAggregates | undefined>({
     namespace: ['assets', 'aggregates'],
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: rollupFirst ? [ASSETS_RAW_SECTIONS] : [],
+    keyParts: rollupFirst ? [hotspots] : [],
     queryOptions: { enabled: hotspotsEnabled },
-    queryFn: ({ rangeBody, signal }) => postAssets(rollupFirst ? ASSETS_RAW_SECTIONS : undefined, rangeBody, signal),
+    queryFn: ({ rangeBody, signal }) => postAssets(rollupFirst ? hotspots : undefined, rangeBody, signal),
   })
 
   const summaryQuery = rollupFirst ? rollupQuery : bundle
@@ -147,7 +155,6 @@ export function AssetsReportContent({
   const getFilterQueryString = React.useCallback((assetType: string) => buildAssetFilterQueryString(assetType), [])
 
   const [activeHelp, setActiveHelp] = React.useState<AssetHelpContent | null>(null)
-  const logFields = useActiveLogFields()
 
   if (error) {
     return (
@@ -159,15 +166,18 @@ export function AssetsReportContent({
     )
   }
 
-  const breakdown = data?.asset_type_breakdown || []
+  const missingFields = ASSET_LOG_FIELDS.filter((field) =>
+    inactive(field) || summaryQuery.data?.missing_fields?.includes(field) || bundle.data?.missing_fields?.includes(field),
+  )
+  const encodingUnavailable = missingFields.includes('resp_header_content_encoding')
+  const breakdown = (data?.asset_type_breakdown || []).map((row) =>
+    encodingUnavailable ? { ...row, compression_rate: null } : row,
+  )
   const cachePerf = data?.cache_performance || []
   const compPerf = data?.compression_performance || []
   const largeUncompressed = data?.large_uncompressed_assets || []
   const lowTtl = data?.low_ttl_assets || []
   const urlFilterHrefPrefix = `/dashboard?service=${activeServiceId}${getTimeQueryString()}&filter_url=`
-  const missingFields = ASSET_LOG_FIELDS.filter((field) =>
-    data?.missing_fields?.includes(field) || (logFields.ready && !logFields.isFieldActive(field)),
-  )
 
   return (
     <div className={cn('space-y-8 transition-opacity duration-150', !embedded && 'py-6', isFetching && !isLoading && 'opacity-60 pointer-events-none')}>
@@ -189,6 +199,7 @@ export function AssetsReportContent({
         breakdown={breakdown}
         cachePerf={cachePerf}
         compPerf={compPerf}
+        encodingUnavailable={encodingUnavailable}
         isLoading={isLoading}
         activeServiceId={activeServiceId}
         getTimeQueryString={getTimeQueryString}
@@ -200,6 +211,8 @@ export function AssetsReportContent({
         <AssetsHotspotsSection
           largeUncompressed={largeUncompressed}
           lowTtl={lowTtl}
+          encodingUnavailable={encodingUnavailable}
+          ttlUnavailable={missingFields.includes('ttl')}
           isLoading={hotspotsEnabled ? !bundle.data : false}
           isDeferred={!hotspotsEnabled && !bundle.data}
           urlFilterHrefPrefix={urlFilterHrefPrefix}

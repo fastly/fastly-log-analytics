@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from backend import config as svcconfig
+from backend.core.catalog import iter_logged_catalog_entries
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import (
     RequestContext,
@@ -54,11 +57,25 @@ _HIGH_SCALE_PRESETS: list[dict[str, str]] = [
 ]
 
 
+_LOG_FIELDS = {entry["id"] for entry in iter_logged_catalog_entries()}
+
+
+def _preset_fields(sql: str) -> set[str]:
+    # The fixed catalog uses bare identifiers. Output aliases (notably "hits") aren't log inputs.
+    aliases = set(re.findall(r"\bAS\s+(\w+)", sql, re.IGNORECASE))
+    return _LOG_FIELDS.intersection(re.findall(r"\b\w+\b", sql)) - aliases
+
+
 def _get_presets(src: dict | None) -> list[dict]:
     if not src:
         return []
     table_name = _safe_table_name(src["name"])
-    return [{**preset, "sql": preset["sql"].replace("{table}", table_name)} for preset in CATALOGS["query_presets"]]
+    active = set(svcconfig.active_log_field_ids(src)) if "log_fields" in src or "active_log_field_ids" in src else None
+    return [
+        {**preset, "sql": preset["sql"].replace("{table}", table_name)}
+        for preset in CATALOGS["query_presets"]
+        if active is None or _preset_fields(preset["sql"]) <= active
+    ]
 
 
 def _redact_paths(msg: str) -> str:

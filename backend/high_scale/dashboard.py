@@ -6,6 +6,7 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio
@@ -433,6 +434,10 @@ def _coarsen_1s_interval(norm_interval: str, start: datetime | None, end: dateti
     return norm_interval
 
 
+# Cache state is always logged; URL is optional and status can be null.
+_REQUEST_COUNT_DIMENSION = "cache"
+
+
 def _time_series(
     service: HighScaleService, start_time: str | None, end_time: str | None, chart_interval: str
 ) -> list[TimeSeriesPoint]:
@@ -440,7 +445,7 @@ def _time_series(
     end = _range_value(end_time)
     clauses = [
         "service_id={service_id:String}",
-        "dimension='url'",
+        "dimension={count_dimension:String}",
         "publication_state='visible'",
         "batch_id IN ("
         "SELECT batch_id FROM high_scale_batch_publications FINAL "
@@ -449,7 +454,11 @@ def _time_series(
     ]
     interval_norm = _normalize_chart_interval(chart_interval, default="1 minute")
     bucket_seconds = chart_interval_seconds(interval_norm, default=60)
-    params: dict[str, Any] = {"service_id": service.service_id, "bucket_seconds": bucket_seconds}
+    params: dict[str, Any] = {
+        "service_id": service.service_id,
+        "bucket_seconds": bucket_seconds,
+        "count_dimension": _REQUEST_COUNT_DIMENSION,
+    }
     if start is not None:
         clauses.append("bucket_start >= {start:DateTime64(3)}")
         params["start"] = start
@@ -471,7 +480,7 @@ def _time_series(
         rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
         union_sql = (
             "SELECT bucket_start, sum(request_count) AS request_count FROM request_aggregates_1h "
-            "WHERE service_id={service_id:String} AND dimension='url' "
+            "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
             "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {rollup_fence} "
             "GROUP BY bucket_start"
@@ -479,7 +488,7 @@ def _time_series(
         if edge_clause is not None:
             union_sql += (
                 " UNION ALL SELECT bucket_start, sum(request_count) AS request_count FROM request_aggregates "
-                "WHERE service_id={service_id:String} AND dimension='url' "
+                "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
                 f"AND {edge_clause} AND publication_state='visible' AND batch_id IN ("
                 "SELECT batch_id FROM high_scale_batch_publications FINAL "
                 "WHERE service_id={service_id:String} AND domain='request_aggregate' "
@@ -796,6 +805,42 @@ def _facts_time_series_with_count(
     )
 
 
+_CUSTOM_CARD_BATCH_SIZE = 8
+
+
+def _exact_card_sql(
+    fields: Sequence[str],
+    where: str,
+    *,
+    limit: int,
+    prewhere: bool,
+    weighted: bool = False,
+    include_bots: bool = False,
+    include_totals: bool = False,
+) -> str:
+    pair_exprs = [f"('{f}', {_field_sql_column(f)})" for f in fields]
+    if include_bots:
+        pair_exprs.append(
+            "('__ngwaf_bot__', if(custom_fields['ngwaf_bot'] != '', "
+            "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), ''))"
+        )
+    pairs_sql = ", ".join(pair_exprs)
+    if prewhere:
+        carry_weight = ", custom_fields" if weighted else ""
+        source = (
+            f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs{carry_weight} "
+            f"FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
+        )
+    else:
+        source = f"FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
+    count_sql = _weighted_count() if weighted else "count()"
+    totals = f", sum({count_sql}) OVER (PARTITION BY field_name) AS nn_total" if include_totals else ""
+    return (
+        f"SELECT pair.1 AS field_name, pair.2 AS v, {count_sql} AS c{totals} {source} "
+        f"GROUP BY field_name, v ORDER BY field_name ASC, c DESC, v ASC LIMIT {limit} BY field_name"
+    )
+
+
 def _filtered_aggregates(
     service: HighScaleService,
     req: AggregatesRequest,
@@ -962,30 +1007,16 @@ def _filtered_aggregates(
                     inline_ts_buckets.append(TimeSeriesPoint(time=b_str, value=float(x["count"])))
             return out
 
-        pair_exprs = [f"('{f}', {_field_sql_column(f)})" for f in chunk]
-        if include_bots:
-            pair_exprs.append(
-                "('__ngwaf_bot__', if(custom_fields['ngwaf_bot'] != '', "
-                "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), ''))"
-            )
-        pairs_sql = ", ".join(pair_exprs)
         has_merge = any(f in _MERGE_CARD_FIELDS for f in chunk)
         limit_by = 1000 if include_bots else (250 if (want_map and "country" in chunk) or has_merge else 10)
-        if not has_non_publication_subquery(eff_where):
-            sql = (
-                f"SELECT pair.1 AS field_name, pair.2 AS v, {count_sql} AS c "
-                f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs, custom_fields "
-                f"FROM request_facts PREWHERE {eff_where}) "
-                f"ARRAY JOIN pairs AS pair "
-                f"GROUP BY field_name, v ORDER BY field_name ASC, c DESC, v ASC LIMIT {limit_by} BY field_name"
-            )
-        else:
-            sql = (
-                f"SELECT pair.1 AS field_name, pair.2 AS v, {count_sql} AS c "
-                f"FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair "
-                f"WHERE {eff_where} AND v != '' "
-                f"GROUP BY field_name, v ORDER BY field_name ASC, c DESC, v ASC LIMIT {limit_by} BY field_name"
-            )
+        sql = _exact_card_sql(
+            chunk,
+            eff_where,
+            limit=limit_by,
+            prewhere=not has_non_publication_subquery(eff_where),
+            weighted=weighted,
+            include_bots=include_bots,
+        )
         rows = service.client.execute(sql, params)
         out = {f: [] for f in chunk}
         out.update(direct_out)
@@ -1315,9 +1346,9 @@ def dashboard_aggregates(
         want_time_series, want_map, want_top_n = _panels(req)
         top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
         dim_fields_to_query = [f for f in fields_to_query if f in _FIELD_DIMENSIONS]
-        extra_fact_fields = [f for f in top_fields if f not in _FIELD_DIMENSIONS]
-        if "url" not in dim_fields_to_query:
-            dim_fields_to_query.append("url")
+        extra_fact_fields = dict.fromkeys(f for f in top_fields if f not in _FIELD_DIMENSIONS)
+        if _REQUEST_COUNT_DIMENSION not in dim_fields_to_query:
+            dim_fields_to_query.append(_REQUEST_COUNT_DIMENSION)
         for vfield, backing_key in _VIRTUAL_CSV_COLUMNS.items():
             if vfield in top_fields and vfield in _FIELD_DIMENSIONS and backing_key not in dim_fields_to_query:
                 dim_fields_to_query.append(backing_key)
@@ -1353,7 +1384,7 @@ def dashboard_aggregates(
             responses = trace.run("aggregates_batch", _run_agg_batch, source="projection")
             raw_projection_ts = None
 
-        total_request_count = responses["url"].request_count
+        total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count
 
         extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
         if extra_fact_fields and is_real_ch:
@@ -1367,38 +1398,37 @@ def dashboard_aggregates(
                 extra_params["end"] = end.astimezone(UTC)
                 fact_clauses.append("event_timestamp < {end:DateTime64(3)}")
             fact_clauses.append(fence)
-            fact_where = "PREWHERE " + " AND ".join(fact_clauses)
-            for ef in extra_fact_fields:
+            fact_where = " AND ".join(fact_clauses)
+            custom_fields = (f for f in extra_fact_fields if f not in _VIRTUAL_CSV_COLUMNS)
+            for idx, chunk in enumerate(batched(custom_fields, _CUSTOM_CARD_BATCH_SIZE)):
+                sql = _exact_card_sql(chunk, fact_where, limit=10, prewhere=True, include_totals=True)
                 try:
-                    if ef in _VIRTUAL_CSV_COLUMNS:
-                        bkey = _VIRTUAL_CSV_COLUMNS[ef]
-                        fb_rows = service.client.execute(
-                            f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
-                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
-                            f"{fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
-                            "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
-                            extra_params,
-                        )
-                        ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
-                        ef_total = (
-                            int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
-                        )
-                        extra_responses[ef] = (ef_entries, ef_total)
-                    else:
-                        ef_col = _field_sql_column(ef)
-                        fb_rows = service.client.execute(
-                            f"SELECT {ef_col} AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
-                            f"FROM request_facts {fact_where} AND {ef_col} != '' "
-                            "GROUP BY v ORDER BY cnt DESC LIMIT 10",
-                            extra_params,
-                        )
-                        ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
-                        ef_total = (
-                            int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
-                        )
-                        extra_responses[ef] = (ef_entries, ef_total)
+                    rows = trace.run(
+                        f"custom_cards.{idx}", partial(service.client.execute, sql, extra_params), source="fact"
+                    )
                 except ClickHouseError:
-                    extra_responses[ef] = ([], 0)
+                    continue
+                for row in rows:
+                    entries, _ = extra_responses.setdefault(str(row["field_name"]), ([], int(row["nn_total"])))
+                    entries.append((str(row["v"]), int(row["c"])))
+            for ef, bkey in _VIRTUAL_CSV_COLUMNS.items():
+                if ef not in extra_fact_fields:
+                    continue
+                sql = (
+                    f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
+                    f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                    f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
+                    "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100"
+                )
+                try:
+                    fb_rows = trace.run(
+                        f"{ef}_fallback", partial(service.client.execute, sql, extra_params), source="fact"
+                    )
+                except ClickHouseError:
+                    continue
+                ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
+                ef_total = int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
+                extra_responses[ef] = (ef_entries, ef_total)
 
         data: dict[str, FieldAggregate] = {}
         for field in top_fields:

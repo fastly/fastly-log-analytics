@@ -45,6 +45,8 @@ pub const INS_IP_K: usize = 500;
 pub const INS_ASN_K: usize = 500;
 pub const ASSET_URL_K: usize = 500;
 pub const SHIELD_ROUTE_K: usize = 500;
+pub(super) const ASSET_RULE_VERSION: u8 = 2;
+pub(super) const METRO_CITY: &str = "metro_city";
 /// ASNs kept in `series5` per window and hour bundle: 4x the 30 a day bundle writes.
 pub const SERIES_ASN_K: usize = 120;
 /// Cities kept in `series5` per window and hour bundle (the /network map): 4x the 50 a day
@@ -1754,13 +1756,13 @@ impl MapCell {
         }
     }
 
-    fn push(&self, out: &mut Out, bucket: i64, value: &str) {
+    fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
         let rtt = self.rtt.to_bytes();
         let metro = self.metro.map(|m| m.to_string());
         let mut row = vec![
             (C::Bundle, V::S("series5")),
             (C::Bucket, V::I(bucket)),
-            (C::FieldName, V::S("city")),
+            (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::CacheStateV2Requests, V::I(self.requests)),
@@ -2115,10 +2117,13 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-/// The Assets & Shield asset type from the URL's extension, as High-Scale's `_ASSET_TYPE_CASE`
-/// and `assets.ts` `ASSET_TYPE_SQL` classify it.
-fn url_asset_type(url: &str) -> &'static str {
-    let ends = |exts: &[&str]| exts.iter().any(|ext| ends_with_ci(url, ext));
+/// `assets.ts` classifies the path only, not extensions in a query or fragment.
+fn asset_path(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn url_asset_type(path: &str) -> &'static str {
+    let ends = |exts: &[&str]| exts.iter().any(|ext| ends_with_ci(path, ext));
     if ends(&[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"]) {
         "Images"
     } else if ends(&[
@@ -2137,27 +2142,25 @@ fn url_asset_type(url: &str) -> &'static str {
     }
 }
 
-/// Whether High-Scale counts the URL as compressible text.
-fn url_compressible(url: &str) -> bool {
+fn url_compressible(path: &str) -> bool {
     [".js", ".mjs", ".css", ".svg", ".html", ".json"]
         .iter()
-        .any(|ext| ends_with_ci(url, ext))
+        .any(|ext| ends_with_ci(path, ext))
 }
 
-/// High-Scale's `content_encoding_norm`: `br`, `gzip`, the logged value, or `uncompressed`.
 fn encoding_norm(encoding: Option<&str>) -> &str {
     match encoding.unwrap_or("") {
         "" => "uncompressed",
         e if contains_ci(e, "br") => "br",
         e if contains_ci(e, "gzip") => "gzip",
+        e if contains_ci(e, "zstd") => "zstd",
         e => e,
     }
 }
 
-/// High-Scale's `is_compressed`: exactly `gzip`, `br` or `deflate`, in any case.
 fn encoding_compressed(encoding: Option<&str>) -> bool {
     let e = encoding.unwrap_or("");
-    ["gzip", "br", "deflate"]
+    ["gzip", "br", "deflate", "zstd"]
         .iter()
         .any(|c| e.eq_ignore_ascii_case(c))
 }
@@ -2167,7 +2170,7 @@ mod asset_rule_tests {
     use super::*;
 
     #[test]
-    fn assets_follow_the_high_scale_url_and_encoding_rules() {
+    fn assets_follow_the_raw_url_and_encoding_rules() {
         for (url, kind) in [
             ("/a/LOGO.PNG", "Images"),
             ("/r.pdf", "Documents"),
@@ -2175,9 +2178,9 @@ mod asset_rule_tests {
             ("/f.woff2", "Fonts"),
             ("/s/seg.ts", "Video"),
             ("/login", "API/Dynamic"),
-            ("/x.js?v=1", "API/Dynamic"),
+            ("/x.js?v=1", "JavaScript/CSS"),
         ] {
-            assert_eq!(url_asset_type(url), kind, "{url}");
+            assert_eq!(url_asset_type(asset_path(url)), kind, "{url}");
         }
         assert!(
             url_compressible("/i.SVG")
@@ -2188,7 +2191,7 @@ mod asset_rule_tests {
         assert_eq!(encoding_norm(Some("")), "uncompressed");
         assert_eq!(encoding_norm(Some("gzip, br")), "br");
         assert_eq!(encoding_norm(Some("GZIP")), "gzip");
-        assert_eq!(encoding_norm(Some("zstd")), "zstd");
+        assert_eq!(encoding_norm(Some("ZSTD")), "zstd");
         assert!(encoding_compressed(Some("Deflate")) && !encoding_compressed(Some("gzip, br")));
     }
 }
@@ -2636,7 +2639,7 @@ fn write_v3<'a>(
     let mut by_asn: FastMap<(i64, Cow<str>), Series> = FastMap::default();
     let mut header_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
-    // `[asset_type, cache, encoding_norm, compressed, compressible]`, by High-Scale's rules.
+    // `[asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     let mut assets: FastMap<(&str, Cow<str>, &str, bool, bool), Asset> = FastMap::default();
     // Max-heap of the smallest sample keys: (key, ts, batch, row).
     let mut sample: std::collections::BinaryHeap<SampleAt> =
@@ -2652,6 +2655,7 @@ fn write_v3<'a>(
     let mut by_raw_asn: FastMap<Cow<str>, UrlAgg> = FastMap::default();
     let mut ttl_buckets: FastMap<&'static str, i64> = FastMap::default();
     let mut map_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
+    let mut metro_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
     let mut quality = Quality::default();
     let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
     let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
@@ -2757,6 +2761,12 @@ fn write_v3<'a>(
                 .add(&n, true);
             if let Some(city) = city {
                 map_cells.entry((step, country, city)).or_default().add(&n);
+                if n.metro.is_some() {
+                    metro_cells
+                        .entry((step, country, city))
+                        .or_default()
+                        .add(&n);
+                }
             }
 
             quality.requests += 1;
@@ -2800,14 +2810,15 @@ fn write_v3<'a>(
             }
 
             let url = c.url.get(i, false);
+            let path = asset_path(url.unwrap_or(""));
             let encoding = c.encoding.get(i, true);
             let a = assets
                 .entry((
-                    url_asset_type(url.unwrap_or("")),
-                    ascii_case(c.cache.get(i, true).unwrap_or("OTHER"), true),
+                    url_asset_type(path),
+                    ascii_case(c.cache.get(i, true).unwrap_or("UNKNOWN"), true),
                     encoding_norm(encoding),
                     encoding_compressed(encoding),
-                    url_compressible(url.unwrap_or("")),
+                    url_compressible(path),
                 ))
                 .or_default();
             a.requests += 1;
@@ -3015,19 +3026,20 @@ fn write_v3<'a>(
         series_row(out, *step, "asn", value, s);
     }
     drop(asn);
-    let cells: FastMap<(i64, Cow<str>), MapCell> = map_cells
-        .into_iter()
-        .map(|((step, country, city), cell)| {
-            let key = serde_json::to_string(&(country, city)).expect("strings serialize");
-            ((step, Cow::Owned(key)), cell)
-        })
-        .collect();
-    let (cities, total, truncated) = top_timed(cells, |c| c.requests, SERIES_CITY_K);
-    push_total(out, bucket, "series5", "city", total, truncated);
-    for (step, value, cell) in &cities {
-        cell.push(out, *step, value);
+    for (field, cells) in [("city", map_cells), (METRO_CITY, metro_cells)] {
+        let cells: FastMap<(i64, Cow<str>), MapCell> = cells
+            .into_iter()
+            .map(|((step, country, city), cell)| {
+                let key = serde_json::to_string(&(country, city)).expect("strings serialize");
+                ((step, Cow::Owned(key)), cell)
+            })
+            .collect();
+        let (cities, total, truncated) = top_timed(cells, |c| c.requests, SERIES_CITY_K);
+        push_total(out, bucket, "series5", field, total, truncated);
+        for (step, value, cell) in &cities {
+            cell.push(out, *step, field, value);
+        }
     }
-    drop(cities);
     // Accumulated per minute; the five-minute rows merge them.
     let mut origin_series5: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
     for ((minute, value), s) in &origin_series {
@@ -3073,9 +3085,15 @@ fn write_v3<'a>(
     let truncated = assets.len() > DIM_K;
     let kept = top_keys(
         assets.iter().map(|(k, a)| {
-            let value =
-                serde_json::to_string(&(k.0, k.1.as_ref(), k.2, u8::from(k.3), u8::from(k.4)))
-                    .expect("strings serialize");
+            let value = serde_json::to_string(&(
+                k.0,
+                k.1.as_ref(),
+                k.2,
+                u8::from(k.3),
+                u8::from(k.4),
+                ASSET_RULE_VERSION,
+            ))
+            .expect("strings serialize");
             (k, a.requests, value)
         }),
         DIM_K,

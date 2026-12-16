@@ -114,7 +114,7 @@ _IMPOSSIBLE_DISTANCE = (
     f"multiIf(rtt_min IS NULL OR rtt_min >= 200000 OR lat IS NULL OR lon IS NULL, 0, "
     f"ifNull({_DISTANCE_KM} > (rtt_min / 1000.0 * 100.0 + 150.0), 0))"
 )
-_TUNNEL = "ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.1, 0)"
+_TUNNEL = "ifNull(rtt_min > 0 AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.1, 0)"
 
 
 @dataclass(frozen=True)
@@ -1491,7 +1491,7 @@ _PROXY_SOURCE = (
     "toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt, "
     "toFloat64OrNull(custom_fields['lat']) AS lat, toFloat64OrNull(custom_fields['lon']) AS lon, "
     f"toInt64OrNull(custom_fields['asn']) AS asn, {_POP_LAT} AS pop_lat, {_POP_LON} AS pop_lon "
-    "FROM request_facts WHERE __WHERE__ AND custom_fields['rtt_min'] != '')"
+    "FROM request_facts WHERE __WHERE__ AND toFloat64OrNull(custom_fields['rtt_min']) > 0)"
 )
 
 
@@ -1523,8 +1523,8 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             "countIf(is_tunnel OR is_imp) AS total_requests_count, "
             "uniqCombined64If(ip, is_imp) AS distance_mismatches_count, "
             "countIf(is_tunnel) AS q_tunnel, "
-            "countIf(NOT is_tunnel AND tcp_rtt > 0 AND rtt_min IS NOT NULL AND rtt_min / tcp_rtt < 0.7) AS q_wifi, "
-            f"(SELECT count() FROM request_facts PREWHERE __WHERE__{pk_sample}) AS q_total, "
+            "countIf(NOT is_tunnel AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.7) AS q_wifi, "
+            "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total, "
             "sumMap(if(is_tunnel, [ifNull(asn, -1)], []), if(is_tunnel, [toUInt64(1)], [])) AS isp_map, "
             "groupArraySortedIf(100)("
             "tuple("
@@ -1554,7 +1554,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             f"if({need_geo}, {_POP_LAT_FAST}, NULL) AS pop_lat, "
             f"if({need_geo}, {_POP_LON_FAST}, NULL) AS pop_lon "
             f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['rtt_min'] != ''"
-            ")))"
+            ") WHERE rtt_min > 0))"
         )
         comb_rows = _run(service, scope, "proxies_combined", proxies_sql)
         comb = comb_rows[0] if comb_rows else {}
@@ -1621,12 +1621,11 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 service,
                 scope,
                 "traffic_quality",
-                "SELECT multiIf(rtt_min IS NULL OR tcp_rtt IS NULL, 'Direct Connection', "
-                "tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.1, 'Active Tunnel / Proxy', "
-                "tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.7, 'WiFi / Mobile', 'Direct Connection') AS type, count() AS count "
+                "SELECT multiIf(rtt_min / tcp_rtt < 0.1, 'Active Tunnel / Proxy', "
+                "rtt_min / tcp_rtt < 0.7, 'WiFi / Mobile', 'Direct Connection') AS type, count() AS count "
                 "FROM (SELECT toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
                 "toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt FROM request_facts WHERE __WHERE__) "
-                "GROUP BY type ORDER BY count DESC",
+                "WHERE rtt_min > 0 AND tcp_rtt > 0 GROUP BY type ORDER BY count DESC",
             )
 
         def _q_isps():

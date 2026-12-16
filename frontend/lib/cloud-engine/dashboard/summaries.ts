@@ -33,8 +33,20 @@ export type CardField = (typeof CARD_FIELDS)[number];
 export type CustomCard = {
   id: string;
   label: string;
-  type: "string" | "number" | "boolean";
+  type: "string" | "number" | "bigint" | "boolean";
 };
+
+export const CUSTOM_DUCKDB_TYPES = {
+  string: "VARCHAR",
+  number: "DOUBLE",
+  bigint: "BIGINT",
+  boolean: "BOOLEAN",
+} as const;
+
+export function integerScalar(value: bigint): number | string {
+  const numeric = Number(value);
+  return Number.isSafeInteger(numeric) ? numeric : String(value);
+}
 
 const SYSTEM_EXACT = new Set<string>(GENERATED_CANONICAL_SYSTEM_FIELD_NAMES);
 const SYSTEM_PREFIXES = [...GENERATED_SYSTEM_FIELD_PREFIXES, "rum_", "lt_", "_"];
@@ -104,6 +116,7 @@ export function summaryValue(
   value: string,
   type?: CustomField["type"],
 ): Scalar | null {
+  if (type === "bigint") return /^-?\d+$/.test(value) ? integerScalar(BigInt(value)) : null;
   if (type === "boolean" || (!type && BOOLEAN_FIELDS.has(field))) return value === "true";
   if (type === "number" || (!type && NUMBER_FIELDS.has(field))) {
     const n = Number(value);
@@ -1038,7 +1051,7 @@ export type DecodedSummary = {
   rollup: FileRollupData;
   /** Source fields present in every row represented by the summary. */
   sourceFields?: ReadonlySet<string>;
-  /** Card fields absent from this pre-existing summary whose source field was captured. */
+  /** Cards requiring raw data: captured built-ins or custom fields without a total. */
   missingFields?: string[];
   /** Card fields whose values were cut to the top K in some source. */
   truncated: string[];

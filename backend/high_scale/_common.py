@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Protocol, overload
 from urllib.parse import unquote
@@ -625,14 +626,14 @@ def _integral_decimal(value: Any) -> int | None:
     return None
 
 
-def _custom_integer_limits(service_id: str) -> dict[str, int]:
+def _custom_filter_types(service_id: str) -> dict[str, str]:
     from backend import config as svcconfig
 
     lf = get_lf_config(svcconfig.load_config(service_id) or {})
     return {
-        field["name"]: 2**63 if field["sql_type"] == "BIGINT" else 2**31
+        field["name"]: field["sql_type"]
         for field in lf.get("custom_fields", [])
-        if isinstance(field, dict) and field.get("enabled", True) and field.get("sql_type") in ("INTEGER", "BIGINT")
+        if isinstance(field, dict) and field.get("enabled", True) and field.get("name") and field.get("sql_type")
     }
 
 
@@ -642,7 +643,7 @@ def request_filter_clauses(
     """Return ``(clauses, params)`` AND-ing every non-empty filter in ``filters``."""
     clauses: list[str] = []
     params: dict[str, Any] = {}
-    integer_limits: dict[str, int] | None = None
+    custom_types: dict[str, str] | None = None
     flattened = [
         (k, s) for k, raw_spec in (filters or {}).items() if k != "filter_mode" for s in iter_filter_specs(raw_spec)
     ]
@@ -694,6 +695,17 @@ def request_filter_clauses(
             joiner = " OR " if include else " AND "
             clauses.append(f"({joiner.join(parts)})")
             continue
+        custom_type = None
+        is_custom = key not in _BUILTIN_FIELDS and key not in _COLUMNS
+        if (
+            service_id
+            and is_custom
+            and mode not in ("~", "!~")
+            and any(str(v).strip().lower() in ("true", "false") or finite_float(v) is not None for v in concrete)
+        ):
+            if custom_types is None:
+                custom_types = _custom_filter_types(service_id)
+            custom_type = custom_types.get(key)
         if mode in (">", "<", ">=", "<="):
             if key in _COLUMNS:
                 raw_num_col = _COLUMNS[key]
@@ -712,6 +724,13 @@ def request_filter_clauses(
                 if not math.isfinite(num_val):
                     raise ValueError(f"numeric comparison requires a finite number, got {value!r}")
                 name = f"{prefix}_{i}_{j}"
+                if custom_type in ("INTEGER", "BIGINT"):
+                    rounding = ROUND_FLOOR if mode in (">", "<=") else ROUND_CEILING
+                    threshold = Decimal(str(value)).to_integral_value(rounding=rounding)
+                    params[name] = int(max(Decimal(-(2**63) - 1), min(threshold, Decimal(2**63))))
+                    integer = f"toInt128OrNull(replaceRegexpOne({raw_num_col}, '[.]0+$', ''))"
+                    num_preds.append(f"{integer} {mode} {{{name}:Int128}}")
+                    continue
                 params[name] = num_val
                 num_preds.append(f"toFloat64OrNull({raw_num_col}) {mode} {{{name}:Float64}}")
             if len(concrete) != len(values):
@@ -767,10 +786,25 @@ def request_filter_clauses(
         for j, value in enumerate(concrete):
             name = f"{prefix}_{i}_{j}"
             str_val = str(value)
-            if service_id and key not in _BUILTIN_FIELDS and (number := _integral_decimal(value)) is not None:
-                if integer_limits is None:
-                    integer_limits = _custom_integer_limits(service_id)
-                if (limit := integer_limits.get(key)) and -limit <= number < limit:
+            if is_custom and "*" in str_val:
+                params[name] = "^" + ".*".join(re.escape(part) for part in str_val.split("*")) + "$"
+                predicate = f"({column} != '' AND match({column}, {{{name}:String}}))"
+                parts.append(predicate if include else f"NOT {predicate}")
+                continue
+            if custom_type == "BOOLEAN" and (lowered := str_val.strip().lower()) in ("true", "1", "false", "0"):
+                params[name] = "true" if lowered in ("true", "1") else "false"
+                alias = "1" if params[name] == "true" else "0"
+                op = "IN" if include else "NOT IN"
+                parts.append(f"lower(trimBoth({column})) {op} ({{{name}:String}}, '{alias}')")
+                continue
+            if custom_type == "DOUBLE" and (numeric := finite_float(value)) is not None:
+                params[name] = numeric
+                predicate = f"ifNull(toFloat64OrNull(trimBoth({column})) = {{{name}:Float64}}, false)"
+                parts.append(predicate if include else f"NOT {predicate}")
+                continue
+            if custom_type in ("INTEGER", "BIGINT") and (number := _integral_decimal(value)) is not None:
+                limit = 2**63 if custom_type == "BIGINT" else 2**31
+                if -limit <= number < limit:
                     # The Map retains the source spelling. Never round BIGINTs through Float64.
                     digits = "-?0" if number == 0 else str(number)
                     params[name] = f"^{digits}([.]0+)?$"

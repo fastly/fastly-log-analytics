@@ -221,6 +221,28 @@ def test_evaluate_alert_zscore_triggers_and_validates_wire_model() -> None:
     assert resp.data.triggered == 1
 
 
+@pytest.mark.no_postgres
+def test_disabled_origin_ttfb_blocks_cached_preview_and_evaluation(monkeypatch) -> None:
+    from starlette.requests import Request
+
+    alert = _make_alert(metric="ttfb", category="performance")
+    src = {"name": "prod"}
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    monkeypatch.setattr(alerts_mod.svcconfig, "get_status", lambda sid: {})
+    monkeypatch.setattr(alerts_mod, "get_source_for_service", lambda sid: src)
+    monkeypatch.setattr(alerts_mod.svcconfig, "load_config", lambda sid: {"active_log_field_ids": ["ttfb"]})
+    key = alerts_mod._alert_preview_cache_key(src, "logs_prod", alert, 4)
+    with patch.object(alerts_mod, "_resolve_ch_client", side_effect=AssertionError("unexpected query")) as resolve:
+        cached = {"times": [], "values": [], "type": "absolute"}
+        monkeypatch.setitem(alerts_mod._ALERT_PREVIEW_CACHE, key, cached)
+        assert alerts_mod.get_cached_alert_preview(src, "logs_prod", alert, 4) == cached
+        assert alerts_mod._evaluate_alert("svc-123", src, alert.model_dump()) == (False, None, None, None)
+        response = alerts_mod.preview_alert(alert, Request({"type": "http", "headers": []}), 4)
+        assert response.data is None
+        assert "ottfb" in (response.error or "")
+        resolve.assert_not_called()
+
+
 def test_preview_alert_series_relative_naive_datetime_alignment_and_contract() -> None:
     t0 = datetime(2026, 11, 18, 12, 0, 0)
     t1 = datetime(2026, 11, 18, 12, 15, 0)

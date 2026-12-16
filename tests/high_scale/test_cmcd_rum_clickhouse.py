@@ -269,6 +269,64 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     assert res["bitrate_ladder"][0]["tier"] == "2.5–5 Mbps (1080p)"
 
 
+@pytest.mark.parametrize("fold_probe", [False, True])
+def test_cmcd_mixed_sid_coverage_retains_only_measured_request_metrics(
+    monkeypatch: pytest.MonkeyPatch, fold_probe: bool
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* cmcd:timeseries */" in sql or "/* cmcd:probe */" in sql:
+            return [
+                {
+                    "is_probe": 1,
+                    "events": 2,
+                    "missing_sid": 1,
+                    "sessions": 1,
+                    "concurrent_sessions": 1,
+                    "has_country": 1,
+                    "has_asn": 1,
+                    "has_br": 1,
+                    "has_bs": 1,
+                    "has_st": 1,
+                    "has_cid": 1,
+                    "avg_br_all": 1750,
+                    "avg_bitrate_all": 1750,
+                }
+            ]
+        if "/* cmcd:session_breakdowns */" in sql:
+            return [
+                {"kind": kind, "k": key, "session_count": 1, "rebuffer_rate": 100, "avg_br_all": 1750}
+                for kind, key in (("country", "US"), ("asn", "7922"), ("content", "show"))
+            ]
+        if "/* cmcd:breakdowns */" in sql:
+            return [
+                {"kind": "ladder", "k": "2", "session_count": 1, "request_count": 2, "rebuffer_rate": 50},
+                {"kind": "st", "k": "l", "session_count": 1, "request_count": 2},
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    sections = (
+        None
+        if fold_probe
+        else {"overview", "top_content", "rebuffer_by_country", "rebuffer_by_asn", "bitrate_ladder", "stream_type_dist"}
+    )
+    res = hs_cmcd.cmcd_aggregates(
+        _service(client), CmcdRequest(), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z", sections, False
+    )
+    model = CmcdAggregatesResponse.model_validate(res)
+    assert model.overview is not None and model.overview.active_sessions is None
+    assert model.overview.peak_viewers is None and model.overview.rebuffer_rate is None
+    assert model.overview.avg_bitrate == 1750
+    assert not model.sessions_ts and not model.session_duration_dist
+    assert not model.rebuffer_by_country and not model.rebuffer_by_asn
+    assert model.top_content[0].session_count is None and model.top_content[0].avg_bitrate == 1750
+    assert model.bitrate_ladder[0].session_count is None and model.bitrate_ladder[0].rebuffer_rate == 50
+    assert model.stream_type_dist[0].session_count is None and model.stream_type_dist[0].request_count == 2
+    assert any(" AS missing_sid" in sql and "OR mapContains(cmcd, 'br')" in sql for sql, _, _ in client.calls)
+
+
 def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -439,6 +497,27 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
     assert True in seen_sampled and False in seen_sampled
     assert sparse_res["has_data"] is True
     assert sparse_res["overview"]["active_sessions"] == 12
+
+    def _handler_mixed(sql: str, p: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = _handler_populated(sql, p)
+        for row in rows:
+            if row.get("is_probe"):
+                row["missing_sid"] = 1
+        return rows
+
+    mixed_client = _FakeRealCHClient(_handler_mixed)
+    mixed = hs_cmcd.cmcd_aggregates(
+        _service(mixed_client, "svc-ch-mixed"),
+        CmcdRequest(bucket_seconds=3600, top_n=10),
+        start_30d.isoformat(),
+        end.isoformat(),
+        None,
+        False,
+    )
+    assert "cmcd['sid'] = '' OR cityHash64" in mixed_client.calls[0][0]
+    assert mixed["overview"]["active_sessions"] is None
+    assert mixed["bitrate_ladder"][0]["request_count"] == 25
+    assert "sampled" not in mixed["_approx_note"]
 
 
 def test_cmcd_request_facts_filter_path_also_uses_prewhere(monkeypatch: pytest.MonkeyPatch) -> None:

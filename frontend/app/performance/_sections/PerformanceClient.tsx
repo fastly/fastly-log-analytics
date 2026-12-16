@@ -1,6 +1,7 @@
 'use client'
 
 import React from 'react'
+import type { SortingState } from '@tanstack/react-table'
 import { parseAsStringLiteral, useQueryState } from 'nuqs'
 import { Clock, Network, Server, Shield, Zap } from 'lucide-react'
 import { client, unwrapClient } from '@/lib/api'
@@ -10,7 +11,7 @@ import {
   useReportPageState,
 } from '@/hooks/useReportPageState'
 import { PlotlyChart } from '@/components/PlotlyChart'
-import { ColumnVisibilityDropdown, DataTable } from '@/components/DataTable'
+import { ColumnVisibilityDropdown, DataTable, type DataTableProps } from '@/components/DataTable'
 import { ReportLayout } from '@/components/ReportLayout'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { approxMark, boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
@@ -43,6 +44,34 @@ export {
 } from './PerformanceHelp'
 
 type PerformanceSection = NonNullable<components['schemas']['PerformanceRequest']['sections']>[number]
+type RankingMetric = (typeof PERF_SORT_BY)[number]
+
+function RankingTable<T extends object>({
+  data, dimension, metric, onMetricChange, ...props
+}: DataTableProps<T> & {
+  dimension: 'url' | 'asn'
+  metric: RankingMetric
+  onMetricChange: (metric: RankingMetric) => void
+}) {
+  const [sorting, setSorting] = React.useState<SortingState>([{ id: metric, desc: true }])
+  const changeSort = (next: SortingState) => {
+    const rank = PERF_SORT_BY.find((key) => key === next[0]?.id)
+    if (rank && rank !== metric) onMetricChange(rank)
+    else setSorting(next)
+  }
+  const sorted = React.useMemo(() => (data ?? []).toSorted((a, b) => {
+    for (const { id, desc } of sorting) {
+      const av = a[id as keyof T]
+      const bv = b[id as keyof T]
+      const order = typeof av === 'string' && typeof bv === 'string'
+        ? av.localeCompare(bv, undefined, { numeric: true })
+        : Number(av) - Number(bv)
+      if (order) return desc ? -order : order
+    }
+    return comparePerfRankingRows(a, b, metric, dimension)
+  }), [data, dimension, metric, sorting])
+  return <DataTable {...props} data={sorted} sorting={sorting} onSortingChange={changeSort} hideToolbar />
+}
 
 interface PerformanceBodyProps {
   activeServiceId: string | null
@@ -77,13 +106,13 @@ function PerformanceBody({
   setAsnVisibility,
   onAsnVisChange,
 }: PerformanceBodyProps) {
-  const [sortBy] = useQueryState('sort_by', parseAsStringLiteral(PERF_SORT_BY).withDefault('p50'))
+  const [sortBy, setSortBy] = useQueryState('sort_by', parseAsStringLiteral(PERF_SORT_BY).withDefault('p50'))
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const postPerformance = (
     sections: PerformanceSection[] | undefined,
     rangeBody: RangeWire['rangeBody'],
     signal: AbortSignal | undefined,
-    sort: (typeof PERF_SORT_BY)[number] = 'p50',
+    sort: RankingMetric = 'p50',
   ) =>
     unwrapClient(
       client.POST('/api/performance/aggregates', {
@@ -106,34 +135,20 @@ function PerformanceBody({
     queryFn: ({ rangeBody, signal }) => postPerformance(undefined, rangeBody, signal, 'p50'),
   })
 
-  const topUrlsSortChanged = sortBy !== 'p50'
-  const topUrlsOverrideQuery = useAnalyticsReportQuery({
-    namespace: ['performance', 'aggregates', 'top_urls'],
+  const rankingsQuery = useAnalyticsReportQuery({
+    namespace: ['performance', 'aggregates', 'rankings'],
     serviceId: activeServiceId,
     filterPayload,
     range,
     keyParts: [sortBy],
-    queryOptions: { enabled: topUrlsSortChanged },
-    queryFn: ({ rangeBody, signal }) => postPerformance(['top_urls'], rangeBody, signal, sortBy),
+    queryOptions: { enabled: sortBy !== 'p50' },
+    queryFn: ({ rangeBody, signal }) => postPerformance(['top_urls', 'top_asns'], rangeBody, signal, sortBy),
   })
 
   const distData = distQuery.data
   const rollup = readRollupMeta(distData)
-  const topUrlsSource = topUrlsSortChanged ? topUrlsOverrideQuery : distQuery
-  const topUrlsData = topUrlsSource.data
-  const topUrlsRollup = readRollupMeta(topUrlsData) ?? rollup
-
-  const sortedTopUrls = React.useMemo(() => {
-    const rows = topUrlsData?.top_urls
-    if (!rows?.length) return []
-    return [...rows].sort((a, b) => comparePerfRankingRows(a, b, sortBy, 'url'))
-  }, [topUrlsData?.top_urls, sortBy])
-
-  const sortedTopAsns = React.useMemo(() => {
-    const rows = distData?.top_asns
-    if (!rows?.length) return []
-    return [...rows].sort((a, b) => comparePerfRankingRows(a, b, sortBy, 'asn'))
-  }, [distData?.top_asns, sortBy])
+  const rankings = sortBy === 'p50' ? distQuery : rankingsQuery
+  const rankingRollup = readRollupMeta(rankings.data)
 
   const ttlDist = distData?.ttl_dist
   const ttlDistData = React.useMemo((): PlotlyTrace[] => {
@@ -238,16 +253,16 @@ function PerformanceBody({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard
-          title={boundMark(topUrlsRollup, 'top_urls.requests') ? 'Slowest URLs (≥ counts)' : 'Slowest URLs'}
-          description="Includes URLs with > 5 requests in the selected window"
+          title={boundMark(rankingRollup, 'top_urls.requests') ? 'Slowest URLs (≥ counts)' : 'Slowest URLs'}
+          description="Includes URLs with > 5 timed requests in the selected window"
           icon={<Server className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">
-              {topUrlsData?._approx === true && (
+              {rankings.data?._approx === true && (
                 <span
-                  title={topUrlsRollup
+                  title={rankingRollup
                     ? 'Latency percentiles and the ranking by them are estimated from summary histograms (≈); averages are exact. Request counts are exact unless marked ≥: summaries keep only their busiest values.'
-                    : 'Latency percentiles on this window are request-weighted averages of per-hour percentiles (sub-second accuracy on most services). Request counts are exact.'}
+                    : 'Latency percentiles are estimated from summary histograms. Counts include only requests with elapsed time.'}
                   className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold uppercase tracking-wider cursor-help"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground/60" />
@@ -261,29 +276,30 @@ function PerformanceBody({
               />
             </div>
           }
-          isLoading={topUrlsSource.isLoading}
-          isFetching={topUrlsSource.isFetching}
+          isLoading={rankings.isLoading}
+          isFetching={rankings.isFetching}
           loadingMessage="Profiling endpoint latency..."
-          error={topUrlsSource.error as AnalyticsCardError | null}
-          isEmpty={sortedTopUrls.length === 0}
+          error={rankings.error as AnalyticsCardError | null}
+          isEmpty={!rankings.data?.top_urls?.length}
           className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
           contentClassName="p-0"
           helpContent={<SlowestUrlsHelp />}
         >
-          <DataTable
+          <RankingTable
             key={sortBy}
             columns={urlColumns}
-            data={sortedTopUrls}
-            hideToolbar
-            initialSorting={[{ id: sortBy, desc: true }]}
+            data={rankings.data?.top_urls ?? []}
+            dimension="url"
+            metric={sortBy}
+            onMetricChange={setSortBy}
             columnVisibility={urlVisibility}
             onColumnVisibilityChange={setUrlVisibility}
           />
         </AnalyticsCard>
 
         <AnalyticsCard
-          title={boundMark(rollup, 'top_asns.requests') ? 'Slowest Networks (≥ counts)' : 'Slowest Networks'}
-          description="Includes networks (ASNs) with > 10 requests in the selected window"
+          title={boundMark(rankingRollup, 'top_asns.requests') ? 'Slowest Networks (≥ counts)' : 'Slowest Networks'}
+          description="Includes networks (ASNs) with > 10 timed requests in the selected window"
           icon={<Shield className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">
@@ -294,21 +310,22 @@ function PerformanceBody({
               />
             </div>
           }
-          isLoading={distQuery.isLoading}
-          isFetching={distQuery.isFetching}
+          isLoading={rankings.isLoading}
+          isFetching={rankings.isFetching}
           loadingMessage="Profiling network latency..."
-          error={distQuery.error as AnalyticsCardError | null}
-          isEmpty={sortedTopAsns.length === 0}
+          error={rankings.error as AnalyticsCardError | null}
+          isEmpty={!rankings.data?.top_asns?.length}
           className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
           contentClassName="p-0"
           helpContent={<SlowestNetworksHelp />}
         >
-          <DataTable
+          <RankingTable
             key={sortBy}
             columns={asnColumns}
-            data={sortedTopAsns}
-            hideToolbar
-            initialSorting={[{ id: sortBy, desc: true }]}
+            data={rankings.data?.top_asns ?? []}
+            dimension="asn"
+            metric={sortBy}
+            onMetricChange={setSortBy}
             columnVisibility={asnVisibility}
             onColumnVisibilityChange={setAsnVisibility}
           />

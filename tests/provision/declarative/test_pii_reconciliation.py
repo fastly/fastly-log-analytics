@@ -261,6 +261,71 @@ def test_terraform_settings_preserves_latest_query_rules_at_mutation(monkeypatch
     assert stored["log_fields"]["format_hash"] == fastly_api.lf.format_hash(stored["log_fields"])
 
 
+def test_explicit_empty_groups_survive_wire_generation_but_omission_uses_standard():
+    cfg = {"service_id": "srv_test", "log_period": 60}
+    minimal = FeatureState.from_config({**cfg, "log_fields": {"groups": [], "field_overrides": {"rid": True}}})
+    wire = generate_log_format(minimal)
+    assert '"rid":' in wire and '"url":' not in wire
+    assert '"url":' in generate_log_format(FeatureState.from_config(cfg))
+    preset = FeatureState.from_config({**cfg, "log_fields": {"preset": "security"}})
+    assert '"tls_ciphers_sha":' in generate_log_format(preset)
+    assert '"tls_ciphers_sha":' in generate_log_format(FeatureState.from_config(preset.to_dict()))
+
+
+def test_logging_settings_preserve_preset_and_override_when_groups_omitted():
+    body = LoggingSettingsUpdateBody.model_validate(
+        {"log_fields": {"preset": "security", "field_overrides": {"rid": True}}}
+    )
+    update = _normalize_log_fields_payload(body.log_fields, {})
+    assert {"rid", "tls_ciphers_sha", "url"} <= fastly_api.lf.resolve_enabled_fields(update)
+
+
+@pytest.mark.parametrize("terraform", [False, True])
+def test_logging_settings_reconcile_new_flags_before_hashing(monkeypatch, terraform):
+    import backend.provision
+
+    stored = {
+        "storage_mode": "terraform" if terraform else "managed",
+        "scoring_enabled": True,
+        "rum": {"enabled": True},
+        "log_fields": {"groups": ["A"], "field_overrides": {"rid": True}},
+        "feature_enabled_fields": {"rum": ["rid"]},
+    }
+    update = {"groups": [], "field_overrides": {}}
+    if terraform:
+        monkeypatch.setattr(vcl_router, "require_service_in_scope", lambda *_: None)
+        monkeypatch.setattr(vcl_router, "load_service_config", lambda _: stored)
+        monkeypatch.setattr(vcl_router, "mutate_service_config", lambda _, mutate: mutate(stored))
+        monkeypatch.setattr(vcl_router, "_record_audit_best_effort", lambda *_: None)
+        monkeypatch.setattr(backend.provision, "_sync_crontab", lambda: None)
+        monkeypatch.setattr(vcl_router, "sse_response", lambda stream: stream)
+        body = LoggingSettingsUpdateBody.model_validate({"log_fields": update})
+        list(
+            vcl_router.api_service_update_logging_settings(
+                None, "srv_test", None, None, None, None, None, False, True, "headers", 2, body
+            )
+        )
+    else:
+        monkeypatch.setattr(svcconfig, "load_config", lambda _: stored)
+        monkeypatch.setattr(fastly_api, "account_has_rate_limiting", lambda *_: None)
+
+        def fake_run(_function, _service_id, _token, mutate, **_kwargs):
+            mutate(stored)
+            yield from ()
+            return SimpleNamespace(error=None, activated_version=2, changes_applied={})
+
+        monkeypatch.setattr(cli, "run_with_events", fake_run)
+        list(
+            fastly_api.update_logging_endpoint(
+                {"logging_service_id": "srv_test", "log_fields": update, "cmcd_enabled": True}, "fake"
+            )
+        )
+    fields = stored["log_fields"]
+    assert {"edge_score", "cmcd_sid"} <= {f["name"] for f in fields["custom_fields"]}
+    assert "rid" in fastly_api.lf.resolve_enabled_fields(fields)
+    assert fields["format_hash"] == fastly_api.lf.format_hash(fields)
+
+
 def test_query_rules_survive_feature_state_round_trip():
     cfg = {
         "service_id": "srv_test",

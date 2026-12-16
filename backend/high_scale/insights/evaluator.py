@@ -33,7 +33,7 @@ from backend.high_scale._common import (
     visible_fact_clauses,
 )
 from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
-from backend.high_scale.capture import covers
+from backend.high_scale.capture import captured_fields
 from backend.models.analytics import CacheCollapseDetailResponse, InsightsResponse
 from backend.repositories.insights import InsightDefinition, registry  # noqa: F401  (registers the detections)
 from backend.repositories.insights.shaping import (
@@ -86,11 +86,9 @@ _BACKGROUND_MAX_WORKERS = 2
 _BACKGROUND_QUERY_MAX_THREADS = str(max(1, int(os.getenv("INSIGHTS_BG_MAX_THREADS", "3") or "3")))
 _INSIGHT_MARKER_RE = re.compile(r"^\s*/\*\s*insight:\w+\s*\*/\s*")
 _MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = ()
+# Re-exported by the query_service compatibility facade.
 _FIELD_SAMPLE_ROWS = 1000
 _BASE_FIELDS = frozenset({"timestamp", "url", "country", "ip"})
-_CAPTURE_GATED = frozenset(
-    {"origin_latency_spike", "timeout_split", "region_latency", "network_asn_health", "crawler_disparity"}
-)
 _ASN_INSIGHT_MARKERS = ("asn", "metro")
 _INSIGHTS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=300)
 _INSIGHTS_TELEMETRY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=300)
@@ -216,8 +214,7 @@ def _evaluate(
 ) -> tuple[dict[str, Any], bool]:
     """Run every detection once; returns the envelope and whether any card is an error card.
 
-    The log field settings (``enabled_fields``) decide which insights run; the sampled ``present``
-    columns only shape each detection's SQL, so rows logged before a field was enabled can't break it.
+    Settings decide which cards are available. History proves their actual inputs before dispatch.
     """
     trace = HighScaleSections(service.service_id, "insights")
     accepts_settings = "settings" in inspect.signature(service.client.execute).parameters
@@ -314,12 +311,16 @@ def _evaluate(
     else:
         in_range_expr = in_range
 
+    insight_mask = "toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))"
     if use_rollup:
         # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
         history_sql = (
             "/* insight:history */ SELECT min(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
             "min(h_min_prob) AS min_sample_prob, "
             "groupBitAnd(h_captured) AS captured, groupArray(h_captured) AS hour_captured, "
+            "groupBitAndIf(h_win_captured, h_win_total > 0) AS window_captured, "
+            "groupBitAnd(h_mask) AS insight_mask, groupArray(h_mask) AS hour_masks, "
+            "groupBitAndIf(h_win_mask, h_win_total > 0) AS window_mask, "
             "sum(h_win_invalid_status) AS window_invalid_status, "
             "sum(h_invalid_status - h_win_invalid_status) AS baseline_invalid_status, "
             "groupArray(hour) AS hours, groupArray(h_rows) AS hour_rows, "
@@ -330,13 +331,16 @@ def _evaluate(
             "groupArray(h_invalid_status) AS hour_invalid_status FROM ("
             "SELECT toUInt32(toUnixTimestamp(hour_bucket)) AS hour, "
             "h_earliest, h_total, h_win_total, h_min_prob, h_rows, h_checksum, "
-            "h_invalid_status, h_win_invalid_status, h_captured FROM ("
+            "h_invalid_status, h_win_invalid_status, h_captured, h_win_captured, h_mask, h_win_mask FROM ("
             "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
             "min(event_timestamp) AS h_earliest, "
             f"sum(1.0 / ({sample_prob})) AS h_total, "
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_total, "
             f"min({sample_prob}) AS h_min_prob, "
             "groupBitAnd(capture_v1) AS h_captured, "
+            "groupBitAndIf(capture_v1, event_timestamp >= {window_start:DateTime64(3)}) AS h_win_captured, "
+            f"groupBitAnd({insight_mask}) AS h_mask, "
+            f"groupBitAndIf({insight_mask}, event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_mask, "
             "countIf(isNull(toInt32OrNull(custom_fields['status'])) "
             "OR toInt32OrNull(custom_fields['status']) <= 0) AS h_invalid_status, "
             "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
@@ -351,6 +355,9 @@ def _evaluate(
             f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
             f"min({sample_prob}) AS min_sample_prob, "
             "groupBitAnd(capture_v1) AS captured, "
+            "groupBitAndIf(capture_v1, event_timestamp >= {window_start:DateTime64(3)}) AS window_captured, "
+            f"groupBitAnd({insight_mask}) AS insight_mask, "
+            f"groupBitAndIf({insight_mask}, event_timestamp >= {{window_start:DateTime64(3)}}) AS window_mask, "
             "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
             "OR toInt32OrNull(custom_fields['status']) <= 0) "
             "AND event_timestamp >= {window_start:DateTime64(3)}) AS window_invalid_status, "
@@ -400,6 +407,7 @@ def _evaluate(
         raw_probs = row.get("hour_min_probs") or []
         raw_invalid = row.get("hour_invalid_status") or []
         raw_captured = row.get("hour_captured") or []
+        raw_masks = row.get("hour_masks") or []
         returned_by_h: dict[int, dict[str, Any]] = {}
         for idx, h_val in enumerate(raw_hours):
             h_int = int(h_val)
@@ -414,6 +422,7 @@ def _evaluate(
                 else 1.0,
                 "invalid_status": int(raw_invalid[idx]) if idx < len(raw_invalid) else None,
                 "captured": int(raw_captured[idx] or 0) if idx < len(raw_captured) else 0,
+                "insight_mask": int(raw_masks[idx] or 0) if idx < len(raw_masks) else 0,
             }
         for h in missing_completed_hours:
             entry = returned_by_h.get(h, {"empty": True})
@@ -423,23 +432,37 @@ def _evaluate(
         combined_hours: dict[int, tuple[int, Any]] = {
             h_int: (int(info["row_count"]), info["batch_checksum"]) for h_int, info in returned_by_h.items()
         }
-        earliest_val = row.get("earliest")
+        earliest_val = row.get("earliest") if combined_hours else None
         earliest_dt = _parse_dt(earliest_val)
         window_total_val = float(row.get("window_total") or 0.0)
         min_prob_val = float(row.get("min_sample_prob") or 1.0)
         window_invalid = row.get("window_invalid_status")
         baseline_invalid = row.get("baseline_invalid_status")
         captured = int(row.get("captured") or 0)
+        window_captured = int(row.get("window_captured") or 0)
+        range_mask = int(row.get("insight_mask") or 0)
+        window_mask = int(row.get("window_mask") or 0)
         for h, cached_h in cached_hour_entries.items():
             if cached_h.get("empty"):
                 continue
-            captured &= int(cached_h.get("captured") or 0)
+            hour_mask = int(cached_h.get("captured") or 0)
+            hour_insight_mask = int(cached_h.get("insight_mask") or 0)
+            if combined_hours:
+                captured &= hour_mask
+                range_mask &= hour_insight_mask
+            else:
+                captured, range_mask = hour_mask, hour_insight_mask
             combined_hours[h] = (int(cached_h["row_count"]), cached_h["batch_checksum"])
             cand_dt = _parse_dt(cached_h.get("earliest"))
             if cand_dt is not None and (earliest_dt is None or cand_dt < earliest_dt):
                 earliest_dt = cand_dt
                 earliest_val = cached_h.get("earliest")
             if h >= w_ts:
+                if window_total_val:
+                    window_captured &= hour_mask
+                    window_mask &= hour_insight_mask
+                else:
+                    window_captured, window_mask = hour_mask, hour_insight_mask
                 window_total_val += float(cached_h.get("hour_total") or 0.0)
                 window_invalid = (
                     int(window_invalid) + int(cached_h["invalid_status"])
@@ -464,6 +487,9 @@ def _evaluate(
                 "window_invalid_status": window_invalid,
                 "baseline_invalid_status": baseline_invalid,
                 "captured": captured,
+                "window_captured": window_captured,
+                "insight_mask": range_mask,
+                "window_mask": window_mask,
                 "hours": sorted_hs,
                 "hour_rows": [combined_hours[h][0] for h in sorted_hs],
                 "hour_checksums": [combined_hours[h][1] for h in sorted_hs],
@@ -495,14 +521,7 @@ def _evaluate(
         _INSIGHTS_COVERAGE_CACHE[cache_key] = rows
         return rows
 
-    sample_sql = rewrite_materialized_cf(
-        "/* insight:fields */ SELECT groupUniqArrayArray(mapKeys(custom_fields)) AS fields FROM ("
-        f"SELECT custom_fields FROM request_facts PREWHERE {scope} AND {in_range} "
-        f"ORDER BY event_timestamp DESC LIMIT {_FIELD_SAMPLE_ROWS})",
-        params,
-        use_cf=use_cf,
-    )
-    # Pending cards need only history and fields; the coverage read finishes behind them.
+    # Pending cards need only history; the coverage read finishes behind them.
     history_cache_key = (
         service.service_id,
         client_tok,
@@ -515,20 +534,18 @@ def _evaluate(
         now,
     )
     cached_history = None if bypass_history_cache else _INSIGHTS_HISTORY_CACHE.get(history_cache_key)
-    meta_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-insights-meta")
+    meta_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-meta")
     fut_coverage = None
     cached_coverage: list[dict[str, Any]] | None = None
     try:
         fut_history = (
             trace.submit(meta_pool, "history", _run_history_query, source="fact") if cached_history is None else None
         )
-        fut_sample = trace.submit(meta_pool, "fields", lambda: _exec(sample_sql, params), source="fact")
         if fut_history is not None:
             history = _merge_hour_history(fut_history.result())
             _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
         else:
             history = cached_history or []
-        sample = fut_sample.result()
         earliest = history[0].get("earliest") if history else None
         window_total = round(float(history[0].get("window_total") or 0)) if history else 0
         min_sample_prob = float(history[0].get("min_sample_prob") or 1.0) if history else 1.0
@@ -574,15 +591,30 @@ def _evaluate(
                 )
     finally:
         meta_pool.shutdown(wait=False)
-    present = set(_BASE_FIELDS)
-    present.update(sample[0].get("fields") or [] if sample else [])
-    captured = int(history[0].get("captured") or 0) if history else 0
+    proof = history[0] if history else {}
+    captured = captured_fields(int(proof.get("captured") or 0), int(proof.get("insight_mask") or 0))
+    window_captured = captured | captured_fields(
+        int(proof.get("window_captured") or 0), int(proof.get("window_mask") or 0)
+    )
+    if not (first := _parse_dt(earliest)) or first >= window_start:
+        captured = set()
     enabled_set = set(enabled_fields)
-    fingerprint = _fingerprint_column(enabled_set) or "ja3"
+
+    def _inputs(evidence: set[str]) -> set[str]:
+        if "ja4" not in evidence and "ja3" in enabled_set & evidence:
+            return enabled_set - {"ja4"}
+        return enabled_set
+
+    range_inputs = _inputs(captured)
+    window_inputs = _inputs(window_captured)
+
+    def _recipe_inputs(insight_id: str) -> set[str]:
+        return window_inputs if insight_id in {"repeated_patterns_fp", "impossible_distance"} else range_inputs
+
     make_investigate_url = _make_investigate_url(service.service_id, window_start, now)
 
     def _shape(definition: InsightDefinition, rows: list[tuple[Any, ...]]) -> dict[str, Any]:
-        if definition.id == "region_latency" and not covers(captured, "ottfb"):
+        if definition.id == "region_latency" and "ottfb" not in window_captured & enabled_set:
             rows = [(*row[:5], None) for row in rows]
         return shape_insight_card_from_rows(
             definition,
@@ -590,7 +622,7 @@ def _evaluate(
             service_id=service.service_id,
             window_hours=window_hours,
             baseline_hours=baseline_hours,
-            fp_col=fingerprint,
+            fp_col=_fingerprint_column(_recipe_inputs(definition.id)) or "ja3",
             actual_cols=sorted(enabled_set),
             mask_ips=mask_ips,
             investigate_url_builder=make_investigate_url,
@@ -745,7 +777,8 @@ def _evaluate(
     def _prepare_batch(batch: DetectionBatch, members: list[tuple[InsightDefinition, Detection]]) -> _QueryUnit:
         active_ids = {definition.id for definition, _ in members}
         span = rollup_spans.get(batch.rollup_shape) if batch.rollup_shape else None
-        build_kwargs: dict[str, Any] = {"present": enabled_set, "rollup_span": span, "filter_clause": filter_clause}
+        inputs = window_inputs if batch.window_only else range_inputs
+        build_kwargs: dict[str, Any] = {"present": inputs, "rollup_span": span, "filter_clause": filter_clause}
         build_params = inspect.signature(batch.build_sql).parameters
         for kw_name, kw_val in (
             ("baseline_hours", baseline_hours),
@@ -781,7 +814,7 @@ def _evaluate(
 
         if batch.build_candidates_sql is not None:
             cand_kwargs: dict[str, Any] = {
-                "present": enabled_set,
+                "present": inputs,
                 "rollup_span": span,
                 "filter_clause": filter_clause,
             }
@@ -1032,7 +1065,7 @@ def _evaluate(
 
     candidates: list[tuple[InsightDefinition, Detection]] = []
     for definition in registry.get_all():
-        detection = _detection_for(definition.id, enabled_fields)
+        detection = _detection_for(definition.id, _recipe_inputs(definition.id))
         if detection is not None and all(column in enabled_fields for column in definition.required_fields):
             candidates.append((definition, detection))
     if on_meta is not None:
@@ -1045,7 +1078,7 @@ def _evaluate(
                 baseline_hours,
                 history_hours,
             )
-            if detection.needs_baseline and history_hours < baseline_hours
+            if not detection.window_only and history_hours < baseline_hours
             else build_insight_card(
                 insight_id=definition.id,
                 title=definition.title,
@@ -1081,8 +1114,17 @@ def _evaluate(
         value = history[0].get(f"{period}_invalid_status") if history else None
         return value is not None and int(value) == 0
 
+    def _sources_complete(definition: InsightDefinition, detection: Detection) -> bool:
+        # sec, signal and chrome_version derive from timestamp, waf_sig and ua respectively.
+        required = set(definition.required_fields).union(detection.columns)
+        required.difference_update({"timestamp", "sec", "signal", "chrome_version", "status"})
+        if definition.id == "region_latency":
+            required.discard("ottfb")
+        evidence = window_captured if detection.window_only else captured
+        return window_total > 0 and required <= enabled_set and required <= evidence
+
     for definition, detection in candidates:
-        if detection.needs_baseline and history_hours < baseline_hours:
+        if not detection.window_only and history_hours < baseline_hours:
             cards_by_id[definition.id] = build_insufficient_baseline_card(
                 definition.id,
                 definition.title,
@@ -1091,20 +1133,19 @@ def _evaluate(
                 baseline_hours,
                 history_hours,
             )
-        elif skip_shield_path and definition.id == "shield_path_degradation":
-            cards_by_id[definition.id] = _shape(definition, [])
-        elif definition.id in _CAPTURE_GATED and not covers(
-            captured, *(name for name in definition.required_fields if name != "timestamp")
-        ):
+        elif not _sources_complete(definition, detection):
+            period = "window" if detection.window_only else "window and baseline"
             cards_by_id[definition.id] = build_insight_card(
                 definition.id,
                 definition.title,
                 definition.description,
                 str(definition.category),
                 "info",
-                "Not evaluated: required fields were not verifiably captured throughout the window and baseline.",
+                f"Not evaluated: required fields were not verifiably captured throughout the {period}.",
                 [],
             ) | {"not_evaluated": {"reason": "source_coverage"}}
+        elif skip_shield_path and definition.id == "shield_path_degradation":
+            cards_by_id[definition.id] = _shape(definition, [])
         elif (
             definition.id != "payload_compression_regression"
             and "status" in definition.required_fields
@@ -1121,7 +1162,7 @@ def _evaluate(
             ) | {"not_evaluated": {"reason": "value_coverage"}}
         else:
             eligible.append((definition, detection))
-    batches, standalone = plan_execution(eligible, enabled_set)
+    batches, standalone = plan_execution(eligible, range_inputs)
 
     def _group_name_for(unit_key: str) -> str:
         for name, members in _MULTIPLEX_GROUPS:

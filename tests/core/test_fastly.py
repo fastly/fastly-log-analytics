@@ -1506,7 +1506,31 @@ import pytest
 from backend.core.realtime import error_tick_payload, gap_tick_payload, transform_rt_response
 
 
+@pytest.mark.no_postgres
 class TestTransformRtResponse:
+    def test_undefined_ratios_are_not_zero_or_perfect_hits(self):
+        tick = transform_rt_response(
+            {
+                "Data": [
+                    {
+                        "aggregated": {"requests": 2, "hits": 2, "shield_hit_requests": 0, "shield_miss_requests": 0},
+                        "datacenter": {"SJC": {"requests": 2, "hits": 0, "miss": 0}},
+                    }
+                ]
+            }
+        )
+        assert tick["data"]["cache_hit_ratio"] is None
+        assert tick["data"]["shield_hit_ratio"] is None
+        assert tick["data"]["top_pops"][0]["hit_ratio"] is None
+        assert tick["data"]["error_rate"] is None
+        assert tick["data"].get("degraded_pops") is None
+        assert tick["data"].get("status_breakdown") is None
+        assert tick["data"].get("waf_blocked") is None
+        misses = transform_rt_response({"Data": [{"aggregated": {"requests": 1, "hits": 0, "miss": 1}}]})
+        assert misses["data"]["cache_hit_ratio"] == 0
+        assert gap_tick_payload()["data"]["cache_hit_ratio"] is None
+        assert error_tick_payload()["data"]["cache_hit_ratio"] is None
+
     def test_basic_aggregation(self):
         rt = {
             "Data": [
@@ -1596,14 +1620,14 @@ class TestTransformRtResponse:
     def test_empty_data_array(self):
         tick = transform_rt_response({"Data": [], "Timestamp": 0})
         data = tick["data"]
-        assert data["requests_per_second"] == 0
-        assert data["error_rate"] == 0.0
-        assert data["cache_hit_ratio"] == 0.0
-        assert data["bandwidth_mbps"] == 0.0
+        assert data["requests_per_second"] is None
+        assert data["error_rate"] is None
+        assert data["cache_hit_ratio"] is None
+        assert data["bandwidth_mbps"] is None
 
     def test_missing_data_key(self):
         tick = transform_rt_response({"Timestamp": 0})
-        assert tick["data"]["requests_per_second"] == 0
+        assert tick["data"]["requests_per_second"] is None
 
     def test_datacenter_format(self):
         rt = {
@@ -1639,11 +1663,12 @@ class TestTransformRtResponse:
         assert {p["name"]: p["hit_ratio"] for p in data["top_pops"]} == {"SJC": 0.9, "DCA": 0.75}
 
 
+@pytest.mark.no_postgres
 class TestErrorTickPayload:
     def test_no_last_good(self):
         tick = error_tick_payload()
         assert tick["status"] == "rt_down"
-        assert tick["data"]["requests_per_second"] == 0
+        assert tick["data"]["requests_per_second"] is None
 
     def test_with_last_good(self):
         last_good = {
@@ -1758,6 +1783,7 @@ def _test_mock_rt_response() -> dict:
     }
 
 
+@pytest.mark.no_postgres
 def test_mock_rt_response_valid_shape():
     rt = _test_mock_rt_response()
     assert "Data" in rt
@@ -2056,6 +2082,7 @@ RT_RESPONSE = {
 }
 
 
+@pytest.mark.no_postgres
 def test_new_fields_extracted():
     result = transform_rt_response(RT_RESPONSE)
     d = result["data"]
@@ -2109,44 +2136,17 @@ def test_new_fields_extracted():
     assert d["request_collapse_unusable"] == 5
 
 
-def test_gap_tick_has_new_fields():
+@pytest.mark.no_postgres
+def test_gap_tick_does_not_claim_measurements():
     gap = gap_tick_payload()
     d = gap["data"]
 
-    assert d["origin_offload"] == 0.0
-    assert d["hit_latency_ms"] == 0.0
-    assert d["miss_latency_ms"] == 0.0
-    assert d["pass_latency_ms"] == 0.0
-    assert d["http2"] == 0
-    assert d["http3"] == 0
-    assert d["ipv6"] == 0
-    assert d["tls_v12"] == 0
-    assert d["tls_v13"] == 0
-    assert d["h2_pct"] == 0.0
-    assert d["h3_pct"] == 0.0
-    assert d["ipv6_pct"] == 0.0
-    assert d["tls12_pct"] == 0.0
-    assert d["tls13_pct"] == 0.0
-    assert d["ddos_action_blackhole"] == 0
-    assert d["ddos_action_tarpit"] == 0
-    assert d["ddos_action_close"] == 0
-    assert d["ddos_action_downgrade"] == 0
-    assert d["ddos_detect"] == 0
-    assert d["ddos_mitigate"] == 0
-    assert d["status_detail"] == {}
-    assert d["object_size_distribution"] == {}
-    assert d["origin_fetches"] == 0
-    assert d["origin_revalidations"] == 0
-    assert d["origin_cache_fetches"] == 0
-    assert d["shield_hit_requests"] == 0
-    assert d["shield_miss_requests"] == 0
-    assert d["shield_revalidations"] == 0
-    assert d["shield_fetch_body_bytes"] == 0
-    assert d["request_collapse_usable"] == 0
-    assert d["request_collapse_unusable"] == 0
+    assert d["requests_per_second"] is None
+    assert all(value is None for value in d.values())
 
 
-def test_missing_new_fields_default_to_zero():
+@pytest.mark.no_postgres
+def test_missing_new_fields_are_not_measured_zeroes():
     minimal_agg = {
         "requests": 500,
         "hits": 400,
@@ -2177,39 +2177,50 @@ def test_missing_new_fields_default_to_zero():
     result = transform_rt_response(rt)
     d = result["data"]
 
-    assert d["origin_offload"] == 0.0
-    assert d["hit_latency_ms"] == 0.0
-    assert d["miss_latency_ms"] == 0.0
-    assert d["pass_latency_ms"] == 0.0
-    assert d["http2"] == 0
-    assert d["http3"] == 0
-    assert d["ipv6"] == 0
-    assert d["tls_v12"] == 0
-    assert d["tls_v13"] == 0
-    assert d["h2_pct"] == 0.0
-    assert d["h3_pct"] == 0.0
-    assert d["ipv6_pct"] == 0.0
-    assert d["tls12_pct"] == 0.0
-    assert d["tls13_pct"] == 0.0
-    assert d["ddos_action_blackhole"] == 0
-    assert d["ddos_action_tarpit"] == 0
-    assert d["ddos_action_close"] == 0
-    assert d["ddos_action_downgrade"] == 0
-    assert d["ddos_detect"] == 0
-    assert d["ddos_mitigate"] == 0
-    assert d["status_detail"] == {}
-    assert d["object_size_distribution"] == {}
-    assert d["origin_fetches"] == 0
-    assert d["origin_revalidations"] == 0
-    assert d["origin_cache_fetches"] == 0
-    assert d["shield_hit_requests"] == 0
-    assert d["shield_miss_requests"] == 0
-    assert d["shield_revalidations"] == 0
-    assert d["shield_fetch_body_bytes"] == 0
-    assert d["request_collapse_usable"] == 0
-    assert d["request_collapse_unusable"] == 0
+    assert d["requests_per_second"] == 500
+    assert d["waf_blocked"] == 2
+    for key in (
+        "origin_offload",
+        "hit_latency_ms",
+        "miss_latency_ms",
+        "pass_latency_ms",
+        "http2",
+        "http3",
+        "ipv6",
+        "tls_v12",
+        "tls_v13",
+        "h2_pct",
+        "h3_pct",
+        "ipv6_pct",
+        "tls12_pct",
+        "tls13_pct",
+        "ddos_action_blackhole",
+        "ddos_action_tarpit",
+        "ddos_action_close",
+        "ddos_action_downgrade",
+        "ddos_detect",
+        "ddos_mitigate",
+        "status_detail",
+        "object_size_distribution",
+        "origin_fetches",
+        "origin_revalidations",
+        "origin_cache_fetches",
+        "shield_hit_requests",
+        "shield_miss_requests",
+        "shield_revalidations",
+        "shield_fetch_body_bytes",
+        "request_collapse_usable",
+        "request_collapse_unusable",
+    ):
+        assert d.get(key) is None, key
+    minimal_agg.update({"http2": 0, "ddos_action_blackhole": 0, "hit_time": 0})
+    measured = transform_rt_response(rt)["data"]
+    assert measured["h2_pct"] == 0
+    assert measured["ddos_action_blackhole"] == 0
+    assert measured["hit_latency_ms"] == 0
 
 
+@pytest.mark.no_postgres
 def test_multi_second_aggregation():
     agg1 = {
         "requests": 1000,

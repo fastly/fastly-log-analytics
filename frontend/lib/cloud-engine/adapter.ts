@@ -44,7 +44,7 @@ import type { MinuteBucket } from "./dashboard/engine";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
-import { CARD_FIELDS, customCards, type CardField, type CustomField } from "./dashboard/summaries";
+import { CARD_FIELDS, CUSTOM_DUCKDB_TYPES, customCards, type CardField, type CustomField } from "./dashboard/summaries";
 import { defineSummarySpec } from "./dashboard/summary-projection";
 import { TDigest } from "./dashboard/tdigest";
 import { sourceFieldCoverageSql } from "./source-coverage";
@@ -259,6 +259,25 @@ export { IS_CLOUD_MODE, isCloudMode, setCloudModeRuntime } from "./mode";
 type BucketInterval = "1s" | "1m" | "5m" | "1h" | "1d";
 
 const DASHBOARD_PATH = /^\/api\/(?:dashboard\/(?:bundle|aggregates)|aggregates|timeseries)$/;
+
+function dashboardPanels(path: string, body: {
+  sections?: string[];
+  include_time_series?: boolean;
+  include_map_data?: boolean;
+}) {
+  const sections = Array.isArray(body.sections) && body.sections.length ? body.sections : null;
+  const chartOnly = path === "/api/timeseries";
+  const core = sections?.includes("core");
+  const top = !chartOnly && (sections?.includes("topten") ?? true);
+  return {
+    chart: chartOnly || (core ?? (body.include_time_series !== false)),
+    map: !chartOnly && (core ?? (body.include_map_data !== false)),
+    top,
+    bundleAggregates: path === "/api/dashboard/bundle" && (top || core === true),
+    bots: path === "/api/dashboard/bundle" && (sections?.includes("bots") ?? true),
+  };
+}
+
 let _lastBootstrapSessionKey: string | null = null;
 let _lastBootstrapRole: string | null = null;
 let _lastBootstrapMaskIps = false;
@@ -643,6 +662,11 @@ function dashboardChartScanColumns(
   return [...new Set(["timestamp", "ts_ms", ...(metricCols[m] ?? []), ...sourceCols, ...filterCols])];
 }
 
+function dashboardHitRate(hits: number, misses: number): number | null {
+  const ratio = cacheRatio({ hit: hits, miss: misses });
+  return ratio === null ? null : Math.round(ratio * 10_000) / 100;
+}
+
 async function dashboardTimeseriesFromFilteredRollup(
   serviceId: string | undefined,
   fromMs: number,
@@ -708,7 +732,7 @@ async function dashboardTimeseriesFromFilteredRollup(
     if (metric === "requests") value = agg.requests;
     else if (metric === "5xx") value = agg.status5xx;
     else if (metric === "4xx") value = Math.max(0, agg.errors - agg.status5xx);
-    else if (metric === "hit_rate") value = Math.round((cacheRatio({ hit: agg.cacheHits, miss: agg.missRequests }) ?? 0) * 10_000) / 100;
+    else if (metric === "hit_rate") value = dashboardHitRate(agg.cacheHits, agg.missRequests);
     else if (metric === "p50_latency") { const q = agg.hists.elapsed?.quantile(0.5); value = q == null ? null : q / 1000; }
     else if (metric === "p95_latency") { const q = agg.hists.elapsed?.quantile(0.95); value = q == null ? null : q / 1000; }
     else if (metric === "p99_latency") { const q = agg.hists.elapsed?.quantile(0.99); value = q == null ? null : q / 1000; }
@@ -1077,6 +1101,13 @@ async function loadCloudCatalog(
   return cloudLogFieldsCatalog(catalog, service.log_fields);
 }
 
+function customFieldType(sqlType: unknown): CustomField["type"] {
+  const type = String(sqlType).toUpperCase();
+  if (type === "BIGINT" || type === "INT64") return "bigint";
+  if (type.includes("BOOL")) return "boolean";
+  return /INT|FLOAT|DOUBLE|DECIMAL|REAL/.test(type) ? "number" : "string";
+}
+
 /** Catalog types of the custom fields `ids` names; a 400 when one isn't in the catalog. */
 async function catalogCustomFields(
   request: Request,
@@ -1093,8 +1124,7 @@ async function catalogCustomFields(
     .filter((field) => field.is_custom && ids.has(field.id))
     .map((field) => ({
       id: field.id,
-      type: /BOOL/i.test(String(field.sql_type)) ? "boolean"
-        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
+      type: customFieldType(field.sql_type),
     }));
   if ([...ids].some((id) => !fields.some((field) => field.id === id))) {
     return jsonResponse(
@@ -1429,8 +1459,8 @@ async function cloudNetworkShielding(
     !params.filter_pop &&
     !hasFilterValues(params.filters) &&
     !hasFilterValues(params.custom_filters);
-  const cacheKey = isUnfiltered
-    ? `${currentStoreMetaEpoch()}|${currentCloudMetadataEpoch()}|${dashboardIdentityInvalidationGeneration()}|${currentOpsCacheEpoch()}|${serviceId ?? ""}|${start}|${scanEnd}|${safeLimit}|${Boolean(partial)}`
+  const cacheKey = isUnfiltered && !partial
+    ? `${currentStoreMetaEpoch()}|${currentCloudMetadataEpoch()}|${dashboardIdentityInvalidationGeneration()}|${currentOpsCacheEpoch()}|${serviceId ?? ""}|${start}|${scanEnd}|${safeLimit}`
     : null;
   if (cacheKey) {
     const cached = shieldingCache.get(cacheKey);
@@ -1453,8 +1483,7 @@ async function cloudNetworkShielding(
     if (catalog instanceof Response) throw new Error(`Cloud field discovery failed (${catalog.status})`);
     customFields = (catalog.fields ?? []).filter((field) => field.is_custom).map((field) => ({
       id: field.id,
-      type: /BOOL/i.test(String(field.sql_type)) ? "boolean"
-        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
+      type: customFieldType(field.sql_type),
     }));
   }
 
@@ -1658,6 +1687,13 @@ async function cloudNetworkShielding(
       }
     }
 
+    if (mixed) {
+      for (const { hists } of mixed.values()) {
+        const h = hists.overhead;
+        // The histogram collapses nonpositive samples. Let the raw join resolve ambiguous ranks.
+        if (h && h.min < 0 && h.min !== h.max && h.under * 2 >= h.count()) return null;
+      }
+    }
     const allRoutes = [...routeAcc.values()].map((entry) => {
       let p50Ms: number | null = null;
       let p95Ms: number | null = null;
@@ -2136,7 +2172,6 @@ async function cloudSectionRollup(
 const insightBaselines = new WeakMap<Request, RollupResult>();
 
 const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
-const QUERY_CUSTOM_TYPES = { string: "VARCHAR", number: "DOUBLE", boolean: "BOOLEAN" } as const;
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
 
 /**
@@ -2635,8 +2670,7 @@ async function prepareCloudScan(
     if (catalog instanceof Response) throw new Error(`Cloud field discovery failed (${catalog.status})`);
     customFields = (catalog.fields ?? []).filter((field) => field.is_custom).map((field) => ({
       id: field.id,
-      type: /BOOL/i.test(String(field.sql_type)) ? "boolean"
-        : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(field.sql_type)) ? "number" : "string",
+      type: customFieldType(field.sql_type),
     }));
   }
   if (url.pathname === "/api/origin/aggregates" || url.pathname === "/api/assets/aggregates" ||
@@ -2655,7 +2689,7 @@ async function prepareCloudScan(
   }
   if (url.pathname === "/api/query/pipe" && typeof params.pipe === "string") {
     const customNumericCols = new Set<string>([
-      ...customFields.filter((field) => field.type === "number").map((field) => field.id),
+      ...customFields.filter((field) => field.type === "number" || field.type === "bigint").map((field) => field.id),
       ...[...getDuckDBEngine().getCustomColumnTypes().entries()]
         .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
         .map(([colName]) => colName),
@@ -2719,7 +2753,7 @@ async function prepareCloudScan(
   const queryPlan = (url.pathname === "/api/query" || url.pathname === "/api/query/pipe") ? await planCloudQueryScan(params as unknown as QueryRequest, {
     tableName: rum ? String(dataset) : "requests",
     allowedTables: QUERY_TABLES,
-    customColumns: Object.fromEntries(customFields.map((field) => [field.id, QUERY_CUSTOM_TYPES[field.type]])),
+    customColumns: Object.fromEntries(customFields.map((field) => [field.id, CUSTOM_DUCKDB_TYPES[field.type]])),
     runSql: (sql) => generation.executeSql(sql, [], request.signal),
     signal: request.signal,
   }) : null;
@@ -3334,6 +3368,7 @@ async function handleCloudRequestInner(
         filters?: Record<string, { mode?: string; values?: string[] }>;
         custom_filters?: Record<string, { mode?: string; values?: string[] }>;
         fields?: string[];
+        sections?: string[];
         include_time_series?: boolean;
         include_map_data?: boolean;
         service_id?: string;
@@ -3356,11 +3391,13 @@ async function handleCloudRequestInner(
       }
       const chartInterval = body.chart_interval ?? body.interval;
       const metric = body.chart_metric ?? body.metric ?? "requests";
+      const panels = dashboardPanels(path, body);
       const isChartOnly =
         path === "/api/timeseries" ||
         (path === "/api/dashboard/aggregates" &&
           Array.isArray(body.fields) &&
           body.fields.length === 0 &&
+          panels.chart && !panels.map &&
           body.include_time_series === true &&
           body.include_map_data === false);
       if (isChartOnly) {
@@ -3441,8 +3478,8 @@ async function handleCloudRequestInner(
           }
         }
       }
-      localScan ||= RAW_CHART_METRICS.has(metric) ||
-        chartInterval === "1 second" || chartInterval === "1s";
+      localScan ||= panels.chart && (RAW_CHART_METRICS.has(metric) ||
+        chartInterval === "1 second" || chartInterval === "1s");
     }
     if (localScan && (path === "/api/network-health" || path === "/api/network/bundle")) {
       const shortCircuit = await cloudNetworkShieldingPreflight(request);
@@ -4572,6 +4609,8 @@ async function dispatchCloudRequest(
       custom_filters?: Record<string, { mode?: string; values?: string[] }>;
       fields?: string[];
       sections?: string[];
+      include_time_series?: boolean;
+      include_map_data?: boolean;
     };
     assertAdapterEpoch(request, entryMetaEpoch);
     const now = Date.now();
@@ -4592,18 +4631,23 @@ async function dispatchCloudRequest(
         403,
       );
     }
-    const requestedFields = body.fields ?? [];
-    const customRequestedIds = new Set(
-      requestedFields.filter(
-        (id) =>
-          !Object.hasOwn(FIELD_DUCKDB_TYPES, id) &&
-          !VIRTUAL_DASHBOARD_FIELDS.has(id) &&
-          !(CARD_FIELDS as readonly string[]).includes(id),
-      ),
+    const panels = dashboardPanels(pathname, body);
+    const requestedFields = new Set(panels.top ? body.fields ?? CARD_FIELDS : []);
+    const builtinFields = CARD_FIELDS.filter((id) =>
+      requestedFields.has(id) ||
+      (id === "ip" && panels.bundleAggregates) ||
+      (id === "country" && panels.map) ||
+      (id === "ua" && panels.bots),
+    );
+    const customRequestedIds = [...requestedFields].filter(
+      (id) =>
+        !Object.hasOwn(FIELD_DUCKDB_TYPES, id) &&
+        !VIRTUAL_DASHBOARD_FIELDS.has(id) &&
+        !CARD_FIELDS.includes(id),
     );
     let customFields = [] as ReturnType<typeof customCards>;
     const resolvedCustomIds = new Set<string>();
-    if (customRequestedIds.size > 0) {
+    if (customRequestedIds.length > 0) {
       const resolvedCatalog = await loadCloudCatalog(request, entryMetaEpoch);
       assertAdapterEpoch(request, entryMetaEpoch);
       if (resolvedCatalog instanceof Response) {
@@ -4616,16 +4660,10 @@ async function dispatchCloudRequest(
           .map((f) => [f.id, f]),
       );
       customFields = customCards(
-        [...customRequestedIds].map((id) => {
+        customRequestedIds.map((id) => {
           const cf = byId.get(id);
           if (cf) resolvedCustomIds.add(id);
-          const sqlType = String(cf?.sql_type ?? "VARCHAR");
-          const cardType: "boolean" | "number" | "string" = /BOOL/i.test(sqlType)
-            ? "boolean"
-            : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(sqlType)
-              ? "number"
-              : "string";
-          return { id, label: cf?.label || id, type: cardType };
+          return { id, label: cf?.label || id, type: customFieldType(cf?.sql_type) };
         }),
       );
     }
@@ -4649,10 +4687,7 @@ async function dispatchCloudRequest(
 
     const bundleServiceId =
       queryOrHeaderServiceId(request, searchParams) ?? undefined;
-    const wantBundleBots =
-      pathname === "/api/dashboard/bundle" &&
-      (!Array.isArray(body.sections) || body.sections.length === 0 || body.sections.includes("bots"));
-    const finishBundleBots = wantBundleBots
+    const finishBundleBots = panels.bots
       ? securityNgwafBotsDecorator(
           new Date(fromMs).toISOString(),
           new Date(toMs).toISOString(),
@@ -4661,13 +4696,14 @@ async function dispatchCloudRequest(
       : null;
 
     assertAdapterEpoch(request, entryMetaEpoch);
-    const asnNamesReady = loadAsnNames();
+    const asnNamesReady = requestedFields.has("asn") || requestedFields.has("client_asn") ? loadAsnNames() : null;
     const result = await runInWorker(
       {
         from: new Date(fromMs).toISOString(),
         to: new Date(toMs).toISOString(),
         serviceId: bundleServiceId,
         filters,
+        builtinFields,
         customFields,
         filterFields,
       },
@@ -4693,7 +4729,7 @@ async function dispatchCloudRequest(
 
     const bucketMs = { "1s": 1000, "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
     const series = new Map<number, MinuteBucket>();
-    for (const point of result.buckets) {
+    for (const point of panels.chart ? result.buckets : []) {
       const time = Math.floor(point.t / bucketMs) * bucketMs;
       const bucket = series.get(time);
       if (!bucket) {
@@ -4710,8 +4746,8 @@ async function dispatchCloudRequest(
       }
     }
 
-    const rawMetric = RAW_CHART_METRICS.get(metric) ??
-      (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined);
+    const rawMetric = panels.chart ? RAW_CHART_METRICS.get(metric) ??
+      (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined) : undefined;
 
     const filterTypes = new Map<string, DuckDBColumnType>();
     const readCustomTypes = read?.getCustomColumnTypes();
@@ -4719,7 +4755,7 @@ async function dispatchCloudRequest(
       for (const [k, v] of readCustomTypes) filterTypes.set(k, v);
     }
     for (const cf of [...customFields, ...filterFields]) {
-      filterTypes.set(cf.id, cf.type === "boolean" ? "BOOLEAN" : cf.type === "number" ? "DOUBLE" : "VARCHAR");
+      filterTypes.set(cf.id, CUSTOM_DUCKDB_TYPES[cf.type]);
     }
     const needsDescribe = rawMetric && filters.some(
       (f) => !Object.hasOwn(FIELD_DUCKDB_TYPES, f.field) && !filterTypes.has(f.field),
@@ -4729,9 +4765,7 @@ async function dispatchCloudRequest(
       for (const column of columns) {
         filterTypes.set(
           String(column.column_name),
-          /BOOL/i.test(String(column.column_type)) ? "BOOLEAN"
-            : /INT|FLOAT|DOUBLE|DECIMAL|REAL/i.test(String(column.column_type)) ? "DOUBLE"
-              : "VARCHAR",
+          CUSTOM_DUCKDB_TYPES[customFieldType(column.column_type)],
         );
       }
     }
@@ -4880,7 +4914,7 @@ async function dispatchCloudRequest(
           : { ...row, label: formatAsnDisplayLabel(val) };
       });
     };
-    const maskedCards = Object.entries(result.cards ?? {}).map(([field, card]) => {
+    const maskedCards = Object.entries(result.cards ?? {}).filter(([field]) => requestedFields.has(field)).map(([field, card]) => {
       const limit = card.topNLimit ?? 10;
       const top = maskDashboardCardTop(field, card.top ?? [], maskIps, limit);
       const total = maskIps && isSessionPiiColumn(field) ? (top.length > 0 ? 1 : 0) : card.total;
@@ -4909,25 +4943,25 @@ async function dispatchCloudRequest(
           top_n_order: card.topNOrder ?? "count_desc_value_asc",
         }],
       )),
-      map_data: (result.cards.country?.all ?? result.cards.country?.top ?? [])
-        .map((row) => ({ country: String(row.value), count: row.count })),
+      map_data: panels.map ? (result.cards.country?.all ?? result.cards.country?.top ?? [])
+        .map((row) => ({ country: String(row.value), count: row.count })) : [],
       total_rows: totalReqs,
       total_rows_total: result.stats.rows,
       where_clause: whereClause,
       interval: { "1s": "1 second", "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
       metric,
-      time_series: rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
+      time_series: !panels.chart ? [] : rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
         time: new Date(Number(row.bucket_ms)).toISOString(),
         value: Number(row.value),
         category: null,
       })) : [...series.values()]
         .filter((pt) => metric !== "hit_rate" || !pt.cacheUnknown)
-        .sort((a, b) => a.t - b.t).map((pt) => {
-          let value = pt.requests;
+        .sort((a, b) => a.t - b.t).flatMap((pt) => {
+          let value: number | null = pt.requests;
           if (metric === "5xx") value = pt.s5xx;
           else if (metric === "4xx") value = pt.s4xx;
-          else if (metric === "hit_rate") value = Math.round((cacheRatio({ hit: pt.hits, miss: pt.misses }) ?? 0) * 10_000) / 100;
-          return { time: new Date(pt.t).toISOString(), value, category: null };
+          else if (metric === "hit_rate") value = dashboardHitRate(pt.hits, pt.misses);
+          return value === null ? [] : [{ time: new Date(pt.t).toISOString(), value, category: null }];
         }),
     };
 
@@ -4960,27 +4994,13 @@ async function dispatchCloudRequest(
         total_count: cardTotal ?? topRows.length,
       };
     }
-    const sectionSet =
-      Array.isArray(body.sections) && body.sections.length > 0
-        ? new Set(body.sections.map((s) => String(s)))
-        : null;
-    const wantCore = sectionSet === null || sectionSet.has("core");
-    const wantTopTen = sectionSet === null || sectionSet.has("topten");
-    const wantAggregates = wantCore || wantTopTen;
-    const wantBots = sectionSet === null || sectionSet.has("bots");
-    const scopedAggregates = {
-      ...aggregates,
-      data: wantTopTen ? aggregates.data : {},
-      map_data: wantCore ? aggregates.map_data : [],
-      time_series: wantCore ? aggregates.time_series : [],
-    };
     const uaCounts = (result.cards?.ua?.ranked ?? [])
       .map((row) => [String(row.value), row.count] as const);
 
     return jsonResponse(
       {
         _is_cached: false,
-        ...(wantAggregates
+        ...(panels.bundleAggregates
           ? {
               summary: {
                 total_requests: totalReqs,
@@ -4990,15 +5010,15 @@ async function dispatchCloudRequest(
                 avg_latency_ms: 0,
                 p95_latency_ms: 0,
                 p99_latency_ms: 0,
-                cache_hit_ratio: cacheUnknown ? null : cacheRatio({ hit: totalHits, miss: totalMisses }, "hit_ratio", 100) ?? 0,
+                cache_hit_ratio: cacheUnknown ? null : cacheRatio({ hit: totalHits, miss: totalMisses }, "hit_ratio", 100),
                 total_bandwidth_bytes: totalBytes,
                 unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
               },
-              aggregates: scopedAggregates,
-              fields: wantTopTen ? fields : {},
+              aggregates,
+              fields,
             }
           : {}),
-        ...(wantBots
+        ...(panels.bots
           ? {
               top_bots: await (async () => {
                 const classified = await classifyUserAgentCounts(uaCounts, 10);
@@ -5731,7 +5751,8 @@ async function dispatchCloudRequest(
 
   if (pathname === "/api/presets" && method === "GET") {
     const serviceId = queryOrHeaderServiceId(request, searchParams) ?? undefined;
-    return jsonResponse(getQueryPresets(serviceId), request);
+    const fields = await loadServiceRollupFlags(serviceId, request.signal);
+    return jsonResponse(getQueryPresets(serviceId, "logs", fields.active_log_field_ids), request);
   }
 
   if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {

@@ -152,7 +152,6 @@ class Detection:
     # Must name only real request_facts columns and never the moving time bounds: ClickHouse's
     # query condition cache keys on this exact text, so later evaluations skip non-matching granules.
     prewhere: str = ""
-    needs_baseline: bool = True
     baseline_sampled: bool = False
     window_sampled: bool = False
 
@@ -570,7 +569,6 @@ def impossible_distance(
         ),
         window_only=True,
         prewhere=" AND ".join(prewhere_parts),
-        needs_baseline=False,
     )
 
 
