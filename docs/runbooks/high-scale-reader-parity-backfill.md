@@ -16,8 +16,8 @@ at worker start-up, so every install has them from the first row.
 | `rum_vitals_facts` | `browser`, `os`, `device`, `city`, `region`, `pop`, `tls`, `ttfb` | RUM environments, filters, live events |
 | `rum_error_facts` | the same plus `error_line`, `error_col` | RUM environments, exception line/column, filters, live events |
 
-Sketches are log-histograms (geometric bucket ratio 1.02, relative error at most 1%) merged at
-read time with `quantilesExactWeightedArray`; counts stay exact.
+Origin sketches use the Cloud-compatible 672-bucket log histogram. The reader merges centroid
+values and counts with `quantilesExactWeightedArray`; counts stay exact, percentiles are approximate.
 
 ## Rebuilding projections from the archive
 
@@ -41,30 +41,37 @@ uv run python scripts/backfill_high_scale.py --service-id <SERVICE_ID> \
     --projection security --days 30
 ```
 
-`--projection origin|cmcd` rebuild from the request archive (`--replace-existing` purges matching existing rows first); `rum_vitals|rum_errors` replay that
-RUM domain's archive through the fact writer (newest day first); `--projection performance` rebuilds Performance sketches for the `--days` window ending at `--until <ISO-8601>` (required); and `--projection security` rebuilds bounded Security projections. `--days` defaults to 30, the
-table TTL. `--capacity-json` supplies an optional replay-capacity measurement JSON file.
+`origin` and `cmcd` rebuild from the request archive. `rum_vitals` and `rum_errors` replay
+manifests owned by that domain, starting with the most recent 24 hours or half the window,
+whichever is shorter. `performance` rebuilds the window ending at `--until` (required, ISO 8601
+with a UTC offset). `security` rebuilds Security projections from the request archive.
+`--days` defaults to 30. All except `performance` accept `--capacity-json` for measured replay capacity.
 
-`--replace-existing` is a high-impact step and is required whenever rows already exist:
+Only `origin`, `cmcd`, `rum_vitals` and `rum_errors` accept `--replace-existing`. Check coverage
+and existing rows **before** starting a new rebuild. The CLI does not check for duplicates.
 
 - It runs `ALTER TABLE ... DELETE WHERE service_id = ... AND <time column> >= <now - days>`
   synchronously (`mutations_sync=2`) on the selected projection's table(s), then rebuilds.
-  A rebuild publishes under new batch ids, so without the purge every request, beacon or session
-  would be counted twice.
-- Rollback: there is none to apply, because nothing outside the selected table is touched and the
-  archive is intact. If a rebuild stops early, re-run the same command (a fresh purge, then a full
-  rebuild). Do not pass `--rebuild-id` together with `--replace-existing`: a resumed rebuild skips
-  batches it already recorded as visible, which the purge would have just deleted. The script
-  rejects the combination.
+  A fresh rebuild publishes under new batch IDs, so overlapping rows can be counted twice.
+  There is no automatic rollback. The CLI rejects `--rebuild-id` with `--replace-existing`:
+  a resumed rebuild skips batches already recorded as visible, which the purge would delete.
+- **RUM:** the purge clears only the selected fact table. Replay also writes dimension
+  aggregates, and it does not replay sibling rows from manifests owned by the other RUM
+  domain. Check both manifest ownership and existing aggregates before purging; a fresh
+  rebuild can miss sibling rows or duplicate aggregates.
+- **Performance and Security:** there is no purge option. Use uncovered windows and keep
+  the rebuild ID to resume the same work. Performance prints its ID to stderr before replay.
 - Run one projection at a time per service and let each report `full_rebuild_complete: true`
-  (exit code 0; 1 means errors were reported, 3 means the capacity claim was invalid).
+  (exit code 0; 1 means the rebuild was incomplete, 3 means it completed but the capacity
+  claim was invalid).
 - Rows from a window the archive does not cover are lost by the purge. Check the archive coverage
   for the requested `--days` first, or narrow `--days` to the covered range.
 
 ## Verifying
 
-- Origin: `POST /api/origin/aggregates` shows `_approx: true` with a `_approx_note` that names the
-  histogram sketch, and `ottfb_p95_ms` is non-null for a backfilled window.
+- Origin: use a minute-aligned, unfiltered window with captured origin latency. Projection-backed
+  sections of `POST /api/origin/aggregates` show `_approx: true` with a histogram `_approx_note`;
+  check `ottfb_p95_ms` in the summary.
 - CMCD: `POST /api/cmcd/aggregates` returns `rebuffer_by_country` and `rebuffer_by_asn` rows.
 - RUM: `GET /api/services/<id>/rum/analytics` returns non-empty `environments` and exception
   line/column; `GET .../rum/live-events` shows real browser/OS/POP values.
@@ -74,18 +81,18 @@ table TTL. `--capacity-json` supplies an optional replay-capacity measurement JS
 
 ## Reader & Schema Contracts
 
-No `high_scale` reader may return hardcoded empty lists/dicts, a swallowed query failure, or a silently ignored filter/parameter. When ClickHouse lacks data, add it to a projection and rebuild; do not approximate.
+No `high_scale` reader may return hardcoded empty lists/dicts, a swallowed query failure, or a silently ignored filter/parameter. When ClickHouse lacks data, add it to a projection and rebuild rather than inventing a value.
 
-- **Percentiles:** never average per-minute percentiles. Origin projection rows carry a log-histogram sketch (`*_sk_v/_sk_w`) merged at read time with `quantilesExactWeightedArray`; responses set `_approx` + `_approx_note` (1% bound); counts stay exact.
+- **Percentiles:** never average per-minute percentiles. Merge the per-minute sketches as described above.
 - **Filters:** `request_filter_clauses` ([`backend/high_scale/_common.py`](../../backend/high_scale/_common.py)) translates request filters with typed params; unsupported filters raise `ValueError` (HTTP 400), never get dropped. RUM and CMCD have narrower allow-lists for their tables.
 - **Dashboard window boundaries:** a sub-minute start or end uses the scoped facts reader (whole-minute projections cannot represent partial minutes); aggregate cache keys retain seconds and fractions; minute-aligned unfiltered windows keep the projection path.
 - **Visibility fence:** fact readers require the batch's publication row to be `visible` (`visible_fact_clauses`).
-- **Filtered Origin & Performance:** projections are per-minute with no filterable dimensions, so any active filter is served straight from `request_facts` with exact quantiles (`_approx: false`) and the projection's per-row semantics (Origin latency = `ottfb` else `ttfb`, status = `ost`, overhead = `elapsed - ottlb`; stored `performance_minute_dimensions.latency_*_ms` columns hold raw microseconds and the reader divides by 1000). A filter field with no facts mapping raises 400.
+- **Filtered Origin & Performance:** both aggregate readers use `request_facts` for active filters and set `_approx: false`. Origin also falls back to facts for partial minutes or legacy projection versions. It uses `quantilesExact` and prefers `ottfb`, falling back to `ttfb` only for requests that reached an origin. Filtered Performance URL and ASN percentiles use ClickHouse `quantile`, not `quantileExact`. The `performance_minute_dimensions.latency_*_ms` columns hold microseconds; the reader divides by 1000.
 - **Security reads:** [`backend/high_scale/security.py`](../../backend/high_scale/security.py) mirrors the repository contract and never returns a hardcoded empty section. `request_facts` has no `waf_req_id`, so NGWAF names are resolved at ingest (`_enrich_high_scale_ngwaf_bots`, before facts publish) and persisted as `ngwaf_bot` / `ngwaf_bot_category` / `ngwaf_wellknown_bot`. `mask_ips` masks `active_clients[].ip` and `top_ips_header[].ip`; the router must pass it and clamp `threat-intel` / `proxies/export` windows.
 - **SQL console trust boundary** ([`backend/high_scale/query.py`](../../backend/high_scale/query.py)): never splice scope into user SQL. Service, publication-fence, and window scope are sent via the `additional_table_filters` HTTP setting in `ClickHouseClient.execute(settings=...)` (allow-listed names only); the row cap wraps user SQL as `SELECT * FROM (\n<sql>\n) LIMIT n` plus `max_result_rows`; function calls are checked against `_ALLOWED_FUNCTIONS` (rejecting `remote`, `url`, `file`, `getSetting`, etc.); and the first query per client probes `system.one` to fail closed if the server does not enforce the filter. Analysts get the console only through per-service, per-mask-mode least-privilege ClickHouse identities (`fla_cv_*` views under `SQL SECURITY DEFINER` — see [high-scale-analyst-console.md](high-scale-analyst-console.md)).
 - **Adding a column to a projection or fact table** touches: the `.sql` schema's `CREATE` (the schema supports fresh installs only, so no `ALTER`), `CLICKHOUSE_HIGH_SCALE_COLUMNS` / `CLICKHOUSE_HIGH_SCALE_TABLES` in `backend/core/clickhouse/constants.py`, the writer's column lists, the projection builder, a purge + rebuild path in `backend/high_scale/recovery.py` wired into [`scripts/backfill_high_scale.py`](../../scripts/backfill_high_scale.py), the reader, and this runbook.
 - **ClickHouse dialect traps** (only visible against a real engine): `formatDateTime` minutes are `%i` (`%M` is the month name); a trailing `ORDER BY`/`LIMIT` after `UNION ALL` binds to the last `SELECT` only (wrap the union); `greatest(UInt64, Float64)` is illegal (`toFloat64`); a `LEFT JOIN` miss yields defaults, not NULL (`ifNull`); 64-bit ints are unquoted only because the client sets `output_format_json_quote_64bit_integers=0`. Real-engine integration tests in `tests/high_scale/` are gated by `RUN_HS_*` env vars.
-- **High-scale archive retention:** Raw `.gz` objects are deleted once archived, so the FOS archive (`high-scale/archive/`) is the only copy that can rebuild ClickHouse after a volume loss. `HighScaleArchiveExpirer` ([`backend/high_scale/postgres_control/deletion.py`](../../backend/high_scale/postgres_control/deletion.py), run from `HighScaleDeletionSweeper.sweep`) deletes a manifest's artifact, `.json` manifest, and `.commit` marker (commit marker first) once the manifest is `source_deleted` and its coverage is older than the domain's retention plus a day (`data_retention_days` for `request`, `rum_retention_days` for RUM, `0` keeps forever), then sets `archive_expired_at`; `manifests_covering` skips expired manifests so replay never reads a missing artifact. `retention_seconds` / `retention_deadline` on a manifest only delay raw-source deletion. `/api/usage/prefill` and `/api/usage/current-storage` account for live and recently expired archive storage (`PostgresControlPlane.archive_storage_summary`, `regr_slope` of `artifact_size` on `row_count`).
+- **High-scale archive retention:** The FOS archive (`high-scale/archive/` by default) is the recovery source. `provisioning.cron_sync.delete_after` defaults to `true`; raw deletion waits for acknowledgement and the deletion deadline. [`HighScaleArchiveExpirer`](../../backend/high_scale/postgres_control/deletion.py) runs from `HighScaleDeletionSweeper.sweep` and expires `source_deleted` manifests once coverage is older than retention plus one day (`data_retention_days` for requests, `rum_retention_days` for RUM, `0` keeps forever). With raw deletion disabled, `manifest_committed` and `deletion_eligible` manifests can also expire. It deletes the `.commit` marker first, then the `.json` manifest and artifact, and sets `archive_expired_at`. `manifests_covering` skips expired manifests.
 
 ## Regression gates
 

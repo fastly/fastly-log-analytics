@@ -11,7 +11,7 @@ Round-robin maintenance stage on `fla-worker` (`/_internal/stage`, `MAINT_STAGES
   1. `request`: folds request window summaries (overview, fields, `dims`, `series5`, `series1`, `bins`, `assets`, `transport`, `origin`, `urls`, `quality`, `ins_ip`/`ip_win`, `shield_routes`).
   2. `cmcd_summary`: folds CMCD video streaming summaries (`cmcd_summary::merge_windows`: sums, HLL sketches, histograms, sessions by ID); served via `GET /api/files?dataset=cmcd_summary&view=summary`.
   3. `rum`: folds RUM summary files (`rum_summary_bundle`, honoring `settle_s`) for fast unfiltered `/rum` loading.
-- **Incremental open hours & partials:** Resumable `partial=c{k}-n{rows}-h{fp}.parquet` checkpoints (zstd-compressed, split <= 8 MiB CDN read limit, `Fold::layout` fingerprinted) prevent re-folding unchanged prefix windows. Corrupt/unreadable partials are discarded and rebuilt automatically; `600 ms` fold / `630 ms` write vCPU stops keep every execution bounded.
+- **Incremental open hours & partials:** Resumable `partial=c{k}-n{rows}-h{fp}.parquet` checkpoints (zstd-compressed, split <= 8 MiB CDN read limit, `Fold::layout` fingerprinted) prevent re-folding unchanged prefix windows. Corrupt/unreadable partials are discarded and rebuilt automatically; `500 ms` fold / `530 ms` write vCPU stops (`VCPU_STOP_MS` / `WRITE_VCPU_STOP_MS`; day bundles use 350 / 320 ms) keep every execution bounded.
 - **Turn alternation:** Each dataset records when it last led (`led`); the least recent dataset leads with full execution headroom and remaining datasets follow when call/vCPU budget allows.
 
 ## Tests & Code

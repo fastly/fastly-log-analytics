@@ -71,8 +71,8 @@
 
 ## 6. Telemetry, Timing & Query Audit Contract
 - **Instrumentation to verify:**
-  - **Fastly API Calls:** Entity-level Platform Metrics requests are cached with 45s TTL to prevent rate limit exhaustion.
-  - **ClickHouse / Control Plane Accounting Queries:** Count queries across hourly partitions use short-TTL cache (45s).
+  - **Fastly API Calls:** Entity-level Platform Metrics counts are cached in `_FASTLY_COUNTS_CACHE` (stale-while-revalidate, 60s fresh TTL, 1800s stale TTL) to prevent rate limit exhaustion.
+  - **ClickHouse / Control Plane Accounting Queries:** ClickHouse, local and latest-ingest count queries across hourly partitions use the same 60s fresh / 1800s stale caches (`backend/routers/admin/log_accounting.py`).
   - **Audit Logging:** Every gap heal evaluation records its findings in `cron_runs` (warning when sustained loss is detected or throttled).
 - **Verification targets:**
   - Measure cached accounting and Fastly API latency in the target deployment.
@@ -80,7 +80,7 @@
 ---
 
 ## 7. Failure Modes & Recovery Runbooks
-- **Fastly API Timeout / 500:** Logs error, retries on next 30m tick; does not trigger false-positive sweep.
+- **Fastly API Timeout / 500:** `compute_log_accounting` raises `fastly_stats_failed`; the run is recorded as a success with summary "Fastly stats unavailable for service (skipped)" and retries on the next 30m tick. No false-positive sweep is triggered. A Fastly auth failure instead returns local/ClickHouse counts only.
 - **Zero Log Ingest on Idle Service:** If Fastly reports 0 requests, gap is 0%; no sweep triggered.
 - **Active Dashboard Queries:** `should_defer_cron` yields gap heal evaluation while users are actively running queries.
 

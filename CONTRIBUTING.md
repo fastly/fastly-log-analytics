@@ -77,7 +77,7 @@ helpers instead of hardcoding group labels or field checks in TSX.
 When adding or changing filterable fields, preserve the unambiguous
 `FilterSpec | FilterSpec[]` (`dict[str, FilterSpec | list[FilterSpec]]`) wire
 contract across frontend (`FiltersPayload`, `asFilterSpecs()`,
-`filtersToPayload()`), Cloud, High-Scale, URL hydration, and saved views; never
+`buildFiltersPayload()` in `frontend/types/api.ts`), Cloud, High-Scale, URL hydration, and saved views; never
 append `_<digits>` suffixes to disambiguate multiple filter modes on the same
 column, so custom fields ending in `_[0-9]+` work directly.
 

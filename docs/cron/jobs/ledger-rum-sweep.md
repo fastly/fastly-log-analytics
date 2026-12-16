@@ -7,9 +7,9 @@
 ## 1. Overview & Objectives
 - **Job Identifier:** `ledger_rum_sweep_{service_id}`
 - **Category:** Distributed State Machine Crash Recovery & RUM Source Sweep
-- **Purpose:** Acts as the automated crash-net for RUM beacon ingestion against PostgreSQL `high_scale_source_objects`: reclaims expired `rum_vitals` worker claims, inspects `operational_snapshot` for `source_missing` RUM items, and lists one bounded page from the start of `raw/rum/`.
-- **Why It Runs:** RUM beacon ingestion can encounter malformed client telemetry or worker evictions. The sweep makes expired claims eligible again and provides a recurring bounded check for unrecorded source objects.
-- **Ownership boundary:** `rum_discovery_{service_id}` owns minute discovery; RUM ingest workers (`backend/high_scale/`) own record validation, quarantine capture, durable archive & ClickHouse publication, and source acknowledgement. This sweep only repairs control-plane state and surfaces missed keys.
+- **Purpose:** Counts stalled `rum_vitals` rows and `source_missing` objects in PostgreSQL `high_scale_source_objects` and checks one bounded page from the start of `raw/rum/`.
+- **Why It Runs:** RUM beacon ingestion can encounter malformed client telemetry or worker evictions. The sweep reports stalls and enqueues missed keys. Workers claim or reclaim the rows through `claim_sources_batch`.
+- **Ownership boundary:** `rum_discovery_{service_id}` owns minute discovery; RUM ingest workers (`backend/high_scale/`) own lease reclamation, record validation, quarantine capture, durable archive & ClickHouse publication, and source acknowledgement. This sweep only enqueues missed keys and surfaces control-plane state.
 
 ---
 
@@ -25,7 +25,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler + Stateless Worker / Control Plane | Reclaims and discovers the `rum_vitals` domain in `high_scale_source_objects`, then reads `operational_snapshot`. | PostgreSQL row-level locking in control-plane claim transitions. |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Worker / Control Plane | Reads stalled rows and discovers the `rum_vitals` domain in `high_scale_source_objects`, then counts `source_missing` rows with `count_sources_by_status`. | Both counts run in read-only transactions; discovery inserts use the fenced owner epoch. |
 
 ---
 
@@ -43,10 +43,10 @@
    - Confirms active RUM configuration (`rum_enabled`) and a configured FOS source.
 2. **Progress Lifecycle Start:**
    - Enters `cron_run(service_id, "ledger_rum_sweep", ...)` and emits an initial status event.
-3. **Ledger Recovery & Bounded LIST:**
-   - Calls `PostgresControlPlane.expired_claims(...)` against `high_scale_source_objects` with `domain="rum_vitals"`.
+3. **Count Stalled Rows & Bounded LIST:**
+   - `PostgresControlPlane.expired_claims(...)` selects up to 500 `rum_vitals` rows: `claimed` rows with expired leases and unleased `discovered` rows where `last_error` is non-null or `updated_at` is at least 30 seconds old. `reclaimed` and `redispatched` both report this same read-only count. The sweep neither reclaims nor redispatches those rows.
    - Calls `S3SourceObjectLister` with `cursor=None` and the default 500-object page size on `raw/rum/`. The legacy `lookback_hours` argument is ignored; this sweep does not enforce a four-hour window or persist a LIST cursor.
-   - Reads `operational_snapshot` and counts RUM-domain rows in `source_missing` state.
+   - Counts RUM-domain rows in `source_missing` state with `count_sources_by_status` (falling back to `operational_snapshot` only for control planes without it).
 4. **Warning & Status Evaluation (`cron_run(..., finalize_running_backstop=True)`):**
    - If failed / missing-source RUM items exist: records status `"warning"` with summary details; otherwise records `"success"`.
    - Guaranteed cleanup finalizes active progress and run status via `cron_run`.
@@ -55,7 +55,7 @@
 
 ## 6. Telemetry, Timing & Query Audit Contract
 - **Instrumentation to verify:**
-  - **PostgreSQL DML:** All ledger updates are timed and instrumented.
+  - **PostgreSQL DML:** Discovery inserts are timed and instrumented; the expired-claim and `source_missing` queries are read-only.
   - **FOS Calls:** S3 LIST diff calls are logged in PostgreSQL's `usage_log` table.
 - **Verification targets:**
   - Measure sweep and transaction latency in the target deployment; no fixed runtime is enforced by this function.
@@ -78,7 +78,7 @@
 ---
 
 ## 9. Verification Checklist
-- 1. Confirm recovery of stale claims, re-dispatching of pending items, and discovery diff with `status='success'`.
+- 1. Confirm both summary counters include expired claims and eligible unleased `discovered` rows without changing their leases.
 - 2. Confirm RUM-domain `source_missing` accumulation records `status='warning'`.
 - 3. Confirm clean progress lifecycle (`start_progress`, `end_progress`) and `finalize_cron_run_if_running`.
 - 4. Confirm manual trigger endpoint `POST /api/admin/rum/ledger/sweep/{service_id}` with re-entrancy 409, RUM-disabled 400, and RBAC 403 enforcement.

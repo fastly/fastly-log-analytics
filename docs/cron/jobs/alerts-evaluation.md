@@ -12,8 +12,8 @@
 
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
-- **Default Schedule:** Runs at the service `log_period` interval (default: 60s when not overridden by `cron_alerts.interval_seconds`; independent of `cron_sync.interval_seconds`).
-- **Registration Gate (Important):** Gated strictly on `_service_has_alerts(service_id)` and `cron_alerts.enabled`. If a service has zero active alerts configured or if alerts are disabled, this job is not registered, avoiding wasted CPU and empty logs.
+- **Default Schedule:** Runs every `cron_alerts.interval_seconds`, falling back to the service `log_period` (which defaults to 10s, `DEFAULT_LOG_PERIOD_SECONDS`); independent of `cron_sync.interval_seconds`.
+- **Registration Gate (Important):** Gated on `cron_alerts.enabled` and `_service_has_alerts(service_id)`, which counts every alert row (`count_alerts`, enabled and disabled). The job is not registered when `cron_alerts.enabled` is false or the service has no alerts at all. A service whose alerts are all disabled still registers the job, and each tick writes a `skipped` "No alerts configured" row (`record_skip_row`).
 - **Configurable Overrides:**
   - `provisioning.cron_alerts.enabled` (default: `true`).
   - `provisioning.cron_alerts.interval_seconds` (overrides default `log_period`).

@@ -23,7 +23,7 @@ Admin and analyst both load the page. An analyst's IPs are masked per invite; th
 
 `POST /api/sessions/detail` (dispatched with `x-service-id` under the unified `queryKeys.sessions.detail(serviceId, token)` cache key) with `{session_token}` returns `SessionDetailResponse` (`columns`, `data`) capped at 500 rows:
 - **High-Scale:** Served by [`backend/routers/session_scoring/scoring_analytics.py`](../../backend/routers/session_scoring/scoring_analytics.py) against ClickHouse `request_facts`, unsealing the AES-GCM `session_token` and masking IPs for share analysts.
-- **Cloud Serverless:** Handled in the browser by `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) over DuckDB-WASM Parquet files projected to `SESSIONS_DETAIL_COLUMNS` (25 core + `cmcd_*` columns) using client-sealed `fls_...` tokens and applying `redactQueryRowsForPii` for `analyst_masked`.
+- **Cloud Serverless:** `handleSessionsDetail` ([`frontend/lib/cloud-engine/sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts)) opens the browser-sealed `fls_` token, reads Parquet in DuckDB-WASM with `SESSIONS_DETAIL_COLUMNS` (26 columns total: 17 core and 9 `cmcd_*`) and applies `redactQueryRowsForPii` for `analyst_masked`.
 
 ## Widgets and data
 

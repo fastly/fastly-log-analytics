@@ -8,12 +8,12 @@
 
 ## 1. Context & Motivation
 
-The project handles five categories of secret with five different lifecycles, only one of which has a documented rotation procedure:
+The project handles five categories of secret with different lifecycles:
 
 | Secret | Where it lives | Today's rotation story |
 |---|---|---|
 | **Fastly API key** (`FASTLY_API_KEY`) | env var / per-service config, read via [`get_fastly_api_key`](../../backend/config.py) | No documented procedure |
-| **FOS access key / secret** | per-service config | Generated at provision; no rotation path |
+| **FOS access key / secret** | per-service config | Generated at provision; rotate with a Fastly API token via [`PATCH /api/services/{service_id}/credentials`](../../backend/routers/services/crud.py#L285) |
 | **CDN secret** (`cdn_secret`) | per-service config, embedded in `x-fastly-key` header | Regenerated only on explicit provisioning re-run |
 | **Share / analyst session passcode** | per-invite, Argon2id-hashed in `share_db` | Rehashed on login if argon2id parameters change; no time-based rotation |
 | **AES-256 cookie key** (session scoring) | Fastly ConfigStore, two-slot grace window | **Documented runbook** ([docs/session_scoring_runbook.md](../../docs/session_scoring_runbook.md)) — the model to generalize |
@@ -29,10 +29,10 @@ This ADR generalises the grace-window pattern, names the secrets we expect to ro
 | Secret | Trigger for rotation | Mechanism | Grace window |
 |---|---|---|---|
 | Fastly API key | Suspected leak; departing operator with access; never on a fixed schedule | Manual: regenerate in Fastly UI, update env, redeploy. New key takes over immediately. | None — Fastly API keys are independent; old + new can both be valid until old is revoked |
-| FOS access key / secret | Suspected leak; AWS-side rotation policy if applicable; new bucket | Regenerate via FOS console; PATCH service config; redeploy backend (env doesn't pick up live) | Both keys valid in parallel during the redeploy window |
+| FOS access key / secret | Suspected leak; operator rotation policy; new bucket | Send the Fastly API token as `api_token` in the JSON body of `PATCH /api/services/{service_id}/credentials`. The backend creates a bucket-scoped key, saves it, reconciles CDN and RUM settings where applicable, and clears the cached FOS client. No redeploy required. | No fixed grace period. The backend attempts to revoke the old key after reconciliation. Verify revocation even if the request succeeds. |
 | CDN secret | Suspected leak; on FOS bucket reprovisioning | Re-run `python -m backend.provision.cli update-cdn --service-id <id>` (or `POST /api/provision/reconcile`); deploy backend (clients re-read on next bootstrap) | None — single-secret per service; brief 4xx window during redeploy |
 | Share passcode | User-initiated; on per-invite expiry; no time-based rotation | Per-login opportunistic rehash via `needs_rehash` (`backend/core/share_db/__init__.py`) when the argon2id parameters are raised. New invites get OWASP-2026 argon2id params. | N/A — hashes verify until the user logs in or the invite is revoked |
-| AES cookie key | Quarterly, suspected leak, or on operator transition | [docs/session_scoring_runbook.md:68-84](../../docs/session_scoring_runbook.md) two-slot rotation; new key in slot A, old in slot B | Two-slot ConfigStore. Wait ≥ session-idle-timeout (default 30 min) before second rotation |
+| AES cookie key | Quarterly, suspected leak, or on operator transition | [Two-slot rotation](../session_scoring_runbook.md#rotate-the-aes-cookie-key); new key in slot A, old in slot B | Two-slot ConfigStore. Wait ≥ session-idle-timeout (default 30 min) before second rotation |
 
 ### 2.2 The grace-window pattern (the AES model, generalised)
 
@@ -43,7 +43,7 @@ Use this pattern when a secret signs/encrypts material that needs to remain read
 3. **Issue** new artifacts with primary; **verify** incoming artifacts against (primary OR secondary) for one full lifetime of the artifact.
 4. **Demote** secondary after that window. Optional: keep secondary archived for forensic decrypt of historical artifacts.
 
-The AES rotation endpoint (backend/routers/session_scoring_admin.py:857-925) implements this. New rotation-bearing secrets follow the same shape.
+The AES rotation endpoint in [`backend/routers/session_scoring/scoring_admin.py`](../../backend/routers/session_scoring/scoring_admin.py#L709) implements this. New rotation-bearing secrets follow the same shape.
 
 **Do NOT** rotate twice within the grace window. The runbook IMPORTANT note exists because we've seen the consequence — every cookie signed under the original key becomes tampered-looking the moment the second rotation evicts the previous slot.
 
@@ -51,11 +51,11 @@ The AES rotation endpoint (backend/routers/session_scoring_admin.py:857-925) imp
 
 **Step 1 — Decide blast radius (5 min).** Which secret? Where could it have leaked from (commit, log, browser history, Slack)? What's signed/encrypted with it that someone could now forge?
 
-**Step 2 — Revoke at the source if possible (15 min).** Fastly API keys: revoke in Fastly UI. FOS access keys: revoke at the IAM source. CDN secret / AES key: rotate per §2.2. Passcodes: rotate via `PATCH /api/admin/share/invites/{id}/passcode` or remove the invite via `DELETE /api/admin/share/invites/{id}`.
+**Step 2 — Revoke at the source if possible (15 min).** Fastly API keys: revoke in Fastly UI. FOS access keys: rotate per §2.1 and verify the old key is revoked. CDN secret / AES key: rotate per §2.2. Passcodes: rotate via `PATCH /api/admin/share/invites/{id}/passcode` or remove the invite via `DELETE /api/admin/share/invites/{id}`.
 
-**Step 3 — Audit what touched the secret (rolling).** Backend has `share_audit` table for analyst session events ([backend/utils/remote_access.py:721-727](../../backend/utils/remote_access.py)). Check `audit_log` and `cron_runs` for the relevant time window. There is no per-secret access log today; if the leak surface is unknown, treat all of the secret's usage window as potentially compromised.
+**Step 3 — Audit what touched the secret (rolling).** Backend has the `remote_share_audit_logs` table for analyst session events ([backend/core/share_db/\_\_init\_\_.py:86](../../backend/core/share_db/__init__.py)). Check `audit_logs` ([backend/core/metadata/pg_schema.py:120](../../backend/core/metadata/pg_schema.py)) and `cron_runs` for the relevant time window. There is no per-secret access log today; if the leak surface is unknown, treat all of the secret's usage window as potentially compromised.
 
-**Step 4 — Force re-validation of clients.** Restart the backend if the secret is env-loaded (Fastly API key, FOS keys). For analyst sessions: the next request will fail fingerprint validation if the key changed; user logs in again.
+**Step 4 — Force re-validation of clients.** Restart the backend if the secret is env-loaded (for example, `FASTLY_API_KEY`). For analyst sessions: the next request will fail fingerprint validation if the key changed; user logs in again.
 
 **Step 5 — Record the rotation.** Note the date, secret category, what was rotated, and what was checked — a short rotation-log entry kept wherever you track operational changes.
 
@@ -82,8 +82,8 @@ If/when SOC2 (or equivalent compliance) becomes a real requirement, replace this
 
 - **Frontend credential storage.** Tokens in localStorage, env-loaded API URLs, etc. live in the frontend codebase.
 - **TLS certificate rotation** for production domains — Fastly-managed, not an application secret.
-- **Database authentication** (DuckDB, SQLite) — local, ephemeral, not an API secret.
-- **External breach-list integration** (HIBP k-anonymity). The hook exists (backend/core/share_db/passcode.py:144) but the external service integration is its own concern.
+- **Database authentication** (PostgreSQL `METADATA_DSN`, ClickHouse `CLICKHOUSE_PASSWORD`) — deployment credentials supplied through the Helm chart's Secret (`secrets.metadataDsn` / `secrets.clickhousePassword` or `secrets.existingSecret`) and rotated with the database, not by this ADR's machinery.
+- **External breach-list integration** (HIBP k-anonymity). [`validate_passcode_strength`](../../backend/core/share_db/__init__.py#L1408) checks a local list of common breached passcodes, not an external service.
 - **Compute@Edge / VCL secrets** beyond what ConfigStore provisioning manages. The edge scorer's secret management is owned by the Compute service deployment, not this backend.
 - **Compliance audit retention.** Audit log retention/export for compliance purposes is a separate problem; this ADR covers the rotation machinery, not the audit trail policy.
 

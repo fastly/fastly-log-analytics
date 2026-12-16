@@ -29,16 +29,19 @@ membership, or asserted certificate subject is not proof of admin access.
 The public proxy strips this header rather than accepting it from visitors.
 
 `ADMIN_GATEWAY_REQUIRED=1` disables implicit local/network administrator
-classification for that deployment. Without a valid gateway credential,
-requests retain the analyst restrictions, including requests arriving on
-loopback or an old administrator-trusted subnet. The cheap liveness endpoint
-remains available; deep health requires administrator authorization.
+classification for that deployment. The backend treats requests without the
+credential as remote, even on loopback or a previously trusted subnet. It
+rejects an invalid credential with HTTP 401. Frontend SSR can refuse an
+unmarked local request outright. Remote `GET /api/health?deep=1` returns
+only shallow health; run readiness checks through the authenticated gateway.
 Legacy deployments without this setting retain their existing access behavior.
 
 Kubernetes network policy must restrict direct application access to authorized
 proxies and required workload traffic. The client CA signing key is not mounted
-into application or gateway pods. The client-CA trust bundle, server TLS key and
-gateway credential are separate externally provisioned secrets.
+into application or gateway pods. The Helm charts use separate keys in one
+externally provisioned Kubernetes Secret. Only the gateway mounts the public
+client CA and server TLS certificate and key. Both app containers and the
+gateway read `ADMIN_GATEWAY_SECRET` via `secretKeyRef`.
 
 Client certificates can be presented automatically by browsers. Authenticated
 gateway requests therefore reject cross-site fetch metadata and cross-origin
@@ -97,13 +100,14 @@ installation, server trust, renewal and emergency removal of client-CA trust.
   The default external TLS port is configurable and separate from the
   dashboard listener.
 - `deploy/chart/admin-gateway` installs a separate companion release with
-  `host`, `existingSecret`, `frontendUpstream` and `backendUpstream`. Its
+  `host`, `image`, `existingSecret`, `frontendUpstream` and `backendUpstream`. Its
   default Service is ClusterIP, **TCP 8443 only**. Credentials are referenced
   from an existing Secret, never supplied through Helm values.
 - Companion `emptyDir` volumes are capped by `emptyDirSizeLimit` (`64Mi`)
-  for bounded-storage admission policies. `image` must be a CI-built image
-  from `deploy/admin-gateway/Dockerfile`, published to a registry the cluster
-  admits and digest-pinned. Upstream Caddy cannot exec under `drop: ALL`: its
+  for bounded-storage admission policies. Build `image` from
+  `deploy/admin-gateway/Dockerfile` and publish it to a registry the cluster
+  admits. Pin the digest for production; Helm requires a nonempty image reference
+  but does not enforce a digest. Upstream Caddy cannot exec under `drop: ALL`: its
   `cap_net_bind_service` file capability exceeds the empty bounding set, so
   the Dockerfile strips it from the binary. Verify each published digest with
   the commands in the companion chart README. Compose builds the same
@@ -138,13 +142,15 @@ ClusterIP unless a reviewed provider-specific internal adapter is selected.
 
 Recommended staging for Kubernetes:
 
-1. Provision a private address for the gateway Service only (no Secret, pod or
-   application changes).
+1. Reserve the gateway Service with `gateway.enabled=false` (no Secret, pod or
+   application changes). To allocate a private LoadBalancer on GKE, also set
+   `service.type=LoadBalancer` and `service.internalProvider=gke-internal`.
 2. Issue a server leaf for that address using
    `admin_certificates.py server --host PRIVATE_IP`; the CLI emits an IP SAN.
    Build the gateway-only bundle in an operator-owned directory.
-3. Deploy the gateway and verify direct TLS while application credentials and
-   `ADMIN_GATEWAY_REQUIRED` remain unchanged.
+3. Create the Secret and set `gateway.enabled=true` with the five inputs above.
+   Verify direct TLS while application credentials and `ADMIN_GATEWAY_REQUIRED`
+   remain unchanged. A successful handshake alone does not prove app access.
 4. Only after every administrator client is ready, install the application
    credentials and required mode.
 

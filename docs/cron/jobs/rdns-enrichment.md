@@ -56,7 +56,7 @@
 6. **Reaping & Retention Pruning:**
    - Runs daily (`_maybe_reap_stale_rows`):
      - Deletes `nxdomain` and `error` records older than 30 days.
-     - Enforces `_MAX_TOTAL_ROWS = 250,000` row cap by pruning oldest negative cache entries if cache size exceeds limit.
+     - Enforces `_MAX_TOTAL_ROWS = 250,000` row cap: if the `rdns` table is still over the cap, deletes the oldest-looked-up non-pending rows of any status (including `resolved` entries) until it is back under. Pending rows are excluded.
 5. **Status & Telemetry Recording:**
    - Decorated with `@global_job("rdns_enrichment")` (`lifecycle._status` / `/api/admin/system-jobs` in-memory tracker; does **not** write rows into PostgreSQL `cron_runs`).
    - Records outcome into `system_jobs._status["rdns_enrichment"]`:
@@ -74,7 +74,7 @@
   - Measure discovery-query and DNS-batch duration in the target deployment; resolver behavior and backlog size determine runtime.
   - Wall-clock runtime captured in `system_jobs._status["rdns_enrichment"]["duration_s"]`.
 - **Audit Checklist:**
-  - Verified `rdns_cache` TTL expiration and daily reap prevents stale hostname pollution.
+  - Verified `rdns` stale-record refresh (48h) and the daily reap prevent stale hostname pollution.
   - Confirmed DNS timeouts do not block scheduler threads (uses asyncio event loop with 2.0s per-lookup timeout).
 
 ---

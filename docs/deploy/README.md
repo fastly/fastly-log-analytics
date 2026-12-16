@@ -1,6 +1,6 @@
 # Deployment runbooks
 
-The High-Scale application runs on **any Linux VM with Docker**. Each install
+These High-Scale runbooks target Linux VMs with Docker and the Compose v2 plugin. Each install
 uses local PostgreSQL 16, ClickHouse 26.9.1, and persistent volumes for
 operational metadata, analytical data, and local application state. Fastly
 Object Storage (FOS) holds the source and archive objects that the ingest
@@ -10,13 +10,13 @@ verification details vary by platform.
 
 ## Platform runbooks
 
-- [Optional private telemetry](observability.md) — existing SDK directly
-  to Prometheus and Tempo for Docker Compose and the existing Helm receivers;
-  opt-in private listeners/storage, delivery proofs and a private Metrics UI.
+- [Optional private telemetry](observability.md) — direct SDK export to Prometheus
+  and Tempo, delivery checks, and Grafana in the local multipod Compose overlay.
+  The minimal Helm option installs only the receivers.
 
-- [Optional admin mTLS gateway](../../deploy/chart/admin-gateway/README.md) —
+- [Optional admin mTLS gateway](admin-mtls.md) —
   shared Docker Compose/Kubernetes gateway, operator-owned certificates,
-  explicit client installation, expiry and emergency CA rotation. The
+  [client installation, expiry and emergency CA rotation](../../deploy/chart/admin-gateway/README.md). The
   gateway is opt-in; retain host-management SSH.
 
 - [aws_ec2.md](aws_ec2.md) — Amazon Linux 2023 + Docker, IMDSv2 session-token note, SG rules, EBS volume mount, optional systemd unit.
@@ -42,11 +42,14 @@ secret-loading requirements.
 - Fastly Object Storage access (boto3 + Fastly's S3-compatible endpoint) for
   source/archive objects; it does not replace PostgreSQL, ClickHouse, or the
   local persistent volumes.
-- The admin SSH-port-forward auth flow — a network-layer primitive, not platform-specific.
+- By default, administrators forward the frontend port over SSH. With
+  `ADMIN_GATEWAY_REQUIRED=1`, use the certificate-authenticated gateway instead.
+  Direct loopback requests no longer get admin access, so the `restart.sh`
+  deep-readiness check must also go through that gateway with a client certificate.
 
 ## What varies
 
-- **Cloud metadata service.** All three major clouds expose metadata at `169.254.169.254`. AWS requires IMDSv2 session tokens by default; GCE and Azure do not. Nothing in the app reads from the metadata service itself.
+- **Cloud metadata service.** All three major clouds expose metadata at `169.254.169.254`. The Amazon Linux 2023 guide assumes IMDSv2 session tokens; GCE and Azure use different metadata protocols. The application does not query instance metadata.
 - **Firewall.** AWS security groups, GCE firewall rules, Azure NSGs — same goal, different UX.
 - **Secrets source.** AWS Secrets Manager / GCE Secret Manager / Azure Key Vault / env-file on generic Linux. The runbooks document the recommended pattern for each.
 
@@ -64,4 +67,4 @@ For zero-origin serverless deployments running entirely on Fastly Compute (`comp
 - [Cost Methodology](../cloud/cost-methodology.md) — Fastly Compute, VCL, and FOS pricing formulas and rollup economics.
 - [Security & Route Access](../cloud/security-route-access.md) — passkey authentication, front-service header validation, and route-level access control.
 - [Autonomous Cron Jobs](../cloud/crons/README.md) — bounded ingest conversion, compaction, rollup construction, and retention stages.
-- Build & deploy via root `Makefile`: `make cloud-build` and `make cloud-deploy NAME=<install>` (implemented in `compute/cloud/infra/provision.py` and `compute/cloud/tools/release.py`).
+- Build and deploy from the root `Makefile`: `make cloud-build` then `make cloud-deploy NAME=<install>`. `compute/cloud/tools/release.py` delegates to `scripts/release_compute.py`, which verifies the package and provenance before invoking `compute/cloud/infra/provision.py deploy`.

@@ -63,7 +63,8 @@ the same as every other platform; only the host-provisioning steps differ.
   allowlist is a second, separate copy. The current
   `scripts/refresh_fastly_cidrs.py` helper refreshes only
   `@from_fastly_v4`; also compare the API's `ipv6_addresses` with
-  `@from_fastly_v6`, update both matchers as needed, and reload Caddy.
+  `@from_fastly_v6`, update both matchers as needed, then
+  [validate the Caddyfile and recreate `caddy`](gce.md#apply-caddyfile-changes).
 
 ## 2. Docker install
 
@@ -116,10 +117,10 @@ mkdir -p /mnt/app-data/{data,configs,postgres,clickhouse}
 ## 4. Caddy / SSL
 
 Fastly terminates TLS at the edge and reverse-proxies to the origin on `:80`,
-so Caddy on the VM speaks plain HTTP (see `Caddyfile`'s `auto_https off`).
+so Caddy on the VM speaks plain HTTP on `:80` (see `Caddyfile`'s `auto_https disable_redirects`).
 
 If you also want a direct LE certificate (for a staging host that bypasses
-Fastly), drop `auto_https off` and replace `:80 {` with `your.host {`.
+Fastly), drop the `auto_https disable_redirects` line and replace `:80 {` with `your.host {`.
 LE's HTTP-01 challenge needs port 80 reachable from the public internet —
 temporarily open the firewall to `0.0.0.0/0` for `tcp/80` during the cert
 handshake. For DNS-01 with Cloudflare, add the Caddy `cloudflare` DNS module

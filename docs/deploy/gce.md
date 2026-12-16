@@ -74,10 +74,10 @@ paths in `docker-compose.yml`), so `/mnt/app-data` must exist at that path.
 ## 4. Caddy / SSL
 
 Fastly terminates TLS at the edge and reverse-proxies to the origin on `:80`,
-so Caddy on the VM speaks plain HTTP (see `Caddyfile`'s `auto_https off`).
+so Caddy on the VM speaks plain HTTP on `:80` (see `Caddyfile`'s `auto_https disable_redirects`).
 
 If you also want a direct LE certificate (for a staging host that bypasses
-Fastly), drop `auto_https off` and replace `:80 {` with `your.host {`.
+Fastly), drop the `auto_https disable_redirects` line and replace `:80 {` with `your.host {`.
 LE's HTTP-01 challenge needs port 80 reachable from the public internet —
 open the firewall to `0.0.0.0/0` for `tcp/80` during the cert handshake.
 For DNS-01 with Cloudflare, add the Caddy `cloudflare` DNS module to the
@@ -120,8 +120,8 @@ that page. Three specifics make the difference between ~45 s of downtime and
   rebuilds it too, and `caddy/Dockerfile` runs `xcaddy build`, which
   recompiles and yields a **new image id every time** — so compose then
   recreates it on principle. Build only `backend worker frontend`. A `Caddyfile`
-  edit only needs `caddy reload` (zero downtime); a `caddy/` edit is the one
-  case that justifies a rebuild.
+  edit requires [validation and a container recreate](#apply-caddyfile-changes),
+  not an image rebuild. Rebuild the Caddy image only if its build inputs change.
 - **Recreate backend/worker and frontend as separate commands.** The base
   compose has `frontend depends_on backend: condition: service_healthy`, so
   naming both in one `up` makes compose hold the frontend until the backend
@@ -150,21 +150,27 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 # Check the response BODY for the top-level "status":"ok".
 echo "site is serving; waiting for warm-up (safe to Ctrl-C)..."
 for i in $(seq 1 100); do  # 100 * 15s = 25 min budget, matches compose start_period
-  if curl -fsS 'http://localhost:8000/api/health?deep=1' 2>/dev/null | grep -q '^{"status":"ok"'; then
+  if curl -fsS 'http://localhost:8000/api/health?deep=1&stale_minutes=180' 2>/dev/null | grep -q '^{"status":"ok"'; then
     echo "backend warm after $((i * 15))s"
     exit 0
   fi
   sleep 15
 done
-echo "backend did not report ready within 25 min — check: curl -s 'http://localhost:8000/api/health?deep=1'" >&2
+echo "backend did not report ready within 25 min — check: curl -s 'http://localhost:8000/api/health?deep=1&stale_minutes=180'" >&2
 exit 1
 ```
 
-If you edited the `Caddyfile`, reload Caddy in place instead of recreating it:
+### Apply Caddyfile changes
+
+The production `Caddyfile` sets `admin off`, so Caddy can't reload in place.
+Validate the edited file in a one-off container with a fresh bind mount.
+Only if validation succeeds, recreate just `caddy`. Expect a brief interruption
+at the ingress.
 
 ```sh
-docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T caddy \
-  caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+docker compose -f docker-compose.yml -f docker-compose.prod.yml run --rm --no-deps caddy \
+  caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps --force-recreate caddy
 ```
 
 An already-loaded browser tab doesn't do a full navigation, so it never sees

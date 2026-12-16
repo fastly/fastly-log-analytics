@@ -22,9 +22,9 @@ ownership of an existing application's Deployments or change its ingest topology
 
 ## Certificate lifecycle (operator machine)
 
-Requirements: Python 3, OpenSSL with `req -addext` support, and Caddy >=2.8 for
-local runtime validation. Helm/Kubernetes are only needed for Kubernetes
-deployment. Scripts report missing tools; they do not install dependencies.
+The certificate CLI uses Python 3.12+ and the project's `cryptography` dependency.
+Run the commands from the repository root with `uv`. You don't need the OpenSSL
+CLI for enrollment. The optional macOS compatibility export below uses OpenSSL.
 
 Keep all generated material **outside the repository**. Use an owner-only
 password file (0600, containing a nonempty strong password) for the encrypted
@@ -33,20 +33,23 @@ CA signing keys. Set these operator-local paths:
 ```sh
 export ADMIN_PKI="$HOME/.local/share/log-analytics-admin-pki"
 export CA_PASSWORD_FILE="$HOME/.local/share/log-analytics-ca-password"
+export EXPORT_PASSWORD_FILE="$HOME/.local/share/log-analytics-export-password"
 export ADMIN_CLIENT="$HOME/.local/share/log-analytics-admin-client"
 export ADMIN_SERVER="$HOME/.local/share/log-analytics-admin-server"
 export ADMIN_BUNDLE="$HOME/.local/share/log-analytics-admin-gateway"
 export ADMIN_HOST="admin.example.com"
 ```
 
-Create the password file using a password manager or an interactive editor,
-with its parent directory 0700 and the file 0600. Do not put its value in shell
-arguments/history. Then:
+Create the CA password file on the signing machine using a password manager
+or an interactive editor. Create a separate export password file on the client
+for PKCS#12 export. Use mode 0700 for the parent directories and 0600 for the
+files. Never send the CA password to the client or put passwords in shell
+arguments/history. On the signing machine:
 
 ```sh
-python3 scripts/admin_certificates.py init \
+uv run python scripts/admin_certificates.py init \
   --out "$ADMIN_PKI" --password-file "$CA_PASSWORD_FILE"
-python3 scripts/admin_certificates.py server \
+uv run python scripts/admin_certificates.py server \
   --state "$ADMIN_PKI" --out "$ADMIN_SERVER" \
   --password-file "$CA_PASSWORD_FILE" --host "$ADMIN_HOST" --days 90
 ```
@@ -61,20 +64,21 @@ private address URL without requiring DNS.
 On each client machine generate its private key and CSR locally:
 
 ```sh
-python3 scripts/admin_certificates.py client-request \
+uv run python scripts/admin_certificates.py client-request \
   --out "$ADMIN_CLIENT" --name operator
 ```
 
 Transfer **only** `operator.csr` to the operator's CA machine. Sign it there:
 
 ```sh
-python3 scripts/admin_certificates.py sign-client \
+uv run python scripts/admin_certificates.py sign-client \
   --state "$ADMIN_PKI" --out "$ADMIN_CLIENT" \
   --password-file "$CA_PASSWORD_FILE" \
   --csr "$ADMIN_CLIENT/operator.csr" --days 90
 ```
 
-Return `client.crt` and the public CA certificate to the client. On a separate
+Return `client.crt` and `client-ca.crt` to the client's `$ADMIN_CLIENT` directory.
+For private server TLS, also provide the public `server-ca.crt`. On a separate
 CA machine use a different owner-only output directory for `sign-client`;
 neither the CLI nor the signer needs the client key. Signing ignores requested
 CSR extensions and issues only `clientAuth`, never a CA or a server identity.
@@ -84,7 +88,7 @@ Headless verification uses an owner-only unencrypted key; keep it local.
 Create the **gateway-only** bundle:
 
 ```sh
-python3 scripts/admin_certificates.py bundle \
+uv run python scripts/admin_certificates.py bundle \
   --state "$ADMIN_PKI" --out "$ADMIN_BUNDLE" \
   --server-cert "$ADMIN_SERVER/server.crt" \
   --server-key "$ADMIN_SERVER/server.key"
@@ -101,10 +105,10 @@ The CLI does **not** modify a keychain, browser trust store, `/etc/hosts` or
 system trust. Export an encrypted PKCS#12 file when a browser needs one:
 
 ```sh
-python3 scripts/admin_certificates.py export-client \
+uv run python scripts/admin_certificates.py export-client \
   --out "$ADMIN_CLIENT" --key "$ADMIN_CLIENT/operator.key" \
-  --cert "$ADMIN_CLIENT/client.crt" --ca "$ADMIN_PKI/client-ca.crt" \
-  --password-file "$CA_PASSWORD_FILE"
+  --cert "$ADMIN_CLIENT/client.crt" --ca "$ADMIN_CLIENT/client-ca.crt" \
+  --password-file "$EXPORT_PASSWORD_FILE"
 ```
 
 If the client key is encrypted, also supply `--key-password-file`.
@@ -118,18 +122,18 @@ not the gateway credential or CA signing key.
 
 ### macOS Keychain rejects the default PKCS#12
 
-OpenSSL 3 exports PKCS#12 with PBES2/AES-256-CBC, PBKDF2 and an HMAC-SHA256 MAC.
-Some macOS Keychain versions cannot read that format and report a wrong password
-or MAC verification failure even when OpenSSL verifies the password.
+The CLI uses `cryptography`'s `BestAvailableEncryption` for PKCS#12.
+Some macOS Keychain versions cannot read newer PKCS#12 formats and report a
+wrong password or MAC verification failure even when OpenSSL verifies the password.
 Export a Keychain-compatible copy directly from the original client key and
 certificate, without creating an additional unencrypted key file:
 
 ```sh
 openssl pkcs12 -export \
   -inkey "$ADMIN_CLIENT/operator.key" -passin pass: \
-  -in "$ADMIN_CLIENT/client.crt" -certfile "$ADMIN_PKI/client-ca.crt" \
+  -in "$ADMIN_CLIENT/client.crt" -certfile "$ADMIN_CLIENT/client-ca.crt" \
   -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
-  -passout "file:$CA_PASSWORD_FILE" -out "$ADMIN_CLIENT/client-macos.p12"
+  -passout "file:$EXPORT_PASSWORD_FILE" -out "$ADMIN_CLIENT/client-macos.p12"
 ```
 
 For an encrypted client key, replace `-passin pass:` with
@@ -200,8 +204,9 @@ Set these in the **operator-local `.env`**, not in tracked configuration:
 - `ADMIN_GATEWAY_CERT_DIR`: the gateway-only bundle path.
 - Optional `ADMIN_GATEWAY_LISTEN_IP`: a private, reachable interface address.
   The safe default is `127.0.0.1`; it is not reachable from another machine.
-- Optional `ADMIN_GATEWAY_PORT`: external TLS port; default **9443**, distinct
-  from the legacy SSH-only Caddy listener on 8443.
+- Optional `ADMIN_GATEWAY_PORT`: external TLS port; default **9443**. Base
+  Compose maps it to 8443 in the shared namespace. The production host-network
+  overlay binds Caddy directly to the configured port.
 - `ADMIN_GATEWAY_UID` / `ADMIN_GATEWAY_GID`: match the owner of the mounted
   certificate files (default 1000:1000). On a laptop use your actual `id -u` /
   `id -g` values in the local `.env`; do not make the private key world-readable.
@@ -253,9 +258,11 @@ sessions and reload trust.
 
 ## Portable Kubernetes
 
-Bring an application with frontend/backend Services, and create the gateway
-Secret from the gateway-only bundle. Feed the manifest directly through stdin;
-do not save it or pass secret values via `--set`:
+Set `NAMESPACE` to the application namespace and `ADMIN_GATEWAY_IMAGE` to the
+published image reference described below. The example uses the default Service
+names for an application release named `fla`; substitute your actual names if
+different. Create the gateway Secret from the gateway-only bundle. Feed the
+manifest directly through stdin; do not save it or pass secret values via `--set`:
 
 ```sh
 kubectl create secret generic admin-gateway -n "$NAMESPACE" \
@@ -267,9 +274,10 @@ kubectl create secret generic admin-gateway -n "$NAMESPACE" \
   kubectl apply --server-side --field-manager=admin-gateway -f -
 helm upgrade --install admin-gateway deploy/chart/admin-gateway \
   --namespace "$NAMESPACE" --set-string host="$ADMIN_HOST" \
+  --set-string image="$ADMIN_GATEWAY_IMAGE" \
   --set-string existingSecret=admin-gateway \
-  --set-string frontendUpstream=frontend-svc:3000 \
-  --set-string backendUpstream=backend-svc:8000 --wait
+  --set-string frontendUpstream=fla-fastly-log-analytics-frontend:3000 \
+  --set-string backendUpstream=fla-fastly-log-analytics-backend:8000 --wait
 ```
 
 ### Admission policies and images
@@ -278,7 +286,7 @@ Both `emptyDir` volumes (Caddy data and the rendered runtime config) set
 `sizeLimit` from `emptyDirSizeLimit` (default `64Mi`). Rendering fails if it
 is empty, so clusters that require bounded ephemeral storage admit the pod.
 
-`image` is required and must be built from
+With `gateway.enabled=true` (the default), `image` is required and must be built from
 [`deploy/admin-gateway/Dockerfile`](../../admin-gateway/Dockerfile). The
 upstream `caddy` image cannot run here: its binary carries the
 `cap_net_bind_service` file capability, and the kernel refuses to exec a
@@ -302,8 +310,9 @@ docker run --rm --cap-drop ALL --security-opt no-new-privileges --user 1000:1000
 Build and publish it to a registry the cluster admits, then pass a tag or,
 preferably, a digest, e.g.
 `--set-string image=REGISTRY/PATH/fla-admin-gateway:TAG@sha256:DIGEST`.
-Do not request a policy exception or add capabilities
-to work around either admission rule.
+Do not request a policy exception or add capabilities to work around either
+admission rule. `gateway.enabled=false` reserves only the Service, without
+requiring the image, certificate Secret, host or upstreams.
 
 Default exposure is **ClusterIP, TCP 8443 only**:
 
@@ -318,7 +327,7 @@ exact `LOCAL_HOSTS` entry. Secret changes require restarting the app containers
 because their environment is read at startup.
 
 For the main app chart (`deploy/chart/fastly-log-analytics`), enable `adminGateway.enabled=true`,
-`adminGateway.existingSecret=admin-gateway`, `adminGateway.host=ADMIN_HOST`, and `adminGateway.image=<registry>/fastly-log-analytics-admin-gateway:<tag>`.
+`adminGateway.existingSecret=admin-gateway`, `adminGateway.host="$ADMIN_HOST"`, and `adminGateway.image="$ADMIN_GATEWAY_IMAGE"`.
 This also inserts a controller-independent **public header-sanitizing Caddy**
 between the public Ingress and app Services. Install the companion chart
 separately with those app Services as upstreams. No ingress controller's
@@ -339,7 +348,9 @@ equivalent internal-only adapter is reviewed; no external LB is supported.
 
 The chart includes a gateway NetworkPolicy: inbound TCP 8443 only, DNS egress,
 and same-namespace upstream egress on 3000/8000. Restrict
-`networkPolicy.ingressFrom` and `upstreamTo` to your actual topology.
+`networkPolicy.ingressFrom` and `networkPolicy.upstreamTo` to your actual topology.
+The default empty `ingressFrom` allows connections from any source on 8443;
+the client certificate is still required.
 NetworkPolicies require an enforcing CNI. The policy does not replace app
 ingress isolation: ensure app Services cannot be reached through alternate
 public paths. Kubernetes administrators who can read the Secret or exec into
@@ -350,9 +361,9 @@ app/gateway pods remain inside the administrative trust boundary.
 Check leaves before their last 30 days:
 
 ```sh
-python3 scripts/admin_certificates.py check \
-  --cert "$ADMIN_CLIENT/client.crt" --ca "$ADMIN_PKI/client-ca.crt" --days 30
-python3 scripts/admin_certificates.py check --purpose sslserver \
+uv run python scripts/admin_certificates.py check \
+  --cert "$ADMIN_CLIENT/client.crt" --ca "$ADMIN_CLIENT/client-ca.crt" --days 30
+uv run python scripts/admin_certificates.py check --purpose sslserver \
   --cert "$ADMIN_SERVER/server.crt" --ca "$ADMIN_PKI/server-ca.crt" --days 30
 ```
 
@@ -380,14 +391,15 @@ Keep CA backups encrypted and outside the cluster.
 ## Validation
 
 ```sh
-uv run pytest tests/test_admin_certificates.py tests/chart/test_compose_and_gateway_chart.py
+ADMIN_MTLS_TEST_REQUIRED=1 uv run pytest tests/test_admin_certificates.py tests/chart/test_compose_and_gateway_chart.py
 ```
 
-The explicit validation fails on missing tools and runs real Caddy/OpenSSL TLS
+The flag makes missing Caddy or an unavailable Docker daemon a failure rather
+than a skip for the gateway runtime tests. Install Helm and Docker Compose too.
+The tests cover real TLS
 missing/untrusted/expired/wrong-purpose/success cases, credential overwrite and
 analyst-marker removal on SSR and API paths, and Helm renders.
-Normal pytest runs skip only Caddy runtime cases
-when Caddy is absent; they do not prove the mTLS runtime contract. No test PKI
+Check the skip summary: skipped tests do not prove the mTLS runtime contract. No test PKI
 or Caddy process persists after validation.
 
 After an approved deployment, verify a valid client can reach admin bootstrap

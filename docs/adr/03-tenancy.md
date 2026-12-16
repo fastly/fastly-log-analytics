@@ -38,7 +38,7 @@ The pool split isolates API requests onto the read pool while background jobs us
 
 ## Boundary-crossing rules
 
-- **Background workers (cron, scheduler)** construct a `BackgroundContext` with explicit `service_id` (never inferred from anywhere). The pyiceberg `ThreadPoolExecutor` ContextVar propagation patch (monkeypatch #6) stays in place until CPython gains first-class context propagation for `concurrent.futures`.
+- **Background workers (cron, scheduler)** construct a `BackgroundContext` with explicit `service_id` (never inferred from anywhere). (Historical: the pyiceberg `ThreadPoolExecutor` ContextVar propagation patch was removed with the PyIceberg storage stack; [MONKEYPATCHES.md](../../MONKEYPATCHES.md) lists the patches still active.)
 - **Composite endpoints** aggregate within a single service. Cross-service aggregation is not a supported feature.
 - **Admin endpoints** that operate on a specific service still construct a context for that service — admin bypass means the tenancy check passes, not that it is skipped.
 
@@ -52,6 +52,6 @@ The pool split isolates API requests onto the read pool while background jobs us
 
 ## Out of scope
 
-- Per-tenant rate limiting (Caddy handles it at the edge today; not changing in v2.0)
+- Per-tenant rate limiting (Caddy's `caddy-ratelimit` zones in the root `Caddyfile` and `backend/utils/rate_limit.py` limit by client IP, not by tenant)
 - Tenant deletion / GDPR erasure flows
 - Cross-tenant data sharing UI

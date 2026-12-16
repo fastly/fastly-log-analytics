@@ -5,7 +5,7 @@
 ## 1. Overview & Objectives
 - **Job Identifier:** `metadata_cleanup_{service_id}`
 - **Category:** Operational Database Retention & Pruning
-- **Purpose:** Trims historical operational records from PostgreSQL 16 `METADATA_DSN` (`DEFAULT_METADATA_RETENTION`: `usage_log`, `ingested_files`, `cron_runs`, `slow_queries`, `rollups`, plus `quarantined_files` in `pg_schema.py`) according to configured retention windows. Quarantine-cap enforcement occurs during writes in worker/ingest code; no separate quarantine cron or FOS deletion is executed.
+- **Purpose:** Trims historical operational records from PostgreSQL 16 `METADATA_DSN` according to configured retention windows. The pruned tables are `_CLEANUP_TABLES` in `pg_schema.py`: `usage_log`, `ingested_files`, `cron_runs`, `slow_queries`, and `quarantined_files` (only when `metadata_retention.quarantine_days` is set; it has no default). Rollups are never pruned. Quarantine-cap enforcement occurs during writes in worker/ingest code; no separate quarantine cron or FOS deletion is executed.
 - **Why It Runs:** Continuous streaming writes hundreds of operational records per hour. Scheduled pruning bounds PostgreSQL table growth and keeps indexed lookups efficient.
 
 ---
@@ -22,7 +22,8 @@
   - `metadata_retention.ingested_files_days` (default: `1` day; editable via `PATCH /api/admin/metadata-retention`).
   - `metadata_retention.cron_runs_days` (default: `7` days; editable via `PATCH /api/admin/metadata-retention`).
   - `metadata_retention.slow_queries_days` (default: `7` days).
-  - `metadata_retention.rollups_days` (default: `90` days).
+  - `metadata_retention.rollups_days` (default: `90` days in `DEFAULT_METADATA_RETENTION`, but unused: no rollup table is pruned and `rollups_deleted` is always `0`).
+  - `metadata_retention.quarantine_days` (no default; `quarantined_files` is skipped unless set).
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=3600s`.
 
@@ -51,8 +52,8 @@
 3. **Progress Initialization:**
    - Enters `cron_run(service_id, "metadata_cleanup", source=src, finalize_duration=True)` and registers execution in `cron_progress`.
 4. **Config Resolution:**
-   - Loads `DEFAULT_METADATA_RETENTION` merged with the service configuration stored in PostgreSQL (`metadata_retention`): defaults are `usage_log_days=2`, `ingested_files_days=1`, `cron_runs_days=7`, `slow_queries_days=7`, `rollups_days=90` (plus `quarantined_files` pruning when configured in `pg_schema.py`). (`PATCH /api/admin/metadata-retention` exposes updates for `usage_log_days`, `ingested_files_days`, and `cron_runs_days`.)
-5. **Purge Ingested Files & Rollups:**
+   - Loads `DEFAULT_METADATA_RETENTION` merged with the service configuration stored in PostgreSQL (`metadata_retention`): defaults are `usage_log_days=2`, `ingested_files_days=1`, `cron_runs_days=7`, `slow_queries_days=7`, `rollups_days=90` (unused). `quarantine_days` has no default, so `quarantined_files` is skipped unless configured. A table whose retention resolves to 0 days is skipped. (`PATCH /api/admin/metadata-retention` exposes updates for `usage_log_days`, `ingested_files_days`, and `cron_runs_days`.)
+5. **Purge Ingested Files:**
    - Trims request rows older than `ingested_files_days` (default 1 day). Trims RUM rows (`client_vitals` / `client_errors`) after `max(ingested_files_days, log_retention_days + 1)`, retaining those markers one day beyond the configured raw-log retention.
    - Deletes rows in 5,000-row chunks using `ctid IN (SELECT ctid FROM ... LIMIT 5000)`.
 6. **Purge Usage Log Records:**
@@ -66,7 +67,7 @@
 9. **Telemetry, Progress & Duration Finalization:**
    - Emits `done` event to `cron_progress`.
    - Records deleted row tallies (`rows_ingested=total_deleted`) and execution status in `cron_runs`.
-   - In `finally:` block, calls `end_progress(run_id)` and `finalize_cron_duration(src, run_id, start_ts)`.
+   - On exit, `cron_run(..., finalize_duration=True)` calls `end_progress(run_id)` and `finalize_cron_duration(...)`.
 
 ---
 
@@ -87,7 +88,7 @@
 
 ## 7. Failure Modes & Recovery Runbooks
 - **PostgreSQL Pool Contention / Statement Timeout:** Handled gracefully; politeness gate prevents contention with active dashboard users. Connection pool manages transaction lifecycle with automatic rollback on error.
-- **Transient Failures:** Logged to `cron_runs` with `status="error"` and error summary; `finally:` block ensures `finalize_cron_duration` and `end_progress` always run.
+- **Per-table Failures:** An exception while trimming one table is logged as a warning, counted as 0 deleted rows, and emitted as a `skipped` progress event; the remaining tables still run and the run records `success`. Only failures outside the per-table loop are recorded in `cron_runs` as `error` (`cleanup failed: ...`). `cron_run` always runs `finalize_cron_duration` and `end_progress`.
 
 ### Local Quarantine Evidence
 - Each malformed line and corrupt gzip container is one item in a shared 1,000-item cap for that service. There is no age-based expiry or cloud deletion.

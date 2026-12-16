@@ -66,7 +66,7 @@
 ---
 
 ## 7. Failure Modes & Recovery Runbooks
-- **S3 504 / Gateway Timeout on Huge Buckets:** Implements delimiter and prefix-based subdirectory paging to prevent large LIST timeouts.
+- **S3 504 / Gateway Timeout on Huge Buckets:** Lists the whole `raw/request/` prefix with flat `list_objects_v2` pages (no delimiter) of at most `MAX_SOURCE_PAGE_SIZE` (500) keys, resuming from the previous page's continuation token. The per-run file and time bounds stop a sweep before one tick lists an unbounded bucket.
 - **Active Dashboard Queries:** `should_defer_cron` yields full sweep ticks while users are actively running queries.
 
 ---

@@ -27,7 +27,10 @@ The 24-bucket timeline separates Edge, Shield, and Unspecified hops (`analyzeTra
 
 ## Opaque session tokens
 
-Every row carries `session_token`, an AES-GCM sealed `(ip, ja4, start, end)` tuple bound to the service (`seal_session_token` in [`backend/core/request_context.py`](../../backend/core/request_context.py)). The detail endpoint unseals it, so a masking analyst, whose displayed IP is rewritten, can still drill into a session. A masking analyst sending a raw `ip` without a token is rejected. The key is process-ephemeral unless `SESSION_TOKEN_SECRET` is set.
+Every row carries a service-bound `session_token` so analysts can open session details even when the displayed IP is masked. Both editions reject a masked analyst's attempt to look up a raw `ip` without a token.
+
+- **High-Scale:** The server seals `(ip, ja4, start, end)` with AES-GCM (`seal_session_token` in [`backend/core/request_context.py`](../../backend/core/request_context.py)). It uses `SESSION_TOKEN_SECRET`, falling back to `HIGH_SCALE_CURSOR_SECRET`, then `CURSOR_SECRET`, then a process-local ephemeral key.
+- **Cloud:** [`sessions.ts`](../../frontend/lib/cloud-engine/sessions.ts) seals and opens expiring `fls_` tokens in the browser. The key is specific to that browser's storage, so copying a detail URL to another browser won't open the session.
 
 ## Roles
 
@@ -62,8 +65,8 @@ One row per data request the page makes. "Cloud" is the in-browser engine (`fron
 | Widget | Request | Data needed | High-Scale source | Cloud source, unfiltered | Cloud when filtered or over the scan limit |
 |---|---|---|---|---|---|
 | Sessions table, pager, controls | `POST /api/sessions` (`SessionsClient.tsx`); disabled when the range exceeds 7 days | Sessions built from request rows by client IP (and JA4) with a 30-minute gap; 100 per page; median RTT; distinct URLs | `backend/high_scale/sessions.py` `sessions_endpoint`: `request_facts` window functions, 30 s memo | No summaries: a raw scan, newest-first in slices of 15 minutes widening 4x (`sessions.ts`) | Filters are applied in SQL; over the single-shot limit, `handleSessionsListChunked` scans and merges chunks (`total_scope: "full"`). `total_scope: "loaded_slice"` when newest-first stops early |
-| Flag state and flag popover | `GET /api/services/{id}/scoring/labels` (`useScoringLabels`); `POST` / `DELETE` on the same route to flag and unflag | One label per edge session ID | Postgres `scoring_labels` (`backend/scoring/__init__.py`) | `processed/scoring/labels.json` through Compute; admin only | Not applicable |
-| Session inspector, `/sessions/detail`, `/sessions/stream` | `POST /api/sessions/detail` with the sealed token and `x-service-id`; shares the unified `queryKeys.sessions.detail` cache key across all three | Up to 500 request rows for one session | `sessions.py` detail query | Raw scan projected to `SESSIONS_DETAIL_COLUMNS` (25 columns) for the token's exact bounds (`handleSessionsDetail`) | Not narrowed. Over the limit: `413` |
+| Flag state and flag popover | `GET /api/services/{id}/scoring/labels` (`useScoringLabels`); `POST` to the same collection to flag, `DELETE /api/services/{id}/scoring/labels/{label_id}` to unflag | One label per edge session ID | Postgres `scoring_labels` (`backend/scoring/__init__.py`) | Compute reads `scoring:labels:{id}` in `fla_state` KV, falling back to FOS `processed/scoring/labels.json` only when the KV record is absent; admin only | Not applicable |
+| Session inspector, `/sessions/detail`, `/sessions/stream` | `POST /api/sessions/detail` with the sealed token and `x-service-id`; shares the unified `queryKeys.sessions.detail` cache key across all three | Up to 500 request rows for one session | `sessions.py` detail query | Raw scan projected to `SESSIONS_DETAIL_COLUMNS` (26 columns, including 9 CMCD fields) for the token's exact bounds (`handleSessionsDetail`) | Not narrowed. Over the limit: `413` |
 | Session events | `GET /api/services/{id}/scoring/sessions/{sid}/events` | Scoring events for one session | `_fetch_session_events` | Raw scan (`SCORING_EVENTS_COLUMNS`) | `403` when client IPs are masked. Not narrowed |
 
 ## Tests

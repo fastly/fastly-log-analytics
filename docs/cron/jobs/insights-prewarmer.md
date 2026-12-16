@@ -7,7 +7,7 @@
 - **Category:** Analytics Cache Prewarming & Anomaly Pre-Computation
 - **Purpose:** Precomputes baseline statistical distributions and anomaly detection metrics for the Insights page (`/insights`) against ClickHouse (`backend/high_scale/insights/`), prewarming the in-memory cache every 240 seconds.
 - **Why It Runs:** Calculating statistical anomaly baselines across 51 detectors requires multi-dimensional aggregations and percentile calculations. The cache TTL is 300 seconds (`INSIGHTS_CACHE_TTL = 300`). The 240s cadence refreshes active cache shapes before expiry when the job is eligible to run.
-- **Resource Policy:** Warm only the adaptive default for admin and eligible analyst shapes, using `max_workers=1`. Do not automatically warm the additional 24h/720h month comparison; it remains available on demand.
+- **Resource Policy:** Warm only the adaptive default for admin and eligible analyst shapes, using the background evaluator (`_BACKGROUND_MAX_WORKERS = 2`, ClickHouse `max_threads` from `INSIGHTS_BG_MAX_THREADS`, default 3). Do not automatically warm the additional 24h/720h month comparison; it remains available on demand.
 
 ---
 
@@ -27,7 +27,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler (Backend Pod) | Queries ClickHouse via `backend/high_scale/insights/` and populates module memory cache `_insights_cache`. | Active request politeness gate (`should_defer_cron`) defers when user queries are active. Permitted under `FLA_DEV_NO_CRONS=1`. |
+| **Unified ClickHouse Architecture** | APScheduler (Backend Pod) | Queries ClickHouse via `backend/high_scale/insights/` and populates the module memory cache `_INSIGHTS_CACHE` (`backend/high_scale/insights/evaluator.py`). | Active request politeness gate (`should_defer_cron`) defers when user queries are active. Permitted under `FLA_DEV_NO_CRONS=1`. |
 
 ---
 
@@ -41,8 +41,9 @@
 
 ## 5. Execution Lifecycle & Step-by-Step Logic
 1. **Demand, Registry & Politeness Checks:**
-   - Checks demand-driven activity (`is_insights_active(service_id, 30.0)`); skips without wasting ClickHouse cycles if no active/recent insights traffic exists.
-   - Defers cleanly when ingest is cold or actively catching up (`_cache_cold` / `_running_ingest`), when service-registry eligibility checks fail, or when `should_defer_cron("insights_prewarmer", service_id)` sees active interactive dashboard queries.
+   - Defers when `should_defer_cron("insights_prewarmer", service_id)` sees active interactive dashboard queries.
+   - Checks demand-driven activity (`is_insights_active(service_id, src, idle_minutes=...)`, idle window from `cron_insights_prewarmer.idle_minutes` or `INSIGHTS_PREWARM_IDLE_MINUTES`, default 30 minutes); skips without wasting ClickHouse cycles if no recent `/api/insights` request exists.
+   - Defers while `log_discovery` or `rum_discovery` is running and the cache is still warm (`_running_ingest`; `_cache_cold` forces a run once the last full warm is older than `INSIGHTS_CACHE_TTL`), and skips when the service is not in the High-Scale service registry.
    - Respects `FLA_DEV_LOCAL_CRONS=0` (when set alongside `FLA_DEV_NO_CRONS=1`, skips even local prewarming).
 2. **Adaptive Parameter Resolution & `cron_run` Lifecycle:**
    - Reads cached extent status via `svcconfig.get_status(src["name"])`, derives `(window_hours, baseline_hours)` with `pick_insights_default`, and enters `cron_run(service_id, "insights_prewarmer", source=src)` to acquire the lease and start progress tracking.
@@ -80,7 +81,7 @@
 ## 9. Verification Checklist
 - **Requirement 1 — Cadence and Trigger:** Interval timer uses a 240-second base interval with 15-second jitter; verify cache behavior under scheduler delay and deferral as well as the nominal cadence.
 - **Requirement 2 — Dynamic Registration Gating, Rescheduling & Unregistration:** Job disabled when `cron_insights_prewarmer.enabled=False`; rescheduled with custom interval on `cron_insights_prewarmer.interval_seconds` update; cleanly unregistered and removed from scheduler when disabled.
-- **Requirement 3 — Pod Safety:** Runs on the web serving pod's APScheduler to warm the pod-local `_insights_cache`.
+- **Requirement 3 — Pod Safety:** Runs on the web serving pod's APScheduler to warm the pod-local `_INSIGHTS_CACHE`.
 - **Requirement 4 — Local Safety under `FLA_DEV_NO_CRONS=1`:** Registered and executed as a local-safe read-only cache prewarmer during dev mode via `_register_dev_local_safe_jobs`.
 - **Requirement 5 — Politeness Deferral:** Cleanly defers execution via `should_defer_cron("insights_prewarmer", service_id)` when active user queries are running on the dashboard.
 - **Requirement 6 — Adaptive Parameter Resolution:** Adaptively derives `(window_hours, baseline_hours)` based on service log history extents via `pick_insights_default`.

@@ -4,18 +4,32 @@ Deploys ClickHouse for the High-Scale edition on Kubernetes, either as a single 
 
 ## Install
 
+Create a Secret named `clickhouse-auth` in the release namespace with
+`CLICKHOUSE_DB`, `CLICKHOUSE_USER` (both `fla` by default) and
+`CLICKHOUSE_PASSWORD`. Supply the same password to the application chart.
+`auth.existingSecret` keeps it out of Helm values and shell history.
+
 ```sh
 helm install clickhouse ./deploy/chart/clickhouse \
-  --set auth.password=<STRONG_PASSWORD>
+  --set auth.existingSecret=clickhouse-auth
 ```
 
-Defaults match `deploy/chart/fastly-log-analytics` (`auth.username: fla`, `auth.database: fla`). If your release is named `clickhouse`, the backend connects to `clickhouse-svc` (`--set config.clickhouseHost=clickhouse-svc` on the main chart).
+For a release named `clickhouse`, set `config.clickhouseHost=clickhouse-svc`
+and `config.clickhouseUrl=http://clickhouse-svc:8123` on the
+[application chart](../fastly-log-analytics/README.md) in the same namespace.
+The application user has `auth.accessManagement=false` by default. For the
+[analyst console](../../../docs/runbooks/high-scale-analyst-console.md), enable
+`provisioner.enabled` and add `CLICKHOUSE_PROVISIONER_PASSWORD` to the Secret.
 
-For multi-replica HA deployments, enable Keeper and set `config.highScaleProfile=portable-production` on the `fastly-log-analytics` chart so ClickHouse preserves `Replicated*MergeTree` tables:
+More than one shard or replica requires Keeper. For a new HA install, use
+the following command **instead** and set `config.highScaleProfile=portable-production`
+on the application chart before it creates tables. This profile preserves the
+`Replicated*MergeTree` engines; it does not convert existing local tables.
+Keeper defaults to three members.
 
 ```sh
 helm install clickhouse ./deploy/chart/clickhouse \
-  --set auth.password=<STRONG_PASSWORD> \
+  --set auth.existingSecret=clickhouse-auth \
   --set replicas=2 \
   --set keeper.enabled=true
 ```

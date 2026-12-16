@@ -36,7 +36,7 @@ Both `cronLogs` and `recentCronsQuery` set a 5-minute safety `refetchInterval` (
 | `POST /api/cron-runs/trigger` | **Cloud only:** immediate tick dispatch (`clock`). |
 | `GET /api/cron-runs/{run_id}/stream` | **High-Scale only:** SSE stream for a manual run ([`backend/routers/services/crud.py`](../../backend/routers/services/crud.py)). |
 | `GET /api/cron-schedule` | Configured intervals and next runs per service. |
-| `GET /api/audit-logs`, `DELETE /api/audit-logs` | Paged audit events (`event_type`, `page`, `per_page`, `sort`, `dir`) and purge (`views.py`). |
+| `GET /api/audit-logs` | Read-only, paged audit events (`event_type`, `page`, `per_page`, `sort`, `dir`). **Purge Logs** deletes cron history, not audit events. |
 | `GET /api/admin/ingested-files` | Ingested file list (`sync_status.py`; Cloud reads `ops:ingest_files`). |
 | `GET /api/schema` | Columns and types of the active table (`bootstrap.py` or Cloud `adapter.ts`). |
 | `GET/PATCH /api/admin/operational-logging` | **Cloud only:** per-kind ops Parquet retention and flush configuration. |

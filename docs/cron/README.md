@@ -41,7 +41,7 @@ Every scheduled background job in this system adheres to these principles:
    - Global jobs report through `@global_job`/`system_jobs`; `dr_state_sync` performs a best-effort FOS export without a `cron_runs` lifecycle.
 7. **Graceful Degradation & Autonomous Recovery:**
    - Background tasks must be idempotent. Re-running a job on the same data must never produce duplicate rows or corrupt control-plane state.
-   - Automated crash-net sweeps (`ledger_sweep`, `ledger_rum_sweep`) recover expired worker claims and reconcile unrecorded FOS keys.
+   - `ledger_sweep` and `ledger_rum_sweep` count expired claims and unleased `discovered` rows with an error or no update for at least 30 seconds. They enqueue missed FOS keys, but workers reclaim the rows.
 
 ---
 
@@ -84,13 +84,13 @@ Below is the catalog of scheduled background tasks. Click the link in the **Spec
 | Job Identifier | Default Cadence | Executor Threadpool | Engine / Target | Role Scope | Specification File |
 |---|---|---|---|---|---|
 | `log_discovery_{id}` | Derived (`log_period // 2` when `log_period` >= 60, else `log_period`; min 5s; `cron_sync.interval_mins` / `interval_seconds` override) | streaming [10] | APScheduler + Stateless Worker | Admin | [log-discovery.md](jobs/log-discovery.md) |
-| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds` or `rum.log_period // 2`, min 5s) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
+| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds`, else RUM `log_period // 2` when >= 60s or `log_period` below 60s, else the `log_discovery` interval; min 5s) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
 | `ledger_sweep_{id}` | Every 15 min (`cron_ledger_sweep`, when `request_sync_enabled`) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-sweep.md](jobs/ledger-sweep.md) |
 | `ledger_rum_sweep_{id}` | Every 15 min (`cron_ledger_rum_sweep`, when RUM enabled) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-rum-sweep.md](jobs/ledger-rum-sweep.md) |
 | `full_sync_{id}` | 03:30, 09:30, 15:30, 21:30 UTC (`cron_full_sweep`) | default [10] | APScheduler + FOS / Postgres Control Plane | Admin | [full-sync.md](jobs/full-sync.md) |
 | `gap_heal_{id}` | Every 30 min (`cron_gap_heal`) | default [10] | APScheduler + Fastly Stats / ClickHouse | Admin | [gap-heal.md](jobs/gap-heal.md) |
 | `metadata_cleanup_{id}` | Daily 03:15 UTC (`cron_metadata_cleanup`) | maintenance [3] | APScheduler + PostgreSQL 16 | Admin | [metadata-cleanup.md](jobs/metadata-cleanup.md) |
-| `alerts_evaluation_{id}` | Every `log_period` sec (`cron_alerts`, when alerts exist) | default [10] | APScheduler + ClickHouse | Admin | [alerts-evaluation.md](jobs/alerts-evaluation.md) |
+| `alerts_evaluation_{id}` | Every `cron_alerts.interval_seconds`, else `log_period` sec (default 10s; registered when any alert exists, enabled or disabled) | default [10] | APScheduler + ClickHouse | Admin | [alerts-evaluation.md](jobs/alerts-evaluation.md) |
 | `insights_prewarmer_{id}` | Every 240 sec (jitter 15s, demand-driven) | maintenance [3] | APScheduler + ClickHouse | Admin | [insights-prewarmer.md](jobs/insights-prewarmer.md) |
 | `rdns_enrichment` | Every 5 min (jitter 15s) | maintenance [3] | APScheduler + ClickHouse / PostgreSQL 16 | Global / Admin | [rdns-enrichment.md](jobs/rdns-enrichment.md) |
 | `bot_data_refresh` | Daily 02:00 UTC | maintenance [3] | APScheduler | Global / Admin | [bot-data-refresh.md](jobs/bot-data-refresh.md) |

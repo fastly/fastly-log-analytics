@@ -105,7 +105,7 @@ An admin's prefill sets the period, sample rate and retention from `logging` in 
 
 ### Ingest capacity
 
-The ingest capacity model (`ingestCapacity`, `frontend/lib/cloud-engine/usage/capacity.ts:157`) checks whether request ingest keeps up with the service's average logged traffic. It is a reference planning model rather than a live measurement. The Cost Estimator on `/usage` does not show it: there is no capacity panel. It is exported as `evaluateCapacity` (`capacity.ts`, re-exported by the Cloud adapter and `components/CostCalculator/costCalculatorModel.ts`) for code and tests; the verdicts and figures below come from the model, not from the UI.
+The ingest capacity model (`ingestCapacity`, `frontend/lib/cloud-engine/usage/capacity.ts:157`) checks whether request ingest keeps up with the service's average logged traffic. It is a reference planning model rather than a live measurement. The Cost Estimator on `/usage` does not show it: there is no capacity panel. It is exported as `evaluateCapacity` (`capacity.ts:200`, re-exported by the Cloud adapter `frontend/lib/cloud-engine/adapter.ts`) for code and tests; the verdicts and figures below come from the model, not from the UI.
 
 Limits, mirrored from `compute/cloud/src/ingest`:
 
@@ -114,7 +114,7 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 | Worker calls per tick | 8 | `coordinator.rs` `MAX_FANOUT`, bounded in practice by the 32-call budget |
 | Shards per relayed call | 0–16 (`ingest_relay`) | `worker.rs` `MAX_RELAY_SHARDS` |
 | Objects per shard | 22 | `worker.rs` `SHARD_MAX_OBJECTS` |
-| Compressed bytes per shard | 8 MiB | `coordinator.rs` `SHARD_MAX_GZ_BYTES` |
+| Compressed bytes per shard | 8 MiB | `coordinator.rs` `SHARD_MAX_ZSTD_BYTES` |
 | Decompressed bytes per shard / segment | 24 MiB | `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` |
 | Compressed bytes one segment reads | 24 MiB | `mod.rs` `SEGMENT_READ_LIMIT` |
 | Decompressed bytes one object can be segmented over | 512 MiB | `convert.rs` `MAX_OBJECT_DECOMPRESSED_BYTES` |

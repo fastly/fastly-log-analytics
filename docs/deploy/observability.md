@@ -8,7 +8,8 @@ disabled exporter default unless opted in.
 
 ## Configure an opt-in (multipod Docker Compose)
 
-Keep these settings in the operator-owned, untracked `.env`, mode `0600`:
+Adding `docker-compose.observability.yml` is the opt-in. The overlay sets these
+values on both `backend` and `worker`; no `.env` edits are needed:
 
 ```dotenv
 OTEL_EXPORTER=otlp
@@ -16,9 +17,10 @@ OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://prometheus:9090/api/v1/otlp/v1/metric
 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://tempo:4318/v1/traces
 ```
 
-Both **full signal paths** are required by the existing Python exporters.
-The public overlays only pass settings through; they never enable export by
-default or invent a destination for an unset endpoint.
+The Python exporters need both **full signal paths**. The separate single-host
+`docker-compose.prod.yml` overlay defaults to `OTEL_EXPORTER=none` and passes
+through operator-supplied endpoints. Its host-network containers cannot rely
+on the multipod stack's service names.
 
 Start the multipod stack with the observability sidecar overlay:
 
@@ -27,15 +29,16 @@ docker compose -f docker-compose.multipod.yml -f docker-compose.observability.ym
 docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml up -d
 ```
 
-Activation/recreation requires a deployment so backend and worker containers
-receive the updated `OTEL_*` environment variables alongside Prometheus, Tempo,
-and Grafana.
+This also starts Redis, PostgreSQL and Docker stats exporters. The last one
+mounts `/var/run/docker.sock`. Use the overlay only on a trusted development
+host. Grafana grants anonymous users the Admin role.
 
 ### Metrics UI
 
 Prometheus (`127.0.0.1:9090`), Tempo (`127.0.0.1:4318`), and Grafana
 (`127.0.0.1:3000`) bind loopback only in `docker-compose.observability.yml`. On
-Kubernetes, reach `prometheus` via `kubectl port-forward --address=127.0.0.1`.
+Kubernetes, run `kubectl port-forward --address=127.0.0.1 svc/prometheus 9090:9090`
+in the release namespace.
 Do not expose receiver ports publicly or to analysts.
 
 ## Private listeners and resource envelope
@@ -58,9 +61,11 @@ private service query origins:
 
 ```sh
 PROBE_ID="$(python3 -c 'from uuid import uuid4; print(uuid4())')"
-docker compose exec -T backend python -m scripts.dev.verify_observability emit \
+docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml \
+  exec -T backend python -m scripts.dev.verify_observability emit \
   --probe-id "$PROBE_ID" --output "/tmp/$PROBE_ID-receipt.json"
-docker compose exec -T backend python -m scripts.dev.verify_observability verify \
+docker compose -f docker-compose.multipod.yml -f docker-compose.observability.yml \
+  exec -T backend python -m scripts.dev.verify_observability verify \
   --receipt "/tmp/$PROBE_ID-receipt.json" \
   --prometheus-url http://prometheus:9090 --tempo-url http://tempo:3200 \
   --output "/tmp/$PROBE_ID-verified.json" --timeout-seconds 90
@@ -86,8 +91,9 @@ prove **container SDK pipeline delivery**, not instrumentation in
 already-running worker processes.
 
 To prove normal HTTP telemetry from the running API instance, send one
-`/api/health` request with a chosen incoming `traceparent`, record a
-receipt containing exactly `trace_id`, `started_at`, and `path`, then call
+`GET /api/health` or `GET /api/bootstrap` request with a chosen incoming
+`traceparent`. Record a receipt containing exactly `trace_id` (32 lowercase
+hex digits), `started_at` (timestamp with time zone), and `path`, then call
 `verify-request`. Verification requires the corresponding fresh SERVER span and a
 fresh HTTP-duration count for the **same running application instance**, not the
 extra diagnostic SDK process:
@@ -108,17 +114,19 @@ durability.
 ## Disable or troubleshoot
 
 On failure, inspect receiver and backend exporter logs before emitting another
-fresh probe; expired or previously used receipts are not reusable. Check both
+fresh probe. Verification rejects receipts older than five minutes or more than
+five seconds in the future. Each output path must be new. Check both
 explicit OTLP endpoints, listener conflicts, storage permissions/free space and
 receiver resource pressure. Do not substitute a health check for the delivery
 test or enable console export.
 
-To disable, restore the previous private exporter settings (normally `none`),
-drop `-f docker-compose.observability.yml` (or set
-`global.privateObservability.enabled=false` on Helm), and reconcile the affected
-services through your normal deployment procedure. Stop/remove only the optional
-receiver containers; retain their named volumes unless deletion is explicitly
-intended. Do not use `down -v` against the application's Compose project.
+To disable the multipod overlay, drop `-f docker-compose.observability.yml`
+and recreate the backend and worker with their original settings. Stop/remove
+only the optional receivers, Grafana and exporters; retain their named volumes.
+Do not use `down -v` against the application's Compose project. For Helm,
+set `global.privateObservability.enabled=false`. With both bundles off,
+the chart defaults to `otel.exporter=prometheus` behavior (scraping); set
+`otel.exporter=none` to disable export.
 
 ## Existing High-Scale Helm receivers
 
@@ -129,10 +137,11 @@ existing chart. The two options are mutually exclusive. This reuses the same
 receiver templates/images and adds no Collector, new Kubernetes platform,
 Grafana dependency, exporter or public telemetry ingress.
 
-The minimal option configures the backend and enabled executable High-Scale
-subchart workloads with explicit direct-OTLP signal paths. It rejects
-conflicting explicit exporter/endpoints. Receiver pods use the existing default
-500m CPU / 512 MiB limits, a 384 MiB heap target, non-root/read-only containers,
+The minimal option configures the backend and enabled worker Deployment with
+direct OTLP signal paths. It rejects a nonempty `otel.exporter` and ignores
+`otel.metricsEndpoint` and `otel.tracesEndpoint` in favor of the internal
+receivers. Receiver pods use the default 500m CPU / 512 MiB limits,
+`GOMEMLIMIT=384MiB`, non-root/read-only containers,
 24-hour retention, and separate ReadWriteOnce PVCs (Prometheus `6Gi`, Tempo
 `6Gi` by default). Storage sizes/class are operator values under
 `global.privateObservability`; a working default or explicit StorageClass is
@@ -140,11 +149,7 @@ required. Prometheus retains at most 512 MB of TSDB blocks; PVC capacity still
 needs head/WAL overhead. PVCs are not off-host durability guarantees.
 
 Services remain ClusterIP. NetworkPolicies admit receiver/query traffic only
-from namespace pods and deny receiver egress. The High-Scale subchart adds only
-receiver destinations to its existing egress policy; it does not relax other
-workload boundaries. Enforcement requires the cluster's NetworkPolicy-capable
-CNI. Existing operator policies must permit application delivery; failed
-delivery is not bypassed by weakening network controls.
-
-Chart SDK configuration and successful child-process probes cannot manufacture
-missing worker entrypoints or prove running-worker instrumentation.
+from same-namespace pods and deny receiver egress. The application chart's
+backend and worker policies govern ingress, not egress. If your namespace
+restricts egress, allow the workloads to resolve and reach the two receiver
+Services. Enforcement requires a NetworkPolicy-capable CNI.

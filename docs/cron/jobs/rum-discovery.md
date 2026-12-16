@@ -14,7 +14,7 @@
 
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
-- **Default Schedule:** `_resolve_rum_sync_interval`: `rum.sync_interval_seconds` when configured, else `max(5, rum.log_period // 2)` (`runner.py`).
+- **Default Schedule:** `_resolve_rum_sync_interval` (`backend/cron/scheduler/lifecycle.py`): `max(5, rum.sync_interval_seconds)` when configured; else the RUM log period (`rum.log_period`, falling back to top-level `rum_log_period`) as `max(5, period // 2)` when it is 60s or more and `max(5, period)` below 60s; else the request `log_discovery` interval (min 5s).
 - **Registration Gate:** Registered when `rum.enabled == true`.
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=60s`.
@@ -24,7 +24,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across 5-minute minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals_facts`, `rum_error_facts`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across five trailing minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals_facts`, `rum_error_facts`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
 
 ---
 
@@ -66,7 +66,7 @@
 ---
 
 ## 7. Failure Modes & Recovery Runbooks
-- **Worker Crash:** Orphaned claimed items are reclaimed automatically by `ledger_rum_sweep_{service_id}`.
+- **Worker Crash:** Orphaned claimed items are re-claimed by the next worker lease claim once `lease_until` passes; `ledger_rum_sweep_{service_id}` only counts expired claims (read-only) and surfaces them in its summary.
 - **Faro Upstream Outage:** Discovery continues uninterrupted; run records status `"warning"`.
 
 ---

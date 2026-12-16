@@ -1,10 +1,10 @@
 # High-scale Insights rollup: schema and backfill
 
-Every Insights evaluation compares a window against a baseline (168 h by default). Without help,
-each detection scans raw `request_facts` over the whole range. `request_insight_hourly_v2` (queried
+Most Insights detections compare a window against a baseline (168 h by default). Without the
+rollup, those queries read raw `request_facts` over the whole range. `request_insight_hourly_v2` (queried
 via `request_insight_hourly_v2_effective`) holds sample-weighted hourly request counts (`request_count Float64`)
-and exact raw row counts (`row_count UInt64`) per detector key, so 20 count-only detections read
-their whole baseline hours from the rollup instead.
+and exact raw row counts (`row_count UInt64`) per detector key. Twenty detections can use the
+rollup for whole baseline hours.
 
 ## Rollup objects
 
@@ -12,14 +12,14 @@ their whole baseline hours from the rollup instead.
 |---|---|
 | `request_insight_hourly_v2` (`ReplicatedSummingMergeTree`, 30-day TTL) | One row per (service, hour, shape, `batch_id`, `publication_state`, key values) storing weighted `request_count Float64` and `row_count UInt64` |
 | `request_insight_hourly_v2_mv` | Materialized view on `request_facts`; fills `request_insight_hourly_v2` at insert time |
-| `request_insight_hourly_v2_repair` / `request_insight_hourly_v2_repair_marker` | Append-only repair rows (`ReplacingMergeTree(repair_generation)`, 30-day TTL) and shadow tombstones for non-mutating backfill repairs |
+| `request_insight_hourly_v2_repair` / `request_insight_hourly_v2_repair_marker` | Append-only repair rows and markers (`ReplicatedReplacingMergeTree(repair_generation)`, 30-day TTL) for non-mutating backfill repairs |
 | `request_insight_hourly_v2_effective` | Merged serving `VIEW` masking repaired/deleted `(service_id, bucket_start, batch_id)` base rows via `latest_markers` |
 
 A shape is the set of fields some detections group or filter on (`ROLLUP_SHAPES` in
 [`backend/high_scale/insights/rollup.py`](../../backend/high_scale/insights/rollup.py)): `url_status`, `url_cache`,
 `misc` (cache, transport, ost, p_type, method, c_type, c_speed), `geo` (country, city, region,
-status), `asn` (asn, p_type), `ua`, `referer`, `waf`. Each raw row adds exactly one count to every
-shape.
+status), `asn` (asn, p_type), `ua`, `referer`, `waf`. Each raw row contributes one to `row_count`
+and its sample weight to `request_count` in every shape.
 
 ## Exactness
 
@@ -34,7 +34,10 @@ shape.
   match. The window, partial edge hours, hours with mismatches, and filtered evaluations all read
   raw facts. If the coverage read fails, everything reads raw facts.
 
-Results are identical to the raw-only queries. The gated real-ClickHouse tests prove it
+Coverage checks don't disable query sampling. For example, when both the baseline and the
+covered span reach 72 hours, the `url_cache` batch (`cache_collapse` and
+`cacheability_regression`) samples and reweights hours. Don't expect a sampled result to
+match a full scan. The gated ClickHouse tests compare the converted detections with raw facts
 (`RUN_HS_READERS_CLICKHOUSE_INTEGRATION=1 uv run pytest tests/high_scale/test_insights_rollup.py`).
 
 ## Applying the schema
@@ -43,7 +46,8 @@ All five statements (`request_insight_hourly_v2`, `_mv`, `_repair`, `_repair_mar
 [`backend/high_scale/sql/request_schema.sql`](../../backend/high_scale/sql/request_schema.sql). They contain no
 `POPULATE`, `DROP` or `ALTER`, so they are safe to run from several pods at once.
 `install_clickhouse_schema()` in `backend.high_scale.archive` applies them automatically at backend
-and worker startup.
+and worker startup. The `local` profile strips the `Replicated` prefix and Keeper arguments;
+`portable-production` keeps the replicated engines shown above.
 
 If the table is missing, the coverage read fails and Insights reads raw facts.
 
@@ -61,10 +65,12 @@ uv run python -m backend.high_scale.insights.rollup_backfill --service-id <SERVI
 uv run python -m backend.high_scale.insights.rollup_backfill --service-id <SERVICE_ID> --apply
 ```
 
-- **Dry run by default.** The dry run prints each hour's plan, then
-  `would rewrite N hour(s) (dry run; add --apply)`.
-- **Idempotent per hour.** For each hour, the backfill compares per-batch row counts and source
-  checksums between raw facts and `request_insight_hourly_v2_effective`. Rather than running
+- **Dry run by default.** The dry run prints plans for hours with facts or orphaned rollup rows,
+  then `would rewrite N hour(s) (dry run; add --apply)`. `--apply` also needs PostgreSQL to
+  allocate durable repair generations.
+- **Idempotent per hour.** For each batch, the backfill compares raw row counts with every
+  shape in `request_insight_hourly_v2_effective` and checks the source checksum when a
+  repair marker exists. Rather than running
   mutations against `request_insight_hourly_v2`, `apply_hour()` writes replacement rows into
   `request_insight_hourly_v2_repair` and repair/tombstone records into
   `request_insight_hourly_v2_repair_marker` (using `repair_generation`, `source_checksum`, and
@@ -72,12 +78,13 @@ uv run python -m backend.high_scale.insights.rollup_backfill --service-id <SERVI
   that already match are skipped, so a rerun resumes where the previous one stopped.
 - **Bounded.** The backfill processes the newest hour first. Options:
   - `--days` (1–30, default 8) sets how far back to go.
-  - `--skip-recent-hours` (default 2) leaves in-flight hours alone.
-  - `--batch-size` (1–500, default 100) sets how many batches each insert covers.
-  - `--max-hours` stops after that many rewritten hours.
+  - `--skip-recent-hours` (minimum and default 2) leaves at least the current and previous hours alone.
+  - `--batch-size` (1–500, default 100) is validated but does not change the writes.
+    `apply_hour()` repairs one batch at a time, writing replacement rows if needed and then a marker.
+  - `--max-hours` stops after that many hours needing repair, even in a dry run.
 
-A batch published while the backfill runs only makes that hour mismatch. The hour reads raw facts
-until a rerun repairs it.
+If concurrent publication leaves an hour out of sync, the coverage check falls back to raw facts
+for that hour until a rerun repairs it.
 
 ## Weighted v2 rollup and the background repair worker
 

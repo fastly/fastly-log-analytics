@@ -4,7 +4,7 @@ Serverless Fastly Compute implementation of Fastly Log Analytics: two Rust/Wasm 
 
 ## Layout
 
-- [`src/`](src/) — Compute HTTP router (`shell.rs`), WebAuthn Passkey auth (`auth/`), admin & provision APIs (`admin/`), streaming ingest & Parquet/summary/bloom builders (`ingest/`), VCL/logging/`rum-tracker.js` generators (`logging/`), plus MCP (`mcp.rs`), realtime (`realtime.rs`), telemetry (`telemetry.rs`), saved views (`views.rs`), and catalog metadata (`catalog.rs`)
+- [`src/`](src/) — Compute HTTP router (`shell.rs`), WebAuthn Passkey auth (`auth/`), admin & provision APIs (`admin/`), streaming ingest & Parquet/summary/bloom builders (`ingest/`), VCL/logging/`rum-tracker.js` generators (`logging/`), plus MCP (`mcp.rs`), realtime (`realtime.rs`), telemetry (`telemetry/`), saved views (`views.rs`), and catalog metadata (`catalog.rs`)
 - [`vcl/`](vcl/) — Front VCL router (`vcl/front/main.vcl`, `falco` tests) and generated log-capture templates
 - [`infra/`](infra/) — Customer provisioning, store setup, VCL upload, and FOS disaster-recovery CLI ([`infra/README.md`](infra/README.md))
 - [`tools/`](tools/) — Frozen-source static-export release packaging and E2E build helpers
@@ -16,8 +16,8 @@ Serverless Fastly Compute implementation of Fastly Log Analytics: two Rust/Wasm 
 Run from the repository root (see [Infrastructure & Provisioning Guide](infra/README.md) and root [`Makefile`](../../Makefile)):
 
 ```sh
-make cloud-lint     # cargo fmt + clippy (including wasm32-wasip1 check)
-make cloud-test     # Rust workspace + infras + browser engine tests
+make cloud-lint     # cargo fmt + clippy (workspace, -D warnings) + ruff on infra/ and tools/
+make cloud-test     # fla shell + compute-common crates, cloud-engine Vitest, infra/tools pytest
 make cloud-build    # Frozen-source frontend export + Compute package build
 make cloud-deploy   # Verify provenance, deploy Compute + front VCL, purge HTML
 ```

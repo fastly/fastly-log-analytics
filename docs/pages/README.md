@@ -6,12 +6,13 @@ One document per route. Each describes what the page shows, High-Scale vs Cloud 
 
 | Route | Edition | Spec | Focus |
 |---|---|---|---|
+| `/` | Both | [dashboard.md](dashboard.md) | Redirects to `/dashboard` |
 | `/dashboard` | Both | [dashboard.md](dashboard.md) | Traffic chart, country map, Top-N cards, global filters |
 | `/origin` | Both | [origin.md](origin.md) | Origin latency, errors, status codes, slow URLs, per-IP health |
 | `/performance` | Both | [performance.md](performance.md) | Latency waterfall, slowest URLs and networks, cache TTL, origin vs edge |
 | `/security` | Both | [security.md](security.md) | Bots, TLS fingerprints, header anomalies, proxy watchdog |
 | `/network` | Both | [network.md](network.md) | ASN and PoP health, transport metrics, RTT breakdowns, shielding |
-| `/insights` | Both | [insights.md](insights.md) | 51 anomaly detectors in five categories (full 51/51 parity on Cloud) |
+| `/insights` | Both | [insights.md](insights.md) | Both editions implement all 51 detectors in five categories. Thresholds differ for `origin_latency_spike`. |
 | `/streaming` | Both | [streaming.md](streaming.md) | CMCD video quality across all viewers |
 | `/rum` | Both | [rum.md](rum.md) | Core Web Vitals, JS errors, environments, live events |
 | `/sessions` | Both | [sessions.md](sessions.md) | Reconstructed request sessions, flagging, inspector |
@@ -26,7 +27,8 @@ One document per route. Each describes what the page shows, High-Scale vs Cloud 
 | `/cache` | Both *(Cloud functional)* | [browser-cache.md](browser-cache.md) | Cloud browser Parquet/OPFS/CacheStorage usage and clear controls |
 | `/control-room` | Both | [control-room.md](control-room.md) | Real-time metrics, recent errors, and WAF signal correlation |
 | `/high-scale/request-facts` | High-Scale only | [high-scale-request-facts.md](high-scale-request-facts.md) | Paged request-fact explorer |
-| `/share-login` | Both | [share-login.md](share-login.md) | Analyst sign-in / Cloud WebAuthn passkeys and High-Scale terms gate |
+| `/share-login` | Both | [share-login.md](share-login.md) | High-Scale analyst sign-in / Cloud WebAuthn passkeys |
+| `/share-login/acknowledge` | High-Scale only (terms gate) | [share-login.md](share-login.md) | Analysts accept pending terms of access. Cloud exports the route but doesn't use it for passkey sign-in. |
 | `/how-it-works` | Both | [how-it-works.md](how-it-works.md) | Public explainer of the Cloud or High-Scale install |
 | `/admin` | Both | [admin/overview.md](admin/overview.md) | Status cards, services, health, quarantine, settings |
 | `/admin/queries` | High-Scale only | [admin/queries.md](admin/queries.md) | Live query monitor |

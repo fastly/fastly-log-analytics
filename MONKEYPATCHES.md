@@ -6,9 +6,9 @@ This file tracks runtime monkeypatches applied to third-party libraries in the *
 
 ## 1. `fastapi.routing._IncludedRouter.path` (`backend/main.py`)
 
-- **Location:** [`backend/main.py`](backend/main.py#L56-L68)
+- **Location:** [`backend/main.py`](backend/main.py#L53-L60)
 - **Target:** `fastapi.routing._IncludedRouter` (FastAPI `>= 0.135`)
-- **Interacting library:** `opentelemetry-instrumentation-fastapi` (`0.61b0`)
+- **Interacting library:** `opentelemetry-instrumentation-fastapi` (`0.66b2` in `uv.lock`)
 
 ### Patch
 

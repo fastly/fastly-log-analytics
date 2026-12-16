@@ -63,9 +63,9 @@ All `meta/` object operations are classified under the `pq_ops` dataset (caller 
 
 ### Hard Security Guarantees
 
-- **No secrets ever enter FOS.** Before serialization, `compute/cloud/src/admin/dr.rs` explicitly strips `fastly_token_ref`, `fos_access_key_ref`, `fos_secret_key_ref`, `pending_job_id`, `data_reset`, `generation`, `_audit`, `_audit_outbox`, `_audit_outbox_base`, `_job_checkpoint`, and any `_`-prefixed top-level KV metadata fields.
-- **Recursive key scrubbing** removes any nested key whose normalized name contains `token`, `secret`, `password`, `passwd`, `passcode`, `api_key`, `access_key`, `secret_key`, `private_key`, `credential`, `fos_access_key`, `fos_secret_key`, `fastly_api_key`, `cdn_key`, `front_key`, or `session_key`.
-- **Sentinel-secret unit test** (`admin::dr::tests::dr_state_strips_secret_refs_transient_fields_and_sentinel_secrets`) proves that no sentinel secret can serialize into `meta/cloud_dr_state.json` while legitimate non-secret fields (`cookie_session`, `scoring_keys_store_id`, `floor_key`, `catalog_head`, `views`, `rum_stats`) are preserved.
+- **No secrets ever enter FOS.** Before serialization, `compute/cloud/src/admin/dr.rs` (`STRIPPED_SERVICE_FIELDS`) explicitly strips `fastly_token_ref`, `fos_access_key_ref`, `fos_secret_key_ref`, `pending_job_id`, `data_reset`, `generation`, `active_log_field_ids`, `deployed_snapshot`, `previous_deployed_snapshot`, `previous_activated_version`, `_audit`, `_audit_outbox`, `_audit_outbox_base`, `_job_checkpoint`, and any `_`-prefixed top-level KV metadata fields.
+- **Recursive key scrubbing** (`scrub_secrets`, using `compute_common::secrets::is_secret_key`) removes any nested key in `service`, `views`, and `rum_stats` whose name, reduced to lowercase ASCII letters and digits, contains `token`, `secret`, `password`, `passwd`, `passcode`, `apikey`, `accesskey`, `privatekey`, `credential`, `cdnkey`, `frontkey`, `sessionkey`, `fastlykey`, `hmackey`, `signingkey`, `keyhex`, `authorization`, `cookie`, `signature`, or `bearer` (`SECRET_KEY_SUBSTRINGS`).
+- **Sentinel-secret unit test** (`admin::dr::tests::dr_state_strips_secret_refs_transient_fields_and_sentinel_secrets`) proves that no sentinel secret can serialize into `meta/cloud_dr_state.json` while legitimate non-secret fields (`scoring_keys_store_id`, `floor_key`, `catalog_head`, `views`, `rum_stats`) are preserved. Keys that only look sensitive are dropped too: `log_fields.cookie_session` matches `cookie` and is not preserved.
 - **Catalog fallback**: If `meta/cloud_dr_state.json` is missing, corrupt, or has no `catalog_head`, `POST /api/admin/provision/recover` performs a bounded scan of `{scope}processed/_catalog/` (newest objects first, respecting Fastly's backend call budget) to reconstruct a valid `catalog::Head`.
 
 ---
@@ -176,7 +176,7 @@ Use Mode B when both the Compute services **and** the `fla_state` KV Store are g
 
 #### Direct API Contract (`POST /api/admin/provision/recover`)
 
-Alias: `POST /api/provision/recover`. Requires Admin `Cookie: fla_session=<token>`, `Origin: <public_base_url>`, and `Content-Type: application/json`.
+Requires Admin `Cookie: fla_session=<token>`, `Origin: <public_base_url>`, and `Content-Type: application/json`.
 
 Request:
 ```json

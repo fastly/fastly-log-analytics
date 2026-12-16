@@ -16,17 +16,17 @@ archive writes.
 
 ## Watermarks and tiers
 
-Every response carries request, RUM vitals, RUM errors, and CMCD watermarks
-independently. A watermark identifies the service, domain, owner epoch,
-coverage start/end, last accepted source cursor, last archived event, and last
-serving-visible event. Query responses also declare whether results are exact
-or approximate, the coverage fraction, freshness age, and any error state.
+High-Scale tracks request, RUM vitals, RUM errors, and CMCD watermarks
+independently. The ClickHouse serving watermark identifies the service, domain,
+owner epoch, coverage bounds and last visible event, when present. It leaves
+`last_accepted_cursor` and `last_archived_event_id` unset. Check the ingest
+ledger and archive manifests for those positions.
 
-Recent data is the hot tier and targets interactive dashboard latency. Warm
-history uses ClickHouse facts and incremental aggregates. Cold history is
-queued, bounded, cancellable, progress-aware, and exportable. Interactive raw
-pages are capped at 500 rows and use keyset cursors; clients never fetch a
-large result set to paginate locally.
+Recent and warm queries use ClickHouse facts and aggregates. FOS holds the
+cold archive. The fact-page API in `backend/high_scale/query_service.py` caps
+pages at 500 rows and uses signed keyset cursors. Its `QueryResponseMetadata`
+includes the domain watermark, exactness, coverage, freshness lag and error
+state. This is not a common envelope for every dashboard response.
 
 ## Recovery qualification
 
@@ -38,8 +38,9 @@ remains available.
 
 FOS is the durable source of truth and recovery authority. ClickHouse backups
 may accelerate recovery but cannot replace the verified archive. Source
-deletion remains blocked until the archive manifest is committed, the grace
-period expires, the owner epoch matches, and no replay lease is active.
+deletion requires an acknowledged source, a replayable archive, an elapsed
+deletion deadline and a matching owner epoch. An active replay lease blocks
+deletion when a lease checker is configured; the default is `NoReplayLease`.
 
 ## Late-arriving RUM source objects
 
@@ -85,6 +86,11 @@ Retained archive `raw_json` preserves the original beacon; repair, if ever neede
 
 ### Publication failures after the archive commit
 
+Workers default to `HIGH_SCALE_DEFER_ARCHIVE_FLUSH=1`: they publish to
+ClickHouse first, mark sources `appended`, and archive them in a later
+snapshot. A publication failure in that path goes back through source ingest,
+not the archive retry described below.
+
 When a ClickHouse fact, sibling or derived publication fails after the archive
 manifest reached `manifest_committed`, the sources are bound to that manifest
 (`status='archived'`, `archive_manifest_id` set, no owner or lease) instead of
@@ -100,10 +106,12 @@ sibling id and so on) and acknowledges the sources. The raw object does not need
 to exist. The NGWAF bot lookup made at ingest is stored in each request row's
 `_ngwaf_enrichment` archive column and replayed, so a retried batch matches its
 pending digest even after `ngwaf_bots` changes. A failed retry keeps the binding
-and backs off exponentially, up to an hour per manifest. An artifact that cannot
-be read or re-decoded returns the sources to `discovered` with `last_error`
-naming the manifest, and the worker logs `archive publication retry cannot read
-archive`.
+and backs off exponentially, up to an hour per manifest. A transient read
+failure logs `high-scale archive publication retry could not read archive` and
+keeps the binding. If rebuilding the events raises `ValueError`, `KeyError` or
+`TypeError`, the worker returns the sources to `discovered` with `last_error`
+naming the manifest and logs
+`high-scale archive publication retry cannot read archive; returning sources to raw ingest`.
 
 ### Diagnose mixed RUM archives before repairing them
 
@@ -158,18 +166,18 @@ The figures in this section are illustrative inputs from small test runs plus mo
 | `ch_query` | 18.86 ms | 1.4% | Pending insert, data insert, count checks, visible publish |
 | **Total per object** | **1,335.24 ms** | **100%** | Single-thread ceiling: ~0.75–0.8 objects/sec (~5 rows/sec baseline) |
 
-**Key Implication:** The ~1.2s archive write overhead is largely independent of row count (1 row = 1,227 ms; 1,000 rows = 1,365 ms). Batching across 50–100 objects per page amortizes this fixed 1.2s cost across the entire batch (down to ~12–24 ms/object), delivering an immediate 50x–100x throughput multiplier.
+**Key implication:** The archive write took 1,227 ms for one row and 1,365 ms for 1,000 rows. If a batch of 50–100 objects shares a fixed 1.2s cost, that component falls to ~12–24 ms/object. This is not a measured end-to-end speedup.
 
 ### 2. Control Plane & Transaction Cost
 
-- **Measured per-object transactions:** 5,133 Postgres commits for 50 objects = **102.6 transactions per object** (~1 transaction per row).
-- **Target batched cost:** Single `claim_sources_batch`, single manifest commit, and single `acknowledge_sources_batch` = **3–4 transactions per page** of 50–100 objects (a ~1,500x–3,000x control plane transaction reduction).
+- **Measured per-object transactions:** 5,133 Postgres commits for 50 objects = **102.7 transactions per object** (~1 transaction per row).
+- **Target batched cost:** Single `claim_sources_batch`, single manifest commit, and single `acknowledge_sources_batch` = **3–4 transactions per page** of 50–100 objects for these stages.
 
 ### 3. Worker Scaling & Cursor Contention
 
 - **1 Worker Replica:** 5,000 rows across 50 objects in 28.14s = **177.7 rows/s (1.77 objects/s)**.
-- **6 Worker Replicas:** 5,000 rows in ~11s = **450–625 rows/s (4.5–6.25 objects/s)**.
-- **Contention Factor:** 6 replicas achieved only ~3x scaling of a single replica (4.5–6.25 obj/s vs 10.6 obj/s theoretical), losing ~40–55% of capacity to claim contention on unpartitioned cursors.
+- **6 Worker Replicas:** 5,000 rows in ~11s = **~455 rows/s (~4.55 objects/s)**.
+- **Contention Factor:** That's ~2.6x single-worker throughput, about 57% below ideal linear scaling on unpartitioned cursors.
 - **Direction:** per-partition cursors under a single owner epoch are intended to reduce claim collisions; the cursor tables are `high_scale_source_cursors` and `high_scale_partition_cursors` (see `backend/high_scale/postgres_control/`).
 
 ### 4. Earlier 2M Events/sec Design Objective
@@ -185,7 +193,7 @@ Model projections across worker fleet sizes with partitioned key-range cursors u
 | Workers | Key Partitions | Ingest Rate (obj/s) | Event Rate (rows/s) | Cursor Contention | Contention Impact / Speedup |
 |---|---|---|---|---|---|
 | **1** | 1 (Single stream) | 100–120 obj/s | 10,000–12,000 rows/s | 0% | Baseline batched single-worker throughput |
-| **6** | 6 Partitions | 600–720 obj/s | 60,000–72,000 rows/s | 0% | 6.0x linear scaling (legacy unpartitioned lost 40–55% to lock collisions) |
+| **6** | 6 Partitions | 600–720 obj/s | 60,000–72,000 rows/s | 0% | 6.0x linear scaling assumed |
 | **20** | 20 Partitions | 2,000–2,400 obj/s | 200,000–240,000 rows/s | 0% | 20.0x linear scaling; zero lock waits |
 | **50** | 50 Partitions | 5,000–6,000 obj/s | 500,000–600,000 rows/s | <0.5% | Near-linear scaling across medium cluster |
 | **100** | 100 Partitions | 10,000–12,000 obj/s | 1.0M–1.2M rows/s | <1.5% | Half-scale production tier; amortized archive overhead |
@@ -193,11 +201,14 @@ Model projections across worker fleet sizes with partitioned key-range cursors u
 
 ### 6. Modelled ClickHouse Node Topology Table
 
-Topology scaling and block ingestion behavior using the `deploy/chart/clickhouse/` Helm chart:
+These are model inputs and projections, not benchmark results. The
+`deploy/chart/clickhouse/` chart sets the replicated deduplication window to
+10,000 blocks and 86,400 seconds by default. It doesn't set a local deduplication
+window or raise the replicated window automatically as you add shards.
 
 | Topology | Shards x Replicas | Modelled Ingest Capacity (blocks/s) | Modelled Max Sustained RPS | Dedup Engine & Window | Active Parts per Day Partition |
 |---|---|---|---|---|---|
-| **Single Node** | 1 x 1 (Dev) | ~100 blocks/s | ~100k–250k RPS | `MergeTree` local dedup (1,000 blocks) | 20–45 (compaction delay risk under load) |
+| **Single Node** | 1 x 1 (Dev) | ~100 blocks/s | ~100k–250k RPS | `MergeTree` (model assumes 1,000 blocks of local deduplication) | 20–45 (compaction delay risk under load) |
 | **Small HA** | 1 x 2 | ~250 blocks/s | ~500k RPS | `ReplicatedMergeTree` + 3 Keeper | 10–25 |
 | **Standard Production** | **2 x 2** | **400–800 blocks/s** | **2.0M–2.5M RPS** | `ReplicatedMergeTree` + 3 Keeper (`10,000` blocks, `86,400s`) | **5–12** (optimal merge speed, 0 throttle) |
 | **Peak Burst** | 4 x 2 | 1,600–2,500 blocks/s | 5.0M+ RPS | `ReplicatedMergeTree` + 3 Keeper (`20,000` blocks, `86,400s`) | 4–8 |
@@ -213,6 +224,6 @@ Per ADR-21 §Recovery Capacity:
    - Reserving **25% live-ingest capacity** during recovery: $\frac{96{,}000{,}000}{0.75} = \mathbf{128{,}000{,}000\text{ events/sec}}$ qualification goal.
 3. **Stage-by-Stage Qualification:**
    - **Archive Read:** Batch manifest Parquet files (50–100 sources per manifest, 5k–100k events per artifact) require reading ~1,280 to 25,600 artifacts/sec. At ~50 bytes/event compressed Parquet, aggregate FOS read bandwidth required across the replay worker pool is $\approx 6.4\text{ GB/s}$, distributed over parallel HTTP/S3 GET connections.
-   - **Decode & Streaming:** Arrow IPC streaming directly converts Parquet columnar chunks into ClickHouse native block protocol without intermediate row-by-row Python dictionary instantiation.
+   - **Decode & insert:** `iter_bounded_parquet_rows` reads PyArrow batches and calls `to_pylist()`. `_read_manifest_rows` materializes the Python row dictionaries for the artifact and verifies the row count and canonical digest. `ClickHouseClient.insert_rows` sends `JSONCompactEachRow` over HTTP. Include row conversion, verification and serialization in replay measurements.
    - **ClickHouse Bulk Ingestion:** The model assumes a 2-shard ClickHouse cluster with `max_insert_block_size=1048576` can reach 150M–300M rows/sec during dedicated replay mode. Qualification must measure this stage.
    - **Live Ingest Protection:** The model reserves 25% of CPU cores and database connections for live ingest. Qualification must verify that replay causes no dropped events or added ingest lag.

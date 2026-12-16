@@ -9,7 +9,7 @@ Detailed reference for every feature in the app. The [README](../README.md) has 
 - **Cloud edition (`compute/cloud/`):** Runs 100% on Fastly infrastructure with no ClickHouse or PostgreSQL. A Fastly VCL front service (`fla-front`) terminates HTTPS, caches static assets and signed FOS Parquet objects, and drives a 30 s per-POP health-check heartbeat (`/_tick`, `/_flush`, shield-cached with Compute sleep TTL up to 60 s when idle); stateless Rust/Wasm Compute services (`fla` shell + `fla-worker`) convert raw logs into Parquet windows and v3 rollup summaries/bundles on the service's `log_period` cadence; the browser executes analytics via a JS rollup engine and **DuckDB-WASM**. See [docs/ARCHITECTURE.md](ARCHITECTURE.md).
 
 ### Crash-safe batched ingestion
-Raw `.gz` / `.zst` log files are discovered, claimed under fenced owner epochs in PostgreSQL (`high_scale_source_objects`, `high_scale_publication_manifests`), decoded in memory, written as merged canonical Parquet archives to FOS, and published into ClickHouse through a strict `pending` → `visible` publication gate (`high_scale_batch_publications`). Readers query only `visible` batches, so an interrupted worker or row-count mismatch never exposes partial or duplicate data. Automated ledger sweeps (`ledger_sweep`, `ledger_rum_sweep`) recover expired claims on restart or worker failover.
+Raw `.gz` / `.zst` log files are discovered, claimed under fenced owner epochs in PostgreSQL (`high_scale_source_objects`, `high_scale_publication_manifests`), decoded in memory, written as merged canonical Parquet archives to FOS, and published into ClickHouse through a strict `pending` → `visible` publication gate (`high_scale_batch_publications`). Readers query only `visible` batches, so an interrupted worker or row-count mismatch never exposes partial or duplicate data. After a restart or worker failover, workers re-claim sources whose `lease_until` has expired on their next claim; the ledger sweeps (`ledger_sweep`, `ledger_rum_sweep`) only count expired claims (read-only) and enqueue keys discovery missed.
 
 ### Schema evolution
 JSON log fields are mapped to typed schema columns and custom field maps. Missing fields and invalid values need to be handled by the relevant reader; a schema column alone does not establish that historical records contain usable values. In High-Scale, invalid or corrupt log lines can be captured in `quarantine_evidence` and surfaced in the admin UI; an excessive dead-letter ratio can fail a batch. See [analytics objects and processing](ARCHITECTURE.md#analytics-objects-and-processing) for the distinction between current extension points and the desired coverage contract.
@@ -32,7 +32,7 @@ A guided wizard (`mode → token → service → [features → ] storage → [ng
 Optionally log only a random percentage (1–100%) of requests to manage storage costs on high-traffic services. Sampling is implemented via Fastly [logging conditions](https://www.fastly.com/documentation/guides/full-site-delivery/conditions/using-conditions/), which the app creates and manages automatically.
 
 ### Teardown
-A single command (or button in the UI) removes everything provisioning created: the logging endpoint on the VCL service (native or S3-compatible), the CDN service, the FOS access key, the local config, and the service's ClickHouse and PostgreSQL records. Optionally also removes the FOS bucket contents. The access key Fastly minted for a native logging endpoint isn't removed; delete it under Object Storage access keys in the Fastly UI if you want it gone.
+A single command (or button in the UI) removes what provisioning created: the logging endpoint and RUM components on the VCL service (native or S3-compatible), the session scorer, the CDN service, the FOS access keys, the service's `service_configs` row, and its scheduled jobs. Optionally it also deletes the FOS bucket, or only this service's files in it. The service's ClickHouse rows and other PostgreSQL records (such as `cron_runs`, `ingested_files`, and audit logs) are not deleted; teardown only clears its in-process ingest dedup cache. The access key Fastly minted for a native logging endpoint isn't removed; delete it under Object Storage access keys in the Fastly UI if you want it gone.
 
 ## Log Field Configuration
 
@@ -73,7 +73,7 @@ Live breakdown of storage usage (raw logs vs. FOS Archive Parquet), a bar chart 
 Requires a `FASTLY_API_KEY` with the [Billing permission](https://www.fastly.com/documentation/guides/account-info/user-and-account-management/about-user-roles-and-permissions/#account-management-roles).
 
 ### Log-line accounting
-A dedicated admin panel reconciles Fastly's authoritative entity-level Platform Metrics request counter against ingested rows, bucket-by-bucket. Surfaces per-bucket gaps, a worst-bucket callout, and a sustained-loss alert (≥2 consecutive hours with ≥5% one-sided gap) so pipeline loss is visible immediately rather than hidden in aggregate totals.
+A dedicated admin panel reconciles Fastly's authoritative entity-level Platform Metrics request counter against ingested rows, bucket-by-bucket. Surfaces per-bucket gaps, a worst-bucket callout, and a sustained-loss alert (≥2 consecutive completed hourly or daily buckets with ≥5% one-sided gap) so pipeline loss is visible immediately rather than hidden in aggregate totals.
 
 ### FOS usage logging
 Every FOS Class A / Class B operation and CDN download is recorded with its process context (cron job name or API route) for cost analysis. The `/admin/usage-log` page surfaces a filterable, exportable timeline with cost attribution by job / route.
@@ -123,18 +123,18 @@ Real-time operational dashboard at `/control-room` across both **High-Scale** an
 - **Provisioner-owned opaque buckets:** Both editions generate independent 96-bit CSPRNG `fla-<24hex>` bucket names (with up to 5 `409`/`403` collision retries) rather than accepting arbitrary existing buckets. High-Scale persists service configuration in PostgreSQL `service_configs`; Cloud persists configuration in Fastly Config Store and KV Store.
 - **Terraform-managed VCL mode:** Both editions support **"My Fastly Service is Managed by Terraform"** in the wizard (provisioning storage, scoped keys, CDN proxy on High-Scale, and RUM assets while skipping VCL mutations) and **View & Export Terraform** / **View Terraform** (`service_only` bundle).
 - **Token-only credential rotation & DR:** High-Scale supports Fastly API token-only FOS key rotation (**Rotate Key** in `/admin`, `PATCH /api/services/{service_id}/credentials`). Cold-start recovery (**Restore from FOS** / `scripts/restore_from_fos.py` on High-Scale; **Recover from FOS** / `provision.py recover --mode fos` on Cloud) likewise uses only a Fastly API token to mint fresh bucket-scoped keys.
-- **Read-only MCP server (`POST /api/mcp`):** Exposes JSON-RPC `initialize`, `tools/list`, and `tools/call` across both editions, returning sanitized 23-field service summaries (`compute/cloud/src/mcp.rs` on Cloud; `backend/routers/mcp.py` on High-Scale) with credential reference keys stripped and IP masking applied for masked analyst sessions.
+- **Read-only MCP server (`POST /api/mcp`):** Exposes JSON-RPC `initialize`, `tools/list`, and `tools/call` in both editions (`backend/mcp/server.py` behind `backend/routers/mcp.py` on High-Scale; `compute/cloud/src/mcp.rs` on Cloud). Both offer `fla_health_summary`, `fla_insights_list`, `fla_log_accounting`, and `fla_storage_billing` (all but `fla_insights_list` are admin-only); High-Scale adds `fla_bubbleup_diff`, `fla_query_sql`, `fla_rum_request_pivot`, and `fla_result_browse`. Cloud's health summary returns a sanitized 23-field service summary without credential references, and results are IP-masked for masked analyst sessions.
 
 ## Session Scoring
 
 ### What it does
-Real-time edge scoring of every request as it transits Fastly. A two-layer scorer (L1 cookie+timing heuristics, L2 PageRank transition matrix over URL paths) produces a 0–100 score per request along with a reason code. Scores are logged alongside every line and land in ClickHouse as ordinary columns, queryable from the dashboard, raw logs viewer, and SQL pad.
+Real-time edge scoring of every request as it transits Fastly. A two-layer scorer (L1 cookie+timing heuristics, L2 Laplace-smoothed transition probabilities between URL paths) produces a 0–100 score per request along with a reason code. Scores are logged alongside every line and land in ClickHouse as ordinary columns, queryable from the dashboard, raw logs viewer, and SQL pad.
 
 ### Custom log fields
 Enabling scoring on a service appends nine system-managed custom fields to the log format (re-asserted on every log-field write):
 
 - `edge_score` — final 0–100 score for the request
-- `edge_score_l1` / `edge_score_l2` — L1 (cookie integrity + inter-request timing) and L2 (PageRank transition probability for the current path) contributions
+- `edge_score_l1` / `edge_score_l2` — L1 (cookie integrity + inter-request timing) and L2 (how unlikely the transition to the current path is) contributions
 - `edge_score_reason` — short reason code explaining the score
 - `edge_cookie_compliance` — whether the request presented a valid, untampered session cookie
 - `edge_sid` — rotating AES-encrypted session identifier carried in a first-party cookie (30 min idle expiry, hard cap)
@@ -151,11 +151,11 @@ The `/admin/session-scoring` page is the operator console:
 - **Threshold slider** — preview the score distribution at a candidate threshold, then commit; toggles live enforcement
 - **L2 enforcement** — explicit opt-in; L2 is always computed and logged, and contributes to the enforced score only after an operator enables it
 - **Evaluation** — ROC / PR curves and per-reason AUC against the labeled set
-- **Top-flagged and labels** — review the highest-scoring requests and assign ground-truth labels for retraining
-- **Matrix versions** — list past PageRank matrix versions and restore any of them
+- **Top-flagged and labels** — review the highest-scoring requests and assign ground-truth labels for evaluation, not training
+- **Matrix versions** — list past L2 transition matrices and restore any of them
 - **Exclude regex / enforce status code** — scope what the scorer ignores and which status code enforcement returns
-- **Audit log** — every mutation (enable, threshold change, key rotation, matrix restore, etc.) is recorded per service
-- **Retrain, key rotation** — rebuild the L2 matrix from labeled data; rotate the AES sid key
+- **Audit log** — review scoring changes per service, including threshold changes, key rotations and matrix restores. High-Scale does not audit label writes. Cloud records `label_created` on POST, not edits or deletions via PATCH or DELETE.
+- **Retrain, key rotation** — rebuild the L2 matrix from recent request traffic and evaluate it against labeled sessions when enough labels exist; rotate the AES sid key
 
 ### Key endpoints
 All under `/api/services/{service_id}/scoring/`: `enable`, `disable`, `status`, `health`, `config`, `labels`, `top-flagged`, `score-distribution`, `compliance-breakdown`, `latency-timeseries`, `threshold`, `threshold-preview`, `enforce-threshold`, `enforce-status-code`, `l2-enforce`, `exclude-regex`, `retrain`, `analytics`, `curves`, `evaluation`, `evaluation/per-reason`, `audit`, `rotate-key`, `matrix-versions`, `matrix-versions/{version}/restore`, `sessions/{sid}/events`.
@@ -178,7 +178,7 @@ Real User Monitoring (RUM) captures fine-grained, client-side metrics and Core W
 
 ### Beacon Ingestion & Processing
 * **Server-Side / Edge Receiver (`/rum-beacon`):** Fastly VCL validates and extracts client-side JSON beacons (navigation timings, web vitals, errors, resource timings, browser/device info) and streams them via Fastly Object Storage logging to `raw/rum/`.
-* **Ingestion & Storage:** **High-Scale** claims `raw/rum/` objects via `rum_discovery` + `HighScaleWorker`, archives to FOS Parquet, and publishes to ClickHouse (`rum_vitals_facts`, `rum_error_facts`) with `ledger_rum_sweep` crash recovery. **Cloud Serverless** converts `raw/rum/` via Compute `/_tick` `rum_ingest` (with `rum_grace_s = 12` and zero 120 s settle holdback) into `client_vitals` and `client_errors` Parquet + `rum_summary_bundle`, queried in-browser via JS rollups and DuckDB-WASM. See [docs/pages/rum.md](pages/rum.md) and [docs/pages/admin/rum.md](pages/admin/rum.md).
+* **Ingestion & Storage:** **High-Scale** discovers `raw/rum/` objects via `rum_discovery`, claims them with `HighScaleWorkerLoop` (which also re-claims expired leases), archives to FOS Parquet, and publishes to ClickHouse (`rum_vitals_facts`, `rum_error_facts`), with `ledger_rum_sweep` surfacing expired claims and enqueuing missed keys. **Cloud Serverless** converts `raw/rum/` via Compute `/_tick` `rum_ingest` (with `rum_grace_s = 12` and zero 120 s settle holdback) into `client_vitals` and `client_errors` Parquet + `rum_summary_bundle`, queried in-browser via JS rollups and DuckDB-WASM. See [docs/pages/rum.md](pages/rum.md) and [docs/pages/admin/rum.md](pages/admin/rum.md).
 
 ## Assets Shield (Static Asset Delivery Analytics)
 

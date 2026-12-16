@@ -1,6 +1,6 @@
 # ClickHouse Admin (`/admin/clickhouse`)
 
-> **Edition Availability:** **High-Scale only.** Pruned from the Cloud Serverless static build (`frontend/static-export-policy.json`), omitted from `CLOUD_PRUNED_ADMIN_HREFS`, and redirected back to `/admin` in `AppLayout.tsx`. Cloud Serverless runs no ClickHouse database and queries FOS Parquet directly in browser DuckDB-WASM.
+> **Edition Availability:** **High-Scale only.** Cloud Serverless excludes this page from its static build (`frontend/static-export-policy.json`). The route is in `CLOUD_PRUNED_ADMIN_HREFS` (`frontend/lib/generated/routes.generated.ts`), so `AppLayout.tsx` redirects it to `/admin`. Cloud Serverless runs no ClickHouse database and queries FOS Parquet directly in browser DuckDB-WASM.
 
 Status, batch publication vitals, and bounded replay controls for ClickHouse and the FOS Archive. Linked on the High-Scale `/admin` overview header (`AdminOverviewCards.tsx`, not the sidebar). See [ADR-21](../../adr/21-high-scale-serving-architecture.md) for the serving and recovery architecture.
 

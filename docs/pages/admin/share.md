@@ -2,7 +2,7 @@
 
 Admin console for user access in both editions (see [share-login.md](../share-login.md) for the login/claim side):
 - **High-Scale ("Remote Dashboard Sharing"):** Start and stop sharing on an HTTPS `public_endpoint`, mint passcode/OIDC analyst invites, watch and boot active analyst sessions, optionally deploy/teardown a remote frontend proxy, and review `remote_share_audit_logs`.
-- **Cloud Serverless ("Users & Passkey Invitations", `isPasskeyMode`):** Manage WebAuthn Passkey invitations and registered users (`admin`, `analyst`, `analyst_masked`), revoke invites or passkey users/credentials, and inspect `admin_audit` operational events.
+- **Cloud Serverless ("Users & Passkey Invitations", `isPasskeyMode`):** Manage WebAuthn passkey invitations and registered users (`admin`, `analyst`, `analyst_masked`), revoke invites or users, and inspect `admin_audit` operational events.
 
 Source: [`frontend/app/admin/share/`](../../../frontend/app/admin/share/) (`page.tsx`, `SharingControlPanel.tsx`, `InvitationsPanel.tsx`, `ShareSessionsAndAuditPanels.tsx`, `CreateInviteDialog.tsx`). High-Scale's remote-frontend deploy dialog lives in [`frontend/components/DeployRemoteFrontendDialog/`](../../../frontend/components/DeployRemoteFrontendDialog/).
 
@@ -16,7 +16,7 @@ Source: [`frontend/app/admin/share/`](../../../frontend/app/admin/share/) (`page
 - **Invitations:**
   - **High-Scale:** Create passcode or OIDC SSO invites with name, email, service scope, expiry, IP CIDR whitelist, PII policy, and optional query-window limits. UI actions in `InvitationsPanel.tsx`: Copy Share Card, QR code, Edit services/PII/sharing, Edit passcode, Delete. (Backend route `claim-token` exists in `invites.py` without a dedicated UI button.)
   - **Cloud:** Create one-time WebAuthn passkey registration links (`/share-login?token=...`) via `POST /api/admin/invites` taking only `Display Name` and role (`analyst`, `analyst_masked`, `admin`) — no email, service scoping, passcode, OIDC, IP whitelist, or edit popovers. Invites can be revoked via `POST /api/admin/invites/{id}/revoke`.
-- **Sessions / Users & Passkeys:** **High-Scale** shows live analyst sessions with service scope, IP attribution, activity, and **Boot** (`POST /api/admin/share/sessions/{id}/boot`). **Cloud** renders `"Users & Passkeys"` (`role` shown in the email column, `ip_address: "—"`), supporting user/credential revocation via `POST /api/admin/users/{id}/revoke`.
+- **Sessions / Users & Passkeys:** **High-Scale** shows live analyst sessions with service scope, IP attribution and activity. **Boot** ends one session (`POST /api/admin/share/sessions/{id}/boot`). **Cloud** shows users instead (`role` in the email column, `ip_address: "—"`). **Boot revokes the entire user**, not one passkey: `adapter.ts` maps the same action to `POST /api/admin/users/{id}/revoke`.
 - **Audit:** **High-Scale** reads PostgreSQL `remote_share_audit_logs`. **Cloud** reads the `admin_audit` ops log via [`frontend/lib/cloud-engine/share-audit.ts`](../../../frontend/lib/cloud-engine/share-audit.ts), filtering to auth events (`INVITE_CREATE`, `INVITE_REVOKE`, `INVITE_CLAIMED`, `LOGIN_SUCCESS`, `LOGIN_FAIL`, `ROLE_CHANGED`, `USER_REVOKED`, `CREDENTIAL_REVOKED`, `OWNER_SETUP`) and showing the actor/role accordingly; `adapter.ts` checks `res.liveTruncated` and throws `"Cloud audit-log history is incomplete; choose a smaller range"` if the live scan truncated.
 - Live updates on High-Scale arrive on the `share` channel of `GET /api/admin/events/stream`.
 
@@ -26,7 +26,7 @@ Admin only in both editions (`require_admin` / `_ANALYST_BLOCKED_PREFIXES` on Hi
 
 ## Backend
 
-- **Cloud Compute routes (`compute/cloud/src/auth/`, `shell.rs`, bridged via `adapter.ts`):** `GET`/`POST /api/admin/invites`, `POST /api/admin/invites/{id}/revoke`, `GET /api/admin/users`, `POST /api/admin/users/{id}/revoke` (plus credential revoke and role PATCH natively).
+- **Cloud Compute routes (`compute/cloud/src/auth/`, `shell.rs`, bridged via `adapter.ts`):** `GET`/`POST /api/admin/invites`, `POST /api/admin/invites/{id}/revoke`, `GET /api/admin/users`, `POST /api/admin/users/{id}/revoke`. Compute also supports a native role PATCH and `POST /api/admin/users/{id}/passkeys/{credential_id}/revoke` for a single passkey. The Users & Passkeys panel doesn't call that per-credential endpoint.
 - **High-Scale routers** in [`backend/routers/share_admin/`](../../../backend/routers/share_admin/) (`tunnel_routes.py`, `invites.py`, `sessions_and_tos.py`), mounted at `/api/admin/share`; models in [`backend/models/admin/sharing.py`](../../../backend/models/admin/sharing.py):
 
 | Group | Endpoints (High-Scale `/api/admin/share`) |

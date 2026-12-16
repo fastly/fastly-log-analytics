@@ -54,10 +54,10 @@ Rows are buffered by tier (`Tier`, `LogKind::tier`, `telemetry/mod.rs`):
    `behind` is set when `collect` left sources unread (cache-op or call budget, row or group cap, truncated outbox listing). Without it, steady traffic (12–16 non-empty buckets a minute) outran one transaction per 5 minutes and pending grew to `MAX_PENDING_ENTRIES` (regression `every_bucket_busy_for_hours_drains_with_bounded_pending_and_scan_lag`).
 7. **Not due:** purge ready hours, then CAS the cursor under the lease if it changed, unless a manifest is open.
 8. **Due:**
-   - Require `FIXED_CALLS + 1` (19) calls, otherwise `Deferred`.
+   - Require `FIXED_CALLS + 1` (17) calls beyond the caller's reserve, otherwise `Deferred`.
    - Take the lease, re-check the cursor generation, then `collect`. The complete pre-check listing is reused, so the outbox is not listed twice.
    - `collect` takes sources round-robin from four classes: pending buckets, closed outbox keys, `audit:` keys after `audit_seq`, and `svc` outbox entries (≤ 200). Each class gets a turn, so a bucket backlog cannot starve the outbox or the audit sources (`a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources`).
-   - Each read is admitted only if the rest of the transaction still fits, counted from the actual file groups so far: `POST_COLLECT_CALLS` (7) + one PUT per group + one delete per outbox key + the svc trim (2, only if svc rows were taken) + the purge (2, only if one is ready) + the caller's reserve. Bucket reads also need a kept body or Core Cache ops above `FLUSH_CACHE_RESERVE`.
+   - Each read is admitted only if the rest of the transaction still fits, counted from the actual file groups so far: `POST_COLLECT_CALLS` (5: manifest write, cursor CAS, GC manifest read and write, lease release) + one PUT per group + one delete per outbox key + the svc trim (2, only if svc rows were taken) + the purge (2, only if one is ready) + the caller's reserve. Bucket reads also need a kept body or Core Cache ops above `FLUSH_CACHE_RESERVE`.
    - A batch is limited to 6 (kind, hour) groups and 5,000 rows (`MAX_GROUPS`, `MAX_COLLECT_ROWS`). The rest stays pending and sets `behind`.
 9. Build the manifest:
    - `txn_id` (SHA-256)

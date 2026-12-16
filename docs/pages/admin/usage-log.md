@@ -30,7 +30,7 @@ Ingest accounting (`LogAccountingPanel`) compares sample-adjusted request counts
 
 Routes in [`backend/routers/admin/admin_queries.py`](../../../backend/routers/admin/admin_queries.py) (usage log, usage-logging settings and High-Scale-only system jobs) and [`backend/routers/admin/log_accounting.py`](../../../backend/routers/admin/log_accounting.py); models in [`backend/models/admin/health_and_sync.py`](../../../backend/models/admin/health_and_sync.py) and [`operations.py`](../../../backend/models/admin/operations.py).
 
-- `GET /api/admin/usage-log` (`UsageLogResponse`): query `service_id`, `start`, `end`, `usage_type`, `process_context`, `operation_type`, `page`, `page_size` (1 to 1000, default 100). Returns `entries[]`, `total`, and `aggregate`.
+- `GET /api/admin/usage-log` (`UsageLogResponse`): query `service_id`, `start`, `end`, `usage_type`, `process_context`, `operation_type`, `page`, `page_size`. High-Scale defaults to 100 entries per page (maximum 1,000); Cloud defaults to 50 (maximum 10,000). Returns `entries[]`, `total`, and `aggregate`.
 - `GET /api/admin/usage-log/export`: CSV stream (`max_rows` default 100,000, up to 1,000,000 on High-Scale; all filtered rows on Cloud).
 - `DELETE /api/admin/usage-log`: synchronous delete on High-Scale (`usage_log`, keeping `usage_log_hourly_summary`) vs `delete_history` job for `fos_usage` on Cloud.
 - `GET`/`PATCH /api/admin/usage-logging`: global pricing and logging config (High-Scale includes `billing_zone` backend validation; Cloud adds 9 Compute/KV/CDN-request/Secret rate keys and debug visibility flags).

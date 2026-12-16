@@ -75,10 +75,10 @@ paths in `docker-compose.yml`), so `/mnt/app-data` must exist at that path.
 ## 4. Caddy / SSL
 
 Fastly terminates TLS at the edge and reverse-proxies to the origin on `:80`,
-so Caddy on the VM speaks plain HTTP (see `Caddyfile`'s `auto_https off`).
+so Caddy on the VM speaks plain HTTP on `:80` (see `Caddyfile`'s `auto_https disable_redirects`).
 
 If you also want a direct LE certificate (e.g. for a staging host that bypasses
-Fastly), drop the `auto_https off` line and replace `:80 {` with `your.host {`.
+Fastly), drop the `auto_https disable_redirects` line and replace `:80 {` with `your.host {`.
 LE's HTTP-01 challenge needs port 80 reachable from the public internet — open
 the security group to `0.0.0.0/0` for `tcp/80` during the cert handshake. For
 DNS-01 (Cloudflare), add the Caddy `cloudflare` DNS module to the custom Caddy

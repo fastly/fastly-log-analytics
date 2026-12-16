@@ -31,11 +31,21 @@ Write down each service's settings (log-field choices, sampling, schedules, rete
 
 ### 3. Tear down each service on the old install
 
-Use the Teardown action in the admin UI or the CLI (`uv run python -m backend.provision.cli teardown --service-id <ID> --remove-data --yes`; when `--yes` is passed, `--remove-data` is required to also remove local data and metadata rows). Teardown removes the Fastly logging endpoint and generated VCL from your service, the analytics-owned CDN service, the FOS access keys, the FOS bucket and its data (unless you pass `--no-remove-bucket`), and local state.
+Use the Teardown action in the admin UI or the CLI (`uv run python -m backend.provision.cli teardown --service-id <ID> --remove-data --yes`). Teardown removes the Fastly logging endpoint and generated VCL from your service, the analytics-owned CDN service, the FOS access keys, and the FOS bucket and its data (unless you pass `--no-remove-bucket`).
+
+On `3.0.0-rc1`, pass `--remove-data` with `--yes` to remove local databases and caches. The metadata cleanup clears the service's deduplication cache but **does not purge PostgreSQL metadata rows**. You still need a fresh database in step 4.
 
 ### 4. Remove the old stack
 
-Stop the old install and delete its data, so the new release starts with empty PostgreSQL and ClickHouse. With Compose, `docker compose -f docker-compose.yml -f docker-compose.prod.yml down -v` removes the containers and the named volumes (`backend-data`, `postgres-data`, `clickhouse-data`). With Helm, uninstall the release and delete its PersistentVolumeClaims and any external PostgreSQL database and ClickHouse tables it used.
+v3.0.0 requires a fresh schema. Verify your backups before removing any data.
+
+**Local Compose:** Run `docker compose down -v` to remove the containers and named volumes (`backend-data`, `postgres-data`, `clickhouse-data`).
+
+**Production Compose:** Run `docker compose -f docker-compose.yml -f docker-compose.prod.yml down -v` to stop the stack. **`-v` leaves the host bind mounts intact.** PostgreSQL ignores a new `POSTGRES_PASSWORD` if its data directory already contains a database.
+
+On the host, remove the old `/mnt/app-data/data`, `/mnt/app-data/postgres`, and `/mnt/app-data/clickhouse` directories. Keep a separate copy of `/mnt/app-data/configs` for reference, then start with an empty `configs` directory. Before restarting, recreate `/mnt/app-data/data` and `/mnt/app-data/configs` with owner `1000:1000`. Re-enter your settings in the Provision Wizard rather than restoring old configs.
+
+**Helm:** Uninstall the release and delete its PersistentVolumeClaims and any external PostgreSQL database and ClickHouse tables it used.
 
 ### 5. Cloud installs from a pre-release
 
@@ -50,30 +60,51 @@ Run Teardown in `/admin` so the logging endpoint and VCL come off your monitored
 
 ## Docker Compose & Manual Deployment
 
-Install this release from a fresh checkout of its tag (or its images) and start it as described in the README (`docker compose up --build` for local evaluation, `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build` for single-host production, or `./run.sh` + `uv run python -m backend.high_scale.worker` for manual installs).
+Start from a fresh checkout of this release's tag. Choose one setup below and check for `"status": "ok"` in the health response.
 
-### Configuration
+### Local Docker Compose
+
+Run `docker compose up --build`. In another terminal, check health through Caddy:
 
 ```bash
-METADATA_DSN=postgresql://USER:PASS@HOST:5432/fla
-CLICKHOUSE_HOST=HOST
-CLICKHOUSE_PORT=8123
-CLICKHOUSE_USER=fla
-CLICKHOUSE_PASSWORD=fla_local_dev
-CLICKHOUSE_DATABASE=fla
-CLICKHOUSE_SECURE=false
-HIGH_SCALE_CURSOR_SECRET=replace-with-a-long-random-secret
+curl -fsS 'http://localhost/api/health?deep=1'
 ```
+
+### Production Docker Compose
+
+Set `POSTGRES_PASSWORD`, `CLICKHOUSE_PASSWORD`, and `HIGH_SCALE_CURSOR_SECRET` in the host environment or `.env` (use a unique `CLICKHOUSE_PASSWORD` — with `FLA_PRODUCTION=1`, the backend refuses the local-dev default `fla_local_dev` at startup). The production overlay builds `METADATA_DSN` from `POSTGRES_PASSWORD`; setting `METADATA_DSN` alone won't work. On the VM, run:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+curl -fsS 'http://127.0.0.1:8000/api/health?deep=1&stale_minutes=180'
+```
+
+### Manual installation
+
+Start PostgreSQL 16 and ClickHouse and install the [backend and frontend dependencies](../README.md#manual-installation). Export the same connection settings and cursor secret in both the app and worker terminals:
+
+```bash
+export METADATA_DSN=postgresql://USER:PASS@HOST:5432/fla
+export CLICKHOUSE_HOST=HOST
+export CLICKHOUSE_PORT=8123
+export CLICKHOUSE_USER=fla
+export CLICKHOUSE_PASSWORD='<strong-clickhouse-password>'
+export CLICKHOUSE_DATABASE=fla
+export CLICKHOUSE_SECURE=false
+export HIGH_SCALE_CURSOR_SECRET=replace-with-a-long-random-secret
+```
+
+Run `./run.sh` in one terminal and `uv run python -m backend.high_scale.worker` in the other. Check the backend directly on its default port, 8000:
+
+```bash
+curl -fsS 'http://127.0.0.1:8000/api/health?deep=1'
+```
+
+### Provision services
 
 On startup the PostgreSQL metadata and control-plane schemas apply automatically via `pg_schema.py` and `postgres_control` upon connecting to `METADATA_DSN`, and ClickHouse tables/views bootstrap automatically. `scripts/setup_pg_schema.py` also remains available for provisioning a database ahead of a deploy.
 
 Provision each service again from the Provision Wizard (`mode → token → service → [features → ] storage → [ngwaf → fields → ] execute`, plus **View & Export Terraform**) or `uv run python -m backend.provision.cli provision`.
-
-Confirm the app is healthy:
-
-```bash
-curl -s 'http://localhost/api/health?deep=1'   # expect "status": "ok"
-```
 
 ---
 
