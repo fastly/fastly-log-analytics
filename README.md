@@ -272,7 +272,7 @@ Common flags: `--region us-east-1`, `--sample-rate 100`, `--period "1 minute"`, 
 ### Opaque buckets, Terraform mode, and credential rotation
 
 - **Provisioner-owned opaque buckets:** Both editions automatically generate independent 96-bit CSPRNG bucket names (`fla-<24hex>`, retrying up to 5 times on `409` or `403` collisions) and opaque `.global.ssl.fastly.net` / `.edgecompute.app` domains rather than accepting arbitrary existing buckets.
-- **Terraform-managed VCL services:** Selecting **"My Fastly Service is Managed by Terraform"** in the wizard provisions the opaque FOS bucket, scoped access keys, CDN proxy (High-Scale), and RUM assets without modifying your VCL service via API, and lets you preview or download the `service_only` `.tf.json` + `.vcl` bundle via **View & Export Terraform** (or **View Terraform** per service in `/admin`).
+- **Terraform-managed VCL services:** Selecting **"My Fastly Service is Managed by Terraform"** in the wizard provisions the opaque FOS bucket, scoped access keys, CDN fronting (a per-service Fastly Delivery proxy on High-Scale; FOS backend/dictionary wiring on the shared `fla-front` VCL service on Cloud), and RUM assets without modifying your VCL service via API, and lets you preview or download the `service_only` `.tf.json` + `.vcl` bundle via **View & Export Terraform** (or **View Terraform** per service in `/admin`).
 - **Token-only credential rotation & DR:** High-Scale supports one-click Fastly API token-only FOS key rotation (**Rotate Key** in `/admin`, `PATCH /api/services/{service_id}/credentials`). Cold-start disaster recovery (**Restore from FOS** / `scripts/restore_from_fos.py` on High-Scale; **Recover from FOS** / `provision.py recover --mode fos` on Cloud) likewise mints fresh bucket-scoped keys using only your Fastly API token.
 - **Configuration persistence:** High-Scale stores service settings in PostgreSQL's `service_configs` table; the Cloud edition stores service configuration and state in Fastly Config Store and KV Store (with secrets in Secret Store).
 
@@ -286,9 +286,12 @@ In the High-Scale edition, per-service configuration (credentials, log field sel
 
 The **Fields** button on each service card opens the log field configurator — pick which JSON fields to log and the app generates the matching VCL log format (and any required Edge Data Capture snippets). See [docs/features.md](docs/features.md#log-field-configuration) for the field-group reference.
 
-### CDN fronting (High-Scale)
+### CDN fronting
 
-In the High-Scale edition, the provisioning wizard and CLI automatically create and configure a Fastly Delivery service to front your FOS bucket (handling AWS4 origin signing, origin shielding, edge caching for zero Class B egress on repeat reads, and shared-secret authentication). This CDN proxy is also provisioned automatically when **"My Fastly Service is Managed by Terraform"** is selected; only mutations to your target VCL logging service are deferred to the exported `service_only` Terraform bundle.
+Both editions front your FOS bucket with a Fastly Delivery (VCL) service handling AWS4 SigV4 origin signing, origin shielding, edge caching (zero Class B egress on repeat reads), and authenticated access:
+
+- **High-Scale:** The provisioning wizard and CLI automatically create and configure a dedicated per-service Fastly Delivery CDN proxy service using shared-secret authentication (including when **"My Fastly Service is Managed by Terraform"** is selected; only mutations to your target VCL logging service are deferred to the exported `service_only` Terraform bundle).
+- **Cloud:** The install's shared `fla-front` Fastly VCL service (`compute/cloud/vcl/front/main.vcl`) fronts both the app and the FOS bucket directly, signing S3 requests at the shield hop (`fla_fos_sign`) and gating Parquet and summary reads behind signed HMAC CDN cookies (`__Host-fla_cdn`) and front auth.
 
 ---
 
