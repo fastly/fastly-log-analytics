@@ -17,6 +17,8 @@ ALLOWLIST=(
   "backend/core/metadata/state_sync.py"
   "backend/core/metadata/base.py"
   "backend/utils/http.py"
+  # Shared SSRF-safe opener: PublicAddressHTTPSHandler connects only to addresses re-checked as public at connect time.
+  "backend/utils/webhook_url.py"
 )
 
 PATTERN='urllib\.request|urllib\.error|\burlopen\('
