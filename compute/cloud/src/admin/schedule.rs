@@ -87,8 +87,8 @@ pub const MAINT_CATCHUP_S: u64 = 2;
 pub fn maint_catching_up(previous: bool, bundle_pending: Option<bool>) -> bool {
     bundle_pending.unwrap_or(previous)
 }
-/// Request compaction runs on its own job, apart from the maintenance rotation: every
-/// `COMPACT_INTERVAL_S` when it has caught up, `COMPACT_CATCHUP_S` after a run that left work.
+/// Request and RUM compaction share one job, apart from the maintenance rotation. Only an
+/// actionable backlog gets `COMPACT_CATCHUP_S`; blocked runs without progress wait the interval.
 pub const COMPACT_INTERVAL_S: u64 = 30;
 pub const COMPACT_CATCHUP_S: u64 = 2;
 /// How often an idle schedule re-reads KV, so config changes (log period, a new install) and

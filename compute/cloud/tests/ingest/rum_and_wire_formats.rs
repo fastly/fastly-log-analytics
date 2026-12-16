@@ -2294,6 +2294,68 @@ mod request_compaction {
     }
 
     #[test]
+    fn pinned_rejected_api_state_does_not_mask_a_live_compaction_checkpoint() {
+        let fake = Fake::new(NOW);
+        seed(&fake, 2);
+        let key = compaction::STATE_KEY;
+        let before = fake.bucket.borrow().clone();
+        let mut state = serde_json::to_value(compaction::State::default()).unwrap();
+        state["_kv_written_ms"] = serde_json::json!(5000);
+        let pinned = fastly_log_analytics::admin::Record {
+            generation: "100".into(),
+            value: state.clone(),
+        };
+        fake.stale_fresh_kv
+            .borrow_mut()
+            .insert(key.into(), pinned.clone());
+        fake.stale_local_kv.borrow_mut().insert(key.into(), pinned);
+        fake.kv_coord
+            .borrow_mut()
+            .entry(key.into())
+            .or_default()
+            .record_dead("100", 5000);
+        state["_kv_written_ms"] = serde_json::json!(4999);
+        state["lease_until"] = serde_json::json!(NOW as u64 + 70);
+        fake.kv.borrow_mut().insert(key.into(), (42, state.clone()));
+        for _ in 0..3 {
+            assert_eq!(run(&fake, TARGET).stopped.as_deref(), Some("state_lag"));
+            assert!(fake.calls.get() < BUDGET);
+        }
+        fake.stale_local_kv.borrow_mut().remove(key);
+        assert_eq!(run(&fake, TARGET).stopped.as_deref(), Some("lease_held"));
+        assert_eq!(fake.kv.borrow()[key], (42, state));
+        assert_eq!(fake.compact_state_writes.get(), 0);
+        assert_eq!(*fake.bucket.borrow(), before);
+        fake.now.set(NOW as u64 + 71);
+        assert_eq!(finish(&fake, TARGET).sources, 2);
+        assert_eq!(compacts(&fake).len(), 1);
+    }
+
+    #[test]
+    fn same_second_competitor_cannot_claim_another_workers_lease() {
+        let fake = Fake::new(NOW);
+        seed(&fake, 2);
+        let before = fake.bucket.borrow().clone();
+        let key = compaction::STATE_KEY;
+        let old = serde_json::to_value(compaction::State::default()).unwrap();
+        fake.lagging_compact_state
+            .replace(Some(fastly_log_analytics::admin::Record {
+                generation: "1".into(),
+                value: old.clone(),
+            }));
+        fake.lagging_left.set(1);
+        let mut owner = old;
+        owner["lease_until"] = serde_json::json!(NOW as u64 + 70);
+        fake.kv.borrow_mut().insert(key.into(), (2, owner.clone()));
+        assert_eq!(
+            run(&fake, TARGET).stopped.as_deref(),
+            Some("lease_conflict")
+        );
+        assert_eq!(fake.kv.borrow()[key], (2, owner));
+        assert_eq!(*fake.bucket.borrow(), before);
+    }
+
+    #[test]
     fn stale_confirmation_rechecks_the_compaction_lease_before_starting_work() {
         let fake = Fake::new(NOW);
         seed(&fake, 2);
@@ -3832,6 +3894,52 @@ mod request_compaction {
         assert!(row["vcpu_ms"].as_u64().unwrap() < worker, "{row}");
     }
 
+    #[test]
+    fn blocked_compaction_retries_on_the_regular_cadence_without_losing_the_stop() {
+        use fastly_log_analytics::admin::schedule::COMPACT_INTERVAL_S;
+        for stop in ["state_lag", "lease_held", "lease_conflict"] {
+            let fake = Fake::new(NOW);
+            compaction_service(&fake);
+            seed(&fake, 2);
+            match stop {
+                "state_lag" => fake
+                    .fresh_compact_state_glitches
+                    .borrow_mut()
+                    .extend(["admin_state_confirmation_stale"; 2].map(str::to_owned)),
+                "lease_held" => {
+                    fake.kv.borrow_mut().insert(
+                        compaction::STATE_KEY.into(),
+                        (
+                            1,
+                            json!({"lease_until": fake.now.get() + COMPACT_INTERVAL_S}),
+                        ),
+                    );
+                }
+                "lease_conflict" => fake.compact_conflict_after.set(Some(0)),
+                _ => unreachable!(),
+            }
+            run_tick(&fake);
+            let rows = rows(&fake, LogKind::CronRuns);
+            let row = rows
+                .iter()
+                .find(|row| row["cron_kind"] == "request_compact")
+                .unwrap();
+            let details: Value =
+                serde_json::from_str(row["details_json"].as_str().unwrap()).unwrap();
+            assert_eq!(details["stopped"], stop, "{row}");
+            assert_eq!(row["more_pending"], true, "{row}");
+            let job = fake.kv.borrow()["cron:state"].1["jobs"]["compact"].clone();
+            assert_eq!(job["more_pending"], false, "{stop}: {job}");
+            let runs = fake.stage_runs.borrow().len();
+            fake.now.set(fake.now.get() + COMPACT_INTERVAL_S - 1);
+            run_tick(&fake);
+            assert_eq!(fake.stage_runs.borrow().len(), runs, "{stop}");
+            fake.now.set(fake.now.get() + 1);
+            run_tick(&fake);
+            assert_eq!(compacts(&fake).len(), 1, "{stop}");
+        }
+    }
+
     /// The tick dispatches the compaction job beside the maintenance stage. A run that leaves a
     /// backlog brings the job's next run forward to `COMPACT_CATCHUP_S` without touching the
     /// maintenance cadence; a caught-up job waits `COMPACT_INTERVAL_S`.
@@ -5055,6 +5163,27 @@ mod rum_compaction {
             .find(|row| row["cron_kind"] == "rum_compact")
             .unwrap_or_else(|| panic!("{rows:?}"));
         assert_eq!(row["parquet_files_written"], 2, "{row}");
+    }
+
+    #[test]
+    fn blocked_compaction_does_not_mask_or_borrow_another_tables_backlog() {
+        for (windows, pending) in [(120, true), (4, false)] {
+            let fake = Fake::new(NOW);
+            compaction_service(&fake, true);
+            request_compaction::seed(&fake, 2);
+            fake.fresh_compact_state_glitches
+                .borrow_mut()
+                .extend(["admin_state_confirmation_stale"; 2].map(str::to_owned));
+            seed(&fake, ERRORS, windows);
+            fake.kv.borrow_mut().insert(
+                compaction::RUM_STATE_KEYS[1].into(),
+                (1, json!({"lease_until": fake.now.get() + 35})),
+            );
+            let reply = request_compaction::stage_turn(&fake, 0, true);
+            assert!(request_compaction::compacts(&fake).is_empty(), "{reply}");
+            assert!(!compacts(&fake, ERRORS).is_empty(), "{reply}");
+            assert_eq!(reply["compact_pending"], pending, "{reply}");
+        }
     }
 
     /// One table's backlog never takes every pass of an execution from the other due table.

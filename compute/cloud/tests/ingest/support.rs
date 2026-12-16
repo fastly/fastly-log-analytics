@@ -695,6 +695,21 @@ impl Runtime for Fake {
             if let Some(error) = self.fresh_compact_state_glitches.borrow_mut().pop_front() {
                 return Err(error);
             }
+            if let Some(api) = self.stale_fresh_kv.borrow().get(key).cloned() {
+                let local = self.stale_local_kv.borrow().get(key).cloned().or_else(|| {
+                    self.kv.borrow().get(key).map(|(g, v)| Record {
+                        generation: g.to_string(),
+                        value: v.clone(),
+                    })
+                });
+                return Ok(Some(
+                    fastly_log_analytics::admin::transport::confirm_compaction_record(
+                        api,
+                        local,
+                        self.kv_coord.borrow().get(key),
+                    )?,
+                ));
+            }
             let lagging = self.lagging_compact_state.borrow().clone();
             if let Some(record) = lagging {
                 let left = self.lagging_left.get().saturating_sub(1);

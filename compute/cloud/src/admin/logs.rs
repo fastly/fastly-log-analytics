@@ -851,7 +851,7 @@ pub(super) struct CompactOutcome {
     /// The request then the RUM compaction row, for those that ran.
     pub(super) rows: Vec<StageRow>,
     pub(super) worker_executions_metrics: Vec<telemetry::execution::WorkerExecutionMetrics>,
-    /// Request or RUM compaction ran and has more to do.
+    /// At least one request or RUM dataset can use a catch-up pass.
     pub(super) compact_pending: bool,
 }
 
@@ -917,7 +917,10 @@ pub(super) fn maintenance_stage(
             _ => unreachable!("MAINT_STAGES has eight entries; request_compact has its own job"),
         };
         if index == 4 {
-            outcome.bundle_pending = Some(row.as_ref().is_some_and(compact_backlog));
+            outcome.bundle_pending = Some(
+                row.as_ref()
+                    .is_some_and(|row| row.more_pending && row.outcome != "error"),
+            );
         }
         if let Some(row) = row {
             outcome.rows.push(row);
@@ -1000,7 +1003,7 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         })
         .flatten();
     for row in row.iter().chain(&rum_row) {
-        outcome.compact_pending |= compact_backlog(row);
+        outcome.compact_pending |= row.backlog && row.outcome != "error";
         if row.outcome != "idle" {
             write_log(
                 runtime,
@@ -1021,12 +1024,6 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         runtime.admin_event(json!({"event": "log.outbox_error", "error": error}));
     }
     outcome
-}
-
-/// A failed run retries on the regular cadence rather than the catch-up one. Used for
-/// compaction and for `summary_bundle`.
-fn compact_backlog(row: &StageRow) -> bool {
-    row.more_pending && row.outcome != "error"
 }
 
 fn enough(runtime: &impl Runtime, needed: u32) -> bool {
@@ -1400,6 +1397,8 @@ impl PassChain {
         let maintenance = self.row.kind;
         let mut pass = 0u32;
         let mut handed_off = false;
+        let mut progressed = false;
+        let mut catch_up = false;
         loop {
             let left = crate::ingest::storage::WALL_STOP
                 .saturating_sub(runtime.admin_elapsed(store.started))
@@ -1493,6 +1492,10 @@ impl PassChain {
             let blocked = report
                 .stop_classification()
                 .is_some_and(compaction::StopClassification::blocks_pass_chain);
+            // Keep blocked work visible as pending, but don't poll a lease or stale state
+            // every two seconds. Only progress on this dataset counts, even within one RUM row.
+            progressed |= report.compacts > 0 || report.deleted > 0;
+            catch_up = report.more_pending && (!blocked || progressed);
             self.stopped = report.stopped.or(self.stopped.take());
             self.lease_generation = report.lease_generation.or(self.lease_generation.take());
             let done = !report.more_pending || !report.errors.is_empty();
@@ -1502,6 +1505,7 @@ impl PassChain {
             }
             handed_off = !is_last;
         }
+        self.row.backlog |= catch_up;
     }
 
     fn finish(mut self, runtime: &impl Runtime) -> Option<StageRow> {

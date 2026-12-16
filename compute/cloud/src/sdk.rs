@@ -1115,10 +1115,18 @@ impl Runtime for FastlyRuntime {
         self.budget.charge()?;
         self.kv_ops.set(self.kv_ops.get().saturating_add(1));
         let store = self.required("kv_store_id")?;
-        let path = format!(
-            "/resources/stores/kv/{store}/keys/{}",
+        let coordinated = Self::is_coordinated_kv_key(key);
+        let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
+        let compact = crate::admin::transport::is_compaction_state(key);
+        // The API can keep serving the rejected generation despite no-cache.
+        // Use the equivalent escaped path on recovery without adding another call.
+        let alternate = compact && coord.as_ref().is_some_and(|c| c.dead_generation.is_some());
+        let encoded = if alternate {
+            crate::admin::transport::encode(key)
+        } else {
             crate::admin::transport::encode_kv_key(key)
-        );
+        };
+        let path = format!("/resources/stores/kv/{store}/keys/{encoded}");
         let started = Instant::now();
         let mut response = bounded_send_with_timeout(
             Request::get(format!("https://api.fastly.com{path}"))
@@ -1132,6 +1140,7 @@ impl Runtime for FastlyRuntime {
         let expected_ts = self.admin_writes.borrow().get(key).copied();
         self.admin_event(json!({
             "event": "admin.state.confirm",
+            "alternate_path": alternate,
             "level": if status == 200 { "info" } else { "error" },
             "status": status,
             "duration_ms": started.elapsed().as_millis(),
@@ -1148,8 +1157,6 @@ impl Runtime for FastlyRuntime {
             "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
             "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
         }));
-        let coordinated = Self::is_coordinated_kv_key(key);
-        let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
         let min_expected_ts = expected_ts
             .into_iter()
             .chain(coord.as_ref().map(|c| c.last_write_ms).filter(|&ts| ts > 0))
@@ -1170,6 +1177,9 @@ impl Runtime for FastlyRuntime {
                 .then_some(record)
         };
         if status == 404 {
+            if alternate {
+                return Err("admin_state_confirmation_stale".into());
+            }
             if let Some(record) = fallback_local_kv() {
                 if coordinated
                     && coord
@@ -1208,6 +1218,13 @@ impl Runtime for FastlyRuntime {
             // whichever carries the newer `_kv_written_ms` (or escapes a known dead generation).
             // Reject confirmation if every available candidate is already known to be dead.
             let local_record = read_local_kv();
+            if compact {
+                return Ok(Some(crate::admin::transport::confirm_compaction_record(
+                    api_record,
+                    local_record,
+                    coord.as_ref(),
+                )?));
+            }
             let record = crate::admin::transport::confirm_coordinated_record(
                 api_record,
                 local_record,

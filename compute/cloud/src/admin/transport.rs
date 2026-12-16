@@ -226,6 +226,26 @@ pub fn confirm_coordinated_record(
     Ok(record)
 }
 
+pub fn is_compaction_state(key: &str) -> bool {
+    key == crate::ingest::compaction::STATE_KEY
+        || crate::ingest::compaction::RUM_STATE_KEYS.contains(&key)
+}
+
+pub fn confirm_compaction_record(
+    api: Record,
+    local: Option<Record>,
+    coord: Option<&KvCoordState>,
+) -> Result<Record, &'static str> {
+    // Clock skew cannot make a rejected generation usable. The alternative still
+    // has to win the lease CAS with its own unmodified checkpoint.
+    if coord.is_some_and(|c| c.is_dead(&api.generation)) {
+        return local
+            .filter(|r| !coord.is_some_and(|c| c.is_dead(&r.generation)))
+            .ok_or("admin_state_confirmation_stale");
+    }
+    confirm_coordinated_record(api, local, coord)
+}
+
 /// Whether `admin_get`'s `admin_get_fresh` fallback should replace the local KV record (whose
 /// body may already have been refreshed from Core Cache `last_written_value` while keeping the
 /// stale local `generation`). Always escapes a known-dead `cur_generation` for a live fresh
@@ -270,7 +290,7 @@ pub fn allow_stale_pop_overwrite(
     tried_gen: &str,
     now_ms: u64,
 ) -> bool {
-    if dead_generation != Some(tried_gen) || dead_since_ms == 0 {
+    if is_compaction_state(key) || dead_generation != Some(tried_gen) || dead_since_ms == 0 {
         return false;
     }
     if let Some(last) = last_written {
@@ -1473,9 +1493,24 @@ mod tests {
             "100",
             5_000,
         ));
-        // Non-watermark coordinated keys require local write + >=2s dead gen.
+        // A prior local write cannot establish ownership of a compaction lease.
+        for key in [crate::ingest::compaction::STATE_KEY]
+            .into_iter()
+            .chain(crate::ingest::compaction::RUM_STATE_KEYS)
+        {
+            assert!(!super::allow_stale_pop_overwrite(
+                key,
+                Some(&state_val),
+                &state_val,
+                Some("100"),
+                1_000,
+                "100",
+                90_000,
+            ));
+        }
+        // Other coordinated keys require local write + >=2s dead gen.
         assert!(!super::allow_stale_pop_overwrite(
-            crate::ingest::compaction::STATE_KEY,
+            "other",
             None,
             &state_val,
             Some("100"),
@@ -1484,7 +1519,7 @@ mod tests {
             5_000,
         ));
         assert!(super::allow_stale_pop_overwrite(
-            crate::ingest::compaction::STATE_KEY,
+            "other",
             Some(&state_val),
             &state_val,
             Some("100"),
@@ -1494,7 +1529,7 @@ mod tests {
         ));
         // Too soon (< 2s) still waits.
         assert!(!super::allow_stale_pop_overwrite(
-            crate::ingest::compaction::STATE_KEY,
+            "other",
             Some(&state_val),
             &state_val,
             Some("100"),

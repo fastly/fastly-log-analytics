@@ -376,6 +376,8 @@ pub struct State {
     pub job: Option<Job>,
     #[serde(default)]
     pub lease_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
     /// RUM: where the scan in progress resumes its listing.
     #[serde(default)]
     pub list_after: Option<String>,
@@ -713,6 +715,9 @@ fn compact_pass_inner<R: Runtime>(
     run.state.handoff = None;
     let lease_secs = if turn.is_some() { 35 } else { 70 };
     if !handed {
+        // Two contenders can compute the same expiry. Only our own landed CAS
+        // may be recovered by value after an ambiguous write.
+        run.state.lease_id = Some(hex::encode(&runtime.random()?[..16]));
         run.state.lease_until = now.saturating_add(lease_secs);
         match run.save() {
             Err(error)
@@ -878,6 +883,7 @@ fn compact_pass_inner<R: Runtime>(
                 // CAS attempts is contention: save the finished job and let the next pass commit it.
                 Err(error) if error == "compact_watermark_conflict" => {
                     run.state.lease_until = 0;
+                    run.state.lease_id = None;
                     run.state.handoff = None;
                     if run.changed && run.remaining() > run.tail {
                         let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
@@ -958,6 +964,7 @@ fn compact_pass_inner<R: Runtime>(
         run.changed = true;
     }
     run.state.lease_until = 0;
+    run.state.lease_id = None;
     if !rum
         && !run.bump
         && run.state.job.is_none()
