@@ -128,6 +128,23 @@ def test_unrelated_commit_does_not_change_built_runtime_identity(
         verify_source(repository, built_sha)
 
 
+@pytest.mark.parametrize(
+    "embedded",
+    ["frontend/app.tsx", "compute/common/lib.rs", "catalog_data/catalogs.json", "backend/static/rum.js"],
+)
+def test_commit_to_any_embedded_input_after_build_changes_runtime_identity(repository: Path, embedded: str) -> None:
+    built_sha = frozen_source(repository)
+    path = repository / embedded
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("uncommitted")
+    with pytest.raises(RuntimeError, match="uncommitted"):
+        verify_source(repository, built_sha)
+    git(repository, "add", embedded)
+    git(repository, "commit", "-qm", "Change an embedded input")
+    with pytest.raises(RuntimeError, match="source changed"):
+        verify_source(repository, built_sha)
+
+
 def test_release_web_cache_reuses_and_invalidates_by_lockfile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
@@ -454,6 +471,9 @@ def test_existing_release_reuses_original_artifact_after_unrelated_commit(
         ("dirty-source", "uncommitted"),
         ("untracked-source", "uncommitted"),
         ("changed-source", "source changed"),
+        ("dirty-frontend", "uncommitted"),
+        ("changed-frontend", "source changed"),
+        ("changed-common", "source changed"),
     ],
 )
 def test_deploy_rejects_invalid_existing_artifact_without_building_or_deploying(
@@ -490,6 +510,14 @@ def test_deploy_rejects_invalid_existing_artifact_without_building_or_deploying(
         provenance.write_text(json.dumps(data))
     elif invalid == "untracked-source":
         (repository / "compute/cloud/new.rs").write_text("fn other() {}")
+    elif invalid == "dirty-frontend":
+        (repository / "frontend/package-lock.json").write_text('{"dirty": true}')
+    elif invalid in {"changed-frontend", "changed-common"}:
+        changed = repository / ("frontend/app.tsx" if invalid == "changed-frontend" else "compute/common/lib.rs")
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        changed.write_text("changed after the build")
+        git(repository, "add", str(changed))
+        git(repository, "commit", "-qm", "Change an embedded input")
     else:
         (repository / "compute/cloud/source.rs").write_text("changed source")
         if invalid == "changed-source":

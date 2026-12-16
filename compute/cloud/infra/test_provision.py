@@ -1008,6 +1008,8 @@ class SyntheticFrontAPI:
             return [{"name": "fla_clock", "host": "team-a.global.ssl.fastly.net"}]
         if path.endswith("/backend") and method == "GET":
             return [{"name": name} for name in ("fla", "fla_tick", "fla_clock")]
+        if method == "GET" and path.endswith(("/dictionary", "/condition")):
+            return []
         if method == "POST" and path.endswith(("/healthcheck", "/backend")):
             return {}
         raise AssertionError("Unexpected synthetic front request")
@@ -1094,6 +1096,127 @@ def test_front_update_refuses_mismatched_inventory_before_writes(
     assert json.loads(inventory_path.read_text()) == original
 
 
+class LegacyFrontAPI(SyntheticFrontAPI):
+    """A front draft created before the flp -> fla rename; Fastly 404s and refuses dangling references."""
+
+    def __init__(self):
+        super().__init__()
+        host = "team-a.global.ssl.fastly.net"
+        compute = "team-a.edgecompute.app"
+        self.draft = {
+            "dictionary": [
+                {"id": "d-auth", "name": "flp_front_auth"},
+                {"id": "d-buckets", "name": "flp_fos_buckets"},
+                {"id": "d-creds", "name": "flp_fos_credentials"},
+            ],
+            "condition": [
+                {"name": "flp_app", "statement": "legacy-app", "priority": "20"},
+                {"name": "flp_tick", "statement": "legacy-tick", "priority": "10"},
+                {"name": "flp_clock_never", "statement": "false", "priority": "1"},
+                {"name": "flp_fos_us_east_1", "statement": 'req.http.x-flp-fos-region == "us-east-1"', "priority": "5"},
+            ],
+            "healthcheck": [
+                {**provision.clock_healthcheck("flp_clock", host, "/_tick"), "check_interval": "15000"},
+                {**provision.clock_healthcheck("flp_flush", host, "/_flush"), "check_interval": "15000"},
+            ],
+            "backend": [
+                {**provision.backend("flp", compute, shield=True), "request_condition": "flp_app"},
+                {**provision.backend("flp_tick", compute, shield=True), "request_condition": "flp_tick"},
+                {
+                    **provision.backend("flp_clock", host),
+                    "request_condition": "flp_clock_never",
+                    "healthcheck": "flp_clock",
+                },
+                {
+                    **provision.backend("flp_flush_clock", host),
+                    "request_condition": "flp_clock_never",
+                    "healthcheck": "flp_flush",
+                },
+                {
+                    **provision.backend("fos_us_east_1", provision.region_endpoint("us-east-1")),
+                    "request_condition": "flp_fos_us_east_1",
+                },
+            ],
+        }
+
+    def request(self, method, path, payload=None, *, form=False):
+        m = re.fullmatch(r"/service/front-id/version/3/(dictionary|condition|healthcheck|backend)(?:/([^/]+))?", path)
+        if m is None:
+            return super().request(method, path, payload, form=form)
+        self.calls.append((method, path, payload, form))
+        kind, name = m.groups()
+        items = self.draft[kind]
+        if name is None:
+            if method == "GET":
+                return [dict(item) for item in items]
+            assert method == "POST" and payload["name"] not in {item["name"] for item in items}
+            items.append(dict(payload))
+            return {}
+        item = next((entry for entry in items if entry["name"] == name), None)
+        assert item is not None, f"Fastly 404: {method} {path}"
+        if method == "PUT":
+            item.update(payload)
+            return dict(item)
+        assert method == "DELETE"
+        referenced = {
+            entry.get(field) for entry in self.draft["backend"] for field in ("request_condition", "healthcheck")
+        }
+        assert kind == "backend" or name not in referenced, f"{name} is still referenced"
+        items.remove(item)
+        return {}
+
+
+def test_front_update_migrates_a_pre_rename_front_draft(inventory_path) -> None:
+    _front_inventory(inventory_path)
+    api = LegacyFrontAPI()
+    provision.prepare_front(api, inventory_path, rate_limiting=False)
+    draft = {kind: {item["name"]: item for item in items} for kind, items in api.draft.items()}
+    assert {name: item["id"] for name, item in draft["dictionary"].items()} == {
+        "fla_front_auth": "d-auth",
+        "fla_fos_buckets": "d-buckets",
+        "fla_fos_credentials": "d-creds",
+    }
+    assert {name: (item["statement"], item["priority"]) for name, item in draft["condition"].items()} == {
+        "fla_app": (provision.APP_CONDITION, "20"),
+        "fla_tick": (provision.TICK_CONDITION, "10"),
+        "fla_clock_never": ("false", "1"),
+        "fla_fos_us_east_1": ('req.http.x-fla-fos-region == "us-east-1"', "5"),
+    }
+    assert {name: (item["path"], item["check_interval"]) for name, item in draft["healthcheck"].items()} == {
+        "fla_clock": ("/_tick", "15000"),
+        "fla_flush": ("/_flush", "15000"),
+    }
+    assert {
+        name: (item.get("request_condition"), item.get("healthcheck")) for name, item in draft["backend"].items()
+    } == {
+        "fla": ("fla_app", None),
+        "fla_tick": ("fla_tick", None),
+        "fla_clock": ("fla_clock_never", "fla_clock"),
+        "fla_flush_clock": ("fla_clock_never", "fla_flush"),
+        "fos_us_east_1": ("fla_fos_us_east_1", None),
+    }
+
+
+def test_flush_clock_accepts_a_pre_rename_clock_and_rejects_a_front_without_one() -> None:
+    class Draft:
+        def __init__(self, checks):
+            self.checks = checks
+            self.posted = {}
+
+        def request(self, method, path, payload=None, *, form=False):
+            if method == "GET":
+                return self.checks if path.endswith("/healthcheck") else []
+            self.posted[payload["name"]] = payload
+            return {}
+
+    legacy = Draft([{"name": "flp_clock", "host": "team-a.global.ssl.fastly.net"}])
+    provision.ensure_flush_clock(legacy, "/service/front-id/version/3")
+    assert legacy.posted["fla_flush"]["host"] == "team-a.global.ssl.fastly.net"
+    assert legacy.posted["fla_flush_clock"]["address"] == "team-a.global.ssl.fastly.net"
+    with pytest.raises(ValueError, match="no fla_clock health check"):
+        provision.ensure_flush_clock(Draft([]), "/service/front-id/version/3")
+
+
 @pytest.fixture
 def package(monkeypatch):
     directory = Path(__file__).parent / f".package-{uuid.uuid4()}"
@@ -1117,8 +1240,9 @@ def package(monkeypatch):
     def git(root, *args):
         if args[0] == "status":
             return ""
-        if args[0] == "rev-parse":
-            return "same-app-tree"
+        if args[0] == "ls-tree":
+            assert args[2:] == ("--", *provision._wasm_deploy.CLOUD_RELEASE_INPUTS)
+            return "040000 tree same-app-tree\tcompute"
         if args[0] == "show":
             return (provision.VCL / "main.vcl").read_text() + "\n# frozen-test-source\n"
         raise AssertionError("Unexpected Git boundary request")
@@ -1143,14 +1267,29 @@ def test_deploy_provenance_rejects_modified_artifact_before_api_calls(package) -
         provision.verify_provenance(Path.cwd(), package)
 
 
-def test_deploy_provenance_rejects_changed_runtime_source(package, monkeypatch) -> None:
+@pytest.mark.parametrize("changed_input", ["compute", "frontend"])
+def test_deploy_provenance_rejects_changed_runtime_source(package, monkeypatch, changed_input) -> None:
     def changed(root, *args):
         if args[0] == "status":
             return ""
-        return "new-tree" if args[-1] == "HEAD:app" else "built-tree"
+        assert args[0] == "ls-tree"
+        trees = {"compute": "compute-tree", "frontend": "frontend-tree"}
+        if args[1] == "HEAD":
+            trees[changed_input] = "new-tree"
+        return "\n".join(f"040000 tree {tree}\t{path}" for path, tree in trees.items())
 
     monkeypatch.setattr(provision, "_git", changed)
     with pytest.raises(ValueError, match="source changed"):
+        provision.verify_provenance(Path.cwd(), package)
+
+
+def test_deploy_provenance_rejects_uncommitted_frontend_input(package, monkeypatch) -> None:
+    def dirty(root, *args):
+        assert args[:4] == ("status", "--porcelain", "--untracked-files=all", "--")
+        return " M frontend/app/page.tsx" if "frontend" in args[4:] else ""
+
+    monkeypatch.setattr(provision, "_git", dirty)
+    with pytest.raises(ValueError, match="uncommitted inputs; commit compute/, frontend/"):
         provision.verify_provenance(Path.cwd(), package)
 
 
@@ -1193,6 +1332,9 @@ class SyntheticDeployAPI(SyntheticFrontAPI):
         if path.endswith("/backend"):
             self.calls.append((method, path, payload, form))
             return [] if method == "GET" else {}
+        if method == "GET" and path.endswith("/resource"):
+            self.calls.append((method, path, payload, form))
+            return []
         if path.endswith("/activate"):
             self.calls.append((method, path, payload, form))
             if self.drop_activations:
@@ -1250,6 +1392,92 @@ def test_deploy_uploads_identical_artifact_before_paired_activation_and_html_pur
     assert result["activated"] is True
     front_vcl = next(fields["content"] for _, path, fields, _ in api.calls if path.endswith("/vcl/main"))
     assert "# frozen-test-source" in front_vcl
+
+
+class LegacyDeployAPI(SyntheticDeployAPI):
+    """An install created before the flp -> fla rename, with only `flp_service_id` in its Config Store."""
+
+    def __init__(self):
+        super().__init__()
+
+        def links(prefix):
+            return [
+                {"id": f"{prefix}-secret", "name": "flp_secrets", "resource_id": "secret-id"},
+                {"id": f"{prefix}-config", "name": "flp_config", "resource_id": "config-id"},
+                {"id": f"{prefix}-kv", "name": "flp_state", "resource_id": "kv-id"},
+            ]
+
+        self.drafts = {
+            "compute-id": {
+                "resource": links("compute"),
+                "backend": [
+                    provision.backend("flp_worker", "team-a-worker.edgecompute.app"),
+                    provision.backend("flp_front", "front.example"),
+                ],
+            },
+            "worker-id": {
+                "resource": links("worker"),
+                "backend": [
+                    provision.backend("flp_compute", "team-a.edgecompute.app"),
+                    provision.backend("flp_front", "front.example"),
+                ],
+            },
+        }
+        self.config = {"flp_service_id": "compute-id", "window_s": "300"}
+
+    def request(self, method, path, payload=None, *, form=False):
+        m = re.fullmatch(r"/service/(compute-id|worker-id)/version/3/(resource|backend)(?:/([^/]+))?", path)
+        if m:
+            self.calls.append((method, path, payload, form))
+            sid, kind, ref = m.groups()
+            items = self.drafts[sid][kind]
+            if ref is None:
+                if method == "GET":
+                    return [dict(item) for item in items]
+                assert method == "POST"
+                items.append(dict(payload))
+                return {}
+            key = "id" if kind == "resource" else "name"
+            item = next((entry for entry in items if entry[key] == ref), None)
+            assert item is not None, f"Fastly 404: {method} {path}"
+            if method == "PUT":
+                item.update(payload)
+                return dict(item)
+            assert method == "DELETE"
+            items.remove(item)
+            return {}
+        if path.startswith("/resources/stores/config/config-id/"):
+            self.calls.append((method, path, payload, form))
+            if method == "GET" and path.endswith("/items"):
+                return [{"item_key": key, "item_value": value} for key, value in self.config.items()]
+            assert method == "PUT" and "/item/" in path
+            self.config[path.rsplit("/", 1)[-1]] = payload["item_value"]
+            return {}
+        return super().request(method, path, payload, form=form)
+
+
+def test_deploy_migrates_a_pre_rename_install_before_activation(package, inventory_path) -> None:
+    _deploy_inventory(inventory_path)
+    inventory = json.loads(inventory_path.read_text())
+    inventory["stores"]["config"] = {"id": "config-id"}
+    inventory_path.write_text(json.dumps(inventory))
+    api = LegacyDeployAPI()
+    provision.deploy(api, inventory_path, package, "team-a")
+    for sid, prefix, peer in (("compute-id", "compute", "fla_worker"), ("worker-id", "worker", "fla_compute")):
+        assert {item["name"]: item["id"] for item in api.drafts[sid]["resource"]} == {
+            "fla_secrets": f"{prefix}-secret",
+            "fla_config": f"{prefix}-config",
+            "fla_state": f"{prefix}-kv",
+        }
+        names = [item["name"] for item in api.drafts[sid]["backend"]]
+        assert peer in names
+        assert names.count("fla_front") == 1
+        assert not [name for name in names if name.startswith("flp")]
+    assert api.config["fla_service_id"] == "compute-id"
+    assert json.loads(api.config["fla_config_bundle"]) == {"fla_service_id": "compute-id", "window_s": "300"}
+    paths = [path for _, path, *_ in api.calls]
+    first_activation = next(i for i, path in enumerate(paths) if path.endswith("/activate"))
+    assert paths.index("/resources/stores/config/config-id/item/fla_config_bundle") < first_activation
 
 
 EARLY_HINTS = {
@@ -1728,6 +1956,7 @@ class SyntheticRecoverAPI:
         versions: dict[str, list[dict]] | None = None,
         resources: dict[tuple[str, int], list[dict]] | None = None,
         dictionaries: dict[tuple[str, int], list[dict]] | None = None,
+        backends: dict[tuple[str, int], list[dict]] | None = None,
         config_items: list[dict] | None = None,
     ) -> None:
         self.calls: list[tuple[str, str, object, bool]] = []
@@ -1736,6 +1965,7 @@ class SyntheticRecoverAPI:
         self.versions = {k: list(v) for k, v in (versions or {}).items()}
         self.resources = {k: list(v) for k, v in (resources or {}).items()}
         self.dictionaries = {k: list(v) for k, v in (dictionaries or {}).items()}
+        self.backends = {k: [dict(item) for item in v] for k, v in (backends or {}).items()}
         self.config_items = list(config_items or [])
         self._created_seq = 0
 
@@ -1768,7 +1998,12 @@ class SyntheticRecoverAPI:
                 return list(self.dictionaries.get((m.group(1), int(m.group(2))), []))
             m = re.fullmatch(r"/service/([^/]+)/version/(\d+)/backend", path)
             if m:
-                return []
+                return [dict(item) for item in self.backends.get((m.group(1), int(m.group(2))), [])]
+            m = re.fullmatch(r"/service/([^/]+)/version/(\d+)", path)
+            if m:
+                number = int(m.group(2))
+                found = [v for v in self.versions.get(m.group(1), []) if int(v["number"]) == number]
+                return {"number": number, "active": bool(found and found[0].get("active"))}
             if path.endswith("/generated_vcl"):
                 return {"content": ""}
             return []
@@ -1777,10 +2012,24 @@ class SyntheticRecoverAPI:
             if m:
                 sid = m.group(1)
                 ver = int(m.group(2))
-                new_ver = ver + 1
+                # Fastly numbers a clone after the service's newest version, not after its source.
+                new_ver = max((int(v["number"]) for v in self.versions.get(sid, [])), default=ver) + 1
                 self.versions.setdefault(sid, []).append({"number": new_ver, "active": False})
                 self.resources[(sid, new_ver)] = list(self.resources.get((sid, ver), []))
+                self.backends[(sid, new_ver)] = [dict(item) for item in self.backends.get((sid, ver), [])]
                 return {"number": new_ver}
+            m = re.fullmatch(r"/service/([^/]+)/version/(\d+)/activate", path)
+            if m:
+                for version in self.versions.setdefault(m.group(1), []):
+                    version["active"] = int(version["number"]) == int(m.group(2))
+                return {"status": "ok"}
+            m = re.fullmatch(r"/service/([^/]+)/version/(\d+)/backend/([^/]+)", path)
+            if m:
+                for item in self.backends.get((m.group(1), int(m.group(2))), []):
+                    if item["name"] == m.group(3):
+                        item.update(payload)
+                        return dict(item)
+                raise provision.APIError(f"Fastly PUT {path} returned 404")
             return {}
         if method == "POST":
             if path == "/service":
@@ -1788,6 +2037,9 @@ class SyntheticRecoverAPI:
                 return {"id": f"{payload['name']}-new-{self._created_seq}"}
             if path.endswith("/dictionary"):
                 return {"id": f"{payload['name']}-new-dict"}
+            m = re.fullmatch(r"/service/([^/]+)/version/(\d+)/backend", path)
+            if m:
+                self.backends.setdefault((m.group(1), int(m.group(2))), []).append(dict(payload))
             return {}
         return {}
 
@@ -2039,6 +2291,237 @@ def test_recover_relink_repairs_broken_store_links_on_surviving_compute_service(
         and payload == {"name": "fla_state", "resource_id": stores["kv"][0]["id"]}
         for method, path, payload, _ in api.calls
     )
+
+
+FLA_FRONT_DICTIONARIES = [
+    {"id": "dict-auth-old", "name": "fla_front_auth"},
+    {"id": "dict-buckets-old", "name": "fla_fos_buckets"},
+    {"id": "dict-creds-old", "name": "fla_fos_credentials"},
+]
+
+
+def test_bundled_config_keys_match_the_runtime_config_keys() -> None:
+    setup = (Path(provision.__file__).resolve().parents[1] / "src" / "setup.rs").read_text()
+    block = re.search(r"pub const CONFIG_KEYS: &\[&str\] = &\[(.*?)\];", setup, re.DOTALL)
+    assert block is not None
+    assert tuple(re.findall(r'"([^"]+)"', block.group(1))) == provision.BUNDLED_CONFIG_KEYS
+
+
+def test_recover_relink_keeps_a_pre_rename_front_and_rewrites_the_stale_config_bundle(inventory_path: Path) -> None:
+    stale = json.dumps(
+        {
+            "fla_service_id": "deleted-compute",
+            "worker_service_id": "deleted-worker",
+            "worker_host": "deleted-worker.edgecompute.app",
+            "compute_host": "deleted.edgecompute.app",
+            "window_s": "300",
+        }
+    )
+    api = SyntheticRecoverAPI(
+        services=[{"id": "front-surviving", "name": "team-a-front", "type": "vcl"}],
+        stores=_surviving_stores("team-a"),
+        versions={"front-surviving": [{"number": 4, "active": True}]},
+        dictionaries={
+            ("front-surviving", 4): [{**item, "name": "flp" + item["name"][3:]} for item in FLA_FRONT_DICTIONARIES]
+        },
+        config_items=[
+            {"item_key": "window_s", "item_value": "300"},
+            {"item_key": "dev_telemetry", "item_value": "1"},
+            {"item_key": "fla_config_bundle", "item_value": stale},
+        ],
+    )
+    result = provision.recover_relink(api, provision.resource_plan("team-a"), inventory_path, api_token="api-token")
+    services = result["inventory"]["services"]
+    config_puts = [
+        (path.rsplit("/", 1)[-1], payload["item_value"])
+        for method, path, payload, _ in api.calls
+        if method == "PUT" and path.startswith("/resources/stores/config/")
+    ]
+    key, raw = config_puts[-1]
+    assert key == "fla_config_bundle"
+    assert [name for name, _ in config_puts].count(key) == 1
+    bundle = json.loads(raw)
+    assert set(bundle) == set(provision.BUNDLED_CONFIG_KEYS)
+    assert bundle["fla_service_id"] == services["compute"]["id"]
+    assert bundle["worker_service_id"] == services["worker"]["id"]
+    assert bundle["front_service_id"] == "front-surviving"
+    assert bundle["compute_host"] == services["compute"]["domain"]
+    assert bundle["worker_host"] == services["worker"]["domain"]
+    assert bundle["front_auth_dictionary_id"] == "dict-auth-old"
+    assert bundle["window_s"] == "300"
+    assert "deleted" not in raw
+
+
+def test_recover_relink_repoints_a_surviving_front_at_a_recreated_compute_host(inventory_path: Path) -> None:
+    old, new, front_host = "team-a-deleted.edgecompute.app", "team-a-dr.edgecompute.app", "team-a.global.ssl.fastly.net"
+    api = SyntheticRecoverAPI(
+        services=[{"id": "front-surviving", "name": "team-a-front", "type": "vcl"}],
+        stores=_surviving_stores("team-a"),
+        versions={"front-surviving": [{"number": 4, "active": True}]},
+        dictionaries={("front-surviving", 4): FLA_FRONT_DICTIONARIES},
+        backends={
+            ("front-surviving", 4): [
+                {**provision.backend("fla", old, shield=True), "request_condition": "fla_app"},
+                {**provision.backend("fla_tick", old, shield=True), "request_condition": "fla_tick"},
+                {
+                    **provision.backend("fla_clock", front_host),
+                    "request_condition": "fla_clock_never",
+                    "healthcheck": "fla_clock",
+                },
+            ]
+        },
+        config_items=[{"item_key": "public_base_url", "item_value": f"https://{front_host}"}],
+    )
+    result = provision.recover_relink(
+        api, provision.resource_plan("team-a", compute_host=new), inventory_path, api_token="api-token"
+    )
+    assert result["recreated_services"] == ["compute", "worker"]
+    assert result["inventory"]["services"]["front"]["version"] == 5
+    assert result["reconciled_peer_backends"] == {"front": ["fla", "fla_tick"]}
+    assert result["activated_services"] == ["front"]
+    fields = provision.PEER_BACKEND_FIELDS
+    draft = {item["name"]: {field: item[field] for field in fields} for item in api.backends[("front-surviving", 5)]}
+    assert draft == {
+        "fla": dict.fromkeys(fields, new),
+        "fla_tick": dict.fromkeys(fields, new),
+        "fla_clock": dict.fromkeys(fields, front_host),
+    }
+    assert {item["address"] for item in api.backends[("front-surviving", 4)] if item["name"] != "fla_clock"} == {old}
+    puts = [path for method, path, *_ in api.calls if method == "PUT"]
+    assert puts.index("/service/front-surviving/version/5/activate") > puts.index(
+        "/resources/stores/config/team-a-config-surviving/item/fla_config_bundle"
+    )
+
+
+def test_recover_relink_repoints_surviving_pre_rename_services_at_a_recreated_front(inventory_path: Path) -> None:
+    stores = _surviving_stores("team-a")
+    old_front, new_front = "team-a-deleted.global.ssl.fastly.net", "team-a-dr.global.ssl.fastly.net"
+    legacy_links = [
+        {"id": "l1", "name": "flp_secrets", "resource_id": stores["secret"][0]["id"]},
+        {"id": "l2", "name": "flp_config", "resource_id": stores["config"][0]["id"]},
+        {"id": "l3", "name": "flp_state", "resource_id": stores["kv"][0]["id"]},
+    ]
+    api = SyntheticRecoverAPI(
+        services=[
+            {"id": "compute-surviving", "name": "team-a", "type": "wasm"},
+            {"id": "worker-surviving", "name": "team-a-worker", "type": "wasm"},
+        ],
+        stores=stores,
+        versions={
+            "compute-surviving": [{"number": 2, "active": True}],
+            "worker-surviving": [{"number": 3, "active": True}],
+        },
+        resources={("compute-surviving", 2): legacy_links, ("worker-surviving", 3): legacy_links},
+        backends={
+            ("compute-surviving", 2): [
+                provision.backend("flp_worker", "team-a-worker.edgecompute.app"),
+                provision.backend("flp_front", old_front),
+            ],
+            ("worker-surviving", 3): [
+                provision.backend("flp_compute", "team-a.edgecompute.app"),
+                provision.backend("flp_front", old_front),
+            ],
+        },
+        config_items=[
+            {"item_key": "compute_host", "item_value": "team-a.edgecompute.app"},
+            {"item_key": "worker_host", "item_value": "team-a-worker.edgecompute.app"},
+        ],
+    )
+    result = provision.recover_relink(
+        api,
+        provision.resource_plan("team-a", public_host=new_front),
+        inventory_path,
+        api_token="api-token",
+        rate_limiting=False,
+    )
+    assert result["recreated_services"] == ["front"]
+    assert not any(
+        method == "POST" and re.fullmatch(r"/service/(compute|worker)-surviving/version/\d+/resource", path)
+        for method, path, *_ in api.calls
+    )
+    assert result["reconciled_peer_backends"] == {"compute": ["flp_front"], "worker": ["flp_front"]}
+    assert result["activated_services"] == ["compute", "worker"]
+    for draft in (("compute-surviving", 3), ("worker-surviving", 4)):
+        backends = {item["name"]: item for item in api.backends[draft]}
+        for name in ("flp_front", "fla_front"):
+            assert {field: backends[name][field] for field in provision.PEER_BACKEND_FIELDS} == dict.fromkeys(
+                provision.PEER_BACKEND_FIELDS, new_front
+            )
+
+
+def test_recover_relink_edits_clones_of_active_versions_and_never_activates_a_leftover_draft(
+    inventory_path: Path,
+) -> None:
+    stores = _surviving_stores("team-a")
+    old_front, new_front = "team-a-deleted.global.ssl.fastly.net", "team-a-dr.global.ssl.fastly.net"
+    links = [
+        {"id": "l1", "name": "fla_secrets", "resource_id": stores["secret"][0]["id"]},
+        {"id": "l2", "name": "fla_config", "resource_id": stores["config"][0]["id"]},
+        {"id": "l3", "name": "fla_state", "resource_id": stores["kv"][0]["id"]},
+    ]
+    compute_backends = [
+        provision.backend("fla_worker", "team-a-worker.edgecompute.app"),
+        provision.backend("fla_front", old_front),
+    ]
+    worker_backends = [
+        provision.backend("fla_compute", "team-a.edgecompute.app"),
+        provision.backend("fla_front", old_front),
+    ]
+    # Each surviving service has an unlocked draft above its active version, e.g. from an aborted deploy upload.
+    api = SyntheticRecoverAPI(
+        services=[
+            {"id": "compute-surviving", "name": "team-a", "type": "wasm"},
+            {"id": "worker-surviving", "name": "team-a-worker", "type": "wasm"},
+        ],
+        stores=stores,
+        versions={
+            "compute-surviving": [{"number": 2, "active": True}, {"number": 3, "active": False}],
+            "worker-surviving": [{"number": 5, "active": True}, {"number": 6, "active": False}],
+        },
+        resources={
+            ("compute-surviving", 2): links,
+            ("compute-surviving", 3): links,
+            ("worker-surviving", 5): links[:2],
+            ("worker-surviving", 6): links,
+        },
+        backends={
+            ("compute-surviving", 2): compute_backends,
+            ("compute-surviving", 3): compute_backends,
+            ("worker-surviving", 5): worker_backends,
+            ("worker-surviving", 6): worker_backends,
+        },
+        config_items=[
+            {"item_key": "compute_host", "item_value": "team-a.edgecompute.app"},
+            {"item_key": "worker_host", "item_value": "team-a-worker.edgecompute.app"},
+        ],
+    )
+    result = provision.recover_relink(
+        api,
+        provision.resource_plan("team-a", public_host=new_front),
+        inventory_path,
+        api_token="api-token",
+        rate_limiting=False,
+    )
+    services = result["inventory"]["services"]
+    assert (services["compute"]["version"], services["worker"]["version"]) == (4, 7)
+    assert result["activated_services"] == ["compute", "worker"]
+    clones = [path for method, path, *_ in api.calls if method == "PUT" and path.endswith("/clone")]
+    assert clones == ["/service/worker-surviving/version/5/clone", "/service/compute-surviving/version/2/clone"]
+    assert any(
+        method == "POST"
+        and path == "/service/worker-surviving/version/7/resource"
+        and payload == {"name": "fla_state", "resource_id": stores["kv"][0]["id"]}
+        for method, path, payload, _ in api.calls
+    )
+    assert not [
+        (method, path)
+        for method, path, *_ in api.calls
+        if method != "GET" and re.match(r"/service/(compute-surviving/version/3|worker-surviving/version/6)(/|$)", path)
+    ]
+    assert {v["number"] for v in api.versions["compute-surviving"] if v["active"]} == {4}
+    assert {v["number"] for v in api.versions["worker-surviving"] if v["active"]} == {7}
+    for draft in (("compute-surviving", 4), ("worker-surviving", 7)):
+        assert {item["name"]: item["address"] for item in api.backends[draft]}["fla_front"] == new_front
 
 
 def test_recover_relink_errors_when_store_missing_or_front_needs_erl_choice(

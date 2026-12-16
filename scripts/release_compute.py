@@ -31,16 +31,30 @@ def _runtime_dir(_root: Path) -> str:
     return "compute/cloud"
 
 
+# Paths `snapshot_sources` archives into a build; the package embeds every one of them.
+RELEASE_INPUTS = ("compute", "frontend", "catalog_data", "backend/static")
+_OPTIONAL_RELEASE_INPUTS = {"catalog_data", "backend/static"}
+_RELEASE_SOURCES = ", ".join(f"{path}/" for path in RELEASE_INPUTS)
+
+
+def _release_paths(subdir: str | None) -> tuple[str, ...]:
+    return (subdir,) if subdir else RELEASE_INPUTS
+
+
 def check_clean_app_tree(root: Path, subdir: str | None = None) -> str:
-    target = subdir or _runtime_dir(root)
-    if git(root, "status", "--porcelain", "--untracked-files=all", "--", target):
-        raise RuntimeError(f"Runtime has uncommitted inputs; commit {target}/ before a release")
+    paths = _release_paths(subdir)
+    if git(root, "status", "--porcelain", "--untracked-files=all", "--", *paths):
+        listed = ", ".join(f"{path}/" for path in paths)
+        raise RuntimeError(f"Runtime has uncommitted inputs; commit {listed} before a release")
     return git(root, "rev-parse", "HEAD")
 
 
 def app_tree_sha(root: Path, rev: str = "HEAD", subdir: str | None = None) -> str:
-    target = subdir or _runtime_dir(root)
-    return git(root, "rev-parse", f"{rev}:{target}")
+    """Return a digest of the git tree ids of every release input at `rev`."""
+    manifest = git(root, "ls-tree", rev, "--", *_release_paths(subdir))
+    if not manifest:
+        raise RuntimeError(f"Runtime source is missing from {rev}")
+    return hashlib.sha256(manifest.encode()).hexdigest()
 
 
 def frozen_source(root: Path) -> str:
@@ -54,11 +68,7 @@ def verify_source(root: Path, built_sha: str) -> None:
 
 
 def snapshot_sources(root: Path, sha: str, destination: Path) -> None:
-    archive_paths = ["compute", "frontend"]
-    if (root / "catalog_data").is_dir():
-        archive_paths = [*archive_paths, "catalog_data"]
-    if (root / "backend/static").is_dir():
-        archive_paths = [*archive_paths, "backend/static"]
+    archive_paths = [path for path in RELEASE_INPUTS if path not in _OPTIONAL_RELEASE_INPUTS or (root / path).is_dir()]
     data = subprocess.check_output(["git", "-C", str(root), "archive", sha, *archive_paths])
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(destination, filter="data")
@@ -483,10 +493,10 @@ def main(file_path: str | None = None) -> None:
             for artifact in (package, package.parent / "provenance.json"):
                 if not artifact.is_file():
                     raise RuntimeError(
-                        f"Missing release artifact: {artifact}; run make cloud-build from clean committed compute/cloud/ sources"
+                        f"Missing release artifact: {artifact}; run make cloud-build from clean committed {_RELEASE_SOURCES} sources"
                     )
             try:
-                provenance = verify_package_provenance(root, package, tree_subdir=runtime_rel, git_fn=git)
+                provenance = verify_package_provenance(root, package, tree_paths=RELEASE_INPUTS, git_fn=git)
             except (
                 OSError,
                 ValueError,
@@ -494,7 +504,7 @@ def main(file_path: str | None = None) -> None:
                 subprocess.CalledProcessError,
             ) as error:
                 error.add_note(
-                    "Commit or revert any compute/cloud/ changes, then run make cloud-build to create a fresh release artifact."
+                    f"Commit or revert any {_RELEASE_SOURCES} changes, then run make cloud-build to create a fresh release artifact."
                 )
                 raise
             print(json.dumps({"event": "release.verified", **provenance}))

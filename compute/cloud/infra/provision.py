@@ -80,6 +80,51 @@ DICTIONARIES = {
     "buckets": ("fla_fos_buckets", False),
     "credentials": ("fla_fos_credentials", True),
 }
+# The runtime caches these Config Store items as one `fla_config_bundle` item (src/setup.rs
+# CONFIG_KEYS) and only rebuilds it when absent, so every item write must rewrite it.
+CONFIG_BUNDLE_KEY = "fla_config_bundle"
+BUNDLED_CONFIG_KEYS = (
+    "public_base_url",
+    "fla_service_id",
+    "worker_service_id",
+    "front_service_id",
+    "worker_host",
+    "compute_host",
+    "install_name",
+    "secret_store_id",
+    "config_store_id",
+    "kv_store_id",
+    "front_auth_dictionary_id",
+    "buckets_dictionary_id",
+    "credentials_dictionary_id",
+    "raw_prefix",
+    "out_prefix",
+    "window_s",
+    "grace_s",
+    "clock_interval_s",
+    "run_interval_s",
+)
+# Backends on each service that point at another install service, by the peer role they target.
+PEER_BACKENDS = {
+    "compute": {"fla_worker": "worker", "fla_front": "front"},
+    "worker": {"fla_compute": "compute", "fla_front": "front"},
+    "front": {"fla": "compute", "fla_tick": "compute"},
+}
+FRONT_BACKENDS = ("fla", "fla_tick", "fla_clock", "fla_flush_clock")
+
+
+def _legacy_name(name: str) -> str:
+    """The name an install created before the flp -> fla rename gave this resource."""
+    return "flp" + name.removeprefix("fla")
+
+
+def _by_name(items: Any) -> dict[str, dict[str, Any]]:
+    return {
+        str(item["name"]): item
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and "name" in item
+    }
+
 
 HTTP_TRANSPORT: httpx.BaseTransport | None = None
 # The ~25 MB package upload has taken over 90 s; Fastly ingests it slowly.
@@ -344,7 +389,10 @@ def flush_clock_backend(host: str) -> dict[str, str]:
 def ensure_flush_clock(api: Any, base: str) -> None:
     """Adds the `/_flush` health check and its backend to a front draft that predates them."""
     checks = {item["name"]: item for item in api.request("GET", base + "/healthcheck")}
-    host = checks["fla_clock"]["host"]
+    clock = checks.get("fla_clock") or checks.get(_legacy_name("fla_clock"))
+    if clock is None:
+        raise ValueError("Front draft has no fla_clock health check; recover the front service first")
+    host = clock["host"]
     if "fla_flush" not in checks:
         api.request(
             "POST",
@@ -355,6 +403,111 @@ def ensure_flush_clock(api: Any, base: str) -> None:
     backends = {item["name"] for item in api.request("GET", base + "/backend")}
     if "fla_flush_clock" not in backends:
         api.request("POST", base + "/backend", flush_clock_backend(host), form=True)
+
+
+FRONT_CONDITIONS = {
+    "fla_app": (APP_CONDITION, "20"),
+    "fla_tick": (TICK_CONDITION, "10"),
+    "fla_clock_never": ("false", "1"),
+}
+FRONT_CLOCKS = {"fla_clock": "/_tick", "fla_flush": "/_flush"}
+
+
+def migrate_legacy_front(api: Any, base: str) -> None:
+    """Moves a pre-rename front draft's `flp_*` dictionaries, conditions, clocks and backends to `fla_*`.
+
+    Dictionaries are renamed in place so their IDs, items and Config Store references survive.
+    """
+    dictionaries = _by_name(api.request("GET", base + "/dictionary"))
+    for current, _private in DICTIONARIES.values():
+        legacy = _legacy_name(current)
+        if legacy not in dictionaries:
+            continue
+        if current in dictionaries:
+            raise ValueError(f"Front draft has both {legacy} and {current}; refusing to choose a dictionary")
+        api.request("PUT", f"{base}/dictionary/{legacy}", {"name": current}, form=True)
+
+    conditions = _by_name(api.request("GET", base + "/condition"))
+    renamed_conditions: dict[str, str] = {}
+    for legacy, item in conditions.items():
+        if not legacy.startswith("flp_"):
+            continue
+        current = "fla" + legacy.removeprefix("flp")
+        if current not in FRONT_CONDITIONS and not current.startswith("fla_fos_"):
+            continue
+        renamed_conditions[legacy] = current
+        if current in conditions:
+            continue
+        statement, priority = FRONT_CONDITIONS.get(
+            current,
+            (
+                str(item.get("statement", "")).replace("req.http.x-flp-", "req.http.x-fla-"),
+                str(item.get("priority", "10")),
+            ),
+        )
+        api.request(
+            "POST",
+            base + "/condition",
+            {"name": current, "type": "REQUEST", "statement": statement, "priority": priority},
+            form=True,
+        )
+
+    checks = _by_name(api.request("GET", base + "/healthcheck"))
+    renamed_checks: dict[str, str] = {}
+    for current, path in FRONT_CLOCKS.items():
+        legacy = _legacy_name(current)
+        item = checks.get(legacy)
+        if item is None:
+            continue
+        renamed_checks[legacy] = current
+        if current in checks:
+            continue
+        fields = clock_healthcheck(current, str(item.get("host", "")), path)
+        if item.get("check_interval"):
+            fields["check_interval"] = str(item["check_interval"])
+        api.request("POST", base + "/healthcheck", fields, form=True)
+
+    backends = _by_name(api.request("GET", base + "/backend"))
+    legacy_backends = {_legacy_name(name): name for name in FRONT_BACKENDS}
+    for name, item in backends.items():
+        changes: dict[str, str] = {}
+        if name in legacy_backends:
+            if legacy_backends[name] in backends:
+                api.request("DELETE", f"{base}/backend/{name}")
+                continue
+            changes["name"] = legacy_backends[name]
+        for field, renamed in (("request_condition", renamed_conditions), ("healthcheck", renamed_checks)):
+            if item.get(field) in renamed:
+                changes[field] = renamed[item[field]]
+        if changes:
+            api.request("PUT", f"{base}/backend/{name}", changes, form=True)
+
+    for legacy in renamed_conditions:
+        api.request("DELETE", f"{base}/condition/{legacy}")
+    for legacy in renamed_checks:
+        api.request("DELETE", f"{base}/healthcheck/{legacy}")
+
+
+def migrate_legacy_compute(api: Any, base: str) -> None:
+    """Renames a pre-rename Compute draft's `flp_*` store links and peer backends to `fla_*`."""
+    links = _by_name(api.request("GET", base + "/resource"))
+    for current in LINKS.values():
+        legacy = links.get(_legacy_name(current))
+        if legacy is None:
+            continue
+        if current in links:
+            api.request("DELETE", f"{base}/resource/{legacy['id']}")
+        else:
+            api.request("PUT", f"{base}/resource/{legacy['id']}", {"name": current}, form=True)
+    backends = _by_name(api.request("GET", base + "/backend"))
+    for current in ("fla_worker", "fla_compute", "fla_front"):
+        legacy = _legacy_name(current)
+        if legacy not in backends:
+            continue
+        if current in backends:
+            api.request("DELETE", f"{base}/backend/{legacy}")
+        else:
+            api.request("PUT", f"{base}/backend/{legacy}", {"name": current}, form=True)
 
 
 MAX_DOMAIN_COLLISION_ATTEMPTS = 5
@@ -864,6 +1017,7 @@ def prepare_front(
         {"content": content, "main": "true"},
         form=True,
     )
+    migrate_legacy_front(api, base)
     if "req.http.x-fla-fos-service" in content:
         api.request(
             "PUT",
@@ -1057,6 +1211,7 @@ def deploy(
         verify_provenance(root, package)
         api.upload_package(service_id, version, package)
         base = f"/service/{service_id}/version/{version}"
+        migrate_legacy_compute(api, base)
         prepare_storage_backends(api, base, inventory["services"]["front"]["domain"])
         details = api.request("GET", base + "/package")
         metadata = details.get("metadata", {})
@@ -1082,6 +1237,7 @@ def deploy(
     )
     inventory.update(provenance)
     _save(inventory_path, inventory)
+    migrate_legacy_config(api, inventory)
     for role in ("worker", "compute", "front"):
         verify_provenance(root, package)
         service = inventory["services"][role]
@@ -1198,6 +1354,56 @@ def _ensure_draft_version(api: Any, service_id: str) -> int:
     return number
 
 
+def _active_version(api: Any, service_id: str) -> int | None:
+    versions = api.request("GET", f"/service/{service_id}/version")
+    active = [
+        int(item["number"])
+        for item in (versions if isinstance(versions, list) else [])
+        if isinstance(item, dict) and item.get("active") in (True, 1, "1", "true")
+    ]
+    return max(active) if active else None
+
+
+def _served_version(api: Any, service_id: str) -> int:
+    active = _active_version(api, service_id)
+    return active if active is not None else _latest_version(api, service_id)[0]
+
+
+def _clone_active_version(api: Any, service_id: str) -> int:
+    """A draft built from what is serving, never from a leftover unlocked draft that may hold an unvetted package."""
+    active = _active_version(api, service_id)
+    if active is None:
+        return _ensure_draft_version(api, service_id)
+    cloned = api.request("PUT", f"/service/{service_id}/version/{active}/clone")
+    return int(cloned["number"])
+
+
+def _has_active_version(api: Any, service_id: str) -> bool:
+    versions = api.request("GET", f"/service/{service_id}/version")
+    return any(
+        isinstance(item, dict) and item.get("active") in (True, 1, "1", "true")
+        for item in (versions if isinstance(versions, list) else [])
+    )
+
+
+PEER_BACKEND_FIELDS = ("address", "override_host", "ssl_cert_hostname", "ssl_sni_hostname")
+
+
+def _stale_peer_backends(api: Any, base: str, role: str, hosts: Mapping[str, str]) -> dict[str, str]:
+    """Backends on `base` that point at a peer service other than its host in `hosts`, by peer role."""
+    targets = {name: peer for name, peer in PEER_BACKENDS[role].items() if peer in hosts}
+    if not targets:
+        return {}
+    backends = _by_name(api.request("GET", base + "/backend"))
+    stale: dict[str, str] = {}
+    for current, peer in targets.items():
+        for name in (current, _legacy_name(current)):
+            item = backends.get(name)
+            if item is not None and any(str(item.get(field)) != hosts[peer] for field in PEER_BACKEND_FIELDS):
+                stale[name] = peer
+    return stale
+
+
 def _normalize_origin(base_url: str) -> str:
     raw = base_url.strip()
     parsed = urllib.parse.urlsplit(raw)
@@ -1240,6 +1446,32 @@ def _config_items_map(raw: Any) -> dict[str, str]:
         if isinstance(item, dict) and "item_key" in item and "item_value" in item:
             out[str(item["item_key"])] = str(item["item_value"])
     return out
+
+
+def _put_config_items(api: Any, endpoint: str, existing: Mapping[str, str], updates: Mapping[str, str]) -> None:
+    """Writes Config Store items, then rewrites the runtime's cached bundle to match them."""
+    for key, value in updates.items():
+        api.request("PUT", f"{endpoint}/item/{key}", {"item_value": value}, form=True)
+    merged = {**existing, **updates}
+    bundle = {key: merged[key] for key in BUNDLED_CONFIG_KEYS if key in merged}
+    api.request(
+        "PUT",
+        f"{endpoint}/item/{CONFIG_BUNDLE_KEY}",
+        {"item_value": json.dumps(bundle, sort_keys=True, separators=(",", ":"))},
+        form=True,
+    )
+
+
+def migrate_legacy_config(api: Any, inventory: Mapping[str, Any]) -> None:
+    """Gives a pre-rename install's Config Store the `fla_service_id` the runtime now reads."""
+    store_id = inventory.get("stores", {}).get("config", {}).get("id")
+    if not store_id:
+        return
+    endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{store_id}"
+    existing = _config_items_map(api.request("GET", endpoint + "/items"))
+    if "fla_service_id" in existing or "flp_service_id" not in existing:
+        return
+    _put_config_items(api, endpoint, existing, {"fla_service_id": inventory["services"]["compute"]["id"]})
 
 
 def _discover_existing_domains(
@@ -1342,7 +1574,7 @@ def recover_relink(
         if front_remote.get("type") != "vcl":
             raise ValueError(f"Surviving front service {front_name} is not a VCL service")
         front_id = front_remote["id"]
-        surviving_front_ver, _ = _latest_version(api, front_id)
+        surviving_front_ver = _served_version(api, front_id)
         dicts = api.request("GET", f"/service/{front_id}/version/{surviving_front_ver}/dictionary")
         by_name = {
             entry["name"]: entry
@@ -1350,7 +1582,8 @@ def recover_relink(
             if isinstance(entry, dict) and "name" in entry
         }
         for dict_role, (dict_name, _private) in DICTIONARIES.items():
-            matched = by_name.get(dict_name)
+            # Pre-rename fronts keep their flp_* dictionaries until the next deploy renames them.
+            matched = by_name.get(dict_name) or by_name.get(_legacy_name(dict_name))
             if not matched:
                 raise ValueError(f"Surviving front service {front_name} is missing required dictionary {dict_name}")
             surviving_front_dicts[dict_role] = {"id": matched["id"], "name": dict_name}
@@ -1371,6 +1604,7 @@ def recover_relink(
 
     recreated_services: list[str] = []
     reused_services: list[str] = []
+    repaired_services: set[str] = set()
 
     for role in ("compute", "worker"):
         expected_name = plan["services"][role]
@@ -1412,20 +1646,22 @@ def recover_relink(
             if remote.get("type") != "wasm":
                 raise ValueError(f"Surviving {role} service {expected_name} is not a Compute service")
             sid = remote["id"]
-            ver, _ = _latest_version(api, sid)
+            ver = _served_version(api, sid)
             resources = api.request("GET", f"/service/{sid}/version/{ver}/resource")
             by_name = {
                 entry["name"]: entry
                 for entry in (resources if isinstance(resources, list) else [])
                 if isinstance(entry, dict) and "name" in entry
             }
+            # A pre-rename service's flp_* links stay valid for the package it still runs.
             missing_or_wrong = [
                 (kind, link_name)
                 for kind, link_name in LINKS.items()
-                if link_name not in by_name or by_name[link_name].get("resource_id") != stores[kind]["id"]
+                if (by_name.get(link_name) or by_name.get(_legacy_name(link_name), {})).get("resource_id")
+                != stores[kind]["id"]
             ]
             if missing_or_wrong:
-                ver = _ensure_draft_version(api, sid)
+                ver = _clone_active_version(api, sid)
                 draft_resources = api.request("GET", f"/service/{sid}/version/{ver}/resource")
                 draft_by_name = {
                     entry["name"]: entry
@@ -1433,23 +1669,24 @@ def recover_relink(
                     if isinstance(entry, dict) and "name" in entry
                 }
                 for kind, link_name in missing_or_wrong:
-                    existing_link = draft_by_name.get(link_name)
-                    if existing_link and existing_link.get("id"):
-                        api.request(
-                            "DELETE",
-                            f"/service/{sid}/version/{ver}/resource/{existing_link['id']}",
-                        )
+                    for name in (link_name, _legacy_name(link_name)):
+                        existing_link = draft_by_name.get(name)
+                        if (
+                            existing_link
+                            and existing_link.get("id")
+                            and (name == link_name or existing_link.get("resource_id") != stores[kind]["id"])
+                        ):
+                            api.request(
+                                "DELETE",
+                                f"/service/{sid}/version/{ver}/resource/{existing_link['id']}",
+                            )
                     api.request(
                         "POST",
                         f"/service/{sid}/version/{ver}/resource",
                         {"name": link_name, "resource_id": stores[kind]["id"]},
                         form=True,
                     )
-                prepare_storage_backends(
-                    api,
-                    f"/service/{sid}/version/{ver}",
-                    plan["domains"]["front"],
-                )
+                repaired_services.add(role)
             inventory["services"][role] = {
                 "id": sid,
                 "name": expected_name,
@@ -1560,6 +1797,41 @@ def recover_relink(
         _save(inventory_path, inventory)
         reused_services.append("front")
 
+    # Recreated peers have new hosts; repoint every service's peer backends at the final ones.
+    peer_hosts = {
+        role: domain(plan["domains"][role])
+        for role in ("compute", "worker", "front")
+        if role in recreated_services or not plan.get("generated_domains", {}).get(role, False)
+    }
+    reconciled_peer_backends: dict[str, list[str]] = {}
+    pending_activation: list[tuple[str, str, int]] = []
+    for role in ("compute", "worker", "front"):
+        service = inventory["services"][role]
+        sid = service["id"]
+        recreated = role in recreated_services
+        stale = _stale_peer_backends(api, f"/service/{sid}/version/{service['version']}", role, peer_hosts)
+        if not stale and role not in repaired_services:
+            continue
+        # A repaired service already holds this run's clone of its active version.
+        ver = int(service["version"]) if recreated or role in repaired_services else _clone_active_version(api, sid)
+        base = f"/service/{sid}/version/{ver}"
+        for name, peer in stale.items():
+            host = peer_hosts[peer]
+            api.request("PUT", f"{base}/backend/{name}", dict.fromkeys(PEER_BACKEND_FIELDS, host), form=True)
+        if role != "front":
+            prepare_storage_backends(api, base, plan["domains"]["front"])
+        service["version"] = ver
+        _save(inventory_path, inventory)
+        if not stale:
+            continue
+        reconciled_peer_backends[role] = sorted(stale)
+        if recreated:
+            continue
+        if api.request("GET", base + "/validate").get("status") != "ok":
+            raise APIError(f"Recovered {role} draft validation failed; it was not activated")
+        if _has_active_version(api, sid):
+            pending_activation.append((role, sid, ver))
+
     config_store_endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{stores['config']['id']}"
     existing_config = _config_items_map(api.request("GET", config_store_endpoint + "/items"))
     config_updates: dict[str, str] = {
@@ -1580,13 +1852,13 @@ def recover_relink(
     for key, default_val in plan["config_defaults"].items():
         if key not in existing_config:
             config_updates[key] = default_val
-    for key, value in config_updates.items():
-        api.request(
-            "PUT",
-            f"{config_store_endpoint}/item/{key}",
-            {"item_value": value},
-            form=True,
-        )
+    _put_config_items(api, config_store_endpoint, existing_config, config_updates)
+
+    # Activate only once the Config Store names the peers these surviving services now reach.
+    activated_services: list[str] = []
+    for role, sid, ver in pending_activation:
+        activate_version(api, sid, ver)
+        activated_services.append(role)
 
     inventory["configured"] = True
     _save(inventory_path, inventory)
@@ -1600,6 +1872,8 @@ def recover_relink(
         "inventory": inventory,
         "recreated_services": recreated_services,
         "reused_services": reused_services,
+        "reconciled_peer_backends": reconciled_peer_backends,
+        "activated_services": activated_services,
         "front_keys_rotated": "front" in recreated_services,
         "next_steps": next_steps,
     }
