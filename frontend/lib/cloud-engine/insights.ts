@@ -996,7 +996,8 @@ export function _coalesced_scalar_aggregates(
   const wEsc = escapeSqlLiteral(windowStartIso);
   return `
     WITH base AS (
-      SELECT ${optStrCol(columns, "transport")}, "cache", ${optNumCol(columns, "ottfb")}, ${optNumCol(columns, "oconnect_ms")},
+      SELECT ${optStrCol(columns, "transport")}, "cache", ${optNumCol(columns, "ottfb")},
+        CAST(${!columns || columns.has("oconnect_ms") ? '"oconnect_ms"' : "NULL"} AS DOUBLE) * 1000 AS connect_us,
         (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
         (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
       FROM ${tbl}
@@ -1014,12 +1015,12 @@ export function _coalesced_scalar_aggregates(
       COUNT("ottfb") FILTER (WHERE is_b AND "ottfb" IS NOT NULL) AS ottfb_b_cnt,
       PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "ottfb") FILTER (WHERE is_w AND "ottfb" IS NOT NULL) AS ottfb_w_p95,
       PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "ottfb") FILTER (WHERE is_b AND "ottfb" IS NOT NULL) AS ottfb_b_p95,
-      COUNT("oconnect_ms") FILTER (WHERE is_w AND "oconnect_ms" IS NOT NULL AND "ottfb" IS NOT NULL) AS oconnect_w_cnt,
-      COUNT("oconnect_ms") FILTER (WHERE is_b AND "oconnect_ms" IS NOT NULL AND "ottfb" IS NOT NULL) AS oconnect_b_cnt,
-      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "oconnect_ms" * 1000.0) FILTER (WHERE is_w AND "oconnect_ms" IS NOT NULL) AS oconnect_ms_w_p95,
-      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "oconnect_ms" * 1000.0) FILTER (WHERE is_b AND "oconnect_ms" IS NOT NULL) AS oconnect_ms_b_p95,
-      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY GREATEST("ottfb" - "oconnect_ms" * 1000.0, 0)) FILTER (WHERE is_w AND "oconnect_ms" IS NOT NULL AND "ottfb" IS NOT NULL) AS read_ms_w_p95,
-      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY GREATEST("ottfb" - "oconnect_ms" * 1000.0, 0)) FILTER (WHERE is_b AND "oconnect_ms" IS NOT NULL AND "ottfb" IS NOT NULL) AS read_ms_b_p95
+      COUNT(connect_us) FILTER (WHERE is_w AND "ottfb" IS NOT NULL) AS oconnect_w_cnt,
+      COUNT(connect_us) FILTER (WHERE is_b AND "ottfb" IS NOT NULL) AS oconnect_b_cnt,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY connect_us) FILTER (WHERE is_w AND connect_us IS NOT NULL) AS oconnect_ms_w_p95,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY connect_us) FILTER (WHERE is_b AND connect_us IS NOT NULL) AS oconnect_ms_b_p95,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY GREATEST("ottfb" - connect_us, 0)) FILTER (WHERE is_w AND connect_us IS NOT NULL AND "ottfb" IS NOT NULL) AS read_ms_w_p95,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY GREATEST("ottfb" - connect_us, 0)) FILTER (WHERE is_b AND connect_us IS NOT NULL AND "ottfb" IS NOT NULL) AS read_ms_b_p95
     FROM base
   `;
 }

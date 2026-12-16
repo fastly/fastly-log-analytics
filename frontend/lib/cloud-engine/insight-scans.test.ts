@@ -70,9 +70,9 @@ async function seedRichHistory(nonAuth403 = false, includeAllCloudExtras = false
       CASE WHEN range < 10 THEN true WHEN range < 20 THEN false ELSE NULL END,
       CASE WHEN range < 10 THEN 'b-rid-' || range ELSE NULL END,
       CASE WHEN range >= 10 AND range < 20 THEN 'b-rid-' || (range - 10) ELSE NULL END,
-      CASE WHEN range < 10 THEN 30000 WHEN range < 20 THEN 10000 WHEN range < 80 THEN 100000 ELSE NULL END,
+      CASE WHEN range < 10 THEN 30000 WHEN range < 20 THEN 10000 WHEN range < 120 THEN 100000 ELSE NULL END,
       4096, 'gzip', 'US-East', 0.05, 512, 512,
-      CASE WHEN range >= 20 AND range < 80 THEN 20 ELSE NULL END,
+      CASE WHEN range >= 20 AND range < 120 THEN 20 ELSE NULL END,
       0.005, 5, 0,
       511, 20000, 10000000, 'wifi', 'broadband'
       FROM range(300)`);
@@ -91,9 +91,9 @@ async function seedRichHistory(nonAuth403 = false, includeAllCloudExtras = false
       CASE WHEN range < 10 THEN true WHEN range < 20 THEN false ELSE NULL END,
       CASE WHEN range < 10 THEN 'c-rid-' || range ELSE NULL END,
       CASE WHEN range >= 10 AND range < 20 THEN 'c-rid-' || (range - 10) ELSE NULL END,
-      CASE WHEN range < 10 THEN 110000 WHEN range < 20 THEN 10000 WHEN range < 40 THEN 2500000 ELSE NULL END,
+      CASE WHEN range < 10 THEN 110000 WHEN range < 20 THEN 10000 WHEN range < 70 THEN 2500000 ELSE NULL END,
       4096, 'identity', 'US-East', 0.5, 8192, 8192,
-      CASE WHEN range >= 20 AND range < 40 THEN 800 ELSE NULL END
+      CASE WHEN range >= 20 AND range < 70 THEN 800 ELSE NULL END
       FROM range(220)`);
   await engine.executeSql(`INSERT INTO requests
     (scoped_key, timestamp, ts_ms, url, ip, status, cache, elapsed, city, region, country, pop, ost, oip)
@@ -483,6 +483,12 @@ describe("local Parquet insight scans", () => {
     expect(result.insights.find((card) => card.id === "cache_collapse")?.items[0])
       .toMatchObject({ label: "/login", current_val: 0, baseline_val: 100 });
     expect(result.insights.find((card) => card.id === "latency_regression")?.items[0].current_val).toBe(3000);
+    expect(result.insights.find((card) => card.id === "timeout_split")?.items).toMatchObject([
+      { current_val: 1700, baseline_val: 80, meta: {
+        phase: "read", window_requests: 50, connect_p95_ms: 800, baseline_connect_p95_ms: 20,
+        read_p95_ms: 1700, baseline_read_p95_ms: 80,
+      } },
+    ]);
     expect(result.insights.find((card) => card.id === "credential_enumeration")?.items[0])
       .toMatchObject({ label: "192.0.2.2", current_val: 120 });
     expect(result.unsupported_detectors).toEqual([]);
