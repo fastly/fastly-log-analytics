@@ -2294,6 +2294,73 @@ mod request_compaction {
     }
 
     #[test]
+    fn stale_confirmation_rechecks_the_compaction_lease_before_starting_work() {
+        let fake = Fake::new(NOW);
+        seed(&fake, 2);
+        let owner = serde_json::to_value(compaction::State {
+            lease_until: NOW as u64 + 70,
+            ..Default::default()
+        })
+        .unwrap();
+        fake.kv
+            .borrow_mut()
+            .insert(compaction::STATE_KEY.into(), (2, owner.clone()));
+        fake.fresh_compact_state_glitches
+            .borrow_mut()
+            .push_back("admin_state_confirmation_stale".into());
+        let report = run(&fake, TARGET);
+        assert_eq!(report.stopped.as_deref(), Some("lease_held"));
+        assert_eq!(fake.compact_state_writes.get(), 0);
+        assert_eq!(fake.kv.borrow()[compaction::STATE_KEY], (2, owner));
+        assert_eq!(fake.waits.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stale_confirmations_defer_compaction_without_writes_then_resume() {
+        let fake = Fake::new(NOW);
+        seed(&fake, 2);
+        let before = fake.bucket.borrow().clone();
+        fake.fresh_compact_state_glitches
+            .borrow_mut()
+            .extend(["admin_state_confirmation_stale"; 2].map(str::to_owned));
+        let report = run(&fake, TARGET);
+        assert_eq!(report.stopped.as_deref(), Some("state_lag"));
+        assert!(report.more_pending);
+        assert!(report.errors.is_empty());
+        assert_eq!(fake.compact_state_writes.get(), 0);
+        assert_eq!(*fake.bucket.borrow(), before);
+        assert!(fake.uploads.borrow().is_empty());
+        let report = finish(&fake, TARGET);
+        assert_eq!(report.sources, 2);
+        assert_eq!(compacts(&fake).len(), 1);
+    }
+
+    #[test]
+    fn stale_confirmation_during_lease_readback_waits_for_the_landed_write() {
+        let fake = Fake::new(NOW);
+        seed(&fake, 2);
+        fake.kv.borrow_mut().insert(
+            compaction::STATE_KEY.into(),
+            (
+                1,
+                serde_json::to_value(compaction::State::default()).unwrap(),
+            ),
+        );
+        fake.kv_coord
+            .borrow_mut()
+            .entry(compaction::STATE_KEY.into())
+            .or_default()
+            .record_dead("1", NOW as u64 * 1000);
+        fake.lag_compact_reads.set(true);
+        fake.lagging_compact_reads.set(2);
+        let report = finish(&fake, TARGET);
+        assert_eq!(report.sources, 2);
+        assert_eq!(compacts(&fake).len(), 1);
+        assert!(!fake.waits.borrow().is_empty());
+        assert_eq!(fake.kv.borrow()[compaction::STATE_KEY].1["lease_until"], 0);
+    }
+
+    #[test]
     fn a_compaction_state_body_cut_short_once_is_read_again() {
         let fake = Fake::new(NOW);
         seed(&fake, 24);

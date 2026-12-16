@@ -702,6 +702,14 @@ impl Runtime for Fake {
                 if left == 0 {
                     self.lagging_compact_state.borrow_mut().take();
                 }
+                if self
+                    .kv_coord
+                    .borrow()
+                    .get(key)
+                    .is_some_and(|c| c.is_dead(&record.generation))
+                {
+                    return Err("admin_state_confirmation_stale".into());
+                }
                 return Ok(Some(record));
             }
             return Ok(self.kv.borrow().get(key).map(|(g, v)| Record {

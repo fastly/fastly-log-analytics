@@ -106,6 +106,7 @@ const STATE_BUDGET: &str = "compact_state_budget";
 /// written over the landed state, so the pass stops with more pending and a later pass, once the
 /// landed lease lapses, redoes whatever this write would have recorded.
 const STATE_LAG: &str = "compact_state_lag";
+const STALE_CONFIRMATION: &str = "admin_state_confirmation_stale";
 
 /// The window files a pass merges. Each has its own state record, so a lease or job held on one
 /// never stalls another.
@@ -629,7 +630,22 @@ fn compact_pass_inner<R: Runtime>(
         .secret(&store.service.fastly_token_ref)?
         .filter(|token| !token.is_empty())
         .ok_or("fastly_token_missing")?;
-    let (record, state) = read_state(runtime, dataset.state_key(), &token)?;
+    let state_key = dataset.state_key();
+    let mut initial = read_state(runtime, state_key, &token);
+    if initial.as_ref().is_err_and(|e| e == STALE_CONFIRMATION) {
+        if runtime.admin_remaining_calls() >= tail + READ_BACK_CALLS {
+            runtime.admin_wait(READ_BACK_WAIT_MS);
+            initial = read_state(runtime, state_key, &token);
+        }
+        if initial.as_ref().is_err_and(|e| e == STALE_CONFIRMATION) {
+            return Ok(Report {
+                more_pending: true,
+                stopped: Some("state_lag".into()),
+                ..Report::default()
+            });
+        }
+    }
+    let (record, state) = initial?;
     let (watermark, rum_watermark_gen) = if rum {
         let gen = runtime
             .admin_get(&watermark_key(super::rum::STREAM))?
@@ -1311,7 +1327,15 @@ impl<R: Runtime> Run<'_, '_, R> {
             if self.remaining() < self.tail + READ_BACK_CALLS {
                 return Err(STATE_BUDGET.into());
             }
-            let record = read_fresh(runtime, self.dataset.state_key(), &token)?;
+            let record = match read_fresh(runtime, self.dataset.state_key(), &token) {
+                Err(error) if error == STALE_CONFIRMATION => {
+                    // Never adopt the rejected generation, even for the next CAS.
+                    lagging = true;
+                    self.lag_seen = true;
+                    continue;
+                }
+                result => result?,
+            };
             self.generation = record.as_ref().map(|r| r.generation.clone());
             let Some(value) = record.map(|r| without_written_ms(r.value)) else {
                 return Ok(false);
