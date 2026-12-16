@@ -926,6 +926,25 @@ def test_query_settings_and_credential_redaction(clients):
 
 
 @pytest.mark.no_postgres
+def test_tracked_queries_are_capped_per_context(clients, monkeypatch):
+    recorded_telemetry: list[str] = []
+    monkeypatch.setattr(
+        telemetry, "record_telemetry_query", lambda _engine, sql, *_a, **_kw: recorded_telemetry.append(sql)
+    )
+    token = telemetry._QUERIES.set([])
+    try:
+        c = clients(lambda _req: response())
+        for i in range(telemetry.MAX_TRACKED_QUERIES + 25):
+            c.execute(f"SELECT {i}")
+        tracked = [q["sql"] for q in telemetry.get_queries()]
+    finally:
+        telemetry._QUERIES.reset(token)
+    assert len(tracked) == telemetry.MAX_TRACKED_QUERIES
+    assert tracked[0] == "SELECT 0" and tracked[-1] == f"SELECT {telemetry.MAX_TRACKED_QUERIES - 1}"
+    assert len(recorded_telemetry) == telemetry.MAX_TRACKED_QUERIES + 25
+
+
+@pytest.mark.no_postgres
 def test_query_registry_receives_normalized_redacted_sql_without_query_id(clients, monkeypatch):
     registered: list[tuple[str, str, str | None]] = []
     monkeypatch.setattr(

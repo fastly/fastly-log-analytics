@@ -32,7 +32,7 @@ from backend.high_scale.postgres_control import (
     PostgresDeletionLedger,
 )
 from backend.high_scale.publication_reaper import reaper_from_environment
-from backend.utils.telemetry import process_context_scope
+from backend.utils.telemetry import clear_queries, process_context_scope
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import (
@@ -209,9 +209,10 @@ class HighScaleWorkerLoop:
         self._last_refresh = time.monotonic()
         self._close_callbacks = close_callbacks
         pair_list = tuple((service_id, domain) for service_id in resolved_service_ids for domain in domains)
+        capacity = max(pages_per_tick, len(resolved_service_ids)) if pages_per_tick is not None else None
         self._selector = FairPageSelector(
             pair_list,
-            capacity=pages_per_tick,
+            capacity=capacity,
             weights=service_weights,
         )
 
@@ -254,6 +255,7 @@ class HighScaleWorkerLoop:
             )
 
     def run_once(self) -> tuple[WorkerPageResult, ...]:
+        clear_queries()
         self._maybe_refresh()
         results: list[WorkerPageResult] = []
         coordinators = dict(self._coordinators)
@@ -605,18 +607,24 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     bindings_by_service: dict[
         str, tuple[tuple[str, str, str, str, str], HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
     ] = {}
+    bound_service_ids: list[str] = []
     coordinators: list[HighScaleWorkerCoordinator] = []
     sweepers: list[HighScaleDeletionSweeper | None] = []
     for service_id in service_ids:
         source = get_source_for_service(service_id)
-        if source is None:
-            raise ValueError(f"no configured FOS source for high-scale service {service_id}")
+        if source is None or not source.get("bucket"):
+            _worker_logger.warning(
+                "high-scale worker skipping service without a usable FOS source; config refresh will retry",
+                extra={"service_id": service_id},
+            )
+            continue
         try:
             cfg = app_config.load_config(service_id)
         except Exception:
             cfg = None
         coord_obj, sweeper_obj = _build_service_bindings(service_id, source)
         bindings_by_service[service_id] = (_credential_signature(cfg), coord_obj, sweeper_obj)
+        bound_service_ids.append(service_id)
         coordinators.append(coord_obj)
         sweepers.append(sweeper_obj)
 
@@ -679,8 +687,8 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     publication_retry_limit = int(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_LIMIT", "4"))
     refresh_interval_seconds = float(os.getenv("HIGH_SCALE_CONFIG_REFRESH_SECONDS", "30"))
     return _MultiServiceWorkerLoop(
-        coordinators=tuple(zip(service_ids, coordinators, strict=True)),
-        deletion_sweepers=tuple(zip(service_ids, sweepers, strict=True)),
+        coordinators=tuple(zip(bound_service_ids, coordinators, strict=True)),
+        deletion_sweepers=tuple(zip(bound_service_ids, sweepers, strict=True)),
         deletion_sweep_limit=deletion_sweep_limit,
         publication_reaper=publication_reaper,
         control_plane=control,

@@ -5781,7 +5781,7 @@ def test_t5_hs10_hs11_fe07_fe08_gateway_caddy_helm_metrics_cidrs_node_proxy_and_
     ):
         assert gw_strip in admin_gw and admin_gw.index(gw_strip) < inject_pos
     assert "request>headers>X-Admin-Gateway-Token delete" in admin_gw
-    assert "request>headers>X-FLA-Admin-Gateway delete" in admin_gw
+    assert "request>headers>X-Fla-Admin-Gateway delete" in admin_gw
 
     helm_bin = shutil.which("helm") or "/opt/homebrew/bin/helm"
     if Path(helm_bin).exists():

@@ -340,6 +340,9 @@ from backend.utils.telemetry.metrics import (  # noqa: E402
     _STREAMING_CONTENT_TYPES as _STREAMING_CONTENT_TYPES,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
+    MAX_TRACKED_QUERIES as MAX_TRACKED_QUERIES,
+)
+from backend.utils.telemetry.metrics import (  # noqa: E402
     TelemetryResponseBodyMiddleware as TelemetryResponseBodyMiddleware,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
@@ -430,6 +433,9 @@ from backend.utils.telemetry.metrics import (  # noqa: E402
     get_queries as get_queries,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
+    get_query_execution_count as get_query_execution_count,
+)
+from backend.utils.telemetry.metrics import (  # noqa: E402
     get_recent as get_recent,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
@@ -473,6 +479,9 @@ from backend.utils.telemetry.metrics import (  # noqa: E402
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
     start_call_tracking as start_call_tracking,
+)
+from backend.utils.telemetry.metrics import (  # noqa: E402
+    track_query as track_query,
 )
 from backend.utils.telemetry.metrics import (  # noqa: E402
     tracked_call as tracked_call,

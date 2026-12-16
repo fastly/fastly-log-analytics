@@ -357,6 +357,53 @@ def test_worker_startup_retries_schema_and_membership_reads_without_provisioning
     assert worker_runs == 1
 
 
+def test_rollup_migration_loop_clears_tracked_queries_every_iteration(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.utils.telemetry import get_queries
+
+    stop = threading.Event()
+    seen_at_start: list[int] = []
+    membership = ConfiguredMembership(
+        migration_module.membership_version_for_configs((SERVICE,)),
+        (SERVICE,),
+    )
+
+    class Control:
+        def create_schema(self) -> None:
+            return None
+
+    class Store:
+        def __init__(self, control: Any) -> None:
+            return None
+
+        def configured_membership(self, migration_id: str, *, now: datetime) -> ConfiguredMembership:
+            return membership
+
+    class QueryingWorker:
+        def __init__(self, client: Any, store: Any, service_ids: Any, **kwargs: Any) -> None:
+            return None
+
+        def run_once(self) -> None:
+            seen_at_start.append(len(get_queries()))
+            get_queries().extend({"sql": "SELECT 1"} for _ in range(50))
+            if len(seen_at_start) == 3:
+                stop.set()
+
+    monkeypatch.setattr(migration_module, "PostgresControlPlane", Control)
+    monkeypatch.setattr(migration_module, "PostgresMigrationStore", Store)
+    monkeypatch.setattr(migration_module, "RollupMigrationWorker", QueryingWorker)
+    monkeypatch.setattr(
+        migration_module.MigrationConfig,
+        "from_environment",
+        classmethod(lambda cls: _config(interval_seconds=0.01)),
+    )
+
+    thread = start_rollup_migration_worker(object(), [SERVICE], stop)
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert seen_at_start == [0, 0, 0]
+
+
 def test_worker_does_not_migrate_without_durable_settled_watermark() -> None:
     hour = NOW - timedelta(hours=4)
     store = MemoryMigrationStore()

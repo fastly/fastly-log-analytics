@@ -1,0 +1,15 @@
+<clickhouse>
+    <!-- Mirrors the Helm ClickHouse chart's system-logs.xml so compose installs keep system tables bounded. -->
+    <trace_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <text_log remove="1"/>
+    <query_log>
+        <ttl>event_date + INTERVAL 1 DAY</ttl>
+    </query_log>
+    <metric_log>
+        <ttl>event_date + INTERVAL 1 DAY</ttl>
+    </metric_log>
+    <asynchronous_metric_log>
+        <ttl>event_date + INTERVAL 1 DAY</ttl>
+    </asynchronous_metric_log>
+</clickhouse>

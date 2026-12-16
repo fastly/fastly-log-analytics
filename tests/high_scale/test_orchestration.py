@@ -486,7 +486,13 @@ def test_object_concurrency_rejects_non_positive_values() -> None:
 
 class _DummyPaginator:
     def paginate(self, **kwargs):
-        return [{"Contents": [{"Key": "raw/request/a.gz", "ETag": '"etag-a"', "Size": 10}], "NextToken": "cursor-1"}]
+        return [
+            {
+                "Contents": [{"Key": "raw/request/a.gz", "ETag": '"etag-a"', "Size": 10}],
+                "IsTruncated": True,
+                "NextContinuationToken": "cursor-1",
+            }
+        ]
 
 
 class _DummyS3Client:
@@ -523,7 +529,8 @@ class _Paginator:
             [
                 {
                     "Contents": [{"Key": "tenant/raw/request/one.gz", "ETag": '"source-etag"', "Size": 7}],
-                    "NextToken": "next-page",
+                    "IsTruncated": True,
+                    "NextContinuationToken": "next-page",
                 }
             ]
         )
@@ -556,7 +563,8 @@ def test_s3_lister_uses_bounded_paginated_listing_and_source_identity() -> None:
     )
     request = client.paginator.requests[0]
     assert (request["Bucket"], request["Prefix"]) == ("archive-bucket", "tenant/raw/request/")
-    assert request["PaginationConfig"] == {"PageSize": 25, "StartingToken": "cursor-1"}
+    assert request["PaginationConfig"] == {"PageSize": 25}
+    assert request["ContinuationToken"] == "cursor-1"
 
 
 def test_s3_reader_reads_the_exact_listed_key() -> None:
@@ -827,20 +835,16 @@ class _Client_late_rum_discovery:
         return self.paginator
 
 
-def _page(*, token: str | None = None, continuation_token: str | None = None, key: str | None = None) -> dict[str, Any]:
+def _page(*, token: str | None = None, key: str | None = None) -> dict[str, Any]:
     response: dict[str, Any] = {"Contents": [] if key is None else [{"Key": key, "ETag": '"etag"', "Size": 1}]}
     if token is not None:
-        response["NextToken"] = token
-    if continuation_token is not None:
         response["IsTruncated"] = True
-        response["NextContinuationToken"] = continuation_token
+        response["NextContinuationToken"] = token
     return response
 
 
 def test_rum_cursor_schedules_a_bounded_reinspection_without_rewinding_forward_cursor() -> None:
-    pages = [_page(token=f"forward-{i}") for i in range(1, 11)] + [
-        _page(continuation_token="reinspect-1", key="raw/rum/page-1.gz")
-    ]
+    pages = [_page(token=f"forward-{i}") for i in range(1, 11)] + [_page(token="reinspect-1", key="raw/rum/page-1.gz")]
     client = _Client_late_rum_discovery(pages)
     lister = S3SourceObjectLister(client, bucket="archive-bucket")
     cursor: str | None = INITIAL_SOURCE_CURSOR
@@ -952,6 +956,119 @@ def test_rum_reinspection_continues_one_real_s3_page_at_a_time() -> None:
     assert first.next_cursor == second.next_cursor == "forward-cursor"
 
 
+@pytest.mark.no_postgres
+def test_forward_listing_follows_real_s3_continuation_tokens_across_pages() -> None:
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
+    stubber = Stubber(client)
+    stubber.add_response(
+        "list_objects_v2",
+        {
+            "IsTruncated": True,
+            "Contents": [
+                {"Key": "raw/request/a.gz", "ETag": '"a"', "Size": 1},
+                {"Key": "raw/request/b.gz", "ETag": '"b"', "Size": 1},
+            ],
+            "NextContinuationToken": "opaque-continuation-token",
+        },
+        {"Bucket": "bucket", "Prefix": "raw/request/", "MaxKeys": 2},
+    )
+    stubber.add_response(
+        "list_objects_v2",
+        {"IsTruncated": False, "Contents": [{"Key": "raw/request/c.gz", "ETag": '"c"', "Size": 1}]},
+        {
+            "Bucket": "bucket",
+            "Prefix": "raw/request/",
+            "MaxKeys": 2,
+            "ContinuationToken": "opaque-continuation-token",
+        },
+    )
+    terminal_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/request/year=2026/month=11/day=02/hour=20/minute=33/x.gz"
+    stubber.add_response(
+        "list_objects_v2",
+        {"IsTruncated": False, "Contents": []},
+        {
+            "Bucket": "bucket",
+            "Prefix": "raw/request/",
+            "MaxKeys": 2,
+            "StartAfter": terminal_cursor.removeprefix(TERMINAL_SOURCE_CURSOR_PREFIX),
+        },
+    )
+    stubber.add_response(
+        "list_objects_v2",
+        {
+            "IsTruncated": True,
+            "Contents": [{"Key": "raw/request/year=2026/month=11/day=02/hour=20/minute=33/late.gz", "ETag": '"l"'}],
+            "NextContinuationToken": "backscan-continuation-token",
+        },
+        {
+            "Bucket": "bucket",
+            "Prefix": "raw/request/",
+            "MaxKeys": 2,
+            "StartAfter": "raw/request/year=2026/month=11/day=02/hour=20/minute=33/",
+        },
+    )
+    lister = S3SourceObjectLister(client, bucket="bucket")
+
+    with stubber:
+        first = lister.list_source_objects("svc", "request", page_size=2, cursor=INITIAL_SOURCE_CURSOR)
+        second = lister.list_source_objects("svc", "request", page_size=2, cursor=first.next_cursor)
+        backscan = lister.list_source_objects("svc", "request", page_size=2, cursor=terminal_cursor)
+        stubber.assert_no_pending_responses()
+
+    assert [obj.object_key for obj in first.objects] == ["raw/request/a.gz", "raw/request/b.gz"]
+    assert first.next_cursor == "opaque-continuation-token"
+    assert [obj.object_key for obj in second.objects] == ["raw/request/c.gz"]
+    assert second.next_cursor is None
+    assert [obj.object_key for obj in backscan.objects] == [
+        "raw/request/year=2026/month=11/day=02/hour=20/minute=33/late.gz"
+    ]
+    assert backscan.next_cursor == "backscan-continuation-token"
+
+
+@pytest.mark.no_postgres
+def test_forward_listing_relists_from_prefix_start_when_saved_continuation_token_is_rejected(caplog) -> None:
+    from botocore.exceptions import ClientError
+
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
+    stubber = Stubber(client)
+    stale_request = {"Bucket": "bucket", "Prefix": "raw/request/", "MaxKeys": 2, "ContinuationToken": "stale-token"}
+    stubber.add_client_error(
+        "list_objects_v2",
+        service_error_code="InvalidArgument",
+        service_message="The continuation token provided is incorrect",
+        http_status_code=400,
+        expected_params=stale_request,
+    )
+    stubber.add_response(
+        "list_objects_v2",
+        {
+            "IsTruncated": True,
+            "Contents": [{"Key": "raw/request/a.gz", "ETag": '"a"', "Size": 1}],
+            "NextContinuationToken": "fresh-token",
+        },
+        {"Bucket": "bucket", "Prefix": "raw/request/", "MaxKeys": 2},
+    )
+    stubber.add_client_error(
+        "list_objects_v2",
+        service_error_code="AccessDenied",
+        http_status_code=403,
+        expected_params=stale_request,
+    )
+    lister = S3SourceObjectLister(client, bucket="bucket")
+
+    with stubber, caplog.at_level("WARNING", logger="backend.high_scale.ingest_controller"):
+        recovered = lister.list_source_objects("svc", "request", page_size=2, cursor="stale-token")
+        with pytest.raises(ClientError, match="AccessDenied"):
+            lister.list_source_objects("svc", "request", page_size=2, cursor="stale-token")
+        stubber.assert_no_pending_responses()
+
+    assert [obj.object_key for obj in recovered.objects] == ["raw/request/a.gz"]
+    assert recovered.next_cursor == "fresh-token"
+    assert [r.message for r in caplog.records].count(
+        "high-scale source listing rejected saved continuation token; relisting from prefix start"
+    ) == 1
+
+
 def test_legacy_rum_terminal_cursor_keeps_start_after_semantics() -> None:
     client = _Client_late_rum_discovery([_page(key="raw/rum/new.gz")])
     page = S3SourceObjectLister(client, bucket="archive-bucket").list_source_objects(
@@ -961,12 +1078,13 @@ def test_legacy_rum_terminal_cursor_keeps_start_after_semantics() -> None:
     assert (page.objects[0].object_key, page.next_cursor) == ("raw/rum/new.gz", None)
 
 
-def test_legacy_rum_paginator_token_keeps_starting_token_semantics() -> None:
+def test_rum_continuation_cursor_resumes_with_continuation_token() -> None:
     client = _Client_late_rum_discovery([_page(token="next-token")])
     page = S3SourceObjectLister(client, bucket="archive-bucket").list_source_objects(
-        "svc", "rum_errors", page_size=25, cursor="legacy-page-token"
+        "svc", "rum_errors", page_size=25, cursor="page-token"
     )
-    assert client.paginator.requests[0]["PaginationConfig"] == {"PageSize": 25, "StartingToken": "legacy-page-token"}
+    assert client.paginator.requests[0]["PaginationConfig"] == {"PageSize": 25}
+    assert client.paginator.requests[0]["ContinuationToken"] == "page-token"
     assert page.next_cursor == "next-token"
 
 
@@ -4463,6 +4581,105 @@ def test_coordinator_discovery_slot_throttles_redundant_s3_listings_and_still_dr
     assert control.cursor_updates == 1
     assert ingested == ["raw/one.gz", "raw/expired.gz"]
     assert control.slot_calls == [("svc", "request", "default", 2.0), ("svc", "request", "default", 2.0)]
+
+
+@pytest.mark.no_postgres
+def test_failed_batch_cleanup_skips_sources_ingest_batch_already_released(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller import coordinator as coordinator_module
+
+    payloads = {
+        "raw/request/a.log": b'{"timestamp":"2026-10-09T12:00:00Z","url":"/a","status":200}\n',
+        "raw/request/b.log": b'{"timestamp":"2026-10-09T12:00:01Z","url":"/b","status":200}\n',
+    }
+    monkeypatch.setattr(
+        coordinator_module, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", len(payloads["raw/request/a.log"]) + 1
+    )
+
+    class _ClaimFencedControl:
+        def __init__(self) -> None:
+            self.status: dict[str, str] = {}
+            self.fail_attempts: list[tuple[tuple[str, ...], str]] = []
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor="cursor-0")
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            return "cursor-0"
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return ()
+
+        def discover_sources_batch(self, service_id: str, domain: str, objects, **kwargs: object) -> dict[str, Any]:
+            for s in objects:
+                self.status.setdefault(s.object_key, "discovered")
+            return {s.object_key: SimpleNamespace(status=self.status[s.object_key]) for s in objects}
+
+        def claim_sources_batch(self, service_id: str, object_keys, worker_id: str, **kwargs: object):
+            for k in object_keys:
+                self.status[k] = "claimed"
+            return [
+                SimpleNamespace(
+                    object_key=k,
+                    claim_token=SimpleNamespace(object_key=k, owner=worker_id, owner_epoch=1, lease_generation=1),
+                )
+                for k in object_keys
+            ]
+
+        def record_source_counts(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def archive_manifest(self, manifest_id: str):
+            raise KeyError(manifest_id)
+
+        def fail_sources_batch(self, service_id: str, object_keys, *, expected_owner_epoch, error, claim_tokens):
+            self.fail_attempts.append((tuple(object_keys), error))
+            # Like PostgresControlPlane._locked_claim_rows, a source released earlier no longer holds its claim.
+            if any(self.status.get(k) != "claimed" for k in object_keys):
+                raise RuntimeError("stale or missing claim")
+            for k in object_keys:
+                self.status[k] = "discovered"
+
+    class _OutageArchive:
+        def publish(self, manifest: object, artifact: bytes) -> None:
+            raise RuntimeError("archive store outage")
+
+    class _PayloadReader:
+        def read_source_object(self, service_id: str, domain: str, object_key: str) -> bytes:
+            return payloads[object_key]
+
+    class _TwoObjectLister:
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            return SourceObjectPage(
+                tuple(SourceObjectDescriptor(k, f"sha256:{k}", len(v), "v1") for k, v in payloads.items()),
+                "cursor-1",
+            )
+
+    control = _ClaimFencedControl()
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=_OutageArchive(),  # type: ignore[arg-type]
+        serving=MagicMock(),
+        worker_id="worker-1",
+    )
+    coordinator = HighScaleWorkerCoordinator(
+        lister=_TwoObjectLister(),
+        reader=_PayloadReader(),
+        controller=controller,
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="worker-1",
+        control_plane=control,  # type: ignore[arg-type]
+        page_size=10,
+    )
+
+    run = coordinator.run_page(service_id="svc", domain="request")
+
+    assert run.failed == 2
+    assert [keys for keys, _ in control.fail_attempts] == [("raw/request/b.log",), ("raw/request/a.log",)]
+    assert control.fail_attempts[0][1].startswith("deferred:")
+    assert control.fail_attempts[1][1] == "archive store outage"
+    assert control.status == {"raw/request/a.log": "discovered", "raw/request/b.log": "discovered"}
 
 
 @pytest.mark.no_postgres

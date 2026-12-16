@@ -18,7 +18,7 @@ from backend.high_scale.postgres_control import (
     PostgresControlPlane,
 )
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
-from backend.utils.telemetry import process_context_scope
+from backend.utils.telemetry import clear_queries, process_context_scope
 
 from .rollup_backfill import MAX_DAYS, apply_hour, plan_hour, plan_hours, source_batch_checksum
 
@@ -697,6 +697,7 @@ def start_rollup_migration_worker(
             worker: RollupMigrationWorker | None = None
             active_membership_version: str | None = None
             while not stop_event.is_set():
+                clear_queries()
                 try:
                     if store is None:
                         control = PostgresControlPlane()

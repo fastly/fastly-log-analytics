@@ -30,13 +30,27 @@ def _discover_high_scale_prefix(
     max_files: int | None = None,
     max_seconds: float | None = None,
 ) -> int:
+    return _discover_high_scale_prefix_with_completion(
+        service_id, domain=domain, prefix_subpath=prefix_subpath, max_files=max_files, max_seconds=max_seconds
+    )[0]
+
+
+def _discover_high_scale_prefix_with_completion(
+    service_id: str,
+    *,
+    domain: str,
+    prefix_subpath: str | None = None,
+    max_files: int | None = None,
+    max_seconds: float | None = None,
+) -> tuple[int, bool]:
+    """Discover new objects under the prefix; return the count and whether the listing reached its end."""
     if max_files is not None and max_files <= 0:
-        return 0
+        return 0, False
     if max_seconds is not None and max_seconds <= 0:
-        return 0
+        return 0, False
     src = get_source_for_service(service_id)
     if src is None or not src.get("bucket"):
-        return 0
+        return 0, True
     fos_client = _get_fos_client(src)
     lister = S3SourceObjectLister(
         fos_client,
@@ -55,6 +69,7 @@ def _discover_high_scale_prefix(
     deadline = (time.monotonic() + max_seconds) if max_seconds is not None else None
     cursor: str | None = None
     discovered_total = 0
+    reached_end = False
     control: PostgresControlPlane | None = None
     owner: Any = None
 
@@ -74,6 +89,7 @@ def _discover_high_scale_prefix(
             cursor=cursor,
             partition_prefix=sub_prefix,
         )
+        reached_end = not page.next_cursor
         if page.objects:
             if control is None:
                 control = PostgresControlPlane()
@@ -98,7 +114,7 @@ def _discover_high_scale_prefix(
             break
         cursor = page.next_cursor
 
-    return discovered_total
+    return discovered_total, reached_end
 
 
 def discover_rum_prefix(

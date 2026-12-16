@@ -55,7 +55,7 @@ from backend.core.clickhouse.params import (
 )
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
-from backend.utils.telemetry import _QUERIES, get_queries, record_call
+from backend.utils.telemetry import record_call, track_query
 
 logger = structlog.get_logger("backend.core.clickhouse")
 _READ_QUERY_RE = re.compile(r"\s*(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN|EXISTS)\b", re.IGNORECASE)
@@ -981,8 +981,7 @@ class ClickHouseClient:
                     try:
                         redacted_sql = _redact_ddl_secrets(data["query"].strip())
                         dur_ms = round(stats["duration_ms"], 2)
-                        queries = get_queries()
-                        queries.append(
+                        track_query(
                             {
                                 "sql": redacted_sql,
                                 "time_ms": dur_ms,
@@ -1012,7 +1011,6 @@ class ClickHouseClient:
                                 },
                             }
                         )
-                        _QUERIES.set(queries)
                         from backend.utils.telemetry import record_telemetry_query
 
                         record_telemetry_query(
@@ -1024,7 +1022,7 @@ class ClickHouseClient:
                             allow_active_service_fallback=False,
                         )
                     except Exception:
-                        logger.debug("_request: _QUERIES.set failed (ignored)", exc_info=True)
+                        logger.debug("_request: query tracking failed (ignored)", exc_info=True)
                 try:
                     _record_operation(**stats)
                 except Exception:

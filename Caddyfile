@@ -13,6 +13,10 @@
 #   TCP peer being inside Fastly's published edge ranges. Direct callers
 #   skip the header_up clause, so request.client.host in uvicorn comes
 #   from their real (untrusted) peer IP and the IP-based gates kick in.
+#   Every Fastly customer service connects from those same ranges, so when
+#   FLA_ORIGIN_VERIFY_SECRET is set, a request without that value in
+#   X-FLA-Origin-Verify falls back to its TCP peer as X-Forwarded-For.
+#   Unset keeps the edge-range check alone.
 #
 # Routing:
 #   /api/*  → backend directly (preserves Host header so the backend's
@@ -34,7 +38,8 @@
 			wrap json
 			fields {
 				request>headers>X-Admin-Gateway-Token delete
-				request>headers>X-FLA-Admin-Gateway delete
+				request>headers>X-Fla-Admin-Gateway delete
+				request>headers>X-Fla-Origin-Verify delete
 			}
 		}
 	}
@@ -107,7 +112,8 @@
 			wrap json
 			fields {
 				request>headers>X-Admin-Gateway-Token delete
-				request>headers>X-FLA-Admin-Gateway delete
+				request>headers>X-Fla-Admin-Gateway delete
+				request>headers>X-Fla-Origin-Verify delete
 			}
 		}
 		level INFO
@@ -161,6 +167,12 @@
 
 		request_header @from_fastly_v4 X-Forwarded-For {http.request.header.Fastly-Client-IP}
 		request_header @from_fastly_v6 X-Forwarded-For {http.request.header.Fastly-Client-IP}
+		# Kept separate from the edge matchers, which scripts/refresh_fastly_cidrs.py rewrites.
+		@origin_unverified {
+			expression `{env.FLA_ORIGIN_VERIFY_SECRET} != "" && {http.request.header.X-FLA-Origin-Verify} != {env.FLA_ORIGIN_VERIFY_SECRET}`
+		}
+		request_header @origin_unverified X-Forwarded-For {http.request.remote.host}
+		request_header -X-FLA-Origin-Verify
 
 		# Rate-limit share-login attempts keyed on the trusted X-Forwarded-For
 		# (real peer IP for direct port-80 callers, Fastly-Client-IP for Fastly POPs).

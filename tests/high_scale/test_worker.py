@@ -617,3 +617,74 @@ def test_build_worker_from_environment_always_wires_publication_reaper(
         sweeper = dict(built._deletion_sweepers)["svc-test"]
         assert sweeper is not None
         assert sweeper._publication_reaper is sentinel_reaper
+
+
+@dataclass
+class _QueryingCoordinator:
+    seen_at_start: list[int] = field(default_factory=list)
+
+    def run_page(self, *, service_id: str, domain: str) -> PageRun:
+        from backend.utils.telemetry import get_queries
+
+        self.seen_at_start.append(len(get_queries()))
+        get_queries().extend({"sql": "SELECT 1"} for _ in range(50))
+        return PageRun(None, None, 1, 1, 0, 0)
+
+
+@pytest.mark.no_postgres
+def test_worker_run_once_clears_tracked_queries_so_the_loop_never_accumulates_them() -> None:
+    from backend.utils.telemetry import clear_queries
+
+    clear_queries()
+    coordinator = _QueryingCoordinator()
+    loop = HighScaleWorkerLoop(
+        coordinator=coordinator,  # type: ignore[arg-type]
+        service_ids=("svc",),
+        domains=("request",),
+        interval_seconds=0,
+    )
+
+    for _ in range(3):
+        loop.run_once()
+
+    assert coordinator.seen_at_start == [0, 0, 0]
+
+
+@pytest.mark.no_postgres
+def test_pages_per_tick_below_the_service_count_is_raised_to_one_page_per_service() -> None:
+    loop, coordinator = _loop(("svc-a", "svc-b", "svc-c"), ("request",), pages_per_tick=1)
+
+    loop.run_once()
+
+    assert sorted(coordinator.calls) == [("svc-a", "request"), ("svc-b", "request"), ("svc-c", "request")]
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_skips_services_without_a_usable_source(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sources = {
+        "svc-good": {"bucket": "bkt", "prefix": "raw/"},
+        "svc-missing": None,
+        "svc-no-bucket": {"bucket": "", "prefix": "raw/"},
+    }
+    monkeypatch.setenv("HIGH_SCALE_SERVICE_IDS", "svc-missing,svc-good,svc-no-bucket")
+    monkeypatch.setenv("HIGH_SCALE_PAGES_PER_TICK", "1")
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda sid: sources[sid])
+    monkeypatch.setattr("backend.core.fos_client._get_fos_client", lambda _src: MagicMock())
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: MagicMock())
+
+    with caplog.at_level(logging.WARNING, logger=worker._worker_logger.name):
+        built = worker.build_worker_from_environment()
+
+    assert [sid for sid, _ in built._coordinators] == ["svc-good"]
+    assert [sid for sid, _ in built._deletion_sweepers] == ["svc-good"]
+    skipped = [r for r in caplog.records if "without a usable FOS source" in r.getMessage()]
+    assert sorted(r.service_id for r in skipped) == ["svc-missing", "svc-no-bucket"]

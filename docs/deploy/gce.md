@@ -83,6 +83,25 @@ open the firewall to `0.0.0.0/0` for `tcp/80` during the cert handshake.
 For DNS-01 with Cloudflare, add the Caddy `cloudflare` DNS module to the
 custom Caddy image and set `CLOUDFLARE_API_TOKEN` in the env file.
 
+### Origin verification
+
+Caddy trusts `Fastly-Client-IP` only from Fastly's edge ranges, but every
+Fastly customer service connects from those same ranges. Without a shared
+value, another Fastly service pointed at your origin could choose the client
+IP that the invite allowlist and login lockouts see. To close that gap:
+
+1. Generate a long random value and add it to your Fastly service as a
+   request header: **Content → Headers**, type *Request*, action *Set*,
+   destination `http.X-FLA-Origin-Verify`, source `"<value>"`. Activate the
+   version.
+2. Set `FLA_ORIGIN_VERIFY_SECRET=<value>` in `.env`, then recreate Caddy
+   (see [Apply Caddyfile changes](#apply-caddyfile-changes)).
+
+Caddy strips the header before proxying and redacts it from its logs. Leave
+`FLA_ORIGIN_VERIFY_SECRET` unset to keep the edge-range check alone. Set the
+Fastly header before the env value: once the value is set, requests without
+it keep working but fall back to the Fastly POP address for client-IP checks.
+
 ## 5. First deploy + restart flow
 
 ```sh
@@ -144,13 +163,13 @@ COMPOSE=(docker compose -f docker-compose.yml -f docker-compose.prod.yml)
 "${COMPOSE[@]}" up -d --no-deps frontend
 
 # 3. Poll the SAME readiness signal as the Docker healthcheck in
-# docker-compose.prod.yml — NOT `curl .../api/health`, which returns 200 the
-# moment the HTTP server binds and so reports "ready" within seconds while the
-# per-service warm-up loop (`_background_startup` in `backend/core/lifespan.py`) is running.
-# Check the response BODY for the top-level "status":"ok".
+# docker-compose.prod.yml. Check the response BODY, not just the HTTP status:
+# `/api/health` returns 200 the moment the HTTP server binds, but its body says
+# "initializing" until the per-service warm-up loop (`_background_startup` in
+# `backend/core/lifespan.py`) finishes, then the top-level "status":"ok".
 echo "site is serving; waiting for warm-up (safe to Ctrl-C)..."
 for i in $(seq 1 100); do  # 100 * 15s = 25 min budget, matches compose start_period
-  if curl -fsS 'http://localhost:8000/api/health?deep=1&stale_minutes=180' 2>/dev/null | grep -q '^{"status":"ok"'; then
+  if curl -fsS 'http://localhost:8000/api/health' 2>/dev/null | grep -q '^{"status":"ok"'; then
     echo "backend warm after $((i * 15))s"
     exit 0
   fi

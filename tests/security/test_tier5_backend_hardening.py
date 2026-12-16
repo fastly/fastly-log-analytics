@@ -946,7 +946,7 @@ def test_bug_gw_02_and_admin_gateway_caddy_header_hygiene() -> None:
     ):
         assert stripped in admin_gw and admin_gw.index(stripped) < inject_idx, stripped
     assert "request>headers>X-Admin-Gateway-Token delete" in admin_gw
-    assert "request>headers>X-FLA-Admin-Gateway delete" in admin_gw
+    assert "request>headers>X-Fla-Admin-Gateway delete" in admin_gw
 
 
 def test_recursive_cte_anchor_cannot_shadow_disallowed_base_table() -> None:

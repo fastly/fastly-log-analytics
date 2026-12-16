@@ -244,8 +244,9 @@ cd frontend && npm ci && cd ..
 # ...or development mode with hot reload
 ./run.sh --dev
 
-# In a separate terminal, run the stateless ingest worker:
-uv run python -m backend.high_scale.worker
+# In a separate terminal, run the stateless ingest worker. --env-file loads the
+# same .env that ./run.sh sources; drop it if you exported the settings instead.
+uv run --env-file .env python -m backend.high_scale.worker
 ```
 
 Then open **http://localhost:3000**.

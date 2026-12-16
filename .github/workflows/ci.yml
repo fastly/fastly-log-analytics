@@ -662,11 +662,17 @@ jobs:
         run: make cloud-infra-test
 
       - name: Cloud browser engine tests & STATIC_EXPORT verification
+        id: cloud_browser_test
         run: make cloud-browser-test
 
+      # The release build and native acceptance below are independent of the
+      # browser engine unit tests, so they still run (and still fail the job)
+      # when those tests fail; they skip only when an earlier step failed.
       # cargo accepts manifests the Fastly CLI cannot read, so build the release
       # package exactly as a deploy does, with the current Fastly CLI release.
       - name: Install Fastly CLI
+        id: fastly_cli
+        if: ${{ !cancelled() && (steps.cloud_browser_test.outcome == 'success' || steps.cloud_browser_test.outcome == 'failure') }}
         run: |
           FASTLY_CLI_VERSION=18.0.0
           case "$(uname -m)" in
@@ -688,12 +694,16 @@ jobs:
           fastly version
 
       - name: Cloud release build with the Fastly CLI
+        if: ${{ !cancelled() && steps.fastly_cli.outcome == 'success' }}
         run: make cloud-build
 
       - name: Install Cloud acceptance browser
+        id: cloud_playwright
+        if: ${{ !cancelled() && (steps.cloud_browser_test.outcome == 'success' || steps.cloud_browser_test.outcome == 'failure') }}
         run: cd frontend && npx playwright install --with-deps chromium
 
       - name: Cloud native browser acceptance (CSP, engine, runtime)
+        if: ${{ !cancelled() && steps.cloud_playwright.outcome == 'success' }}
         run: make cloud-e2e
 
       - name: Upload Cloud Playwright diagnostics

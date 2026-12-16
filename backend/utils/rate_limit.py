@@ -30,10 +30,21 @@ def normalize_rate_limit_ip(ip_str: str) -> str:
 
 
 class SlidingWindowLimiter:
-    def __init__(self, *, window_s: float, max_keys: int, clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        window_s: float,
+        max_keys: int,
+        clock: Callable[[], float] | None = None,
+        fail_open_on_overflow: bool = False,
+    ) -> None:
         self.window_s = window_s
         self.max_keys = max_keys
         self._clock = clock
+        # Keys that identify a victim rather than the client (e.g. a login email) must
+        # not fail closed on table overflow: a global lock would let anyone who can
+        # fill the table lock out every other key.
+        self.fail_open_on_overflow = fail_open_on_overflow
         self._lock = threading.Lock()
         self._events: cachetools.LRUCache[str, deque[tuple[float, int]]] = cachetools.LRUCache(maxsize=max(1, max_keys))
         self._locks: cachetools.LRUCache[str, float] = cachetools.LRUCache(maxsize=max(1, max_keys))
@@ -188,6 +199,8 @@ class SlidingWindowLimiter:
             self._prune_expired_locks(now)
             cap = max(1, max_locks if max_locks is not None else self.max_keys)
             if not self._evict_or_make_room(key, now, cutoff):
+                if self.fail_open_on_overflow:
+                    return False
                 self._overflow_locked_until = max(self._overflow_locked_until, now + lockout_s)
                 return True
             events.append((now, 1))
@@ -196,6 +209,8 @@ class SlidingWindowLimiter:
             if reached and key not in self._locks:
                 self._single_hit_keys.pop(key, None)
                 if len(self._locks) >= cap:
+                    if self.fail_open_on_overflow:
+                        return False
                     self._overflow_locked_until = max(self._overflow_locked_until, now + lockout_s)
                     return True
                 self._locks._Cache__maxsize = max(1, cap, len(self._locks) + 1)

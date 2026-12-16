@@ -663,7 +663,8 @@ def test_perform_teardown_variants(caplog):
 
     with _mock_teardown_env(remove_logging_se=RuntimeError("upstream 502")) as env:
         events, exc = _consume(orchestrator.perform_teardown(_teardown_state(), "tok"))
-    assert exc is None and env["delete_bucket"].called and any("Warning" in e.get("message", "") for e in events)
+    assert exc is None and not env["delete_bucket"].called and env["delete_cdn"].called
+    assert any("Warning" in e.get("message", "") for e in events)
 
 
 def _drain_with_result(gen):
@@ -707,14 +708,42 @@ def test_perform_teardown_reports_each_failed_step_instead_of_swallowing_it():
     assert failures == [
         "session scoring",
         "logging endpoint removal",
-        "FOS access key deletion",
-        "FOS bucket deletion",
+        "FOS access key deletion (skipped)",
+        "FOS bucket deletion (skipped)",
         "CDN service deletion",
     ]
     warnings = [e["message"] for e in events if e["type"] == "status" and e["message"].startswith("Warning:")]
     for label in ("logging endpoint removal", "FOS access key deletion", "FOS bucket deletion", "CDN service"):
         assert any(label in w for w in warnings), (label, warnings)
     assert any("HTTP 403 DELETE /service/cdn-svc-id" in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    ("opts", "skipped"),
+    [
+        (
+            {"remove_logging": True, "remove_bucket": True, "remove_fos_tokens": True},
+            ["FOS access key deletion (skipped)", "FOS bucket deletion (skipped)"],
+        ),
+        (
+            {"remove_logging": True, "remove_cloud_files": True, "fos_key_ids": ["K1"]},
+            ["FOS access key deletion (skipped)", "cloud files deletion (skipped)"],
+        ),
+    ],
+)
+def test_perform_teardown_keeps_fos_storage_when_logging_endpoint_removal_fails(opts, skipped):
+    with (
+        _mock_teardown_env(remove_logging_se=RuntimeError("HTTP 502 PUT /service/svc/version/3/activate")) as env,
+        patch("backend.provision.orchestrator.delete_fos_prefix") as delete_prefix,
+        patch("backend.provision.orchestrator.ensure_fos_access_key") as ensure_key,
+    ):
+        events, failures = _drain_with_result(orchestrator.perform_teardown(_teardown_state(), "tok", opts=opts))
+    assert failures == ["logging endpoint removal", *skipped]
+    assert not env["delete_bucket"].called and not delete_prefix.called
+    assert not env["delete_key"].called and not ensure_key.called
+    assert not any("access-keys" in call.args[1] for call in env["fastly"].call_args_list)
+    rerun = [e["message"] for e in events if e["type"] == "status" and "Re-run teardown" in e["message"]]
+    assert len(rerun) == 2
 
 
 def test_perform_teardown_reports_left_over_scoring_stores_and_created_key_failures():

@@ -384,7 +384,10 @@ class HighScaleIngestController:
         claim_tokens: Sequence[Any] = (),
         now: datetime | None = None,
         max_dead_letter_ratio: float = HIGH_SCALE_MAX_DEAD_LETTER_RATIO,
+        released_source_keys: set[str] | None = None,
     ) -> BatchIngestResult:
+        # Keys whose claims this call already released or held; a caller cleaning up after a raise must skip them.
+        released = released_source_keys if released_source_keys is not None else set()
         if not sources_payloads:
             pub = PublicationResult(f"{service_id}:{domain}:empty", PublicationStatus.VISIBLE, 0, False)
             return BatchIngestResult(None, pub, 0, 0, 0)  # type: ignore[arg-type]
@@ -421,7 +424,8 @@ class HighScaleIngestController:
                 int,
             ]
         ] = []
-        for descriptor, payload in sources_payloads:
+        budget_deferred: list[SourceObjectDescriptor] = []
+        for source_index, (descriptor, payload) in enumerate(sources_payloads):
             if self._control is None:
                 src_obj = self._ledger.discover(
                     service_id,
@@ -475,7 +479,10 @@ class HighScaleIngestController:
                     src_sibling_quarantined = sibling_decoded.quarantined_rows
                     src_sibling_events = [e for e in sibling_decoded.events if row_matches_serving_domain(sibling, e)]
             except _BatchDecodedLimitExceeded:
-                raise
+                if not per_source_decoded:
+                    raise
+                budget_deferred = [desc for desc, _ in sources_payloads[source_index:]]
+                break
             except ValueError as exc:
                 if len(sources_payloads) == 1:
                     raise
@@ -534,12 +541,34 @@ class HighScaleIngestController:
                     src_sibling_quarantined,
                 )
             )
+        if budget_deferred:
+            deferred_keys = tuple(desc.object_key for desc in budget_deferred)
+            logger.warning(
+                "high-scale batch decoded byte budget reached; deferring remaining sources to a later batch",
+                extra={
+                    "service_id": service_id,
+                    "domain": domain,
+                    "ingested": len(per_source_decoded),
+                    "deferred": len(deferred_keys),
+                },
+            )
+            self._fail_deferred_sources(
+                service_id,
+                deferred_keys,
+                owner.owner_epoch,
+                "deferred: high-scale batch decoded byte budget reached",
+                tokens_by_key,
+                released=released,
+            )
+            sources_payloads = [(it[0], it[1]) for it in per_source_decoded]
         if corrupt_items:
             if not per_source_decoded:
                 raise ValueError(corrupt_items[0][1])
             corrupt_keys = tuple(desc.object_key for desc, _ in corrupt_items)
             corrupt_err = f"high-scale corrupt/oversized source isolated: {corrupt_items[0][1]}"
-            self._fail_deferred_sources(service_id, corrupt_keys, owner.owner_epoch, corrupt_err, tokens_by_key)
+            self._fail_deferred_sources(
+                service_id, corrupt_keys, owner.owner_epoch, corrupt_err, tokens_by_key, released=released
+            )
             sources_payloads = [(it[0], it[1]) for it in per_source_decoded]
         if use_batch_counts and batch_counts and self._control is not None:
             getattr(self._control, "record_source_counts_batch")(
@@ -576,11 +605,13 @@ class HighScaleIngestController:
                                 error=poison_err,
                                 claim_tokens=tuple(tokens_by_key[key] for key in poison_keys if key in tokens_by_key),
                             )
+                            released.update(poison_keys)
                         elif self._control is None and hasattr(self._ledger, "mark_failed"):
                             for p_key in poison_keys:
                                 cur_src = self._ledger.source(service_id, p_key)
                                 if cur_src is not None and cur_src.status == "claimed":
                                     self._ledger.mark_failed(service_id, p_key, cur_src.lease_generation, poison_err)
+                            released.update(poison_keys)
                         sources_payloads = [(it[0], it[1]) for it in healthy_items]
                         source_batches = [(it[2], it[4]) for it in healthy_items]
                         all_events = [e for it in healthy_items for e in it[3].events]
@@ -631,10 +662,14 @@ class HighScaleIngestController:
                     source_keys=object_keys,
                 )
             except Exception as exc:
-                self._fail_deferred_sources(service_id, object_keys, owner.owner_epoch, str(exc), tokens_by_key)
+                self._fail_deferred_sources(
+                    service_id, object_keys, owner.owner_epoch, str(exc), tokens_by_key, released=released
+                )
                 raise
             if not derived_ok:
-                self._fail_deferred_sources(service_id, object_keys, owner.owner_epoch, derived_err, tokens_by_key)
+                self._fail_deferred_sources(
+                    service_id, object_keys, owner.owner_epoch, derived_err, tokens_by_key, released=released
+                )
                 return BatchIngestResult(
                     None,
                     publication,
@@ -719,6 +754,7 @@ class HighScaleIngestController:
                     str(exc),
                     tokens_by_key,
                 )
+                released.update(object_keys)
             raise
         if self._control is not None:
             if derived_ok:
@@ -770,6 +806,8 @@ class HighScaleIngestController:
         owner_epoch: int,
         error: str,
         tokens_by_key: Mapping[str, Any],
+        *,
+        released: set[str],
     ) -> None:
         if self._control is not None:
             self._control.fail_sources_batch(
@@ -779,11 +817,13 @@ class HighScaleIngestController:
                 error=error,
                 claim_tokens=tuple(tokens_by_key[key] for key in object_keys if key in tokens_by_key),
             )
+            released.update(object_keys)
             return
         for key in object_keys:
             cur_src = self._ledger.source(service_id, key)
             if cur_src is not None and cur_src.status == "claimed" and hasattr(self._ledger, "mark_failed"):
                 self._ledger.mark_failed(service_id, key, cur_src.lease_generation, error)
+        released.update(object_keys)
 
     def _cache_pending_payloads(
         self,
@@ -1731,8 +1771,8 @@ class S3SourceObjectLister:
                 if start_after.startswith(resolved_prefix):
                     request["StartAfter"] = start_after
             else:
-                request["PaginationConfig"]["StartingToken"] = listing_cursor
-        page = next(iter(self._client.get_paginator("list_objects_v2").paginate(**request)))
+                request["ContinuationToken"] = listing_cursor
+        page = self._list_first_page(request, domain=domain)
         objects = tuple(
             SourceObjectDescriptor(
                 object_key=item["Key"],
@@ -1743,7 +1783,8 @@ class S3SourceObjectLister:
             for item in page.get("Contents", [])
             if isinstance(item.get("Key"), str)
         )
-        next_cursor = page.get("NextToken")
+        # Raw ListObjectsV2 pages carry NextContinuationToken; botocore only synthesizes NextToken in build_full_result().
+        next_cursor = _next_continuation_token(page)
         if (
             not objects
             and next_cursor is None
@@ -1772,7 +1813,7 @@ class S3SourceObjectLister:
                         for item in backscan_page.get("Contents", [])
                         if isinstance(item.get("Key"), str)
                     )
-                    next_cursor = backscan_page.get("NextToken")
+                    next_cursor = _next_continuation_token(backscan_page)
         if domain not in RUM_SOURCE_DOMAINS:
             return SourceObjectPage(objects, next_cursor)
         if reinspect:
@@ -1795,6 +1836,21 @@ class S3SourceObjectLister:
             next_reinspection_cursor=reinspection_cursor or INITIAL_SOURCE_CURSOR,
             forward_pages_since_reinspection=forward_pages_since_reinspection + 1,
         )
+
+    def _list_first_page(self, request: dict[str, Any], *, domain: str) -> Mapping[str, Any]:
+        try:
+            return next(iter(self._client.get_paginator("list_objects_v2").paginate(**request)))
+        except Exception as exc:
+            if "ContinuationToken" not in request or _client_error_code(exc) != "InvalidArgument":
+                raise
+        # A saved token goes stale when the bucket or prefix changes or the token expires; relisting
+        # from the prefix start is safe because already-ingested sources are deduplicated downstream.
+        logger.warning(
+            "high-scale source listing rejected saved continuation token; relisting from prefix start",
+            extra={"bucket": self._bucket, "prefix": request["Prefix"], "domain": domain},
+        )
+        fresh_request = {key: value for key, value in request.items() if key != "ContinuationToken"}
+        return next(iter(self._client.get_paginator("list_objects_v2").paginate(**fresh_request)))
 
     def _key(self, key: str) -> str:
         normalized = key.lstrip("/")
@@ -1849,6 +1905,11 @@ def _source_checksum(item: dict[str, object]) -> str:
     if isinstance(etag, str) and etag:
         return f"etag:{etag.strip(chr(34))}"
     raise ValueError("source object listing item has no checksum or ETag")
+
+
+def _next_continuation_token(page: Mapping[str, Any]) -> str | None:
+    token = page.get("NextContinuationToken") if page.get("IsTruncated") else None
+    return token if isinstance(token, str) and token else None
 
 
 class SourceObjectReader(Protocol):
@@ -2191,6 +2252,7 @@ class HighScaleWorkerCoordinator:
                     del read_results
 
                     if valid_payloads:
+                        released_keys: set[str] = set()
                         try:
                             ingest_kwargs: dict[str, Any] = {}
                             if partition_id != "default":
@@ -2217,6 +2279,7 @@ class HighScaleWorkerCoordinator:
                                     else ()
                                 ),
                                 now=now,
+                                released_source_keys=released_keys,
                                 **ingest_kwargs,
                             )
                             if getattr(batch_res, "derived_publication_complete", True):
@@ -2246,23 +2309,32 @@ class HighScaleWorkerCoordinator:
                                     continue
                                 except Exception:
                                     logger.debug("mark_missing after single-object ValueError failed", exc_info=True)
-                            if self._control is not None and hasattr(self._control, "fail_sources_batch"):
+                            unreleased_keys = tuple(
+                                src.object_key for src, _ in valid_payloads if src.object_key not in released_keys
+                            )
+                            if (
+                                unreleased_keys
+                                and self._control is not None
+                                and hasattr(self._control, "fail_sources_batch")
+                            ):
                                 try:
                                     self._control.fail_sources_batch(
                                         service_id,
-                                        tuple(src.object_key for src, _ in valid_payloads),
+                                        unreleased_keys,
                                         expected_owner_epoch=epoch,
                                         error=str(exc),
                                         claim_tokens=tuple(
-                                            claim_tokens_by_key[src.object_key]
-                                            for src, _ in valid_payloads
-                                            if src.object_key in claim_tokens_by_key
+                                            claim_tokens_by_key[key]
+                                            for key in unreleased_keys
+                                            if key in claim_tokens_by_key
                                         ),
                                     )
                                 except Exception:
                                     logger.debug("fail_sources_batch after ingest_batch error failed", exc_info=True)
                             elif self._control is None and hasattr(self._ledger, "mark_failed"):
                                 for src, _ in valid_payloads:
+                                    if src.object_key in released_keys:
+                                        continue
                                     cur = self._ledger.source(service_id, src.object_key)
                                     if cur is not None:
                                         self._ledger.mark_failed(

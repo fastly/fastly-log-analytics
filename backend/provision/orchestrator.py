@@ -881,7 +881,9 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
     """Tear down Fastly resources, yielding events; return the labels of steps that failed.
 
     Every delete helper treats an already-deleted resource as success, so a caller can re-run
-    teardown after fixing whatever made a step fail.
+    teardown after fixing whatever made a step fail. When logging endpoint removal fails, FOS key
+    and bucket deletion are skipped (and reported as failures) so a still-active endpoint is never
+    left pointing at deleted storage.
     """
     if opts is None:
         opts = {
@@ -898,6 +900,17 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
         failures.append(label)
         return {"type": "status", "message": f"Warning: {label} failed: {redact_error_text(exc)}"}
 
+    def _skipped_for_logging(label: str) -> dict:
+        failures.append(f"{label} (skipped)")
+        return {
+            "type": "status",
+            "message": (
+                f"Warning: {label} skipped because logging endpoint removal failed and the endpoint may still "
+                "be writing to this bucket. Re-run teardown after the logging endpoint is removed."
+            ),
+        }
+
+    logging_removal_failed = False
     total_steps = 5
     yield {"type": "progress", "current": 1, "total": total_steps}
     scoring_meta = state.get("scoring") or {}
@@ -947,6 +960,7 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
                 remove_rum=opts.get("remove_rum", True),
             )
         except Exception as exc:
+            logging_removal_failed = True
             yield _failed("logging endpoint removal", exc)
     yield {"type": "progress", "current": 3, "total": total_steps}
     step(
@@ -954,7 +968,9 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
         total_steps,
         "Deleting FOS access keys" if opts.get("remove_fos_tokens") else "Skipping FOS access keys deletion",
     )
-    if opts.get("fos_key_ids"):
+    if logging_removal_failed and (opts.get("fos_key_ids") or opts.get("remove_fos_tokens")):
+        yield _skipped_for_logging("FOS access key deletion")
+    elif opts.get("fos_key_ids"):
         for key_id in opts["fos_key_ids"]:
             try:
                 yield from run_with_events(delete_fos_access_key, key_id, token)
@@ -976,7 +992,9 @@ def perform_teardown(state: dict, token: str, opts: dict | None = None):
     step(4, total_steps, "Deleting FOS bucket" if opts.get("remove_bucket") else "Skipping FOS bucket deletion")
     remove_bucket = bool(opts.get("remove_bucket"))
     remove_cloud_files = not remove_bucket and bool(opts.get("remove_cloud_files"))
-    if (remove_bucket or remove_cloud_files) and state.get("fos_bucket_name"):
+    if (remove_bucket or remove_cloud_files) and state.get("fos_bucket_name") and logging_removal_failed:
+        yield _skipped_for_logging("FOS bucket deletion" if remove_bucket else "cloud files deletion")
+    elif (remove_bucket or remove_cloud_files) and state.get("fos_bucket_name"):
         bucket_label = "FOS bucket deletion" if remove_bucket else "cloud files deletion"
         temp_key = None
         try:

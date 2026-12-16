@@ -308,7 +308,10 @@ def test_ingest_batch_and_flush_snapshot_cap_cumulative_decoded_bytes(monkeypatc
     serving = ClickHousePublication(
         InMemoryBatchManifestStore(),
         SimpleNamespace(
-            execute=lambda *a, **kw: [], insert_rows=lambda *a, **kw: None, delete_batch_rows=lambda *a, **kw: None
+            execute=lambda *a, **kw: [],
+            insert=lambda batch: InsertReceipt(batch.batch_id, len(batch.rows), batch.digest),
+            insert_rows=lambda *a, **kw: None,
+            delete_batch_rows=lambda *a, **kw: None,
         ),
     )
     ctrl = HighScaleIngestController(
@@ -322,9 +325,24 @@ def test_ingest_batch_and_flush_snapshot_cap_cumulative_decoded_bytes(monkeypatc
     d2 = SourceObjectDescriptor("raw/request/2.gz", "sha256:2", len(gz2), "v1")
 
     monkeypatch.setattr(coord_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", len(line) * 50)
-    with pytest.raises(ValueError, match="exceeds"):
-        ctrl.ingest_batch(service_id="svc-cap", domain="request", sources_payloads=[(d1, gz1), (d2, gz2)])
+    deferred_batch = ctrl.ingest_batch(service_id="svc-cap", domain="request", sources_payloads=[(d1, gz1), (d2, gz2)])
+    assert deferred_batch.sources_count == 1
+    assert ledger.source("svc-cap", d1.object_key).status == "acknowledged"
+    deferred = ledger.source("svc-cap", d2.object_key)
+    assert deferred.status == "discovered"
+    assert deferred.last_error is not None and deferred.last_error.startswith("deferred:")
+    retried = ctrl.ingest_batch(service_id="svc-cap", domain="request", sources_payloads=[(d2, gz2)])
+    assert retried.sources_count == 1
+    assert ledger.source("svc-cap", d2.object_key).status == "acknowledged"
 
+    d_single = SourceObjectDescriptor("raw/request/single.gz", "sha256:single", len(gz1), "v1")
+    monkeypatch.setattr(coord_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", len(line) * 10)
+    with pytest.raises(ValueError, match="exceeds"):
+        ctrl.ingest_batch(service_id="svc-cap", domain="request", sources_payloads=[(d_single, gz1)])
+    monkeypatch.setattr(coord_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", len(line) * 50)
+
+    d1 = SourceObjectDescriptor("raw/request/3.gz", "sha256:3", len(gz1), "v1")
+    d2 = SourceObjectDescriptor("raw/request/4.gz", "sha256:4", len(gz2), "v1")
     ledger.discover("svc-cap", "request", d1.object_key, d1.checksum, size_bytes=len(gz1), version="v1")
     ledger.claim("svc-cap", d1.object_key, "w1")
     ledger.mark_appended("svc-cap", d1.object_key, 1)

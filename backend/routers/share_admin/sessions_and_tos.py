@@ -201,7 +201,7 @@ def share_login(payload: ShareLoginPayload, request: Request, response: Response
     if not mgr.is_sharing_active():
         _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), "sharing disabled", ip=ip)
         raise HTTPException(status_code=403, detail={"error": "sharing_disabled"})
-    locked, remaining = mgr.check_rate_limit(ip)
+    locked, remaining = mgr.check_rate_limit(ip, payload.email)
     if locked:
         _audit(None, "LOGIN_FAIL", _safe_audit_email(payload.email), f"locked out (remaining {remaining}s)", ip=ip)
         raise HTTPException(

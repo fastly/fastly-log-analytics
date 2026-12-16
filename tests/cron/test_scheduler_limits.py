@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from backend.core.request_telemetry import current_attribution
-from backend.cron.jobs.rum_ledger import _discover_high_scale_prefix
+from backend.cron.jobs.rum_ledger import _discover_high_scale_prefix, _discover_high_scale_prefix_with_completion
 from backend.cron.jobs.sync import _run_full_sweep, discover_prefix
 from backend.cron.scheduler import lifecycle as sched_lifecycle
 
@@ -122,6 +122,25 @@ def test_discover_prefix_enforces_max_seconds_with_partial_sweep(monkeypatch):
 
     assert discovered == 3
     assert len(lister.calls) == 1
+
+
+@pytest.mark.no_postgres
+def test_discover_prefix_reports_whether_the_listing_reached_the_end_of_the_prefix(monkeypatch):
+    clock = {"now": 0.0}
+    monkeypatch.setattr("backend.cron.jobs.rum_ledger.time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    pages = [(_make_objects(0, 3), "1"), (_make_objects(3, 3), None)]
+
+    class _SlowLister(_FakeLister):
+        def list_source_objects(self, *args, **kwargs):
+            clock["now"] += 5.0
+            return super().list_source_objects(*args, **kwargs)
+
+    _patch_discovery(monkeypatch, _SlowLister(pages), _FakeControlPlane())
+    assert _discover_high_scale_prefix_with_completion("svc-lim", domain="request", max_seconds=10.0) == (6, True)
+
+    clock["now"] = 0.0
+    _patch_discovery(monkeypatch, _SlowLister(pages), _FakeControlPlane())
+    assert _discover_high_scale_prefix_with_completion("svc-lim", domain="request", max_seconds=5.0) == (3, False)
 
 
 def test_run_full_sweep_uses_config_overrides_and_records_partial_sweep(monkeypatch):

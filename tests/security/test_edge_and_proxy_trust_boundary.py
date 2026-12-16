@@ -663,6 +663,7 @@ def test_caddyfile_route_order_nonpublic_fcip_and_refresh_fastly_cidrs_compat() 
 
     caddy_text = (REPO_ROOT / "Caddyfile").read_text(encoding="utf-8")
     assert refresh_fastly_cidrs.MATCHER_BLOCK_RE.search(caddy_text) is not None
+    assert refresh_fastly_cidrs.V6_MATCHER_BLOCK_RE.search(caddy_text) is not None
     assert "@nonpublic_fcip" in caddy_text
     assert "route {" in caddy_text
     assert "header_up X-Forwarded-For {http.request.header.X-Forwarded-For}" in caddy_text
@@ -676,6 +677,7 @@ def test_caddyfile_route_order_nonpublic_fcip_and_refresh_fastly_cidrs_compat() 
         encoding="utf-8"
     )
     assert "@nonpublic_fcip" in pub_gw_txt
+    assert refresh_fastly_cidrs.GATEWAY_MATCHER_BLOCK_RE.search(pub_gw_txt) is not None
 
     for rel in (
         "deploy/chart/fastly-log-analytics/templates/public-gateway.yaml",

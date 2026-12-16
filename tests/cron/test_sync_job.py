@@ -161,6 +161,122 @@ def test_log_discovery_records_error_when_discover_prefix_raises(monkeypatch, st
     assert "FOS 503" in kwargs["error_message"]
 
 
+@pytest.mark.no_postgres
+def test_backfill_partitions_cover_every_overlapping_minute_using_whole_hours_where_possible():
+    from backend.cron.jobs.sync import _backfill_partitions
+
+    start = datetime(2026, 11, 3, 9, 58, 30, tzinfo=UTC)
+    end = datetime(2026, 11, 3, 11, 1, 15, tzinfo=UTC)
+
+    assert [prefix for _, prefix in _backfill_partitions(start, end)] == [
+        "raw/request/year=2026/month=11/day=03/hour=09/minute=58/",
+        "raw/request/year=2026/month=11/day=03/hour=09/minute=59/",
+        "raw/request/year=2026/month=11/day=03/hour=10/",
+        "raw/request/year=2026/month=11/day=03/hour=11/minute=00/",
+        "raw/request/year=2026/month=11/day=03/hour=11/minute=01/",
+    ]
+    assert [prefix for _, prefix in _backfill_partitions(start, end.replace(minute=0, second=0))] == [
+        "raw/request/year=2026/month=11/day=03/hour=09/minute=58/",
+        "raw/request/year=2026/month=11/day=03/hour=09/minute=59/",
+        "raw/request/year=2026/month=11/day=03/hour=10/",
+    ]
+
+
+@pytest.mark.no_postgres
+def test_backfill_logs_scans_the_requested_window_instead_of_the_last_five_minutes(monkeypatch, stub_sync_env):
+    disc = MagicMock(return_value=(3, True))
+    monkeypatch.setattr("backend.cron.jobs.sync._discover_high_scale_prefix_with_completion", disc)
+
+    _run_log_discovery_cron.__wrapped__(
+        "svc-1", force=True, run_id=7, start_time="2026-11-03T09:59:00Z", end_time="2026-11-03T11:00:00Z"
+    )
+
+    assert [c.kwargs["prefix_subpath"] for c in disc.call_args_list] == [
+        "raw/request/year=2026/month=11/day=03/hour=09/minute=59/",
+        "raw/request/year=2026/month=11/day=03/hour=10/",
+    ]
+    assert all(0 < c.kwargs["max_seconds"] <= 180 for c in disc.call_args_list)
+    args, kwargs = stub_sync_env["log"].call_args
+    assert args[3] == "success"
+    assert kwargs["files_downloaded"] == 6
+    assert kwargs["summary"].startswith("Backfilled 2026-11-03T09:59:00+00:00 to 2026-11-03T11:00:00+00:00")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("start_time", "end_time", "reason"),
+    [
+        ("not-a-time", "2026-11-03T11:00:00Z", "Invalid backfill start_time"),
+        ("2026-11-03T11:00:00Z", "2026-11-03T10:00:00Z", "earlier than end_time"),
+        ("2026-10-01T00:00:00Z", "2026-11-03T00:00:00Z", "exceeds 7 days"),
+    ],
+)
+def test_backfill_logs_rejects_an_unusable_window_without_listing(
+    monkeypatch, stub_sync_env, start_time, end_time, reason
+):
+    disc = MagicMock(return_value=(0, True))
+    monkeypatch.setattr("backend.cron.jobs.sync._discover_high_scale_prefix_with_completion", disc)
+
+    _run_log_discovery_cron.__wrapped__("svc-1", force=True, run_id=7, start_time=start_time, end_time=end_time)
+
+    disc.assert_not_called()
+    args, kwargs = stub_sync_env["log"].call_args
+    assert args[3] == "error"
+    assert kwargs["summary"] == "Backfill window rejected"
+    assert reason in kwargs["error_message"]
+
+
+@pytest.mark.no_postgres
+def test_backfill_logs_reports_where_to_resume_when_the_time_budget_runs_out(monkeypatch, stub_sync_env):
+    import backend.cron.jobs.sync as sync_mod
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(sync_mod.time, "monotonic", lambda: clock["now"])
+
+    def slow_discover(*_args, max_seconds, **_kwargs):
+        clock["now"] += min(100.0, max_seconds)
+        return 2, max_seconds >= 100.0
+
+    disc = MagicMock(side_effect=slow_discover)
+    monkeypatch.setattr("backend.cron.jobs.sync._discover_high_scale_prefix_with_completion", disc)
+
+    _run_log_discovery_cron.__wrapped__(
+        "svc-1", force=True, run_id=7, start_time="2026-11-03T09:58:00Z", end_time="2026-11-03T10:00:00Z"
+    )
+
+    assert disc.call_count == 2
+    args, kwargs = stub_sync_env["log"].call_args
+    assert args[3] == "warning"
+    assert kwargs["files_downloaded"] == 4
+    assert "run it again from 2026-11-03T09:59:00+00:00 to 2026-11-03T10:00:00+00:00" in kwargs["summary"]
+
+
+@pytest.mark.no_postgres
+def test_backfill_succeeds_when_the_last_partition_finishes_listing_right_at_the_deadline(monkeypatch, stub_sync_env):
+    import backend.cron.jobs.sync as sync_mod
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(sync_mod.time, "monotonic", lambda: clock["now"])
+
+    def discover(*_args, **_kwargs):
+        clock["now"] += 90.0
+        return 2, True
+
+    disc = MagicMock(side_effect=discover)
+    monkeypatch.setattr("backend.cron.jobs.sync._discover_high_scale_prefix_with_completion", disc)
+
+    _run_log_discovery_cron.__wrapped__(
+        "svc-1", force=True, run_id=7, start_time="2026-11-03T09:58:00Z", end_time="2026-11-03T10:00:00Z"
+    )
+
+    assert disc.call_count == 2
+    assert clock["now"] == 1000.0 + sync_mod._BACKFILL_MAX_SECONDS
+    args, kwargs = stub_sync_env["log"].call_args
+    assert args[3] == "success"
+    assert kwargs["files_downloaded"] == 4
+    assert "run it again" not in kwargs["summary"]
+
+
 def test_full_sweep_refuses_when_dev_no_crons(monkeypatch):
     monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
     get_src = MagicMock()

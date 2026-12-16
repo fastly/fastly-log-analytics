@@ -35,13 +35,13 @@ Routes are in [`backend/routers/share_admin/sessions_and_tos.py`](../../backend/
 |---|---|
 | `GET /api/share/auth-config` | Unauthenticated: `passcode_enabled`, `providers`. |
 | `POST /api/share/claim/{token}` | Unauthenticated one-shot reveal (`ShareClaimResponse`); 404 `invalid_or_used`, 410 `invite_gone` for a revoked or deleted invite. |
-| `POST /api/share/login` | Passcode login. Checks the invite's CIDR whitelist, the per-IP rate limit, and the global session cap. Returns `{ok, name, email, tos_pending, tos, service_ids, redirect}`; the session id is never in the body. |
+| `POST /api/share/login` | Passcode login. Checks the invite's CIDR whitelist, the per-IP and per-email lockouts, and the global session cap. Returns `{ok, name, email, tos_pending, tos, service_ids, redirect}`; the session id is never in the body. |
 | `GET /api/share/tos`, `POST /api/share/acknowledge` | Current terms; accept (`400 invalid_tos_version` on mismatch). |
 | `GET /api/share/heartbeat` | Liveness; refreshes the idle deadline only when the request carries `X-User-Active: 1`. |
 | `POST /api/share/logout` | Ends the session and clears both cookies. |
 | `GET /api/share/oauth/authorize`, `/oauth/callback` | SSO. |
 
-Passcodes are hashed with argon2id (legacy scrypt hashes are verified and rehashed on login). The per-IP limiter locks an address for 5 minutes after 5 failures within 60 seconds (`LOGIN_FAILURE_*` in [`backend/utils/tunnel/__init__.py`](../../backend/utils/tunnel/__init__.py)), returning 429 with `Retry-After`. Sessions, invites, terms versions and the audit trail (`remote_share_audit_logs`, including login success/failure, terms acceptance and session events) are PostgreSQL tables in [`backend/core/share_db/`](../../backend/core/share_db/). Admin-side paths (`/api/admin/share/*`) are blocked for analysts.
+Passcodes are hashed with argon2id (legacy scrypt hashes are verified and rehashed on login). The per-IP limiter locks an address for 5 minutes after 5 failures within 60 seconds (`LOGIN_FAILURE_*` in [`backend/utils/tunnel/__init__.py`](../../backend/utils/tunnel/__init__.py)). A second limiter keys on the submitted email (trimmed, case-insensitive) and locks it for 15 minutes after 10 failures within 15 minutes (`EMAIL_LOGIN_*`), so rotating client IPs cannot keep guessing one analyst's passcode. Both return 429 with `Retry-After`, reporting the longer lock when both apply. Anyone who knows an analyst's email can lock that email for 15 minutes; the looser thresholds limit that, and the lockout never reveals whether the email exists. Sessions, invites, terms versions and the audit trail (`remote_share_audit_logs`, including login success/failure, terms acceptance and session events) are PostgreSQL tables in [`backend/core/share_db/`](../../backend/core/share_db/). Admin-side paths (`/api/admin/share/*`) are blocked for analysts.
 
 ## Tests
 

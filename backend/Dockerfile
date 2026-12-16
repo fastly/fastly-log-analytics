@@ -154,6 +154,8 @@ COPY --chown=app:app compute/scorer/matrix.default.json ./compute/scorer/matrix.
 COPY --from=scorer-builder --chown=app:app /session-scorer.tar.gz ./compute/scorer/pkg/session-scorer.tar.gz
 
 COPY --chown=app:app catalog_data/ ./catalog_data/
+# backend/core/fos_client.py resolves bundled ASN org names from this frontend asset.
+COPY --chown=app:app frontend/public/geo/asn-names.tsv ./frontend/public/geo/
 COPY --chown=app:app backend/ ./backend/
 
 # Route allocations through jemalloc so freed memory pages are returned to the OS

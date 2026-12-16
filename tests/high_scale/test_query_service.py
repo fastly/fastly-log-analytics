@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import re
 import sqlite3
@@ -14,10 +15,14 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
+from backend import config
+from backend.core import clickhouse as ch
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates
-from backend.core.request_telemetry import Attribution, current_attribution, current_clickhouse_scope
+from backend.core.metadata import usage_log
+from backend.core.request_telemetry import Attribution, HighScaleSections, current_attribution, current_clickhouse_scope
 from backend.high_scale import dashboard, network, origin, security
 from backend.high_scale import insights as hs_insights
 from backend.high_scale import performance as hs_performance
@@ -79,6 +84,7 @@ from backend.models.analytics import (
 )
 from backend.models.common import FilterSpec
 from backend.repositories.insights import registry
+from backend.utils import telemetry
 from backend.utils.telemetry import get_page_load_id, set_page_load_id
 from tests.high_scale import test_ingest_controller as ingest_cases
 
@@ -143,6 +149,40 @@ def test_request_fact_cursor_uses_recovered_millisecond_timestamp() -> None:
     assert "custom_fields['ts_ms']" in client.sql
     assert client.params["cursor_scan_timestamp"] == cursor_ts.replace(microsecond=0)
     assert client.params["scan_start"] == cursor_ts.replace(microsecond=0)
+
+
+@pytest.mark.no_postgres
+def test_request_facts_telemetry_is_logged_once_per_query_after_tracked_query_cap(monkeypatch) -> None:
+    logged: list[str] = []
+    monkeypatch.setattr(usage_log, "log_telemetry_query", lambda **kw: logged.append(kw["sql"]))
+    settings = config.ClickHouseConfig(
+        host="localhost", port=8123, database="analytics", user="default", password="", secure=False,
+        pool_max_size=1, pool_timeout_s=0.05,
+    )  # fmt: skip
+    client = ch.ClickHouseClient(
+        settings, transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"data": []}))
+    )
+    t0, t1 = datetime(2026, 9, 11, 20, 0, tzinfo=UTC), datetime(2026, 9, 11, 21, 0, tzinfo=UTC)
+
+    def run_capped_requests() -> None:
+        telemetry.start_call_tracking()
+        set_page_load_id("page-cap")
+        telemetry.get_queries().extend({"sql": "filler"} for _ in range(telemetry.MAX_TRACKED_QUERIES))
+        sections = HighScaleSections("svc", "logs")
+        for _ in range(2):
+            sections.run(
+                "facts",
+                lambda: query_request_facts(
+                    client, service_id="svc", start=t0, end=t1, cursor_secret=b"secret", watermark=_watermark()
+                ),
+            )
+        assert len(telemetry.get_queries()) == telemetry.MAX_TRACKED_QUERIES
+
+    try:
+        contextvars.copy_context().run(run_capped_requests)
+    finally:
+        client.close()
+    assert len(logged) == 2 and all("FROM request_facts" in sql for sql in logged)
 
 
 @pytest.mark.no_postgres

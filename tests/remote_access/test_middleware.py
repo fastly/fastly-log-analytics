@@ -483,6 +483,32 @@ def test_origin_rate_limit_and_hardening_headers(client):
 
 
 @pytest.mark.security_regression
+@pytest.mark.no_postgres
+def test_share_login_locks_an_email_guessed_from_rotating_ips(monkeypatch):
+    import backend.core.oauth as oauth_registry
+    from backend.routers.share_admin.sessions_and_tos import share_auth_router
+
+    monkeypatch.setattr(oauth_registry, "passcode_login_enabled", lambda: True)
+    monkeypatch.setattr(tunnel.TunnelManager, "is_sharing_active", lambda self, **_kw: True)
+    monkeypatch.setattr(share_db, "get_remote_invite_by_email_passcode", lambda *_a, **_kw: None)
+    monkeypatch.setattr(share_db, "log_share_audit_event", lambda **_kw: None)
+    monkeypatch.setattr(share_db, "get_sharing_enabled", lambda **_kw: None)
+    monkeypatch.setattr(share_db, "get_sharing_public_endpoint", lambda **_kw: None)
+    app = FastAPI()
+    app.include_router(share_auth_router)
+
+    statuses, last = [], None
+    for i in range(tunnel.EMAIL_LOGIN_FAILURE_THRESHOLD + 1):
+        with TestClient(app, client=(f"198.51.100.{i}", 50000)) as rotating:
+            last = rotating.post("/api/share/login", json={"email": "analyst@example.com", "passcode": f"guess-{i}"})
+        statuses.append(last.status_code)
+
+    assert statuses == [401] * tunnel.EMAIL_LOGIN_FAILURE_THRESHOLD + [429]
+    assert last.json()["detail"]["error"] == "rate_limited"
+    assert tunnel.LOGIN_LOCKOUT_S < last.json()["detail"]["retry_after_s"] <= tunnel.EMAIL_LOGIN_LOCKOUT_S
+
+
+@pytest.mark.security_regression
 def test_share_login_brute_force_lockout_shape_matches_e2e(client):
     _start_share()
     statuses, first_429 = [], None

@@ -1,16 +1,25 @@
 {{- define "fastly-log-analytics.publicGatewayCaddyfile" -}}
+{{- range .Values.publicGateway.trustedProxies }}
+{{- if has (toString .) (list "0.0.0.0/0" "::/0") }}
+{{- fail (printf "publicGateway.trustedProxies must not contain %s: every client could then choose its own address" .) }}
+{{- end }}
+{{- end -}}
 {
   admin off
   auto_https off
+  {{- with .Values.publicGateway.trustedProxies }}
   servers {
-    trusted_proxies static 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+    trusted_proxies static {{ join " " . }}
+    trusted_proxies_strict
   }
+  {{- end }}
   log {
     format filter {
       wrap json
       fields {
         request>headers>X-Admin-Gateway-Token delete
-        request>headers>X-FLA-Admin-Gateway delete
+        request>headers>X-Fla-Admin-Gateway delete
+        request>headers>X-Fla-Origin-Verify delete
       }
     }
   }
@@ -49,6 +58,9 @@
     not path_regexp cmcd_disable /cmcd/disable$
   }
   encode @compressible zstd gzip
+  # The admin-gateway image has no caddy-ratelimit plugin, so unlike the
+  # compose Caddyfile there is no rate_limit on /api/share/login here. The
+  # backend's per-IP and per-email login lockouts are the throttle.
   route {
     request_header -X-Admin-Gateway-Token
     request_header -X-FLA-Admin-Gateway
@@ -72,6 +84,16 @@
       client_ip 23.235.32.0/20 43.249.72.0/22 90.98.0.0/17 90.98.128.0/18 103.244.50.0/24 103.245.222.0/23 103.245.224.0/24 104.156.80.0/20 140.248.64.0/18 140.248.128.0/17 146.75.0.0/17 151.101.0.0/16 157.52.64.0/18 167.82.0.0/17 167.82.128.0/20 167.82.160.0/20 167.82.224.0/20 172.111.64.0/18 185.31.16.0/22 199.27.72.0/21 199.232.0.0/16 2a04:4e40::/32 2a04:4e42::/32
     }
     request_header @from_fastly_edge X-Forwarded-For {http.request.header.Fastly-Client-IP}
+    {{- if .Values.publicGateway.originVerify.existingSecret }}
+    # Any Fastly service can reach this origin from the edge ranges; only the
+    # operator's own service knows the origin-verify value. Kept out of
+    # @from_fastly_edge, which scripts/refresh_fastly_cidrs.py rewrites.
+    @origin_unverified {
+      expression `{env.FLA_ORIGIN_VERIFY_SECRET} == "" || {http.request.header.X-FLA-Origin-Verify} != {env.FLA_ORIGIN_VERIFY_SECRET}`
+    }
+    request_header @origin_unverified X-Forwarded-For {client_ip}
+    {{- end }}
+    request_header -X-FLA-Origin-Verify
     @api path /api/* /js/* /rum-beacon
     reverse_proxy @api {{ include "fastly-log-analytics.fullname" . }}-backend:8000 {
       header_up X-Forwarded-For {http.request.header.X-Forwarded-For}
@@ -139,6 +161,14 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          {{- with .Values.publicGateway.originVerify.existingSecret }}
+          env:
+            - name: FLA_ORIGIN_VERIFY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.publicGateway.originVerify.secretKey | quote }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080

@@ -36,7 +36,7 @@ from backend.cron.jobs._common import (
     _refuse_if_dev_no_crons,
     _resolve_sync_hook,
 )
-from backend.cron.jobs.rum_ledger import _discover_high_scale_prefix
+from backend.cron.jobs.rum_ledger import _discover_high_scale_prefix, _discover_high_scale_prefix_with_completion
 from backend.cron.scheduler import (
     _claim_heavy_refresh,
     _display_label,
@@ -116,6 +116,75 @@ def discover_prefix(
     return _discover_high_scale_prefix(service_id, domain="request", prefix_subpath=prefix_subpath, **kwargs)
 
 
+_BACKFILL_MAX_WINDOW = timedelta(days=7)
+# A backfill holds the log_discovery lease, so periodic discovery waits for it.
+# Staying well under that pass's 5-minute lookback keeps the minutes that land
+# meanwhile inside the next periodic scan.
+_BACKFILL_MAX_SECONDS = 180.0
+
+
+def _backfill_window(start_time: str | None, end_time: str | None, now: datetime) -> tuple[datetime, datetime]:
+    """Resolve an operator-requested backfill range; an omitted end means now, an omitted start 5 minutes before it."""
+    start = parse_iso_utc(start_time) if start_time else None
+    end = parse_iso_utc(end_time) if end_time else None
+    if start_time and start is None:
+        raise ValueError(f"Invalid backfill start_time {start_time!r}; expected an ISO-8601 timestamp")
+    if end_time and end is None:
+        raise ValueError(f"Invalid backfill end_time {end_time!r}; expected an ISO-8601 timestamp")
+    end = min(end or now, now)
+    start = start or end - timedelta(minutes=5)
+    if start >= end:
+        raise ValueError("Backfill start_time must be earlier than end_time and not in the future")
+    if end - start > _BACKFILL_MAX_WINDOW:
+        raise ValueError(
+            f"Backfill window {start.isoformat()} to {end.isoformat()} exceeds "
+            f"{_BACKFILL_MAX_WINDOW.days} days; split it into smaller windows"
+        )
+    return start, end
+
+
+def _backfill_partitions(start: datetime, end: datetime) -> list[tuple[datetime, str]]:
+    """Every minute partition overlapping ``[start, end)``, listed as whole hours where an hour is fully covered."""
+    from backend.provision.cli import hour_list_prefix, minute_list_prefix
+
+    cursor = start.replace(second=0, microsecond=0)
+    cover_end = end.replace(second=0, microsecond=0)
+    if cover_end < end:
+        cover_end += timedelta(minutes=1)
+    partitions: list[tuple[datetime, str]] = []
+    while cursor < cover_end:
+        if cursor.minute == 0 and cursor + timedelta(hours=1) <= cover_end:
+            partitions.append((cursor, hour_list_prefix(cursor)))
+            cursor += timedelta(hours=1)
+        else:
+            partitions.append((cursor, minute_list_prefix(cursor)))
+            cursor += timedelta(minutes=1)
+    return partitions
+
+
+def _discover_backfill_window(
+    service_id: str,
+    start: datetime,
+    end: datetime,
+    *,
+    max_seconds: float = _BACKFILL_MAX_SECONDS,
+) -> tuple[int, datetime | None]:
+    """Discover every partition in the window; return the count and, if the budget ran out, where to resume."""
+    deadline = time.monotonic() + max_seconds
+    discovered = 0
+    for partition_start, prefix in _backfill_partitions(start, end):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return discovered, partition_start
+        count, listed_to_end = _discover_high_scale_prefix_with_completion(
+            service_id, domain="request", prefix_subpath=prefix, max_seconds=remaining
+        )
+        discovered += count
+        if not listed_to_end:
+            return discovered, partition_start
+    return discovered, None
+
+
 def _is_batch_due(service_id: str, cfg: dict[str, Any] | None = None) -> bool:
     """Return True when a periodic Fastly log batch is actively expected to land in FOS."""
     status = svcconfig.get_status(service_id)
@@ -142,7 +211,8 @@ def _run_log_discovery_cron(
     start_time: str | None = None,
     end_time: str | None = None,
 ) -> None:
-    del delete_after, end_time
+    del delete_after
+    requested_window = (start_time, end_time) if (start_time or end_time) else None
     if _refuse_if_dev_no_crons(service_id, "sync"):
         return
 
@@ -196,33 +266,57 @@ def _run_log_discovery_cron(
             from backend.provision.cli import minute_list_prefix
 
             try:
-                adaptive = sync_cfg.get("polling_mode", "adaptive") == "adaptive" and not is_manual
-                due_batch = adaptive and _is_batch_due(service_id, cfg)
-                poll_started = time.monotonic()
-                for poll_index in range(3):
-                    if poll_index:
-                        if not adaptive or poll_index > 2 or time.monotonic() - poll_started + 1.5 > 20:
-                            break
-                        time.sleep(1.5)
-                    now = datetime.now(UTC)
-                    pass_discovered = sum(
-                        discover_prefix(
-                            service_id,
-                            prefix_subpath=minute_list_prefix(now - timedelta(minutes=i)),
-                            start_time=start_time,
-                            run_id=run_id,
+                if requested_window is not None:
+                    try:
+                        window_start, window_end = _backfill_window(*requested_window, datetime.now(UTC))
+                    except ValueError as e:
+                        run.fail("Backfill window rejected", error_message=str(e))
+                        return
+                    window = f"{window_start.isoformat()} to {window_end.isoformat()}"
+                    _progress_status(f"Backfilling {window}...")
+                    discovered, resume_at = _discover_backfill_window(service_id, window_start, window_end)
+                    if resume_at is None:
+                        run.success(
+                            f"Backfilled {window}: discovered {discovered} new file(s); dispatched to ingest workers"
+                            if discovered
+                            else f"Backfilled {window}: no new files",
+                            files_downloaded=discovered,
                         )
-                        for i in range(4, -1, -1)
+                    else:
+                        run.warn(
+                            f"Backfill stopped at {resume_at.isoformat()} after its {int(_BACKFILL_MAX_SECONDS)}s "
+                            f"budget with {discovered} new file(s) discovered; run it again from "
+                            f"{resume_at.isoformat()} to {window_end.isoformat()} to finish",
+                            files_downloaded=discovered,
+                        )
+                else:
+                    adaptive = sync_cfg.get("polling_mode", "adaptive") == "adaptive" and not is_manual
+                    due_batch = adaptive and _is_batch_due(service_id, cfg)
+                    poll_started = time.monotonic()
+                    for poll_index in range(3):
+                        if poll_index:
+                            if not adaptive or poll_index > 2 or time.monotonic() - poll_started + 1.5 > 20:
+                                break
+                            time.sleep(1.5)
+                        now = datetime.now(UTC)
+                        pass_discovered = sum(
+                            discover_prefix(
+                                service_id,
+                                prefix_subpath=minute_list_prefix(now - timedelta(minutes=i)),
+                                start_time=start_time,
+                                run_id=run_id,
+                            )
+                            for i in range(4, -1, -1)
+                        )
+                        discovered += pass_discovered
+                        if pass_discovered == 0 and not (poll_index == 0 and due_batch):
+                            break
+                    run.success(
+                        f"Discovered {discovered} new file(s); dispatched to ingest workers"
+                        if discovered
+                        else "No new files",
+                        files_downloaded=discovered,
                     )
-                    discovered += pass_discovered
-                    if pass_discovered == 0 and not (poll_index == 0 and due_batch):
-                        break
-                run.success(
-                    f"Discovered {discovered} new file(s); dispatched to ingest workers"
-                    if discovered
-                    else "No new files",
-                    files_downloaded=discovered,
-                )
             except Exception as e:
                 run.fail("Log discovery failed", error_message=str(e))
                 logger.exception("[ledger] %s: log discovery failed: %s", service_id, e)

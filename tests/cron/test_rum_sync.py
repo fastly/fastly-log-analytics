@@ -876,7 +876,7 @@ def test_log_discovery_retry_boundary_uses_monotonic_execution_time(monkeypatch,
     monkeypatch.setattr(sync_mod, "_resolve_sync_hook", lambda *_args: lambda *_a, **_kw: None)
     monkeypatch.setattr(sync_mod, "_extract_log_text", lambda _run_id: "")
 
-    sync_mod._run_log_discovery_cron.__wrapped__("svc-1", start_time=start_time)
+    sync_mod._run_log_discovery_cron.__wrapped__("svc-1")
 
     assert discover.call_count == expected_polls * 5
     assert sleep.call_count == expected_polls - 1

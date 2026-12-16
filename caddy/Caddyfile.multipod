@@ -6,7 +6,7 @@
 			wrap json
 			fields {
 				request>headers>X-Admin-Gateway-Token delete
-				request>headers>X-FLA-Admin-Gateway delete
+				request>headers>X-Fla-Admin-Gateway delete
 				request>headers>X-Admin-Token delete
 			}
 		}
@@ -20,7 +20,7 @@
 			wrap json
 			fields {
 				request>headers>X-Admin-Gateway-Token delete
-				request>headers>X-FLA-Admin-Gateway delete
+				request>headers>X-Fla-Admin-Gateway delete
 				request>headers>X-Admin-Token delete
 			}
 		}

@@ -1166,6 +1166,52 @@ def test_rate_limiter_per_ip_isolation():
     assert not rl.is_locked("5.6.7.8")[0]
 
 
+@pytest.mark.no_postgres
+def test_email_lockout_holds_when_the_client_rotates_ips(monkeypatch):
+    audits: list[dict] = []
+    monkeypatch.setattr(share_db, "log_share_audit_event", lambda **kw: audits.append(kw))
+    monkeypatch.setattr(share_db, "get_sharing_enabled", lambda **_kw: None)
+    monkeypatch.setattr(share_db, "get_sharing_public_endpoint", lambda **_kw: None)
+    mgr = tunnel.get_tunnel_manager()
+
+    for i in range(tunnel.EMAIL_LOGIN_FAILURE_THRESHOLD - 1):
+        assert mgr.record_login_failure(f"198.51.100.{i}", "Victim@Example.com") is False
+        assert mgr.check_rate_limit(f"198.51.100.{i}", "victim@example.com") == (False, 0)
+    assert mgr.record_login_failure("203.0.113.250", " victim@example.com ") is True
+
+    locked, retry_after = mgr.check_rate_limit("192.0.2.77", "VICTIM@example.com")
+    assert locked and tunnel.LOGIN_LOCKOUT_S < retry_after <= tunnel.EMAIL_LOGIN_LOCKOUT_S
+    assert mgr.check_rate_limit("192.0.2.77", "other@example.com") == (False, 0)
+    assert mgr.check_rate_limit("192.0.2.77") == (False, 0)
+    assert [a["details"] for a in audits if a["event_type"] == "LOCKOUT"] == [
+        f"too many failures for this email within {tunnel.EMAIL_LOGIN_FAILURE_WINDOW_S}s"
+    ]
+    assert all(len(key) == 64 for key in mgr._email_login_limiter.snapshot()[0])
+
+
+@pytest.mark.no_postgres
+@pytest.mark.security_regression
+def test_email_limiter_overflow_never_locks_out_untouched_emails(monkeypatch):
+    audits: list[dict] = []
+    monkeypatch.setattr(share_db, "log_share_audit_event", lambda **kw: audits.append(kw))
+    monkeypatch.setattr(share_db, "get_sharing_enabled", lambda **_kw: None)
+    monkeypatch.setattr(share_db, "get_sharing_public_endpoint", lambda **_kw: None)
+    monkeypatch.setattr(tunnel, "MAX_TRACKED_LOGIN_EMAILS", 16)
+    tunnel.reset_for_tests()
+    mgr = tunnel.get_tunnel_manager()
+    assert mgr._email_login_limiter.max_keys == 16
+
+    for i in range(16):
+        for _ in range(2):
+            assert mgr.record_login_failure(f"198.51.100.{i}", f"spray-{i}@example.com") is False
+    assert len(mgr._email_login_limiter.snapshot()[0]) == 16
+
+    assert mgr.record_login_failure("203.0.113.1", "overflow@example.com") is False
+    assert mgr.check_rate_limit("192.0.2.77", "victim@example.com") == (False, 0)
+    assert mgr.check_rate_limit("192.0.2.77", "overflow@example.com") == (False, 0)
+    assert not [a for a in audits if a["event_type"] == "LOCKOUT"]
+
+
 def _seed_invite(service_ids=None, *, allow_concurrent_sessions=False, pii_policy=None) -> dict:
     return share_db.create_remote_invite(
         name="Alex",

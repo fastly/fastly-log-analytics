@@ -51,6 +51,7 @@ config:
   disableSystemLogs:
     - trace_log
     - processors_profile_log
+    - text_log
   systemLogsTtl: "event_date + INTERVAL 1 DAY"
   logger:
     level: information

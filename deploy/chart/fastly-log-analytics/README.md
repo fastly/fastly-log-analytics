@@ -121,6 +121,32 @@ cluster. With `adminGateway.enabled=true` the Ingress targets the public
 gateway pod instead, and the backend and frontend admit only same-namespace
 pods.
 
+## Public gateway client IP
+
+With `adminGateway.enabled=true`, the public gateway decides which client IP
+the backend sees, and that IP drives invite allowlists and login lockouts.
+
+- `publicGateway.trustedProxies` lists the peers whose `X-Forwarded-For`
+  entries the gateway reads; it defaults to the RFC 1918 ranges. The gateway
+  runs Caddy's `trusted_proxies_strict`, which walks `X-Forwarded-For` right
+  to left and stops at the first untrusted address, so an entry the client
+  wrote is never used. Narrow the list to your ingress controller's pod range
+  and add any L7 load balancer ranges in front of it. `0.0.0.0/0` and `::/0`
+  fail the render.
+- `Fastly-Client-IP` is trusted only from Fastly's edge ranges. Every Fastly
+  customer service shares those ranges, so set
+  `publicGateway.originVerify.existingSecret` (key
+  `publicGateway.originVerify.secretKey`, default `origin-verify`) and have
+  your Fastly service set the same value in the `X-FLA-Origin-Verify` request
+  header (**Content → Headers**, type *Request*, action *Set*, destination
+  `http.X-FLA-Origin-Verify`). The gateway then trusts `Fastly-Client-IP` only
+  on requests carrying that value, strips the header before proxying and
+  redacts it from logs. Restart the public gateway after rotating the value.
+- The gateway image (`deploy/admin-gateway/Dockerfile`) has no
+  `caddy-ratelimit` plugin, so it does not rate-limit `/api/share/login` the
+  way the Compose `Caddyfile` does. The backend's per-IP and per-email login
+  lockouts throttle passcode guessing instead.
+
 ## Persistence
 
 `persistence.enabled: false` swaps the PVC for an `emptyDir`, so files in

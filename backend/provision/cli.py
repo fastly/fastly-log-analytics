@@ -187,6 +187,11 @@ def minute_list_prefix(dt: _datetime) -> str:
     return dt.strftime("raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/")
 
 
+def hour_list_prefix(dt: _datetime) -> str:
+    """S3 LIST ``Prefix`` bounding exactly one closed hour of analytics logs."""
+    return dt.strftime("raw/request/year=%Y/month=%m/day=%d/hour=%H/")
+
+
 def rum_minute_list_prefix(dt: _datetime) -> str:
     """S3 LIST ``Prefix`` bounding exactly one closed minute of RUM beacon logs."""
     return dt.strftime("raw/rum/year=%Y/month=%m/day=%d/hour=%H/minute=%M/")

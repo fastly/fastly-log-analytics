@@ -13,6 +13,7 @@ import re
 import subprocess
 import tarfile
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,9 @@ from backend.provision.session_scoring.wasm_deploy import (
 )
 
 EARLY_HINTS_FILE = "early-hints.json"
+# Every path `scripts/release_compute.py` snapshots into the Cloud package (it embeds frontend/out,
+# compute/common, catalog_data and backend/static), so a change to any of them makes a build stale.
+CLOUD_RELEASE_INPUTS = ("compute", "frontend", "catalog_data", "backend/static")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -76,9 +80,14 @@ def verify_package_provenance(
     package: Path,
     *,
     tree_subdir: str | None = None,
+    tree_paths: Sequence[str] | None = None,
     git_fn=_git,
 ) -> dict[str, str]:
-    """Verify `provenance.json`, SHA-256 package digest, clean git tree, and embedded Wasm build SHA."""
+    """Verify `provenance.json`, SHA-256 package digest, clean git inputs, and embedded Wasm build SHA.
+
+    The release inputs default to every snapshot input (`CLOUD_RELEASE_INPUTS`); their git tree
+    manifests at the recorded build SHA and at HEAD must match.
+    """
     provenance = json.loads((package.parent / "provenance.json").read_text())
     sha = provenance.get("build_sha", "")
     digest = provenance.get("package_sha256", "")
@@ -87,10 +96,14 @@ def verify_package_provenance(
     contents = package.read_bytes()
     if hashlib.sha256(contents).hexdigest() != digest:
         raise ValueError("Package changed after the recorded build")
-    subdir = tree_subdir or ("compute/cloud" if package.resolve().parent.parent.name == "cloud" else "app")
-    if git_fn(root, "status", "--porcelain", "--untracked-files=all", "--", subdir):
-        raise ValueError(f"Runtime has uncommitted inputs; commit {subdir}/ before a release")
-    if git_fn(root, "rev-parse", f"{sha}:{subdir}") != git_fn(root, "rev-parse", f"HEAD:{subdir}"):
+    paths = tuple(tree_paths) if tree_paths else (tree_subdir,) if tree_subdir else CLOUD_RELEASE_INPUTS
+    if git_fn(root, "status", "--porcelain", "--untracked-files=all", "--", *paths):
+        listed = ", ".join(f"{path}/" for path in paths)
+        raise ValueError(f"Runtime has uncommitted inputs; commit {listed} before a release")
+    current = git_fn(root, "ls-tree", "HEAD", "--", *paths)
+    if not current:
+        raise ValueError("Runtime source is missing from HEAD")
+    if git_fn(root, "ls-tree", sha, "--", *paths) != current:
         raise ValueError("Runtime source changed after the build")
     with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as archive:
         members = [member for member in archive.getmembers() if member.isfile() and member.name.endswith(".wasm")]

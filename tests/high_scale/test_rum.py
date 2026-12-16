@@ -1481,21 +1481,17 @@ class _DiscoveryClient:
         return self.paginator
 
 
-def _disc_page(
-    *, token: str | None = None, continuation_token: str | None = None, key: str | None = None
-) -> dict[str, Any]:
+def _disc_page(*, token: str | None = None, key: str | None = None) -> dict[str, Any]:
     response: dict[str, Any] = {"Contents": [{"Key": key, "ETag": '"etag"', "Size": 1}] if key is not None else []}
     if token is not None:
-        response["NextToken"] = token
-    if continuation_token is not None:
         response["IsTruncated"] = True
-        response["NextContinuationToken"] = continuation_token
+        response["NextContinuationToken"] = token
     return response
 
 
 def test_rum_cursor_reinspection_and_legacy_cursor_semantics() -> None:
     pages = [_disc_page(token=f"forward-{i}") for i in range(1, 11)] + [
-        _disc_page(continuation_token="reinspect-1", key="raw/rum/page-1.gz")
+        _disc_page(token="reinspect-1", key="raw/rum/page-1.gz")
     ]
     client = _DiscoveryClient(pages)
     lister = S3SourceObjectLister(client, bucket="archive-bucket")
@@ -1549,9 +1545,10 @@ def test_rum_cursor_reinspection_and_legacy_cursor_semantics() -> None:
 
     c4 = _DiscoveryClient([_disc_page(token="next-token")])
     p4 = S3SourceObjectLister(c4, bucket="archive-bucket").list_source_objects(
-        "svc", "rum_errors", page_size=25, cursor="legacy-page-token"
+        "svc", "rum_errors", page_size=25, cursor="page-token"
     )
-    assert c4.paginator.requests[0]["PaginationConfig"] == {"PageSize": 25, "StartingToken": "legacy-page-token"}
+    assert c4.paginator.requests[0]["PaginationConfig"] == {"PageSize": 25}
+    assert c4.paginator.requests[0]["ContinuationToken"] == "page-token"
     assert p4.next_cursor == "next-token"
 
     c5 = _DiscoveryClient([_disc_page(key="raw/request/new.gz")])

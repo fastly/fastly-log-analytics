@@ -50,12 +50,11 @@ data:
       <{{ . }} remove="1"/>
       {{- end }}
       {{- if .Values.config.systemLogsTtl }}
-      <query_log>
-        <ttl>{{ .Values.config.systemLogsTtl }}</ttl>
-      </query_log>
-      <metric_log>
-        <ttl>{{ .Values.config.systemLogsTtl }}</ttl>
-      </metric_log>
+      {{- range list "query_log" "metric_log" "asynchronous_metric_log" }}
+      <{{ . }}>
+        <ttl>{{ $.Values.config.systemLogsTtl }}</ttl>
+      </{{ . }}>
+      {{- end }}
       {{- end }}
     </clickhouse>
 

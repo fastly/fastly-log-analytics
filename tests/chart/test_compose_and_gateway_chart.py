@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -77,6 +78,26 @@ def test_gitleaks_checkout_fetches_full_history_and_scan_stays_strict() -> None:
     assert scan["run"] == "gitleaks detect --no-banner --redact --config .gitleaks.toml --exit-code 1"
 
 
+@pytest.mark.no_postgres
+def test_cloud_build_and_native_acceptance_still_run_when_browser_engine_tests_fail() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = {step.get("name"): step for step in workflow["jobs"]["cloud-ci"]["steps"]}
+    browser_ran = "steps.cloud_browser_test.outcome == 'failure'"
+
+    assert steps["Cloud browser engine tests & STATIC_EXPORT verification"]["id"] == "cloud_browser_test"
+    for name, needs in (
+        ("Install Fastly CLI", browser_ran),
+        ("Cloud release build with the Fastly CLI", "steps.fastly_cli.outcome == 'success'"),
+        ("Install Cloud acceptance browser", browser_ran),
+        ("Cloud native browser acceptance (CSP, engine, runtime)", "steps.cloud_playwright.outcome == 'success'"),
+    ):
+        condition = steps[name]["if"]
+        assert "!cancelled()" in condition and needs in condition, name
+        assert "continue-on-error" not in steps[name], name
+    assert steps["Install Fastly CLI"]["id"] == "fastly_cli"
+    assert steps["Install Cloud acceptance browser"]["id"] == "cloud_playwright"
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -149,9 +170,22 @@ def test_prod_compose_passes_operator_otel_settings_without_defaults() -> None:
     assert backend_env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == traces
 
 
+@pytest.mark.no_postgres
+def test_prod_compose_keeps_healthy_dependency_gates_and_a_shallow_backend_probe() -> None:
+    services = _render_prod_compose()["services"]
+
+    for name in ("backend", "worker"):
+        conditions = {dep: spec["condition"] for dep, spec in services[name]["depends_on"].items()}
+        assert conditions == {"postgres": "service_healthy", "clickhouse": "service_healthy"}, name
+    probe = services["backend"]["healthcheck"]["test"][-1]
+    assert "http://127.0.0.1:8000/api/health'" in probe
+    assert "deep=" not in probe and '"status":"ok"' in probe
+
+
 def test_standard_observability_verifier_is_copied_into_runtime_image() -> None:
     dockerfile = (ROOT / "backend/Dockerfile").read_text().split(" AS runner", 1)[1]
     assert "COPY --chown=app:app catalog_data/ ./catalog_data/" in dockerfile
+    assert "COPY --chown=app:app frontend/public/geo/asn-names.tsv ./frontend/public/geo/" in dockerfile
     assert "COPY --chown=app:app scripts/dev/verify_observability.py scripts/dev/" in dockerfile
     assert "scripts/restore_from_fos.py" in dockerfile
     assert "--create-home" in dockerfile and "USER app" in dockerfile
@@ -472,6 +506,220 @@ def test_public_gateway_strips_both_admin_credentials_and_keeps_analyst_marker(
                 shutil.rmtree(child)
             else:
                 child.unlink()
+
+
+_ORIGIN_SECRET = "origin-verify-sentinel-7f3a"
+_ADMIN_SENTINEL = "admin-gateway-sentinel-91c2"
+_CLIENT = "203.0.113.9"
+
+
+def _require_caddy() -> None:
+    if not shutil.which("caddy"):
+        if os.getenv("ADMIN_MTLS_TEST_REQUIRED") == "1":
+            pytest.fail("Missing validation tool: caddy >=2.8 (install explicitly)")
+        pytest.skip("Optional Caddy runtime not installed; set ADMIN_MTLS_TEST_REQUIRED=1 to require it")
+
+
+def _free_port() -> int:
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        return reserve.getsockname()[1]
+
+
+@contextlib.contextmanager
+def _header_echo():
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), HeaderEcho)
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield upstream.server_port
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        thread.join(timeout=5)
+
+
+@contextlib.contextmanager
+def _running_caddy(config: str, port: int, workdir: Path, origin_secret: str | None):
+    """Run Caddy on ``config``; the yielded list receives its combined output once it stops."""
+    workdir.mkdir()
+    path = workdir / "Caddyfile"
+    path.write_text(config)
+    env = {**os.environ, "XDG_DATA_HOME": str(workdir / "data"), "XDG_CONFIG_HOME": str(workdir / "config")}
+    env.pop("FLA_ORIGIN_VERIFY_SECRET", None)
+    if origin_secret is not None:
+        env["FLA_ORIGIN_VERIFY_SECRET"] = origin_secret
+    process = subprocess.Popen(
+        ["caddy", "run", "--config", str(path), "--adapter", "caddyfile"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    output: list[str] = []
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            assert process.poll() is None, f"Caddy failed to start:\n{process.communicate()[0]}"
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                assert time.monotonic() < deadline, "Caddy readiness timed out"
+                time.sleep(0.05)
+        yield output
+    finally:
+        process.terminate()
+        output.append(process.communicate(timeout=10)[0])
+        shutil.rmtree(workdir)
+
+
+def _upstream_headers(port: int, headers: dict[str, str]) -> dict[str, str]:
+    connection = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/api/probe", headers=headers)
+        response = connection.getresponse()
+        assert response.status == 200
+        return {key.lower(): value for key, value in json.loads(response.read()).items()}
+    finally:
+        connection.close()
+
+
+@pytest.mark.no_postgres
+def test_public_gateway_trusts_fastly_client_ip_only_with_the_origin_value_and_strict_forwarded_for(
+    tmp_path,
+):
+    _require_caddy()
+    rendered = subprocess.run(
+        [
+            "helm",
+            "template",
+            "public-test",
+            str(ROOT / "deploy/chart/fastly-log-analytics"),
+            "--set",
+            "secrets.existingSecret=fixture-secret",
+            "--set",
+            "adminGateway.enabled=true",
+            "--set",
+            "adminGateway.existingSecret=operator-secret",
+            "--set",
+            "adminGateway.host=admin.example.com",
+            "--set",
+            "adminGateway.image=registry.example.com/fla-admin-gateway:test",
+            "--set",
+            "publicGateway.trustedProxies={127.0.0.1/32}",
+            "--set",
+            "publicGateway.originVerify.existingSecret=edge-origin",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    config_map = next(
+        doc
+        for doc in yaml.safe_load_all(rendered.stdout)
+        if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"].endswith("-public-gateway")
+    )
+    port = _free_port()
+    with _header_echo() as echo_port:
+        config = config_map["data"]["Caddyfile"].replace(":8080 {", f":{port} {{")
+        for component, app_port in (("backend", 8000), ("frontend", 3000)):
+            config = config.replace(
+                f"public-test-fastly-log-analytics-{component}:{app_port}", f"127.0.0.1:{echo_port}"
+            )
+
+        def forwarded_for(xff: str, verify: str | None) -> str:
+            headers = {"X-Forwarded-For": xff, "Fastly-Client-IP": _CLIENT}
+            if verify is not None:
+                headers["X-FLA-Origin-Verify"] = verify
+            upstream = _upstream_headers(port, headers)
+            assert "x-fla-origin-verify" not in upstream
+            return upstream["x-forwarded-for"]
+
+        # The ingress (trusted 127.0.0.1) appended a Fastly POP address.
+        with _running_caddy(config, port, tmp_path / "configured", _ORIGIN_SECRET):
+            assert forwarded_for("151.101.1.1", _ORIGIN_SECRET) == _CLIENT
+            assert forwarded_for("151.101.1.1", "wrong") == "151.101.1.1"
+            assert forwarded_for("151.101.1.1", None) == "151.101.1.1"
+            # A client-written Fastly address left of the real peer is never the client.
+            assert forwarded_for("151.101.1.1, 198.51.100.7", _ORIGIN_SECRET) == "198.51.100.7"
+        # Opting in with an empty Secret value fails closed.
+        with _running_caddy(config, port, tmp_path / "empty", ""):
+            assert forwarded_for("151.101.1.1", None) == "151.101.1.1"
+            assert forwarded_for("151.101.1.1", "") == "151.101.1.1"
+
+
+def _root_caddyfile_with_loopback_as_fastly(port: int, echo_port: int) -> str:
+    config = (ROOT / "Caddyfile").read_text()
+    replacements = (
+        (":80 {", f":{port} {{"),
+        ("127.0.0.1:8000", f"127.0.0.1:{echo_port}"),
+        ("127.0.0.1:3000", f"127.0.0.1:{echo_port}"),
+    )
+    for old, new in replacements:
+        assert old in config, old
+        config = config.replace(old, new)
+    config, edge = re.subn(r"remote_ip 23\.235\.32\.0/20 [^\n]+", "remote_ip 127.0.0.1/32", config)
+    assert edge == 1
+    modules = subprocess.run(["caddy", "list-modules"], capture_output=True, text=True, check=True).stdout
+    if "http.handlers.rate_limit" not in modules:
+        config, order = re.subn(r"\n\s*order rate_limit before reverse_proxy\n", "\n", config)
+        config, limit = re.subn(
+            r"\n\t\t@share_login path /api/share/login\n\t\trate_limit @share_login \{.*?\n\t\t\}\n",
+            "\n",
+            config,
+            flags=re.S,
+        )
+        assert (order, limit) == (1, 1)
+    return config
+
+
+@pytest.mark.no_postgres
+def test_compose_caddyfile_gates_fastly_client_ip_on_the_origin_value_and_never_logs_it(tmp_path):
+    _require_caddy()
+    port = _free_port()
+    with _header_echo() as echo_port:
+        config = _root_caddyfile_with_loopback_as_fastly(port, echo_port)
+
+        def forwarded_for(verify: str | None) -> str:
+            headers = {"Fastly-Client-IP": _CLIENT, "X-FLA-Admin-Gateway": _ADMIN_SENTINEL}
+            if verify is not None:
+                headers["X-FLA-Origin-Verify"] = verify
+            upstream = _upstream_headers(port, headers)
+            assert "x-fla-origin-verify" not in upstream
+            assert "x-fla-admin-gateway" not in upstream
+            return upstream["x-forwarded-for"]
+
+        with _running_caddy(config, port, tmp_path / "unset", None) as unset_output:
+            assert forwarded_for(None) == _CLIENT
+        with _running_caddy(config, port, tmp_path / "configured", _ORIGIN_SECRET) as configured_output:
+            assert forwarded_for(None) == "127.0.0.1"
+            assert forwarded_for("wrong") == "127.0.0.1"
+            assert forwarded_for(_ORIGIN_SECRET) == _CLIENT
+
+    logs = "".join(unset_output + configured_output)
+    assert logs.count('"msg":"handled request"') == 4
+    assert _ORIGIN_SECRET not in logs
+    assert _ADMIN_SENTINEL not in logs
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "path",
+    [
+        "Caddyfile",
+        "caddy/Caddyfile.local",
+        "caddy/Caddyfile.multipod",
+        "deploy/chart/admin-gateway/files/Caddyfile",
+        "deploy/chart/fastly-log-analytics/templates/public-gateway.yaml",
+    ],
+)
+def test_caddy_log_filters_name_headers_the_way_caddy_logs_them(path: str) -> None:
+    # Caddy logs Go-canonical header names and matches filter fields
+    # case-sensitively, so a field like X-FLA-Admin-Gateway is never deleted.
+    names = re.findall(r"request>headers>([\w-]+) delete", (ROOT / path).read_text())
+    assert names
+    assert names == ["-".join(part.capitalize() for part in name.split("-")) for name in names]
 
 
 @pytest.mark.no_postgres

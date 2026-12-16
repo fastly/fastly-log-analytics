@@ -4,7 +4,7 @@ Singleton ``TunnelManager`` owns:
 - the registered public HTTPS endpoint (direct-mode only)
 - in-memory ``AnalystSession`` dict (rehydrated from ``share_db`` at
   startup)
-- sliding-window login rate limiter (per client IP)
+- sliding-window login rate limiters (per client IP and per submitted email)
 - session timeout enforcement (2h idle / 24h absolute)
 - multi-device boot (one active session per invite at a time, unless the
   invite opts into shared logins via ``allow_concurrent_sessions``)
@@ -39,6 +39,14 @@ LOGIN_FAILURE_WINDOW_S = 60
 LOGIN_FAILURE_THRESHOLD = 5
 LOGIN_LOCKOUT_S = 5 * 60
 MAX_TRACKED_IPS = 10000
+# Per-email lockout bounds passcode guessing by a client that rotates (or
+# spoofs) its IP past the per-IP limiter. It also lets anyone who knows an
+# analyst's email lock that email out for EMAIL_LOGIN_LOCKOUT_S, so it is looser
+# than the per-IP limit.
+EMAIL_LOGIN_FAILURE_WINDOW_S = 15 * 60
+EMAIL_LOGIN_FAILURE_THRESHOLD = 10
+EMAIL_LOGIN_LOCKOUT_S = 15 * 60
+MAX_TRACKED_LOGIN_EMAILS = 10000
 CLAIM_RATE_LIMIT = 10
 CLAIM_RATE_WINDOW_S = 60.0
 OAUTH_RATE_LIMIT = 20
@@ -243,6 +251,9 @@ class TunnelManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, AnalystSession] = {}
         self._rate_limiter = _LoginRateLimiter()
+        self._email_login_limiter = SlidingWindowLimiter(
+            window_s=EMAIL_LOGIN_FAILURE_WINDOW_S, max_keys=MAX_TRACKED_LOGIN_EMAILS, fail_open_on_overflow=True
+        )
         self._claim_limiter = SlidingWindowLimiter(window_s=CLAIM_RATE_WINDOW_S, max_keys=MAX_TRACKED_IPS)
         self._oauth_limiter = SlidingWindowLimiter(window_s=OAUTH_RATE_WINDOW_S, max_keys=MAX_TRACKED_IPS)
         self._state = TunnelState()
@@ -641,8 +652,16 @@ class TunnelManager:
         except Exception:
             logger.exception("[tunnel] failed to write audit log on evict")
 
-    def check_rate_limit(self, ip: str) -> tuple[bool, int]:
-        return self._rate_limiter.is_locked(normalize_rate_limit_ip(ip))
+    def check_rate_limit(self, ip: str, email: str | None = None) -> tuple[bool, int]:
+        """Return ``(locked, retry_after_s)`` for the client IP and, when given, the submitted email."""
+        locked, remaining = self._rate_limiter.is_locked(normalize_rate_limit_ip(ip))
+        email_key = _login_email_key(email)
+        if email_key is None:
+            return locked, remaining
+        email_locked, email_remaining = self._email_login_limiter.is_locked(email_key)
+        if not email_locked:
+            return locked, remaining
+        return True, max(remaining, email_remaining)
 
     def check_claim_rate_limit(self, ip: str) -> tuple[bool, int]:
         """Return ``(limited, retry_after_s)`` where ``limited=True`` rejects."""
@@ -659,19 +678,24 @@ class TunnelManager:
         return (not allowed), retry_after
 
     def record_login_failure(self, ip: str, email: str | None) -> bool:
+        """Count a failed login against the IP and the submitted email; return True if either newly locked."""
         norm_ip = normalize_rate_limit_ip(ip)
         triggered = self._rate_limiter.record_failure(norm_ip)
         if triggered:
-            try:
-                share_db.log_share_audit_event(
-                    event_type="LOCKOUT",
-                    email=email,
-                    ip_address=ip,
-                    details=f"too many failures within {LOGIN_FAILURE_WINDOW_S}s",
-                )
-            except Exception:
-                logger.exception("[tunnel] failed to write LOCKOUT audit log")
+            self._audit_lockout(email, ip, f"too many failures within {LOGIN_FAILURE_WINDOW_S}s")
+        email_key = _login_email_key(email)
+        if email_key is not None and self._email_login_limiter.strike(
+            email_key, threshold=EMAIL_LOGIN_FAILURE_THRESHOLD, lockout_s=EMAIL_LOGIN_LOCKOUT_S
+        ):
+            self._audit_lockout(email, ip, f"too many failures for this email within {EMAIL_LOGIN_FAILURE_WINDOW_S}s")
+            triggered = True
         return triggered
+
+    def _audit_lockout(self, email: str | None, ip: str, details: str) -> None:
+        try:
+            share_db.log_share_audit_event(event_type="LOCKOUT", email=email, ip_address=ip, details=details)
+        except Exception:
+            logger.exception("[tunnel] failed to write LOCKOUT audit log")
 
     def _sync_share_state_from_db(self, *, force: bool = False) -> bool | None:
         _ = force  # DB check is always authoritative (0ms stale window)
@@ -907,6 +931,14 @@ def reset_for_tests() -> None:
     global _singleton
     with _singleton_lock:
         _singleton = None
+
+
+def _login_email_key(email: str | None) -> str | None:
+    """Fixed-size limiter key for a submitted login email, matched case-insensitively like the invite lookup."""
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return None
+    return hashlib.sha256(normalized.encode()).hexdigest()
 
 
 class _LoginRateLimiter(SlidingWindowLimiter):

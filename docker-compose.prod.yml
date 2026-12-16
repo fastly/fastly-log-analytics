@@ -166,18 +166,19 @@ services:
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?CLICKHOUSE_PASSWORD is required}
       - CLICKHOUSE_DATABASE=${CLICKHOUSE_DATABASE:-fla}
       - CLICKHOUSE_SECURE=${CLICKHOUSE_SECURE:-false}
+    # Long form keeps the base file's service_healthy gates; the short list form resets them to service_started.
     depends_on:
-      - postgres
-      - clickhouse
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
     volumes: !override
       - /mnt/app-data/configs:/app/configs
       - /mnt/app-data/data:/app/data
+    # Shallow readiness: the body says "initializing" until warm-up completes. The deep probe would
+    # also go unhealthy for one errored tenant and block frontend/Caddy recreation.
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -fsS 'http://127.0.0.1:8000/api/health?deep=1&stale_minutes=180' | grep -q '^{\"status\":\"ok\"'",
-        ]
+      test: ["CMD-SHELL", "curl -fsS 'http://127.0.0.1:8000/api/health' | grep -q '^{\"status\":\"ok\"'"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -223,8 +224,10 @@ services:
       retries: 3
       start_period: 30s
     depends_on:
-      - postgres
-      - clickhouse
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
     volumes: !override
       - /mnt/app-data/configs:/app/configs
       - /mnt/app-data/data:/app/data
@@ -266,6 +269,10 @@ services:
     # in-flight request. 15s covers the vast majority of non-streaming
     # responses and lets Caddy drain cleanly before the new container starts.
     stop_grace_period: 15s
+    environment:
+      # Optional. When set, the Caddyfile trusts Fastly-Client-IP only on
+      # requests whose X-FLA-Origin-Verify header carries this value.
+      - FLA_ORIGIN_VERIFY_SECRET=${FLA_ORIGIN_VERIFY_SECRET:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -318,6 +325,7 @@ services:
       - /mnt/app-data/clickhouse:/var/lib/clickhouse
       - ./deploy/clickhouse/listen-loopback.xml:/etc/clickhouse-server/config.d/listen-loopback.xml:ro
       - ./clickhouse/config.d/resource_limits.xml:/etc/clickhouse-server/config.d/resource_limits.xml:ro
+      - ./clickhouse/config.d/system_logs.xml:/etc/clickhouse-server/config.d/system_logs.xml:ro
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
       interval: 10s

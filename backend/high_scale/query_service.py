@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from backend.high_scale._common import MAX_PAGE_SIZE, REQUEST_TIMESTAMP_SQL, KeysetCursor
 from backend.high_scale.archive import ServingWatermark
 from backend.utils.date_utils import ensure_utc
-from backend.utils.telemetry import _QUERIES, _RECORDING_TELEMETRY, get_page_load_id, get_queries
+from backend.utils.telemetry import _RECORDING_TELEMETRY, get_page_load_id, get_query_execution_count, track_query
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
@@ -110,9 +110,7 @@ def query_request_facts(
 
 
 def _record_clickhouse_telemetry(service_id: str, sql: str, elapsed_ms: float) -> None:
-    queries = get_queries()
-    queries.append({"sql": sql.strip(), "time_ms": elapsed_ms, "engine": "ClickHouse"})
-    _QUERIES.set(queries)
+    track_query({"sql": sql.strip(), "time_ms": elapsed_ms, "engine": "ClickHouse"})
     plid = get_page_load_id()
     if plid and not _RECORDING_TELEMETRY.get():
         token = _RECORDING_TELEMETRY.set(True)
@@ -269,11 +267,11 @@ def _query_facts(
             f"ORDER BY {timestamp_sql} ASC, {event_column} ASC "
             "LIMIT {limit:UInt32}"
         )
-    before_queries = len(get_queries())
+    before_queries = get_query_execution_count()
     t0 = time.perf_counter()
     rows = client.execute(sql_query, params)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-    if len(get_queries()) == before_queries:
+    if get_query_execution_count() == before_queries:
         _record_clickhouse_telemetry(service_id, sql_query, elapsed_ms)
     page_rows = tuple(rows[:limit])
     next_cursor = None

@@ -125,6 +125,30 @@ adminGateway:
   # Used by the public header-sanitizing proxy (all capabilities dropped).
   image: ""
 
+# Client-IP trust for the public header-sanitizing proxy, which exists only
+# when adminGateway.enabled=true.
+publicGateway:
+  # Peers whose X-Forwarded-For entries the gateway reads to find the client.
+  # Strict mode walks X-Forwarded-For right to left and stops at the first
+  # address outside this list, so a client-written entry is never trusted.
+  # Narrow this to the ranges your ingress controller and any L7 load
+  # balancer egress from; a load balancer missing here makes every request
+  # look like it came from that balancer. 0.0.0.0/0 and ::/0 are rejected.
+  # An empty list trusts no proxy and uses the TCP peer.
+  trustedProxies:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  originVerify:
+    # Every Fastly customer service connects from the same edge ranges, so the
+    # edge-range check alone lets another Fastly service choose
+    # Fastly-Client-IP. Name a Secret here and have your Fastly service send
+    # its value in the X-FLA-Origin-Verify request header; the gateway then
+    # trusts Fastly-Client-IP only on requests carrying that value. Restart the
+    # public gateway after rotating the value.
+    existingSecret: ""
+    secretKey: origin-verify
+
 config:
   # "valkey" fans SSE events out across pods via Valkey, so it needs
   # secrets.valkeyUrl. "local" is in-process.

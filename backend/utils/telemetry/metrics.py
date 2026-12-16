@@ -90,6 +90,10 @@ logger = logging.getLogger("backend.utils.telemetry_proxy")
 _os = os
 _CALLS = globals().get("_CALLS") or ContextVar("_CALLS", default=None)
 _QUERIES = globals().get("_QUERIES") or ContextVar("_QUERIES", default=None)
+# Long-lived worker and migration loops share one context; cap per-context query tracking so it cannot grow unbounded.
+MAX_TRACKED_QUERIES = 500
+# Counts every executed query, including ones dropped by the cap, so callers can tell whether a query was tracked.
+_QUERY_EXECUTIONS = globals().get("_QUERY_EXECUTIONS") or ContextVar("_QUERY_EXECUTIONS", default=None)
 _SQLITE_QUERIES = globals().get("_SQLITE_QUERIES") or ContextVar("_SQLITE_QUERIES", default=None)
 _REQUEST_START_TS = globals().get("_REQUEST_START_TS") or ContextVar("_REQUEST_START_TS", default=None)
 _IOTHREAD_QUERIED = globals().get("_IOTHREAD_QUERIED") or ContextVar("_IOTHREAD_QUERIED", default=False)
@@ -192,6 +196,7 @@ def process_context_scope(name: str):
 def start_call_tracking():
     _CALLS.set([])
     _QUERIES.set([])
+    _QUERY_EXECUTIONS.set([0])
     _SQLITE_QUERIES.set([])
     _REQUEST_START_TS.set(time.time())
     _IOTHREAD_QUERIED.set(False)
@@ -263,6 +268,27 @@ def _query_iothread_calls_from_usage_log() -> list[dict]:
 
 def get_queries() -> list[dict]:
     return _get_ctx_list(_QUERIES)
+
+
+def _query_execution_counter() -> list[int]:
+    counter = _QUERY_EXECUTIONS.get()
+    if counter is None:
+        counter = [0]
+        _QUERY_EXECUTIONS.set(counter)
+    return counter
+
+
+def track_query(entry: dict) -> None:
+    """Count an executed query and keep its entry while the context is under ``MAX_TRACKED_QUERIES``."""
+    _query_execution_counter()[0] += 1
+    queries = get_queries()
+    if len(queries) < MAX_TRACKED_QUERIES:
+        queries.append(entry)
+        _QUERIES.set(queries)
+
+
+def get_query_execution_count() -> int:
+    return _query_execution_counter()[0]
 
 
 def record_sqlite_query(entry: dict) -> None:
@@ -342,6 +368,7 @@ def debug_envelope(res: dict, *, gated: bool, is_cached: bool | None = False, in
 
 def clear_queries():
     _QUERIES.set([])
+    _QUERY_EXECUTIONS.set([0])
 
 
 def record_call(

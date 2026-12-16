@@ -486,6 +486,52 @@ def test_clickhouse_single_node_default_renders():
     assert "<shard>01</shard>" in macro_cfg["data"]["macros.xml"]
     assert "<replica>01</replica>" in macro_cfg["data"]["macros.xml"]
 
+    assert "interserver" not in _clickhouse_container_ports(shard0)
+    assert 9009 not in _clickhouse_network_policy_ports(docs)
+
+
+def _clickhouse_container_ports(sts: dict) -> dict[str, int]:
+    container = next(c for c in sts["spec"]["template"]["spec"]["containers"] if c["name"] == "clickhouse")
+    return {port["name"]: port["containerPort"] for port in container["ports"]}
+
+
+def _clickhouse_network_policy_ports(docs: list[dict]) -> set[int]:
+    policy = next(
+        doc for doc in docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"].endswith("-clickhouse")
+    )
+    return {port["port"] for rule in policy["spec"]["ingress"] for port in rule["ports"]}
+
+
+def _system_log_policy(xml_text: str) -> tuple[set[str], dict[str, str], bool]:
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(xml_text)
+    removed = {child.tag for child in root if child.get("remove") == "1"}
+    ttls = {child.tag: child.findtext("ttl", "").strip() for child in root if child.find("ttl") is not None}
+    return removed, ttls, root.find(".//merge_tree") is not None
+
+
+@pytest.mark.no_postgres
+def test_compose_clickhouse_system_logs_match_the_helm_chart_policy():
+    docs = _render_clickhouse("auth.password=test_password")
+    main_cfg = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "test-release-clickhouse-config"
+    )
+    helm_policy = _system_log_policy(main_cfg["data"]["system-logs.xml"])
+    compose_policy = _system_log_policy(open("clickhouse/config.d/system_logs.xml", encoding="utf-8").read())
+
+    removed, ttls, has_merge_tree = helm_policy
+    assert removed == {"trace_log", "processors_profile_log", "text_log"}
+    assert ttls == dict.fromkeys(("query_log", "metric_log", "asynchronous_metric_log"), "event_date + INTERVAL 1 DAY")
+    assert not has_merge_tree
+    assert compose_policy == helm_policy
+
+    mount = "./clickhouse/config.d/system_logs.xml:/etc/clickhouse-server/config.d/system_logs.xml:ro"
+    for compose_file in ("docker-compose.yml", "docker-compose.prod.yml", "docker-compose.multipod.yml"):
+        assert mount in open(compose_file, encoding="utf-8").read(), compose_file
+
 
 def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
     docs = _render_clickhouse("auth.password=test_password", "shards=2", "replicas=2", "keeper.enabled=true")
@@ -524,6 +570,25 @@ def test_clickhouse_clustered_2x2_renders_shards_replicas_keeper_macros():
     }
     assert "<shard>01</shard>" in macro_cfgs["test-release-clickhouse-shard-0-macros"]
     assert "<shard>02</shard>" in macro_cfgs["test-release-clickhouse-shard-1-macros"]
+
+    for sts in ch_sts:
+        assert _clickhouse_container_ports(sts)["interserver"] == 9009
+    policy = next(
+        doc for doc in docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"].endswith("-clickhouse")
+    )
+    peer_rule = next(rule for rule in policy["spec"]["ingress"] if 9009 in {p["port"] for p in rule["ports"]})
+    assert peer_rule["from"] == [
+        {
+            "podSelector": {
+                "matchLabels": {
+                    "app.kubernetes.io/name": "clickhouse",
+                    "app.kubernetes.io/instance": "test-release",
+                    "app.kubernetes.io/component": "clickhouse",
+                }
+            }
+        }
+    ]
+    assert {p["port"] for p in peer_rule["ports"]} == {9009, 9000}
 
 
 def test_clickhouse_rejects_invalid_topology():
@@ -715,6 +780,61 @@ def test_public_gateway_rolls_when_its_caddyfile_changes():
     annotations = _deployment(docs, "public-gateway")["spec"]["template"]["metadata"]["annotations"]
 
     assert annotations["checksum/config"] == hashlib.sha256(caddyfile.encode()).hexdigest()
+
+
+_PUBLIC_GATEWAY = (
+    *STANDARD,
+    "adminGateway.enabled=true",
+    "adminGateway.existingSecret=operator-gateway",
+    "adminGateway.host=admin.example.com",
+    "adminGateway.image=registry.example.com/fla-admin-gateway:test",
+)
+
+
+def _public_gateway(*set_args: str) -> tuple[str, dict[str, dict]]:
+    docs = _render(*_PUBLIC_GATEWAY, *set_args)
+    caddyfile = next(
+        doc for doc in docs if doc["kind"] == "ConfigMap" and doc["metadata"]["name"].endswith("-public-gateway")
+    )["data"]["Caddyfile"]
+    return caddyfile, _env(_deployment(docs, "public-gateway"))
+
+
+@pytest.mark.no_postgres
+def test_public_gateway_reads_forwarded_for_strictly_from_the_configured_proxies():
+    default, env = _public_gateway()
+    assert "trusted_proxies static 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16\n    trusted_proxies_strict\n" in default
+    assert "FLA_ORIGIN_VERIFY_SECRET" not in default
+    assert "FLA_ORIGIN_VERIFY_SECRET" not in env
+
+    narrowed, _ = _public_gateway("publicGateway.trustedProxies={100.64.0.0/10}")
+    assert "trusted_proxies static 100.64.0.0/10\n    trusted_proxies_strict\n" in narrowed
+
+    no_proxies, _ = _public_gateway("publicGateway.trustedProxies=null")
+    assert "trusted_proxies" not in no_proxies
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("wildcard", ["0.0.0.0/0", "::/0"])
+def test_public_gateway_refuses_a_wildcard_trusted_proxy(wildcard):
+    error = _render_error(*_PUBLIC_GATEWAY, f"publicGateway.trustedProxies={{10.0.0.0/8,{wildcard}}}")
+    assert f"publicGateway.trustedProxies must not contain {wildcard}" in error
+
+
+@pytest.mark.no_postgres
+def test_public_gateway_wires_the_configured_origin_verify_secret():
+    caddyfile, env = _public_gateway(
+        "publicGateway.originVerify.existingSecret=edge-origin",
+        "publicGateway.originVerify.secretKey=verify",
+    )
+    assert env["FLA_ORIGIN_VERIFY_SECRET"]["valueFrom"]["secretKeyRef"] == {"name": "edge-origin", "key": "verify"}
+    assert (
+        "    request_header @from_fastly_edge X-Forwarded-For {http.request.header.Fastly-Client-IP}\n"
+        "    # Any Fastly service" in caddyfile
+    )
+    unverified = caddyfile.split("@origin_unverified {", 1)[1].split("\n    }", 1)[0]
+    assert '{env.FLA_ORIGIN_VERIFY_SECRET} == "" || ' in unverified
+    assert "{http.request.header.X-FLA-Origin-Verify} != {env.FLA_ORIGIN_VERIFY_SECRET}" in unverified
+    assert "    }\n    request_header @origin_unverified X-Forwarded-For {client_ip}\n" in caddyfile
 
 
 def _empty_dirs(docs):

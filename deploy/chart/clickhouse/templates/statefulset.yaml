@@ -77,6 +77,10 @@ spec:
           containerPort: {{ $.Values.service.httpPort }}
         - name: tcp
           containerPort: {{ $.Values.service.tcpPort }}
+        {{- if or $.Values.keeper.enabled (gt (int $.Values.replicas) 1) }}
+        - name: interserver
+          containerPort: 9009
+        {{- end }}
         env:
         - name: POD_NAME
           valueFrom:
