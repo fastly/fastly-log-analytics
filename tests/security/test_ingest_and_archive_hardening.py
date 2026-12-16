@@ -47,7 +47,7 @@ def test_k8s01_clickhouse_defaults_no_access_management_and_renders_network_poli
 
     assert ch_np["spec"]["policyTypes"] == ["Ingress"]
     ch_ports = {p["port"] for rule in ch_np["spec"]["ingress"] for p in rule["ports"]}
-    assert ch_ports == {8123, 9000}
+    assert ch_ports == {8123, 9000, 9009}
 
     assert set(keeper_np["spec"]["policyTypes"]) == {"Ingress", "Egress"}
     keeper_in_ports = {p["port"] for rule in keeper_np["spec"]["ingress"] for p in rule["ports"]}

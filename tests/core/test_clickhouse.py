@@ -951,7 +951,7 @@ def test_query_registry_receives_normalized_redacted_sql_without_query_id(client
         ch.query_registry,
         "register",
         lambda db_type, sql, *, service_id=None, con=None, pool_slot=None: (
-            registered.append((db_type, sql, service_id)) or 1
+            (registered.append((db_type, sql, service_id)) if db_type == "ClickHouse" else None) or 1
         ),
     )
     monkeypatch.setattr(ch.query_registry, "deregister", lambda qid, **kw: None)

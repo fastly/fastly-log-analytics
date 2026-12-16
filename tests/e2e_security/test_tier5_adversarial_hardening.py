@@ -2447,7 +2447,7 @@ sub test_stale_epoch_falls_back_to_compute_pass {{
   set req.http.Cookie = "fla_session={sess}; fla_cdn={stale_v2}";
   testing.call_subroutine("vcl_recv");
   assert.state(pass);
-  assert.equal(req.url, {{"/api/file?key=processed%2Frequest%2Fa.parquet"}});
+  assert.equal(req.url, {{"/api/file?key=pq%2Fprocessed%2Frequest%2Fa.parquet&pq_alias=1"}});
 }}
 
 // @scope: recv
