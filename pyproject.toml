@@ -357,16 +357,9 @@ root_package = "backend"
 name = "Routers are independent of each other"
 type = "independence"
 modules = ["backend.routers.*"]
-ignore_imports = [
-    # DEBT(FLA-DEBT-006): backend.cron.jobs.sync imports compute_log_accounting from backend.routers.admin until extracted out of routers.
-    "backend.cron.jobs.sync -> backend.routers.admin",
-]
 
 [[tool.importlinter.contracts]]
 name = "Core does not depend on routers"
 type = "forbidden"
 source_modules = ["backend.core"]
 forbidden_modules = ["backend.routers"]
-ignore_imports = [
-    "backend.cron.jobs.sync -> backend.routers.admin",
-]

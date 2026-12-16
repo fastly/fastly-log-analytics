@@ -57,7 +57,6 @@ _SQL_CALL = re.compile(
 _INLINE_SQL_EXEMPT_ROUTERS = {
     "admin/metadata_storage.py",
     "admin/health.py",
-    "admin/log_accounting.py",
     "alerts.py",
     "control_room.py",
     "query.py",

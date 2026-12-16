@@ -72,7 +72,7 @@
 ## 6. Telemetry, Timing & Query Audit Contract
 - **Instrumentation to verify:**
   - **Fastly API Calls:** Entity-level Platform Metrics counts are cached in `_FASTLY_COUNTS_CACHE` (stale-while-revalidate, 60s fresh TTL, 1800s stale TTL) to prevent rate limit exhaustion.
-  - **ClickHouse / Control Plane Accounting Queries:** ClickHouse, local and latest-ingest count queries across hourly partitions use the same 60s fresh / 1800s stale caches (`backend/routers/admin/log_accounting.py`).
+  - **ClickHouse / Control Plane Accounting Queries:** ClickHouse, local and latest-ingest count queries across hourly partitions use the same 60s fresh / 1800s stale caches (`backend/services/log_accounting.py`).
   - **Audit Logging:** Every gap heal evaluation records its findings in `cron_runs` (warning when sustained loss is detected or throttled).
 - **Verification targets:**
   - Measure cached accounting and Fastly API latency in the target deployment.

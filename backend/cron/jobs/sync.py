@@ -531,7 +531,7 @@ def _run_gap_heal(service_id: str, run_id: int | None = None, force: bool = Fals
         try:
             from fastapi import HTTPException
 
-            from backend.routers.admin import compute_log_accounting
+            from backend.services.log_accounting import compute_log_accounting
 
             try:
                 result = compute_log_accounting(src, hours=24, by="hour")

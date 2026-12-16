@@ -11,7 +11,7 @@ import pytest
 
 
 def test_log_accounting_caches_are_swr_and_registered():
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
     from backend.utils.bounded_cache import CacheRegistry, SWRTTLCache
 
     for cache_name in (
@@ -22,13 +22,13 @@ def test_log_accounting_caches_are_swr_and_registered():
     ):
         cache = getattr(_la, cache_name)
         assert isinstance(cache, SWRTTLCache), f"{cache_name} must be an SWRTTLCache"
-        assert f"routers.admin.log_accounting.{cache_name}" in CacheRegistry.names()
+        assert f"services.log_accounting.{cache_name}" in CacheRegistry.names()
 
 
 def test_log_accounting_runs_latest_ingest_concurrently_with_counts(monkeypatch):
     from backend import config as svcconfig
     from backend.high_scale import postgres_control
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
 
     for c in (
         _la._FASTLY_COUNTS_CACHE,
@@ -129,7 +129,7 @@ def test_log_accounting_coalesces_cold_misses_and_serves_stale_while_revalidatin
 
 
 def test_prewarm_log_accounting_warms_and_swallows_errors():
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
 
     with (
         patch("backend.core.fos_client.get_source_for_service", return_value={"name": "svc-1", "service_id": "svc-1"}),
@@ -145,7 +145,7 @@ def test_log_accounting_degrades_on_fastly_401_and_raises_502_on_other_errors(mo
 
     from backend import config as svcconfig
     from backend.high_scale import postgres_control
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
 
     for c in (
         _la._FASTLY_COUNTS_CACHE,
@@ -380,7 +380,7 @@ def test_initialize_service_runs_all_four_prewarms_concurrently():
     modules = {
         "backend.routers.admin": MagicMock(compute_sync_status_cached=fake_sync),
         "backend.routers.session_scoring.scoring_vcl": MagicMock(prewarm_scoring_status=fake_scoring),
-        "backend.routers.admin.log_accounting": MagicMock(prewarm_log_accounting=fake_accounting),
+        "backend.services.log_accounting": MagicMock(prewarm_log_accounting=fake_accounting),
         "backend.routers.usage": MagicMock(prewarm_usage_storage=fake_usage),
     }
 

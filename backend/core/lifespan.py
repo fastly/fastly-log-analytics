@@ -86,7 +86,7 @@ def _initialize_service(cfg: dict):
 
                 def _warm_log_accounting() -> None:
                     try:
-                        _accounting_mod = importlib.import_module("backend.routers.admin.log_accounting")
+                        _accounting_mod = importlib.import_module("backend.services.log_accounting")
                         _accounting_mod.prewarm_log_accounting(sid)
                     except Exception as e:
                         logger.warning("[fastapi] Service %s: log-accounting pre-warm failed: %s", sid, e)

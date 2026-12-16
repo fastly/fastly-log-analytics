@@ -334,7 +334,7 @@ def test_gap_heal_skips_when_fastly_stats_unavailable(monkeypatch, stub_sync_env
     def _raise_stats_err(*_a, **_kw):
         raise HTTPException(status_code=502, detail={"error": "fastly_stats_failed"})
 
-    monkeypatch.setattr("backend.routers.admin.compute_log_accounting", _raise_stats_err)
+    monkeypatch.setattr("backend.services.log_accounting.compute_log_accounting", _raise_stats_err)
     _run_gap_heal.__wrapped__("svc-1")
     args, kwargs = stub_sync_env["log"].call_args
     assert args[3] == "success"
@@ -342,7 +342,9 @@ def test_gap_heal_skips_when_fastly_stats_unavailable(monkeypatch, stub_sync_env
 
 
 def test_gap_heal_succeeds_when_no_sustained_loss(monkeypatch, stub_sync_env):
-    monkeypatch.setattr("backend.routers.admin.compute_log_accounting", lambda *_a, **_kw: {"sustained_loss": None})
+    monkeypatch.setattr(
+        "backend.services.log_accounting.compute_log_accounting", lambda *_a, **_kw: {"sustained_loss": None}
+    )
     sweep = MagicMock()
     monkeypatch.setattr("backend.cron.jobs.sync._run_full_sweep", sweep)
     _run_gap_heal.__wrapped__("svc-1")
@@ -361,7 +363,7 @@ def test_gap_heal_triggers_full_sweep_and_throttles_subsequent_runs(monkeypatch,
         total_lost_lines=25_000,
     )
     monkeypatch.setattr(
-        "backend.routers.admin.compute_log_accounting",
+        "backend.services.log_accounting.compute_log_accounting",
         lambda *_a, **_kw: {"sustained_loss": sustained},
     )
     sweep = MagicMock()

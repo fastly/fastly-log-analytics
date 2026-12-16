@@ -30,7 +30,6 @@ _EXPECTED_DEBT_IDS = frozenset(
         "FLA-DEBT-001",
         "FLA-DEBT-003",
         "FLA-DEBT-004",
-        "FLA-DEBT-006",
     }
 )
 
@@ -445,7 +444,7 @@ def test_no_untracked_todo_fixme_hack_or_workaround_comments() -> None:
 def test_standardized_debt_tags_contract() -> None:
     _, debt_format_errors, debt_ids = _validate_debt_and_untracked_comments(_scan_debt_auditable_comments())
     assert not debt_format_errors, "Malformed DEBT tags:\n" + "\n".join(debt_format_errors)
-    assert len(debt_ids) == 5
+    assert len(debt_ids) == 4
     assert frozenset(debt_ids) == _EXPECTED_DEBT_IDS
 
 

@@ -988,7 +988,7 @@ def test_log_accounting_sustained_loss_normal_drift_and_missing_key(log_accounti
 
 @pytest.mark.usefixtures("_clear_log_accounting_ttl_caches")
 def test_log_accounting_applies_configured_sampling_rate(log_accounting_source, monkeypatch):
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
 
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     buckets = [(now - timedelta(hours=2), 250), (now - timedelta(hours=1), 250)]
@@ -1016,7 +1016,7 @@ def test_log_accounting_applies_configured_sampling_rate(log_accounting_source, 
 
 @pytest.mark.usefixtures("frozen_clock", "_clear_log_accounting_ttl_caches")
 def test_log_accounting_reads_high_scale_file_counts_and_catchup_from_the_source_ledger():
-    from backend.routers.admin import log_accounting as _la
+    from backend.services import log_accounting as _la
 
     svc = "test_log_accounting_hs_svc"
     src = {"name": svc, "service_id": svc, "logging_service_id": "test-logging-svc-id"}
