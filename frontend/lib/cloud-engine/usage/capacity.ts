@@ -106,7 +106,7 @@ function load(inputs: EstimateInputs, options: CapacityOptions) {
   );
   const skipVcpuMs =
     (segments - 1) *
-    (L.shardDecompressedBytes / MIB) *
+    (shape.segmentBytes / MIB) *
     INGEST_ASSUMPTIONS.skipVcpuMsPerMib;
   const executionVcpuMs =
     lps > 0
@@ -151,8 +151,8 @@ function envelope(fits: (rps: number) => boolean): number {
 
 /**
  * Whether ingest keeps up with the service's average logged traffic: each tick plans at most
- * `LIST_PAGE` raw files into `workerCalls × relay` shards of at most 24 MiB decompressed, 22
- * files and 8 MiB compressed, and lasts the coordinator's fixed work plus one full shard.
+ * `LIST_PAGE` raw files into `workerCalls × relay` shards, and lasts the coordinator's
+ * fixed work plus one full shard.
  */
 export function ingestCapacity(
   inputs: EstimateInputs,

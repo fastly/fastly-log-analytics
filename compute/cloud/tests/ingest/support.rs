@@ -2416,10 +2416,10 @@ pub(super) fn render_compact_line(format: &str, values: &[(&str, &str)]) -> Stri
         let expr = &rest[start + 2..end];
         let quoted = rest[..start].ends_with('"');
         line.push_str(&rest[..start]);
-        let value = values
-            .iter()
-            .find(|(name, _)| expr.contains(&format!("-data:{name},")))
-            .map(|(_, value)| *value);
+        let value = expr.split("-data:").skip(1).find_map(|suffix| {
+            let name = suffix.split([',', ' ', ')']).next()?;
+            values.iter().find(|(key, _)| *key == name).map(|(_, v)| *v)
+        });
         line.push_str(value.unwrap_or(if quoted { "" } else { "null" }));
         rest = &rest[end + 2..];
     }

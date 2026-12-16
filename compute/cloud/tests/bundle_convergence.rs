@@ -63,6 +63,7 @@ struct Fake {
     lists: Cell<u64>,
     /// Overrides [`FOLD_MS`] when set.
     fold_ms: Cell<u64>,
+    partial_fold_ms: Cell<Option<u64>>,
     /// Window summaries fetched to fold, and bundle or partial files encoded.
     folds: Cell<u64>,
     encodes: Cell<u64>,
@@ -302,7 +303,11 @@ impl Runtime for Fake {
             0 => FOLD_MS,
             ms => ms,
         };
-        self.charge(if partial { PARTIAL_FOLD_MS } else { fold })?;
+        self.charge(if partial {
+            self.partial_fold_ms.get().unwrap_or(PARTIAL_FOLD_MS)
+        } else {
+            fold
+        })?;
         self.folds.set(self.folds.get() + u64::from(!partial));
         assert_eq!((service_id, cdn_key), (SID, "ck"));
         self.gets.set(self.gets.get() + 1);
@@ -2316,6 +2321,61 @@ fn final_source_fold_stops_before_overshooting_write_budget() {
     let second = run_with_cpu(&fake, &svc, 0);
     assert_eq!(second.hours, 1, "{second:?}");
     assert!(hour_bundle(&fake, BASE).is_some());
+}
+
+#[test]
+fn a_day_resume_rechecks_cpu_after_decoding_the_partial_before_folding_an_hour() {
+    let fake = Fake::default();
+    let svc = service();
+    let day = BASE - BASE.rem_euclid(86_400);
+    let mut hours = BTreeMap::new();
+    let mut bodies = Vec::new();
+    for start in [day, day + HOUR] {
+        let source = summary::summary_key(WINDOWS, start, start + 60, "one", 4);
+        let key = bundle::hour_bundle_key(BUNDLES, start, &[source]);
+        let body = bundle::merge(&[&summary_body(start, 0)], start, bundle::Unit::Hour).unwrap();
+        fake.bucket.borrow_mut().insert(key.clone(), body.clone());
+        hours.insert(start, key);
+        bodies.push(body);
+    }
+    let now = day + 86_400 + HOUR;
+    fake.now.set(now);
+    watermark(&fake, now);
+    let state = json!({
+        "next_hour": now, "hours": hours, "days": {}, "dirty": [day],
+        "revisited_at": now, "retire": {}
+    });
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::STATE_KEY.into(), (1, state));
+    fake.fold_ms.set(350);
+    fake.partial_fold_ms.set(Some(155));
+    let first = run(&fake, &svc);
+    assert_eq!(first.partials, 1, "{first:?}");
+    let saved = fake.bucket.borrow().clone();
+
+    let deferred = run_with_cpu(&fake, &svc, 320);
+    assert!(
+        fake.vcpu.get() <= VCPU_BUDGET_MS,
+        "{} ms: {deferred:?}",
+        fake.vcpu.get()
+    );
+    assert_eq!(deferred.stopped, Some("vcpu"));
+    assert!(deferred.more_pending);
+    assert_eq!(fake.folds.get(), 1);
+    assert_eq!(*fake.bucket.borrow(), saved);
+
+    for _ in 0..2 {
+        run(&fake, &svc);
+        assert!(fake.vcpu.get() <= VCPU_BUDGET_MS);
+    }
+    let key = bundle::day_bundle_key(BUNDLES, day, &hours.into_values().collect::<Vec<_>>());
+    assert_eq!(
+        fake.bucket.borrow()[&key],
+        bundle::merge(&[&bodies[0], &bodies[1]], day, bundle::Unit::Day).unwrap()
+    );
+    assert_eq!(fake.folds.get(), 2);
+    assert!(fake.keys("partial=").is_empty());
 }
 
 #[test]

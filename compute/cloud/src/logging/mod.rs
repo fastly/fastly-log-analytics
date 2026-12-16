@@ -499,6 +499,33 @@ fn bounded_edge_header_vcl(field: &Value, header: &str, limit: i64) -> String {
     format!("\"{id}\":\"%{{json.escape(substr(if(req.http.x-fos-edge-data:{key} != \"\", req.http.x-fos-edge-data:{key}, req.http.{header}), 0, {}))}}V\"", limit / 6)
 }
 
+fn scalar_macro(field: &Value, mut expr: String, limit: i64) -> String {
+    if limit == 0 {
+        return "null".to_owned();
+    }
+    let guard = if field["collection_stage"] == "deliver" {
+        expr = format!("(\"\" + {expr})");
+        "fastly.ff.visits_this_service == 0 && "
+    } else {
+        ""
+    };
+    // Managed CMCD booleans are stored as Int64, but still captured as flags.
+    if field["value_type"] == "boolean" || cmcd::boolean_capture(text(field, "name", "")) {
+        return format!(
+            r#"%{{if({guard}{expr} ~ "(?i)^(1|true)$", "1", if({guard}{expr} ~ "(?i)^(0|false)$", "0", "null"))}}V"#
+        );
+    }
+    // Keep zero fractions outside the capture so JSON never rounds a BIGINT through a float.
+    let pattern = if matches!(field["duckdb_type"].as_str(), Some("BIGINT" | "INTEGER")) {
+        "^(-?(0|[1-9][0-9]*))([.]0+)?$"
+    } else {
+        "^(-?(0|[1-9][0-9]*)([.][0-9]+)?)$"
+    };
+    format!(
+        r#"%{{if({guard}{expr} ~ "{pattern}", if(std.strlen(re.group.1) <= {limit}, re.group.1, "null"), "null")}}V"#
+    )
+}
+
 pub fn generate_log_format(config: &Value) -> Result<String, String> {
     let fields = catalog::data()["fields"]
         .as_array()
@@ -647,12 +674,8 @@ fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<St
             expression
         };
         if numeric {
-            let guard = if stage == "deliver" {
-                "fastly.ff.visits_this_service == 0 && "
-            } else {
-                ""
-            };
-            parts.push(format!("\"{name}\":%{{if({guard}substr({expression}, 0, {limit}) ~ \"^-?[0-9]+(\\\\.[0-9]+)?$\", substr({expression}, 0, {limit}), \"null\")}}V"));
+            let scalar = scalar_macro(&field, expression, limit);
+            parts.push(format!("\"{name}\":{scalar}"));
         } else if stage == "deliver" {
             parts.push(format!("\"{name}\":\"%{{json.escape(if(fastly.ff.visits_this_service == 0, substr({expression}, 0, {}), \"\"))}}V\"", limit / 6));
         } else {
@@ -880,12 +903,7 @@ fn generate_compact_log_format_for_fields(
             expression
         };
         if numeric {
-            let guard = if stage == "deliver" {
-                "fastly.ff.visits_this_service == 0 && "
-            } else {
-                ""
-            };
-            parts.push(format!("%{{if({guard}substr({expression}, 0, {limit}) ~ \"^-?[0-9]+(\\\\.[0-9]+)?$\", substr({expression}, 0, {limit}), \"null\")}}V"));
+            parts.push(scalar_macro(&field, expression, limit));
         } else if stage == "deliver" {
             parts.push(format!("\"%{{json.escape(if(fastly.ff.visits_this_service == 0, substr({expression}, 0, {}), \"\"))}}V\"", limit / 6));
         } else {

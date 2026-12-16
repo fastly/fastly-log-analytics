@@ -289,6 +289,51 @@ sub test_edge_promotes_metrics_from_shield_resp {
     assert result.returncode == 0, f"Falco test failed:\n{result.stdout}\n{result.stderr}"
 
 
+@requires_falco
+def test_typed_custom_fields_emit_whole_json_scalars() -> None:
+    fields = [
+        {"name": "counted", "value_type": "numeric", "sql_type": "INTEGER", "byte_limit": 3},
+        {"name": "flagged", "value_type": "boolean", "sql_type": "BOOLEAN"},
+        {"name": "exact", "value_type": "numeric", "sql_type": "BIGINT", "collection_stage": "origin"},
+        {
+            "name": "duration",
+            "value_type": "numeric",
+            "sql_type": "DOUBLE",
+            "collection_stage": "deliver",
+            "vcl_log_expression": "req.http.X-Duration",
+        },
+    ]
+    fmt = generate_log_format({"groups": ["A"], "custom_fields": fields})
+    ok, reason = lint_log_format(fmt)
+    assert ok, reason
+    cases = {
+        "counted": [("123", "123"), ("12345", "null"), ("007", "null"), ("0", "0"), ("1.2", "null")],
+        "flagged": [("true", "1"), ("false", "0"), ("1", "1"), ("0", "0"), ("2", "null")],
+        "exact": [
+            ("9007199254740993.0", "9007199254740993"),
+            ("-9223372036854775808.0", "-9223372036854775808"),
+            ("-12.00", "-12"),
+            ("9.01", "null"),
+        ],
+        "duration": [("-0.5", "-0.5"), ("00.5", "null"), ("", "null")],
+    }
+    checks = []
+    for name, samples in cases.items():
+        expr = fmt.split(f'"{name}":%{{', 1)[1].split("}V", 1)[0]
+        header = "req.http.x-fos-edge-data:" + name
+        if name == "exact":
+            header = "req.http.x-fos-origin-data:exact"
+        elif name == "duration":
+            header = "req.http.X-Duration"
+        for raw, expected in samples:
+            checks.append(f'set {header} = "{raw}";\nassert.equal({expr}, "{expected}");')
+    result = _run_raw_falco_test(
+        "sub vcl_deliver { return(deliver); }",
+        "// @scope: deliver\nsub test_typed_fields {\n" + "\n".join(checks) + "\n}",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_deliver_stage_emits_capture_and_log_format_and_coexistence():
     cfg_deliver = {
         "groups": ["A"],
@@ -327,11 +372,7 @@ def test_deliver_stage_emits_capture_and_log_format_and_coexistence():
         ],
     }
     fmt = generate_log_format(cfg_fmt)
-    assert (
-        '"edge_score":%{if(fastly.ff.visits_this_service == 0 && '
-        'substr(req.http.x-edge-score, 0, 20) ~ "^-?[0-9]+(\\\\.[0-9]+)?$"'
-        ', substr(req.http.x-edge-score, 0, 20), "null")}V'
-    ) in fmt
+    assert '"edge_score":%{if(fastly.ff.visits_this_service == 0 && ' in fmt
     assert re.search(
         r'"edge_cookie_compliance":"%\{json\.escape\('
         r"if\(fastly\.ff\.visits_this_service == 0, "

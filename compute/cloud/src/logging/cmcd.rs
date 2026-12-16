@@ -58,6 +58,15 @@ pub fn reserved_name(name: &str) -> bool {
     name.starts_with("cmcd_")
 }
 
+pub(super) fn boolean_capture(name: &str) -> bool {
+    reserved_name(name)
+        && reference()["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|field| field["name"] == name && field["value_type"] == "boolean")
+}
+
 fn canonical(field: &Value, enabled: bool) -> Value {
     let mut field = field.clone();
     let string = field["value_type"] == "string";

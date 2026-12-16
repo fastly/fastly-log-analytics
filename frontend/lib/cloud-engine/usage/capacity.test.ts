@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_INPUTS, type EstimateInputs } from "./estimate";
 import { INGEST_LIMITS, ingestCapacity } from "./capacity";
-import { INGEST_ASSUMPTIONS, planShards } from "./ingestShape";
+import { INGEST_ASSUMPTIONS, ingestShape, planShards } from "./ingestShape";
 
 const CPU = 113;
 
@@ -16,6 +16,14 @@ const atRps = (rps: number, overrides: Partial<EstimateInputs> = {}) => ({
 });
 
 describe("ingestCapacity", () => {
+  it("models one default segment, whole-object packing and the plan size cap", () => {
+    expect(ingestShape(192 * 1024, 1, 1).segments).toBe(1);
+    expect(ingestShape(192 * 1024 + 1, 1, 1).segments).toBe(2);
+    expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(2);
+    expect(ingestShape(2_013_265, 1, 1).segments).toBe(11);
+    expect(ingestShape(16 * 1024 * 1024, 1, 1).segments).toBe(30);
+  });
+
   it("fits the default small service well inside the direct envelope", () => {
     const shortPeriod = ingestCapacity(
       { ...DEFAULT_INPUTS, logPeriodS: 10 },
@@ -40,37 +48,31 @@ describe("ingestCapacity", () => {
     expect(defaults.throughputRps).toBeGreaterThan(defaults.averageRps * 5);
   });
 
-  it("needs relayed fan-out for 100k requests a second of shard throughput", () => {
-    const inputs = atRps(100_000);
+  it("needs relayed fan-out for 8k requests a second but overloads at 100k", () => {
+    const inputs = atRps(8_000);
     const direct = ingestCapacity(inputs, { relay: 0, cpuMsPer1kLines: CPU });
     const relayed = ingestCapacity(inputs, {
       relay: INGEST_LIMITS.maxRelayShards,
       cpuMsPer1kLines: CPU,
     });
     expect(direct.status).toBe("over");
-    expect(direct.throughputRps).toBeLessThan(100_000);
+    expect(direct.throughputRps).toBeLessThan(8_000);
     expect(relayed.status).not.toBe("over");
     expect(relayed.status).not.toBe("unsupported");
-    expect(relayed.throughputRps).toBeGreaterThan(100_000);
-    expect(relayed.shardsPerTick).toBe(
-      Math.min(
-        INGEST_LIMITS.workerCalls * INGEST_LIMITS.maxRelayShards,
-        planShards(1),
-      ),
-    );
+    expect(relayed.throughputRps).toBeGreaterThan(8_000);
+    expect(relayed.throughputRps).toBeLessThan(100_000);
+    expect(relayed.segmentsPerObject).toBe(2);
+    expect(relayed.shardsPerTick).toBe(30);
   });
 
   it("dispatches no more shards a tick than a plan within the KV read limit holds", () => {
-    expect(planShards(1)).toBeGreaterThan(100);
-    expect(planShards(1)).toBeLessThan(
-      INGEST_LIMITS.workerCalls * INGEST_LIMITS.maxRelayShards,
-    );
+    expect(planShards(1)).toBe(31);
     expect(planShards(22)).toBeLessThan(planShards(1));
     const capacity = ingestCapacity(atRps(100_000, { logPeriodS: 300 }), {
       relay: INGEST_LIMITS.maxRelayShards,
       cpuMsPer1kLines: CPU,
     });
-    expect(capacity.shardsPerTick).toBe(planShards(1));
+    expect(capacity.shardsPerTick).toBe(30);
   });
 
   it("puts the supported rate at the edge of the envelope", () => {
@@ -92,14 +94,14 @@ describe("ingestCapacity", () => {
       cpuMsPer1kLines: CPU,
     });
     const S = capacity.segmentsPerObject;
-    expect(S).toBe(8);
+    expect(S).toBe(30);
     const skip =
       (S - 1) *
-      (INGEST_LIMITS.shardDecompressedBytes / 1024 / 1024) *
+      (Math.ceil(capacity.objectRawBytes / 30 / 1024) / 1024) *
       INGEST_ASSUMPTIONS.skipVcpuMsPerMib;
     expect(capacity.skipVcpuMs).toBeCloseTo(skip, 6);
-    expect(capacity.executionVcpuMs).toBeGreaterThan(skip + 3000);
-    expect(capacity.status).toBe("cpu");
+    expect(capacity.executionVcpuMs).toBeGreaterThan(skip + 1000);
+    expect(capacity.status).toBe("over");
     expect(capacity.reasons.join(" ")).toMatch(/50 ms/);
     expect(capacity.supportedRps).toBeLessThan(100_000);
     expect(capacity.throughputRps).toBeGreaterThan(capacity.supportedRps);
@@ -129,9 +131,7 @@ describe("ingestCapacity", () => {
     expect(capacity.objectRawBytes).toBeGreaterThan(
       INGEST_LIMITS.shardDecompressedBytes,
     );
-    expect(capacity.segmentsPerObject).toBe(
-      Math.ceil(capacity.objectRawBytes / INGEST_LIMITS.shardDecompressedBytes),
-    );
+    expect(capacity.segmentsPerObject).toBe(30);
   });
 
   it("reports no load as idle", () => {

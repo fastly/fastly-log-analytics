@@ -9,7 +9,9 @@ export const INGEST_LIMITS = {
   /** `worker.rs` `SHARD_MAX_OBJECTS`. */
   shardObjects: 22,
   /** `coordinator.rs` `SHARD_MAX_ZSTD_BYTES`. */
-  shardGzBytes: 8 * MIB,
+  shardGzBytes: 256 * 1024,
+  segmentBytes: 1536 * 1024,
+  maxObjectSegments: 30,
   /** `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` and `worker.rs` `MAX_SEGMENT_BYTES` (24 MiB ceiling for `ingest_segment_kib`; runtime defaults to 1.5 MiB). */
   shardDecompressedBytes: 24 * MIB,
   /** Largest compressed object a segment reads: `mod.rs` `SEGMENT_READ_LIMIT`. */
@@ -40,6 +42,8 @@ export const PLAN_RESERVE = {
   /** `mod.rs` `MAX_WINDOWS_PER_OBJECT`. */
   objectWindows: 12,
   outputJsonBytes: 320,
+  /** `coordinator.rs` reserves `file_metadata::METADATA_BYTES` plus framing per window. */
+  metadataJsonBytes: 4096 + 32,
   objectJsonBytes: 256,
   resultJsonBytes: 320,
   /** A bad-line sample: `worker.rs` `SAMPLE_BYTES` (512), every byte JSON-escaped. */
@@ -69,7 +73,7 @@ export function planShards(objects: number): number {
   const shard =
     R.resultJsonBytes +
     R.prefixBytes +
-    2 * windows * output +
+    windows * (2 * output + R.metadataJsonBytes) +
     k * perObject +
     entry;
   return Math.max(
@@ -102,13 +106,14 @@ export interface IngestShape {
   objectRaw: number;
   /** Shards one raw object is cut into; 1 when it converts whole. */
   segments: number;
+  segmentBytes: number;
   objectsPerShard: number;
   linesPerShard: number;
 }
 
 /**
  * The average raw object and how the coordinator packs it, following `coordinator.rs`
- * `segment_count`: an object whose estimated decompressed size exceeds two segments, and that
+ * `segment_count`: an object whose estimated decompressed size exceeds one segment, and that
  * a segment can still read, becomes `ceil(raw / segment)` one-object shards.
  */
 export function ingestShape(
@@ -121,9 +126,13 @@ export function ingestShape(
   const lineRaw = lineGz * L.rawBytesPerGzByte;
   const objectGz = filesPerDay > 0 ? (linesPerDay * lineGz) / filesPerDay : 0;
   const objectRaw = objectGz * L.rawBytesPerGzByte;
+  const segmentBytes = Math.max(
+    L.segmentBytes,
+    Math.ceil(objectRaw / L.maxObjectSegments / 1024) * 1024,
+  );
   const segments =
-    objectGz <= L.objectGzBytes && objectRaw > 2 * L.shardDecompressedBytes
-      ? Math.ceil(objectRaw / L.shardDecompressedBytes)
+    objectGz <= L.objectGzBytes && objectRaw > segmentBytes
+      ? Math.ceil(objectRaw / segmentBytes)
       : 1;
   const objectsPerShard =
     segments > 1
@@ -140,9 +149,16 @@ export function ingestShape(
           );
   const linesPerShard =
     segments > 1
-      ? L.shardDecompressedBytes / lineRaw
+      ? segmentBytes / lineRaw
       : (objectsPerShard * objectRaw) / lineRaw;
-  return { objectGz, objectRaw, segments, objectsPerShard, linesPerShard };
+  return {
+    objectGz,
+    objectRaw,
+    segments,
+    segmentBytes,
+    objectsPerShard,
+    linesPerShard,
+  };
 }
 
 export interface IngestTick {
@@ -171,9 +187,14 @@ export function ingestTick(
     INGEST_TIMING.windowsPerShard * INGEST_TIMING.windowS;
   const tickSeconds = INGEST_TIMING.tickFixedS + shardSeconds;
   const r = relayShards(relay);
+  // fit_plan keeps all segments of a raw file together.
+  const filesPerPlan = Math.max(
+    1,
+    Math.floor(planShards(shape.objectsPerShard) / shape.segments),
+  );
   const shardsPerTick = Math.min(
     INGEST_LIMITS.workerCalls * r,
-    planShards(shape.objectsPerShard),
+    filesPerPlan * shape.segments,
   );
   const shardsPerSecond =
     (filesPerSecond * shape.segments) / shape.objectsPerShard;

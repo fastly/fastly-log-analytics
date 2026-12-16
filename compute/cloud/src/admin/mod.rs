@@ -3556,6 +3556,7 @@ fn job_state(
 ) -> schedule::JobState {
     schedule::JobState {
         service_id: previous.service_id.clone(),
+        compact_idle: None,
         last_run: Some(now),
         last_success_period: previous.last_success_period,
         last_success_period_s: previous.last_success_period_s,
@@ -3755,6 +3756,7 @@ fn dispatch(
     let mut delete_pending = false;
     // `None`: not dispatched; `Some(None)`: unanswered; `Some(Some(pending))`: ran.
     let mut compact_reply: Option<Option<bool>> = None;
+    let mut compact_idle = None;
     let mut compact_rows = Vec::new();
     let mut compact_answered = |replies: &[Result<Value, String>]| {
         if !compact_sent {
@@ -3764,6 +3766,7 @@ fn dispatch(
         if let Some(Ok(reply)) = replies.get(compact_at) {
             if reply["status"] == "ok" {
                 compact_reply = Some(Some(stage::reply_compact_pending(reply)));
+                compact_idle = schedule::CompactIdle::deserialize(&reply["compact_idle"]).ok();
                 compact_rows = stage::reply_rows(reply);
             }
         }
@@ -4209,6 +4212,8 @@ fn dispatch(
             0,
             &jobs.compact,
         );
+        jobs.compact.service_id = Some(svc.service_id.clone());
+        jobs.compact.compact_idle = compact_idle;
         if pending {
             jobs.compact.retry_after = now + schedule::COMPACT_CATCHUP_S;
         }

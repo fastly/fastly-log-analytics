@@ -16,8 +16,9 @@ export function CronFanout() {
         <div>
           <h3 className="font-semibold">One coordinator, parallel workers.</h3>
           <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-            The coordinator saves a plan, packs raw files into shards of up to
-            22 objects and 8 MiB compressed, and sends up to eight asynchronous
+            The coordinator groups up to 22 small files per shard (256 KiB
+            compressed), splits large files into segments, saves the plan,
+            and sends up to eight asynchronous
             ingestion requests to the peer Compute service. These are separate
             executions, not eight always-on servers.
           </p>

@@ -4408,6 +4408,9 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut c_type_mix: FastMap<(&str, Option<&str>), i64> = FastMap::default();
     for r in rows {
         let asn_col = FieldCol::resolve(r.batch, "asn");
+        // Insight source markers certify only the wire fields, not custom /network aliases.
+        let ploss_col = Num::new(r.batch, &[("ploss", 1.0)]);
+        let rttvar_col = Num::new(r.batch, &[("rtt_var", 1.0)]);
         for i in r.live() {
             let elapsed_lat = lat(cell(r.elapsed, i));
             if let Some(city) = r.net.plain_city.get(i, true) {
@@ -4461,9 +4464,9 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             }
             if let Some(col) = &asn_col {
                 let p_type = r.net.p_type.get(i, true);
-                let ploss = r.net.ploss.get(i);
-                let rttvar = r.net.rttvar.get(i);
-                let retrans = r.net.retrans.get(i);
+                let ploss = ploss_col.get(i);
+                let rttvar = rttvar_col.get(i);
+                let retrans = r.net.captured_retrans.get(i);
                 col.for_each_key(i, false, |key| {
                     let key_s = key.render();
                     if let Some(pt) = p_type {
@@ -5716,13 +5719,22 @@ mod map_metro_tests {
     #[test]
     fn ins_asn_health_emits_aggregates_and_dim_totals() {
         let start = 1_800_000_000;
-        let schema = convert::RequestSchema::new(Vec::new());
+        let schema = convert::RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [
+                {"name": "client_ploss", "duckdb_type": "DOUBLE", "enabled": true},
+                {"name": "client_tcpi_rttvar", "duckdb_type": "DOUBLE", "enabled": true},
+                {"name": "client_tcpi_delta_retrans", "duckdb_type": "DOUBLE", "enabled": true}
+            ]
+        }));
         let plain = [
             serde_json::json!({
                 "timestamp": "2027-01-15T08:00:01Z",
                 "asn": 15169,
                 "ploss": 0.1,
                 "rtt_var": 50,
+                "client_ploss": 0.9,
+                "client_tcpi_rttvar": 100000,
+                "client_tcpi_delta_retrans": 99,
                 "retrans": 2
             })
             .to_string(),
@@ -5736,6 +5748,8 @@ mod map_metro_tests {
             serde_json::json!({
                 "timestamp": "2027-01-15T08:00:03Z",
                 "asn": 13335,
+                "client_ploss": 0.5,
+                "client_tcpi_delta_retrans": 20,
                 "rtt_var": 15
             })
             .to_string(),

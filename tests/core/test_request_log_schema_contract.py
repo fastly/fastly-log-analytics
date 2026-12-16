@@ -11,6 +11,24 @@ ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.no_postgres
 
 
+def test_star_projection_preserves_exact_integral_decimals_and_rejects_invalid_scalars() -> None:
+    fields = [
+        {"name": "counter", "sql_type": "BIGINT", "value_type": "numeric"},
+        {"name": "flagged", "sql_type": "BOOLEAN", "value_type": "boolean"},
+    ]
+    rows = canonicalize_request_star_rows(
+        [
+            {"custom_fields": {"counter": "9007199254740993.0", "flagged": "true"}},
+            {"custom_fields": {"counter": "-12.00", "flagged": "0"}},
+            {"custom_fields": {"counter": "9007199254740993.1", "flagged": "2"}},
+            {"custom_fields": {"counter": 2.5, "flagged": ""}},
+        ],
+        extra_custom_fields=fields,
+    )
+    assert [row["counter"] for row in rows] == [9007199254740993, -12, None, None]
+    assert [row["flagged"] for row in rows] == [True, False, None, None]
+
+
 def test_shared_request_log_schema_contract_and_high_scale_star_rows() -> None:
     contract = json.loads((ROOT / "catalog_data" / "request_log_schema.json").read_text())
     shared = contract["shared"]

@@ -317,7 +317,8 @@ export function CloudHowItWorks() {
               Up to 8
             </dd>
             <dd className="mt-1 text-xs text-muted-foreground">
-              Each shard holds up to 22 raw files and 8 MiB compressed.
+              Small files share a shard up to 22 files or 256 KiB compressed.
+              Large files split into segments.
             </dd>
           </div>
           <div className="rounded-xl border bg-card p-5">

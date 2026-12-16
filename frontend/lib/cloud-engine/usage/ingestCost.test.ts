@@ -51,23 +51,23 @@ describe("high-RPS ingest costs", () => {
     );
     expect(defaults.total).toBeCloseTo(14.29398152593652, 9);
     expect(defaults.lines.map((l) => l.id)).toEqual(BASE_IDS);
-    const tenK = estimateMonthly(
-      atRps(10_000),
+    const unsplit = estimateMonthly(
+      atRps(1_000),
       DEFAULT_UNITS,
       LIST_PRICE_RATES,
       NO_COMPACTION,
       { relay: 0 },
     );
-    expect(tenK.total).toBeGreaterThan(0);
-    expect(tenK.lines.map((l) => l.id)).toEqual(BASE_IDS);
+    expect(unsplit.total).toBeGreaterThan(0);
+    expect(unsplit.lines.map((l) => l.id)).toEqual(BASE_IDS);
   });
 
   it("charges each segment of a split raw file as a worker run with skipped decompression", () => {
     const inputs = atRps(100_000, 300);
     const F = rawFilesPerDay(inputs);
     const gz = (inputs.edgeRequestsPerDay * 88) / F;
-    const S = Math.ceil((gz * 8) / INGEST_LIMITS.shardDecompressedBytes);
-    expect(S).toBe(8);
+    const S = 30;
+    const segmentBytes = Math.ceil((gz * 8) / S / 1024) * 1024;
     const units = {
       ...zeroUnits,
       workerRequestsPerFile: 0.125,
@@ -85,7 +85,7 @@ describe("high-RPS ingest costs", () => {
       6,
     );
     const skippedMib =
-      ((INGEST_LIMITS.shardDecompressedBytes / MIB) * S * (S - 1)) / 2;
+      ((segmentBytes / MIB) * S * (S - 1)) / 2;
     const vcpu = estimateMonthly(
       inputs,
       units,
@@ -122,16 +122,16 @@ describe("high-RPS ingest costs", () => {
       { relay: 0 },
     );
     // Progressive CDN bandwidth pricing (free 100 GB + $0.12 up to 10 TB + $0.08 above)
-    // is shared proportionally across base download (1/8) and segment re-downloads (7/8).
-    const totalEgressGb = ((inputs.edgeRequestsPerDay * 88) / 1e9) * MONTH_DAYS * 8;
+    // is shared proportionally across the base download and 29 segment re-downloads.
+    const totalEgressGb = ((inputs.edgeRequestsPerDay * 88) / 1e9) * MONTH_DAYS * 30;
     const totalDeliveryUsd = priceCdnEgress(totalEgressGb, 0.12);
-    expect(feature(estimate, "segments")!).toBeCloseTo(totalDeliveryUsd * (7 / 8), 3);
+    expect(feature(estimate, "segments")!).toBeCloseTo(totalDeliveryUsd * (29 / 30), 3);
     expect(line(estimate, "delivery")!.usd).toBeCloseTo(totalDeliveryUsd, 3);
   });
 
   it("does not split a file that converts whole", () => {
     const estimate = estimateMonthly(
-      atRps(100_000),
+      atRps(1_000),
       DEFAULT_UNITS,
       LIST_PRICE_RATES,
       DEFAULT_COMPACTION,
@@ -141,7 +141,7 @@ describe("high-RPS ingest costs", () => {
   });
 
   it("charges multipart create, parts and complete for windows above one part", () => {
-    const inputs = atRps(100_000);
+    const inputs = { ...atRps(4_000), parquetBytesPerRow: 512 };
     const F = rawFilesPerDay(inputs);
     const windows = F * 0.125;
     const bytes =
@@ -160,15 +160,28 @@ describe("high-RPS ingest costs", () => {
       6,
     );
     const small = estimateMonthly(
-      atRps(10_000),
+      { ...inputs, parquetBytesPerRow: 256 },
       { ...zeroUnits, windowFilesPerFile: 0.125 },
       LIST_PRICE_RATES,
     );
     expect(feature(small, "multipart")).toBeUndefined();
   });
 
-  it("adds a relay execution per group of relayed shards only when relaying", () => {
+  it("prices all 25 shards per file even when the daily volume exceeds capacity", () => {
     const inputs = atRps(100_000);
+    const { ingest } = estimateMonthly(
+      inputs,
+      DEFAULT_UNITS,
+      LIST_PRICE_RATES,
+      DEFAULT_COMPACTION,
+      { relay: 16 },
+    );
+    expect(ingest.segmentsPerFile).toBe(25);
+    expect(ingest.relayRequestsPerDay).toBeCloseTo(2 * rawFilesPerDay(inputs));
+  });
+
+  it("adds a relay execution per group of relayed shards only when relaying", () => {
+    const inputs = atRps(3_500);
     const direct = estimateMonthly(
       inputs,
       DEFAULT_UNITS,

@@ -233,6 +233,49 @@ fn logging_disabled_produces_no_resources() {
 }
 
 #[test]
+fn typed_custom_fields_have_identical_whole_value_guards_in_both_wire_formats() {
+    let config = json!({"groups":["A"], "custom_fields":[
+        {"name":"counted","value_type":"numeric","duckdb_type":"INTEGER","byte_limit":3},
+        {"name":"flagged","value_type":"boolean","duckdb_type":"BOOLEAN"},
+        {"name":"exact","value_type":"numeric","duckdb_type":"BIGINT","collection_stage":"origin"},
+    ]});
+    assert_scalar_formats(config, &["counted", "flagged", "exact"]);
+}
+
+#[test]
+fn managed_cmcd_scalars_fit_both_wire_formats_with_all_groups_and_scoring() {
+    let data = fixtures();
+    let mut config = data["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "all")
+        .unwrap()["config"]
+        .clone();
+    config["custom_fields"] = json!([]);
+    let cmcd = logging::cmcd::Config {
+        enabled: true,
+        ..Default::default()
+    };
+    logging::cmcd::reconcile_fields(&mut config, &cmcd, None, false).unwrap();
+    fastly_log_analytics::admin::scoring::merge_scoring_custom_fields(&mut config);
+    assert_scalar_formats(config, &["cmcd_br", "cmcd_bs", "cmcd_su", "edge_score"]);
+}
+
+fn assert_scalar_formats(mut config: Value, names: &[&str]) {
+    let object = logging::generate_log_format(&config).unwrap();
+    config["wire_format"] = json!("array");
+    let array = logging::generate_log_format(&config).unwrap();
+    assert!(object.len() <= 12_288 && array.len() <= 12_288);
+    for name in names {
+        let expr = object.split_once(&format!("\"{name}\":")).unwrap().1;
+        let expr = expr.split_once("}V").unwrap().0;
+        assert!(!expr.contains("substr("), "{expr}");
+        assert!(array.contains(&format!("{expr}}}V")), "{expr}");
+    }
+}
+
+#[test]
 fn rejects_format_over_reconcile_cap_without_truncating_it() {
     let fields: Vec<Value> = (0..100)
         .map(|i| {

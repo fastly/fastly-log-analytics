@@ -103,11 +103,20 @@ pub const IDLE_WRITE_BATCH: u32 = 6;
 pub const FLUSH_WAKE_S: u64 = 60;
 const RECORD_TTL: Duration = Duration::from_secs(86_400);
 
+/// Positive evidence from one compact-only worker reply, never inferred from dispatcher status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactIdle {
+    pub request_compact: bool,
+    pub rum_compact: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobState {
     /// Attribution from actual execution; legacy global state is not service evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_idle: Option<CompactIdle>,
     #[serde(default)]
     pub last_run: Option<u64>,
     /// Ingest only: the newest period index (`(t - ingest_grace_s) / period`) fully ingested.
@@ -638,8 +647,35 @@ pub fn task_schedules(
         if task == "delete_data" && service.data_reset.is_none() {
             row["disabled_reason"] = json!("No manual data reset is queued");
         }
-        if task == "request_compact" && service.compaction.target_bytes().is_none() {
-            row["disabled_reason"] = json!("Request compaction is disabled");
+        if task == "request_compact" {
+            let mut executions = json!({});
+            let job = &jobs.compact;
+            if service.compaction.target_bytes().is_none() {
+                row["disabled_reason"] = json!("Request compaction is disabled");
+            } else if !super::reset::fencing(service)
+                && job.service_id.as_deref() == Some(service.service_id.as_str())
+                && job.last_status == "done"
+                && job
+                    .last_run
+                    .is_some_and(|at| at <= now && now - at < COMPACT_INTERVAL_S)
+            {
+                let idle = job.compact_idle.unwrap_or_default();
+                for (kind, verified) in [
+                    ("request_compact", idle.request_compact),
+                    (
+                        "rum_compact",
+                        idle.rum_compact && service.rum.enabled && service.data_reset.is_none(),
+                    ),
+                ] {
+                    if verified {
+                        executions[kind] = json!({
+                            "service_id": service.service_id, "last_run": job.last_run,
+                            "status": "idle", "more_pending": false, "retry_after": 0,
+                        });
+                    }
+                }
+            }
+            row["dataset_executions"] = executions;
         }
         schedules.push(row);
     }

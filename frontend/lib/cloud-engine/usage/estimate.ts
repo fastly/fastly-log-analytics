@@ -612,7 +612,11 @@ export function estimateMonthly(
     units.vcpuMsPer1kLines + units.summaryVcpuMsPer1kLines,
     ingest.relay,
   );
-  const relayRequests = (tick.relayCallsPerTick * 86_400) / tick.tickSeconds;
+  // Price the same volume as the workers even when it takes longer than a day to drain.
+  const relayRequests = tick.relayCallsPerTick * Math.max(
+    86_400 / tick.tickSeconds,
+    (tick.shardsPerSecond * 86_400) / tick.shardsPerTick,
+  );
   const ingestDay: IngestScaleDay = {
     segmentsPerFile: S,
     shardsPerDay: tick.shardsPerSecond * 86_400,
@@ -623,7 +627,7 @@ export function estimateMonthly(
     extraWindowsPerDay: extraWindows,
     skipVcpuMsPerDay:
       split *
-      (((INGEST_LIMITS.shardDecompressedBytes / 1024 / 1024) * S * (S - 1)) /
+      (((shape.segmentBytes / 1024 / 1024) * S * (S - 1)) /
         2) *
       INGEST_ASSUMPTIONS.skipVcpuMsPerMib,
     windowParts: Math.max(1, parts),

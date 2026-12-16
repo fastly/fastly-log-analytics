@@ -4428,7 +4428,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let prior_work = self.has_prior_work();
         let pre_fold_defer_on_memory = prior_work || self.memory_stop();
-        if job.unit == Unit::Day && self.store.vcpu_ms() >= DAY_VCPU_STOP_MS {
+        if job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_VCPU_STOP_MS {
             if self.report.stopped.is_none() {
                 self.report.stopped = Some("vcpu");
             }
@@ -4502,15 +4502,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if let Some(from) = fold_from {
                 fold_ms = self.vcpu_seen.saturating_sub(from);
             }
-            // Don't start another fold if the observed per-fold vCPU would carry us past the
-            // write cutoff mid-batch, overshoot `DAY_VCPU_STOP_MS` on day bundles, or push a
-            // final large source past `FINAL_FOLD_VCPU_STOP_MS` before trailing partial encode.
-            if done > resumed
-                && fold_ms > 0
-                && ((job.unit == Unit::Day && self.vcpu_seen + fold_ms >= DAY_VCPU_STOP_MS)
-                    || (done + 1 < limit && self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS)
-                    || self.vcpu_seen + fold_ms >= FINAL_FOLD_VCPU_STOP_MS)
-            {
+            // Decoding a day partial can consume the headroom for even the first hour fold.
+            let fold_stop = if job.unit == Unit::Day {
+                DAY_VCPU_STOP_MS
+            } else if done + 1 < limit {
+                WRITE_VCPU_STOP_MS
+            } else {
+                FINAL_FOLD_VCPU_STOP_MS
+            };
+            if self.vcpu_seen + fold_ms >= fold_stop {
                 self.report.stopped = Some("vcpu");
                 break;
             }

@@ -1070,6 +1070,8 @@ def sync_catalog_and_templates(
         ep_ns = dict(namespace)
         definitions(repo_root / "backend/provision/fastly_api.py", {"load_log_format"}, ep_ns)
         load_log_format = ep_ns["load_log_format"]
+        for case in fixtures_data.get("cmcd_cases", []):
+            case["format"] = namespace["generate_log_format"](fixtures_data["cmcd_default_config"])
         for case in fixtures_data.get("cases", []):
             raw_cfg = case.get("config") or {}
             cfg = dict(raw_cfg)

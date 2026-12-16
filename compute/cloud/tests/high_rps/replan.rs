@@ -312,6 +312,83 @@ fn single_file_heap_guard_returns_segment_and_resegment_halves_small_objects() {
 }
 
 #[test]
+fn heap_pressure_splits_a_closed_range_before_writes_without_overlapping_its_tail() {
+    let fake = Fake::new();
+    fake.set("ingest_segment_kib", "256");
+    fake.set("ingest_fanout", "1");
+    let expected = put_object(&fake, BASE, "closed", 8_000, 80, false);
+    fake.heap_mib.set(Some(worker::HEAP_SPLIT_MIB));
+    tick(&fake).unwrap();
+    let saved = plan(&fake);
+    assert_eq!(saved["version"], 3);
+    assert!(
+        fake.keys("processed/").is_empty(),
+        "closed segment wrote under pressure"
+    );
+    assert_eq!(saved["lease_until"], 0);
+    fake.heap_mib.set(None);
+    drain(&fake, 20);
+    assert_eq!(processed_ips(&fake), sorted(expected));
+    assert!(held_keys(&fake).is_empty());
+}
+
+#[test]
+fn segmented_backlog_recovers_within_settle_without_relearning_the_worker_limit() {
+    let fake = Fake::new();
+    fake.missing_segment_bytes_above.set(Some(1024 * 1024));
+    let mut seed = 29;
+    let mut expected = Vec::new();
+    for minute in [BASE, BASE + 60] {
+        let mut text = String::new();
+        for i in 0..6_000 {
+            let rid = format!("{minute}-{i:04}");
+            let url = format!("/assets/{}/index.js", random_text(&mut seed, 130));
+            for (edge, pop) in [(true, "ORD"), (false, "IAD")] {
+                let id = format!("{rid}-{pop}");
+                let row = json!({
+                    "timestamp": iso(minute + i / 100), "ip": id, "url": url,
+                    "status": 200, "cache": "MISS", "edge": edge, "pop": pop,
+                    "rid": if edge { rid.as_str() } else { id.as_str() },
+                    "prid": if edge { "" } else { &rid }, "ttfb": 0.025,
+                    "ua": random_text(&mut seed, 80)
+                });
+                text.push_str(&row.to_string());
+                text.push('\n');
+                expected.push(id);
+            }
+        }
+        let body = zst(text.as_bytes());
+        assert!(body.len() > 1024 * 1024);
+        fake.bucket
+            .borrow_mut()
+            .insert(raw_key(minute, "logs", "zst"), body);
+        let mut busy = 0;
+        for _ in 0..80 {
+            // tick() advances 120 s, but under backlog the next turn is only 6 s later.
+            fake.now.set(fake.now.get() - 114);
+            let report = tick(&fake).unwrap();
+            busy += usize::from(report.busy);
+            if report.converted != 0 {
+                break;
+            }
+        }
+        assert!(
+            committed(&fake),
+            "still pending after 480 s ({busy} busy ticks)"
+        );
+        if minute == BASE {
+            assert_eq!(busy, 14, "one 90 s lease between six-second turns");
+        } else {
+            assert_eq!(busy, 0, "the next file hit the same worker limit");
+        }
+    }
+    assert_eq!(processed_ips(&fake), sorted(expected));
+    assert!(held_keys(&fake).is_empty());
+    assert_eq!(deleteq_keys(&fake).len(), 2);
+    assert!(fake.plan_peak.get() <= KV_READ_LIMIT);
+}
+
+#[test]
 fn repeated_worker_missing_halves_segment_bytes_until_segments_succeed() {
     let fake = Fake::new();
     let mut seed = 29u64;

@@ -41,7 +41,8 @@ pub const PLAN_VERSION: u64 = 2;
 pub const SEGMENT_PLAN_VERSION: u64 = 3;
 /// Default decompressed bytes per segment (config `ingest_segment_kib`).
 pub const DEFAULT_SEGMENT_BYTES: u64 = 1536 * 1024;
-const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
+pub(super) const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
+const RECOVERY_SEGMENT_BYTES: u64 = 1024 * 1024;
 /// Assumed gzip/zstd ratio of NDJSON logs when pre-cutting an object by its compressed size. A
 /// higher real ratio leaves the open last segment to measure and re-cut the rest.
 const ESTIMATED_RATIO: u64 = 8;
@@ -1045,8 +1046,20 @@ fn plan_new<R: Runtime>(
         .map(|o| o.1.saturating_mul(ESTIMATED_RATIO))
         .max()
         .unwrap_or(0);
+    // Keep the smaller cut while draining the same burst. A fresh schema, idle gap or
+    // explicit tuning must not inherit an old worker's memory limit.
+    let recovering = ctx.options.segment_bytes == DEFAULT_SEGMENT_BYTES
+        && record.is_some_and(|r| {
+            r.value["schema"] == ctx.schema_hash
+                && r.value["segments"].is_object()
+                && r.value["segment_bytes"] == RECOVERY_SEGMENT_BYTES
+        })
+        && watermark
+            .and_then(|w| w.value["at"].as_u64())
+            .is_some_and(|at| now.saturating_sub(at) <= 2 * u64::from(ctx.log_period()));
     let segment_bytes = match ctx.options.segment_bytes {
         0 => 0,
+        _ if recovering => capped_segment_bytes(RECOVERY_SEGMENT_BYTES, largest),
         bytes => capped_segment_bytes(bytes, largest),
     };
     let lay = |objects: &[(String, u64)]| {
@@ -1824,6 +1837,10 @@ fn resume<R: Runtime>(
         // Workers of an earlier attempt may still be running; clean up on a later tick.
         plan.abandoning = Some("schema_changed".into());
         plan.lease_until = 0;
+    } else if plan.abandoning.is_none() && segment_pressure(&plan) {
+        // Wait for the original lease before clearing any late PUTs. Checking here also
+        // recovers a plan whose failures were recorded by an earlier worker release.
+        plan.abandoning = Some("segment_pressure".into());
     }
     let saved = runtime.admin_cas(
         &ctx.plan_key,
@@ -2020,6 +2037,21 @@ fn subdividable_crash(code: &str, segment_bytes: u64) -> bool {
     code != convert::ConvertError::Stopped.code()
         && (code.starts_with("worker_") || code == "shard_failures")
         && segment_bytes > MIN_SEGMENT_BYTES
+}
+
+/// Two failed ranges (or the same one twice) warrant a smaller attempt. An isolated
+/// lost reply can retry without discarding the successful siblings.
+fn segment_pressure(plan: &Plan) -> bool {
+    plan.segment_bytes > RECOVERY_SEGMENT_BYTES
+        && plan
+            .shard_errors
+            .iter()
+            .filter(|(id, error)| {
+                plan.segments.contains_key(*id) && subdividable_crash(error, plan.segment_bytes)
+            })
+            .map(|(id, _)| plan.failures.get(id).copied().unwrap_or(0))
+            .sum::<u32>()
+            >= 2
 }
 
 fn cut_range(start: u64, end: Option<u64>, segment_bytes: u64) -> Vec<convert::Segment> {
@@ -2559,26 +2591,35 @@ pub(super) fn split_windows(
     Ok(())
 }
 
-/// Replaces a whole or open-segment shard whose object decompresses to `total` bytes with
-/// segments from its start, the last one open-ended.
+/// Split a whole object or tail at its measured length, or bisect a bounded range.
 fn resegment(plan: &mut Plan, id: &str, total: Option<u64>) -> Result<(), &'static str> {
     let start = plan.segments.get(id).map_or(0, |s| s.start);
-    let open = plan.segments.get(id).is_none_or(|s| s.end.is_none());
-    let (Some(total), true, 1) = (total, open, plan.shards[id].len()) else {
+    let end = plan.segments.get(id).and_then(|s| s.end);
+    let (Some(total), 1) = (total, plan.shards[id].len()) else {
         return Err("worker_status_invalid");
     };
-    if plan.segment_bytes == 0 {
+    if plan.segment_bytes == 0
+        || end.is_some_and(|e| e != total)
+        || worker::window_half(id).is_some()
+    {
         return Err("worker_status_invalid");
     }
     let remaining = total.saturating_sub(start);
-    if remaining <= plan.segment_bytes.saturating_mul(2) && plan.segment_bytes > MIN_SEGMENT_BYTES {
-        plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
-    }
-    while remaining <= plan.segment_bytes && plan.segment_bytes > MIN_SEGMENT_BYTES {
-        plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
-    }
-    plan.segment_bytes = capped_segment_bytes(plan.segment_bytes, remaining);
-    let count = remaining.div_ceil(plan.segment_bytes);
+    let step = if end.is_some() {
+        remaining.div_ceil(2).max(MIN_SEGMENT_BYTES)
+    } else {
+        if remaining <= plan.segment_bytes.saturating_mul(2)
+            && plan.segment_bytes > MIN_SEGMENT_BYTES
+        {
+            plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
+        }
+        while remaining <= plan.segment_bytes && plan.segment_bytes > MIN_SEGMENT_BYTES {
+            plan.segment_bytes = (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES);
+        }
+        plan.segment_bytes = capped_segment_bytes(plan.segment_bytes, remaining);
+        plan.segment_bytes
+    };
+    let count = remaining.div_ceil(step);
     if count < 2 {
         return Err("worker_status_invalid");
     }
@@ -2587,7 +2628,10 @@ fn resegment(plan: &mut Plan, id: &str, total: Option<u64>) -> Result<(), &'stat
     }
     let keys = plan.shards.remove(id).unwrap_or_default();
     plan.segments.remove(id);
-    for (i, segment) in cut(start, count, plan.segment_bytes).enumerate() {
+    for (i, mut segment) in cut(start, count, step).enumerate() {
+        if segment.end.is_none() {
+            segment.end = end;
+        }
         let child = format!("{id}r{i}");
         plan.shards.insert(child.clone(), keys.clone());
         plan.segments.insert(child, segment);
@@ -3238,7 +3282,9 @@ fn cleanup_and_replan<R: Runtime>(
             && shard_exhausted(&plan, id)
             && subdividable_crash(&shard_error_code(&plan, id), plan.segment_bytes)
     });
-    let next_segment_bytes = if halve {
+    let next_segment_bytes = if plan.abandoning.as_deref() == Some("segment_pressure") {
+        RECOVERY_SEGMENT_BYTES
+    } else if halve {
         (plan.segment_bytes / 2).max(MIN_SEGMENT_BYTES)
     } else {
         plan.segment_bytes
@@ -3292,6 +3338,10 @@ fn cleanup_and_replan<R: Runtime>(
     let scope = scope(ctx.store.service);
     let count = replanned.raw_keys.len();
     fit_plan(&mut replanned, json_len(&scope));
+    if replanned.raw_keys.len() < count {
+        replanned.more_pending = true;
+        replanned.backlog = true;
+    }
     if replanned.straggler && replanned.raw_keys.len() < count {
         let prior = watermark
             .and_then(|r| r.value["sweep"]["after"].as_str())

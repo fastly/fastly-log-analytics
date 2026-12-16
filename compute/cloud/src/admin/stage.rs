@@ -154,6 +154,7 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
             "status": "ok",
             "ran": outcome.rows.first().map(|row| row.kind),
             "compact_pending": outcome.compact_pending,
+            "compact_idle": outcome.idle,
             "worker_executions_metrics": outcome.worker_executions_metrics,
         }));
     }

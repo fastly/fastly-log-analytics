@@ -47,7 +47,7 @@ pub const WORKER_STOP: Duration = Duration::from_secs(28);
 /// Stop decompressing or skipping a segment prefix once this much worker vCPU is spent.
 pub const VCPU_STOP_MS: u64 = super::coordinator::VCPU_STOP_MS;
 pub const SAMPLE_BYTES: usize = 512;
-/// A shard of more than one object splits once the sandbox uses this much memory after a load:
+/// A shard splits once the sandbox uses this much memory after a load:
 /// encoding a window still needs room for its sorted copy and file under the 128 MiB limit.
 pub const HEAP_SPLIT_MIB: u32 = 80;
 /// Cumulative Arrow RecordBatch array memory budget across loaded objects in a multi-object shard.
@@ -435,7 +435,7 @@ enum Done {
     Written(ShardResult),
     Split,
     Windows(i64),
-    /// The lone object needs segments; its measured decompressed length.
+    /// The exclusive end of a closed range or measured length of a whole object or tail.
     Segment(u64),
 }
 
@@ -540,8 +540,15 @@ fn convert_shard<R: Runtime>(
             if shard.keys.len() > 1 {
                 return Ok(Done::Split);
             }
-            if segmenting && segment.end.is_none() {
-                return Ok(Done::Segment(segment.start.saturating_add(decompressed)));
+            if segmenting && half.is_none() && decompressed > 0 {
+                // Lines can straddle a cut. A closed range must keep its planned endpoint,
+                // not the offset of the last newline the decoder consumed.
+                let end = segment
+                    .end
+                    .unwrap_or_else(|| segment.start.saturating_add(decompressed));
+                if end.saturating_sub(segment.start) > super::coordinator::MIN_SEGMENT_BYTES {
+                    return Ok(Done::Segment(end));
+                }
             }
         }
     }

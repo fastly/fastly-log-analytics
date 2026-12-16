@@ -884,6 +884,7 @@ pub(super) struct CompactOutcome {
     pub(super) worker_executions_metrics: Vec<telemetry::execution::WorkerExecutionMetrics>,
     /// At least one request or RUM dataset can use a catch-up pass.
     pub(super) compact_pending: bool,
+    pub(super) idle: super::schedule::CompactIdle,
 }
 
 /// A maintenance execution runs no rotating stage once the Delete Data step left it past this.
@@ -1005,34 +1006,23 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         rows: Vec::new(),
         worker_executions_metrics: Vec::new(),
         compact_pending: false,
+        idle: Default::default(),
     };
     if reset::fencing(tick.service) || !store.within_wall() {
         return outcome;
     }
-    let rum_due = rum_compact_due(&store);
+    let (rum_due, rum_verified) = rum_compact_due(&store);
     let reserve = if rum_due.is_empty() {
         Duration::ZERO
     } else {
         RUM_COMPACT_RESERVE
     };
-    let row = request_compact_stage(
-        &store,
-        &buffer,
-        tick.run_id,
-        &mut outcome.worker_executions_metrics,
-        reserve,
-    );
+    let row = request_compact_stage(&store, &buffer, tick.run_id, &mut outcome, reserve);
+    outcome.idle.rum_compact = rum_due.is_empty();
     let rum_row = (!rum_due.is_empty() && store.within_wall())
-        .then(|| {
-            rum_compact_stage(
-                &store,
-                &buffer,
-                tick.run_id,
-                &mut outcome.worker_executions_metrics,
-                &rum_due,
-            )
-        })
+        .then(|| rum_compact_stage(&store, &buffer, tick.run_id, &mut outcome, &rum_due))
         .flatten();
+    outcome.idle.rum_compact &= rum_verified;
     for row in row.iter().chain(&rum_row) {
         outcome.compact_pending |= row.backlog && row.outcome != "error";
         if row.outcome != "idle" {
@@ -1271,7 +1261,7 @@ fn request_compact_stage<R: Runtime>(
     store: &Store<'_, R>,
     buffer: &LogBuffer,
     turn: &str,
-    worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    outcome: &mut CompactOutcome,
     reserve: Duration,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
@@ -1287,17 +1277,19 @@ fn request_compact_stage<R: Runtime>(
             .unwrap_or(&Value::Null),
     )
     .ok()?;
-    if catalog.version != crate::ingest::catalog::VERSION
-        || (!catalog.compaction_due && catalog.next_compaction_check > runtime.now())
-    {
+    if catalog.version != crate::ingest::catalog::VERSION {
+        return None;
+    }
+    if !catalog.compaction_due && catalog.next_compaction_check > runtime.now() {
+        outcome.idle.request_compact = true;
         return None;
     }
     caller(runtime, "cron:request_compact");
     let mut chain = PassChain::new(runtime, "request_compact");
-    chain.run(
+    outcome.idle.request_compact = chain.run(
         store,
         buffer,
-        worker_metrics,
+        &mut outcome.worker_executions_metrics,
         (reserve, MAX_COMPACT_PASSES),
         None,
         turn,
@@ -1306,8 +1298,8 @@ fn request_compact_stage<R: Runtime>(
 }
 
 /// The RUM tables whose compaction state asks for a pass, when the service compacts and RUM is
-/// on. Reads nothing otherwise.
-fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> Vec<&'static str> {
+/// on. The second value rules out an idle verdict when any check was skipped or failed.
+fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool) {
     let runtime = store.runtime;
     let service = store.service;
     if service.compaction.target_bytes().is_none()
@@ -1318,27 +1310,31 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> Vec<&'static str> {
             MIN_COMPACT_CALLS + compaction::RUM_TABLES.len() as u32 + 1,
         )
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let now = runtime.now();
-    let rum_watermark_gen = runtime
-        .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))
-        .ok()
-        .flatten()
-        .map(|r| r.generation);
-    compaction::RUM_TABLES
-        .into_iter()
-        .filter(|table| {
-            let key = compaction::Dataset::Rum(table).state_key();
-            runtime.admin_get(key).is_ok_and(|record| {
-                compaction::rum_due(
-                    record.as_ref().map(|r| &r.value),
-                    rum_watermark_gen.as_deref(),
-                    now,
-                )
-            })
-        })
-        .collect()
+    let watermark = runtime.admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM));
+    let mut verified = watermark.is_ok();
+    let rum_watermark_gen = watermark.ok().flatten().map(|r| r.generation);
+    let mut due = Vec::new();
+    for table in compaction::RUM_TABLES {
+        let key = compaction::Dataset::Rum(table).state_key();
+        let Ok(record) = runtime.admin_get(key) else {
+            verified = false;
+            continue;
+        };
+        let state = record.as_ref().map(|r| &r.value);
+        if compaction::rum_due(state, rum_watermark_gen.as_deref(), now) {
+            due.push(table);
+        } else {
+            // rum_due schedules work, not lease or pending-state confirmation.
+            verified &= state.is_some_and(|value| {
+                value["lease_until"].as_u64().unwrap_or(0) <= now
+                    && value["next_check"].as_u64().is_some_and(|at| at > now)
+            });
+        }
+    }
+    (due, verified)
 }
 
 /// Merges small RUM window files of each `due` table, chaining each table's passes in turn
@@ -1348,7 +1344,7 @@ fn rum_compact_stage<R: Runtime>(
     store: &Store<'_, R>,
     buffer: &LogBuffer,
     turn: &str,
-    worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    outcome: &mut CompactOutcome,
     due: &[&'static str],
 ) -> Option<StageRow> {
     let runtime = store.runtime;
@@ -1359,6 +1355,7 @@ fn rum_compact_stage<R: Runtime>(
     }
     caller(runtime, "cron:rum_compact");
     let mut chain = PassChain::new(runtime, "rum_compact");
+    outcome.idle.rum_compact = true;
     let mut pending = false;
     let share = MAX_COMPACT_PASSES / due.len().max(1) as u32;
     for (i, table) in due.iter().enumerate() {
@@ -1368,10 +1365,10 @@ fn rum_compact_stage<R: Runtime>(
         } else {
             MAX_COMPACT_PASSES
         };
-        chain.run(
+        outcome.idle.rum_compact &= chain.run(
             store,
             buffer,
-            worker_metrics,
+            &mut outcome.worker_executions_metrics,
             (Duration::ZERO, limit),
             Some(table),
             &turn,
@@ -1414,7 +1411,7 @@ impl PassChain {
 
     /// Chains passes over the request dataset, or the RUM `table`, until one leaves nothing
     /// pending, is blocked or fails, the stage is down to `reserve` of its wall time, or the
-    /// chain has made `limit` passes.
+    /// chain has made `limit` passes. Only a completed, clean empty pass proves idle.
     fn run<R: Runtime>(
         &mut self,
         store: &Store<'_, R>,
@@ -1423,9 +1420,10 @@ impl PassChain {
         (reserve, limit): (Duration, u32),
         table: Option<&str>,
         turn: &str,
-    ) {
+    ) -> bool {
         let runtime = store.runtime;
         let maintenance = self.row.kind;
+        let mut idle = false;
         let mut pass = 0u32;
         let mut handed_off = false;
         let mut progressed = false;
@@ -1494,6 +1492,13 @@ impl PassChain {
                 }
             };
             let dataset = if table.is_some() { "rum" } else { "request" };
+            idle = pass == 1
+                && !report.more_pending
+                && report.stopped.is_none()
+                && report.errors.is_empty()
+                && report.failed == 0
+                && report.compacts == 0
+                && report.deleted == 0;
             for file in &report.created_files {
                 write_log(
                     runtime,
@@ -1537,6 +1542,7 @@ impl PassChain {
             handed_off = !is_last;
         }
         self.row.backlog |= catch_up;
+        idle
     }
 
     fn finish(mut self, runtime: &impl Runtime) -> Option<StageRow> {

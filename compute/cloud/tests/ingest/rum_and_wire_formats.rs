@@ -1476,12 +1476,16 @@ fn compact_log_format_custom_fields_land_in_their_own_columns() {
             ("lt_request_id", "req-9"),
             ("cmcd_sid", "sess-3"),
             ("cmcd_br", "1200"),
+            ("cmcd_bs", "1"),
+            ("cmcd_su", "0"),
         ],
     );
     assert_eq!(text_at(&batch, "lt_run_id").as_deref(), Some("run-7"));
     assert_eq!(text_at(&batch, "lt_request_id").as_deref(), Some("req-9"));
     assert_eq!(text_at(&batch, "cmcd_sid").as_deref(), Some("sess-3"));
     assert_eq!(number_at(&batch, "cmcd_br"), Some(1200));
+    assert_eq!(number_at(&batch, "cmcd_bs"), Some(1));
+    assert_eq!(number_at(&batch, "cmcd_su"), Some(0));
     assert_eq!(number_at(&batch, "cmcd_bl"), None);
     assert_eq!(text_at(&batch, "_source_file"), None);
     assert_eq!(number_at(&batch, "requests"), None);
@@ -3792,6 +3796,34 @@ mod request_compaction {
     }
 
     #[test]
+    fn compaction_schedule_requires_an_answer_when_the_request_catalog_is_due() {
+        let fake = Fake::new(NOW);
+        compaction_service(&fake);
+        fake.kv.borrow_mut().insert(
+            ingest::WATERMARK_KEY.into(),
+            (
+                1,
+                json!({"catalog": {
+                    "version": ingest::catalog::VERSION, "generation": 0, "compaction_due": true,
+                }}),
+            ),
+        );
+        fake.worker_faults
+            .borrow_mut()
+            .push_back(WorkerFault::Unreachable);
+        let failed = stage_turn(&fake, 0, true);
+        assert_eq!(failed["status"], "ok");
+        assert_eq!(failed["compact_idle"]["request_compact"], false);
+        let empty = stage_turn(&fake, 0, true);
+        assert_eq!(empty["worker_requests"], 1, "{empty}");
+        assert_eq!(
+            empty["compact_idle"],
+            json!({"request_compact": true, "rum_compact": false})
+        );
+        assert!(empty["ran"].is_null());
+    }
+
+    #[test]
     fn request_compaction_triggers_at_eight_files_or_sixty_seconds_in_open_hour() {
         let fake = Fake::new(NOW);
         fake.vcpu_step.set(0);
@@ -3930,6 +3962,7 @@ mod request_compaction {
             assert_eq!(row["more_pending"], true, "{row}");
             let job = fake.kv.borrow()["cron:state"].1["jobs"]["compact"].clone();
             assert_eq!(job["more_pending"], false, "{stop}: {job}");
+            assert_eq!(super::rum_compaction::compact_executions(&fake), json!({}));
             let runs = fake.stage_runs.borrow().len();
             fake.now.set(fake.now.get() + COMPACT_INTERVAL_S - 1);
             run_tick(&fake);
@@ -5139,6 +5172,83 @@ mod rum_compaction {
         fake.kv.borrow_mut().insert(format!("svc:{SID}"), (1, svc));
     }
 
+    pub(super) fn compact_executions(fake: &Fake) -> Value {
+        fake.new_request();
+        admin::cron_audit_snapshot(fake)
+            .schedules
+            .into_iter()
+            .find(|row| row["task"] == "request_compact")
+            .unwrap()["dataset_executions"]
+            .clone()
+    }
+
+    #[test]
+    fn compaction_schedule_proves_idle_per_dataset_without_writing_idle_rows() {
+        let fake = Fake::new(NOW);
+        compaction_service(&fake, true);
+        let idle = || {
+            json!({
+                "service_id": SID, "last_run": fake.now.get(), "status": "idle",
+                "more_pending": false, "retry_after": 0,
+            })
+        };
+        run_tick(&fake);
+        // No request catalog. Both RUM tables completed an empty scan.
+        assert_eq!(compact_executions(&fake), json!({"rum_compact": idle()}));
+
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        assert_eq!(compact_executions(&fake), json!({}));
+        fake.kv.borrow_mut().insert(
+            ingest::WATERMARK_KEY.into(),
+            (
+                1,
+                json!({"catalog": {
+                    "version": ingest::catalog::VERSION, "generation": 0,
+                    "compaction_due": false, "next_compaction_check": fake.now.get() + 120,
+                }}),
+            ),
+        );
+        run_tick(&fake);
+        assert_eq!(
+            compact_executions(&fake),
+            json!({"request_compact": idle(), "rum_compact": idle()})
+        );
+        assert!(rows(&fake, LogKind::CronRuns).iter().all(|row| !matches!(
+            row["cron_kind"].as_str(),
+            Some("request_compact" | "rum_compact")
+        )));
+        fake.kv_reads.borrow_mut().clear();
+        let reply = request_compaction::stage_turn(&fake, 0, true);
+        assert_eq!(reply["worker_requests"], 0, "{reply}");
+        assert_eq!(
+            fake.kv_reads
+                .borrow()
+                .iter()
+                .filter(|key| key.starts_with("ingest:"))
+                .count(),
+            2 + compaction::RUM_TABLES.len()
+        );
+        assert!(reply["ran"].is_null(), "{reply}");
+
+        // A lease on one otherwise not-due table invalidates only RUM.
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        fake.kv
+            .borrow_mut()
+            .get_mut(compaction::RUM_STATE_KEYS[1])
+            .unwrap()
+            .1["lease_until"] = json!(fake.now.get() + 35);
+        run_tick(&fake);
+        assert_eq!(
+            compact_executions(&fake),
+            json!({"request_compact": idle()})
+        );
+        fake.kv.borrow_mut().get_mut("cron:state").unwrap().1["jobs"]["compact"]["service_id"] =
+            json!("differentService");
+        assert_eq!(compact_executions(&fake), json!({}));
+    }
+
     /// The compaction execution runs RUM passes after the request ones, in their own
     /// `rum_compact` row, and reads no RUM compaction state while RUM is off.
     #[test]
@@ -5183,6 +5293,10 @@ mod rum_compaction {
             assert!(request_compaction::compacts(&fake).is_empty(), "{reply}");
             assert!(!compacts(&fake, ERRORS).is_empty(), "{reply}");
             assert_eq!(reply["compact_pending"], pending, "{reply}");
+            assert_eq!(
+                reply["compact_idle"],
+                json!({"request_compact": false, "rum_compact": false})
+            );
         }
     }
 
