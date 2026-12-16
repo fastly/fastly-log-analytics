@@ -74,6 +74,21 @@ describe("Cloud Log Settings bridge", () => {
     expect(await response?.json()).toMatchObject({ log_fields: service.log_fields, history: [] });
   });
 
+  it("returns activated field changes without a second request", async () => {
+    const history = [{
+      changed_at: "2026-12-16T13:45:00Z", changed_by: "operator",
+      groups_before: ["A"], groups_after: ["A", "L"],
+      fields_added: ["ottfb"], fields_removed: ["response_1"],
+    }];
+    const { fetch } = nativeApi();
+    fetch.mockResolvedValueOnce(Response.json({
+      service: { ...service, log_format_history: history }, generation: "generation-8",
+    }));
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/services/svc-1/log-fields"));
+    expect(await response?.json()).toMatchObject({ history });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("applies the modal's update query through a single atomic reconcile job stream without PATCH", async () => {
     const api = nativeApi();
     const response = await cloudStreamFetch(

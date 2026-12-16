@@ -277,9 +277,9 @@ fn metadata_status_fresh_bypasses_cache_and_reads_one_post_extents_cron_snapshot
     let stale: Value = serde_json::from_slice(&warm.body).unwrap();
     let old = platform.adapter.get("svc:fixtureService").unwrap().unwrap();
     let mut service = old.value;
-    service["_audit_outbox"] = json!([
-        {"at":1800000001u64,"event":"older"},
-        {"at":1800000002u64,"event":"newest"}
+    service["_service_history"] = json!([
+        {"at":1800000002u64,"event":"fastly_activation","details":{"version":3}},
+        {"at":1800000001u64,"event":"provision","details":{"version":2}}
     ]);
     assert!(platform
         .adapter
@@ -313,7 +313,7 @@ fn metadata_status_fresh_bypasses_cache_and_reads_one_post_extents_cron_snapshot
     let value: Value = serde_json::from_slice(&fresh.body).unwrap();
     assert_eq!(value["cron_runs"][0]["id"], "during-extents");
     assert_eq!(value["latest_ingested_file_at"], "2027-01-15T08:00:03Z");
-    assert_eq!(value["audit_logs"][0]["action"], "newest");
+    assert_eq!(value["audit_logs"][0]["action"], "fastly_activation");
     assert_eq!(
         platform
             .metadata_reads
@@ -643,12 +643,14 @@ fn shield_ticks_manual_trigger_fos_manifest_and_audit_logs_end_to_end() {
             assert_eq!(body["request"]["last_sync_at"], body["last_tick_at"]);
             assert_eq!(body["cron_runs"].as_array().unwrap().len(), 3);
             let audit = body["audit_logs"].as_array().unwrap();
-            assert!(audit.iter().any(|e| e["action"] == "job.completed"));
+            assert!(audit.iter().any(|e| e["action"] == "provision"));
+            assert!(!audit.iter().any(|e| e["action"] == "job.completed"));
             assert!(audit.iter().all(|e| e["category"] == "control_plane"));
             assert!(!audit.iter().any(|e| e["action"] == "setup.complete"));
         } else if path == "/api/admin/audit-logs" {
             let entries = body["entries"].as_array().unwrap();
-            assert!(entries.iter().any(|e| e["action"] == "job.completed"));
+            assert!(entries.iter().any(|e| e["action"] == "provision"));
+            assert!(!entries.iter().any(|e| e["action"] == "job.completed"));
             assert!(entries.iter().all(|e| e["category"] == "control_plane"));
             assert!(!entries.iter().any(|e| e["action"] == "setup.complete"));
         } else {

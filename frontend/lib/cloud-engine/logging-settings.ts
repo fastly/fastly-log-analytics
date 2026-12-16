@@ -20,6 +20,7 @@ type CloudService = {
   edge_only?: boolean;
   custom_condition?: string;
   log_fields?: Record<string, unknown>;
+  log_format_history?: components["schemas"]["LogFormatHistoryEntry"][];
   cmcd?: { enabled?: boolean; mode?: string; version?: number };
   last_activated_version?: number | null;
 };
@@ -50,7 +51,7 @@ function loggingSettings(service: CloudService) {
 }
 
 function logFields(service: CloudService) {
-  return { _is_cached: false, log_fields: service.log_fields ?? {}, waf_warning: false, history: [], estimate: 0 };
+  return { _is_cached: false, log_fields: service.log_fields ?? {}, waf_warning: false, history: service.log_format_history ?? [], estimate: 0 };
 }
 
 function parseInteger(value: string | null, name: string): number | Response {

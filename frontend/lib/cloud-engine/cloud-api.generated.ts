@@ -3395,10 +3395,22 @@ export interface components {
                 [key: string]: number;
             };
         };
+        LogFormatHistoryEntry: {
+            /** Format: date-time */
+            changed_at: string;
+            changed_by: string;
+            version: number;
+            source?: string;
+            groups_before: string[];
+            groups_after: string[];
+            fields_added: string[];
+            fields_removed: string[];
+        };
         CaptureFieldsResponse: {
             service_id: string;
             generation: string;
             log_fields: components["schemas"]["CaptureFields"];
+            history?: components["schemas"]["LogFormatHistoryEntry"][];
         };
         CaptureLimitsResponse: {
             service_id?: string;
@@ -3600,6 +3612,7 @@ export interface components {
             updated_at?: number;
             config_version?: number;
             log_fields: components["schemas"]["CaptureFields"];
+            log_format_history?: components["schemas"]["LogFormatHistoryEntry"][];
             /** @description Listing only: resolved catalog field ids in id order, then enabled custom field names. Virtual fields are never listed. */
             active_log_field_ids?: string[];
             logging_enabled: boolean;

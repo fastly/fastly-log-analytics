@@ -59,6 +59,164 @@ fn enable_scoring_on(platform: &Platform) -> Value {
 }
 
 #[test]
+fn log_field_history_tracks_only_activated_changes_across_staged_edits() {
+    let platform = Platform::new();
+    platform.drain(platform.provision()["job"].clone());
+    let history = || platform.service()["service"]["log_format_history"].clone();
+    let baseline = history();
+    assert_eq!(baseline[0]["groups_before"], json!([]));
+    assert_eq!(baseline[0]["groups_after"], json!(["A", "C"]));
+    assert_eq!(baseline[0]["fields_added"], json!([]));
+    let reconcile = |extra: Value| {
+        let mut input = extra;
+        input["generation"] = platform.service()["generation"].clone();
+        let started = platform.json(
+            "POST",
+            "/api/admin/services/fixtureService/reconcile",
+            input,
+        );
+        platform.drain(started["job"].clone())
+    };
+    let original = platform.service()["service"]["log_fields"].clone();
+    let mut changed = original.clone();
+    changed["groups"] = json!(["A", "C", "L"]);
+    changed["field_overrides"] = json!({"oconnect_ms": false});
+    changed["custom_fields"] = json!([{
+        "name": "response_1", "vcl": "req.http.X-Private-Example",
+        "parquet_type": "VARCHAR", "enabled": true
+    }]);
+    platform.json(
+        "PATCH",
+        "/api/admin/services/fixtureService",
+        json!({
+            "generation": platform.service()["generation"], "log_fields": changed
+        }),
+    );
+    reconcile(json!({"dry_run": true}));
+    reconcile(json!({"activate": false}));
+    assert_eq!(history(), baseline);
+    let applied = reconcile(json!({}));
+    let first = history();
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    assert_eq!(first[1], baseline[0]);
+    assert_eq!(first[0]["changed_by"], "fixtureAdmin");
+    assert!(first[0]["changed_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(first[0]["version"], applied["draft_version"]);
+    assert_eq!(first[0]["groups_before"], json!(["A", "C"]));
+    assert_eq!(first[0]["groups_after"], json!(["A", "C", "L"]));
+    let added = first[0]["fields_added"].as_array().unwrap();
+    assert!(added.contains(&json!("ottfb")));
+    assert!(added.contains(&json!("response_1")));
+    assert!(!added.contains(&json!("oconnect_ms")));
+    assert!(!first.to_string().contains("X-Private-Example"));
+    reconcile(json!({}));
+    reconcile(json!({"sample_rate": 50, "log_retention_days": 18}));
+    assert_eq!(history(), first);
+    reconcile(json!({"log_fields": original}));
+    let restored = history();
+    assert_eq!(restored[0]["fields_removed"], first[0]["fields_added"]);
+    assert_eq!(restored[1], first[0]);
+    let stored = platform
+        .adapter
+        .record_snapshot("svc:fixtureService")
+        .unwrap();
+    let mut archived = stored.value;
+    assert!(!archived["deployed_snapshot"]
+        .to_string()
+        .contains("_service_history"));
+    archived["_audit_outbox_base"] = json!(archived["_audit_outbox"].as_array().unwrap().len());
+    archived["_audit_outbox"] = json!([]);
+    assert!(platform
+        .adapter
+        .cas("svc:fixtureService", Some(&stored.generation), &archived)
+        .unwrap());
+    platform.json(
+        "PATCH",
+        "/api/admin/services/fixtureService",
+        json!({
+            "generation": platform.service()["generation"], "log_retention_days": 22
+        }),
+    );
+    assert_eq!(history(), restored);
+    let config = platform.json(
+        "GET",
+        "/api/admin/log-fields/config?service_id=fixtureService",
+        json!({}),
+    );
+    assert_eq!(config["history"], restored);
+    reconcile(json!({}));
+    let audit = admin::service_audit(&platform);
+    assert_eq!(audit[0]["action"], "cron_settings_update");
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|e| e["action"] == "cron_settings_update")
+            .count(),
+        2
+    );
+    assert!(audit
+        .iter()
+        .any(|e| e["action"] == "logging_settings_update"));
+    assert!(audit
+        .iter()
+        .all(|e| !e["action"].as_str().unwrap().contains('.')));
+    let changes: Vec<_> = audit
+        .iter()
+        .filter(|e| e["action"] == "log_format_change")
+        .collect();
+    assert_eq!(changes.len(), 3);
+    let details: Value = serde_json::from_str(changes[0]["details"].as_str().unwrap()).unwrap();
+    assert_eq!(details["fields_removed"], first[0]["fields_added"]);
+    assert!(!changes[0].to_string().contains("X-Private-Example"));
+}
+
+#[test]
+fn field_history_retains_the_last_twenty_activations_across_catalog_upgrades() {
+    let platform = Platform::new();
+    platform.drain(platform.provision()["job"].clone());
+    let record = platform
+        .adapter
+        .record_snapshot("svc:fixtureService")
+        .unwrap();
+    let mut service = record.value;
+    service["deployed_snapshot"]["active_log_field_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("retired_field"));
+    assert!(platform
+        .adapter
+        .cas("svc:fixtureService", Some(&record.generation), &service)
+        .unwrap());
+    let mut versions = vec![];
+    for n in 0..21 {
+        let mut fields = service["log_fields"].clone();
+        fields["field_overrides"]["ottfb"] = json!(n % 2 == 0);
+        let started = platform.json(
+            "POST",
+            "/api/admin/services/fixtureService/reconcile",
+            json!({
+                "generation":platform.service()["generation"], "log_fields":fields
+            }),
+        );
+        let applied = platform.drain(started["job"].clone());
+        versions.push(applied["draft_version"].clone());
+        if n == 0 {
+            assert_eq!(
+                platform.service()["service"]["log_format_history"][0]["fields_removed"],
+                json!(["retired_field"])
+            );
+        }
+    }
+    let result = platform.service();
+    let history = result["service"]["log_format_history"].as_array().unwrap();
+    assert_eq!(history.len(), 20);
+    assert!(history
+        .iter()
+        .map(|e| &e["version"])
+        .eq(versions.iter().rev().take(20)));
+}
+
+#[test]
 fn reconcile_accepts_all_patchable_settings_and_dry_run_leaves_service_untouched() {
     let platform = Platform::new();
     platform.drain(platform.provision()["job"].clone());
@@ -240,6 +398,7 @@ fn reconcile_post_activate_failure_reactivates_previous_version_and_rolls_back_s
         json!({
             "generation": before["generation"],
             "sample_rate": 33,
+            "log_fields": {"groups":["A","C","L"],"field_overrides":{},"custom_fields":[],"field_limits":{}},
             "faro_version": "2.13.0"
         }),
     );
@@ -286,6 +445,10 @@ fn reconcile_post_activate_failure_reactivates_previous_version_and_rolls_back_s
     assert_eq!(after["service"]["sample_rate"], 100);
     assert_eq!(after["service"]["faro_version"], "2.10.0");
     assert_eq!(after["service"]["last_activated_version"], orig_ver);
+    assert_eq!(
+        after["service"]["log_format_history"],
+        before["service"]["log_format_history"]
+    );
     assert!(after["service"]["pending_job_id"].is_null());
 
     let snap = platform

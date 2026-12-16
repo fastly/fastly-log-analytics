@@ -271,6 +271,10 @@ pub struct Job {
     pub completed_steps: Vec<String>,
     pub error: Option<String>,
     pub draft_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_changes: Option<Value>,
     pub changes: Vec<Change>,
     pub created_at: u64,
     pub updated_at: u64,
@@ -672,8 +676,7 @@ pub fn valid_prefix(value: &str) -> bool {
 
 /// Serializes `service` as a snapshot without nested snapshot fields or `pending_job_id`.
 pub fn service_snapshot_value(service: &Service) -> Result<Value, super::Error> {
-    let mut value = serde_json::to_value(service)
-        .map_err(|_| super::Error::new(500, "state_encoding_failed"))?;
+    let mut value = super::serialize_service(service)?;
     if let Some(obj) = value.as_object_mut() {
         obj.remove("deployed_snapshot");
         obj.remove("previous_deployed_snapshot");

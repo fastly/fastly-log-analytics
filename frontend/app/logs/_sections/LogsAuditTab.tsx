@@ -19,6 +19,8 @@ import type { CatalogMaps } from './useLogsPageState'
 type AuditLogEntry = components['schemas']['AuditLogEntry']
 
 interface AuditDetails {
+  version?: number
+  changes?: Record<string, number>
   bucket?: string
   fos_bucket_name?: string
   prefix?: string
@@ -298,24 +300,30 @@ export function useAuditColumns(catalogMaps: CatalogMaps): ColumnDef<AuditLogEnt
                       </div>
                     )}
                   </div>
-                ) : type === 'log_format_update' && details.groups_before && details.groups_after ? (
+                ) : (type === 'log_format_change' || type === 'log_format_update') && details.groups_before && details.groups_after ? (
                   <div className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <AuditGroupDiffCard
-                        title="Before"
-                        colorClass="text-red-600"
-                        bgClass="bg-red-500/5"
-                        ids={details.groups_before}
-                        groups={catalogMaps.groups}
-                      />
-                      <AuditGroupDiffCard
-                        title="After"
-                        colorClass="text-green-600"
-                        bgClass="bg-green-500/5"
-                        ids={details.groups_after}
-                        groups={catalogMaps.groups}
-                      />
-                    </div>
+                    {details.version != null && <AuditKVRow label="Fastly version" value={details.version} />}
+                    {(details.groups_before.length > 0 || details.groups_after.length > 0) && (
+                      <div className="grid grid-cols-2 gap-4">
+                        <AuditGroupDiffCard
+                          title="Before"
+                          colorClass="text-red-600"
+                          bgClass="bg-red-500/5"
+                          ids={details.groups_before}
+                          groups={catalogMaps.groups}
+                        />
+                        <AuditGroupDiffCard
+                          title="After"
+                          colorClass="text-green-600"
+                          bgClass="bg-green-500/5"
+                          ids={details.groups_after}
+                          groups={catalogMaps.groups}
+                        />
+                      </div>
+                    )}
+                    {Object.entries(details.changes ?? {}).filter(([, count]) => count > 0).map(([key, count]) => (
+                      <AuditKVRow key={key} label={key.replace(/_/g, ' ')} value={count} />
+                    ))}
                     {((details.fields_added?.length ?? 0) > 0 || (details.fields_removed?.length ?? 0) > 0) && (
                       <div className="grid grid-cols-2 gap-4 mt-2">
                         {(
@@ -448,7 +456,8 @@ export function ServiceHistoryTab({
                     ['fastly_activation', 'Fastly Activation'],
                     ['cron_settings_update', 'Cron Settings Update'],
                     ['logging_settings_update', 'Log Settings Updated'],
-                    ['log_format_update', 'Log Format Update'],
+                    ['log_format_change', 'Log Format Change'],
+                    ['log_format_update', 'Log Format Update (legacy)'],
                   ].map(([val, label]) => (
                     <SelectItem key={val} value={val}>
                       {label}

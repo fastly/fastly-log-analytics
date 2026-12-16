@@ -11,6 +11,11 @@ import { deriveFosUsageFromCronRuns, fetchUsageSettings, type CronRunRow, type F
 
 type Row = Record<string, unknown>;
 
+const serviceEvents = new Set([
+  "provision", "teardown", "fastly_activation", "cron_settings_update", "logging_settings_update",
+  "log_format_change", "log_format_update", "service_updated",
+]);
+
 function assertAdminWireEpoch(
   request: Request,
   entryMetaEpoch: number,
@@ -625,13 +630,17 @@ export async function cloudAdminWire(
       entryMetaEpoch,
       entryOpsEpoch,
     );
-    const entries = (page.entries as Row[]).map((row) => {
+    const serviceId = url.searchParams.get("service_id") ?? request.headers.get("x-service-id");
+    const entries = (page.entries as Row[]).filter((row) =>
+      row.category === "control_plane" && row.target && (!serviceId || row.target === serviceId) &&
+      typeof row.action === "string" && serviceEvents.has(row.action)
+    ).map((row) => {
       let details: unknown = row.details;
       if (typeof details === "string") {
         try { details = JSON.parse(details); } catch { details = { message: details }; }
       }
       return { ...row, id: id(row.id), timestamp: row.time ?? new Date(Number(row.timestamp)).toISOString(),
-        event_type: row.action, details };
+        source: row.target ?? serviceId, event_type: row.action, details };
     }).filter((row) => !url.searchParams.get("event_type") || row.event_type === url.searchParams.get("event_type"));
     return Response.json(paginate(entries, url.searchParams));
   }

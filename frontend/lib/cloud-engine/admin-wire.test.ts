@@ -338,11 +338,27 @@ describe("Cloud administrative wire parity", () => {
 
   it("maps native audit details and honors filtering before pagination", async () => {
     vi.mocked(adminRequest).mockResolvedValue({ entries: [
-      { id: "a", time: "2026-01-01T00:00:00Z", action: "service_updated", details: '{"changed":["groups"]}' },
+      { id: "a", time: "2026-01-01T00:00:00Z", category: "control_plane", target: "fixture-service", action: "service_updated", details: '{"changed":["groups"]}' },
       { id: "b", time: "2026-01-01T00:00:01Z", action: "login", details: "authenticated" },
     ] });
     expect(await (await cloudAdminWire(request("/api/audit-logs?event_type=service_updated&per_page=1")))!.json())
       .toMatchObject({ total: 1, entries: [{ event_type: "service_updated", details: { changed: ["groups"] } }] });
+  });
+
+  it("keeps job checkpoints and other services out of Service History before paging", async () => {
+    const row = { time: "2026-01-01T00:00:00Z", category: "control_plane", target: "svc", actor: "operator" };
+    vi.mocked(adminRequest).mockResolvedValue({ entries: [
+      { ...row, id: "a", action: "job.completed", details: "Job 31" },
+      { ...row, id: "b", target: "other", action: "provision", details: "{}" },
+      { ...row, id: "d", action: "delete_data_completed", details: "{}" },
+      { ...row, id: "e", action: "login", category: "auth", details: "{}" },
+      { ...row, id: "f", action: "provision", target: "", details: "{}" },
+      { ...row, id: "c", action: "log_format_change", details: '{"fields_added":["ottfb"]}' },
+    ] });
+    const response = await cloudAdminWire(request("/api/audit-logs?service_id=svc&per_page=1"));
+    expect(await response!.json()).toMatchObject({
+      total: 1, entries: [{ source: "svc", event_type: "log_format_change", details: { fields_added: ["ottfb"] } }],
+    });
   });
 
   it("computes filtered usage totals before limiting rows and exports safe real CSV", async () => {

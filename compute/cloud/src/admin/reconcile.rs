@@ -478,6 +478,7 @@ pub fn run(
                     None,
                 )?;
             }
+            job.activated_at = Some(context.runtime.now());
             let needs_rum_sync = job.changes.iter().any(|c| c.resource == "fos_object")
                 || (service.rum.enabled
                     && service.capture != Capture::Attached

@@ -2,6 +2,7 @@ pub mod bot_sources;
 pub mod dr;
 pub mod fixture;
 mod fos;
+mod history;
 pub mod logs;
 mod model;
 mod reconcile;
@@ -228,9 +229,9 @@ fn route(
                 .as_ref()
                 .map(|id| load_job(context, id).map(|(_, j)| public_job(&j)))
                 .transpose()?;
-            Ok(
-                json!({"service":service_value(&service,&record.generation),"generation":record.generation,"job":job}),
-            )
+            let mut value = service_value(&service, &record.generation);
+            value["log_format_history"] = history::formats(&record.value);
+            Ok(json!({"service":value,"generation":record.generation,"job":job}))
         }
         ("PATCH", ["api", "admin", "services", sid]) => {
             patch_service(context, actor, sid, body(request)?)
@@ -467,7 +468,7 @@ fn route(
             let sid = query_sid(query)?;
             let (record, service) = load_service(context, &sid)?;
             Ok(
-                json!({"service_id":sid,"generation":record.generation,"log_fields":service.log_fields,"field_limits":service.field_limits}),
+                json!({"service_id":sid,"generation":record.generation,"log_fields":service.log_fields,"field_limits":service.field_limits,"history":history::formats(&record.value)}),
             )
         }
         (
@@ -1452,6 +1453,7 @@ fn reconcile_service(
                 s
             });
         preserve_committed_locks(&mut baseline, &candidate)?;
+        job.retention_changes = history::retention_changes(&record.value, &candidate);
         job.service_snapshot = Some(baseline);
         service = candidate;
         start_job(context, &record, &mut service, job)
@@ -1488,6 +1490,8 @@ fn new_job(
         completed_steps: vec![],
         error: None,
         draft_version: None,
+        activated_at: None,
+        retention_changes: None,
         changes: vec![],
         created_at: now,
         updated_at: now,
@@ -1640,6 +1644,7 @@ fn append_audit(
     max_outbox: usize,
     cap_instead_of_fail: bool,
 ) -> Result<(), Error> {
+    history::append(&record.value, value);
     let mut audit = record.value["_audit_outbox"]
         .as_array()
         .cloned()
@@ -1667,6 +1672,12 @@ fn save_service_with_limit(
     context.confirm_with_secret(&service.fastly_token_ref);
     let mut value = serialize_service(service)?;
     value["_audit"] = json!({"actor":actor,"at":context.runtime.now(),"event":event,"config_version":service.config_version});
+    if event == "config.updated" {
+        history::retention_event(
+            &mut value,
+            history::retention_changes(&record.value, service),
+        );
+    }
     append_audit(record, &mut value, max_outbox, cap_instead_of_fail)?;
     context.cas(
         &format!("svc:{}", service.service_id),
@@ -1726,6 +1737,9 @@ fn save_job_service_with_limit(
     context.confirm_with_secret(&service.fastly_token_ref);
     let mut value = serialize_service(service)?;
     value["_audit"] = json!({"actor":job.actor,"at":context.runtime.now(),"event":event,"job_id":job.id,"config_version":service.config_version});
+    if event == "job.completed" && record.value["pending_job_id"] == job.id {
+        history::completed(&record.value, &mut value, job);
+    }
     append_audit(record, &mut value, max_outbox, false)?;
     value["_job_checkpoint"] =
         json!({"job_id":job.id,"from_generation":record.generation,"next":next});
@@ -1969,6 +1983,7 @@ fn provision(
     });
     svc_val["_audit"] = prov_audit.clone();
     if let Some(ref prev_rec) = previous {
+        history::preserve(&prev_rec.value, &mut svc_val);
         if audit_outbox_len(prev_rec) >= AUDIT_OUTBOX_LIMIT {
             return Err(Error::new(409, "audit_archive_required"));
         }
@@ -4610,28 +4625,20 @@ fn project_service_audit(svc_rec: Option<Record>) -> Vec<Value> {
 
     if let Some(svc_rec) = svc_rec {
         let sid = svc_rec.value["service_id"].as_str().unwrap_or_default();
-        if let Some(outbox) = svc_rec.value["_audit_outbox"].as_array() {
-            for (idx, item) in outbox.iter().enumerate() {
+        if let Some(history) = svc_rec.value["_service_history"].as_array() {
+            for item in history {
                 let at = item["at"].as_u64().unwrap_or(0);
                 let actor = item["actor"].as_str().unwrap_or("system");
                 let event = item["event"].as_str().unwrap_or("service.event");
-                let cfg_ver = item["config_version"].as_u64();
-                let job_id = item["job_id"].as_str();
-                let details = match (job_id, cfg_ver) {
-                    (Some(jid), Some(v)) => format!("Job {jid} · config v{v}"),
-                    (None, Some(v)) => format!("Config v{v}"),
-                    (Some(jid), None) => format!("Job {jid}"),
-                    (None, None) => String::new(),
-                };
                 service_audit.push(json!({
-                    "id": format!("svc-{sid}-{idx}"),
+                    "id": format!("svc-{sid}-{}-{event}", item["seq"]),
                     "time": rfc3339_from_secs(at),
                     "timestamp": at,
                     "category": "control_plane",
                     "actor": actor,
                     "action": event,
                     "target": sid,
-                    "details": details,
+                    "details": item["details"].to_string(),
                 }));
             }
         }
@@ -4665,7 +4672,7 @@ fn ingest_time(state: &CronState, service_id: &str) -> Option<String> {
         .max()
 }
 
-/// Service history is the service outbox only; user and admin actions live in the audit log.
+/// Internal job checkpoints and unrelated admin operations stay in the audit log.
 pub fn service_history(service_audit: Vec<Value>) -> Vec<Value> {
     let mut combined = service_audit;
     combined.sort_by(|a, b| {

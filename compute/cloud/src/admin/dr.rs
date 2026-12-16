@@ -19,6 +19,7 @@ const STRIPPED_SERVICE_FIELDS: &[&str] = &[
     "_audit",
     "_audit_outbox",
     "_audit_outbox_base",
+    "_service_history",
     "_job_checkpoint",
 ];
 
@@ -2844,6 +2845,7 @@ pub(super) fn recover(
     });
     svc_value["_audit"] = audit_entry.clone();
     if let Some(ref prev_rec) = existing_svc {
+        history::preserve(&prev_rec.value, &mut svc_value);
         let mut outbox = prev_rec.value["_audit_outbox"]
             .as_array()
             .cloned()

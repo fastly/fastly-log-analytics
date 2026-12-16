@@ -5856,6 +5856,20 @@
           }
         }
       },
+      "LogFormatHistoryEntry": {
+        "type": "object",
+        "required": ["changed_at", "changed_by", "version", "groups_before", "groups_after", "fields_added", "fields_removed"],
+        "properties": {
+          "changed_at": { "type": "string", "format": "date-time" },
+          "changed_by": { "type": "string" },
+          "version": { "type": "integer" },
+          "source": { "type": "string" },
+          "groups_before": { "type": "array", "items": { "type": "string" } },
+          "groups_after": { "type": "array", "items": { "type": "string" } },
+          "fields_added": { "type": "array", "items": { "type": "string" } },
+          "fields_removed": { "type": "array", "items": { "type": "string" } }
+        }
+      },
       "CaptureFieldsResponse": {
         "type": "object",
         "required": [
@@ -5872,6 +5886,10 @@
           },
           "log_fields": {
             "$ref": "#/components/schemas/CaptureFields"
+          },
+          "history": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/LogFormatHistoryEntry" }
           }
         }
       },
@@ -6553,6 +6571,10 @@
           },
           "log_fields": {
             "$ref": "#/components/schemas/CaptureFields"
+          },
+          "log_format_history": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/LogFormatHistoryEntry" }
           },
           "active_log_field_ids": {
             "type": "array",

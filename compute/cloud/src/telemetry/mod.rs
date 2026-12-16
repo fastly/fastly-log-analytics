@@ -1051,13 +1051,17 @@ pub(crate) fn auth_audit_row(sid: &str, seq: u64, entry: &Value) -> Value {
 
 /// `index` is absolute: `_audit_outbox_base` plus the position in the stored array.
 pub(crate) fn svc_audit_row(sid: &str, index: u64, entry: &Value) -> Value {
+    let mut details = json!({"config_version": entry["config_version"]});
+    if let Some(events) = entry.get("service_events") {
+        details["service_events"] = events.clone();
+    }
     json!({
         "timestamp": entry["at"].as_u64().unwrap_or(0) * 1000,
         "event_id": audit_event_id(&format!("svc_outbox:{sid}"), index),
         "service_id": sid, "severity": "info", "domain": "control_plane",
         "actor": entry["actor"], "action": entry["event"], "job_id": entry["job_id"],
         "outcome": "ok", "source": "svc_outbox", "source_seq": index,
-        "details_json": json!({"config_version": entry["config_version"]}).to_string(),
+        "details_json": details.to_string(),
     })
 }
 
