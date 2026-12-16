@@ -267,8 +267,6 @@ describe("Cloud endpoint bridges", () => {
     const declared = Object.entries(contract.paths).flatMap(([path, operations]) =>
       Object.keys(operations).filter((key) => key !== "parameters").map((method) => `${method.toUpperCase()} ${path}`),
     ).sort();
-    declared.push("GET /api/bootstrap");
-    declared.sort();
     expect(NATIVE_ROUTES.flatMap(([methods, path]) => methods.split(",").map((method) => `${method} ${path}`)).sort()).toEqual(declared);
     expect(isNativeCloudRoute("POST", "/api/admin/invites/fixture/revoke")).toBe(true);
     expect(isNativeCloudRoute("POST", "/api/admin/provision/recover")).toBe(true);

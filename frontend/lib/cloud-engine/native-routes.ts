@@ -39,6 +39,7 @@ export const NATIVE_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ["GET,HEAD", "/api/file"],
   ["GET", "/api/ingest/events"],
   ["GET", "/api/log-extents"],
+  ["GET", "/api/security/ngwaf-bots"],
   ["GET", "/api/setup"],
   ["POST", "/api/setup/accept"],
   ["GET", "/api/auth/session"],

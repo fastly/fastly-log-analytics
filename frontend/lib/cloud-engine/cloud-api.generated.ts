@@ -4,6 +4,26 @@
  */
 
 export interface paths {
+    "/api/bootstrap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Bootstrap
+         * @description Session, installed services, the active service's field catalog and saved views, and edition capabilities in one call. A signed-out caller gets needs_login with no services; a stale session cookie is cleared.
+         */
+        get: operations["get__api_bootstrap"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/services": {
         parameters: {
             query?: never;
@@ -1614,6 +1634,26 @@ export interface paths {
          * @description Return only the earliest/latest log timestamps for the FilterBar.
          */
         get: operations["log_extents_api_log_extents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/security/ngwaf-bots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * NGWAF Verified Bots
+         * @description NGWAF verified-bot request counts for the active service over [from, to), read from stored daily summaries, for every signed-in role. Returns 409 when no service is provisioned and 503 when the summaries are unavailable.
+         */
+        get: operations["get__api_security_ngwaf_bots"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4230,6 +4270,105 @@ export interface components {
             ok: boolean;
             ngwaf_workspace_id: string | null;
         };
+        BootstrapResponse: {
+            /** @enum {string} */
+            runtime_mode: "cloud";
+            user: components["schemas"]["User"] | null;
+            services: components["schemas"]["BootstrapService"][];
+            /** @description The requested service when installed, otherwise the first service */
+            active_service_id: string | null;
+            active_log_field_ids: string[];
+            log_fields_catalog: components["schemas"]["FieldCatalog"] | null;
+            views: components["schemas"]["SavedViewRecord"][];
+            /** @description Analyst roles only; null for admins and absent when signed out */
+            header_badge?: components["schemas"]["BootstrapHeaderBadge"] | null;
+            build_sha: string;
+            ngwaf_configured: boolean;
+            fastly_bots_available: boolean;
+            settings: components["schemas"]["BootstrapSettings"];
+            debug_state: components["schemas"]["BootstrapDebugState"];
+            capabilities: components["schemas"]["BootstrapCapabilities"];
+        };
+        /** @description Admins get every InstalledService field; other roles get the analyst-safe subset. Both add cmcd_enabled. */
+        BootstrapService: {
+            service_id: string;
+            name?: string;
+            /** @enum {string} */
+            status?: "provisioning" | "active" | "torn_down";
+            logging_enabled?: boolean;
+            edge_only?: boolean;
+            active_log_field_ids?: string[];
+            cmcd_enabled: boolean;
+            rum_enabled?: boolean;
+            ngwaf_configured?: boolean;
+        } & {
+            [key: string]: unknown;
+        };
+        BootstrapHeaderBadge: {
+            request: {
+                [key: string]: unknown;
+            } | null;
+            rum: {
+                [key: string]: unknown;
+            } | null;
+        };
+        BootstrapSettings: {
+            needs_login: boolean;
+            is_remote_analyst: boolean;
+            /** @description Analyst display name; null for admins and absent when signed out */
+            analyst_name?: string | null;
+            mask_ips: boolean;
+            initializing: boolean;
+        };
+        BootstrapDebugState: {
+            debug_responses_enabled: boolean;
+            /** @enum {string} */
+            query_debug_visibility: "disabled" | "admins" | "analysts" | "both";
+            /** @enum {string} */
+            api_call_debug_visibility: "disabled" | "admins" | "analysts" | "both";
+        };
+        BootstrapCapabilities: {
+            /** @enum {string} */
+            edition: "cloud";
+            /** @enum {string} */
+            auth_mode: "passkey";
+            alerts: boolean;
+            operational_logs: boolean;
+            postgres_metadata_storage: boolean;
+            ngwaf_workspaces: boolean;
+            sqlite_debug_profiler: boolean;
+            fos_multi_service_restore: boolean;
+            heartbeat_required: boolean;
+        };
+        /** @description Empty lists with ngwaf_configured false when the active service has no NGWAF workspace. */
+        NgwafBotsResponse: {
+            ngwaf_configured: boolean;
+            /** @description Every bot, most requests first */
+            ngwaf_verified_bots: components["schemas"]["NgwafVerifiedBot"][];
+            /** @description Requests per bot per bucket, oldest first */
+            ngwaf_verified_bots_ts: components["schemas"]["NgwafVerifiedBotPoint"][];
+            /** @description The 10 bots with the most requests */
+            ngwaf_bots: components["schemas"]["NgwafTopBot"][];
+        };
+        NgwafVerifiedBot: {
+            bot_name: string;
+            name: string;
+            wellknown_bot_name: null;
+            category: string | null;
+            request_count: number;
+        };
+        NgwafVerifiedBotPoint: {
+            /** @description RFC 3339 bucket start */
+            time: string;
+            bot_name: string;
+            count: number;
+        };
+        NgwafTopBot: {
+            bot_name: string;
+            name: string;
+            category: string | null;
+            request_count: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -4239,6 +4378,39 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get__api_bootstrap: {
+        parameters: {
+            query?: {
+                service_id?: string;
+            };
+            header?: {
+                "x-service-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BootstrapResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     sync_status_api_sync_status_get: {
         parameters: {
             query?: {
@@ -4726,6 +4898,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_security_ngwaf_bots: {
+        parameters: {
+            query?: {
+                /** @description Unix seconds or RFC 3339; defaults to one hour before to */
+                from?: string;
+                /** @description Unix seconds or RFC 3339; defaults to now */
+                to?: string;
+                /** @description Bucket width; values below 60 are raised to 60 */
+                bucket_seconds?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Verified-bot totals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NgwafBotsResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

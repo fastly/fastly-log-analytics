@@ -16,7 +16,7 @@ def cloud_job() -> dict:
 
 def test_cloud_ci_mirrors_every_workflow_make_gate() -> None:
     make = (ROOT / "Makefile").read_text()
-    recipe = make.split("\ncloud-ci:\n", 1)[1].split("\n\n", 1)[0]
+    recipe = make.split("\ncloud-ci: test-e2e-security\n", 1)[1].split("\n\n", 1)[0]
     workflow_commands = "\n".join(step.get("run", "") for step in cloud_job()["steps"])
     assert re.findall(r"\$\(MAKE\) ([\w-]+)", recipe) == re.findall(
         r"^\s*make ([\w-]+)\s*$", workflow_commands, re.MULTILINE
@@ -24,12 +24,20 @@ def test_cloud_ci_mirrors_every_workflow_make_gate() -> None:
     assert "\t$(MAKE) cloud-sync-catalog\n\t$(MAKE) cloud-sync-check\n" in recipe
     sync_check = make.split("\ncloud-sync-check:\n", 1)[1].split("\n\n", 1)[0]
     assert sync_check.startswith("\tgit diff --exit-code compute/cloud/src/logging/catalog.json")
-    assert "\t$(MAKE) cloud-ci\n" in make.split("\nci:\n", 1)[1].split("\n\n", 1)[0]
+    assert "\t$(MAKE) -j1 test-ci test-frontend-ci cloud-ci\n" in make.split("\nci:\n", 1)[1].split("\n\n", 1)[0]
+    assert "FALCO_REQUIRED=1 FLA_FAIL_ON_SKIP=1 $(MAKE) vcl-test" in recipe
+    assert "FLA_FAIL_ON_SKIP=1 $(MAKE) cloud-infra-test" in recipe
+    security = make.split("\ntest-e2e-security:\n", 1)[1].split("\n\n", 1)[0]
+    for selector, target in (("tests/e2e_security", security), ("[cloud]", recipe)):
+        step = next(step for step in cloud_job()["steps"] if selector in step.get("run", ""))
+        assert step["run"] in target
+        for key, value in step["env"].items():
+            assert f"{key}={value}" in target
 
 
 def test_cloud_ci_checks_openapi_drift() -> None:
     make = (ROOT / "Makefile").read_text()
-    recipe = make.split("\ncloud-ci:\n", 1)[1].split("\n\n", 1)[0]
+    recipe = make.split("\ncloud-ci: test-e2e-security\n", 1)[1].split("\n\n", 1)[0]
     workflow_commands = "\n".join(step.get("run", "") for step in cloud_job()["steps"])
     assert "$(MAKE) openapi-drift" in recipe
     assert re.search(r"^\s*make openapi-drift\s*$", workflow_commands, re.MULTILINE)
@@ -85,6 +93,7 @@ def test_nightly_selects_the_matrix_browser_in_playwright_config() -> None:
     job = workflow["jobs"]["playwright-nightly"]
     step = next(step for step in job["steps"] if step.get("name", "").startswith("Run Playwright"))
     assert step["env"]["PROJECTS"] == "${{ matrix.browser }}"
+    assert step["env"]["PLAYWRIGHT_WORKERS"] == "1"
 
 
 def test_cloud_acceptance_builds_current_assets_before_playwright_readiness_wait() -> None:

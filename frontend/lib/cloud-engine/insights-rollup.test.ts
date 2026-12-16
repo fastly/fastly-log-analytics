@@ -1107,18 +1107,18 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
     const ottfbHist = new Histogram();
     const connectHist = new Histogram();
     const readHist = new Histogram();
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 120; i++) {
       ottfbHist.add(500_000);
       connectHist.add(500_000);
       readHist.add(500_000);
     }
     const bAgg = emptyAgg();
     const insLatOttfb = new Map([
-      ["all", { ...bAgg, requests: 60, elapsedCount: 60, hists: { ...bAgg.hists, elapsed: ottfbHist }, elapsedHist: ottfbHist.toBytes() }],
+      ["all", { ...bAgg, requests: 120, elapsedCount: 120, hists: { ...bAgg.hists, elapsed: ottfbHist }, elapsedHist: ottfbHist.toBytes() }],
     ]);
     const insLatTs = new Map([
-      ["connect", { ...bAgg, requests: 60, elapsedCount: 60, hists: { ...bAgg.hists, elapsed: connectHist }, elapsedHist: connectHist.toBytes() }],
-      ["read", { ...bAgg, requests: 60, elapsedCount: 60, hists: { ...bAgg.hists, elapsed: readHist }, elapsedHist: readHist.toBytes() }],
+      ["connect", { ...bAgg, requests: 120, elapsedCount: 120, hists: { ...bAgg.hists, elapsed: connectHist }, elapsedHist: connectHist.toBytes() }],
+      ["read", { ...bAgg, requests: 120, elapsedCount: 120, hists: { ...bAgg.hists, elapsed: readHist }, elapsedHist: readHist.toBytes() }],
     ]);
     const covered: RollupResult = {
       ...base,
@@ -1144,7 +1144,7 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         w_miss: 0,
         ottfb_w_cnt: 20,
         ottfb_w_p95: 2_000_000,
-        oconnect_w_cnt: 20,
+        oconnect_w_cnt: 60,
         oconnect_ms_w_p95: 2_000_000,
         read_ms_w_p95: 2_000_000,
       },
@@ -1173,15 +1173,20 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       dimensionAggregateRows: rows.dimension,
       scalarAggregateRows: rows.scalar,
       windowTotalRequests: 60,
-      baselineTotalRequests: 60,
+      baselineTotalRequests: 120,
       baselineSource: source,
     });
     expect(env.insights.find((c) => c.id === "origin_latency_spike")!.items).toMatchObject([
-      { label: "empty", baseline_label: "≈ baseline" },
+      { label: "All origins", baseline_label: "≈ baseline" },
     ]);
-    expect(env.insights.find((c) => c.id === "timeout_split")!.items).toMatchObject([
-      { label: "Origin Connect", baseline_label: "≈ baseline" },
-      { label: "Origin Read", baseline_label: "≈ baseline" },
+    expect(env.insights.find((c) => c.id === "timeout_split")!.items).toEqual([
+      expect.objectContaining({
+        label: "Origin connect P95",
+        unit: "ms (P95)",
+        baseline_label: "≈ baseline",
+        severity: "critical",
+        meta: expect.objectContaining({ phase: "connect", window_requests: 60 }),
+      }),
     ]);
 
     const legacy = {
@@ -3161,18 +3166,69 @@ const defaultCtx = {
     const noFloor = { ottfb_w_cnt: 10, ottfb_b_cnt: 50, ottfb_w_p95: 1400, ottfb_b_p95: 500 };
     const env = await handleInsights(req, { ...defaultCtx, scalarAggregateRows: [trigger, noFloor] });
     const items = env.insights.find((c) => c.id === "origin_latency_spike")?.items ?? [];
-    expect(items).toMatchObject([{ label: "empty" }]);
+    expect(items).toMatchObject([{ label: "All origins" }]);
   });
 
-  it("timeout_split", async () => {
-    const triggerConnect = { oconnect_w_cnt: 10, oconnect_b_cnt: 50, oconnect_ms_w_p95: 2000, oconnect_ms_b_p95: 500, read_ms_w_p95: 10, read_ms_b_p95: 10 };
-    const triggerRead = { oconnect_w_cnt: 10, oconnect_b_cnt: 50, oconnect_ms_w_p95: 10, oconnect_ms_b_p95: 10, read_ms_w_p95: 2000, read_ms_b_p95: 500 };
-    const noFloor = { oconnect_w_cnt: 9, oconnect_b_cnt: 50, oconnect_ms_w_p95: 2000, oconnect_ms_b_p95: 500, read_ms_w_p95: 10, read_ms_b_p95: 10 };
-    const env = await handleInsights(req, { ...defaultCtx, scalarAggregateRows: [triggerConnect, triggerRead, noFloor] });
-    const items = env.insights.find((c) => c.id === "timeout_split")?.items ?? [];
-    expect(items.length).toBe(2);
-    expect(items[0]).toMatchObject({ label: "Origin Connect" });
-    expect(items[1]).toMatchObject({ label: "Origin Read" });
+  describe("timeout_split", () => {
+    const ms = (value: number) => value * 1000;
+    const row = (overrides: Record<string, number> = {}) => ({
+      oconnect_w_cnt: 50,
+      oconnect_b_cnt: 100,
+      oconnect_ms_w_p95: ms(300),
+      oconnect_ms_b_p95: ms(100),
+      read_ms_w_p95: ms(50),
+      read_ms_b_p95: ms(50),
+      ...overrides,
+    });
+    const split = async (scalar: Record<string, number>) => {
+      const env = await handleInsights(req, { ...defaultCtx, scalarAggregateRows: [scalar] });
+      return env.insights.find((c) => c.id === "timeout_split")?.items ?? [];
+    };
+
+    it("needs 50 window and 100 baseline samples", async () => {
+      expect(await split(row())).toHaveLength(1);
+      expect(await split(row({ oconnect_w_cnt: 49 }))).toEqual([]);
+      expect(await split(row({ oconnect_b_cnt: 99 }))).toEqual([]);
+    });
+
+    it("needs a 50 ms connect or 100 ms read regression", async () => {
+      expect(await split(row({ oconnect_ms_w_p95: ms(2), oconnect_ms_b_p95: ms(0.5) }))).toEqual([]);
+      expect(await split(row({ oconnect_ms_w_p95: ms(99.9), oconnect_ms_b_p95: ms(50) }))).toEqual([]);
+      expect(await split(row({ oconnect_ms_w_p95: ms(100), oconnect_ms_b_p95: ms(50) })))
+        .toMatchObject([{ label: "Origin connect P95", current_val: 100, baseline_val: 50 }]);
+      const readOnly = { oconnect_ms_w_p95: ms(50), oconnect_ms_b_p95: ms(50), read_ms_b_p95: ms(100) };
+      expect(await split(row({ ...readOnly, read_ms_w_p95: ms(199.9) }))).toEqual([]);
+      expect(await split(row({ ...readOnly, read_ms_w_p95: ms(200) })))
+        .toMatchObject([{ label: "Origin read P95", current_val: 200, baseline_val: 100 }]);
+      expect(await split(row({ oconnect_ms_w_p95: ms(60), oconnect_ms_b_p95: 0 })))
+        .toMatchObject([{ label: "Origin connect P95", baseline_val: 0, severity: "warning" }]);
+    });
+
+    it("reports one item for the phase with the larger regression, connect on a tie", async () => {
+      expect(await split(row({ oconnect_ms_w_p95: ms(200), oconnect_ms_b_p95: ms(50), read_ms_w_p95: ms(600), read_ms_b_p95: ms(200) })))
+        .toEqual([expect.objectContaining({
+          label: "Origin read P95",
+          current_val: 600,
+          baseline_val: 200,
+          unit: "ms (P95)",
+          severity: "critical",
+          meta: {
+            phase: "read",
+            connect_p95_ms: 200,
+            baseline_connect_p95_ms: 50,
+            read_p95_ms: 600,
+            baseline_read_p95_ms: 200,
+            window_requests: 50,
+          },
+        })]);
+      expect(await split(row({ oconnect_ms_w_p95: ms(250), oconnect_ms_b_p95: ms(100), read_ms_w_p95: ms(300), read_ms_b_p95: ms(150) })))
+        .toEqual([expect.objectContaining({ label: "Origin connect P95", meta: expect.objectContaining({ phase: "connect" }) })]);
+    });
+
+    it("is critical from 3x the baseline", async () => {
+      expect(await split(row())).toMatchObject([{ severity: "critical" }]);
+      expect(await split(row({ oconnect_ms_w_p95: ms(299.9) }))).toMatchObject([{ severity: "warning" }]);
+    });
   });
 
   it("payload_compression_regression", async () => {
@@ -3528,9 +3584,14 @@ describe("P2-5 summary-backed Insights detectors", () => {
         { unit: "ms P95", current_val: 600, baseline_val: 100, meta: { requests: 240 } },
       ]);
       if (coverage === "complete") {
-        expect(card("timeout_split").items).toMatchObject([
-          { label: "Origin Read", current_val: 420, baseline_val: 80, meta: { requests: 240, connect_w_p95: 180, connect_b_p95: 20 } },
-          { label: "Origin Connect", current_val: 180, baseline_val: 20, meta: { requests: 240, read_w_p95: 420, read_b_p95: 80 } },
+        expect(card("timeout_split").items).toEqual([
+          expect.objectContaining({
+            label: "Origin read P95", current_val: 420, baseline_val: 80, unit: "ms (P95)", severity: "critical",
+            meta: {
+              phase: "read", connect_p95_ms: 180, baseline_connect_p95_ms: 20,
+              read_p95_ms: 420, baseline_read_p95_ms: 80, window_requests: 240,
+            },
+          }),
         ]);
       } else {
         expect(card("timeout_split")).toMatchObject({ placeholder: true, items: [] });

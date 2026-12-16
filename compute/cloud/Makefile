@@ -33,8 +33,6 @@ test: trim-target
 	fi; \
 	if [ -d "$(REPO_ROOT)/frontend/lib/cloud-engine" ] && find "$(REPO_ROOT)/frontend/lib/cloud-engine" -name '*.test.ts*' 2>/dev/null | grep -q .; then \
 		(cd "$(REPO_ROOT)/frontend" && npx vitest run lib/cloud-engine) || rc=1; \
-	elif [ -d "web" ]; then \
-		npm --prefix web test || rc=1; \
 	fi; \
 	PYTHONPATH="$(REPO_ROOT)" uv run --project "$(REPO_ROOT)" pytest -o addopts="-q --strict-markers" infra tools --tb=short || rc=1; \
 	exit $$rc
@@ -51,7 +49,6 @@ lint:
 	PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy --manifest-path ../Cargo.toml --workspace --locked --all-targets --all-features -- -D warnings
 	uv run --project "$(REPO_ROOT)" ruff check infra tools
 	uv run --project "$(REPO_ROOT)" ruff format --check infra tools
-	@if [ -d "web" ]; then npm --prefix web run lint; fi
 
 format:
 	PATH="$$HOME/.cargo/bin:$$PATH" cargo fmt --manifest-path ../Cargo.toml --all

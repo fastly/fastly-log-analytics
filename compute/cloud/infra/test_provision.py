@@ -253,6 +253,11 @@ def test_no_erl_render_strips_all_marked_declarations_and_calls() -> None:
     assert 'table.lookup(fla_front_auth, "front_key", "")' in vcl
 
 
+def test_no_erl_render_rejects_source_without_rate_limit_flag() -> None:
+    with pytest.raises(ValueError, match="rate-limit flag"):
+        provision.load_vcl(False, source="sub vcl_recv {\n}\n")
+
+
 class SyntheticAPI:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, object, bool]] = []

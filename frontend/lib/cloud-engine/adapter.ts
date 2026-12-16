@@ -10,6 +10,7 @@ import {
   setDashboardCacheIdentity,
 } from "./dashboard/client";
 import { cloudCacheIdentity } from "./cache-identity";
+import type { components as CloudComponents } from "./cloud-api.generated";
 import { SCOPED_BOOTSTRAP_HEADER } from "./bootstrap-scope";
 import { isCloudConfigMutation } from "./mode";
 import {
@@ -1703,25 +1704,7 @@ type SectionRollup = {
   ) => (answer: unknown) => Promise<unknown>;
 };
 
-type NgwafBotsEdgePayload = {
-  ngwaf_configured?: boolean;
-  ngwaf_verified_bots?: Array<{
-    bot_name: string;
-    wellknown_bot_name: string | null;
-    category: string | null;
-    request_count: number;
-  }>;
-  ngwaf_verified_bots_ts?: Array<{
-    time: string;
-    bot_name: string;
-    count: number;
-  }>;
-  ngwaf_bots?: Array<{
-    bot_name: string;
-    category: string | null;
-    request_count: number;
-  }>;
-};
+type NgwafBotsEdgePayload = CloudComponents["schemas"]["NgwafBotsResponse"];
 
 function securityNgwafBotsDecorator(
   start: string,

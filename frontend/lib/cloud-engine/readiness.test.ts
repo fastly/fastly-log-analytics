@@ -231,9 +231,7 @@ it("names an over-budget scan without exposing its response body", async () => {
 });
 
 it("keeps High-Scale silent and allowlists worker statistics without SQL or tokens", async () => {
-  for (const name of ["NEXT_PUBLIC_DEPLOYMENT_MODE", "NEXT_PUBLIC_STATIC_EXPORT", "NEXT_PUBLIC_RUNTIME_MODE"]) {
-    vi.stubEnv(name, "");
-  }
+  vi.stubEnv("NEXT_PUBLIC_DEPLOYMENT_MODE", "");
   vi.resetModules();
   const mode = await import("./mode");
   const readiness = await import("./readiness");

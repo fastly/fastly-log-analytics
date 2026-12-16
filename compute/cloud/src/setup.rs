@@ -1,3 +1,6 @@
+#[cfg(any(test, target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+
 pub const CONFIG_KEYS: &[&str] = &[
     "public_base_url",
     "fla_service_id",
@@ -31,19 +34,53 @@ pub const SECRET_KEYS: &[&str] = &[
 
 /// Secrets an operator rotates by writing a standalone Secret Store entry: the app
 /// reads that entry ahead of its secret bundle, folds it in, then deletes it. Covers
-/// the per-service `fastly_token.<service_id>`, `fos_ak.<service_id>`, and
+/// `front_key` and `cdn_key` (written standalone by the provisioner's `recover_relink`)
+/// and the per-service `fastly_token.<service_id>`, `fos_ak.<service_id>`, and
 /// `fos_sk.<service_id>` refs, not just the install-wide `fastly_token`.
 pub fn rotatable_secret(name: &str) -> bool {
-    matches!(name, "admin_setup_hash" | "fastly_token")
-        || ["fastly_token.", "fos_ak.", "fos_sk."]
-            .iter()
-            .any(|prefix| {
-                name.strip_prefix(prefix).is_some_and(|sid| {
-                    !sid.is_empty()
-                        && sid.len() <= 64
-                        && sid.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
+    matches!(
+        name,
+        "admin_setup_hash" | "fastly_token" | "front_key" | "cdn_key"
+    ) || ["fastly_token.", "fos_ak.", "fos_sk."]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|sid| {
+                !sid.is_empty() && sid.len() <= 64 && sid.bytes().all(|b| b.is_ascii_alphanumeric())
             })
+        })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) struct SecretBundlePlan<'a> {
+    pub desired: BTreeMap<String, String>,
+    pub cleanup: Vec<&'a str>,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn secret_bundle_plan<'a>(
+    edge_bundle: &BTreeMap<String, String>,
+    standalone: &'a [String],
+    mut read: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<SecretBundlePlan<'a>, String> {
+    let mut desired = edge_bundle.clone();
+    let mut cleanup = Vec::new();
+    for name in standalone {
+        if name.starts_with("fos_recovery.") || name.starts_with("fos_tmp_") {
+            continue;
+        }
+        if !edge_bundle.contains_key(name) || rotatable_secret(name) {
+            // A listed rotation may not be visible at this edge yet, or the read budget ran out.
+            let Some(value) = read(name)? else {
+                continue;
+            };
+            if edge_bundle.get(name) != Some(&value) {
+                desired.insert(name.clone(), value);
+                continue;
+            }
+        }
+        cleanup.push(name.as_str());
+    }
+    Ok(SecretBundlePlan { desired, cleanup })
 }
 
 pub trait SetupStores {
@@ -161,9 +198,11 @@ mod tests {
     }
 
     #[test]
-    fn app_and_per_service_fastly_tokens_and_fos_keys_are_rotatable_but_other_secrets_are_not() {
+    fn standalone_rotation_secrets_are_rotatable_but_other_secrets_are_not() {
         assert!(rotatable_secret("fastly_token"));
         assert!(rotatable_secret("admin_setup_hash"));
+        assert!(rotatable_secret("front_key"));
+        assert!(rotatable_secret("cdn_key"));
         assert!(rotatable_secret("fastly_token.svcFixture0123456789ab"));
         assert!(rotatable_secret("fos_ak.svcFixture0123456789ab"));
         assert!(rotatable_secret("fos_sk.svcFixture0123456789ab"));
@@ -175,12 +214,52 @@ mod tests {
             "fos_sk.",
             "fos_ak.a/b",
             "fos_sk.a/b",
-            "cdn_key",
             "session_key",
+            "worker_secret",
             "flp_bundle",
         ] {
             assert!(!rotatable_secret(name), "{name}");
         }
+    }
+
+    #[test]
+    fn reconciliation_folds_standalone_rotations_into_an_existing_bundle() {
+        let bundle = BTreeMap::from([
+            ("front_key".to_owned(), "old-front".to_owned()),
+            ("cdn_key".to_owned(), "old-cdn".to_owned()),
+        ]);
+        for (name, rotated, other) in [
+            ("front_key", "new-front", "cdn_key"),
+            ("cdn_key", "new-cdn", "front_key"),
+        ] {
+            let standalone = [name.to_owned()];
+            let plan = secret_bundle_plan(&bundle, &standalone, |key| {
+                Ok((key == name).then(|| rotated.to_owned()))
+            })
+            .unwrap();
+            assert_eq!(plan.desired[name], rotated);
+            assert_eq!(plan.desired[other], bundle[other]);
+            assert!(plan.cleanup.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconciliation_only_cleans_up_confirmed_rotations() {
+        let bundle = BTreeMap::from([
+            ("front_key".to_owned(), "old-front".to_owned()),
+            ("cdn_key".to_owned(), "new-cdn".to_owned()),
+        ]);
+        let standalone = [
+            "front_key".to_owned(),
+            "cdn_key".to_owned(),
+            "fos_tmp_ak.fixture".to_owned(),
+            "fos_recovery.fixture.id".to_owned(),
+        ];
+        let plan = secret_bundle_plan(&bundle, &standalone, |key| {
+            Ok((key == "cdn_key").then(|| "new-cdn".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(plan.cleanup, ["cdn_key"]);
     }
 
     #[test]

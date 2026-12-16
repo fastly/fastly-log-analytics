@@ -8,7 +8,7 @@ export const INGEST_LIMITS = {
   maxRelayShards: 16,
   /** `worker.rs` `SHARD_MAX_OBJECTS`. */
   shardObjects: 22,
-  /** `coordinator.rs` `SHARD_MAX_GZ_BYTES`. */
+  /** `coordinator.rs` `SHARD_MAX_ZSTD_BYTES`. */
   shardGzBytes: 8 * MIB,
   /** `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` and the default segment size (`ingest_segment_kib`). */
   shardDecompressedBytes: 24 * MIB,

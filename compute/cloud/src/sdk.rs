@@ -542,24 +542,18 @@ impl FastlyRuntime {
         if standalone.is_empty() && names.iter().any(|n| n == SECRET_BUNDLE_KEY) {
             return Ok(1);
         }
-        let edge_bundle = self.bundle_map.borrow().clone();
-        let mut desired = edge_bundle.clone();
-        for name in &standalone {
-            if name.starts_with("fos_recovery.") || name.starts_with("fos_tmp_") {
-                continue;
-            }
-            if (!edge_bundle.contains_key(name) || crate::setup::rotatable_secret(name))
-                && self.secret_reads.get() < MAX_RAW_SECRET_READS
-            {
-                if let Some(val) = self.read_raw_secret(name)? {
-                    desired.insert(name.clone(), val);
+        let crate::setup::SecretBundlePlan { desired, cleanup } =
+            crate::setup::secret_bundle_plan(&self.bundle_map.borrow(), &standalone, |name| {
+                if self.secret_reads.get() < MAX_RAW_SECRET_READS {
+                    self.read_raw_secret(name)
+                } else {
+                    Ok(None)
                 }
-            }
-        }
+            })?;
         if desired.is_empty() {
             return Ok(names.len());
         }
-        if !self.bundle_from_edge.get() || edge_bundle != desired {
+        if !self.bundle_from_edge.get() || *self.bundle_map.borrow() != desired {
             if self.budget.remaining() > 1 {
                 let serialized =
                     serde_json::to_string(&desired).map_err(|_| "secret_bundle_encode_failed")?;
@@ -582,7 +576,7 @@ impl FastlyRuntime {
             return Ok(names.len());
         }
         let mut remaining_count = names.len();
-        for name in &standalone {
+        for name in cleanup {
             if self.budget.remaining() <= 1 {
                 break;
             }

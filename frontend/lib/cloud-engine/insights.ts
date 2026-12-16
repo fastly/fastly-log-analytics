@@ -1952,19 +1952,27 @@ export async function handleInsights(
             const wCount = n(r, "ottfb_w_cnt"), bCount = n(r, "ottfb_b_cnt");
             const wP95 = n(r, "ottfb_w_p95") / 1000.0, bP95 = n(r, "ottfb_b_p95") / 1000.0;
             if (wCount >= 10 && bCount >= 50 && bP95 > 0 && wP95 >= bP95 * 2 && wP95 - bP95 >= 1.0) {
-               add("empty", wP95, bP95, "ms P95", { regression_ratio: wP95 / bP95, requests: wCount }, wP95 >= bP95 * 5 ? "critical" : "warning");
+               add("All origins", wP95, bP95, "ms P95", { regression_ratio: wP95 / bP95, requests: wCount }, wP95 >= bP95 * 5 ? "critical" : "warning");
             }
           } else if (d.id === "timeout_split") {
             const wCount = n(r, "oconnect_w_cnt"), bCount = n(r, "oconnect_b_cnt");
             const wc = n(r, "oconnect_ms_w_p95") / 1000.0, bc = n(r, "oconnect_ms_b_p95") / 1000.0;
             const wr = n(r, "read_ms_w_p95") / 1000.0, br = n(r, "read_ms_b_p95") / 1000.0;
-            if (wCount >= 10 && bCount >= 50) {
-               if (bc > 0 && wc >= bc * 2 && wc - bc >= 0.5) {
-                 add("Origin Connect", wc, bc, "ms P95 connect", { requests: wCount, read_w_p95: wr, read_b_p95: br }, "warning");
-               }
-               if (br > 0 && wr >= br * 2 && wr - br >= 0.5) {
-                 add("Origin Read", wr, br, "ms P95 read", { requests: wCount, connect_w_p95: wc, connect_b_p95: bc }, "warning");
-               }
+            const connRegressed = wc >= bc * 2 && wc - bc >= 50;
+            const readRegressed = wr >= br * 2 && wr - br >= 100;
+            if (wCount >= 50 && bCount >= 100 && (connRegressed || readRegressed)) {
+              const phase = connRegressed && (!readRegressed || wc - bc >= wr - br) ? "connect" : "read";
+              const round1 = (value: number) => Math.round(value * 10) / 10;
+              const cur = round1(phase === "connect" ? wc : wr);
+              const base = round1(phase === "connect" ? bc : br);
+              add(`Origin ${phase} P95`, cur, base, "ms (P95)", {
+                phase,
+                connect_p95_ms: round1(wc),
+                baseline_connect_p95_ms: round1(bc),
+                read_p95_ms: round1(wr),
+                baseline_read_p95_ms: round1(br),
+                window_requests: wCount,
+              }, base > 0 && cur >= base * 3 ? "critical" : "warning");
             }
           } else if (wTotal >= 100 && bTotal >= (cache ? 200 : 100) && b >= (cache ? 40 : 30) && w <= b - (cache ? 15 : 20)) {
             const dropPts = Math.round((b - w) * 10) / 10;

@@ -6,6 +6,56 @@
     "description": "Built-in authentication, admin operations and durable single-service provisioning, logging configuration, reconcile and teardown. Tokens are POST-only, write-only credentials."
   },
   "paths": {
+    "/api/bootstrap": {
+      "get": {
+        "tags": [
+          "bootstrap"
+        ],
+        "summary": "Bootstrap",
+        "description": "Session, installed services, the active service's field catalog and saved views, and edition capabilities in one call. A signed-out caller gets needs_login with no services; a stale session cookie is cleared.",
+        "operationId": "get__api_bootstrap",
+        "parameters": [
+          {
+            "name": "service_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-service-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BootstrapResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/services": {
       "get": {
         "responses": {
@@ -2214,6 +2264,68 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/security/ngwaf-bots": {
+      "get": {
+        "tags": [
+          "security"
+        ],
+        "summary": "NGWAF Verified Bots",
+        "description": "NGWAF verified-bot request counts for the active service over [from, to), read from stored daily summaries, for every signed-in role. Returns 409 when no service is provisioned and 503 when the summaries are unavailable.",
+        "operationId": "get__api_security_ngwaf_bots",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Unix seconds or RFC 3339; defaults to one hour before to",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Unix seconds or RFC 3339; defaults to now",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucket_seconds",
+            "in": "query",
+            "required": false,
+            "description": "Bucket width; values below 60 are raised to 60",
+            "schema": {
+              "type": "integer",
+              "default": 60
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified-bot totals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NgwafBotsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -8907,6 +9019,406 @@
           "ngwaf_workspace_id"
         ],
         "additionalProperties": false
+      },
+      "BootstrapResponse": {
+        "type": "object",
+        "required": [
+          "runtime_mode",
+          "user",
+          "services",
+          "active_service_id",
+          "active_log_field_ids",
+          "log_fields_catalog",
+          "views",
+          "build_sha",
+          "ngwaf_configured",
+          "fastly_bots_available",
+          "settings",
+          "debug_state",
+          "capabilities"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "runtime_mode": {
+            "type": "string",
+            "enum": [
+              "cloud"
+            ]
+          },
+          "user": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/User"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BootstrapService"
+            }
+          },
+          "active_service_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requested service when installed, otherwise the first service"
+          },
+          "active_log_field_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "log_fields_catalog": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FieldCatalog"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "views": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SavedViewRecord"
+            }
+          },
+          "header_badge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BootstrapHeaderBadge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Analyst roles only; null for admins and absent when signed out"
+          },
+          "build_sha": {
+            "type": "string"
+          },
+          "ngwaf_configured": {
+            "type": "boolean"
+          },
+          "fastly_bots_available": {
+            "type": "boolean"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/BootstrapSettings"
+          },
+          "debug_state": {
+            "$ref": "#/components/schemas/BootstrapDebugState"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/BootstrapCapabilities"
+          }
+        }
+      },
+      "BootstrapService": {
+        "type": "object",
+        "description": "Admins get every InstalledService field; other roles get the analyst-safe subset. Both add cmcd_enabled.",
+        "required": [
+          "service_id",
+          "cmcd_enabled"
+        ],
+        "additionalProperties": true,
+        "properties": {
+          "service_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "provisioning",
+              "active",
+              "torn_down"
+            ]
+          },
+          "logging_enabled": {
+            "type": "boolean"
+          },
+          "edge_only": {
+            "type": "boolean"
+          },
+          "active_log_field_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cmcd_enabled": {
+            "type": "boolean"
+          },
+          "rum_enabled": {
+            "type": "boolean"
+          },
+          "ngwaf_configured": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BootstrapHeaderBadge": {
+        "type": "object",
+        "required": [
+          "request",
+          "rum"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "request": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          },
+          "rum": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": true
+          }
+        }
+      },
+      "BootstrapSettings": {
+        "type": "object",
+        "required": [
+          "needs_login",
+          "is_remote_analyst",
+          "mask_ips",
+          "initializing"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "needs_login": {
+            "type": "boolean"
+          },
+          "is_remote_analyst": {
+            "type": "boolean"
+          },
+          "analyst_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Analyst display name; null for admins and absent when signed out"
+          },
+          "mask_ips": {
+            "type": "boolean"
+          },
+          "initializing": {
+            "type": "boolean"
+          }
+        }
+      },
+      "BootstrapDebugState": {
+        "type": "object",
+        "required": [
+          "debug_responses_enabled",
+          "query_debug_visibility",
+          "api_call_debug_visibility"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "debug_responses_enabled": {
+            "type": "boolean"
+          },
+          "query_debug_visibility": {
+            "type": "string",
+            "enum": [
+              "disabled",
+              "admins",
+              "analysts",
+              "both"
+            ]
+          },
+          "api_call_debug_visibility": {
+            "type": "string",
+            "enum": [
+              "disabled",
+              "admins",
+              "analysts",
+              "both"
+            ]
+          }
+        }
+      },
+      "BootstrapCapabilities": {
+        "type": "object",
+        "required": [
+          "edition",
+          "auth_mode",
+          "alerts",
+          "operational_logs",
+          "postgres_metadata_storage",
+          "ngwaf_workspaces",
+          "sqlite_debug_profiler",
+          "fos_multi_service_restore",
+          "heartbeat_required"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "edition": {
+            "type": "string",
+            "enum": [
+              "cloud"
+            ]
+          },
+          "auth_mode": {
+            "type": "string",
+            "enum": [
+              "passkey"
+            ]
+          },
+          "alerts": {
+            "type": "boolean"
+          },
+          "operational_logs": {
+            "type": "boolean"
+          },
+          "postgres_metadata_storage": {
+            "type": "boolean"
+          },
+          "ngwaf_workspaces": {
+            "type": "boolean"
+          },
+          "sqlite_debug_profiler": {
+            "type": "boolean"
+          },
+          "fos_multi_service_restore": {
+            "type": "boolean"
+          },
+          "heartbeat_required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NgwafBotsResponse": {
+        "type": "object",
+        "description": "Empty lists with ngwaf_configured false when the active service has no NGWAF workspace.",
+        "required": [
+          "ngwaf_configured",
+          "ngwaf_verified_bots",
+          "ngwaf_verified_bots_ts",
+          "ngwaf_bots"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "ngwaf_configured": {
+            "type": "boolean"
+          },
+          "ngwaf_verified_bots": {
+            "type": "array",
+            "description": "Every bot, most requests first",
+            "items": {
+              "$ref": "#/components/schemas/NgwafVerifiedBot"
+            }
+          },
+          "ngwaf_verified_bots_ts": {
+            "type": "array",
+            "description": "Requests per bot per bucket, oldest first",
+            "items": {
+              "$ref": "#/components/schemas/NgwafVerifiedBotPoint"
+            }
+          },
+          "ngwaf_bots": {
+            "type": "array",
+            "description": "The 10 bots with the most requests",
+            "items": {
+              "$ref": "#/components/schemas/NgwafTopBot"
+            }
+          }
+        }
+      },
+      "NgwafVerifiedBot": {
+        "type": "object",
+        "required": [
+          "bot_name",
+          "name",
+          "wellknown_bot_name",
+          "category",
+          "request_count"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "bot_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "wellknown_bot_name": {
+            "type": "null"
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_count": {
+            "type": "integer"
+          }
+        }
+      },
+      "NgwafVerifiedBotPoint": {
+        "type": "object",
+        "required": [
+          "time",
+          "bot_name",
+          "count"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "time": {
+            "type": "string",
+            "description": "RFC 3339 bucket start"
+          },
+          "bot_name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer"
+          }
+        }
+      },
+      "NgwafTopBot": {
+        "type": "object",
+        "required": [
+          "bot_name",
+          "name",
+          "category",
+          "request_count"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "bot_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_count": {
+            "type": "integer"
+          }
+        }
       }
     }
   }

@@ -1895,7 +1895,7 @@ fn sync_front_dictionaries(
     true
 }
 
-/// Cold-start recovery from FOS (`POST /api/admin/provision/recover` and `/api/provision/recover`).
+/// Cold-start recovery from FOS (`POST /api/admin/provision/recover`).
 pub(super) fn recover(
     context: &Context<'_, impl Runtime>,
     actor: &str,

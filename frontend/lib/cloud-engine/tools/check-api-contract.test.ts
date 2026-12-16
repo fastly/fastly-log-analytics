@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import contract from "../cloud-openapi.json";
-import { undeclaredApiCalls } from "./check-api-contract";
+import { undeclaredApiCalls, undeclaredComputeRequests } from "./check-api-contract";
 
 function sources(targetPath: string): string[] {
   const st = statSync(targetPath);
@@ -32,6 +32,32 @@ it("kept cloud-engine modules call only declared Goal1 API paths and methods", (
     ),
   );
   expect(violations).toEqual([]);
+});
+
+it("sends every direct Compute request from cloud-engine, adapter included, to a declared path", () => {
+  const violations = sources("lib/cloud-engine").flatMap((path) =>
+    undeclaredComputeRequests(readFileSync(path, "utf8"), contract).map(
+      (error) => `${path}: ${error}`,
+    ),
+  );
+  expect(violations).toEqual([]);
+});
+
+it("resolves templated Compute request paths and rejects undeclared ones", () => {
+  expect(
+    undeclaredComputeRequests(
+      [
+        "fetch(`/api/services/${id}/terraform/preview`);",
+        "fetchCloudMetadata(\"/api/log-extents\", signal);",
+        "adminRequest<T>(`/api/security/ngwaf-bots?${qs}`);",
+        "adminRequest(`/api/admin/quarantine${cursor ? `?cursor=${cursor}` : \"\"}`);",
+        "adminRequest<T>(`/api/security/ngwaf-bot?${qs}`);",
+        "fetch(`/api/services/${id}/unknown`);",
+        "client.fetch(\"/api/local-only\");",
+      ].join("\n"),
+      contract,
+    ),
+  ).toEqual(["/api/security/ngwaf-bot", "/api/services/{}/unknown"]);
 });
 
 it("rejects undeclared paths, wrong methods, and SSE instead of silently accepting them", () => {

@@ -741,10 +741,10 @@ def load_vcl(
             content,
             flags=re.DOTALL,
         )
-        content = content.replace(
-            'set req.http.x-fla-front-rl = "1";',
-            'set req.http.x-fla-front-rl = "0";',
-        )
+        flag_on = 'set req.http.x-fla-front-rl = "1";'
+        if flag_on not in content:
+            raise ValueError("Front VCL has no rate-limit flag to disable")
+        content = content.replace(flag_on, 'set req.http.x-fla-front-rl = "0";')
     return content
 
 
