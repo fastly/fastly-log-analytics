@@ -18,6 +18,12 @@ import { Connector, DiagramNode } from "../DiagramParts";
 
 const supportingPieces: { icon: LucideIcon; name: string; detail: string }[] = [
   {
+    icon: Archive,
+    name: "Parquet archive",
+    detail:
+      "Merged, checksum-verified Parquet per batch in Fastly Object Storage. Flushed asynchronously after ClickHouse publish by default (archive-first optional) before any raw file is deleted.",
+  },
+  {
     icon: ListChecks,
     name: "PostgreSQL 16",
     detail:
@@ -93,19 +99,13 @@ export function HighScaleArchitectureDiagram() {
 
         <div className="border-t pt-6">
           <p className="mb-3 font-mono text-xs font-medium text-primary">
-            LOAD + SERVE / Archive first, then publish
+            LOAD + SERVE / Publish verified batches, archive before raw delete
           </p>
-          <div className="grid lg:grid-cols-[1fr_48px_1fr_48px_1fr_48px_1fr]">
-            <DiagramNode
-              icon={Archive}
-              title="Parquet archive"
-              detail="One merged, checksum-verified Parquet file per batch in Fastly Object Storage, recorded in a manifest."
-            />
-            <Connector label="then insert" />
+          <div className="grid lg:grid-cols-[1fr_48px_1fr_48px_1fr]">
             <DiagramNode
               icon={Database}
               title="ClickHouse"
-              detail="Rows land as pending. After a count check the batch flips to visible."
+              detail="Rows land as pending. After a count check, the batch flips to visible and is marked appended in PostgreSQL."
               highlighted
             />
             <Connector label="visible only" />
@@ -123,7 +123,7 @@ export function HighScaleArchitectureDiagram() {
           </div>
         </div>
 
-        <div className="grid gap-3 border-t pt-5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-3 border-t pt-5 text-xs sm:grid-cols-2 lg:grid-cols-5">
           {supportingPieces.map(({ icon: Icon, name, detail }) => (
             <p key={name} className="flex items-start gap-2">
               <Icon
@@ -141,9 +141,11 @@ export function HighScaleArchitectureDiagram() {
         </div>
       </div>
       <figcaption className="border-t bg-card px-5 py-4 text-xs leading-relaxed text-muted-foreground sm:px-6">
-        Arrows show logical flow, not network hops. A worker writes the archive
-        before it inserts into ClickHouse, and pages only read batches that
-        passed the publication gate.
+        Arrows show logical flow, not network hops. By default, workers insert
+        into ClickHouse as pending and publish after a count check, then flush
+        the checksum-verified Parquet archive asynchronously before any raw log
+        file is deleted (synchronous archive-first mode is optional). Pages only
+        read batches that passed the publication gate.
       </figcaption>
     </figure>
   );

@@ -64,8 +64,9 @@ reservation (256,000,000 events/sec with a 25% reservation).
 
 - ClickHouse + PostgreSQL 16 + FOS batch archive (`high_scale`) is the single
   serving and ingest architecture across all container deployments; the legacy
-  DuckLake/DuckDB serving tiers and `CLICKHOUSE_ENABLED` feature switch have
-  been retired.
+  DuckLake/DuckDB serving tiers have been retired (`CLICKHOUSE_ENABLED=true`
+  remains an active runtime guard required by the backend and high-scale
+  worker).
 - RUM vitals, RUM errors, request facts, and CMCD projections maintain separate
   identities, watermarks, retention rules, and publication/conservation checks.
 - Archive-backed cold-start recovery (`scripts/restore_from_fos.py`) and

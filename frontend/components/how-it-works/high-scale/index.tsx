@@ -36,14 +36,14 @@ const pipeline: { name: string; icon: LucideIcon; body: string }[] = [
     body: "Workers list new files, record them in a PostgreSQL ledger, and claim a page of up to 100 under a lease. A crashed worker’s lease expires and another worker picks the files up.",
   },
   {
-    name: "Archive",
-    icon: Archive,
-    body: "Each batch is decoded in memory and written as one merged Parquet file. The worker verifies its checksum, then commits a manifest that records which raw files it holds.",
-  },
-  {
     name: "Load & publish",
     icon: Database,
-    body: "Rows are bulk-inserted into ClickHouse as pending. Once the row count matches, the batch becomes visible, and only then is the work acknowledged in PostgreSQL.",
+    body: "Rows are decoded in memory and bulk-inserted into ClickHouse as pending. Once the row count matches, the batch becomes visible and sources are marked appended in PostgreSQL.",
+  },
+  {
+    name: "Archive",
+    icon: Archive,
+    body: "Each batch is merged into one Parquet file in Fastly Object Storage, checksum-verified, and recorded in a manifest before PostgreSQL acknowledges the work. By default this flush runs asynchronously after publication for low ingest lag (synchronous archive-first is optional).",
   },
   {
     name: "Query",
@@ -69,9 +69,9 @@ const highScaleTraits: { title: string; icon: LucideIcon; body: string }[] = [
     body: "With KEDA enabled, worker replicas scale from 1 to 10 based on how many discovered files are waiting: one replica per 100, the size of a page.",
   },
   {
-    title: "Archive-first recovery",
+    title: "Archive-backed recovery",
     icon: RotateCcw,
-    body: "The Parquet archive is the source of truth. A failed ClickHouse insert is retried from the archive, and ClickHouse can be rebuilt from archive manifests without the raw logs.",
+    body: "The Parquet archive is the durable source of truth. Every batch is archived before raw logs are deleted, a failed post-archive ClickHouse insert is retried from the archive, and ClickHouse can be rebuilt from archive manifests without the raw logs.",
   },
   {
     title: "Rollups at insert time",
@@ -94,7 +94,7 @@ const publicationSteps: { term: string; detail: string }[] = [
   {
     term: "Retry",
     detail:
-      "If publication fails after the archive is committed, the worker retries from the checksum-verified archive under the original batch ids, backing off up to an hour per manifest. The raw file no longer needs to exist.",
+      "If ClickHouse publication fails before archiving, the worker retries from raw ingest; once an archive manifest is committed, publication retries from the checksum-verified archive under the original batch ids, backing off up to an hour per manifest.",
   },
   {
     term: "Reap",
@@ -109,7 +109,7 @@ const publicationSteps: { term: string; detail: string }[] = [
   {
     term: "Delete raw",
     detail:
-      "A raw log file is deleted only after its manifest is committed, the work is acknowledged and a 15-minute grace period has passed.",
+      "A raw log file is deleted only after its ClickHouse batch is published, its archive manifest is committed, the work is acknowledged, and a 15-minute grace period has passed.",
   },
 ];
 
@@ -178,18 +178,22 @@ export function HighScaleHowItWorks() {
           Log Analytics.
         </p>
         <p className="text-3xl font-bold tracking-tight sm:text-5xl">
-          Archive every log, then publish it.
+          Publish verified batches. Archive before deletion.
         </p>
         <p className="text-base leading-relaxed text-muted-foreground">
           Your Fastly service streams request logs to Fastly Object Storage.
-          Workers in your Kubernetes cluster batch those files into a Parquet
-          archive, load them into ClickHouse, and publish each batch only after
-          it checks out. The pages you use read from ClickHouse through a
-          FastAPI backend.
+          Workers in your Kubernetes cluster decode those files, load them into
+          ClickHouse as pending, and publish each batch only after its row count
+          checks out. The pages you use read from ClickHouse through a FastAPI
+          backend.
         </p>
         <p className="text-base leading-relaxed text-muted-foreground">
-          Because the archive is written first, a failed load can be retried and
-          ClickHouse can be rebuilt from it without the raw logs.
+          Before any raw log file is deleted, the worker flushes a merged,
+          checksum-verified Parquet archive to Fastly Object Storage
+          (asynchronously after publication by default to keep ingest lag low,
+          or synchronously before ClickHouse insert when configured). A failed
+          load can be retried, and ClickHouse can be rebuilt from the archive
+          without the raw logs.
         </p>
       </header>
 
@@ -269,12 +273,13 @@ export function HighScaleHowItWorks() {
           id="hs-publication"
           className="mt-2 text-xl font-semibold tracking-tight"
         >
-          Archive first. Publish second.
+          Verify every batch. Archive durably.
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Every batch goes through the same order: archive write, checksum
-          check, manifest commit, ClickHouse insert, count check, visible,
-          acknowledged.
+          By default, workers publish verified batches into ClickHouse first
+          (pending → count check → visible → appended), then flush
+          checksum-verified Parquet archives asynchronously before acknowledging
+          work and deleting raw logs (synchronous archive-first mode is optional).
         </p>
         <dl className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
           {publicationSteps.map(({ term, detail }) => (
