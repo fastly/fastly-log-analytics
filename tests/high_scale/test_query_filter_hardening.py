@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import ast
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime
+from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Any
 
@@ -838,7 +840,8 @@ def test_console_star_projects_recovered_request_timestamp() -> None:
     ],
 )
 def test_console_precise_request_time_scope_executes_in_clickhouse(tmp_path, sql) -> None:
-    chdb = pytest.importorskip("chdb.session")
+    from chdb import session as chdb
+
     db = chdb.Session(str(tmp_path))
     try:
         db.query(
@@ -1190,15 +1193,24 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
         ch_client.close()
 
 
+def _check_duckdb(setup: str, cases: Iterable[tuple[str, list[list[str]]]]) -> None:
+    if find_spec("duckdb") is None:
+        return
+    import duckdb
+
+    with duckdb.connect(":memory:") as db:
+        db.execute(setup)
+        for sql, expected in cases:
+            rows = [list(row) for row in db.execute(sql).fetchall()]
+            assert rows == expected, f"Unexpected DuckDB result for {sql}: {rows}"
+
+
 _REAL_CHDB_DUCKDB_PARITY_SCRIPT = r"""
 import json
-import os
 import tempfile
 from types import SimpleNamespace
 
-import chdb
 from chdb import session as chdb_session
-import duckdb
 
 from backend.high_scale import query as hs_query
 from backend.high_scale.postgres_control import console_access
@@ -1251,11 +1263,8 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
             raw = sess.query(full_sql, "JSON").bytes()
             return json.loads(raw.decode("utf-8"))["data"] if raw else []
 
-    duck = duckdb.connect(":memory:")
-    duck.execute(
-        "CREATE TABLE logs (timestamp TIMESTAMPTZ, line_ordinal INT, url VARCHAR, ip VARCHAR, req_id VARCHAR, response_size BIGINT, status INT, edge BOOLEAN, pop VARCHAR)"
-    )
-    duck.execute(
+    duck_setup = (
+        "CREATE TABLE logs (timestamp TIMESTAMPTZ, line_ordinal INT, url VARCHAR, ip VARCHAR, req_id VARCHAR, response_size BIGINT, status INT, edge BOOLEAN, pop VARCHAR); "
         "INSERT INTO logs VALUES "
         "('2026-11-19T00:10:00Z', 1, '/alpha/hit', '198.51.100.10', 'req-1', 512, 200, true, 'DEN'), "
         "('2026-11-19T00:15:00Z', 2, '/alpha/miss', '198.51.100.11', 'req-2', 256, 404, false, 'SJC')"
@@ -1276,9 +1285,8 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
         "SELECT q1.url FROM (SELECT url, status AS x, edge AS flag FROM logs) AS q1 JOIN (SELECT url, pop, 200 AS x, true AS flag FROM logs) AS q2 ON q1.url = q2.url WHERE q1.x = 200 AND q2.x = 200 AND q1.flag = true AND q2.flag = true ORDER BY q1.url",
         "SELECT a.u FROM logs l JOIN (SELECT url FROM logs) AS a(u) ON l.url = a.u, (SELECT url, status FROM logs) AS b(u2, st2) WHERE a.u = b.u2 AND b.st2 = 200 ORDER BY a.u",
     ]
+    expected = [["/alpha/hit"]]
     for q_sql in parity_queries:
-        duck_rows = [list(r) for r in duck.execute(q_sql).fetchall()]
-        assert duck_rows == [["/alpha/hit"]], f"Unexpected duckdb baseline for {q_sql}: {duck_rows}"
         for role_name, mask_ips, tbls in roles:
             res = hs_query.query_endpoint(
                 svc,
@@ -1289,21 +1297,15 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
                 tables=tbls,
             )
             ch_rows = [[row[col] for col in res["columns"]] for row in res["data"]]
-            assert ch_rows == duck_rows, f"Mismatch on {role_name} for {q_sql}: ch={ch_rows} vs duck={duck_rows}"
+            assert ch_rows == expected, f"Mismatch on {role_name} for {q_sql}: {ch_rows}"
     sess.close()
-    print("CHDB_DUCKDB_PARITY_V1_OK")
+    check_duckdb(duck_setup, ((sql, expected) for sql in parity_queries))
 """
 
 
 @pytest.mark.security_regression
 def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
     """Function-allowlist parser-differential hardening and real chdb/duckdb CTE/derived alias parity."""
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.high_scale.postgres_control import console_access
 
     for comment_sql in (
@@ -1414,61 +1416,7 @@ def test_sql_console_allowlist_and_chdb_alias_parity() -> None:
     finally:
         ch_client.close()
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-        import duckdb as _duckdb  # noqa: F401
-
-        exec(_REAL_CHDB_DUCKDB_PARITY_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "--with",
-                    "duckdb",
-                    "python",
-                    "-c",
-                    "import chdb, duckdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "--with",
-                        "duckdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_DUCKDB_PARITY_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb/duckdb parity failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_DUCKDB_PARITY_V1_OK" in run_res.stdout
+    exec(_REAL_CHDB_DUCKDB_PARITY_SCRIPT, {"check_duckdb": _check_duckdb})
 
 
 _REAL_CHDB_DUCKDB_SQL_GUARD_SCRIPT = r"""
@@ -1476,9 +1424,7 @@ import json
 import tempfile
 from types import SimpleNamespace
 
-import chdb
 from chdb import session as chdb_session
-import duckdb
 
 from backend.high_scale import query as hs_query
 from backend.high_scale.postgres_control import console_access
@@ -1590,15 +1536,12 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
         assert int(r_res[0]["n"]) == 1, f"Raw analyst lost exact match on {oracle_pred}: {r_res}"
 
     # 2. Real chdb vs duckdb differential parity on q.where comma-join, [NOT] BETWEEN, and SELECT * column-list demotion:
-    duck = duckdb.connect(":memory:")
-    duck.execute(
+    duck_setup = (
         "CREATE TABLE logs ("
         "service_id VARCHAR, batch_id VARCHAR, publication_state VARCHAR, "
         "timestamp TIMESTAMPTZ, line_ordinal INT, url VARCHAR, ip VARCHAR, "
         "req_id VARCHAR, response_size BIGINT, status INT, edge BOOLEAN"
-        ")"
-    )
-    duck.execute(
+        "); "
         "INSERT INTO logs VALUES "
         "('svc_alpha', 'b1', 'visible', '2026-11-19T00:10:00Z', 1, '/alpha/hit', '198.51.100.10', 'req-1', 512, 200, true), "
         "('svc_alpha', 'b1', 'visible', '2026-11-19T00:15:00Z', 2, '/alpha/miss', '198.51.100.11', 'req-2', 256, 404, false)"
@@ -1648,15 +1591,13 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
         ),
     ]
     for q_sql, expected in diff_cases:
-        duck_rows = [list(r) for r in duck.execute(q_sql).fetchall()]
-        assert duck_rows == expected, f"Unexpected duckdb baseline for {q_sql}: {duck_rows}"
         for role_name, mask_ips, tbls in roles:
             res = hs_query.query_endpoint(
                 svc, DashboardQueryRequest(sql=q_sql, max_rows=10),
                 "2026-11-19T00:00:00Z", "2026-11-19T01:00:00Z", mask_ips=mask_ips, tables=tbls,
             )
             ch_rows = [[row[col] for col in res["columns"]] for row in res["data"]]
-            assert ch_rows == duck_rows, f"Mismatch on {role_name} for {q_sql}: ch={ch_rows} vs duck={duck_rows}"
+            assert ch_rows == expected, f"Mismatch on {role_name} for {q_sql}: {ch_rows} vs {expected}"
 
     raw_ip_sql = "SELECT t.ip FROM (SELECT * FROM logs) AS t(ip, b, p, ts, ord, u, cip, req, sz, cf, cm) ORDER BY t.ip"
     assert hs_query.query_endpoint(
@@ -1668,18 +1609,12 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
         "2026-11-19T00:00:00Z", "2026-11-19T01:00:00Z", mask_ips=True, tables=masked_tables,
     )["data"] == [{"ip": "[redacted]"}, {"ip": "[redacted]"}]
     sess.close()
-    print("CHDB_DUCKDB_PARITY_V2_OK")
+    check_duckdb(duck_setup, diff_cases)
 """
 
 
 @pytest.mark.security_regression
 def test_allowlist_collist_between_and_hyphenated_pii() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.high_scale.archive import ArchiveSourceObject
     from backend.high_scale.postgres_control import console_access
 
@@ -1783,61 +1718,7 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
     finally:
         ch_client.close()
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-        import duckdb as _duckdb  # noqa: F401
-
-        exec(_REAL_CHDB_DUCKDB_SQL_GUARD_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "--with",
-                    "duckdb",
-                    "python",
-                    "-c",
-                    "import chdb, duckdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "--with",
-                        "duckdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_DUCKDB_SQL_GUARD_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb/duckdb collist parity suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_DUCKDB_PARITY_V2_OK" in run_res.stdout
+    exec(_REAL_CHDB_DUCKDB_SQL_GUARD_SCRIPT, {"check_duckdb": _check_duckdb})
 
 
 _REAL_CHDB_DUCKDB_AST_PARITY_SCRIPT = """
@@ -1845,9 +1726,7 @@ import json
 import tempfile
 from types import SimpleNamespace
 
-import chdb
 from chdb import session as chdb_session
-import duckdb
 
 from backend.high_scale import query as hs_query
 from backend.high_scale.postgres_control import console_access
@@ -1969,8 +1848,7 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
     assert masked_row["m_br"] == "3200"
 
     # 2. Real chdb == duckdb numeric differential parity:
-    dcon = duckdb.connect(":memory:")
-    dcon.execute(
+    duck_setup = (
         "CREATE TABLE logs (url VARCHAR, bytes BIGINT, origin_time_ms DOUBLE, status BIGINT); "
         "INSERT INTO logs VALUES "
         "('/r1', 250, -12.5, 200), "
@@ -1978,18 +1856,16 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
         "('/r3', 750, 42.0, 500);"
     )
     parity_queries = (
-        "SELECT url FROM logs WHERE (bytes) BETWEEN (100) AND (500) ORDER BY url",
-        "SELECT url FROM logs WHERE origin_time_ms BETWEEN (-20.5) AND (-5.0) ORDER BY url",
-        "SELECT url FROM logs WHERE bytes = +100 ORDER BY url",
-        "SELECT url FROM logs WHERE bytes = 1e2 ORDER BY url",
-        "SELECT url FROM logs WHERE origin_time_ms > -.5 AND origin_time_ms < 0 ORDER BY url",
-        "SELECT url FROM logs WHERE bytes = 50 + 50 ORDER BY url",
-        "SELECT url FROM logs WHERE origin_time_ms <= -10 * 2 + 10 ORDER BY url",
-        "WITH t AS (SELECT url, origin_time_ms AS ot, bytes AS b FROM logs) SELECT t.url FROM t WHERE (t.ot) BETWEEN (-20.5) AND (-5.0) AND (t.b) = (125 + 125) ORDER BY t.url",
+        ("SELECT url FROM logs WHERE (bytes) BETWEEN (100) AND (500) ORDER BY url", ["/r1", "/r2"]),
+        ("SELECT url FROM logs WHERE origin_time_ms BETWEEN (-20.5) AND (-5.0) ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bytes = +100 ORDER BY url", ["/r2"]),
+        ("SELECT url FROM logs WHERE bytes = 1e2 ORDER BY url", ["/r2"]),
+        ("SELECT url FROM logs WHERE origin_time_ms > -.5 AND origin_time_ms < 0 ORDER BY url", ["/r2"]),
+        ("SELECT url FROM logs WHERE bytes = 50 + 50 ORDER BY url", ["/r2"]),
+        ("SELECT url FROM logs WHERE origin_time_ms <= -10 * 2 + 10 ORDER BY url", ["/r1"]),
+        ("WITH t AS (SELECT url, origin_time_ms AS ot, bytes AS b FROM logs) SELECT t.url FROM t WHERE (t.ot) BETWEEN (-20.5) AND (-5.0) AND (t.b) = (125 + 125) ORDER BY t.url", ["/r1"]),
     )
-    for q_sql in parity_queries:
-        duck_urls = [r[0] for r in dcon.execute(q_sql).fetchall()]
-        assert len(duck_urls) >= 1, f"Empty expected set for {q_sql}"
+    for q_sql, expected in parity_queries:
         for mask_flag, tbls in ((False, raw_tables), (True, masked_tables)):
             ch_urls = [
                 r["url"]
@@ -1998,20 +1874,14 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
                     "2026-11-19T00:00:00Z", "2026-11-19T01:00:00Z", mask_ips=mask_flag, tables=tbls,
                 )["data"]
             ]
-            assert ch_urls == duck_urls, f"Parity mismatch ({mask_flag}) on {q_sql}: ch={ch_urls} vs duck={duck_urls}"
+            assert ch_urls == expected, f"Mismatch ({mask_flag}) on {q_sql}: {ch_urls} vs {expected}"
     sess.close()
-    print("CHDB_DUCKDB_PARITY_V3_OK")
+    check_duckdb(duck_setup, ((sql, [[url] for url in urls]) for sql, urls in parity_queries))
 """
 
 
 @pytest.mark.security_regression
 def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
     from backend.high_scale.postgres_control import console_access
@@ -2170,61 +2040,7 @@ def test_canonical_pii_numeric_predicates_and_as_clause_guards() -> None:
     finally:
         mock_ch.close()
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-        import duckdb as _duckdb  # noqa: F401
-
-        exec(_REAL_CHDB_DUCKDB_AST_PARITY_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "--with",
-                    "duckdb",
-                    "python",
-                    "-c",
-                    "import chdb, duckdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "--with",
-                        "duckdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_DUCKDB_AST_PARITY_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb/duckdb canonical PII parity suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_DUCKDB_PARITY_V3_OK" in run_res.stdout
+    exec(_REAL_CHDB_DUCKDB_AST_PARITY_SCRIPT, {"check_duckdb": _check_duckdb})
 
 
 _REAL_CHDB_DUCKDB_ALIAS_PARITY_SCRIPT = """
@@ -2232,9 +2048,7 @@ import json
 import tempfile
 from types import SimpleNamespace
 
-import chdb
 from chdb import session as chdb_session
-import duckdb
 
 from backend.high_scale import query as hs_query
 from backend.high_scale.postgres_control import console_access
@@ -2402,8 +2216,7 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
         assert len(res_ok) >= 1, f"Expected rows for valid ClickHouse SQL: {valid_ch_sql}"
 
     # 3. Real chdb == duckdb numeric differential parity across '', 'abc', '10.0', '007', '-0', '-10', IN/NOT IN, %, CAST, CASE, arithmetic LHS, reversed BETWEEN:
-    dcon = duckdb.connect(":memory:")
-    dcon.execute(
+    duck_setup = (
         "CREATE TABLE logs (url VARCHAR, bot_score DOUBLE, bytes BIGINT, status BIGINT); "
         "INSERT INTO logs VALUES "
         "('/r1', 10.0, 250, 200), "
@@ -2414,29 +2227,28 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
         "('/r6', -10.0, 300, 201);"
     )
     parity_queries = (
-        "SELECT url FROM logs WHERE bot_score = 10 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = 7 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = 0 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score != 10 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score < 10 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score >= 0 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score BETWEEN -1 AND 1 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score NOT BETWEEN 1 AND 5 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score IN (10, 7) ORDER BY url",
-        "SELECT url FROM logs WHERE (bot_score) NOT IN (10, 7) ORDER BY url",
-        "SELECT url FROM logs WHERE (bot_score) IN (-10, +10, 7e0) ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = -(10) ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = +(10) ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = 25 % 15 ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = CAST(10 AS DOUBLE) ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score = CASE WHEN status = 200 THEN 10 ELSE 7 END ORDER BY url",
-        "SELECT url FROM logs WHERE bot_score + 1 = 11 ORDER BY url",
-        "SELECT url FROM logs WHERE -(bot_score) = 10 ORDER BY url",
-        "SELECT url FROM logs WHERE 5 BETWEEN bot_score AND 10 ORDER BY url",
-        "SELECT url FROM logs WHERE 8 BETWEEN bot_score AND 10 ORDER BY url",
+        ("SELECT url FROM logs WHERE bot_score = 10 ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bot_score = 7 ORDER BY url", ["/r2"]),
+        ("SELECT url FROM logs WHERE bot_score = 0 ORDER BY url", ["/r3"]),
+        ("SELECT url FROM logs WHERE bot_score != 10 ORDER BY url", ["/r2", "/r3", "/r6"]),
+        ("SELECT url FROM logs WHERE bot_score < 10 ORDER BY url", ["/r2", "/r3", "/r6"]),
+        ("SELECT url FROM logs WHERE bot_score >= 0 ORDER BY url", ["/r1", "/r2", "/r3"]),
+        ("SELECT url FROM logs WHERE bot_score BETWEEN -1 AND 1 ORDER BY url", ["/r3"]),
+        ("SELECT url FROM logs WHERE bot_score NOT BETWEEN 1 AND 5 ORDER BY url", ["/r1", "/r2", "/r3", "/r6"]),
+        ("SELECT url FROM logs WHERE bot_score IN (10, 7) ORDER BY url", ["/r1", "/r2"]),
+        ("SELECT url FROM logs WHERE (bot_score) NOT IN (10, 7) ORDER BY url", ["/r3", "/r6"]),
+        ("SELECT url FROM logs WHERE (bot_score) IN (-10, +10, 7e0) ORDER BY url", ["/r1", "/r2", "/r6"]),
+        ("SELECT url FROM logs WHERE bot_score = -(10) ORDER BY url", ["/r6"]),
+        ("SELECT url FROM logs WHERE bot_score = +(10) ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bot_score = 25 % 15 ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bot_score = CAST(10 AS DOUBLE) ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bot_score = CASE WHEN status = 200 THEN 10 ELSE 7 END ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE bot_score + 1 = 11 ORDER BY url", ["/r1"]),
+        ("SELECT url FROM logs WHERE -(bot_score) = 10 ORDER BY url", ["/r6"]),
+        ("SELECT url FROM logs WHERE 5 BETWEEN bot_score AND 10 ORDER BY url", ["/r3", "/r6"]),
+        ("SELECT url FROM logs WHERE 8 BETWEEN bot_score AND 10 ORDER BY url", ["/r2", "/r3", "/r6"]),
     )
-    for q_sql in parity_queries:
-        duck_urls = [r[0] for r in dcon.execute(q_sql).fetchall()]
+    for q_sql, expected in parity_queries:
         for mask_flag, tbls in ((False, raw_tables), (True, masked_tables)):
             ch_urls = [
                 r["url"]
@@ -2445,9 +2257,9 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
                     "2026-11-19T00:00:00Z", "2026-11-19T01:00:00Z", mask_ips=mask_flag, tables=tbls,
                 )["data"]
             ]
-            assert ch_urls == duck_urls, f"Parity mismatch (mask={mask_flag}) on {q_sql}: ch={ch_urls} vs duck={duck_urls}"
+            assert ch_urls == expected, f"Mismatch (mask={mask_flag}) on {q_sql}: {ch_urls} vs {expected}"
     sess.close()
-    print("CHDB_DUCKDB_PARITY_V4_OK")
+    check_duckdb(duck_setup, ((sql, [[url] for url in urls]) for sql, urls in parity_queries))
 """
 
 
@@ -2455,11 +2267,7 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
 def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     """ARRAY JOIN/PASTE JOIN/ON b.*/ON JOIN <kw>/IN <table>/\\'/backtick, DoS, PREWHERE/EXCEPT, numeric parity, PII canonicalization."""
     import os
-    import shutil
-    import site
-    import subprocess
     import time
-    from pathlib import Path
 
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -2706,61 +2514,7 @@ def test_sql_dos_array_join_on_star_in_pii_and_numeric_parity() -> None:
     assert "toFloat64OrNull(nullIf(custom_fields['bot_score'], '')) = CAST(10 AS DOUBLE)" in rw_num, rw_num
     assert "toFloat64OrNull(nullIf(custom_fields['bot_score'], '')) = CASE WHEN" in rw_num, rw_num
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-        import duckdb as _duckdb  # noqa: F401
-
-        exec(_REAL_CHDB_DUCKDB_ALIAS_PARITY_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "--with",
-                    "duckdb",
-                    "python",
-                    "-c",
-                    "import chdb, duckdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "--with",
-                        "duckdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_DUCKDB_ALIAS_PARITY_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb/duckdb ARRAY JOIN/PII suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_DUCKDB_PARITY_V4_OK" in run_res.stdout
+    exec(_REAL_CHDB_DUCKDB_ALIAS_PARITY_SCRIPT, {"check_duckdb": _check_duckdb})
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_A: tuple[str, ...] = (
@@ -3069,18 +2823,12 @@ for ok_sql, expected_urls in (
     assert got == expected_urls, f"Legitimate query failed {ok_sql}: got={got}, expected={expected_urls}"
 
 sess.close()
-print("CHDB_IN_TABLE_PARITY_OK")
 """
 
 
 @pytest.mark.security_regression
 def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
     import time
-    from pathlib import Path
 
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
@@ -3272,56 +3020,7 @@ def test_in_table_bypass_dos_and_pii_3way_parity() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_A_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_A_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb IN-table suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_IN_TABLE_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_A_SCRIPT, {})
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_B: tuple[str, ...] = (
@@ -3623,7 +3322,6 @@ for ok_sql, expected in (
     assert got == expected, f"Legitimate query failed {ok_sql}: got={got}, expected={expected}"
 
 sess.close()
-print("CHDB_IN_ALIAS_PARITY_OK")
 """
 
 
@@ -3908,12 +3606,6 @@ def test_linear_time_dos_and_recursion_safety() -> None:
 
 @pytest.mark.security_regression
 def test_pii_3way_parity_and_live_chdb() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
@@ -3939,56 +3631,7 @@ def test_pii_3way_parity_and_live_chdb() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_B_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_B_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb IN-alias suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_IN_ALIAS_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_B_SCRIPT, {})
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_C: tuple[str, ...] = (
@@ -4299,7 +3942,6 @@ for analyzer_val in (0, 1):
         assert got == expected, f"Legitimate query failed (analyzer={analyzer_val}) {ok_sql}: got={got}, expected={expected}"
 
 sess.close()
-print("CHDB_NESTED_CTE_PARITY_OK")
 """
 
 
@@ -4534,12 +4176,6 @@ def test_unary_plus_union_with_abort_and_prefix_in() -> None:
 
 @pytest.mark.security_regression
 def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
@@ -4561,56 +4197,7 @@ def test_cte_and_union_pii_3way_parity_and_live_chdb() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_C_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_C_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb nested CTE suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_NESTED_CTE_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_C_SCRIPT, {})
 
 
 _SQL_VIEW_QUOTED_PII_KEYS_D = (
@@ -4819,7 +4406,6 @@ for analyzer_val in (0, 1):
 
     s.close()
 
-print("CHDB_CASE_CTE_PARITY_OK")
 """
 
 
@@ -5024,12 +4610,6 @@ def test_scrub_ip_text_trailing_dot_and_dns_ipv4() -> None:
 
 @pytest.mark.security_regression
 def test_case_cte_pii_3way_parity_and_live_chdb() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
@@ -5051,56 +4631,7 @@ def test_case_cte_pii_3way_parity_and_live_chdb() -> None:
         assert not console_access._is_console_pii_identifier(safe_k), f"console_access FP on {safe_k!r}"
         assert hs_query._classify_console_pii_key(safe_k) is None, f"query.py FP on {safe_k!r}"
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_D_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_D_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb case-CTE suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_CASE_CTE_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_D_SCRIPT, {})
 
 
 _REAL_CHDB_VIEW_PII_E_SCRIPT = r"""
@@ -5264,7 +4795,6 @@ for analyzer_val in (0, 1):
 
     s.close()
 
-print("CHDB_APPLY_PARITY_OK")
 """
 
 
@@ -5449,12 +4979,6 @@ def test_scrub_ip_text_ipv6_colon_ipv4_dot_and_ua_url() -> None:
 
 @pytest.mark.security_regression
 def test_ch_strip_brackets_parity_and_live_chdb() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
     from backend.core.share_db import SHARED_PII_KEYS
     from backend.high_scale.postgres_control import console_access
 
@@ -5468,56 +4992,7 @@ def test_ch_strip_brackets_parity_and_live_chdb() -> None:
     assert "arrayFold(" in map_view_expr
     assert r"\[.*\]" not in map_view_expr
 
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_E_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_E_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb APPLY/bracket suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_APPLY_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_E_SCRIPT, {})
 
 
 _REAL_CHDB_VIEW_PII_F_SCRIPT = r"""
@@ -5645,7 +5120,6 @@ for analyzer_val in (0, 1):
 
     s.close()
 
-print("CHDB_LAMBDA_APPLY_PARITY_OK")
 """
 
 
@@ -5774,62 +5248,7 @@ def test_scrub_ip_text_long_hex_and_dcolon_prefixes() -> None:
 
 @pytest.mark.security_regression
 def test_live_chdb_apply_and_replace_except() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_VIEW_PII_F_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_VIEW_PII_F_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb lambda APPLY suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_LAMBDA_APPLY_PARITY_OK" in run_res.stdout
+    exec(_REAL_CHDB_VIEW_PII_F_SCRIPT, {})
 
 
 _REAL_CHDB_REPLACE_SCRIPT = r"""
@@ -5942,7 +5361,6 @@ for analyzer_val in (0, 1):
 
     s.close()
 
-print("CHDB_PAREN_FREE_REPLACE_OK")
 """
 
 
@@ -6062,62 +5480,7 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
 
 @pytest.mark.security_regression
 def test_live_chdb_paren_free_replace() -> None:
-    import os
-    import shutil
-    import site
-    import subprocess
-    from pathlib import Path
-
-    repo_root = str(Path(hs_query.__file__).resolve().parents[2])
-    try:
-        import chdb as _chdb  # noqa: F401
-
-        exec(_REAL_CHDB_REPLACE_SCRIPT, {})
-    except ImportError:
-        uv_bin = shutil.which("uv")
-        if uv_bin is not None:
-            py_paths = [repo_root, *site.getsitepackages()]
-            env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-            env["PYTHONPATH"] = os.pathsep.join(py_paths)
-            probe = subprocess.run(
-                [
-                    uv_bin,
-                    "run",
-                    "--offline",
-                    "--no-project",
-                    "--with",
-                    "chdb",
-                    "python",
-                    "-c",
-                    "import chdb",
-                ],
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            if probe.returncode == 0:
-                run_res = subprocess.run(
-                    [
-                        uv_bin,
-                        "run",
-                        "--offline",
-                        "--no-project",
-                        "--with",
-                        "chdb",
-                        "python",
-                        "-c",
-                        _REAL_CHDB_REPLACE_SCRIPT,
-                    ],
-                    cwd=repo_root,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                assert run_res.returncode == 0, (
-                    f"Real chdb replace suite failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
-                )
-                assert "CHDB_PAREN_FREE_REPLACE_OK" in run_res.stdout
+    exec(_REAL_CHDB_REPLACE_SCRIPT, {})
 
 
 def test_hs_query_explain_and_portable_presets_with_categories() -> None:

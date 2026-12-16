@@ -4,8 +4,8 @@
  * `e2e/global-setup.ts` spawns the FastAPI backend on `127.0.0.1:18004` with
  * `FASTLY_MOCK_MODE=1`, and `webServer` starts Next.js on `127.0.0.1:13004`
  * wired via `NEXT_PUBLIC_API_URL` and `API_PROXY_URL` (`cloud-acceptance` uses
- * `e2e/cloud/native-servers.mjs`). Parallelism and retries are controlled by
- * `PLAYWRIGHT_WORKERS` (default 2, or 1 for cloud) and `PLAYWRIGHT_RETRIES` (default 0).
+ * `e2e/cloud/native-servers.mjs`). Both fixtures share mutable state across
+ * specs. Retries are controlled by `PLAYWRIGHT_RETRIES` (default 0).
  */
 import { defineConfig, devices } from '@playwright/test'
 import { join } from 'node:path'
@@ -31,14 +31,10 @@ export default defineConfig({
   fullyParallel: false,
   forbidOnly: isCI,
   // Retries are opt-in so CI surfaces backend failures instead of masking them
-  // or doubling suite time. The E2E workflow sets workers=1 because every
-  // browser worker shares one contract backend instance.
+  // or doubling suite time.
   retries: process.env.PLAYWRIGHT_RETRIES ? parseInt(process.env.PLAYWRIGHT_RETRIES, 10) : 0,
-  workers: process.env.PLAYWRIGHT_WORKERS
-    ? parseInt(process.env.PLAYWRIGHT_WORKERS, 10)
-    : IS_CLOUD_NATIVE
-      ? 1
-      : 2,
+  // The share-login lockout spec clears sessions on the shared backend.
+  workers: 1,
   reporter: isCI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {
     baseURL: IS_CLOUD_NATIVE ? 'https://localhost:8443' : `http://127.0.0.1:${FRONTEND_PORT}`,

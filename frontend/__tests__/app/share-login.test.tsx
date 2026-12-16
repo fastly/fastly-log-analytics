@@ -360,23 +360,28 @@ describe('ShareLogin & Sessions Pages', () => {
   })
 
   describe('ShareLoginPage — Invite Token Claim & Credential Validation', () => {
-    it('claims a valid ?token= query parameter and pre-fills the analyst email', async () => {
+    it('claims a valid ?token= once and preserves the verified invite on cache invalidation', async () => {
       mockSearchParams = new URLSearchParams('token=valid-claim-tok')
+      let claims = 0
       server.use(
-        http.post('/api/share/claim/valid-claim-tok', () =>
-          HttpResponse.json({
+        http.post('/api/share/claim/valid-claim-tok', () => {
+          if (++claims > 1) return new HttpResponse(null, { status: 404 })
+          return HttpResponse.json({
             name: 'Analyst Bob',
             email: 'bob@example.com',
             passcode: 'secret-words-99',
             share_url: 'https://share.example.com',
             expires_at: null,
-          }),
-        ),
+          })
+        }),
       )
 
-      renderPage(<ShareLoginPage />)
+      const { queryClient } = renderPage(<ShareLoginPage />)
       expect(await screen.findByTestId('share-login-invite-banner')).toHaveTextContent(/invitation verified for analyst bob/i)
       expect((screen.getByLabelText('Email') as HTMLInputElement).value).toBe('bob@example.com')
+      await act(async () => { await queryClient.invalidateQueries() })
+      expect(claims).toBe(1)
+      expect(screen.getByTestId('share-login-invite-banner')).toHaveTextContent(/invitation verified for analyst bob/i)
     })
 
     it.each([404, 410])('shows expired invite error when ?token= returns %s', async (status) => {

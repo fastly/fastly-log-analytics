@@ -511,4 +511,78 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
     expect(closedRes.status).toBe(502)
     expect(closedRes.headers.get('cache-control')).toBe('private, no-store')
   })
+
+  it('validates local-mode admin Origin/Sec-Fetch-Site at proxy boundary and rewrites verified origin to upstream host', async () => {
+    let seenHeaders: IncomingMessage['headers'] = {}
+    let upstreamHitCount = 0
+    const server = await withUpstreamServer((req, res) => {
+      upstreamHitCount += 1
+      seenHeaders = req.headers
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+
+    try {
+      const okPost = await proxyUpstreamRequest(
+        new Request('http://localhost:3000/api/settings', {
+          method: 'POST',
+          headers: {
+            host: 'localhost:3000',
+            origin: 'http://localhost:3000',
+            'sec-fetch-site': 'same-origin',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ theme: 'dark' }),
+        }),
+      )
+      expect(okPost.status).toBe(200)
+      expect(seenHeaders.host).toBe(`127.0.0.1:${server.port}`)
+      expect(seenHeaders.origin).toBe(`http://127.0.0.1:${server.port}`)
+      expect(seenHeaders['sec-fetch-site']).toBeUndefined()
+
+      // Non-browser CLI/curl POST without Origin or Sec-Fetch-Site passes cleanly
+      const cliPost = await proxyUpstreamRequest(
+        new Request('http://localhost:3000/api/settings', {
+          method: 'POST',
+          headers: { host: 'localhost:3000', 'content-type': 'application/json' },
+          body: JSON.stringify({ cli: true }),
+        }),
+      )
+      expect(cliPost.status).toBe(200)
+      expect(seenHeaders.origin).toBeUndefined()
+
+      // Cross-site GET remains allowed in local mode
+      const crossSiteGet = await proxyUpstreamRequest(
+        new Request('http://localhost:3000/api/bootstrap', {
+          headers: { host: 'localhost:3000', 'sec-fetch-site': 'cross-site' },
+        }),
+      )
+      expect(crossSiteGet.status).toBe(200)
+
+      const hitsBeforeRejects = upstreamHitCount
+      const badHeaderCases: Array<Record<string, string>> = [
+        { host: 'localhost:3000', origin: 'https://evil.example' },
+        { host: 'localhost:3000', origin: 'null' },
+        { host: 'localhost:3000', origin: 'http://localhost:3000', 'sec-fetch-site': 'cross-site' },
+        { host: 'localhost:3000', origin: 'http://localhost:3000', 'sec-fetch-site': 'same-site' },
+      ]
+      for (const badHeaders of badHeaderCases) {
+        const res = await proxyUpstreamRequest(
+          new Request('http://localhost:3000/api/settings', {
+            method: 'POST',
+            headers: badHeaders,
+            body: JSON.stringify({ evil: true }),
+          }),
+        )
+        expect(res.status).toBe(403)
+        expect(await res.json()).toEqual({
+          error: 'admin_origin_not_allowed',
+          detail: 'cross-origin local admin request',
+        })
+      }
+      expect(upstreamHitCount).toBe(hitsBeforeRejects)
+    } finally {
+      await server.close()
+    }
+  })
 })

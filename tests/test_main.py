@@ -587,6 +587,20 @@ def test_deep_health_adaptive_staleness(quiet_mins: int, expected_status: str, r
 
 
 @pytest.mark.usefixtures("_clean_registry")
+def test_deep_health_returns_503_when_clickhouse_probe_raises():
+    class _FailingCH:
+        def health(self):
+            raise RuntimeError("connection refused to http://user:secret@clickhouse:8123")
+
+    with patch("backend.core.clickhouse.get_clickhouse_client", return_value=_FailingCH()):
+        code, body = _deep_health([])
+    assert code == 503
+    assert body["status"] == "degraded"
+    assert body["clickhouse"]["status"] == "degraded"
+    assert "secret" not in body["clickhouse"]["reason"]
+
+
+@pytest.mark.usefixtures("_clean_registry")
 def test_health_snapshot_has_new_observability_fields(client, monkeypatch):
     monkeypatch.delenv("OTEL_EXPORTER", raising=False)
     monkeypatch.delenv("STRUCTLOG_FORMAT", raising=False)

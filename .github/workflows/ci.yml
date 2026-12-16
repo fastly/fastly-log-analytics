@@ -644,7 +644,7 @@ jobs:
           make compute-wasm-check
           make vcl-test
 
-      - name: Offline 4-tier E2E security suite
+      - name: Offline 5-tier E2E security suite
         env:
           FLA_FAIL_ON_SKIP: "1"
         run: uv run pytest -n 0 --timeout=300 tests/e2e_security

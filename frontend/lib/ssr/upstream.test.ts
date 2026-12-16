@@ -9,8 +9,8 @@ vi.mock('next/headers', () => ({
   headers: vi.fn(async () => new Headers()),
 }))
 
-vi.mock('@/lib/api', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/api')>()
+vi.mock('@/lib/apiSsrProxy', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiSsrProxy')>()
   return {
     ...actual,
     ssrUpstreamGet: mockSsrUpstreamGet,

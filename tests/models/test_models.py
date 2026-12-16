@@ -109,6 +109,21 @@ def test_with_telemetry_pulls_sqlite_collector(monkeypatch):
         telemetry._SQLITE_QUERIES.set(None)
 
 
+@pytest.mark.no_postgres
+def test_metadata_statement_telemetry_is_labelled_postgres(monkeypatch):
+    from backend.core.metadata import usage_log
+
+    persist = MagicMock()
+    monkeypatch.setattr(usage_log, "log_telemetry_query", persist)
+    monkeypatch.setattr(svcconfig, "get_active_service_id", lambda: "service-test")
+    page = telemetry._PAGE_LOAD_ID.set("page-test")
+    try:
+        telemetry.record_sqlite_query({"seq": 1, "sql": "SELECT 1", "time_ms": 0.5})
+    finally:
+        telemetry._PAGE_LOAD_ID.reset(page)
+    assert persist.call_args.kwargs["engine"] == "postgres"
+
+
 def test_with_telemetry_skips_collectors_when_debug_responses_are_disabled(monkeypatch):
     monkeypatch.setenv("DEBUG_RESPONSES", "0")
     for name in ("get_queries", "get_sqlite_queries", "get_tracked_calls"):

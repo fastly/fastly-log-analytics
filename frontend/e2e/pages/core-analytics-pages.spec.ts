@@ -259,19 +259,16 @@ test.describe('Security Page Contract (/security)', () => {
 
   test('6. Column visibility controls on security tables', async ({ page }) => {
     await gotoHeading(page, '/security', 'Security')
-    const colBtn = page.getByRole('button', { name: /columns/i }).first()
-    if (await colBtn.isVisible()) {
-      await colBtn.click()
-      await expect(page.getByRole('menuitemcheckbox').or(page.getByText(/requests|ips|name/i)).first()).toBeVisible({ timeout: 5_000 })
-    }
+    const bots = page.locator('#main [data-slot="card"]').filter({ hasText: 'Well-Known Bots' })
+    await bots.getByRole('button', { name: 'Columns', exact: true }).click()
+    await expect(page.getByRole('menuitemcheckbox').first()).toBeVisible()
   })
 
   test('7. Non-empty Plotly visualizations and zero error cards', async ({ page }) => {
     await gotoHeading(page, '/security', 'Security')
-    const plotlyChart = page.locator('.js-plotly-plot, .plotly').first()
-    if (await plotlyChart.isVisible()) {
-      await expect(plotlyChart.locator('.main-svg').first()).toBeVisible({ timeout: 10_000 })
-    }
+    const distribution = page.locator('#main [data-slot="card"]').filter({ hasText: 'Request Header Size Distribution' })
+    await distribution.scrollIntoViewIfNeeded()
+    await expect(distribution.locator('.js-plotly-plot .barlayer .point path').first()).toBeVisible({ timeout: 20_000 })
     await expect(page.locator('[data-testid="error-card"], .alert-destructive')).toHaveCount(0)
   })
 
@@ -303,12 +300,12 @@ test.describe('User Sessions Explorer Page Contract (/sessions)', () => {
     const postData = (await postRes.json()) as SessionsDebugResponse
     expect(Array.isArray(postData.sessions) && typeof postData.total === 'number').toBeTruthy()
 
-    if (postData.sessions && postData.sessions.length > 0) {
-      const detailRes = await page.request.post('/api/sessions/detail', { data: { session_token: postData.sessions[0].session_token } })
-      expect(detailRes.ok()).toBeTruthy()
-      const detailData = await detailRes.json()
-      expect(Array.isArray(detailData.columns) && Array.isArray(detailData.data)).toBeTruthy()
-    }
+    const sessionToken = postData.sessions?.[0]?.session_token
+    expect(sessionToken).toMatch(/\S/)
+    const detailRes = await page.request.post('/api/sessions/detail', { data: { session_token: sessionToken } })
+    expect(detailRes.ok()).toBe(true)
+    const detailData = await detailRes.json()
+    expect(Array.isArray(detailData.columns) && Array.isArray(detailData.data)).toBeTruthy()
     await gotoHeading(page, '/sessions', /User Sessions/i)
   })
 
@@ -342,15 +339,13 @@ test.describe('User Sessions Explorer Page Contract (/sessions)', () => {
     const tableRows = table.locator('tbody tr')
     await expect(tableRows.first()).toContainText(/\d{1,3}(\.\d{1,3}){3}|[0-9a-f:]{6,}/i, { timeout: 30_000 })
 
-    if ((await tableRows.count()) > 0) {
-      await tableRows.first().click()
-      const dialog = page.locator('[data-testid="session-detail-dialog"]')
-      await expect(dialog).toBeVisible({ timeout: 10_000 })
-      await expect(dialog.getByText(/Session:/i)).toBeVisible({ timeout: 5_000 })
-      await expect(dialog.getByText(/Requests/i)).toBeVisible({ timeout: 5_000 })
-      await page.keyboard.press('Escape')
-      await expect(dialog).not.toBeVisible({ timeout: 5_000 })
-    }
+    await tableRows.first().click()
+    const dialog = page.getByTestId('session-detail-dialog')
+    await expect(dialog).toBeVisible({ timeout: 10_000 })
+    await expect(dialog.getByText(/Session:/i)).toBeVisible({ timeout: 5_000 })
+    await expect(dialog.getByText(/Requests/i)).toBeVisible({ timeout: 5_000 })
+    await page.keyboard.press('Escape')
+    await expect(dialog).not.toBeVisible({ timeout: 5_000 })
   })
 
   test('6. Stream Session Detail page (/sessions/stream)', async ({ page }) => {
@@ -358,14 +353,15 @@ test.describe('User Sessions Explorer Page Contract (/sessions)', () => {
     await expect(page.getByText(/No session token/i)).toBeVisible({ timeout: 10_000 })
 
     const postRes = await page.request.post('/api/sessions', { data: { page: 1, limit: 10, sort_by: 'session_start', sort_dir: 'desc' } })
-    if (postRes.ok()) {
-      const token = ((await postRes.json()) as SessionsDebugResponse).sessions?.[0]?.session_token
-      if (token) {
-        await page.goto(`/sessions/stream?token=${encodeURIComponent(token)}`)
-        await expect(page.locator('[data-testid="stream-detail-client"]:visible')).toBeVisible({ timeout: 30_000 })
-        await expect(page.getByRole('heading', { name: /Stream Session Details/i })).toBeVisible({ timeout: 10_000 })
-      }
-    }
+    expect(postRes.ok()).toBe(true)
+    const token = ((await postRes.json()) as SessionsDebugResponse).sessions?.[0]?.session_token
+    if (!token) throw new Error('Seeded sessions response did not include a session token')
+    const detail = page.waitForResponse(res =>
+      new URL(res.url()).pathname === '/api/sessions/detail' && res.request().method() === 'POST',
+    )
+    await page.goto(`/sessions/stream?token=${encodeURIComponent(token)}`)
+    await expect(page.getByTestId('stream-detail-client').getByRole('heading', { name: 'Stream Session Details' })).toBeVisible()
+    expect((await detail).ok()).toBe(true)
   })
 
   test('7. Performance budget: LCP < 1500ms and CLS <= 0.05 on warm load', async ({ page }) => {

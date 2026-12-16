@@ -2,7 +2,7 @@ name: E2E Nightly (Cross-Browser & Exhaustive Perf)
 
 # Exhaustive nightly E2E run:
 # - Matrix of Chromium, Firefox, WebKit
-# - PERF_EXHAUSTIVE=1 (full 27-route 5-iteration performance profiling)
+# - PERF_EXHAUSTIVE=1 (full 26-route 5-iteration performance profiling)
 # Runs daily at 04:00 UTC and on manual dispatch.
 
 on:
@@ -82,7 +82,7 @@ jobs:
       - name: Run Playwright Nightly (${{ matrix.browser }})
         env:
           CI: "1"
-          PLAYWRIGHT_WORKERS: "2"
+          PLAYWRIGHT_WORKERS: "1"
           PLAYWRIGHT_RETRIES: "1"
           PROJECTS: ${{ matrix.browser }}
           PERF_EXHAUSTIVE: "1"

@@ -2709,6 +2709,7 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
             total: 6,
             top: [
               { value: '=1+1', count: 20 },
+              { value: '  =1+2', count: 7 },
               { value: 'a"b', count: 5 },
               { value: 'flat', label: 'Flat', count: 10 },
             ],
@@ -2726,7 +2727,7 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
       expect(container.querySelector('svg.lucide-eye-off')).not.toBeNull()
 
       fireEvent.click(screen.getByRole('button', { name: /copy table as csv/i }))
-      expect(writeText).toHaveBeenCalledWith('ua,count\n"\'=1+1",20\n"a""b",5\n"Flat",10')
+      expect(writeText).toHaveBeenCalledWith('ua,count\n"\'=1+1",20\n"\'  =1+2",7\n"a""b",5\n"Flat",10')
       expect(await screen.findByRole('button', { name: /copied!/i })).toBeInTheDocument()
 
       expect(screen.getByLabelText(/increased by 100%/i).className).toMatch(/text-red-500/)

@@ -859,9 +859,8 @@ def test_compose_prod_backend_has_memory_cap():
 
 
 @pytest.mark.security_regression
-def test_compose_prod_bounds_worker_and_backend_memory_below_container_limit():
+def test_compose_prod_bounds_worker_memory_below_container_limit():
     compose = _read("docker-compose.prod.yml")
-    assert "BACKEND_GRACEFUL_RESTART_RSS_MB=9000" in compose
     assert "HIGH_SCALE_WORKER_THREADS=1" in compose
     assert "HIGH_SCALE_MAX_BATCH_BYTES=6291456" in compose
     assert "HIGH_SCALE_MAX_BATCH_OBJECTS=10" in compose

@@ -61,9 +61,10 @@ vi.mock('@/stores/filterStore', async (importOriginal) => {
 import {
   client, extractApiError, customFieldsApi, adminJson, adminJsonResult,
   queryKeys, seedBootstrapDependentCaches, throwIfStaleAggregates, isStaleDashboardViewError,
-  STALE_VIEW_RETRY_OPTIONS, STALE_VIEW_POLL_MS, ssrUpstreamGet,
+  STALE_VIEW_RETRY_OPTIONS, STALE_VIEW_POLL_MS,
   type CustomField, type VclLintRequest,
 } from '@/lib/api'
+import { ssrUpstreamGet } from '@/lib/apiSsrProxy'
 import {
   isUserActive, arrayOrEmpty, recordOrNull, resolveRangeWire,
   quantizeAnchor, pickInsightsDefault, historyHoursFromExtents,

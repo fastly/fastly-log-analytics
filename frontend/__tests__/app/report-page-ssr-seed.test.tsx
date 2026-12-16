@@ -8,7 +8,7 @@ vi.mock('next/headers', () => ({
   cookies: vi.fn(async () => ({ get: () => undefined })),
   headers: vi.fn(async () => new Headers()),
 }))
-vi.mock('@/lib/api', () => ({
+vi.mock('@/lib/apiSsrProxy', () => ({
   classifySsrRequest: vi.fn(),
   parseSsrJson: (value: unknown) => value,
   registerSsrHeaders: vi.fn(),

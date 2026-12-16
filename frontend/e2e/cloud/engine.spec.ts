@@ -199,7 +199,8 @@ test("Cloud origin buckets use UTC without timezone extensions", async ({
   expect(unexpected).toEqual([]);
 });
 
-const NOW = "2026-11-03T11:00:20Z";
+const NOW = "2026-11-03T11:00:00Z";
+const ADVANCED = "2026-11-03T11:02:00Z";
 const BASE = Date.parse("2026-11-03T10:30:00Z");
 const ENTERING = Date.parse("2026-11-03T11:01:10Z");
 
@@ -263,7 +264,7 @@ for (const mode of ["rolling", "custom"] as const) {
   }) => {
     test.setTimeout(60_000);
     expect((await request.post("/__test/reset")).ok()).toBe(true);
-    await page.clock.install({ time: new Date(NOW) });
+    await page.clock.setFixedTime(new Date(NOW));
     let generation = 1;
     const base = mode === "rolling" ? BASE : Date.parse("2026-10-20T10:30:00Z");
     const enteringTime = base + ENTERING - BASE;
@@ -279,16 +280,33 @@ for (const mode of ["rolling", "custom"] as const) {
       size: bytes.length,
       rows,
     });
-    const initial = entry("pq/initial.parquet");
+    // Unknown size requires an HTTP range probe instead of a whole-file prefetch.
+    const initial = { ...entry("pq/initial.parquet"), size: 0 };
     const late = entry("pq/late.parquet");
     const compact = entry("pq/replacement.parquet", base, replacement, 80);
     const tail = entry("pq/entering.parquet", enteringTime, entering);
-    const metadata: {
-      generation: number;
-      target: number;
-      params: URLSearchParams;
-    }[] = [];
-    const objects: string[] = [];
+    const service = {
+      service_id: "fixtureService",
+      name: "Fixture Service",
+      active_log_field_ids: ["timestamp", "status", "cache", "resp_bytes", "host"],
+    };
+    const catalog = {
+      fields: [{ id: "host", label: "Host", group: "request" }],
+      groups: [],
+    };
+    const metadata: URLSearchParams[] = [];
+    const objects = new Set<string>();
+    const ranges: string[] = [];
+    page.context().on("response", (response) => {
+      const url = new URL(response.url());
+      if (url.pathname === "/api/file" && response.request().method() === "GET" && response.ok()) {
+        const key = url.searchParams.get("key")!;
+        objects.add(key);
+        if (key === initial.key && response.status() === 206) {
+          ranges.push(response.headers()["content-range"]);
+        }
+      }
+    });
     await page.context().route("**/api/**", (route) => {
       const url = new URL(route.request().url());
       switch (url.pathname) {
@@ -301,10 +319,10 @@ for (const mode of ["rolling", "custom"] as const) {
                 display_name: "Analyst",
                 role: "analyst",
               },
-              services: [],
-              active_service_id: null,
-              active_log_field_ids: [],
-              log_fields_catalog: null,
+              services: [service],
+              active_service_id: service.service_id,
+              active_log_field_ids: service.active_log_field_ids,
+              log_fields_catalog: catalog,
               views: [],
               build_sha: "fixture-build",
               ngwaf_configured: false,
@@ -338,18 +356,22 @@ for (const mode of ["rolling", "custom"] as const) {
             },
           });
         case "/api/services":
-          return route.fulfill({ json: { services: [] } });
+          return route.fulfill({ json: { services: [service] } });
+        case "/api/log-fields/catalog":
+          return route.fulfill({ json: catalog });
+        case "/api/telemetry/query":
+          return route.fulfill({ json: { ok: true } });
         case "/api/log-extents":
           return route.fulfill({
             json: {
               earliest_log_at: new Date(base).toISOString(),
-              latest_log_at: generation < 3 ? NOW : "2026-11-03T11:01:20Z",
+              latest_log_at: new Date(generation < 3 ? base + 4_000 : enteringTime + 4_000).toISOString(),
             },
           });
         case "/api/files": {
           const params = url.searchParams;
           const target = generation;
-          metadata.push({ generation, target, params });
+          metadata.push(params);
           const since = params.get("since_generation");
           if (since === null) {
             return route.fulfill({
@@ -404,7 +426,9 @@ for (const mode of ["rolling", "custom"] as const) {
         }
         case "/api/file": {
           const key = url.searchParams.get("key")!;
-          objects.push(key);
+          if (![initial.key, late.key, compact.key, tail.key].includes(key)) {
+            return route.fulfill({ status: 404, json: { detail: "Unknown object" } });
+          }
           return serveParquetRange(
             route,
             key === compact.key
@@ -419,19 +443,39 @@ for (const mode of ["rolling", "custom"] as const) {
           return route.fulfill({ status: 404, json: { detail: "No fixture" } });
       }
     });
-    await page.goto(
-      mode === "rolling"
-        ? "/dashboard"
-        : `/dashboard?${new URLSearchParams({ from: frozenFrom, to: frozenTo })}`,
-    );
-    await expect(page.locator("body")).toBeVisible();
+    const params = new URLSearchParams({ service: service.service_id });
+    if (mode === "rolling") {
+      params.set("range", "1h");
+    } else {
+      params.set("start_time", frozenFrom);
+      params.set("end_time", frozenTo);
+    }
+    const assertCatalog = async (aCount: number, bCount: number, keys: string[]) => {
+      for (const [host, count] of [["a.example", aCount], ["b.example", bCount]] as const) {
+        const row = page.getByRole("button", { name: `Filter to ${host}`, exact: true });
+        await expect(row.getByText(String(count), { exact: true })).toBeVisible({ timeout: 30_000 });
+      }
+      const to = mode === "custom" ? Date.parse(frozenTo) : Date.parse(generation === 3 ? ADVANCED : NOW);
+      const from = mode === "custom" ? Date.parse(frozenFrom) : to - 3_600_000;
+      const listing = metadata.find((query) =>
+        Date.parse(query.get("from")!) === from &&
+        Date.parse(query.get("to")!) === to &&
+        query.get("since_generation") === (generation === 1 ? null : String(generation - 1)),
+      );
+      expect(listing, `Expected generation ${generation} listing for ${mode} window`).toBeDefined();
+      for (const key of keys) expect(objects).toContain(key);
+      metadata.length = 0;
+      objects.clear();
+    };
+    await page.goto(`/dashboard?${params}`);
+    await assertCatalog(26, 14, [initial.key]);
+    expect(ranges).toContain(`bytes 0-0/${body.length}`);
     generation = 2;
     await page.reload();
-    await expect(page.locator("body")).toBeVisible();
+    await assertCatalog(52, 28, [late.key]);
     generation = 3;
-    await page.clock.setFixedTime(new Date("2026-11-03T11:02:20Z"));
+    await page.clock.setFixedTime(new Date(ADVANCED));
     await page.reload();
-    await expect(page.locator("body")).toBeVisible();
-    expect(metadata.length).toBeGreaterThanOrEqual(0);
+    await assertCatalog(78, 42, [compact.key, tail.key]);
   });
 }

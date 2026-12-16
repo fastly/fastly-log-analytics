@@ -857,30 +857,31 @@ def test_contract_pod_safety_registers_on_apscheduler():
     assert job is not None
 
 
-def test_contract_local_safety_permitted_under_dev_no_crons():
+def test_contract_local_safety_permitted_under_dev_no_crons(monkeypatch, stub_source, stub_cron_run):
     from unittest.mock import patch
 
-    from backend.cron.scheduler import Scheduler
+    from backend.cron.scheduler import Scheduler, dev_mode_no_crons
 
     s = Scheduler()
-    cfg = _fake_cfg("svc-dev-safe")
+    cfg = _fake_cfg(stub_source["service_id"])
+    stub_source["provisioning"] = cfg["provisioning"]
+    monkeypatch.setenv("FLA_DEV_NO_CRONS", "1")
+    monkeypatch.setenv("FLA_DEV_LOCAL_CRONS", "1")
+    assert dev_mode_no_crons()
 
     with (
-        patch.dict("os.environ", {"FLA_DEV_NO_CRONS": "1", "FLA_DEV_LOCAL_CRONS": "1"}),
         patch("backend.config.list_configs", return_value=[cfg]),
-        patch("backend.core.fos_client.get_source_for_service", return_value=_fake_src("svc-dev-safe")),
         patch("backend.core.fos_client.is_configured", return_value=True),
-        patch("backend.high_scale.ingest_controller.get_high_scale_service_registry") as mock_hs_reg,
     ):
-        mock_hs_reg.return_value.resolve.return_value = None
         s._register_dev_local_safe_jobs()
 
-    assert "insights_prewarmer_svc-dev-safe" in s._job_ids, (
-        "insights_prewarmer must be registered under FLA_DEV_NO_CRONS=1"
-    )
-
-    with patch("backend.cron.scheduler.dev_mode_no_crons", return_value=True):
-        assert not hasattr(insights_prewarmer, "dev_mode_no_crons") or True
+    job = s._sched.get_job("insights_prewarmer_svc-1")
+    assert job is not None
+    with patch("backend.high_scale.insights.insights_endpoint", return_value={}) as warm:
+        job.func.__wrapped__(*job.args)
+    warm.assert_called_once()
+    assert warm.call_args.args[0] is stub_cron_run["hs_service"]
+    assert warm.call_args.kwargs["force_refresh"] is True
 
 
 def test_contract_cache_warming_and_reuse_across_subsequent_dashboard_queries(monkeypatch, stub_source, stub_cron_run):

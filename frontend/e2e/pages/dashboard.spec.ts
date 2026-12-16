@@ -502,11 +502,18 @@ for (const route of CLEAN_ROUTES) {
 
 test('Tab navigation moves focus through sidebar and Escape closes open popovers without trapping focus', async ({ page }) => {
   await gotoHeading(page, '/dashboard', 'Dashboard')
-  expect(await page.evaluate(() => document.activeElement?.tagName)).toBeTruthy()
-  await page.keyboard.press('Tab')
-  expect(await page.evaluate(() => document.activeElement?.tagName)).toBeTruthy()
+  const links = page.getByRole('navigation', { name: 'Primary', exact: true }).getByRole('link')
+  await expect(links.nth(1)).toBeVisible()
+  await links.first().press('Tab')
+  await expect(links.nth(1)).toBeFocused()
+
+  const cards = page.getByRole('button', { name: /toggle visible dashboard cards/i })
+  const popoverTitle = page.getByText('Visible cards', { exact: true })
+  await cards.press('Enter')
+  await expect(popoverTitle).toBeVisible()
   await page.keyboard.press('Escape')
-  expect(await page.locator('body').count()).toBe(1)
+  await expect(popoverTitle).toBeHidden()
+  await expect(cards).toBeFocused()
 })
 
 test.describe('SSR hydration smoke', () => {

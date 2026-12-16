@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import secrets
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from backend.core import share_db
 
@@ -887,6 +890,63 @@ def test_import_abort_on_collision_raises():
     blob = share_db.export_backup("very-long-strong-passphrase")
     with pytest.raises(ValueError, match="email collision"):
         share_db.import_backup(blob, "very-long-strong-passphrase", mode="abort")
+
+
+def test_import_abort_rolls_back_invites_inserted_before_the_collision():
+    for name, email in (("Blair", "blair@example.com"), ("Alex", "alex@example.com")):
+        share_db.create_remote_invite(
+            name=name,
+            email=email,
+            passcode="ocean-breeze-cabin-42",
+            expires_at_utc=None,
+            ip_whitelist=None,
+            service_ids=[],
+        )
+    passphrase = "very-long-strong-passphrase"
+    blob = share_db.export_backup(passphrase)
+    salt, nonce, ct = blob[10:26], blob[26:38], blob[38:]
+    key = share_db._derive_backup_key(passphrase, salt)
+    payload = json.loads(AESGCM(key).decrypt(nonce, ct, None))
+    payload["invites"].sort(key=lambda invite: invite["email"] != "blair@example.com")
+    blair_id = payload["invites"][0]["id"]
+    assert share_db.delete_remote_invite(blair_id)
+    nonce = secrets.token_bytes(12)
+    blob = b"FOSBACKUP\x01" + salt + nonce + AESGCM(key).encrypt(nonce, json.dumps(payload).encode(), None)
+
+    with pytest.raises(ValueError, match="email collision"):
+        share_db.import_backup(blob, passphrase, mode="abort")
+
+    assert share_db.get_remote_invite(blair_id) is None
+
+
+@pytest.mark.no_postgres
+def test_multi_statement_writes_run_inside_the_connection_transaction():
+    class _AutocommitCon:
+        def __init__(self) -> None:
+            self.in_transaction = False
+            self.statements: list[tuple[str, bool]] = []
+
+        @contextlib.contextmanager
+        def transaction(self):
+            self.in_transaction = True
+            try:
+                yield self
+            finally:
+                self.in_transaction = False
+
+        def execute(self, sql: str, params: object = ()) -> None:
+            self.statements.append((sql.split()[0], self.in_transaction))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+    con = _AutocommitCon()
+    share_db.update_remote_invite_services("inv-1", ["svcA", "svcB"], con=con)
+
+    assert con.statements == [("DELETE", True), ("INSERT", True), ("INSERT", True)]
 
 
 def test_import_rejects_newer_schema():

@@ -17,6 +17,8 @@ def test_production_rejects_mock_modes_at_startup(flag: str) -> None:
         "OAUTH_MOCK_IDP": "0",
         flag: "1",
     }
+    for secret_var in ("HIGH_SCALE_CURSOR_SECRET", "CURSOR_SECRET", "SESSION_TOKEN_SECRET", "CLICKHOUSE_PASSWORD"):
+        env.pop(secret_var, None)
     result = subprocess.run(
         [sys.executable, "-c", "import backend.main"],
         env=env,
@@ -57,6 +59,8 @@ def test_production_with_mock_modes_disabled_is_valid(monkeypatch: pytest.Monkey
     monkeypatch.delenv("FASTLY_MOCK_MODE", raising=False)
     monkeypatch.delenv("FASTLY_API_MOCK", raising=False)
     monkeypatch.delenv("OAUTH_MOCK_IDP", raising=False)
+    for secret_var in ("HIGH_SCALE_CURSOR_SECRET", "CURSOR_SECRET", "SESSION_TOKEN_SECRET", "CLICKHOUSE_PASSWORD"):
+        monkeypatch.delenv(secret_var, raising=False)
     validate_mock_modes()
 
 
@@ -114,12 +118,16 @@ def test_rum_assets_mock_bucket_requires_explicit_mock_mode(monkeypatch: pytest.
     ("variable", "value"),
     [
         ("HIGH_SCALE_CURSOR_SECRET", "fla_local_dev_cursor_secret"),
+        ("CURSOR_SECRET", "fla_local_dev_cursor_secret"),
         ("SESSION_TOKEN_SECRET", "fla_local_dev_session_secret"),
+        ("CLICKHOUSE_PASSWORD", "fla_local_dev"),
     ],
 )
 def test_production_refuses_to_start_with_a_known_dev_secret(monkeypatch, variable, value):
     from backend.utils import runtime_modes
 
+    for secret_var in runtime_modes._KNOWN_DEV_SECRETS:
+        monkeypatch.delenv(secret_var, raising=False)
     monkeypatch.setenv(variable, value)
     monkeypatch.setenv("FLA_PRODUCTION", "1")
     with pytest.raises(RuntimeError, match=variable):

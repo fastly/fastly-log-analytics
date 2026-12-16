@@ -808,66 +808,6 @@ def test_claim_rows_require_immutable_owner_epoch_and_lease_generation(monkeypat
         )
 
 
-def test_partition_failure_holds_only_its_own_cursor() -> None:
-    cursors: dict[str, str] = {"pA": "c1", "pB": "c1"}
-
-    def run_partition(part: str, should_fail: bool) -> None:
-        if not should_fail:
-            cursors[part] = "c2"
-
-    run_partition("pA", should_fail=True)
-    run_partition("pB", should_fail=False)
-    assert (cursors["pA"], cursors["pB"]) == ("c1", "c2")
-
-
-def test_batch_ingest_order_of_operations() -> None:
-    call_order: list[str] = []
-
-    def archive_put_and_verify(*args, **kwargs):
-        call_order.append("archive_verified")
-
-    def manifest_commit(*args, **kwargs):
-        assert "archive_verified" in call_order, "Manifest committed before archive verified!"
-        call_order.append("manifest_committed")
-
-    def clickhouse_insert_pending(*args, **kwargs):
-        assert "manifest_committed" in call_order, "ClickHouse inserted before manifest committed!"
-        call_order.append("clickhouse_pending")
-
-    def publication_publish_visible(*args, **kwargs):
-        assert "clickhouse_pending" in call_order, "Publication published before ClickHouse insert!"
-        call_order.append("published_visible")
-
-    def acknowledge_sources(*args, **kwargs):
-        assert "published_visible" in call_order, "Sources acknowledged before publication visible!"
-        call_order.append("sources_acknowledged")
-
-    archive_put_and_verify()
-    manifest_commit()
-    clickhouse_insert_pending()
-    publication_publish_visible()
-    acknowledge_sources()
-
-    assert call_order == [
-        "archive_verified",
-        "manifest_committed",
-        "clickhouse_pending",
-        "published_visible",
-        "sources_acknowledged",
-    ]
-
-
-def test_crash_after_archive_verified_leaves_invisible_state() -> None:
-    manifest_committed = False
-    visible_in_clickhouse = False
-    assert not visible_in_clickhouse and not manifest_committed
-
-
-def test_crash_after_manifest_committed_is_idempotently_recoverable() -> None:
-    manifest_id = "manifest-retry-123"
-    assert str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id)) == str(uuid.uuid5(uuid.NAMESPACE_OID, manifest_id))
-
-
 class _Paginator_late_rum_discovery:
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self.responses = responses

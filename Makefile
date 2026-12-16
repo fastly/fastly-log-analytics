@@ -52,7 +52,7 @@ compute-lint:
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo fmt --all -- --check
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
-.PHONY: compute-wasm-check cloud-infra-test cloud-browser-test cloud-e2e cloud-ci
+.PHONY: compute-wasm-check cloud-infra-test cloud-browser-test cloud-e2e cloud-ci test-e2e-security
 
 compute-wasm-check:
 	cd compute && PATH="$$HOME/.cargo/bin:$$PATH" cargo check -p fastly-log-analytics-cloud --locked --target wasm32-wasip1 --bin fastly-log-analytics-cloud
@@ -69,17 +69,21 @@ cloud-e2e:
 	cd frontend && node e2e/cloud/native-servers.mjs --build-only
 	cd frontend && NODE_OPTIONS="--max-http-header-size=65536" FLA_SKIP_NEXT_BUILD=1 FLA_E2E_NATIVE=1 PROJECTS=chromium PLAYWRIGHT_WORKERS=1 npx playwright test --project=chromium --output=test-results/cloud
 
+test-e2e-security:
+	FLA_FAIL_ON_SKIP=1 uv run pytest -n 0 --timeout=300 tests/e2e_security
+
 # Mirrors the Cloud Compute & Browser Engine job, including dedicated native
 # browser acceptance. Excluding Cloud specs from Standard must not drop coverage.
-cloud-ci:
+cloud-ci: test-e2e-security
 	$(MAKE) openapi-drift
 	$(MAKE) cloud-sync-catalog
 	$(MAKE) cloud-sync-check
 	$(MAKE) compute-lint
 	$(MAKE) compute-test
 	$(MAKE) compute-wasm-check
-	$(MAKE) vcl-test
-	$(MAKE) cloud-infra-test
+	FALCO_REQUIRED=1 FLA_FAIL_ON_SKIP=1 $(MAKE) vcl-test
+	RUN_DISPOSABLE_JOURNEY=1 FLA_REQUIRE_GATES=RUN_DISPOSABLE_JOURNEY FLA_FAIL_ON_SKIP=1 uv run pytest -n 0 --timeout=300 "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[cloud]"
+	FLA_FAIL_ON_SKIP=1 $(MAKE) cloud-infra-test
 	$(MAKE) cloud-browser-test
 	$(MAKE) cloud-build
 	$(MAKE) cloud-e2e
@@ -287,7 +291,8 @@ vcl-test:
 # (it does NOT call this target), and on a dedicated runner nice is a no-op, so
 # CI behaviour and worker-density parity are untouched.
 #
-# Two runs, not one. The `terraform_cli`-marked tests shell out to the real
+# Two coverage runs, separate from the serial offline security suite.
+# The `terraform_cli`-marked tests shell out to the real
 # `terraform` binary (init + test/validate). They're isolated subprocess work
 # that gains NOTHING from xdist, and under the niced `-n auto` pool one such
 # test's xdist worker HARD-CRASHED ("worker 'gwN' crashed", no traceback) —
@@ -316,8 +321,8 @@ CI_GATE_ENV := RUN_RUM_CLICKHOUSE_INTEGRATION=1 RUN_HS_READERS_CLICKHOUSE_INTEGR
 	HIGH_SCALE_POSTGRES_TEST_DSN=$${METADATA_DSN:-postgresql://fla:fla_test_password@localhost:5432/fla_test} \
 	FLA_REQUIRE_GATES=RUN_RUM_CLICKHOUSE_INTEGRATION,RUN_HS_READERS_CLICKHOUSE_INTEGRATION,RUN_HS_CONSOLE_ACCESS_INTEGRATION,RUN_DISPOSABLE_POSTGRES_INTEGRATION,HIGH_SCALE_POSTGRES_TEST_DSN \
 	FLA_FAIL_ON_SKIP=1 ADMIN_MTLS_TEST_REQUIRED=1
-test-ci:
-	FALCO_REQUIRED=1 $(CI_GATE_ENV) nice -n 15 uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --cov=backend --cov-report=
+test-ci: test-e2e-security
+	FALCO_REQUIRED=1 $(CI_GATE_ENV) nice -n 15 uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --ignore=tests/e2e_security --cov=backend --cov-report=
 	FALCO_REQUIRED=1 TERRAFORM_VALIDATE=1 FLA_FAIL_ON_SKIP=1 uv run pytest -n 0 -m terraform_cli --cov=backend --cov-append --cov-report=term --cov-fail-under=85
 
 # Frontend tests AS CI RUNS THEM: vitest with all four coverage floors.
@@ -397,9 +402,8 @@ e2e-all:
 ci:
 	$(MAKE) gen-types
 	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard security-regression openapi-drift deploy-validate stray-file-gate
-	$(MAKE) test-ci
-	$(MAKE) test-frontend-ci
-	$(MAKE) cloud-ci
+	# One serial invocation runs the shared test-e2e-security prerequisite only once.
+	$(MAKE) -j1 test-ci test-frontend-ci cloud-ci
 	$(MAKE) perf-ci
 	$(MAKE) e2e
 

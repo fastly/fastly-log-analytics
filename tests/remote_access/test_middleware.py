@@ -685,6 +685,7 @@ def test_short_or_missing_configured_secret_cannot_authenticate(monkeypatch):
     assert is_request_remote(_request("127.0.0.1", {HEADER: SECRET}))
 
 
+@pytest.mark.no_postgres
 def test_gateway_config_and_loopback_behaviors(monkeypatch, gateway_client):
     monkeypatch.delenv("ADMIN_GATEWAY_REQUIRED", raising=False)
     monkeypatch.delenv("ADMIN_GATEWAY_SECRET", raising=False)
@@ -737,13 +738,45 @@ def test_duplicate_gateway_headers_are_rejected(gateway_client):
 
 
 @pytest.mark.security_regression
-@pytest.mark.parametrize("origin", ["https://attacker.example", "null", "https://testserver.attacker.example"])
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "method,headers,expected",
+    [
+        ("POST", {"Origin": "http://[::1]:8000", "Sec-Fetch-Site": "same-origin"}, 200),
+        ("POST", {}, 200),
+        ("GET", {"Sec-Fetch-Site": "cross-site"}, 200),
+        ("POST", {"Sec-Fetch-Site": "cross-site"}, 403),
+        ("POST", {"Sec-Fetch-Site": "same-site"}, 403),
+        ("PATCH", {"Sec-Fetch-Site": "SaMe-SiTe", "Origin": "http://[::1]:8000"}, 403),
+        ("POST", {"Origin": "https://evil.example"}, 403),
+        ("POST", {"Origin": "null"}, 403),
+        ("POST", {"Origin": "http://[::1]:8001"}, 403),
+        ("POST", {"Origin": "https://[::1]:8000", "X-Forwarded-Proto": "https"}, 403),
+    ],
+)
+def test_local_admin_browser_origin(monkeypatch, method, headers, expected):
+    monkeypatch.delenv("ADMIN_GATEWAY_REQUIRED", raising=False)
+    app = H.make_remote_access_app()
+    app.add_api_route("/api/admin/probe", lambda: {"ok": True}, methods=["GET", "POST", "PATCH"])
+    with TestClient(app, client=("::1", 50000), headers={"Host": "[::1]:8000"}) as client:
+        response = client.request(method, "/api/admin/probe", headers=headers)
+    assert response.status_code == expected, response.text
+    if expected == 403:
+        assert response.json()["error"] == "admin_origin_not_allowed"
+
+
+@pytest.mark.security_regression
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "origin", ["http://testserver", "https://attacker.example", "null", "https://testserver.attacker.example"]
+)
 def test_gateway_blocks_cross_origin_browser_mutations(gateway_client, origin):
     response = gateway_client.post("/api/admin/probe", headers={HEADER: SECRET, "Origin": origin})
     assert response.status_code == 403 and response.json()["error"] == "admin_origin_not_allowed"
 
 
 @pytest.mark.security_regression
+@pytest.mark.no_postgres
 def test_gateway_rejects_browser_cross_site_fetch_metadata(gateway_client):
     response = gateway_client.get("/api/admin/probe", headers={HEADER: SECRET, "Sec-Fetch-Site": "cross-site"})
     assert response.status_code == 403
@@ -891,8 +924,10 @@ def _rum_app(*, with_telemetry: bool = False) -> FastAPI:
 
 
 @pytest.fixture(autouse=True)
-def _reset_debug_visibility_settings():
+def _reset_debug_visibility_settings(request):
     yield
+    if request.node.get_closest_marker("no_postgres") is not None:
+        return
     share_db.set_setting("query_debug_visibility", "disabled")
     share_db.set_setting("api_call_debug_visibility", "disabled")
 
@@ -1507,6 +1542,19 @@ def test_unknown_invite_routes_return_404(share_routes_client, method, path, pay
     assert r.status_code == 404
 
 
+@pytest.mark.no_postgres
+@pytest.mark.security_regression
+def test_local_multipart_backup_checks_origin_before_validating_mode(share_routes_client):
+    path = "/api/admin/share/backup/import"
+    data = {"passphrase": "correct-horse-battery-staple", "mode": "merge-all-the-things"}
+    files = {"file": ("backup.enc", b"junk", "application/octet-stream")}
+    blocked = share_routes_client.post(path, data=data, files=files, headers={"Origin": "https://evil.example"})
+    assert blocked.status_code == 403 and blocked.json()["error"] == "admin_origin_not_allowed"
+
+    allowed = share_routes_client.post(path, data=data, files=files, headers={"Origin": "http://testserver"})
+    assert allowed.status_code == 400 and allowed.json()["detail"]["error"] == "invalid_mode"
+
+
 def test_backup_export_import_round_trip_and_errors(share_routes_client):
     r_weak = share_routes_client.post("/api/admin/share/backup/export", json={"passphrase": "short"})
     assert r_weak.status_code == 400 and r_weak.json()["detail"]["error"] == "weak_passphrase"
@@ -1515,13 +1563,6 @@ def test_backup_export_import_round_trip_and_errors(share_routes_client):
     r = share_routes_client.post("/api/admin/share/backup/export", json={"passphrase": "correct-horse-battery-staple"})
     assert r.status_code == 200 and len(r.content) > 100
     blob = r.content
-
-    r_bad_mode = share_routes_client.post(
-        "/api/admin/share/backup/import",
-        data={"passphrase": "correct-horse-battery-staple", "mode": "merge-all-the-things"},
-        files={"file": ("backup.enc", b"junk", "application/octet-stream")},
-    )
-    assert r_bad_mode.status_code == 400 and r_bad_mode.json()["detail"]["error"] == "invalid_mode"
 
     r_bad_pass = share_routes_client.post(
         "/api/admin/share/backup/import",

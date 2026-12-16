@@ -108,7 +108,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       clickhouse:
-        image: clickhouse/clickhouse-server:26.9.1
+        image: clickhouse/clickhouse-server:26.9.1-alpine
         env:
           CLICKHOUSE_DB: fla
           CLICKHOUSE_USER: fla
@@ -117,7 +117,7 @@ jobs:
         ports:
           - 8123:8123
         options: >-
-          --health-cmd "clickhouse-client --user fla --password fla_local_dev --query 'SELECT 1'"
+          --health-cmd "wget -qO- http://127.0.0.1:8123/ping | grep -q Ok"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10

@@ -380,12 +380,11 @@ test.describe('E2E Performance & Posture Harness', () => {
           // POSTURE CHECK: Analyst attempting to request Admin-only pages must be redirected or blocked
           const response = await page.goto(url)
 
-          // Confirms security blockade: either the HTTP request is blocked with 401/403 OR
-          // the app redirects the unauthorized user to the permitted /dashboard (standard client-side RBAC)
-          await expect.poll(() => {
-            const currentUrl = page.url()
-            return (response?.status() && response.status() >= 400) || currentUrl.includes('/dashboard') || currentUrl.includes('/share-login')
-          }, { timeout: 10_000 }).toBeTruthy()
+          const status = response?.status() ?? 0
+          if (![401, 403].includes(status)) {
+            expect(response?.ok(), `Unexpected navigation status ${status} for ${pageInfo.path}`).toBe(true)
+            await expect(page).toHaveURL(({ pathname }) => ['/dashboard', '/share-login'].includes(pathname))
+          }
 
           allResults.push({
             name: pageInfo.name,

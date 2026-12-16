@@ -836,6 +836,28 @@ def test_server_memory_ratio_has_headroom_over_real_usage() -> None:
     )
 
 
+def test_background_pool_does_not_violate_mergetree_sanity_check() -> None:
+    root = _root()
+    pool_text = root.findtext("background_pool_size")
+    if pool_text is None:
+        return
+    ratio_text = root.findtext("background_merges_mutations_concurrency_ratio")
+    slots = int(pool_text) * (int(ratio_text) if ratio_text is not None else 2)
+    mt = root.find("merge_tree")
+    defaults = {
+        "number_of_free_entries_in_pool_to_lower_max_size_of_merge": 8,
+        "number_of_free_entries_in_pool_to_execute_mutation": 20,
+        "number_of_free_entries_in_pool_to_execute_optimize_entire_partition": 25,
+    }
+    for name, default_val in defaults.items():
+        configured = mt.findtext(name) if mt is not None else None
+        effective = int(configured) if configured is not None else default_val
+        assert effective <= slots, (
+            f"ClickHouse 26.9+ MergeTree sanityCheck rejects {name}={effective} > "
+            f"background_pool_size*ratio ({slots}) with Code 36 BAD_ARGUMENTS"
+        )
+
+
 import pytest
 
 from backend.high_scale.archive import (

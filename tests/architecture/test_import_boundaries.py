@@ -133,10 +133,14 @@ def _nonterraform_marker(text: str) -> str:
 
 
 def test_backend_pytest_marker_parity() -> None:
-    make_markers = _marker_set(_nonterraform_marker(_makefile_recipe("test-ci")))
-    ci_markers = _marker_set(_nonterraform_marker(_ci_step_run("Tests (pytest with coverage)")))
+    make_run = _makefile_recipe("test-ci")
+    ci_run = _ci_step_run("Tests (pytest with coverage)")
+    make_markers = _marker_set(_nonterraform_marker(make_run))
+    ci_markers = _marker_set(_nonterraform_marker(ci_run))
     assert make_markers == ci_markers
     assert "flaky_quarantine" in make_markers and "terraform_cli" in make_markers
+    for run in (make_run, ci_run):
+        assert re.search(r"pytest -n auto .*--ignore=tests/e2e_security\b", run)
 
 
 def test_backend_coverage_floor_parity() -> None:
@@ -225,6 +229,21 @@ def test_guard_ignores_comments_and_tests(tmp_path: Path) -> None:
         "tests/test_x.py": "datetime.strptime(s, f)\n",
     }
     assert _run(_repo(tmp_path, files), DATEPARSE).returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("helper", "args"),
+    [("run_regex_ratchet", '"" "x" "x" "GUARD-OK"'), ("run_regex_ban", '"ERR" "x" "GUARD-OK"')],
+)
+@pytest.mark.parametrize(("pattern", "expected_rc"), [("(", 2), ("no_such_token_anywhere", 0)])
+def test_regex_guard_helpers_fail_closed_on_git_grep_error(
+    tmp_path: Path, helper: str, args: str, pattern: str, expected_rc: int
+) -> None:
+    root = _repo(tmp_path, {"backend/core/x.py": "x = 1\n"})
+    probe = f"set -euo pipefail\nsource scripts/lib/ratchet_common.sh\n{helper} '{pattern}' {args} 'backend/**/*.py'\n"
+    res = subprocess.run(["bash", "-c", probe], cwd=root, capture_output=True, text=True)
+    assert res.returncode == expected_rc, res.stderr
+    assert ("GUARD-OK" in res.stdout) is (expected_rc == 0)
 
 
 RETRY_LOOP = """

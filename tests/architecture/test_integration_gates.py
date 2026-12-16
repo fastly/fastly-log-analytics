@@ -144,7 +144,7 @@ def test_every_ci_pytest_step_fails_on_unexpected_skips() -> None:
         for match in re.finditer(r"^([a-z0-9-]+):[^\n]*\n((?:\t[^\n]*\n)+)", makefile, re.MULTILINE)
         if re.search(r"^\t[^#\n]*\bpytest\b", match.group(2), re.MULTILINE)
     }
-    assert {"vcl-test", "cloud-infra-test"} <= pytest_targets
+    assert {"vcl-test", "cloud-infra-test", "test-e2e-security"} <= pytest_targets
     runs_pytest = re.compile(
         r"\b(?:uv run|-m) pytest\b|\bmake (?:" + "|".join(sorted(map(re.escape, pytest_targets))) + r")\b"
     )
@@ -160,5 +160,6 @@ def test_every_ci_pytest_step_fails_on_unexpected_skips() -> None:
         paths = re.findall(r"(?<![\w/.=-])((?:compute|scripts|backend)/[\w/.-]+)", line)
         assert not paths or "-p tests.skip_gate" in line, f"pytest outside tests/ must load tests.skip_gate: {line}"
     test_ci = makefile[makefile.index("\ntest-ci:") :].split("\n\n", 1)[0]
+    assert test_ci.startswith("\ntest-ci: test-e2e-security\n")
     assert test_ci.count("uv run pytest") == 2 and "FLA_FAIL_ON_SKIP=1" in makefile.split("\ntest-ci:")[0][-800:]
     assert "FLA_FAIL_ON_SKIP=1 uv run pytest -n 0 -m terraform_cli" in test_ci

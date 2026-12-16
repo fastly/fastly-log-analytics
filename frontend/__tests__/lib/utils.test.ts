@@ -24,7 +24,7 @@ import { invalidInput } from '../helpers/page-smoke'
 import { buildZipBlob } from '@/lib/zip'
 import { handlers } from '@/__tests__/helpers/msw/handlers'
 import { proxy as middleware } from '../../proxy'
-import { proxyUpstreamRequest } from '@/lib/api'
+import { proxyUpstreamRequest } from '@/lib/apiSsrProxy'
 import { GET as apiGet, POST as apiPost } from '@/app/api/[...path]/route'
 import { GET as jsGet } from '@/app/js/[...path]/route'
 
@@ -606,7 +606,6 @@ async function withUpstreamServer(handler: (req: IncomingMessage, res: ServerRes
 describe('upstream API/JS proxy route handler (ECONNRESET resilience)', () => {
   afterEach(() => {
     delete process.env.API_PROXY_URL
-    delete process.env.NEXT_PUBLIC_API_PROXY_URL
   })
 
   it('middleware passes /api/* and /js/* to route handlers instead of NextResponse.rewrite', () => {

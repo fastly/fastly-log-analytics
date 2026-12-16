@@ -16,6 +16,7 @@ directions: valid defaults render a unified ClickHouse + stateless worker
 install, and every incoherent configuration is a `helm template` error.
 """
 
+import hashlib
 import re
 import subprocess
 
@@ -179,12 +180,14 @@ def test_valkey_backplane_with_a_dsn_but_no_broker_fails_at_template_time():
     assert "secrets.valkeyUrl" in stderr
 
 
-def test_rejects_a_non_postgres_metadata_dsn():
+@pytest.mark.no_postgres
+def test_rejects_a_non_postgres_metadata_dsn_without_echoing_it():
     stderr = _render_error(
-        "secrets.metadataDsn=sqlite:///app/data/metadata.db",
+        "secrets.metadataDsn=mysql://fla:sentinel-dsn-password-0001@db/fla",
     )
 
     assert "secrets.metadataDsn" in stderr
+    assert "sentinel-dsn-password-0001" not in stderr
 
 
 def test_valkey_backplane_without_a_broker_fails_at_template_time():
@@ -695,6 +698,23 @@ def test_gateways_preserve_static_cache_and_enable_compression():
     assert "not path_regexp sse_stream /(sse|[^/]*-?stream)$" in public_caddy
     assert "encode @compressible zstd gzip" in public_caddy
     assert "header_up -Accept-Encoding" in public_caddy
+
+
+@pytest.mark.no_postgres
+def test_public_gateway_rolls_when_its_caddyfile_changes():
+    docs = _render(
+        *STANDARD,
+        "adminGateway.enabled=true",
+        "adminGateway.existingSecret=operator-gateway",
+        "adminGateway.host=admin.example.com",
+        "adminGateway.image=registry.example.com/fla-admin-gateway:test",
+    )
+    caddyfile = next(
+        doc for doc in docs if doc["kind"] == "ConfigMap" and doc["metadata"]["name"].endswith("-public-gateway")
+    )["data"]["Caddyfile"]
+    annotations = _deployment(docs, "public-gateway")["spec"]["template"]["metadata"]["annotations"]
+
+    assert annotations["checksum/config"] == hashlib.sha256(caddyfile.encode()).hexdigest()
 
 
 def _empty_dirs(docs):
