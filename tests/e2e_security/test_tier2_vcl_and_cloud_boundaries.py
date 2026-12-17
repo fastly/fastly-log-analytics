@@ -500,10 +500,10 @@ sub vcl_pass {{
 // @scope: pass
 sub test_scorer_cookie_allowlist_strips_customer_session {
   set req.backend = F_session_scorer;
-  set req.http.Cookie = "session_id=SUPER_SECRET_USER_SESSION; X-Session-State=valid-scorer-state; other=val";
-  set bereq.http.Cookie = "session_id=SUPER_SECRET_USER_SESSION; X-Session-State=valid-scorer-state; other=val";
+  set req.http.Cookie = "session_id=SUPER_SECRET_USER_SESSION; X-Session-State-v3=valid-scorer-state; other=val";
+  set bereq.http.Cookie = "session_id=SUPER_SECRET_USER_SESSION; X-Session-State-v3=valid-scorer-state; other=val";
   testing.call_subroutine("vcl_pass");
-  assert.contains(bereq.http.Cookie, "X-Session-State=valid-scorer-state");
+  assert.contains(bereq.http.Cookie, "X-Session-State-v3=valid-scorer-state");
   assert.not_contains(bereq.http.Cookie, "SUPER_SECRET_USER_SESSION");
   assert.not_contains(bereq.http.Cookie, "session_id=");
   assert.not_contains(bereq.http.Cookie, "other=");

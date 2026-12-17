@@ -679,19 +679,23 @@ fn commit_then_crash_before_gc_does_not_duplicate_rows() {
 }
 
 #[test]
-fn legacy_per_request_outbox_keys_are_archived_and_removed() {
+fn flush_archives_only_current_service_batches() {
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 4);
     let row = |id: &str| json!({"ndjson": json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":id,"service_id":SID,"severity":"info","cron_kind":"request_ingest"}).to_string()});
     let legacy = format!("logq:{SID}:{:013}-old", (NOW_S - 86_400) * 1000);
+    let batch = outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 2, None);
+    rt.put_kv(&batch, row("batch"));
     let other = outbox_key("othersvc", NOW_S / OUTBOX_BUCKET_S - 2, None);
     rt.put_kv(&legacy, row("legacy"));
     rt.put_kv(&other, row("other"));
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
     let runs = string_rows(&rt, "cron_runs");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["event_id"], "legacy");
-    assert_eq!(rt.get_kv(&legacy), None);
+    assert_eq!(runs[0]["event_id"], "batch");
+    assert_eq!(rt.get_kv(&batch), None);
+    assert!(rt.get_kv(&legacy).is_some());
+    assert_eq!(outbox_bucket(&legacy, SID), None);
     assert!(
         rt.get_kv(&other).is_some(),
         "another service's outbox is left alone"
@@ -1375,13 +1379,8 @@ fn a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources() {
     );
 }
 
-/// Live g2 (56b6d24): about 200 per-request `logq:` keys left from before batching, each one
-/// cron_runs row, drained two or three per commit while the clock and the flush's own overflow
-/// row added two batch keys per 2-minute `/_flush` probe, so the depth never fell. The commit
-/// now leaves room for four keys, and the flush row joins the bucket key, so one key arrives
-/// per probe.
 #[test]
-fn a_legacy_outbox_backlog_drains_while_new_batches_keep_arriving() {
+fn an_overflow_backlog_drains_while_new_batches_keep_arriving() {
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 2);
     let line = |id: &str, ts_s: u64| {
@@ -1394,8 +1393,8 @@ fn a_legacy_outbox_backlog_drains_while_new_batches_keep_arriving() {
     for i in 0..200u64 {
         let at = start + i * 72;
         rt.put_kv(
-            &format!("logq:{SID}:{:013}-{i:032x}", at * 1000),
-            line(&format!("legacy{i}"), at),
+            &outbox_key(SID, at / OUTBOX_BUCKET_S, Some(&format!("x{i:032x}"))),
+            line(&format!("overflow{i}"), at),
         );
         expected += 1;
     }
@@ -4114,7 +4113,7 @@ fn floor_gate_skips_scan_outbox_list_and_cas_when_caught_up() {
     assert_eq!(report.lookups, 0);
     assert_eq!(rt.cache_ops.get(), 0);
     assert_eq!(report.next_due_at, Some(NOW_S + 180));
-    // Only the 2 initial reads (`cursor`, `manifest`), no `list_keys(OUTBOX_LIST_PREFIX)`, no lease, no CAS.
+    // Only the 2 initial reads (`cursor`, `manifest`), no outbox listing, no lease, no CAS.
     assert_eq!(rt.calls.get() - before_calls, 2);
 }
 

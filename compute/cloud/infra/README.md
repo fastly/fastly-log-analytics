@@ -76,6 +76,11 @@ it never resets users, sessions or other secrets.
 
 ## Disaster recovery
 
+Deploy and relink use the resource names created by bootstrap. They don't rename
+resources or migrate old Config Store keys. If the front service survives,
+relink checks for `fla_front_auth`, `fla_fos_buckets` and `fla_fos_credentials`
+before making any changes.
+
 See [`docs/disaster-recovery.md`](../../../docs/disaster-recovery.md) for the full runbook covering both recovery modes:
 
 - **Mode A (services deleted, stores survive)**: `uv run compute/cloud/infra/provision.py recover --mode relink --name <install> --inventory <path> --apply`, followed by `make cloud-deploy NAME=<install>`. Relink writes new standalone `front_key` and `cdn_key` secrets; the app reads them ahead of its secret bundle, folds them in on its next admin pass and then removes the standalone entries.

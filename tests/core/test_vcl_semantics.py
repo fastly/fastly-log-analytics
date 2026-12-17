@@ -1484,7 +1484,7 @@ def test_scorer_pass_snippet_strips_customer_cookies_and_preserves_allowlist() -
 
     snip = pass_snippet("svc_scorer_1", "scorer-sec-1")
     assert "unset bereq.http.Cookie;" in snip
-    assert 'subfield(req.http.Cookie, "X-Session-State", ";")' in snip
+    assert 'subfield(req.http.Cookie, "X-Session-State-v3", ";")' in snip
     assert 'subfield(req.http.Cookie, "_ess", ";")' in snip
 
     main_vcl = f"""
@@ -1499,19 +1499,19 @@ sub vcl_pass {{
 // @scope: pass
 sub test_strips_customer_cookies_and_keeps_x_session_state {{
   set req.backend = {SCORING_BACKEND_VCL_NAME};
-  set req.http.Cookie = "session_id=secret123; X-Session-State=tok_abc; csrftoken=xyz";
+  set req.http.Cookie = "session_id=secret123; X-Session-State-v3=tok_abc; csrftoken=xyz";
   set bereq.http.Cookie = req.http.Cookie;
   testing.call_subroutine("vcl_pass");
-  assert.equal(bereq.http.Cookie, "X-Session-State=tok_abc");
+  assert.equal(bereq.http.Cookie, "X-Session-State-v3=tok_abc");
 }}
 
 // @scope: pass
 sub test_strips_customer_cookies_and_keeps_both_scorer_cookies {{
   set req.backend = {SCORING_BACKEND_VCL_NAME};
-  set req.http.Cookie = "session_id=secret123; _ess=ess_999; X-Session-State=tok_abc";
+  set req.http.Cookie = "session_id=secret123; _ess=ess_999; X-Session-State-v3=tok_abc";
   set bereq.http.Cookie = req.http.Cookie;
   testing.call_subroutine("vcl_pass");
-  assert.equal(bereq.http.Cookie, "X-Session-State=tok_abc; _ess=ess_999");
+  assert.equal(bereq.http.Cookie, "X-Session-State-v3=tok_abc; _ess=ess_999");
 }}
 
 // @scope: pass
@@ -1691,7 +1691,7 @@ sub test_spoofed_scoring_pass_scrubbed_and_routed_to_scorer_when_logging_disable
   set req.http.X-Edge-Score-Reason = "clean";
   set req.http.X-Edge-Score-Enforce = "allow";
   set req.http.X-Edge-Sid = "forged-sid";
-  set req.http.X-Edge-Score-Set-Cookie = "X-Session-State=forged";
+  set req.http.X-Edge-Score-Set-Cookie = "X-Session-State-v3=forged";
   set req.http.X-Edge-Prev-Anchor = "/home";
   set req.http.x-sigsci-skip-inspection-once = "1";
   testing.call_subroutine("vcl_recv");
@@ -1770,7 +1770,7 @@ sub test_rum_cid_preserves_origin_and_scorer_set_cookie_across_restart {
   set req.http.X-Edge-Scoring-Pass = "1";
   set resp.status = 200;
   set resp.http.x-edge-sid = "cid_abc_123";
-  set resp.http.Set-Cookie = "X-Session-State=rot_tok; Path=/; Secure; HttpOnly";
+  set resp.http.Set-Cookie = "X-Session-State-v3=rot_tok; Path=/; Secure; HttpOnly";
   testing.call_subroutine("vcl_deliver");
   assert.state(restart);
 
@@ -1779,7 +1779,7 @@ sub test_rum_cid_preserves_origin_and_scorer_set_cookie_across_restart {
   set resp.http.Set-Cookie = "session_id=cust_999; Path=/; Secure; HttpOnly";
   testing.call_subroutine("vcl_deliver");
   assert.equal(setcookie.get_value_by_name(resp, "session_id"), "cust_999");
-  assert.equal(setcookie.get_value_by_name(resp, "X-Session-State"), "rot_tok");
+  assert.equal(setcookie.get_value_by_name(resp, "X-Session-State-v3"), "rot_tok");
   assert.equal(setcookie.get_value_by_name(resp, "rum_cid"), "cid_abc_123");
 }
 """

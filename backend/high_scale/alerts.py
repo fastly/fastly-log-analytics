@@ -12,49 +12,6 @@ from backend.utils.date_utils import ensure_utc, parse_iso_utc
 logger = logging.getLogger(__name__)
 
 
-def _extract_metrics_row(row: Any) -> tuple[int, float, int, float, int, float, int, float] | None:
-    if isinstance(row, dict):
-        return (
-            int(row.get("req_5m") or 0),
-            float(row.get("err_rate_5m") or 0.0),
-            int(row.get("req_30m") or 0),
-            float(row.get("err_rate_30m") or 0.0),
-            int(row.get("req_1h") or 0),
-            float(row.get("err_rate_1h") or 0.0),
-            int(row.get("req_6h") or 0),
-            float(row.get("err_rate_6h") or 0.0),
-        )
-    if isinstance(row, (list, tuple)):
-        if len(row) == 8:
-            return (
-                int(row[0] or 0),
-                float(row[1] or 0.0),
-                int(row[2] or 0),
-                float(row[3] or 0.0),
-                int(row[4] or 0),
-                float(row[5] or 0.0),
-                int(row[6] or 0),
-                float(row[7] or 0.0),
-            )
-        if len(row) >= 6:
-            # Backwards-compatible tuple shape `(err_5m, err_30m, err_1h, err_6h, fast, slow)`
-            err_5m, err_30m, err_1h, err_6h, is_fast, is_slow = row[:6]
-            if not (is_fast or is_slow):
-                return None
-            min_ok = 10**9
-            return (
-                min_ok,
-                float(err_5m or 0.0),
-                min_ok,
-                float(err_30m or 0.0),
-                min_ok,
-                float(err_1h or 0.0),
-                min_ok,
-                float(err_6h or 0.0),
-            )
-    return None
-
-
 def evaluate_slo_burn_alert(
     service_id: str,
     alert: dict[str, Any] | Any,
@@ -115,48 +72,48 @@ def evaluate_slo_burn_alert(
         return False, None, None, None
 
     first = rows_5m[0]
-    if isinstance(first, (list, tuple)) and len(first) == 6:
-        extracted = _extract_metrics_row(first)
-        if extracted is None:
-            return False, None, None, None
-        req_5m, err_5m, req_30m, err_30m, req_1h, err_1h, req_6h, err_6h = extracted
-    else:
-        try:
-            rows_hourly = ch_client.execute(query_hourly, params)
-        except Exception as exc:
-            logger.error("Error querying slo_burn_hourly for %s: %s", service_id, exc)
-            return False, None, None, None
-        if not rows_hourly:
-            return False, None, None, None
-        r5 = (
-            first
-            if isinstance(first, dict)
-            else {
-                "req_5m": first[0],
-                "err_rate_5m": first[1],
-                "req_30m": first[2],
-                "err_rate_30m": first[3],
-            }
-        )
-        rh_raw = rows_hourly[0]
-        rh = (
-            rh_raw
-            if isinstance(rh_raw, dict)
-            else {
-                "req_1h": rh_raw[0],
-                "err_rate_1h": rh_raw[1],
-                "req_6h": rh_raw[2],
-                "err_rate_6h": rh_raw[3],
-            }
-        )
-        req_5m = int(r5.get("req_5m") or 0)
-        err_5m = float(r5.get("err_rate_5m") or 0.0)
-        req_30m = int(r5.get("req_30m") or 0)
-        err_30m = float(r5.get("err_rate_30m") or 0.0)
-        req_1h = int(rh.get("req_1h") or 0)
-        err_1h = float(rh.get("err_rate_1h") or 0.0)
-        req_6h = int(rh.get("req_6h") or 0)
-        err_6h = float(rh.get("err_rate_6h") or 0.0)
+    if not isinstance(first, dict) and len(first) != 4:
+        logger.error("Unexpected slo_burn_5m row shape for %s", service_id)
+        return False, None, None, None
+    try:
+        rows_hourly = ch_client.execute(query_hourly, params)
+    except Exception as exc:
+        logger.error("Error querying slo_burn_hourly for %s: %s", service_id, exc)
+        return False, None, None, None
+    if not rows_hourly:
+        return False, None, None, None
+    r5 = (
+        first
+        if isinstance(first, dict)
+        else {
+            "req_5m": first[0],
+            "err_rate_5m": first[1],
+            "req_30m": first[2],
+            "err_rate_30m": first[3],
+        }
+    )
+    rh_raw = rows_hourly[0]
+    if not isinstance(rh_raw, dict) and len(rh_raw) != 4:
+        logger.error("Unexpected slo_burn_hourly row shape for %s", service_id)
+        return False, None, None, None
+    rh = (
+        rh_raw
+        if isinstance(rh_raw, dict)
+        else {
+            "req_1h": rh_raw[0],
+            "err_rate_1h": rh_raw[1],
+            "req_6h": rh_raw[2],
+            "err_rate_6h": rh_raw[3],
+        }
+    )
+    req_5m = int(r5.get("req_5m") or 0)
+    err_5m = float(r5.get("err_rate_5m") or 0.0)
+    req_30m = int(r5.get("req_30m") or 0)
+    err_30m = float(r5.get("err_rate_30m") or 0.0)
+    req_1h = int(rh.get("req_1h") or 0)
+    err_1h = float(rh.get("err_rate_1h") or 0.0)
+    req_6h = int(rh.get("req_6h") or 0)
+    err_6h = float(rh.get("err_rate_6h") or 0.0)
 
     is_fast_burn = (
         req_5m >= min_requests

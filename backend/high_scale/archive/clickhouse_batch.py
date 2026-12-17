@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property
@@ -865,18 +865,6 @@ class ClickHousePublication:
             )
             self._manifests.put(manifest)
         else:
-            if (
-                batch.domain in {"origin_summary", "origin_dimensions"}
-                and manifest.digest != batch.digest
-                and all("capture_v1" in row for row in batch.rows)
-            ):
-                # A pre-upgrade manifest pins the old payload, including the omission of empty minutes.
-                legacy_rows = tuple(
-                    {key: value for key, value in row.items() if key != "capture_v1"}
-                    for row in batch.rows
-                    if row.get("dimension") != "_capture" and row["requests"]
-                )
-                batch = replace(batch, rows=legacy_rows)
             self._validate_existing(manifest, batch)
             if manifest.status in (PublicationStatus.SUPERSEDED, PublicationStatus.ABANDONED):
                 raise SupersededPublication(batch.batch_id)

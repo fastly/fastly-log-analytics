@@ -290,35 +290,17 @@ describe("Cloud endpoint bridges", () => {
     expect(isNativeCloudRoute("POST", "/api/admin/services/fixture/unknown")).toBe(false);
   });
 
-  it("passes saved views to the Compute origin after moving this browser's legacy local views there once", async () => {
+  it("passes saved views through without importing or deleting browser data", async () => {
     localStorage.setItem("flp-saved-views-v2:fixture-a", JSON.stringify([
       { id: "v1", service_id: "fixture-a", name: "Errors", filters_json: '{"status":["500"]}', page: "/dashboard" },
-      { id: "other", service_id: "fixture-b", name: "Not mine", filters_json: "{}" },
-      { id: "broken", service_id: "fixture-a", name: 42, filters_json: "{}" },
     ]));
-    const fetcher = vi.fn(async () => Response.json({ id: "v1", status: "success" }, { status: 201 }));
+    const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
     expect(await handleCloudAnalyticalRequest(request("/api/views/fixture-a"))).toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    const [url, init] = fetcher.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("/api/views/");
-    expect(init.method).toBe("POST");
-    expect(JSON.parse(String(init.body))).toMatchObject({ id: "v1", service_id: "fixture-a", name: "Errors", page: "/dashboard" });
-    expect(localStorage.getItem("flp-saved-views-v2:fixture-a")).toBeNull();
-    expect(await handleCloudAnalyticalRequest(request("/api/views/fixture-a"))).toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(1);
     for (const [path, method] of [["/api/views/", "POST"], ["/api/views/v1", "DELETE"]] as const) {
       expect(await handleCloudAnalyticalRequest(request(path, method, method === "POST" ? { name: "x" } : undefined))).toBeNull();
     }
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps legacy local views when the origin refuses them for a reason other than validation", async () => {
-    localStorage.setItem("flp-saved-views-v2:fixture-a", JSON.stringify([
-      { id: "v1", service_id: "fixture-a", name: "Errors", filters_json: "{}" },
-    ]));
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ detail: "down" }, { status: 503 })));
-    expect(await handleCloudAnalyticalRequest(request("/api/views/fixture-a"))).toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
     expect(localStorage.getItem("flp-saved-views-v2:fixture-a")).not.toBeNull();
   });
 

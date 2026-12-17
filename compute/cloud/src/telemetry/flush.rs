@@ -6,8 +6,8 @@
 //! cursor generation recorded in the manifest can commit.
 
 use super::{
-    audit_event_id, auth_audit_row, bucket_key, outbox_bucket, schema, svc_audit_row, LogKind,
-    OperationalLogSettings, LOG_SHARDS, MAX_SCAN_MIN, OUTBOX_BUCKET_S, OUTBOX_LIST_PREFIX,
+    audit_event_id, auth_audit_row, bucket_key, outbox_bucket, outbox_stem, schema, svc_audit_row,
+    LogKind, OperationalLogSettings, LOG_SHARDS, MAX_SCAN_MIN, OUTBOX_BUCKET_S,
 };
 use crate::{
     admin::{FosRequest, Record},
@@ -1178,7 +1178,7 @@ fn collect(
     buckets.sort_by(|a, b| (a.1, &a.0, a.2).cmp(&(b.1, &b.0, b.2)));
     let (outbox, truncated) = match listed {
         Some(keys) => (keys, false),
-        None => list_keys(runtime, OUTBOX_LIST_PREFIX, 11)?,
+        None => list_keys(runtime, &outbox_stem(sid), 11)?,
     };
     let outbox = closed_outbox(outbox, sid, now, skip);
     let outbox_depth = outbox.len() as u64 + u64::from(truncated);
@@ -2247,7 +2247,7 @@ pub fn log_flush_reserving(
     );
     report.lookups = scanned.lookups;
     report.scanned_minutes = scanned.minutes;
-    let (listed, more) = list_keys(runtime, OUTBOX_LIST_PREFIX, 1)?;
+    let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
     let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
     // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
     let listed = (!more).then_some(listed);

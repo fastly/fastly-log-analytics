@@ -695,7 +695,7 @@ fn scoring_validators_backend_tls_and_cookie_scrub_parity() {
         "pass_snippet must scrub customer cookies: {pass_vcl}"
     );
     assert!(
-        pass_vcl.contains("subfield(req.http.Cookie, \"X-Session-State\", \";\")")
+        pass_vcl.contains("subfield(req.http.Cookie, \"X-Session-State-v3\", \";\")")
             && pass_vcl.contains("subfield(req.http.Cookie, \"_ess\", \";\")"),
         "pass_snippet must preserve allowlisted scorer cookies: {pass_vcl}"
     );

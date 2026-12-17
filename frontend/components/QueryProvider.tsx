@@ -16,7 +16,6 @@ import { useTimezoneStore } from '@/stores/filterStore'
 import { useDebugStore } from '@/stores/filterStore'
 import { setActiveServiceCookie } from '@/lib/utils'
 import { publishCloudService } from '@/lib/cloud-engine/readiness'
-import { clearLegacyBrowserStorage } from '@/lib/cloud-engine/legacy-storage'
 
 // ADR-023: SSR-safe useSyncExternalStore reload-loop breaker halts deployment-skew reload storms by unmounting the app subtree.
 
@@ -186,7 +185,6 @@ export function StoreHydrator() {
       } catch {
       }
     }
-    clearLegacyBrowserStorage().catch((error) => console.warn('Legacy flp browser storage cleanup failed', error))
     return unsubscribeService
   }, [])
 

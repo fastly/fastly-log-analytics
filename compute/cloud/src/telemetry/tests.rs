@@ -444,16 +444,23 @@ fn off_shield_drops_best_effort_but_keeps_durable() {
 }
 
 #[test]
-fn read_live_shows_legacy_per_request_outbox_keys() {
+fn read_live_lists_only_the_services_batches() {
     let rt = Rt::on_shield();
-    let row = json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":"legacy","service_id":"global","severity":"info"});
+    for n in 0..1001 {
+        rt.put_kv(&outbox_key("another", n, None), json!({}));
+    }
+    let row = json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":"batch","service_id":"global","severity":"info"});
     rt.put_kv(
-        "logq:global:1700000000000-legacy",
+        &outbox_key("global", 1, None),
         json!({"ndjson": row.to_string()}),
     );
-    let page = read_live(&rt, "global", LogKind::CronRuns, None, None, None).unwrap();
-    assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.rows[0]["event_id"], "legacy");
+    for cursor in [None, Some("source-v1")] {
+        rt.gets.set(0);
+        let page = read_live(&rt, "global", LogKind::CronRuns, None, None, cursor).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["event_id"], "batch");
+        assert_eq!(rt.gets.get(), 2);
+    }
 }
 
 #[test]
@@ -468,7 +475,7 @@ fn read_live_takes_since_in_seconds_as_well_as_milliseconds() {
             )
         })
         .collect();
-    rt.put_kv("logq:global:1700000000000-mixed", json!({"ndjson": rows}));
+    rt.put_kv(&outbox_key("global", 1, None), json!({"ndjson": rows}));
     for since in [1_700_000_600i64, 1_700_000_600_000] {
         let page = read_live(&rt, "global", LogKind::CronRuns, Some(since), None, None).unwrap();
         let ids = page
@@ -481,14 +488,14 @@ fn read_live_takes_since_in_seconds_as_well_as_milliseconds() {
 }
 
 #[test]
-fn read_live_source_pages_cover_old_and_legacy_sources_without_timestamp_pruning() {
+fn read_live_source_pages_cover_old_batches_without_timestamp_pruning() {
     let rt = Rt::on_shield();
     let since = (NOW_S * 1000) as i64;
     for n in 0..75 {
         let key = match n % 3 {
-            0 => format!("logq:global:{n:013}-legacy"),
+            0 => format!("logq_global_{n:010}"),
             1 => format!("logq_global_{n:010}_1"),
-            _ => format!("logq_global_{n:010}_overflow"),
+            _ => format!("logq_global_{n:010}_x{n:032x}"),
         };
         let rows: String = [since + 100 - n, since - 1, since + n]
             .into_iter()
@@ -789,11 +796,11 @@ fn read_live_outbox_does_not_depend_on_the_flush_cursor() {
     let rt = Rt::on_shield();
     rt.fail_cursor_read.set(true);
     rt.put_kv(
-        "logq:global:1700000000000-legacy",
-        json!({"ndjson": json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":"legacy"}).to_string()}),
+        &outbox_key("global", 1, None),
+        json!({"ndjson": json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":"batch"}).to_string()}),
     );
     let page = read_live(&rt, "global", LogKind::CronRuns, None, None, None).unwrap();
-    assert_eq!(page.rows[0]["event_id"], "legacy");
+    assert_eq!(page.rows[0]["event_id"], "batch");
     assert_eq!(rt.gets.get(), 2);
     assert_eq!(rt.cursor_reads.get(), 0);
     for kind in [LogKind::ApiTelemetry, LogKind::AdminAudit] {

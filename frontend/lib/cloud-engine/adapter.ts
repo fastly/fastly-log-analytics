@@ -119,7 +119,6 @@ import { extractFilterFieldNames, serviceScopeSql } from "./query-params";
 import { parquetColumns, sampleStats } from "./schema";
 import { isNativeCloudRoute } from "./native-routes";
 import { valueStatsDecorator } from "./value-stats";
-import { migrateLegacySavedViews } from "./saved-views";
 import { cloudServiceStatus } from "./service-bridges";
 import {
   cloudControlRoomCorrelate,
@@ -3278,11 +3277,6 @@ async function handleCloudRequestInner(
   }
   if (/^\/api\/admin\/(?:health-snapshot|system-jobs|pop-locations)$/.test(path) && !isNativeCloudRoute(request.method, path)) {
     return unsupportedCloudEndpoint(request);
-  }
-  const listedViews = request.method === "GET" && path.match(/^\/api\/views\/([^/]+)\/?$/);
-  if (listedViews) {
-    await migrateLegacySavedViews(decodeUriStrict(listedViews[1]));
-    return null;
   }
   if (request.method === "GET" && ["/api/log-fields/catalog", "/api/schema"].includes(path)) {
     const catalog = await withLoading("listing", () => loadCloudCatalog(request, entryMetaEpoch));

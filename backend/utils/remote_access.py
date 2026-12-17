@@ -225,7 +225,7 @@ _LOCAL_HOST_ALLOWLIST = {
     "caddy",
     "web",
 }
-_env_hosts = os.getenv("LOCAL_HOSTS") or os.getenv("LOCAL_HOST_ALLOWLIST") or os.getenv("ALLOWED_HOSTS")
+_env_hosts = os.getenv("LOCAL_HOSTS")
 if _env_hosts:
     for _h in _env_hosts.split(","):
         _clean_h = _h.strip().lower()

@@ -28,6 +28,13 @@ def test_slo_burn_mv_sql_schema_conventions():
     assert "slo_burn_hourly" in sql
 
 
+def test_slo_burn_rejects_rows_without_request_counts():
+    client = MagicMock()
+    client.execute.side_effect = [[(0.1, 0.1, 0.1, 0.1, True, True)], [(0, 0, 0, 0)]]
+    alert = {"name": "SLO", "config": {"slo_objective": 0.999, "min_requests": 100}}
+    assert not evaluate_slo_burn_alert("svc", alert, client, "Test Service")[0]
+
+
 def test_slo_burn_alert_eval_dict_rows_and_thresholds():
     mock_client = MagicMock()
     mock_client.execute.side_effect = [

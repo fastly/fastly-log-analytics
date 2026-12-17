@@ -535,22 +535,9 @@ pub fn outbox_key(sid: &str, bucket: u64, suffix: Option<&str>) -> String {
     }
 }
 
-/// List prefix covering every sid's batch keys and the per-request `logq:{sid}:{ms}-{id}` keys
-/// written before batching, which still hold unflushed rows. `:` cannot appear in a KV list
-/// prefix, so the sid is filtered by [`outbox_bucket`].
-pub const OUTBOX_LIST_PREFIX: &str = "logq";
-
-/// The 2-minute bucket an outbox key of `sid` belongs to, for batch and legacy keys alike.
+/// The 2-minute bucket of a batch, rollover or overflow key belonging to `sid`.
 pub fn outbox_bucket(key: &str, sid: &str) -> Option<u64> {
-    if let Some(rest) = key.strip_prefix(&outbox_stem(sid)) {
-        return rest.get(..10)?.parse().ok();
-    }
-    let ms: u64 = key
-        .strip_prefix(&format!("logq:{sid}:"))?
-        .get(..13)?
-        .parse()
-        .ok()?;
-    Some(ms / 1000 / OUTBOX_BUCKET_S)
+    key.strip_prefix(&outbox_stem(sid))?.get(..10)?.parse().ok()
 }
 
 /// Appends NDJSON rows to the current bucket's outbox key with a generation CAS. A lost CAS
@@ -919,8 +906,7 @@ fn read_live_sources(
         }
         if state.key.is_none() {
             // Keep the backend's opaque cursor, not an assumed lexical start-after key.
-            let page =
-                runtime.kv_list(OUTBOX_LIST_PREFIX, state.list.as_deref(), LIVE_LIST_PAGE)?;
+            let page = runtime.kv_list(&outbox_stem(sid), state.list.as_deref(), LIVE_LIST_PAGE)?;
             calls += 1;
             if page.keys.len() > LIVE_LIST_PAGE as usize
                 || (page.next_cursor.is_some() && page.next_cursor == state.list)
@@ -1187,7 +1173,7 @@ pub fn read_live(
             }
         }
         Tier::Outbox => {
-            let mut keys = match list_all(runtime, OUTBOX_LIST_PREFIX) {
+            let mut keys = match list_all(runtime, &outbox_stem(sid)) {
                 Ok(keys) => keys
                     .into_iter()
                     .filter(|key| outbox_bucket(key, sid).is_some())

@@ -2,7 +2,7 @@
 //!
 //! Wire-up:
 //!   1. Authenticate `X-Edge-Scorer-Auth` and load AES-GCM key(s) from the `scoring_keys` ConfigStore.
-//!   2. Read and AEAD-verify the `X-Session-State` cookie (plus sustained-replay check).
+//!   2. Read and AEAD-verify the `X-Session-State-v3` cookie (plus sustained-replay check).
 //!   3. Read `prev_route` exclusively from the verified cookie state (never from request headers).
 //!   4. Normalize the current request URL -> `Route`.
 //!   5. Score L1 + L2 + combined against the `FSM1` matrix in the `scoring_matrix` KV Store.
@@ -54,7 +54,7 @@ const SERVICE_ID_HEADER: &str = "X-Edge-Service-Id";
 const PREV_ROUTE_HEADER: &str = "X-Edge-Prev-Route";
 const PREV_ANCHOR_HEADER: &str = "X-Edge-Prev-Anchor";
 const SCORER_AUTH_HEADER: &str = "X-Edge-Scorer-Auth";
-const COOKIE_NAME: &str = "X-Session-State";
+const COOKIE_NAME: &str = "X-Session-State-v3";
 const KEYS_STORE: &str = "scoring_keys";
 const REQUEST_SECRET_KEY: &str = "request_secret";
 // Separate config store from the keys so the dev/debug toggle can be flipped
@@ -578,13 +578,8 @@ fn random_nonce<R: ScorerRuntime>(runtime: &R) -> Result<[u8; cookie::NONCE_BYTE
     cookie_nonce(runtime)
 }
 
-/// Classify an inbound `X-Session-State` cookie into its verified state and
+/// Classify an inbound `X-Session-State-v3` cookie into its verified state and
 /// compliance label.
-///
-/// Authentic legacy v2 cookies return `BadSchemaVersion(2)` from
-/// `cookie::decode` so upgrading browsers rotate onto schema v3 at the normal
-/// `"missing"` baseline rather than triggering `"tampered"` (`score = 100`),
-/// while still applying sustained-replay detection to the raw cookie token.
 fn classify_inbound_cookie(
     inbound_cookie: Option<&str>,
     key: &[u8],
@@ -609,14 +604,6 @@ fn classify_inbound_cookie(
                         (None, "replayed")
                     } else {
                         (Some(s), "ok")
-                    }
-                }
-                Err(cookie::CookieError::BadSchemaVersion(cookie::LEGACY_V2_SCHEMA_VERSION)) => {
-                    if is_sustained_replay(value, now_secs) {
-                        REPLAY_FLAGGED_COUNT.fetch_add(1, Ordering::Relaxed);
-                        (None, "replayed")
-                    } else {
-                        (None, "missing")
                     }
                 }
                 Err(_) => {
@@ -732,8 +719,8 @@ mod tests {
 
     #[test]
     fn extract_cookie_value_basic() {
-        let h = "X-Session-State=ABC; other=foo";
-        assert_eq!(extract_cookie_value(h, "X-Session-State"), Some("ABC"));
+        let h = "X-Session-State-v3=ABC; other=foo";
+        assert_eq!(extract_cookie_value(h, "X-Session-State-v3"), Some("ABC"));
         assert_eq!(extract_cookie_value(h, "other"), Some("foo"));
         assert_eq!(extract_cookie_value(h, "missing"), None);
     }
@@ -743,8 +730,8 @@ mod tests {
         // Each `;`-delimited segment is .trim()'d, so leading/trailing
         // whitespace around the segment is dropped. Real cookies are
         // base64url so this is mostly cosmetic, but verify the trim works.
-        let h = " a=1 ; X-Session-State=XYZ ; b=2";
-        assert_eq!(extract_cookie_value(h, "X-Session-State"), Some("XYZ"));
+        let h = " a=1 ; X-Session-State-v3=XYZ ; b=2";
+        assert_eq!(extract_cookie_value(h, "X-Session-State-v3"), Some("XYZ"));
     }
 
     #[test]
@@ -1032,72 +1019,12 @@ mod tests {
     }
 
     #[test]
-    fn classify_inbound_cookie_rotates_legacy_v2_without_tamper_penalty() {
-        use aes_gcm::{
-            aead::{Aead, KeyInit, Payload},
-            Aes256Gcm, Key, Nonce,
-        };
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-
-        let key = [0x22u8; cookie::KEY_BYTES];
-        let nonce = [0x33u8; cookie::NONCE_BYTES];
-        let svc = "LegacyV2TestSvc";
-
-        // Build an authentic legacy v2 cookie under the deployment's key.
-        let mut plaintext = Vec::with_capacity(31 + 5);
-        plaintext.push(cookie::LEGACY_V2_SCHEMA_VERSION);
-        plaintext.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
-        plaintext.extend_from_slice(&5u16.to_le_bytes());
-        plaintext.extend_from_slice(&12u32.to_le_bytes());
-        plaintext.extend_from_slice(&40u64.to_le_bytes());
-        plaintext.extend_from_slice(&10_000u32.to_le_bytes());
-        plaintext.push(15);
-        plaintext.extend_from_slice(&9_900u32.to_le_bytes());
-        plaintext.push(5);
-        plaintext.extend_from_slice(b"/home");
-
-        let aad_bytes = format!("{svc}|v{}", cookie::LEGACY_V2_SCHEMA_VERSION).into_bytes();
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &plaintext,
-                    aad: &aad_bytes,
-                },
-            )
-            .unwrap();
-        let mut env = Vec::from(nonce);
-        env.extend_from_slice(&ciphertext);
-        let v2_cookie = URL_SAFE_NO_PAD.encode(env);
-
-        let tamper_before = TAMPERED_COOKIE_COUNT.load(Ordering::Relaxed);
-        let (st, compliance) = classify_inbound_cookie(Some(&v2_cookie), &key, None, svc, 10_005);
-        assert!(st.is_none());
-        assert_eq!(compliance, "missing");
-        assert_eq!(TAMPERED_COOKIE_COUNT.load(Ordering::Relaxed), tamper_before);
-
-        // Sustained replay of the same legacy v2 token still trips replay detection.
-        let (st_replay, compliance_replay) = classify_inbound_cookie(
-            Some(&v2_cookie),
-            &key,
-            None,
-            svc,
-            10_005 + REPLAY_WINDOW_S + 1,
-        );
-        assert!(st_replay.is_none());
-        assert_eq!(compliance_replay, "replayed");
-        assert_eq!(TAMPERED_COOKIE_COUNT.load(Ordering::Relaxed), tamper_before);
-
-        // Tampered v2 ciphertext is still counted and labeled as tampered.
-        let mut bad_raw = URL_SAFE_NO_PAD.decode(&v2_cookie).unwrap();
-        bad_raw[cookie::NONCE_BYTES + 1] ^= 0x80;
-        let bad_v2 = URL_SAFE_NO_PAD.encode(bad_raw);
-        let (st_bad, compliance_bad) =
-            classify_inbound_cookie(Some(&bad_v2), &key, None, svc, 10_005);
-        assert!(st_bad.is_none());
-        assert_eq!(compliance_bad, "tampered");
-        assert!(TAMPERED_COOKIE_COUNT.load(Ordering::Relaxed) > tamper_before);
+    fn stale_cookie_name_does_not_trigger_a_tamper_penalty() {
+        let old = extract_cookie_value("X-Session-State=stale", COOKIE_NAME);
+        let (state, label) =
+            classify_inbound_cookie(old, &[0x22; cookie::KEY_BYTES], None, "svc", 100);
+        assert!(state.is_none());
+        assert_eq!(label, "missing");
     }
 
     #[test]

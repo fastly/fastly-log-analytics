@@ -529,13 +529,13 @@ if (req.backend == {SCORING_BACKEND_VCL_NAME}) {{
   unset bereq.http.X-Edge-Scoring-Pass;
   declare local var.scorer_state_cookie STRING;
   declare local var.scorer_ess_cookie STRING;
-  set var.scorer_state_cookie = subfield(req.http.Cookie, "X-Session-State", ";");
+  set var.scorer_state_cookie = subfield(req.http.Cookie, "X-Session-State-v3", ";");
   set var.scorer_ess_cookie = subfield(req.http.Cookie, "_ess", ";");
   unset bereq.http.Cookie;
   if (var.scorer_state_cookie != "" && var.scorer_ess_cookie != "") {{
-    set bereq.http.Cookie = "X-Session-State=" + var.scorer_state_cookie + "; _ess=" + var.scorer_ess_cookie;
+    set bereq.http.Cookie = "X-Session-State-v3=" + var.scorer_state_cookie + "; _ess=" + var.scorer_ess_cookie;
   }} else if (var.scorer_state_cookie != "") {{
-    set bereq.http.Cookie = "X-Session-State=" + var.scorer_state_cookie;
+    set bereq.http.Cookie = "X-Session-State-v3=" + var.scorer_state_cookie;
   }} else if (var.scorer_ess_cookie != "") {{
     set bereq.http.Cookie = "_ess=" + var.scorer_ess_cookie;
   }}

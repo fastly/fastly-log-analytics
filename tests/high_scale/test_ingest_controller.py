@@ -2207,7 +2207,7 @@ def test_duplicate_retry_does_not_insert_twice() -> None:
 
 @pytest.mark.no_postgres
 @pytest.mark.parametrize("domain", ["origin_summary", "origin_dimensions"])
-def test_origin_retry_finishes_original_pending_projection_without_replacing_it(domain: str) -> None:
+def test_origin_retry_requires_exact_pending_projection_digest(domain: str) -> None:
     from backend.high_scale.origin import build_origin_projection_rows
 
     projection = build_origin_projection_rows(
@@ -2227,8 +2227,11 @@ def test_origin_retry_finishes_original_pending_projection_without_replacing_it(
     with patch.object(adapter, "insert", side_effect=TimeoutError), pytest.raises(TimeoutError):
         publication.publish(old)
     retry = HighScaleBatch("orig", "svc", domain, "1", current)
-    assert publication.publish(retry).rows_visible == len(original)
-    assert publication.publish(retry).duplicate
+    with pytest.raises(ValueError, match="digest"):
+        publication.publish(retry)
+    assert not client.inserts
+    assert publication.publish(old).rows_visible == len(original)
+    assert publication.publish(old).duplicate
     assert len(client.rows[_batch_uuid(old)]) == len(original)
     changed = tuple({**row, "requests": 12} if row["requests"] else row for row in current)
     with pytest.raises(ValueError, match="digest"):
