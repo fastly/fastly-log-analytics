@@ -2403,3 +2403,76 @@ fn day_bundle_defers_final_write_below_day_write_vcpu_threshold() {
     assert_eq!(next.days, 1, "{next:?}");
     assert!(!fake.keys("day_bundle=").is_empty());
 }
+
+#[test]
+fn late_windows_in_bundled_closed_hour_rebuild_before_revisit_interval() {
+    let fake = Fake::default();
+    let svc = service_with_period(LIVE_PERIOD_S);
+    let bodies = bodies();
+
+    commit_minute(&fake, &svc, BASE, &bodies[..1]);
+    fake.now.set(BASE + 2 * HOUR);
+    let (wm_gen, mut wm) = fake.kv.borrow()[ingest::WATERMARK_KEY].clone();
+    wm["key"] = raw_key(fake.now.get()).into();
+    fake.kv
+        .borrow_mut()
+        .insert(ingest::WATERMARK_KEY.into(), (wm_gen + 1, wm));
+    for _ in 0..8 {
+        let report = run(&fake, &svc);
+        if catalog_head(&fake).hour_bundles.contains_key(&BASE) && !report.more_pending {
+            break;
+        }
+    }
+    let initial = catalog_head(&fake)
+        .hour_bundles
+        .get(&BASE)
+        .expect("initial hour bundle")
+        .key
+        .clone();
+    let initial_cov: serde_json::Value =
+        serde_json::from_slice(&fake.bucket.borrow()[&initial]).unwrap();
+    let initial_windows = initial_cov["windows"].as_array().unwrap().len();
+    assert_eq!(initial_windows, LIVE_PLANS as usize);
+
+    // Commit late windows into closed hour `BASE` without advancing clock by REVISIT_INTERVAL_S.
+    fake.now.set(BASE + 2 * HOUR + 120);
+    commit_minute(&fake, &svc, BASE + 120, &bodies[1..4]);
+    let (wm_gen, mut wm) = fake.kv.borrow()[ingest::WATERMARK_KEY].clone();
+    wm["key"] = raw_key(fake.now.get()).into();
+    fake.kv
+        .borrow_mut()
+        .insert(ingest::WATERMARK_KEY.into(), (wm_gen + 1, wm));
+
+    let mut rebuilt = false;
+    for _ in 0..10 {
+        let report = run(&fake, &svc);
+        let head = catalog_head(&fake);
+        if let Some(entry) = head.hour_bundles.get(&BASE) {
+            if entry.key != initial {
+                let coverage: serde_json::Value =
+                    serde_json::from_slice(&fake.bucket.borrow()[&entry.key]).unwrap();
+                if coverage["windows"]
+                    .as_array()
+                    .is_some_and(|w| w.len() == initial_windows + LIVE_PLANS as usize)
+                    && !report.more_pending
+                {
+                    rebuilt = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        rebuilt,
+        "late windows should rebuild closed hour before REVISIT_INTERVAL_S"
+    );
+
+    let gets_before_idle = fake.gets.get();
+    let idle = run(&fake, &svc);
+    assert!(!idle.more_pending, "{idle:?}");
+    assert_eq!(
+        fake.gets.get(),
+        gets_before_idle,
+        "idle pass should not re-read unchanged day"
+    );
+}

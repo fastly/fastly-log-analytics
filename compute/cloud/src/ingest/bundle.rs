@@ -4133,6 +4133,9 @@ struct State {
     publication: Option<super::catalog::bundles::Coverage>,
     #[serde(default)]
     catalog_hours: BTreeMap<i64, (super::catalog::Reference, String)>,
+    /// Content-addressed catalog day index key last checked for late closed-hour windows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    catalog_days: BTreeMap<i64, String>,
     /// When this dataset last led a [`bundle_datasets`] execution and had work.
     #[serde(default)]
     led: i64,
@@ -6086,6 +6089,70 @@ fn run<R: Runtime, A: Fold>(
                 open += HOUR_S;
             }
         }
+        if spec.catalog && ctx.catalog.version == super::catalog::VERSION {
+            let changed_days: Vec<(i64, String)> = ctx
+                .catalog
+                .days
+                .iter()
+                .rev()
+                .filter(|(&day, day_key)| {
+                    day + DAY_S > revisit_from
+                        && day < next
+                        && state.catalog_days.get(&day).map(String::as_str)
+                            != Some(day_key.as_str())
+                })
+                .map(|(&day, day_key)| (day, day_key.clone()))
+                .collect();
+            for (day, day_key) in changed_days {
+                if stop_or_memory(ctx) || !ctx.room(3) {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                let index = super::catalog::read_day(ctx.store, &day_key)?;
+                ctx.present
+                    .entry(day)
+                    .or_insert_with(|| index.hours.keys().copied().collect());
+                let mut day_complete = true;
+                for hour in index
+                    .hours
+                    .keys()
+                    .copied()
+                    .filter(|&hour| hour >= revisit_from && hour < next)
+                {
+                    let Some(&committed) = index.summary_counts.get(&hour) else {
+                        continue;
+                    };
+                    let bundled = state
+                        .hours
+                        .get(&hour)
+                        .and_then(|k| parse_name(k))
+                        .map(|n| n.count as u64)
+                        .unwrap_or(0);
+                    if committed == bundled {
+                        continue;
+                    }
+                    if stop_or_memory(ctx) {
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    match ctx.hour::<A>(state, hour) {
+                        Ok(Step::Done) => {}
+                        Ok(Step::Pending) => {
+                            ctx.report.more_pending = true;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            ctx.report.errors.push(error);
+                            ctx.report.more_pending = true;
+                            day_complete = false;
+                        }
+                    }
+                }
+                if day_complete {
+                    state.catalog_days.insert(day, day_key);
+                }
+            }
+        }
         if state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S {
             let mut hour = state.revisit.unwrap_or(revisit_from).max(revisit_from);
             while hour < next {
@@ -6164,6 +6231,9 @@ fn run<R: Runtime, A: Fold>(
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
     state
         .days
+        .retain(|d, _| *d >= keep_from || dirty.contains(d));
+    state
+        .catalog_days
         .retain(|d, _| *d >= keep_from || dirty.contains(d));
     state
         .catalog_hours
