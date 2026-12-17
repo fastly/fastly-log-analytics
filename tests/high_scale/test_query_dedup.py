@@ -83,19 +83,26 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
     assert ts_sqls[0][:2000] != ts_sqls[1][:2000]
 
 
-def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query() -> None:
+@pytest.mark.parametrize(("field", "expected_calls"), [("status", 1), ("url", 2)])
+def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query(field: str, expected_calls: int) -> None:
     calls: list[str] = []
 
     class _InlineTotalsClient:
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-            del params
             calls.append(sql)
             if "request_aggregates_1h" in sql:
                 return []
-            return [
-                {"dimension": "url", "value": "/a", "aggregate_count": 40, "dim_total": 120},
+            assert params
+            rows = [
+                {
+                    "dimension": field,
+                    "value": "/a" if field == "url" else "200",
+                    "aggregate_count": 40,
+                    "dim_total": 120,
+                },
                 {"dimension": "country", "value": "US", "aggregate_count": 90, "dim_total": 200},
             ]
+            return [row for row in rows if row["dimension"] in params.values()]
 
     wm = ServingWatermark(
         "svc-dash-inline",
@@ -112,16 +119,16 @@ def test_minute_top_query_embeds_total_count_eliminating_separate_totals_query()
         _InlineTotalsClient(),  # type: ignore[arg-type]
         service_id="svc-dash-inline",
         domain="request",
-        dimensions=["url", "country"],
+        dimensions=[field, "country"],
         start=datetime(2026, 10, 24, 0, 0, tzinfo=UTC),
         end=datetime(2026, 10, 24, 1, 0, tzinfo=UTC),
         watermark=wm,
         limits={"country": 250},
     )
     agg_calls = [c for c in calls if "request_aggregates" in c and "request_aggregates_1h" not in c]
-    assert len(agg_calls) == 1
-    assert "dim_total" in agg_calls[0]
-    assert res["url"].request_count == 120
+    assert len(agg_calls) == expected_calls
+    assert all("dim_total" in sql for sql in agg_calls)
+    assert res[field].request_count == 120
     assert res["country"].request_count == 200
 
 

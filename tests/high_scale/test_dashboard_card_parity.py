@@ -420,6 +420,44 @@ def _normalize_sql_shape(sql: str) -> str:
     return re.sub(r"\{[^}]+\}", "?", re.sub(r"\s+", " ", sql)).strip()
 
 
+def test_minute_top_values_do_not_mix_dimensions_in_clickhouse() -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.aggregate_query import query_clickhouse_aggregates_batch
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+
+    with Session() as db:
+        db.query("""
+            SET max_threads=1;
+            SET session_timezone='UTC';
+            SET date_time_input_format='best_effort';
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, batch_id UInt64, publication_state String)
+                ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request_aggregate', 1, 'visible');
+            CREATE TABLE request_aggregates
+                (dimension String, value String, request_count UInt64, service_id String DEFAULT 'svc-cards',
+                 bucket_start DateTime64(3) DEFAULT '2026-09-15 00:00:00', batch_id UInt64 DEFAULT 1,
+                 publication_state String DEFAULT 'visible') ENGINE = Memory;
+            INSERT INTO request_aggregates (dimension, value, request_count)
+                VALUES ('url', '/a', 3), ('url', '/b', 1), ('ua', 'Browser', 7), ('country', 'US', 9)
+        """)
+        result = query_clickhouse_aggregates_batch(
+            EmbeddedInsightClient(db),
+            service_id="svc-cards",
+            domain="request",
+            dimensions=["url", "ua"],
+            start=datetime.fromisoformat(_START),
+            end=datetime.fromisoformat(_END),
+            watermark=_watermark(),
+            limits={"url": 1},
+        )
+    assert result["url"].top_values == (("/a", 3),)
+    assert result["url"].request_count == 4
+    assert result["ua"].top_values == (("Browser", 7),)
+    assert result["ua"].request_count == 7
+
+
 def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path() -> None:
     from datetime import UTC, datetime
 
@@ -440,9 +478,9 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path()
                     {"dimension": "edge", "total_count": 50},
                     {"dimension": "hits", "total_count": 80},
                 ]
+            if params and "url" in params.values():
+                return [{"dimension": "url", "value": f"/p{i}", "aggregate_count": 100 - i} for i in range(15)]
             rows: list[dict] = []
-            for i in range(15):
-                rows.append({"dimension": "url", "value": f"/p{i}", "aggregate_count": 100 - i})
             for i in range(15):
                 rows.append({"dimension": "country", "value": f"C{i:02d}", "aggregate_count": 200 - i})
             for i in range(12):
@@ -474,11 +512,14 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path()
     )
 
     agg_calls = [c for c in calls if "request_aggregates" in c and "request_aggregates_1h" not in c]
-    assert len(agg_calls) == 2
+    assert len(agg_calls) == 3
+    assert sum("AS total_count" in c for c in agg_calls) == 1
     shapes = [_normalize_sql_shape(c) for c in agg_calls]
     assert len(shapes) == len(set(shapes))
-    top_sql = next(c for c in agg_calls if "aggregate_count" in c)
-    assert "row_number()" in top_sql and "CASE dimension" in top_sql
+    fast_sql = next(c for c in agg_calls if "row_number()" in c)
+    assert "CASE dimension" in fast_sql
+    assert any("GROUP BY value" in c and "LIMIT 10)" in c for c in agg_calls)
+    assert res["url"].request_count == 100
     assert len(res["url"].top_values) == 10
     assert len(res["country"].top_values) == 15
     assert len(res["edge"].top_values) == 12
@@ -502,18 +543,22 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
     class _HourlyClient:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             calls.append(sql)
-            if "UNION ALL (SELECT" in sql or "LIMIT 500)" in sql:
-                return [
-                    {"dimension": "ttl", "value": str(i), "aggregate_count": 500 - i, "total_count": 900}
-                    for i in range(14)
-                ] + [
-                    {"dimension": "age", "value": str(i), "aggregate_count": 400 - i, "total_count": 850}
-                    for i in range(12)
-                ]
+            if params and "url" in params.values():
+                return (
+                    [
+                        {"dimension": "url", "value": f"/u{i}", "aggregate_count": 100 - i, "total_count": 1000}
+                        for i in range(15)
+                    ]
+                    + [
+                        {"dimension": "ttl", "value": str(i), "aggregate_count": 500 - i, "total_count": 900}
+                        for i in range(14)
+                    ]
+                    + [
+                        {"dimension": "age", "value": str(i), "aggregate_count": 400 - i, "total_count": 850}
+                        for i in range(12)
+                    ]
+                )
             return [
-                {"dimension": "url", "value": f"/u{i}", "aggregate_count": 100 - i, "total_count": 1000}
-                for i in range(15)
-            ] + [
                 {"dimension": "country", "value": f"C{i:02d}", "aggregate_count": 200 - i, "total_count": 1000}
                 for i in range(18)
             ]
@@ -533,7 +578,7 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
         _HourlyClient(),  # type: ignore[arg-type]
         service_id="svc-hourly",
         domain="request",
-        dimensions=["url", "country", "ttl", "age", "city"],
+        dimensions=["url", "country", "ttl", "age", "city", "status"],
         start=start,
         end=end,
         watermark=wm,

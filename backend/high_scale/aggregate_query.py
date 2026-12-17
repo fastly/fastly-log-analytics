@@ -519,11 +519,12 @@ def query_clickhouse_aggregates_batch(
         for idx, dim in enumerate(dims_subset):
             k = f"mdim_{idx}"
             sub_params[k] = dim
-            where_sql = " AND ".join([*non_dim_clauses, f"dimension={{{k}:String}}"])
+            # ClickHouse otherwise resolves dimension to the constant SELECT alias.
+            where_sql = " AND ".join([*non_dim_clauses, f"src.dimension={{{k}:String}}"])
             branches.append(
                 f"(SELECT {{{k}:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
                 f"sum(sum({metric})) OVER () AS dim_total "
-                f"FROM {table} WHERE {where_sql} "
+                f"FROM {table} AS src WHERE {where_sql} "
                 f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)})"
             )
         return " UNION ALL ".join(branches), sub_params

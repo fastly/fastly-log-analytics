@@ -1127,6 +1127,9 @@ class PredicateClient:
             sql = sql.replace(
                 "toStartOfInterval(bucket_start, INTERVAL :bucket_seconds SECOND)", "toStartOfMinute(bucket_start)"
             ).replace("LIMIT 10 BY dimension", "")
+            if sql.startswith("(SELECT "):
+                # SQLite needs a derived table for each independently ordered, limited branch.
+                sql = "SELECT * FROM " + sql.replace(") UNION ALL (SELECT ", ") UNION ALL SELECT * FROM (SELECT ")
             bindings = {k: self.stamp(v) if isinstance(v, datetime) else v for k, v in (params or {}).items()}
             return [dict(row) for row in self.db.execute(sql, bindings).fetchall()]
 
@@ -4828,7 +4831,11 @@ def test_hourly_rollup_stitching_and_fallback() -> None:
         True,
     )
     assert can_use_hourly_rollup(client, "request", st, et) is not None
-    assert can_use_hourly_rollup(client, "request", st, datetime(2026, 1, 1, 6, 0, tzinfo=UTC)) is None
+    assert can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=119)) is None
+    assert can_use_hourly_rollup(client, "request", st, st + timedelta(hours=2)) == (
+        st.replace(hour=1, minute=0),
+        st.replace(hour=2, minute=0),
+    )
 
     res = query_clickhouse_aggregates_batch(
         client,
