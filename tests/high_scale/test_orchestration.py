@@ -5052,3 +5052,172 @@ def test_deletion_sweeper_uses_drain_bounded_when_supported() -> None:
     sweeper.sweep(service_id="svc")
     reaper.drain_bounded.assert_called_once_with("svc")
     reaper.maybe_reap.assert_not_called()
+
+
+@pytest.mark.no_postgres
+def test_s3_object_store_delete_many_chunks_handles_errors_and_falls_back() -> None:
+    from backend.high_scale.archive.manifests import S3ObjectStore
+
+    class _FakeS3Client:
+        def __init__(self, *, fail_batch: bool = False) -> None:
+            self.fail_batch = fail_batch
+            self.batch_calls: list[list[str]] = []
+            self.single_calls: list[str] = []
+
+        def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> dict[str, Any]:
+            assert Bucket == "bkt"
+            keys = [entry["Key"] for entry in Delete["Objects"]]
+            self.batch_calls.append(keys)
+            if self.fail_batch:
+                raise RuntimeError("batch delete unsupported")
+            deleted = []
+            errors = []
+            for key in keys:
+                if key.endswith("/missing"):
+                    errors.append({"Key": key, "Code": "NoSuchKey"})
+                elif key.endswith("/denied"):
+                    errors.append({"Key": key, "Code": "AccessDenied"})
+                else:
+                    deleted.append({"Key": key})
+            return {"Deleted": deleted, "Errors": errors}
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:
+            assert Bucket == "bkt"
+            self.single_calls.append(Key)
+            if Key.endswith("/denied"):
+                raise RuntimeError("denied")
+
+    client = _FakeS3Client()
+    store = S3ObjectStore(client, bucket="bkt", prefix="pfx")
+    keys = [f"k/{i}" for i in range(1002)] + ["k/missing", "k/denied", "k/0"]
+    removed = store.delete_many(keys)
+
+    assert len(client.batch_calls) == 2
+    assert len(client.batch_calls[0]) == 1000
+    assert len(client.batch_calls[1]) == 4
+    assert client.single_calls == []
+    assert removed == [f"k/{i}" for i in range(1002)] + ["k/missing"]
+
+    fallback_client = _FakeS3Client(fail_batch=True)
+    fallback_store = S3ObjectStore(fallback_client, bucket="bkt", prefix="pfx")
+    assert fallback_store.delete_many(["k/ok", "k/denied"]) == ["k/ok"]
+    assert fallback_client.single_calls == ["pfx/k/ok", "pfx/k/denied"]
+
+    class _SingleOnlyClient:
+        def __init__(self) -> None:
+            self.single_calls: list[str] = []
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:
+            self.single_calls.append(Key)
+
+    single_client = _SingleOnlyClient()
+    assert S3ObjectStore(single_client, bucket="bkt").delete_many(["a", "b"]) == ["a", "b"]
+    assert single_client.single_calls == ["a", "b"]
+
+
+@pytest.mark.no_postgres
+def test_delete_manifest_sources_uses_delete_many_once_for_multiple_keys() -> None:
+    now = datetime(2026, 9, 10, tzinfo=UTC)
+    payload = b"artifact"
+    manifest = _manifest_for("m-batch", now=now)
+    manifest = replace(
+        manifest,
+        artifact=replace(
+            manifest.artifact,
+            checksum=_checksum(payload),
+            size_bytes=len(payload),
+            row_count=10,
+            byte_count=len(payload),
+        ),
+        sources=[
+            ArchiveSourceEntry(
+                key="raw/a.gz", checksum="sha256:a", size_bytes=10, row_start=0, row_count=5, deletion_deadline=now - timedelta(hours=1)
+            ),
+            ArchiveSourceEntry(
+                key="raw/b.gz", checksum="sha256:b", size_bytes=10, row_start=5, row_count=5, deletion_deadline=now - timedelta(hours=1)
+            ),
+        ],
+    )
+    store = InMemoryObjectStore()
+    store.put("raw/a.gz", b"a")
+    store.put("raw/b.gz", b"b")
+    delete_calls: list[str] = []
+    delete_many_calls: list[list[str]] = []
+    orig_delete = store.delete
+
+    def _delete(key: str) -> None:
+        delete_calls.append(key)
+        orig_delete(key)
+
+    def _delete_many(keys):
+        batch = list(keys)
+        delete_many_calls.append(batch)
+        for k in batch:
+            orig_delete(k)
+        return batch
+
+    store.delete = _delete  # type: ignore[method-assign]
+    store.delete_many = _delete_many  # type: ignore[attr-defined]
+
+    ledger = HighScaleLedger()
+    try:
+        for s in manifest.sources:
+            _stage_source_in_ledger(ledger, store, s.key, s.checksum, s.size_bytes, s.row_count, manifest.manifest_id)
+        publication = ArchivePublication(store)
+        publication.publish(manifest, payload)
+        deleted = DeletionController(store, publication, ledger).delete_manifest_sources(
+            manifest, current_owner_epoch=3, now=now
+        )
+    finally:
+        ledger.close()
+
+    assert set(deleted) == {"raw/a.gz", "raw/b.gz"}
+    assert delete_calls == []
+    assert len(delete_many_calls) == 1
+    assert set(delete_many_calls[0]) == {"raw/a.gz", "raw/b.gz"}
+
+
+@pytest.mark.no_postgres
+def test_archive_publication_publish_verifies_each_object_once_without_double_read() -> None:
+    now = datetime(2026, 9, 10, tzinfo=UTC)
+    manifest = _manifest_for("m-single-read", now=now)
+    payload = b"artifact"
+    manifest = replace(
+        manifest,
+        artifact=ArchiveArtifact(
+            "s3://archive/artifacts/m-single-read.parquet",
+            _checksum(payload),
+            len(payload),
+            10,
+            len(payload),
+            "sha256:events",
+            "request.v1",
+            "normalize.v1",
+        ),
+    )
+    store = InMemoryObjectStore()
+    gets: list[str] = []
+    exists_calls: list[str] = []
+    orig_get = store.get
+    orig_exists = store.exists
+
+    def _get(key: str) -> bytes:
+        gets.append(key)
+        return orig_get(key)
+
+    def _exists(key: str) -> bool:
+        exists_calls.append(key)
+        return orig_exists(key)
+
+    store.get = _get  # type: ignore[method-assign]
+    store.exists = _exists  # type: ignore[method-assign]
+
+    publication = ArchivePublication(store)
+    result = publication.publish(manifest, payload)
+    assert result.state == PublicationState.MANIFEST_COMMITTED
+    assert gets == [
+        "archive/artifacts/m-single-read.parquet",
+        "archive/manifests/m-single-read.json",
+        "archive/manifests/m-single-read.commit",
+    ]
+    assert exists_calls == ["archive/manifests/m-single-read.json"]

@@ -520,7 +520,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     lease_seconds = float(os.getenv("HIGH_SCALE_LEASE_SECONDS", "300"))
     object_concurrency = int(os.getenv("HIGH_SCALE_OBJECT_CONCURRENCY", "4"))
     interval_seconds = float(os.getenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "2"))
-    discovery_interval_seconds = float(os.getenv("HIGH_SCALE_DISCOVERY_INTERVAL_SECONDS", "2.0"))
+    discovery_interval_seconds = float(os.getenv("HIGH_SCALE_DISCOVERY_INTERVAL_SECONDS", "15.0"))
     domains = tuple(_csv_env("HIGH_SCALE_DOMAINS") or ("request", "rum_vitals", "rum_errors"))
     control = PostgresControlPlane()
     control.create_schema()
@@ -544,8 +544,8 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     else:
         aggregates = None
     deletion_enabled = os.getenv("HIGH_SCALE_DELETION_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}
-    deletion_sweep_limit = int(os.getenv("HIGH_SCALE_DELETION_SWEEP_LIMIT", "100"))
-    deletion_sweep_interval = float(os.getenv("HIGH_SCALE_DELETION_SWEEP_INTERVAL_SECONDS", "15.0"))
+    deletion_sweep_limit = int(os.getenv("HIGH_SCALE_DELETION_SWEEP_LIMIT", "500"))
+    deletion_sweep_interval = float(os.getenv("HIGH_SCALE_DELETION_SWEEP_INTERVAL_SECONDS", "60.0"))
     deletion_grace = int(os.getenv("HIGH_SCALE_DELETION_GRACE_SECONDS", "900"))
     defer_archive_flush = os.getenv("HIGH_SCALE_DEFER_ARCHIVE_FLUSH", "1").strip().lower() in {
         "1",

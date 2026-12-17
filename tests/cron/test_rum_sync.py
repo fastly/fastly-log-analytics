@@ -174,8 +174,8 @@ def test_rum_discovery_cron_succeeds_without_valkey_url(monkeypatch, stub_rum_en
     stub_rum_env["log"].assert_called_once()
     args, kwargs = stub_rum_env["log"].call_args
     assert args[3] == "success"
-    assert kwargs["files_downloaded"] == 5
-    assert "Discovered 5 new RUM file(s)" in kwargs["summary"]
+    assert kwargs["files_downloaded"] == 2
+    assert "Discovered 2 new RUM file(s)" in kwargs["summary"]
 
 
 def test_rum_discovery_cron_records_discovered_count(monkeypatch, stub_rum_env):
@@ -184,8 +184,8 @@ def test_rum_discovery_cron_records_discovered_count(monkeypatch, stub_rum_env):
     stub_rum_env["log"].assert_called_once()
     args, kwargs = stub_rum_env["log"].call_args
     assert args[3] == "success"
-    assert kwargs["files_downloaded"] == 10
-    assert "Discovered 10 new RUM file(s)" in kwargs["summary"]
+    assert kwargs["files_downloaded"] == 4
+    assert "Discovered 4 new RUM file(s)" in kwargs["summary"]
 
 
 def test_rum_discovery_cron_records_warning_when_faro_reconcile_fails(monkeypatch, stub_rum_env):
@@ -842,8 +842,7 @@ class TestLogCronRunDurationIsFloat:
 
 
 @pytest.mark.no_postgres
-@pytest.mark.parametrize(("elapsed_s", "expected_polls"), [(18.5, 2), (18.500001, 1)])
-def test_log_discovery_retry_boundary_uses_monotonic_execution_time(monkeypatch, elapsed_s, expected_polls):
+def test_log_discovery_runs_single_two_minute_pass_without_sleeping(monkeypatch):
     import backend.cron.jobs.sync as sync_mod
 
     cfg = {"provisioning": {"cron_sync": {"enabled": True, "polling_mode": "adaptive"}}}
@@ -866,9 +865,7 @@ def test_log_discovery_retry_boundary_uses_monotonic_execution_time(monkeypatch,
         lambda *_args, **_kwargs: (start_time, None),
     )
     monkeypatch.setattr(sync_mod, "cron_run", lambda *_args, **_kwargs: run_context)
-    monkeypatch.setattr(sync_mod, "_is_batch_due", lambda *_args: True)
     monkeypatch.setattr(sync_mod, "discover_prefix", discover)
-    monkeypatch.setattr(sync_mod.time, "monotonic", MagicMock(side_effect=[100.0, 100.0 + elapsed_s]))
     monkeypatch.setattr(sync_mod.time, "sleep", sleep)
     monkeypatch.setattr("backend.provision.cli.minute_list_prefix", lambda value: value)
     monkeypatch.setattr("backend.utils.telemetry.should_defer_cron", lambda *_args: False)
@@ -878,8 +875,8 @@ def test_log_discovery_retry_boundary_uses_monotonic_execution_time(monkeypatch,
 
     sync_mod._run_log_discovery_cron.__wrapped__("svc-1")
 
-    assert discover.call_count == expected_polls * 5
-    assert sleep.call_count == expected_polls - 1
+    assert discover.call_count == 2
+    assert sleep.call_count == 0
     assert {call.kwargs["start_time"] for call in discover.call_args_list} == {start_time}
 
 

@@ -218,7 +218,7 @@ def _run_rum_discovery_cron(service_id: str, run_id: int | None = None) -> None:
             discover_rum_prefix(
                 service_id, prefix_subpath=rum_minute_list_prefix(now - timedelta(minutes=i)), run_id=run_id
             )
-            for i in range(5)
+            for i in range(2)
         )
         base_summary = (
             f"Discovered {discovered} new RUM file(s); dispatched to ingest workers"

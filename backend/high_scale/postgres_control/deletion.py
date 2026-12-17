@@ -185,19 +185,24 @@ class DeletionController:
         if not authorized_keys:
             return []
 
-        def _delete_from_store(key: str) -> tuple[str, bool]:
-            try:
-                self._store.delete(key)
-                return (key, True)
-            except Exception:
-                return (key, False)
-
-        if len(authorized_keys) == 1 or max_workers <= 1:
-            results = [_delete_from_store(k) for k in authorized_keys]
+        delete_many = getattr(self._store, "delete_many", None)
+        if len(authorized_keys) > 1 and callable(delete_many):
+            store_deleted = list(delete_many(authorized_keys))
         else:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(authorized_keys))) as executor:
-                results = list(executor.map(_delete_from_store, authorized_keys))
-        store_deleted = [k for k, ok in results if ok]
+
+            def _delete_from_store(key: str) -> tuple[str, bool]:
+                try:
+                    self._store.delete(key)
+                    return (key, True)
+                except Exception:
+                    return (key, False)
+
+            if len(authorized_keys) == 1 or max_workers <= 1:
+                results = [_delete_from_store(k) for k in authorized_keys]
+            else:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(authorized_keys))) as executor:
+                    results = list(executor.map(_delete_from_store, authorized_keys))
+            store_deleted = [k for k, ok in results if ok]
         deleted: list[str] = []
         mark_batch = getattr(type(self._ledger), "mark_sources_deleted_batch", None)
         if store_deleted and callable(mark_batch):

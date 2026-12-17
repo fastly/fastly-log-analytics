@@ -200,7 +200,7 @@ class Scheduler:
             elif sync_cfg.get("interval_seconds"):
                 interval_seconds = max(5, int(sync_cfg["interval_seconds"]))
             else:
-                interval_seconds = max(5, log_period // 2 if log_period >= 60 else log_period)
+                interval_seconds = max(5, log_period)
             if request_sync_enabled:
                 job_id = f"log_discovery_{service_id}"
                 seen_ids.add(job_id)

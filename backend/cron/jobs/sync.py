@@ -290,27 +290,16 @@ def _run_log_discovery_cron(
                             files_downloaded=discovered,
                         )
                 else:
-                    adaptive = sync_cfg.get("polling_mode", "adaptive") == "adaptive" and not is_manual
-                    due_batch = adaptive and _is_batch_due(service_id, cfg)
-                    poll_started = time.monotonic()
-                    for poll_index in range(3):
-                        if poll_index:
-                            if not adaptive or poll_index > 2 or time.monotonic() - poll_started + 1.5 > 20:
-                                break
-                            time.sleep(1.5)
-                        now = datetime.now(UTC)
-                        pass_discovered = sum(
-                            discover_prefix(
-                                service_id,
-                                prefix_subpath=minute_list_prefix(now - timedelta(minutes=i)),
-                                start_time=start_time,
-                                run_id=run_id,
-                            )
-                            for i in range(4, -1, -1)
+                    now = datetime.now(UTC)
+                    discovered += sum(
+                        discover_prefix(
+                            service_id,
+                            prefix_subpath=minute_list_prefix(now - timedelta(minutes=i)),
+                            start_time=start_time,
+                            run_id=run_id,
                         )
-                        discovered += pass_discovered
-                        if pass_discovered == 0 and not (poll_index == 0 and due_batch):
-                            break
+                        for i in range(1, -1, -1)
+                    )
                     run.success(
                         f"Discovered {discovered} new file(s); dispatched to ingest workers"
                         if discovered

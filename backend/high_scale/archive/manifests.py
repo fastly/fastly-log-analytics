@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -286,6 +286,54 @@ class S3ObjectStore:
     def delete(self, key: str) -> None:
         self._client.delete_object(Bucket=self._bucket, Key=self._key(key))
 
+    def delete_many(self, keys: Sequence[str]) -> list[str]:
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return []
+        batch_fn = getattr(self._client, "delete_objects", None)
+        deleted: list[str] = []
+        if callable(batch_fn):
+            for offset in range(0, len(unique_keys), 1000):
+                chunk = [(caller_key, self._key(caller_key)) for caller_key in unique_keys[offset : offset + 1000]]
+                resolved_to_caller = {resolved: caller_key for caller_key, resolved in chunk}
+                try:
+                    response = batch_fn(
+                        Bucket=self._bucket,
+                        Delete={"Objects": [{"Key": resolved} for _, resolved in chunk], "Quiet": False},
+                    )
+                except Exception:
+                    for caller_key, _ in chunk:
+                        try:
+                            self.delete(caller_key)
+                            deleted.append(caller_key)
+                        except Exception:
+                            continue
+                    continue
+                if isinstance(response, Mapping) and "Deleted" not in response and "Errors" not in response:
+                    deleted.extend(caller_key for caller_key, _ in chunk)
+                    continue
+                chunk_deleted: set[str] = set()
+                if isinstance(response, Mapping):
+                    for item in response.get("Deleted") or ():
+                        resolved = item.get("Key") if isinstance(item, Mapping) else None
+                        if resolved in resolved_to_caller:
+                            chunk_deleted.add(resolved_to_caller[resolved])
+                    for item in response.get("Errors") or ():
+                        if not isinstance(item, Mapping):
+                            continue
+                        resolved = item.get("Key")
+                        if item.get("Code") in {"NoSuchKey", "404"} and resolved in resolved_to_caller:
+                            chunk_deleted.add(resolved_to_caller[resolved])
+                deleted.extend(caller_key for caller_key, _ in chunk if caller_key in chunk_deleted)
+            return deleted
+        for caller_key in unique_keys:
+            try:
+                self.delete(caller_key)
+                deleted.append(caller_key)
+            except Exception:
+                continue
+        return deleted
+
     def list_keys(self, prefix: str = "") -> list[str]:
         sub = prefix.lstrip("/")
         if self._prefix and sub:
@@ -359,12 +407,17 @@ class ArchivePublication:
 
         Deleting a missing key is a no-op, so an interrupted expiry can simply be run again.
         """
-        for key in (
-            f"archive/manifests/{manifest.manifest_id}.commit",
+        self._store.delete(f"archive/manifests/{manifest.manifest_id}.commit")
+        tail = [
             f"archive/manifests/{manifest.manifest_id}.json",
             _artifact_key(manifest.artifact.uri),
-        ):
-            self._store.delete(key)
+        ]
+        delete_many = getattr(self._store, "delete_many", None)
+        if callable(delete_many):
+            delete_many(tail)
+        else:
+            for key in tail:
+                self._store.delete(key)
 
     def publish(self, manifest: ArchiveManifest, artifact: bytes) -> PublicationResult:
         manifest.validate()
@@ -391,9 +444,7 @@ class ArchivePublication:
                 "artifact_checksum": manifest.artifact.checksum,
             }
         )
-        self._store.put(commit_key, commit_payload)
-        if not self.is_replayable(manifest.manifest_id):
-            raise ValueError("manifest commit marker verification failed")
+        self._put_verified(commit_key, commit_payload, "commit")
         return PublicationResult(
             manifest.manifest_id, PublicationState.MANIFEST_COMMITTED, artifact_key, manifest_key, commit_key
         )

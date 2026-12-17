@@ -122,8 +122,8 @@ def test_log_discovery_succeeds_without_valkey_url(monkeypatch, stub_sync_env):
     stub_sync_env["log"].assert_called_once()
     args, kwargs = stub_sync_env["log"].call_args
     assert args[3] == "success"
-    assert kwargs["files_downloaded"] == 5
-    assert "Discovered 5 new file(s)" in kwargs["summary"]
+    assert kwargs["files_downloaded"] == 2
+    assert "Discovered 2 new file(s)" in kwargs["summary"]
 
 
 def test_log_discovery_discovers_files_and_refreshes_status(monkeypatch, stub_sync_env):
@@ -141,8 +141,8 @@ def test_log_discovery_discovers_files_and_refreshes_status(monkeypatch, stub_sy
     stub_sync_env["log"].assert_called_once()
     args, kwargs = stub_sync_env["log"].call_args
     assert args[3] == "success"
-    assert kwargs["files_downloaded"] == 10
-    assert "Discovered 10 new file(s)" in kwargs["summary"]
+    assert kwargs["files_downloaded"] == 4
+    assert "Discovered 4 new file(s)" in kwargs["summary"]
     invalidate.assert_called_once_with("fos-test-svc")
     publish.assert_called_once_with("svc-1", "scheduler")
     finalize.assert_called_once()

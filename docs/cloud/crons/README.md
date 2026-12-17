@@ -38,7 +38,7 @@ The clock and the tick orchestration are documented in [clock.md](clock.md). In 
 | Stage worker (`/_internal/stage`) | none (each stage writes its own row) | Every `MAINT_INTERVAL_S` (`120` s) or `MAINT_CATCHUP_S` (`2` s) while bundles/delete need catch-up, dispatched to `fla-worker` | [stage-worker.md](stage-worker.md) |
 | Request and RUM compaction | `request_compact`, `rum_compact` | Every `COMPACT_INTERVAL_S` (`60` s) or `COMPACT_CATCHUP_S` (`2` s) on its own `fla-worker` execution when `compaction` is on (only every `COMPACT_INTERVAL_S` during ingest catch-up) | [compaction.md](compaction.md) |
 | Summary bundle | `summary_bundle` | Its round-robin turn (and catch-up every `2` s) on the stage worker across `request`, `cmcd_summary`, and `rum` | [summary-bundle.md](summary-bundle.md) |
-| NGWAF verified bots sync | `ngwaf_bots` | Its round-robin turn on the stage worker (`SYNC_INTERVAL_S = 120` s) when NGWAF workspace + token exist | [ngwaf-bots.md](ngwaf-bots.md) |
+| NGWAF verified bots sync | `ngwaf_bots` | Its round-robin turn on the stage worker (`SYNC_INTERVAL_S = 300` s) when NGWAF workspace + token exist | [ngwaf-bots.md](ngwaf-bots.md) |
 | Delete Data | `delete_data` | Before rotation + on its turn while an admin-started Delete Data job runs | [delete-data.md](delete-data.md) |
 | Log compact | `log_compact` | Its round-robin turn on the stage worker, when an ops day has work | [log-compact.md](log-compact.md) |
 | Retention sweep | `retention_sweep` | Its turn, every 6 h and every turn until a sweep completes | [retention-sweep.md](retention-sweep.md) |

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 pub const STATE_KEY: &str = "ingest:ngwaf_bots_state";
-pub const SYNC_INTERVAL_S: u64 = 120;
+pub const SYNC_INTERVAL_S: u64 = 300;
 /// NGWAF `/requests` entries carry full headers (~4–6 KB each); 100 fits well under the 2 MiB
 /// `bounded_json` backend response cap.
 const PAGE_LIMIT: usize = 100;
