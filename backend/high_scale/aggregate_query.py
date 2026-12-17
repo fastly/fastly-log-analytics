@@ -158,7 +158,7 @@ def can_use_hourly_rollup(
         return None
     start_utc = start.astimezone(UTC)
     end_utc = end.astimezone(UTC)
-    if (end_utc - start_utc).total_seconds() < 86400:
+    if (end_utc - start_utc).total_seconds() < 7200:
         return None
     h_start = ceil_utc_hour(start_utc)
     h_end = floor_utc_hour(end_utc)
@@ -183,6 +183,8 @@ def _hourly_edge_time_clause(start_utc: datetime, end_utc: datetime, h_start: da
         return None
     return f"({' OR '.join(parts)})"
 
+
+_HEAVY_REQUEST_DIMENSIONS = frozenset({"client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer", "digest"})
 
 _CONN_SMALL = "('2', '3', '4', '5', '2-5', '2\u20135')"
 _CONN_MEDIUM = (
@@ -510,6 +512,22 @@ def query_clickhouse_aggregates_batch(
         )
         return sql, sub_params
 
+    def _build_minute_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+        _, sub_params = _dimension_query_params(params, ())
+        non_dim_clauses = [c for c in clauses if not c.startswith("dimension IN (")]
+        branches: list[str] = []
+        for idx, dim in enumerate(dims_subset):
+            k = f"mdim_{idx}"
+            sub_params[k] = dim
+            where_sql = " AND ".join([*non_dim_clauses, f"dimension={{{k}:String}}"])
+            branches.append(
+                f"(SELECT {{{k}:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
+                f"sum(sum({metric})) OVER () AS dim_total "
+                f"FROM {table} WHERE {where_sql} "
+                f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)})"
+            )
+        return " UNION ALL ".join(branches), sub_params
+
     try:
         totals_sql = (
             f"SELECT dimension, sum({metric}) AS total_count "
@@ -608,10 +626,11 @@ def query_clickhouse_aggregates_batch(
                         )
                     return " UNION ALL ".join(branches), sub_params
 
-                heavy_set = {"client_ip", "ttl", "age", "asn", "city"}
-                heavy_dims = tuple(d for d in unique_dims if d in heavy_set)
-                fast_dims = tuple(d for d in unique_dims if d not in heavy_set)
+                heavy_dims = tuple(d for d in unique_dims if d in _HEAVY_REQUEST_DIMENSIONS)
+                fast_dims = tuple(d for d in unique_dims if d not in _HEAVY_REQUEST_DIMENSIONS)
                 try:
+                    fast_res: list[dict[str, Any]] = []
+                    heavy_res: list[dict[str, Any]] = []
                     if fast_dims and heavy_dims:
                         h_fast_sql, h_fast_params = _build_hourly_fast_query(fast_dims)
                         h_heavy_sql, h_heavy_params = _build_hourly_heavy_query(heavy_dims)
@@ -624,59 +643,52 @@ def query_clickhouse_aggregates_batch(
                             )
                             fast_res = list(fast_fut.result())
                             heavy_res = list(heavy_fut.result())
-                        top_rows = fast_res + heavy_res
-                        dim_sums: dict[str, int] = {}
-                        for r in fast_res:
-                            d = str(r.get("dimension") or "")
-                            if d:
-                                dim_sums[d] = dim_sums.get(d, 0) + int(r.get("aggregate_count") or 0)
-                        seen_tot_dims: set[str] = set()
-                        totals_rows = []
-                        for r in fast_res:
-                            d = str(r.get("dimension") or "")
-                            if d and d not in seen_tot_dims:
-                                seen_tot_dims.add(d)
-                                tot_val = (
-                                    int(r["total_count"]) if r.get("total_count") is not None else dim_sums.get(d, 0)
-                                )
-                                totals_rows.append({"dimension": d, "total_count": tot_val})
-                        heavy_tot_by_dim: dict[str, int] = {}
-                        for r in heavy_res:
-                            d = str(r.get("dimension") or "")
-                            if d and d not in heavy_tot_by_dim and r.get("total_count") is not None:
-                                heavy_tot_by_dim[d] = int(r["total_count"])
-                        for d, total in heavy_tot_by_dim.items():
-                            totals_rows.append({"dimension": d, "total_count": total})
+                    elif heavy_dims:
+                        h_heavy_sql, h_heavy_params = _build_hourly_heavy_query(heavy_dims)
+                        heavy_res = list(client.execute(h_heavy_sql, h_heavy_params))
                     else:
-                        h_fast_sql, h_fast_params = _build_hourly_fast_query(tuple(unique_dims))
+                        h_fast_sql, h_fast_params = _build_hourly_fast_query(fast_dims)
                         fast_res = list(client.execute(h_fast_sql, h_fast_params))
-                        top_rows = fast_res
-                        dim_sums = {}
-                        for r in fast_res:
-                            d = str(r.get("dimension") or "")
-                            if d:
-                                dim_sums[d] = dim_sums.get(d, 0) + int(r.get("aggregate_count") or 0)
-                        seen_tot_dims = set()
-                        totals_rows = []
-                        for r in fast_res:
-                            d = str(r.get("dimension") or "")
-                            if d and d not in seen_tot_dims:
-                                seen_tot_dims.add(d)
-                                tot_val = (
-                                    int(r["total_count"]) if r.get("total_count") is not None else dim_sums.get(d, 0)
-                                )
-                                totals_rows.append({"dimension": d, "total_count": tot_val})
+
+                    top_rows = fast_res + heavy_res
+                    dim_sums: dict[str, int] = {}
+                    for r in fast_res:
+                        d = str(r.get("dimension") or "")
+                        if d:
+                            dim_sums[d] = dim_sums.get(d, 0) + int(r.get("aggregate_count") or 0)
+                    seen_tot_dims: set[str] = set()
+                    totals_rows = []
+                    for r in fast_res:
+                        d = str(r.get("dimension") or "")
+                        if d and d not in seen_tot_dims:
+                            seen_tot_dims.add(d)
+                            tot_val = int(r["total_count"]) if r.get("total_count") is not None else dim_sums.get(d, 0)
+                            totals_rows.append({"dimension": d, "total_count": tot_val})
+                    heavy_tot_by_dim: dict[str, int] = {}
+                    for r in heavy_res:
+                        d = str(r.get("dimension") or "")
+                        if d and d not in heavy_tot_by_dim and r.get("total_count") is not None:
+                            heavy_tot_by_dim[d] = int(r["total_count"])
+                    for d, total in heavy_tot_by_dim.items():
+                        totals_rows.append({"dimension": d, "total_count": total})
                 except ClickHouseError:
                     totals_rows = []
                     top_rows = []
             if not totals_rows and not top_rows:
-                if "client_ip" in unique_dims and len(unique_dims) > 2:
-                    fast_sql, fast_params = _build_minute_top_query(tuple(d for d in unique_dims if d != "client_ip"))
-                    ip_sql, ip_params = _build_minute_top_query(("client_ip",))
+                min_heavy_dims = (
+                    tuple(d for d in unique_dims if d in _HEAVY_REQUEST_DIMENSIONS) if domain == "request" else ()
+                )
+                min_fast_dims = tuple(d for d in unique_dims if d not in min_heavy_dims)
+                if min_fast_dims and min_heavy_dims:
+                    fast_sql, fast_params = _build_minute_top_query(min_fast_dims)
+                    heavy_sql, heavy_params = _build_minute_heavy_query(min_heavy_dims)
                     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                         fast_fut = pool.submit(contextvars.copy_context().run, client.execute, fast_sql, fast_params)
-                        ip_fut = pool.submit(contextvars.copy_context().run, client.execute, ip_sql, ip_params)
-                        top_rows = list(fast_fut.result()) + list(ip_fut.result())
+                        heavy_fut = pool.submit(contextvars.copy_context().run, client.execute, heavy_sql, heavy_params)
+                        top_rows = list(fast_fut.result()) + list(heavy_fut.result())
+                elif len(min_heavy_dims) > 1:
+                    heavy_sql, heavy_params = _build_minute_heavy_query(min_heavy_dims)
+                    top_rows = list(client.execute(heavy_sql, heavy_params))
                 else:
                     top_rows = list(client.execute(top_sql, top_params))
                 if top_rows and all(r.get("dim_total") is not None for r in top_rows if "dimension" in r):

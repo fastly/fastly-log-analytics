@@ -8,6 +8,8 @@ import pytest
 from backend.high_scale import aggregate_query as aq
 from backend.high_scale.archive import ServingWatermark
 
+pytestmark = pytest.mark.no_postgres
+
 
 def _wm(
     *,
@@ -127,6 +129,74 @@ def test_can_use_hourly_rollup_and_edge_time_clause() -> None:
     assert aq._hourly_edge_time_clause(exact_st, exact_et, *exact_bounds) is None
 
     assert aq.can_use_hourly_rollup(client, "cmcd", st, et) is None
-    assert aq.can_use_hourly_rollup(client, "request", st, st + timedelta(hours=23)) is None
+    assert aq.can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=90)) is None
+    six_h = aq.can_use_hourly_rollup(client, "request", st, st + timedelta(hours=6))
+    assert six_h == (
+        datetime(2026, 11, 17, 11, 0, 0, tzinfo=UTC),
+        datetime(2026, 11, 17, 16, 0, 0, tzinfo=UTC),
+    )
     assert aq.can_use_hourly_rollup(client, "request", st.replace(second=1), et) is None
     assert aq.can_use_hourly_rollup(SimpleNamespace(enable_hourly_rollups=False), "request", st, et) is None
+
+
+def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() -> None:
+    calls: list[tuple[str, dict]] = []
+
+    class RecordingClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict) -> list[dict]:
+            calls.append((sql, dict(params)))
+            if "request_aggregates_1h" in sql and "GROUP BY value" in sql:
+                return [
+                    {"dimension": "url", "value": "/products/1", "aggregate_count": 42, "total_count": 100},
+                    {"dimension": "ua", "value": "Mozilla/5.0", "aggregate_count": 30, "total_count": 100},
+                ]
+            if "request_aggregates_1h" in sql:
+                return [
+                    {"dimension": "status", "value": "200", "aggregate_count": 80, "total_count": 100},
+                ]
+            if "GROUP BY value" in sql:
+                return [
+                    {"dimension": "url", "value": "/products/1", "aggregate_count": 12, "dim_total": 20},
+                    {"dimension": "client_ip", "value": "1.2.3.4", "aggregate_count": 8, "dim_total": 20},
+                ]
+            return [
+                {"dimension": "status", "value": "200", "aggregate_count": 18, "dim_total": 20},
+            ]
+
+    client = RecordingClient()
+    st_6h = datetime(2026, 11, 17, 10, 0, 0, tzinfo=UTC)
+    et_6h = datetime(2026, 11, 17, 16, 0, 0, tzinfo=UTC)
+    res_6h = aq.query_clickhouse_aggregates_batch(
+        client,
+        service_id="svc-1",
+        domain="request",
+        dimensions=["status", "url", "ua"],
+        start=st_6h,
+        end=et_6h,
+        watermark=_wm(),
+    )
+    assert res_6h["status"].top_values == (("200", 80),)
+    assert res_6h["url"].top_values == (("/products/1", 42),)
+    assert res_6h["ua"].top_values == (("Mozilla/5.0", 30),)
+    assert any("request_aggregates_1h" in sql and "GROUP BY dimension, value" in sql for sql, _ in calls)
+    assert any("request_aggregates_1h" in sql and "GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
+
+    calls.clear()
+    st_1h = datetime(2026, 11, 17, 15, 0, 0, tzinfo=UTC)
+    et_1h = datetime(2026, 11, 17, 16, 0, 0, tzinfo=UTC)
+    res_1h = aq.query_clickhouse_aggregates_batch(
+        client,
+        service_id="svc-1",
+        domain="request",
+        dimensions=["status", "url", "client_ip"],
+        start=st_1h,
+        end=et_1h,
+        watermark=_wm(),
+    )
+    assert res_1h["status"].request_count == 20
+    assert res_1h["url"].top_values == (("/products/1", 12),)
+    assert res_1h["client_ip"].top_values == (("1.2.3.4", 8),)
+    assert len(calls) == 2
+    assert any("GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
