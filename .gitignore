@@ -33,11 +33,9 @@ node_modules/
 /package.json
 /package-lock.json
 
-# OSV Scanner
 .osv.json
 .osv-scanner.toml
 
-# ChatGPT
 .codex/
 
 # Local agent, editor and planning state
@@ -76,7 +74,6 @@ compute/scorer/matrix.json
 # uses when neither the shared matrix.json nor a tenant matrix exists.
 compute/scorer/matrix_*.json
 
-# Rust build artifacts.
 compute/target/
 compute/scorer/target/
 compute/scorer/bin/
@@ -96,7 +93,6 @@ frontend/out/
 /scratch/
 /performance-report/
 
-# Local metrics snapshots.
 /.metrics/
 
 # Local-only VS Code config (file-watcher / Pylance excludes for the
@@ -113,7 +109,6 @@ frontend/out/
 /frontend/.next-e2e/
 frontend/tsconfig.tsbuildinfo
 
-# editor/backup debris
 *.bak
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).

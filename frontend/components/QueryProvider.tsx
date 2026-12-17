@@ -303,11 +303,7 @@ export default function QueryProvider({ children, dehydratedState }: QueryProvid
         // staleTime: queries stay fresh for 5 min after fetch so repeat route
         // navigations render immediately from cache without a refetch.
         staleTime: 5 * 60 * 1000,
-        // gcTime: keep cached data in memory for 5 min after the last
-        // subscriber unmounts. Without this React Query drops the
-        // cache the moment a page unmounts, so navigating away and
-        // back pays a cold fetch even within seconds. 5 min covers
-        // typical click-back behaviour without bloating memory.
+        // Keep inactive queries for the same window so back navigation can reuse them.
         gcTime: 5 * 60 * 1000,
         refetchOnWindowFocus: false,
         // ADR-023: Never retry 4xx; cap 5xx/network retries at 2 (3 for transient 503 pool-busy) with capped exponential backoff.

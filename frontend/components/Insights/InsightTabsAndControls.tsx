@@ -101,14 +101,9 @@ export function TabSeverityBadges({ severities }: { severities: SeveritySummary[
   )
 }
 
-// The tabs UI. One tab per section in fixed INSIGHT_SECTIONS order
-// (All Categories first, then security, origin, edge, network, traffic, + Other last),
-// the tab bar rendered from `groups` (skeleton groups during
-// load, real groups after, so the row never pops in — CLS). base-ui Tabs give
-// roving-tabindex + arrow-key nav for free, and Tabs.Panel UNMOUNTS inactive
-// panels by default (keepMounted defaults false) — so a section's cards only
-// render when its tab is active (the "load when I click it" behaviour the user
-// asked for, even though /api/insights returns everything in one call).
+// Skeleton groups reserve the tab row during loading to prevent layout shifts.
+// Base UI handles keyboard navigation and unmounts inactive panels so only
+// the selected section renders cards, independent of detector fetch timing.
 //
 // The active tab is controlled by the parent so the selection survives the
 // loading→loaded swap and status-filter changes; `activeKey` falls back to the

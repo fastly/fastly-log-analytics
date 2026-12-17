@@ -38,11 +38,6 @@ async function AlertsHydratedSection({
 
   const alertsRes = await fetchAlertsServerSide(serviceId)
 
-  // Mirror the queryKey AlertsClient uses (['alerts', activeServiceId]) so
-  // its useQuery finds the pre-seeded payload — same shape as the
-  // client-side fetch. The store's activeServiceId is URL-synced (see
-  // useUrlServiceSync), so reading the same `?service=` param here keeps
-  // server + client cache keys aligned.
   const dehydratedState = seedDehydratedState(queryKeys.alerts(serviceId), alertsRes)
 
   return (

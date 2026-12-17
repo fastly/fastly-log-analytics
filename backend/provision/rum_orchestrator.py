@@ -134,24 +134,16 @@ def enable_rum(
         token: Fastly API token.
         status_cb: Optional callback for status updates.
         faro_version: Pinned Faro Web SDK version (``X.Y.Z``) to self-host
-            alongside enabling RUM. When omitted, defaults to
-            ``backend.core.faro_versions.DEFAULT_FARO_VERSION`` — RUM can no
-            longer be enabled without a self-hosted bundle behind it, since
-            the tracker JS unconditionally loads the first-party, relative
-            ``/js/faro-sdk.js`` (there is no third-party CDN fallback).
+            alongside enabling RUM. When omitted, use the first available
+            version or fall back to ``backend.core.faro_versions.DEFAULT_FARO_VERSION``.
+            The tracker loads ``/js/faro-sdk.js`` with no third-party CDN fallback.
 
     Note:
-        If RUM is already enabled for this service, this function returns
-        immediately (the pre-existing idempotent early-return below) WITHOUT
-        looking at ``faro_version`` at all — no validation, upload, or config
-        write happens, even if a version is passed. Calling
-        ``enable_rum(..., faro_version="X.Y.Z")`` on an already-enabled service
-        is silently a no-op with respect to the version. Use
-        ``upgrade_faro_version`` to pin/change the version on a service that
-        already has RUM enabled. A service that was enabled before this
-        default existed and never got a version pinned self-heals via the
-        RUM sync cron's per-tick reconcile instead
-        (backend/cron/jobs/rum_sync.py::_reconcile_faro_bundle).
+        Version resolution and validation precede the enabled check. If RUM
+        is already enabled, no upload or config write occurs. Use
+        ``upgrade_faro_version`` to change the pin on an enabled service.
+        The RUM sync job adopts ``DEFAULT_FARO_VERSION`` for legacy services
+        that have RUM enabled but no pin.
 
     Returns:
         {
@@ -189,8 +181,6 @@ def enable_rum(
     if status_cb:
         status_cb(f"⏳ Enabling RUM for {logging_service_id}...")
 
-    # Step 1: Idempotency check — see the "already enabled" Note above:
-    # faro_version is deliberately not consulted here.
     if svcconfig.is_rum_enabled(cfg):
         ok("RUM already enabled")
         return {
@@ -199,14 +189,7 @@ def enable_rum(
             "activated": False,
         }
 
-    # Step 2: Verify FOS bucket (use existing if configured, skip provisioning)
-    # RUM shares the bucket from request logging if enabled, or uses its own if standalone.
-    # If config already has fos_bucket (from logging or prior RUM), skip provisioning.
-    #
-    # MUST run before any config mutation/save below: this check can raise,
-    # and nothing has been persisted yet at this point, so there is nothing
-    # to roll back — a service must never end up with rum_enabled=True or a
-    # pinned faro_version on disk when FOS credentials were never even present.
+    # Require existing FOS settings before persisting either the Faro pin or RUM enablement.
     bucket_name = cfg.get("fos_bucket")
     region = cfg.get("fos_region")
     access_key = cfg.get("fos_access_key_id")
@@ -239,9 +222,7 @@ def enable_rum(
         target["rum_vcl_sha"] = rum_vcl_fingerprint(logging_service_id, target)
 
     def _rollback_config() -> None:
-        # Undo only what _apply_enable wrote. A step between the save above and here
-        # (download_and_upload_faro) or a concurrent writer may have changed other
-        # keys, which a whole-config restore would erase.
+        # Restoring the entire snapshot would erase unrelated concurrent changes.
         def _undo(target: dict[str, Any]) -> None:
             svcconfig.set_rum_enabled(target, False)
             target.pop("rum_vcl_sha", None)
@@ -251,13 +232,8 @@ def enable_rum(
         if svcconfig.mutate_config(logging_service_id, _undo) is None:
             raise RuntimeError(f"No config found while rolling back RUM enable for {logging_service_id}")
 
-    # Step 4: Upload the pinned Faro Web SDK bundle to FOS (blocks RUM enable
-    # if it fails) so the VCL the reconciler is about to deploy routes
-    # /js/faro-sdk.js to an object that actually exists. Unconditional now:
-    # the tracker JS always loads /js/faro-sdk.js, so RUM can never be
-    # enabled without a bundle behind that path. This MUST stay before the
-    # reconcile below — the bundle has to exist in FOS before the VCL
-    # starts routing to it.
+    # The tracker always loads /js/faro-sdk.js. Its bundle must exist in FOS
+    # before reconciliation starts routing requests to it.
     try:
         if status_cb:
             status_cb(f"⏳ Downloading and uploading Faro Web SDK v{resolved_faro_version}...")
@@ -395,9 +371,7 @@ def upgrade_faro_version(
     if status_cb:
         status_cb(f"⏳ Upgrading Faro Web SDK to v{version}...")
 
-    # Step 1: Download + upload the new bundle. download_and_upload_faro
-    # persists cfg["rum"]["faro_version"]/faro_content_hash itself on success,
-    # so config already reflects the new version once this returns.
+    # A successful upload also persists the new Faro version and content hash.
     try:
         if status_cb:
             status_cb(f"⏳ Downloading and uploading Faro Web SDK v{version}...")
@@ -470,9 +444,7 @@ def upgrade_faro_version(
         if svcconfig.snapshot_config(logging_service_id) is not None:
             svcconfig.record_deployed_config(logging_service_id, result.activated_version)
 
-    # Step 3: Best-effort purge of the cached bundle so the edge stops
-    # serving the old version. A purge failure is a warning, never an
-    # upgrade failure.
+    # A failed cache purge must not turn a successful upgrade into a failure.
     try:
         if status_cb:
             status_cb("⏳ Purging cached Faro bundle...")
@@ -483,11 +455,8 @@ def upgrade_faro_version(
         if status_cb:
             status_cb(f"⚠️  Purge failed (non-blocking): {e}")
 
-    # Step 4: Best-effort cleanup of now-stale bundle versions in FOS — only
-    # once the new version is actually live. With activate=False the draft was
-    # validated but never activated, so the OLD bundle is still what the live
-    # VCL serves; deleting it here would take down production while config
-    # already claims the new, not-yet-live pin.
+    # With activate=False the live VCL still serves the old bundle, even
+    # though the config already points at the new version.
     if result.activated_version is not None:
         asyncio.run(cleanup_old_faro_versions(logging_service_id, keep_current=True))
 

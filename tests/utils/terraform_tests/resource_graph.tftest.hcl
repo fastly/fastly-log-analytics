@@ -44,10 +44,8 @@ run "cdn_proxy_has_fos_origin_backend" {
 run "cdn_proxy_has_required_cdn_snippets" {
   command = plan
 
-  # The CDN snippets are what fix the negative-cache-CAS trap, race
-  # condition generation, and the SWR shield disable — pinned
-  # in the codebase memories. If any of these stop being emitted, we
-  # regress to known production bugs.
+  # These snippets guard against regressions in negative-cache CAS,
+  # race condition generation, and SWR shielding.
   assert {
     condition = length([
       for s in fastly_service_vcl.cdn_proxy.snippet :

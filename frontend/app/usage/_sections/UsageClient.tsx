@@ -294,10 +294,7 @@ export function UsagePageContent({
     staleTime: 60_000,
   })
 
-  // /prefill is split into /rates (FAST, local-config only) + /prefill (FULL,
-  // Fastly stats + edge_ratio). Stat cards always need rates, so fire that
-  // immediately. The Cost Estimator needs the full payload but lives below
-  // the fold — defer the slow call until it scrolls into view.
+  // Stat cards need rates immediately, even when the estimator is offscreen.
   const { data: prefillRates } = useQuery({
     queryKey: queryKeys.usage.prefillRates(activeServiceId),
     queryFn: async ({ signal }) => {

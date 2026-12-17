@@ -132,6 +132,10 @@ def _insight_summary_contract(definitions: list[dict[str, Any]], known_fields: s
     }
 
 
+def _cloud_column_type(raw_type: str) -> str:
+    return raw_type if raw_type in ("BIGINT", "DOUBLE", "BOOLEAN") else "VARCHAR"
+
+
 def _render_ts() -> str:
     definitions = json.loads(CATALOGS_PATH.read_text(encoding="utf-8"))["insight_definitions"]
     source_marker_bit = json.loads(SOURCE_MARKER_METADATA_PATH.read_text(encoding="utf-8"))[
@@ -157,19 +161,14 @@ def _render_ts() -> str:
         if isinstance(entry.get("wire_slot"), int)
     }
     duckdb_types = catalog.get_catalog_duckdb_types()
-    # Keep only types valid in Cloud DuckDB tables ("BIGINT" | "DOUBLE" | "BOOLEAN" | "VARCHAR").
-    cloud_duckdb_types = {
-        k: (v if v in ("BIGINT", "DOUBLE", "BOOLEAN") else "VARCHAR")
-        for k, v in duckdb_types.items()
-        if k not in ("timestamp", "ts_ms")
-    }
+    cloud_duckdb_types = {k: _cloud_column_type(v) for k, v in duckdb_types.items() if k not in ("timestamp", "ts_ms")}
     request_duckdb_types: dict[str, str] = {}
     for col in [*schema_contract.get("shared", []), *schema_contract.get("extensions", {}).get("cloud", [])]:
         name = str(col["name"])
         raw_t = str(col["type"]).upper()
         if name in ("timestamp", "ts_ms") or raw_t.startswith("MAP("):
             continue
-        norm_t = raw_t if raw_t in ("BIGINT", "DOUBLE", "BOOLEAN") else "VARCHAR"
+        norm_t = _cloud_column_type(raw_t)
         request_duckdb_types[name] = norm_t
         for alias in col.get("aliases", []):
             if alias != "event_timestamp":

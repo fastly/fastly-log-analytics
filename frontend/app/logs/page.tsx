@@ -37,9 +37,7 @@ async function LogsPageContent({
     fetchCronScheduleServerSide(serviceId),
   ])
 
-  // Match LogsClient's useQuery keys exactly:
-  // - ['admin', 'cron-logs', activeServiceId, taskFilter, statusFilter]
-  // - ['admin', 'cron-schedule', activeServiceId]
+  // Hydration only works if these keys match LogsClient's initial filters.
   const dehydratedRuns = seedDehydratedState(
     queryKeys.admin.cronLogs(serviceId ?? null, 'all', 'all'),
     cronRunsData,

@@ -1,4 +1,3 @@
-# Fastly Compute package manifest.
 # https://www.fastly.com/documentation/reference/compute/fastly-toml/
 
 manifest_version = 3
@@ -34,9 +33,8 @@ post_build = "if command -v wasm-opt >/dev/null 2>&1; then wasm-opt --all-featur
       file = "fixtures/local-dictionary.json"
       format = "json"
 
-  # Matrix is read from the `scoring_matrix` KV Store at runtime (see
-  # src/matrix.rs). In prod the backend provisions + seeds it via the Fastly
-  # API; locally Viceroy serves it from this fixture under key `matrix`.
+  # This JSON fixture exercises the empty-matrix fallback, not the FSM1
+  # transition matrix that the backend publishes in production.
   [local_server.kv_stores]
     [[local_server.kv_stores.scoring_matrix]]
       key = "matrix"

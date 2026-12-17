@@ -26,9 +26,8 @@ COPY frontend/ .
 
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# BuildKit cache mount preserves Webpack + SWC caches across builds (keyed by
-# source hash, compiler config, Next version, and NODE_ENV) and is excluded from
-# the final runner stage. Prune via: docker buildx prune --filter type=exec.cachemount
+# Reuse the Next.js build cache without shipping it in the runner image.
+# Prune via: docker buildx prune --filter type=exec.cachemount
 RUN --mount=type=cache,target=/workspace/frontend/.next/cache npx next build && \
     if [ -d ".next/standalone/frontend" ]; then \
       cp -r .next/standalone/frontend/. .next/standalone/ && \

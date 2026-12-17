@@ -3,12 +3,7 @@ import os as _os
 # Force OTEL_EXPORTER=none in test environments to avoid blocking/timeouts on shutdown
 _os.environ["OTEL_EXPORTER"] = "none"
 
-# 038: enable the telemetry overlay in API responses for the test
-# environment so existing assertions on ``_debug_queries`` /
-# ``_debug_calls`` keep passing. Production reads the env at
-# backend.models.common import time and defaults to "excluded".
-# Set it BEFORE the backend imports below so the module-level read
-# in backend.models.common picks it up.
+# Response assertions depend on the serializer retaining _debug_queries and _debug_calls.
 _os.environ.setdefault("DEBUG_RESPONSES", "true")
 # Force the telemetry-response middleware to inject _debug_queries /
 # _debug_calls / _is_cached on every test response. Production gates the

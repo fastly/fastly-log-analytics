@@ -119,6 +119,7 @@ def _publish_cron_run_change(
             payload["duration_s"] = duration_s
         publisher.publish(service_id, payload)
     except Exception:
+        # SSE delivery must never interrupt cron bookkeeping.
         logger.exception("[cron_log] cron-runs SSE publish failed for %s/%s", service_id, task)
 
 
@@ -212,10 +213,6 @@ def start_cron_run(service_id: str, task: str) -> int:
 
     _clear_cron_schedule_cache()
 
-    # Tickle any connected /api/cron-runs/stream subscribers that a run
-    # just started. Same defensive contract as the sync-status publish
-    # hook (backend/cron/jobs/sync.py): broad except so a publish
-    # failure never blocks cron bookkeeping.
     _publish_cron_run_change(
         service_id,
         new_id,
@@ -369,9 +366,6 @@ def log_cron_run(
 
     _clear_cron_schedule_cache()
 
-    # Tickle subscribers that this run reached a terminal status.
-    # Broad except so an SSE-channel failure never breaks cron
-    # bookkeeping.
     if run_id is not None:
         _publish_cron_run_change(
             service_id,
@@ -444,8 +438,6 @@ def finalize_cron_run_if_running(
 
     _clear_cron_schedule_cache()
 
-    # Tickle subscribers that this run reached a terminal status — same
-    # contract (and broad except) as log_cron_run's publish hook.
     _publish_cron_run_change(service_id, run_id, task, "error")
     return True
 

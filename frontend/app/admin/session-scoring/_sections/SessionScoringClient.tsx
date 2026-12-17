@@ -93,10 +93,7 @@ export function SinceHoursPicker({ value, onChange, compact = false }: SinceHour
   )
 }
 
-// LabelsTab is gated behind the "Labels" tab — most page loads never open
-// it. Lazy-load to keep it out of the overview bundle (~200 LOC plus its
-// Popover/Dialog/Table dependencies). `ssr: false` because the tab uses
-// client-only React Query hooks and there's no SEO value to pre-rendering.
+// Keep optional tabs and their client-only dependencies out of the overview bundle.
 const MatrixVersionsCard = dynamic(
   () => import('@/components/SessionScoring/MatrixVersionsCard').then((m) => m.MatrixVersionsCard),
   { ssr: false, loading: () => <Skeleton className="h-48 w-full rounded-xl" /> },
@@ -123,9 +120,7 @@ export function SessionScoringClient() {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
   const setActiveServiceId = useServiceStore((s) => s.setActiveServiceId)
   const [tab, setTab] = React.useState('overview')
-  // Shared time window across all overview cards. Defaults to 24h —
-  // matches the prior per-component hard-coded value. Picker lives in
-  // the PageHeader action slot so it's always visible.
+  // All overview cards share the same time window.
   const [sinceHours, setSinceHours] = React.useState(24)
   const qc = useQueryClient()
 

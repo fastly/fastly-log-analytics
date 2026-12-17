@@ -228,10 +228,8 @@ export function UsageChartsGrid({
   }, [observedRumVisible, onRumVisible])
   const effectiveRumVisible = rumVisible || observedRumVisible
 
-  // FOS Operations, Bandwidth, and Log Activity use historical Platform Metrics.
-  // Render a custom button group
-  // with just those two so the user sees no misleading 1s/1m buttons.
-  const restictedIntervalButtons = (
+  // Avoid offering finer intervals than the historical data in these charts.
+  const hourlyDailyIntervalButtons = (
     <ButtonGroup>
       {[
         { label: '1h', value: '1 hour' as const },
@@ -257,8 +255,6 @@ export function UsageChartsGrid({
       })}
     </ButtonGroup>
   )
-
-  const fosOpsIntervalButtons = restictedIntervalButtons
 
   const accent = isDark ? '#60a5fa' : CHART_COLORS.info
   const accentB = isDark ? '#34d399' : CHART_COLORS.success
@@ -611,7 +607,7 @@ export function UsageChartsGrid({
               ? `Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics${hasKvOps ? '; KV Store operations' : ''}`
               : `Service-local Class A and Class B Object Storage operations${hasKvOps ? '; KV Store operations' : ''}`
         }
-        headerAction={fosOpsIntervalButtons}
+        headerAction={hourlyDailyIntervalButtons}
         isLoading={loadingOps}
         isFetching={fetchingOps}
         error={errorOps as AnalyticsCardError | null}
@@ -626,7 +622,7 @@ export function UsageChartsGrid({
       <AnalyticsCard
         title="CDN Bandwidth"
         description="Egress bandwidth delivered by the CDN service fronting FOS"
-        headerAction={restictedIntervalButtons}
+        headerAction={hourlyDailyIntervalButtons}
         isLoading={loadingBw}
         isFetching={fetchingBw}
         error={errorBw as AnalyticsCardError | null}
@@ -641,7 +637,7 @@ export function UsageChartsGrid({
       <AnalyticsCard
         title="Estimated Cost"
         description="Measured storage operations and front CDN egress, with the period allowance shared across buckets"
-        headerAction={fosOpsIntervalButtons}
+        headerAction={hourlyDailyIntervalButtons}
         isLoading={loadingOps || loadingBw}
         isFetching={fetchingOps || fetchingBw}
         error={(errorOps ?? errorBw) as AnalyticsCardError | null}
@@ -656,7 +652,7 @@ export function UsageChartsGrid({
       <AnalyticsCard
         title="Log Activity (Processed)"
         description="Log rows ingested and processed, with Fastly log records when available"
-        headerAction={restictedIntervalButtons}
+        headerAction={hourlyDailyIntervalButtons}
         isLoading={loadingActivity}
         isFetching={fetchingActivity}
         error={errorActivity as AnalyticsCardError | null}
@@ -673,7 +669,7 @@ export function UsageChartsGrid({
           <AnalyticsCard
             title="Compute Requests"
             description={computeDescription}
-            headerAction={restictedIntervalButtons}
+            headerAction={hourlyDailyIntervalButtons}
             isLoading={loadingCompute}
             isFetching={fetchingCompute}
             error={errorCompute as AnalyticsCardError | null}
@@ -688,7 +684,7 @@ export function UsageChartsGrid({
           <AnalyticsCard
             title="Compute vCPU"
             description={computeDescription}
-            headerAction={restictedIntervalButtons}
+            headerAction={hourlyDailyIntervalButtons}
             isLoading={loadingCompute}
             isFetching={fetchingCompute}
             error={errorCompute as AnalyticsCardError | null}

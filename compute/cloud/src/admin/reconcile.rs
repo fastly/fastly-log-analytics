@@ -1301,8 +1301,8 @@ pub const CLOCK_MAX_INTERVAL_MS: u64 = 120_000;
 pub const FLUSH_CLOCK_INTERVAL_MS: u64 = 240_000;
 
 /// The front clock health check interval (`fla_clock` on `/_tick`):
-/// twice the shortest log period the clock serves (request, and RUM when enabled, whose
-/// ingest runs at least every 5 s), clamped to `1..=120` s (i.e. 4× `period / 2` so even with
+/// twice the shorter of the request period and the enabled RUM period (floored at
+/// 5 s for RUM), clamped to `1..=120` s (i.e. 4× `period / 2` so even with
 /// only 4 active POPs probes arrive at the shield within half a log period). Every Fastly POP
 /// sends probes independently, and a turn that stops with work left continues itself
 /// (`Shell::continue_clock`) instead of waiting for the next probe. `fla_flush` (`/_flush`) is
@@ -1634,7 +1634,7 @@ mod clock_tests {
         assert_eq!(clock_interval_ms_for(40, None), 80_000);
         assert_eq!(clock_interval_ms_for(1, None), 2_000);
         assert_eq!(clock_interval_ms_for(60, Some(20)), 40_000);
-        // RUM ingest runs at least every 5 s, so a shorter RUM period clocks at 10 s.
+        // A RUM period below 5 s still contributes 5 s to the clock calculation.
         assert_eq!(clock_interval_ms_for(60, Some(1)), 10_000);
         assert_eq!(FLUSH_CLOCK_INTERVAL_MS, 240_000);
         assert_eq!(FLUSH_CLOCK_INTERVAL_MS, schedule::FLUSH_WAKE_S * 4_000);

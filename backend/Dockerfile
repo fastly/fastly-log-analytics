@@ -35,7 +35,6 @@ ENV UV_HTTP_TIMEOUT=300
 
 COPY pyproject.toml uv.lock ./
 
-# Install dependencies into a virtual environment
 # We use --frozen to ensure exact versions from uv.lock
 # Cache mount keeps uv's downloaded wheel cache across builds — content-addressable
 # by package hash, so a hit returns a hash-verified artifact identical to a fresh
@@ -143,7 +142,6 @@ RUN mkdir -p /app/configs /app/data /app/compute/scorer \
 
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 
-# Copy static assets, configuration, and helper scripts first.
 # Placing these before backend/ preserves Docker layer caching across application code changes.
 COPY --chown=app:app pyproject.toml README.md uv.lock ./
 COPY --chown=app:app scripts/generate_openapi.py scripts/clickhouse_replay.py scripts/backfill_high_scale.py scripts/setup_pg_schema.py scripts/restore_from_fos.py scripts/
