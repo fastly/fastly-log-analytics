@@ -352,31 +352,21 @@ def _collect_cron_failures_and_scheduler_liveness(out: dict[str, Any]) -> None:
     latest_run_ts: str | None = None
     try:
         from backend import config as _svcconfig
-        from backend.core.metadata.usage_log import latest_cron_per_task
+        from backend.core.metadata.usage_log import latest_cron_per_task, latest_cron_per_task_all
 
         failures: list[dict[str, Any]] = []
         service_ids = list(_svcconfig.list_service_ids())
-
-        def _fetch_cron_for(sid: str) -> tuple[str, dict[str, Any] | None]:
-            try:
-                return sid, latest_cron_per_task(sid, exclude_error_messages=("Process interrupted by server restart",))
-            except Exception:
-                return sid, None
-            finally:
-                _release_pg_thread_connection()
-
+        excluded = ("Process interrupted by server restart",)
+        per_service: list[tuple[str, dict[str, Any] | None]]
         if len(service_ids) > 1:
-            with ThreadPoolExecutor(
-                max_workers=min(4, len(service_ids)), thread_name_prefix="admin-cron-health"
-            ) as pool:
-                per_service = [
-                    fut.result()
-                    for fut in [
-                        pool.submit(contextvars.copy_context().run, _fetch_cron_for, sid) for sid in service_ids
-                    ]
-                ]
+            per_service = list(latest_cron_per_task_all(service_ids, exclude_error_messages=excluded).items())
+        elif service_ids:
+            try:
+                per_service = [(service_ids[0], latest_cron_per_task(service_ids[0], exclude_error_messages=excluded))]
+            except Exception:
+                per_service = [(service_ids[0], None)]
         else:
-            per_service = [_fetch_cron_for(sid) for sid in service_ids]
+            per_service = []
 
         for sid, per_task in per_service:
             if not per_task:

@@ -27,13 +27,13 @@ from backend.utils.router_utils import raise_internal
 logger = logging.getLogger(__name__)
 
 
-_FASTLY_COUNTS_TTL = 60.0
+_FASTLY_COUNTS_TTL = 300.0
 _FASTLY_COUNTS_STALE_TTL = 1800.0
 _FASTLY_COUNTS_CACHE: SWRTTLCache = SWRTTLCache(
     maxsize=256, ttl_seconds=_FASTLY_COUNTS_TTL, stale_ttl_seconds=_FASTLY_COUNTS_STALE_TTL
 )
 
-_CLICKHOUSE_COUNTS_TTL = 60.0
+_CLICKHOUSE_COUNTS_TTL = 300.0
 _CLICKHOUSE_COUNTS_STALE_TTL = 1800.0
 _CLICKHOUSE_COUNTS_CACHE: SWRTTLCache = SWRTTLCache(
     maxsize=256, ttl_seconds=_CLICKHOUSE_COUNTS_TTL, stale_ttl_seconds=_CLICKHOUSE_COUNTS_STALE_TTL
@@ -174,6 +174,49 @@ def _clickhouse_row_counts_per_bucket(
             fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
             trunc_fn = "toStartOfHour" if by == "hour" else "toStartOfDay"
             fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
+            start_utc = start.astimezone(UTC)
+            end_utc = end.astimezone(UTC)
+            whole_hours = (
+                start_utc.minute == 0
+                and start_utc.second == 0
+                and start_utc.microsecond == 0
+                and end_utc.minute == 0
+                and end_utc.second == 0
+                and end_utc.microsecond == 0
+            )
+            within_rollup_ttl = (datetime.now(UTC) - start_utc) <= timedelta(days=29)
+            query_fn = getattr(client, "query", None)
+
+            if by in ("hour", "day") and whole_hours and within_rollup_ttl:
+                rollup_sql = (
+                    f"SELECT formatDateTime({trunc_fn}(bucket_start, 'UTC'), '{fmt}') AS bucket, "
+                    "toUInt64(sum(row_count)) AS n "
+                    "FROM request_insight_hourly_v2_effective "
+                    "WHERE service_id = {service_id:String} "
+                    "  AND shape = 'misc' "
+                    f"  AND {fence} "
+                    "  AND bucket_start >= {start:DateTime('UTC')} "
+                    "  AND bucket_start < {end:DateTime('UTC')} "
+                    "GROUP BY bucket"
+                )
+                try:
+                    rollup_params = {"service_id": service_id, "start": start_utc, "end": end_utc}
+                    if callable(query_fn):
+                        r_res = query_fn(rollup_sql, parameters=rollup_params)
+                        r_rows = getattr(r_res, "result_rows", None) or []
+                        if r_rows:
+                            return {str(b): int(n) for b, n in r_rows}
+                    else:
+                        r_dicts = client.execute(rollup_sql, rollup_params)
+                        if r_dicts:
+                            return {
+                                str(r["bucket"]): int(r["n"])
+                                for r in r_dicts
+                                if isinstance(r, dict) and "bucket" in r and "n" in r
+                            }
+                except Exception as exc:
+                    logger.debug("[log-accounting] hourly rollup unavailable, falling back to request_facts: %s", exc)
+
             sql = (
                 f"SELECT formatDateTime({trunc_fn}(req_start_time, 'UTC'), '{fmt}') AS bucket, "
                 "count() AS n "
@@ -184,14 +227,13 @@ def _clickhouse_row_counts_per_bucket(
                 "  AND req_start_time < {end:DateTime64(3, 'UTC')} "
                 "GROUP BY bucket"
             )
-            query_fn = getattr(client, "query", None)
             if callable(query_fn):
                 res = query_fn(
                     sql,
                     parameters={
                         "service_id": service_id,
-                        "start": start.astimezone(UTC),
-                        "end": end.astimezone(UTC),
+                        "start": start_utc,
+                        "end": end_utc,
                     },
                 )
                 rows = getattr(res, "result_rows", None) or []
@@ -200,8 +242,8 @@ def _clickhouse_row_counts_per_bucket(
                 sql.replace("req_start_time", "event_timestamp"),
                 {
                     "service_id": service_id,
-                    "start": start.astimezone(UTC),
-                    "end": end.astimezone(UTC),
+                    "start": start_utc,
+                    "end": end_utc,
                 },
             )
             return {str(r["bucket"]): int(r["n"]) for r in (dict_rows or []) if "bucket" in r and "n" in r}

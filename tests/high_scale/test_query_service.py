@@ -569,7 +569,21 @@ def test_selected_reader_sections_attribute_real_dispatch_without_extra_queries(
     probes = 0
     if reader == "origin":
         timings, source = origin.aggregates(service, req, start, end, sections={"status_codes"})["section_timings"], "projection"  # fmt: skip
-        probes = 1
+        assert len(client.scopes) == 2 and len(timings) == 2
+        by_section = {t["section"]: t for t in timings}
+        assert set(by_section) == {"origin.status_codes", "origin.legacy_requests"}
+        assert by_section["origin.status_codes"]["activity"] == "compute"
+        assert by_section["origin.status_codes"]["source"] == "projection"
+        assert by_section["origin.legacy_requests"]["activity"] == "overhead"
+        assert by_section["origin.legacy_requests"]["source"] == "fact"
+        for scope in client.scopes:
+            assert scope["service_id"] == "service-test"
+        scope_by_id = {s["section_id"]: s for s in client.scopes}
+        for timing in timings:
+            assert timing["section_id"] in scope_by_id
+            assert timing["source"] == scope_by_id[timing["section_id"]]["source"]
+            assert timing["server_cpu_ms"] is None and timing["timing_kind"] == "client_section_wall"
+        return
     elif reader == "performance":
         timings, source = hs_performance.performance_aggregates(service, req, start, end, sections={"ttl_dist"}).section_timings, "projection"  # fmt: skip
     else:
@@ -698,13 +712,13 @@ def test_session_ctes_avoid_sibling_select_aliases_for_clickhouse_24_8() -> None
     import re
 
     expected_aliases = {
-        "_SESSIONS_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ts"),
-        "_SESSIONS_SLIM_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ts"),
-        "_SESSIONS_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_ev", "raw_bytes"),
+        "_SESSIONS_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_buckets"),
+        "_SESSIONS_SLIM_INDEX_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_buckets"),
+        "_SESSIONS_FAST_CTE": ("p_min_ms", "p_max_ms", "raw_buckets"),
     }
     for cte_name, aliases in expected_aliases.items():
         cte = getattr(hs_sessions, cte_name)
-        m = re.search(r"pair_grouped AS \(\s*SELECT(.*?)FROM raw_events\s+GROUP BY", cte, re.DOTALL)
+        m = re.search(r"pair_grouped AS \(\s*SELECT(.*?)FROM minute_buckets\s+GROUP BY", cte, re.DOTALL)
         assert m is not None, cte_name
         pair_grouped_select = m.group(1)
         for alias in aliases:
@@ -1013,7 +1027,11 @@ def test_session_enrichment_preserves_unknown_status(
 @pytest.mark.parametrize(
     ("sort_by", "flagged_only", "status_expression"),
     [
-        ("req_count", True, "bitShiftLeft(toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0), 7)"),
+        (
+            "req_count",
+            True,
+            "toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0) AS status_missing_flag",
+        ),
         (
             "unique_urls",
             False,
@@ -2852,9 +2870,11 @@ class _OriginClient:
             return []
         if "origin:semantic_versions" in sql:
             return [{"legacy_rows": self.legacy_rows}]
+        legacy = {"legacy_rows": self.legacy_rows}
         if "origin:summary" in sql:
             return [
                 {
+                    **legacy,
                     "requests": 10,
                     "misses": 6,
                     "passes": 2,
@@ -2871,22 +2891,29 @@ class _OriginClient:
                 }
             ]
         if "origin:timeseries" in sql:
-            return [{"time": "2026-09-14 10:00:00", "miss_count": 6, "value_q": [2500.0], "value_n": 6}]
+            return [{**legacy, "time": "2026-09-14 10:00:00", "miss_count": 6, "value_q": [2500.0], "value_n": 6}]
         if "origin:slow_urls" in sql:
-            return [{"value": "/slow", "requests": 5, "latency_q": [1000.0, 2500.0, 3000.0], "latency_n": 5}]
+            return [{**legacy, "value": "/slow", "requests": 5, "latency_q": [1000.0, 2500.0, 3000.0], "latency_n": 5}]
         if "origin:status_codes" in sql:
-            return [{"value": "503", "requests": 2, "total_requests": 10}]
+            return [{**legacy, "value": "503", "requests": 2, "total_requests": 10}]
         if "origin:path_breakdown" in sql:
-            return [{"value": "false", "requests": 4, "latency_q": [1200.0, 2400.0], "latency_n": 4}]
+            return [{**legacy, "value": "false", "requests": 4, "latency_q": [1200.0, 2400.0], "latency_n": 4}]
         if "origin:pop_latency" in sql:
             return [
-                {"value": "SJC", "requests": 4, "latency_q": [1000.0, 1000.0], "latency_n": 4},
-                {"value": "IAD", "requests": 3, "latency_q": [1200.0, 2000.0], "latency_n": 3},
-                {"value": "LAX", "requests": 3, "latency_q": [1500.0, 5000.0], "latency_n": 3},
+                {**legacy, "value": "SJC", "requests": 4, "latency_q": [1000.0, 1000.0], "latency_n": 4},
+                {**legacy, "value": "IAD", "requests": 3, "latency_q": [1200.0, 2000.0], "latency_n": 3},
+                {**legacy, "value": "LAX", "requests": 3, "latency_q": [1500.0, 5000.0], "latency_n": 3},
             ]
         if "origin:ip_health" in sql:
             return [
-                {"value": "203.0.113.1", "requests": 7, "origin_5xx": 1, "latency_q": [1000.0, 3000.0], "latency_n": 7}
+                {
+                    **legacy,
+                    "value": "203.0.113.1",
+                    "requests": 7,
+                    "origin_5xx": 1,
+                    "latency_q": [1000.0, 3000.0],
+                    "latency_n": 7,
+                }
             ]
         raise AssertionError(sql)
 
@@ -3019,8 +3046,8 @@ def test_shapes_all_origin_sections_from_bounded_projection_queries() -> None:
         "high_scale_batch_publications FINAL" in sql and params["service_id"] == "svc" for sql, params in client.calls
     )
     assert next(p for s, p in client.calls if "origin:slow_urls" in s)["limit"] == 20
-    assert [sql for sql, _ in client.calls if "origin:semantic_versions" in sql] == [client.calls[0][0]]
-    dim_queries = [sql for sql, _ in client.calls[1:] if "FROM origin_minute_dimensions" in sql]
+    assert not any("origin:semantic_versions" in sql for sql, _ in client.calls)
+    dim_queries = [sql for sql, _ in client.calls if "FROM origin_minute_dimensions" in sql]
     assert dim_queries and all(
         "sum(origin_minute_dimensions.requests)" in s and "sum(requests)" not in s for s in dim_queries
     )
@@ -3088,15 +3115,14 @@ def test_origin_filter_validation_section_gating_and_bucket_guards() -> None:
         None,
         sections={"summary"},
     )
-    assert "origin_minute_summary" in client.calls[0][0]
+    assert any("origin_minute_summary" in sql for sql, _ in client.calls)
 
     client.calls.clear()
     res = origin_aggregates(service, _origin_request(), None, None, sections={"summary"})
-    assert [sql.split(" */", 1)[0] for sql, _ in client.calls] == [
-        "/* origin:semantic_versions",
+    assert {sql.split(" */", 1)[0] for sql, _ in client.calls} == {
         "/* origin:summary",
         "/* origin:legacy_requests",
-    ]
+    }
     assert "summary" in res and "timeseries" not in res
 
     with pytest.raises(ValueError, match="_bot_name"):
@@ -3128,19 +3154,23 @@ def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts
         service, _origin_request(), "2026-09-14T10:00:00Z", "2026-09-14T11:00:00Z", sections=sections
     )
 
-    probe_sql, probe_params = client.calls[0]
-    assert "FROM origin_minute_summary" in probe_sql and "FROM origin_minute_dimensions" in probe_sql
-    assert "countIf(semantic_version < {origin_semantic_version:UInt8})" in probe_sql
-    assert probe_params["origin_semantic_version"] == ORIGIN_SEMANTIC_VERSION
-    assert probe_params["publication_domain"] == "origin_summary"
-    assert probe_params["dimension_publication_domain"] == "origin_dimensions"
-    section_sqls = [sql for sql, _ in client.calls[1:]]
+    projection_calls = [
+        (sql, params) for sql, params in client.calls if "origin_minute_" in sql and "request_facts" not in sql
+    ]
+    assert projection_calls
+    assert all(
+        "countIf(semantic_version < {origin_semantic_version:UInt8})" in sql
+        and params["origin_semantic_version"] == ORIGIN_SEMANTIC_VERSION
+        for sql, params in projection_calls
+    )
+    section_sqls = [sql for sql, _ in client.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
     assert len(section_sqls) == len(sections)
     assert all("request_facts" in sql and "origin_minute_" not in sql for sql in section_sqls)
     assert result["summary"]["has_data"] is False and result["summary"]["_approx"] is False
-    probe_timing, *section_timings = result["section_timings"]
-    assert probe_timing["section"] == "origin.semantic_versions" and probe_timing["activity"] == "overhead"
-    assert {t["source"] for t in section_timings} == {"fact"}
+    fact_timings = [
+        t for t in result["section_timings"] if t["section"] != "origin.legacy_requests" and t["source"] == "fact"
+    ]
+    assert len(fact_timings) == len(sections)
 
 
 @pytest.mark.no_postgres
@@ -3151,16 +3181,17 @@ def test_origin_unfiltered_range_with_only_current_projection_rows_reads_project
         service, _origin_request(), "2026-09-14T10:00:00Z", "2026-09-14T11:00:00Z", sections=_ALL_ORIGIN_SECTIONS
     )
 
-    probe_sql, probe_params = client.calls[0]
-    assert probe_sql.startswith("/* origin:semantic_versions */")
-    assert probe_params["origin_semantic_version"] == ORIGIN_SEMANTIC_VERSION
-    section_sqls = [sql for sql, _ in client.calls[1:] if "origin:legacy_requests" not in sql]
-    assert section_sqls and not any("semantic_versions" in sql for sql in section_sqls)
-    assert all("origin_minute_" in sql and "request_facts" not in sql for sql in section_sqls)
+    assert not any("origin:semantic_versions" in sql for sql, _ in client.calls)
+    section_sqls = [sql for sql, _ in client.calls if "origin:legacy_requests" not in sql]
+    assert section_sqls
+    assert all(
+        "origin_minute_" in sql
+        and "request_facts" not in sql
+        and "countIf(semantic_version < {origin_semantic_version:UInt8})" in sql
+        for sql in section_sqls
+    )
     assert result["summary"]["_approx"] is True and result["summary"]["ottfb_p95_ms"] == 2.5
-    probe_timing, *section_timings = result["section_timings"]
-    assert probe_timing["section"] == "origin.semantic_versions" and probe_timing["source"] == "projection"
-    section_timings = [t for t in section_timings if t["section"] != "origin.legacy_requests"]
+    section_timings = [t for t in result["section_timings"] if t["section"] != "origin.legacy_requests"]
     assert section_timings and {t["source"] for t in section_timings} == {"projection"}
 
 
@@ -5187,3 +5218,39 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
         assert "_sample_weight" in segment
     assert "e._sample_weight AS _sample_weight" in queries["shield_path_degradation"][0]
     assert "_sample_weight" in timeout_sql.split("prepared AS (", 1)[1].split(" FROM ", 1)[0]
+
+
+@pytest.mark.no_postgres
+def test_header_metrics_skips_rum_tables_when_disabled_and_uses_unpublished_clause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.clickhouse.client import PendingBatchSnapshot
+    from backend.high_scale import dashboard as hs_dashboard
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"rum_enabled": False})
+    client = FakeRealCHClient(
+        lambda _sql, _params: [
+            {
+                "domain": "request",
+                "part": "all",
+                "total_rows": 42,
+                "earliest_log_at": "2026-12-17T10:00:00Z",
+                "latest_log_at": "2026-12-17T11:00:00Z",
+            }
+        ],
+        pending=PendingBatchSnapshot(datetime(2026, 12, 17, 11, tzinfo=UTC), {}),
+    )
+    client.unpublished_batch_clause = lambda sid, dom, p: (  # type: ignore[attr-defined]
+        f"batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications PREWHERE updated_at >= '2026-12-17 10:59:00' WHERE service_id = {{service_id:String}} AND domain = {{{p}:String}})"
+    )
+    hs_dashboard._header_metrics_cache._cache.clear()
+    metrics = header_metrics(
+        HighScaleService(service_id="svc-no-rum", client=client, cursor_secret=b"s", request_watermark=None)
+    )
+    assert metrics["request"]["total_rows"] == 42
+    assert metrics["rum"] == {"earliest_log_at": None, "latest_log_at": None, "total_rows": 0, "last_sync_at": None}
+    assert len(client.calls) == 1
+    sql = client.calls[0][0]
+    assert "rum_vitals_facts" not in sql and "rum_error_facts" not in sql
+    assert "high_scale_batch_publications FINAL" not in sql

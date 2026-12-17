@@ -236,6 +236,7 @@ class ClickHouseClient:
         self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=4096)
         self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=4096)
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
+        self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
         self._pub_fence_lock = threading.Lock()
         self._http = httpx.Client(
@@ -424,6 +425,15 @@ class ClickHouseClient:
                 self._pub_fence_table_replicated = self._replicated_profile()
         return self._pub_fence_table_replicated
 
+    def _refresh_materialized_cf_keys_bg(self) -> None:
+        try:
+            ready_keys = self._probe_materialized_cf_keys()
+            with self._pub_fence_lock:
+                self._cf_materialized_cache = (time.monotonic(), ready_keys)
+        finally:
+            with self._pub_fence_lock:
+                self._cf_materialized_refreshing = False
+
     def _ready_materialized_cf_keys(self) -> frozenset[str]:
         if isinstance(self._http._transport, httpx.MockTransport):
             return _MATERIALIZED_CF_KEYS if getattr(self, "_enable_cf_rewrite_in_tests", False) else frozenset()
@@ -434,9 +444,15 @@ class ClickHouseClient:
             if self._cf_materialized_cache is not None:
                 cached_at, cached_val = self._cf_materialized_cache
                 if isinstance(cached_val, frozenset):
-                    ttl = 60.0 if cached_val >= _MATERIALIZED_CF_KEYS else 10.0
-                    if (now - cached_at) < ttl:
-                        return cached_val
+                    ttl = 600.0 if cached_val >= _MATERIALIZED_CF_KEYS else 60.0
+                    if (now - cached_at) >= ttl and not self._cf_materialized_refreshing:
+                        self._cf_materialized_refreshing = True
+                        threading.Thread(
+                            target=self._refresh_materialized_cf_keys_bg,
+                            name="ch-cf-mat-swr",
+                            daemon=True,
+                        ).start()
+                    return cached_val
             flight = self._cf_materialized_flight
             leader = flight is None
             if flight is None:
@@ -563,6 +579,46 @@ class ClickHouseClient:
     def _has_materialized_cf_columns(self) -> bool:
         return self._ready_materialized_cf_keys() >= _MATERIALIZED_CF_KEYS
 
+    @staticmethod
+    def _pending_delta_subquery(snapshot: PendingBatchSnapshot, service_cond: str, domain_cond: str) -> str:
+        cutoff = snapshot.taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
+        cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+        return (
+            "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+            f"PREWHERE updated_at >= {cutoff_sql} "
+            f"WHERE {service_cond} AND {domain_cond} "
+            "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible'"
+        )
+
+    def _valid_pending_ids(self, snapshot: PendingBatchSnapshot, dom: str) -> tuple[str, ...] | None:
+        pending_ids = snapshot.by_domain.get(dom, ())
+        if len(pending_ids) > _PUB_FENCE_MAX_IDS or not all(
+            isinstance(bid, str) and _PUB_FENCE_ID_RE.fullmatch(bid) for bid in pending_ids
+        ):
+            return None
+        return pending_ids
+
+    def unpublished_batch_clause(self, service_id: str, domain: str, domain_param: str) -> str | None:
+        """Return a non-FINAL ``batch_id`` predicate matching non-visible batches for ``domain``."""
+        if (
+            not service_id
+            or not domain
+            or self._replicated_profile()
+            or (snapshot := self._get_pending_batches(service_id)) is None
+            or self._publication_table_replicated()
+        ):
+            return None
+        pending_ids = self._valid_pending_ids(snapshot, domain)
+        if pending_ids is None:
+            return None
+        delta = self._pending_delta_subquery(
+            snapshot, "service_id = {service_id:String}", f"domain = {{{domain_param}:String}}"
+        )
+        if not pending_ids:
+            return f"batch_id IN ({delta})"
+        quoted = ", ".join(f"toUUID('{bid}')" for bid in pending_ids)
+        return f"(batch_id IN ({quoted}) OR batch_id IN ({delta}))"
+
     def rewrite_publication_fence(self, sql: str, params: dict | None = None, *, rewrite_cf: bool = True) -> str:
         """Swap the positive publication fence for a cached non-visible deny-list plus a since-snapshot delta check."""
         svc_id = (params or {}).get("service_id")
@@ -575,8 +631,6 @@ class ClickHouseClient:
             and (snapshot := self._get_pending_batches(svc_id)) is not None
             and not self._publication_table_replicated()
         ):
-            cutoff = snapshot.taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
-            cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
 
             def _replace_fence(match: re.Match[str]) -> str:
                 where_body = match.group(1)
@@ -593,22 +647,15 @@ class ClickHouseClient:
                 dom = domains[0].group(1) or (params or {}).get(domains[0].group(2))
                 if not isinstance(dom, str) or not dom:
                     return match.group(0)
-                pending_ids = snapshot.by_domain.get(dom, ())
-                if len(pending_ids) > _PUB_FENCE_MAX_IDS or not all(
-                    isinstance(bid, str) and _PUB_FENCE_ID_RE.fullmatch(bid) for bid in pending_ids
-                ):
+                pending_ids = self._valid_pending_ids(snapshot, dom)
+                if pending_ids is None:
                     return match.group(0)
-                delta = (
-                    "batch_id NOT IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
-                    f"PREWHERE updated_at >= {cutoff_sql} "
-                    f"WHERE {services[0].group(0)} AND {domains[0].group(0)} "
-                    "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
-                )
+                delta = self._pending_delta_subquery(snapshot, services[0].group(0), domains[0].group(0))
                 if not pending_ids:
-                    return f"({delta})"
+                    return f"(batch_id NOT IN ({delta}))"
                 # MergeTree can compare the literal before IN converts strings to the column type.
                 quoted = ", ".join(f"toUUID('{bid}')" for bid in pending_ids)
-                return f"(batch_id NOT IN ({quoted}) AND {delta})"
+                return f"(batch_id NOT IN ({quoted}) AND batch_id NOT IN ({delta}))"
 
             sql = _PUB_FENCE_RE.sub(_replace_fence, sql)
 

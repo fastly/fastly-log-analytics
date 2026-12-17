@@ -221,32 +221,6 @@ def compute_sync_status_cached(service_id: str | None) -> dict | None:
     high_scale_service = get_high_scale_service_registry().resolve(service_id)
     if high_scale_service is not None:
         metrics = header_metrics(high_scale_service)
-        try:
-            from backend.core.metadata.usage_log import latest_cron_per_task
-
-            latest_crons = latest_cron_per_task(service_id)
-            req_sync = None
-            for t in ("log_discovery", "ledger_sweep"):
-                if t in latest_crons and latest_crons[t].get("started_at"):
-                    ts = latest_crons[t]["started_at"]
-                    if req_sync is None or ts > req_sync:
-                        req_sync = ts
-            if req_sync and metrics.get("request"):
-                existing_req = metrics["request"].get("last_sync_at")
-                if not existing_req or str(req_sync) > str(existing_req):
-                    metrics["request"]["last_sync_at"] = req_sync
-            rum_sync = None
-            for t in ("rum_discovery", "ledger_rum_sweep"):
-                if t in latest_crons and latest_crons[t].get("started_at"):
-                    ts = latest_crons[t]["started_at"]
-                    if rum_sync is None or ts > rum_sync:
-                        rum_sync = ts
-            if rum_sync and metrics.get("rum"):
-                existing_rum = metrics["rum"].get("last_sync_at")
-                if not existing_rum or str(rum_sync) > str(existing_rum):
-                    metrics["rum"]["last_sync_at"] = rum_sync
-        except Exception:
-            pass
         return {
             "configured": True,
             **metrics,

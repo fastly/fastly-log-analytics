@@ -632,7 +632,7 @@ def test_assets_aggregates_strips_query_includes_zstd_and_reports_missing_fields
     )
     res = assets_aggregates(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z")
     dims_sql = next(s for s in sqls if "assets:summary_dims" in s)
-    assert "path_lower LIKE '%.js'" in dims_sql
+    assert "_asset_ext IN" in dims_sql and "'js', 'mjs', 'css'" in dims_sql
     assert "url_lower LIKE '%.js'" not in dims_sql
     assert "'zstd'" in dims_sql
     assert res.missing_fields == ["ttl", "resp_header_content_encoding"]

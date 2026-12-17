@@ -16,7 +16,7 @@ import {
   useFieldLabel,
   useLogFieldsCatalog,
 } from '@/hooks/useBootstrap'
-import { useDebouncedFilterPayload, useFilterUrlWriteback } from '@/hooks/useDashboardCards'
+import { useDebouncedFilterPayload } from '@/hooks/useDashboardCards'
 import { useDateFormat, useDerivedState, useLocalStorageString } from '@/hooks/useSSE'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -130,7 +130,6 @@ function QueryPageInner() {
     useShallow((state) => ({ startTime: state.startTime, endTime: state.endTime })),
   )
   const filterPayload = useDebouncedFilterPayload(true)
-  useFilterUrlWriteback()
   useViewMetricUrlSync()
 
   const hasUserRun = useRef(deepLinked)

@@ -75,25 +75,40 @@ _SESSIONS_INDEX_FAST_CTE = """
         FROM request_facts
         {where_clause}
     ),
+    minute_buckets AS (
+        SELECT
+            ip,
+            ja4,
+            intDiv(ts_ms, 60000) AS bucket_min,
+            toUInt64(min(ts_ms)) AS b_min_ms,
+            toUInt64(max(ts_ms)) AS b_max_ms,
+            toUInt64(count()) AS b_reqs,
+            toUInt8(max(has_rtt)) AS b_rtt,
+            toUInt8(max(has_edge)) AS b_edge,
+            toUInt8(max(has_esid)) AS b_esid,
+            toUInt8(max(has_cmcd)) AS b_cmcd
+        FROM raw_events
+        GROUP BY ip, ja4, bucket_min
+    ),
     pair_grouped AS (
         SELECT
             ip,
             ja4,
-            min(ts_ms) AS p_min_ms,
-            max(ts_ms) AS p_max_ms,
-            count() AS p_reqs,
-            max(has_rtt) AS p_rtt,
-            max(has_edge) AS p_edge,
-            max(has_esid) AS p_esid,
-            max(has_cmcd) AS p_cmcd,
-            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(ts_ms), CAST([], 'Array(UInt64)')) AS raw_ts
-        FROM raw_events
+            min(b_min_ms) AS p_min_ms,
+            max(b_max_ms) AS p_max_ms,
+            sum(b_reqs) AS p_reqs,
+            max(b_rtt) AS p_rtt,
+            max(b_edge) AS p_edge,
+            max(b_esid) AS p_esid,
+            max(b_cmcd) AS p_cmcd,
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
+        FROM minute_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (
         SELECT
             *,
-            arraySort(raw_ts) AS sorted_ts
+            arraySort(x -> x.1, raw_buckets) AS sorted_b
         FROM pair_grouped
     ),
     pair_sessions AS (
@@ -103,8 +118,8 @@ _SESSIONS_INDEX_FAST_CTE = """
                 intDiv(p_max_ms, 1000) - intDiv(p_min_ms, 1000) <= 1800,
                 [toUInt32(1)],
                 arrayFilter(
-                    i -> i = 1 OR toInt64(intDiv(sorted_ts[i], 1000)) - toInt64(intDiv(sorted_ts[i - 1], 1000)) > 1800,
-                    arrayEnumerate(sorted_ts)
+                    i -> i = 1 OR toInt64(intDiv(sorted_b[i].1, 1000)) - toInt64(intDiv(sorted_b[i - 1].2, 1000)) > 1800,
+                    arrayEnumerate(sorted_b)
                 )
             ) AS starts
         FROM pair_sorted
@@ -113,16 +128,20 @@ _SESSIONS_INDEX_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]])), 'UTC') AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_b[starts[sess_idx]].1)), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(
                 sess_idx = 0,
                 toInt64(p_max_ms),
-                toInt64(sorted_ts[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_ts)))])
+                toInt64(sorted_b[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_b)))].2)
             ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
                 toUInt64(p_reqs),
-                toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_ts)) - toInt64(starts[sess_idx]) + 1), 0))
+                toUInt64(arraySum(x -> x.3, arraySlice(
+                    sorted_b,
+                    greatest(toUInt64(starts[sess_idx]), 1),
+                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
+                )))
             ) AS req_count,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
@@ -154,21 +173,32 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         FROM request_facts
         PREWHERE {where}
     ),
+    minute_buckets AS (
+        SELECT
+            ip,
+            ja4,
+            intDiv(ts_ms, 60000) AS bucket_min,
+            toUInt64(min(ts_ms)) AS b_min_ms,
+            toUInt64(max(ts_ms)) AS b_max_ms,
+            toUInt64(count()) AS b_reqs
+        FROM raw_events
+        GROUP BY ip, ja4, bucket_min
+    ),
     pair_grouped AS (
         SELECT
             ip,
             ja4,
-            min(ts_ms) AS p_min_ms,
-            max(ts_ms) AS p_max_ms,
-            count() AS p_reqs,
-            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(ts_ms), CAST([], 'Array(UInt64)')) AS raw_ts
-        FROM raw_events
+            min(b_min_ms) AS p_min_ms,
+            max(b_max_ms) AS p_max_ms,
+            sum(b_reqs) AS p_reqs,
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
+        FROM minute_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (
         SELECT
             *,
-            arraySort(raw_ts) AS sorted_ts
+            arraySort(x -> x.1, raw_buckets) AS sorted_b
         FROM pair_grouped
     ),
     pair_sessions AS (
@@ -178,8 +208,8 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
                 intDiv(p_max_ms, 1000) - intDiv(p_min_ms, 1000) <= 1800,
                 [toUInt32(1)],
                 arrayFilter(
-                    i -> i = 1 OR toInt64(intDiv(sorted_ts[i], 1000)) - toInt64(intDiv(sorted_ts[i - 1], 1000)) > 1800,
-                    arrayEnumerate(sorted_ts)
+                    i -> i = 1 OR toInt64(intDiv(sorted_b[i].1, 1000)) - toInt64(intDiv(sorted_b[i - 1].2, 1000)) > 1800,
+                    arrayEnumerate(sorted_b)
                 )
             ) AS starts
         FROM pair_sorted
@@ -188,16 +218,20 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_ts[starts[sess_idx]])), 'UTC') AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_b[starts[sess_idx]].1)), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(
                 sess_idx = 0,
                 toInt64(p_max_ms),
-                toInt64(sorted_ts[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_ts)))])
+                toInt64(sorted_b[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_b)))].2)
             ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
                 toUInt64(p_reqs),
-                toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_ts)) - toInt64(starts[sess_idx]) + 1), 0))
+                toUInt64(arraySum(x -> x.3, arraySlice(
+                    sorted_b,
+                    greatest(toUInt64(starts[sess_idx]), 1),
+                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
+                )))
             ) AS req_count,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
@@ -227,44 +261,61 @@ _SESSIONS_FAST_CTE = """
             custom_fields['ja4'] AS ja4,
             toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
             toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
-            (bitShiftLeft(toUInt64(toUnixTimestamp64Milli({request_timestamp})), 8)
-                + bitShiftLeft(toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0), 7)
-                + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500), 6)
-                + bitShiftLeft(toUInt64(toInt32OrZero(custom_fields['status']) >= 500), 5)
-                + bitShiftLeft(toUInt64(lower(custom_fields['edge']) IN ('1', 'true')), 4)
-                + bitShiftLeft(toUInt64(lower(custom_fields['edge']) IN ('0', 'false')), 3)
-                + bitShiftLeft(toUInt64(toFloat64OrNull(custom_fields['tcp_rtt']) IS NOT NULL), 2)
-                + bitShiftLeft(toUInt64(custom_fields['edge_sid'] != ''), 1)
-                + toUInt64(cmcd['sid'] != '')) AS packed_ev
+            toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0) AS status_missing_flag,
+            toUInt64(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500) AS is_4xx,
+            toUInt64(toInt32OrZero(custom_fields['status']) >= 500) AS is_5xx,
+            toUInt64(lower(custom_fields['edge']) IN ('1', 'true')) AS is_edge,
+            toUInt64(lower(custom_fields['edge']) IN ('0', 'false')) AS is_shield,
+            toUInt8(toFloat64OrNull(custom_fields['tcp_rtt']) IS NOT NULL) AS has_rtt,
+            toUInt8(custom_fields['edge_sid'] != '') AS has_esid,
+            toUInt64(cmcd['sid'] != '') AS is_cmcd
         FROM request_facts
         {where_clause}
+    ),
+    minute_buckets AS (
+        SELECT
+            ip,
+            ja4,
+            intDiv(ts_ms, 60000) AS bucket_min,
+            toUInt64(min(ts_ms)) AS b_min_ms,
+            toUInt64(max(ts_ms)) AS b_max_ms,
+            toUInt64(count()) AS b_reqs,
+            toUInt64(sum(is_4xx)) AS b_4xx,
+            toUInt64(sum(is_5xx)) AS b_5xx,
+            toUInt64(sum(status_missing_flag)) AS b_missing,
+            toUInt64(sum(resp_bytes)) AS b_bytes,
+            toUInt64(sum(is_edge)) AS b_edge,
+            toUInt64(sum(is_shield)) AS b_shield,
+            toUInt8(max(has_rtt)) AS b_rtt,
+            toUInt8(max(has_esid)) AS b_esid,
+            toUInt64(sum(is_cmcd)) AS b_stream
+        FROM raw_events
+        GROUP BY ip, ja4, bucket_min
     ),
     pair_grouped AS (
         SELECT
             ip,
             ja4,
-            min(ts_ms) AS p_min_ms,
-            max(ts_ms) AS p_max_ms,
-            count() AS p_reqs,
-            sum(bitAnd(bitShiftRight(packed_ev, 6), 1)) AS p_4xx,
-            sum(bitAnd(bitShiftRight(packed_ev, 5), 1)) AS p_5xx,
-            sum(bitAnd(bitShiftRight(packed_ev, 7), 1)) AS p_missing,
-            sum(resp_bytes) AS p_bytes,
-            sum(bitAnd(bitShiftRight(packed_ev, 4), 1)) AS p_edge,
-            sum(bitAnd(bitShiftRight(packed_ev, 3), 1)) AS p_shield,
-            max(toUInt8(bitAnd(bitShiftRight(packed_ev, 2), 1))) AS p_rtt,
-            max(toUInt8(bitAnd(bitShiftRight(packed_ev, 1), 1))) AS p_esid,
-            sum(bitAnd(packed_ev, 1)) AS p_stream,
-            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(packed_ev), CAST([], 'Array(UInt64)')) AS raw_ev,
-            if(intDiv(max(ts_ms), 1000) - intDiv(min(ts_ms), 1000) > 1800, groupArray(resp_bytes), CAST([], 'Array(UInt64)')) AS raw_bytes
-        FROM raw_events
+            min(b_min_ms) AS p_min_ms,
+            max(b_max_ms) AS p_max_ms,
+            sum(b_reqs) AS p_reqs,
+            sum(b_4xx) AS p_4xx,
+            sum(b_5xx) AS p_5xx,
+            sum(b_missing) AS p_missing,
+            sum(b_bytes) AS p_bytes,
+            sum(b_edge) AS p_edge,
+            sum(b_shield) AS p_shield,
+            max(b_rtt) AS p_rtt,
+            max(b_esid) AS p_esid,
+            sum(b_stream) AS p_stream,
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs, b_4xx, b_5xx, b_missing, b_bytes, b_edge, b_shield, b_rtt, b_esid, b_stream)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8, UInt8, UInt64))')) AS raw_buckets
+        FROM minute_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (
         SELECT
             *,
-            arraySort(raw_ev) AS sorted_ev,
-            arraySort((b, e) -> e, raw_bytes, raw_ev) AS sorted_bytes
+            arraySort(x -> x.1, raw_buckets) AS sorted_b
         FROM pair_grouped
     ),
     pair_sessions AS (
@@ -274,8 +325,8 @@ _SESSIONS_FAST_CTE = """
                 intDiv(p_max_ms, 1000) - intDiv(p_min_ms, 1000) <= 1800,
                 [toUInt32(1)],
                 arrayFilter(
-                    i -> i = 1 OR toInt64(intDiv(bitShiftRight(sorted_ev[i], 8), 1000)) - toInt64(intDiv(bitShiftRight(sorted_ev[i - 1], 8), 1000)) > 1800,
-                    arrayEnumerate(sorted_ev)
+                    i -> i = 1 OR toInt64(intDiv(sorted_b[i].1, 1000)) - toInt64(intDiv(sorted_b[i - 1].2, 1000)) > 1800,
+                    arrayEnumerate(sorted_b)
                 )
             ) AS starts
         FROM pair_sorted
@@ -299,22 +350,13 @@ _SESSIONS_FAST_CTE = """
             sess_idx,
             if(
                 sess_idx = 0,
-                CAST([], 'Array(UInt64)'),
+                CAST([], 'Array(Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8, UInt8, UInt64))'),
                 arraySlice(
-                    sorted_ev,
+                    sorted_b,
                     greatest(toUInt64(starts[sess_idx]), 1),
-                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_ev)) - toInt64(starts[sess_idx]) + 1), 0))
+                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
                 )
-            ) AS s_ev,
-            if(
-                sess_idx = 0,
-                CAST([], 'Array(UInt64)'),
-                arraySlice(
-                    sorted_bytes,
-                    greatest(toUInt64(starts[sess_idx]), 1),
-                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_bytes)) - toInt64(starts[sess_idx]) + 1), 0))
-                )
-            ) AS s_bytes
+            ) AS s_b
         FROM pair_sessions
         ARRAY JOIN if(length(starts) <= 1, [toUInt32(0)], arrayEnumerate(starts)) AS sess_idx
     ),
@@ -322,18 +364,18 @@ _SESSIONS_FAST_CTE = """
         SELECT
             ip,
             ja4,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(bitShiftRight(s_ev[1], 8))), 'UTC') AS session_start,
-            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(bitShiftRight(s_ev[-1], 8))), 'UTC') AS session_end,
-            if(sess_idx = 0, toUInt64(p_reqs), toUInt64(length(s_ev))) AS req_count,
-            if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 6), 1), s_ev))) AS observed_4xx,
-            if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 5), 1), s_ev))) AS observed_5xx,
-            if(sess_idx = 0, toUInt64(p_missing), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 7), 1), s_ev))) AS status_missing,
-            if(sess_idx = 0, toUInt64(p_bytes), toUInt64(arraySum(s_bytes))) AS total_bytes,
-            if(sess_idx = 0, toUInt64(p_edge), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 4), 1), s_ev))) AS edge_count,
-            if(sess_idx = 0, toUInt64(p_shield), toUInt64(arraySum(x -> bitAnd(bitShiftRight(x, 3), 1), s_ev))) AS shield_count,
-            if(sess_idx = 0, toUInt8(p_rtt), toUInt8(arrayMax(x -> toUInt8(bitAnd(bitShiftRight(x, 2), 1)), s_ev))) AS has_rtt_row,
-            if(sess_idx = 0, toUInt8(p_esid), toUInt8(arrayMax(x -> toUInt8(bitAnd(bitShiftRight(x, 1), 1)), s_ev))) AS has_edge_sid_row,
-            if(sess_idx = 0, toUInt64(p_stream), toUInt64(arraySum(x -> bitAnd(x, 1), s_ev))) AS streaming_reqs,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(s_b[1].1)), 'UTC') AS session_start,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(s_b[-1].2)), 'UTC') AS session_end,
+            if(sess_idx = 0, toUInt64(p_reqs), toUInt64(arraySum(x -> x.3, s_b))) AS req_count,
+            if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> x.4, s_b))) AS observed_4xx,
+            if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> x.5, s_b))) AS observed_5xx,
+            if(sess_idx = 0, toUInt64(p_missing), toUInt64(arraySum(x -> x.6, s_b))) AS status_missing,
+            if(sess_idx = 0, toUInt64(p_bytes), toUInt64(arraySum(x -> x.7, s_b))) AS total_bytes,
+            if(sess_idx = 0, toUInt64(p_edge), toUInt64(arraySum(x -> x.8, s_b))) AS edge_count,
+            if(sess_idx = 0, toUInt64(p_shield), toUInt64(arraySum(x -> x.9, s_b))) AS shield_count,
+            if(sess_idx = 0, toUInt8(p_rtt), toUInt8(arrayMax(x -> x.10, s_b))) AS has_rtt_row,
+            if(sess_idx = 0, toUInt8(p_esid), toUInt8(arrayMax(x -> x.11, s_b))) AS has_edge_sid_row,
+            if(sess_idx = 0, toUInt64(p_stream), toUInt64(arraySum(x -> x.12, s_b))) AS streaming_reqs,
             if(sess_idx = 0, toUInt32(1), sess_idx) AS sid
         FROM sessions_sliced
     ),
@@ -680,11 +722,45 @@ def sessions_endpoint(
     if cached is not None:
         return {**cached, "sessions": [dict(r) for r in cached.get("sessions", [])]}
 
+    from backend import config as svcconfig
+
+    try:
+        svc_cfg = svcconfig.load_config(service.service_id)
+    except Exception:
+        svc_cfg = None
+
     def _compute() -> dict[str, Any]:
         if (cached_inner := _sessions_memo.get_with_telemetry(memo_key)) is not None:
             return cached_inner
-        outer_select = (
-            """
+        if svc_cfg is not None:
+            outer_select = (
+                """
+    SELECT *,
+           count() OVER () AS total_sessions,
+           toUInt8(0) AS any_rtt,
+           toUInt8(0) AS any_ja4,
+           toUInt8(0) AS any_edge,
+           toUInt8(0) AS any_edge_sid,
+           toUInt8(0) AS any_cmcd
+    FROM flagged_sessions
+    """
+                if use_slim_index and cte is fast_cte
+                else """
+    SELECT *,
+           count() OVER () AS total_sessions,
+           toUInt8(0) AS any_rtt,
+           toUInt8(0) AS any_ja4,
+           toUInt8(0) AS any_edge,
+           toUInt8(0) AS any_edge_sid,
+           toUInt8(0) AS any_cmcd
+    FROM flagged_sessions
+    WHERE (({streaming_only:UInt8} = 0) OR is_streaming = 1)
+      AND (({flagged_only:UInt8} = 0) OR flagged = 1)
+    """
+            )
+        else:
+            outer_select = (
+                """
     SELECT *,
            count() OVER () AS total_sessions,
            toUInt8(0) AS any_rtt,
@@ -694,8 +770,8 @@ def sessions_endpoint(
            toUInt8(0) AS any_cmcd
     FROM flagged_sessions
     """
-            if use_slim_index and cte is fast_cte
-            else """
+                if use_slim_index and cte is fast_cte
+                else """
     SELECT *,
            count() OVER () AS total_sessions,
            max(has_rtt_row) OVER () AS any_rtt,
@@ -707,7 +783,7 @@ def sessions_endpoint(
     WHERE (({streaming_only:UInt8} = 0) OR is_streaming = 1)
       AND (({flagged_only:UInt8} = 0) OR flagged = 1)
     """
-        )
+            )
         page_sql = (
             "/* sessions:page */ "
             + cte
@@ -750,12 +826,6 @@ def sessions_endpoint(
             session["flagged"] = None if session.get("flagged") is None else bool(session["flagged"])
             session["is_streaming"] = bool(session.get("is_streaming"))
             sessions.append(session)
-        from backend import config as svcconfig
-
-        try:
-            svc_cfg = svcconfig.load_config(service.service_id)
-        except Exception:
-            svc_cfg = None
         if svc_cfg is not None:
             active_fields = set(svcconfig.active_log_field_ids(svc_cfg))
             has_rtt = ("tcp_rtt" in active_fields) or ("client_rtt_us" in active_fields)

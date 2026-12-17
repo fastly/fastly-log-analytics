@@ -2291,6 +2291,8 @@ def test_mixed_parts_use_only_the_verified_insight_capture_expression(settings, 
 
 @pytest.mark.no_postgres
 def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_closed(settings, monkeypatch) -> None:
+    import time
+
     c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
     c._enable_cf_rewrite_in_tests = True
     queries: list[str] = []
@@ -2313,11 +2315,40 @@ def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_
         assert c._has_materialized_cf_columns() is False
 
         cached_at, _ = c._cf_materialized_cache
-        c._cf_materialized_cache = (cached_at - 10.5, expected)
+        c._cf_materialized_cache = (cached_at - 61.0, expected)
         fail = True
-        assert c._ready_materialized_cf_keys() == frozenset()
+        assert c._ready_materialized_cf_keys() == expected
+        deadline = time.monotonic() + 2.0
+        while c._cf_materialized_refreshing and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert len(queries) == 5
         assert c._ready_materialized_cf_keys() == frozenset() and len(queries) == 5
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_unpublished_batch_clause_avoids_final_subquery(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        snapshot = ch.PendingBatchSnapshot(
+            datetime(2026, 12, 17, 12, 0, tzinfo=UTC),
+            {"request": ("00000000-0000-4000-8000-000000000001",)},
+        )
+        monkeypatch.setattr(c, "_replicated_profile", lambda: False)
+        monkeypatch.setattr(c, "_publication_table_replicated", lambda: False)
+        monkeypatch.setattr(c, "_get_pending_batches", lambda _sid: snapshot)
+
+        with_pending = c.unpublished_batch_clause("svc-1", "request", "domain_0")
+        assert with_pending is not None
+        assert "toUUID('00000000-0000-4000-8000-000000000001')" in with_pending
+        assert "high_scale_batch_publications PREWHERE updated_at >= " in with_pending
+        assert "high_scale_batch_publications FINAL" not in with_pending
+
+        empty_clause = c.unpublished_batch_clause("svc-1", "rum_vitals", "domain_1")
+        assert empty_clause is not None
+        assert empty_clause.startswith("batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications ")
+        assert "FINAL" not in empty_clause
     finally:
         c.close()
 

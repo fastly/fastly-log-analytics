@@ -67,6 +67,8 @@ def stub_cron_run(monkeypatch) -> dict[str, MagicMock]:
     monkeypatch.setattr("backend.utils.tunnel.get_tunnel_manager", lambda: mgr)
     invites = MagicMock(return_value=[])
     monkeypatch.setattr("backend.core.share_db.get_remote_invites", invites)
+    sessions = MagicMock(return_value=[])
+    monkeypatch.setattr("backend.core.share_db.get_all_sessions", sessions)
     return {
         "start": start,
         "log": log,
@@ -74,6 +76,7 @@ def stub_cron_run(monkeypatch) -> dict[str, MagicMock]:
         "hs_reg": hs_reg,
         "mgr": mgr,
         "invites": invites,
+        "sessions": sessions,
         "get_status": get_status,
     }
 
@@ -131,9 +134,17 @@ def test_success_admin_only_logs_and_records(monkeypatch, stub_source, stub_cron
 
 
 def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub_cron_run):
+    from datetime import UTC, datetime
+
+    now_iso = datetime.now(UTC).isoformat()
     stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["sessions"].return_value = [
+        {"invite_id": "inv-1", "last_active_time": now_iso},
+        {"invite_id": "inv-2", "last_active_time": now_iso},
+    ]
     stub_cron_run["invites"].return_value = [
         {
+            "id": "inv-1",
             "revoked": 0,
             "expires_at": None,
             "service_ids": ["svc-1"],
@@ -143,6 +154,7 @@ def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub
             "query_window_hours": 24,
         },
         {
+            "id": "inv-2",
             "revoked": 0,
             "expires_at": None,
             "service_ids": ["svc-1"],
@@ -219,8 +231,10 @@ def test_adaptive_shape_applies_to_analyst_warms(monkeypatch, stub_source, stub_
     earliest = (datetime.now(UTC) - timedelta(days=10)).isoformat()
     stub_cron_run["get_status"].return_value = {"earliest_log_at": earliest}
     stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["sessions"].return_value = [{"invite_id": "inv-1", "last_active_time": datetime.now(UTC).isoformat()}]
     stub_cron_run["invites"].return_value = [
         {
+            "id": "inv-1",
             "revoked": 0,
             "expires_at": None,
             "service_ids": ["svc-1"],
@@ -343,24 +357,36 @@ def _inv(**over) -> dict:
 def test_active_analyst_shapes_filters_and_dedups(monkeypatch):
     from datetime import UTC, datetime, timedelta
 
-    past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    now = datetime.now(UTC)
+    past = (now - timedelta(days=1)).isoformat()
     invites = [
-        _inv(query_window_hours=24),
-        _inv(query_window_hours=24),
-        _inv(query_window_hours=24, pii_policy={"mask_ips": True}),
-        _inv(revoked=1, query_window_hours=24),
-        _inv(expires_at=past, query_window_hours=24),
-        _inv(service_ids=["svc-2"], query_window_hours=24),
+        _inv(id="i1", query_window_hours=24),
+        _inv(id="i2", query_window_hours=24),
+        _inv(id="i3", query_window_hours=24, pii_policy={"mask_ips": True}),
+        _inv(id="i4", revoked=1, query_window_hours=24),
+        _inv(id="i5", expires_at=past, query_window_hours=24),
+        _inv(id="i6", service_ids=["svc-2"], query_window_hours=24),
     ]
     monkeypatch.setattr("backend.core.share_db.get_remote_invites", lambda: invites)
+    monkeypatch.setattr(
+        "backend.core.share_db.get_all_sessions",
+        lambda: [{"invite_id": f"i{n}", "last_active_time": now.isoformat()} for n in range(1, 7)],
+    )
 
     shapes = insights_prewarmer._active_analyst_shapes("svc-1")
     assert set(shapes) == {(None, None, 24, False), (None, None, 24, True)}
 
 
 def test_active_analyst_shapes_caps(monkeypatch, caplog):
-    invites = [_inv(query_window_hours=h) for h in range(1, insights_prewarmer._MAX_ANALYST_SHAPES + 5)]
+    from datetime import UTC, datetime
+
+    now_iso = datetime.now(UTC).isoformat()
+    invites = [_inv(id=f"inv-{h}", query_window_hours=h) for h in range(1, insights_prewarmer._MAX_ANALYST_SHAPES + 5)]
     monkeypatch.setattr("backend.core.share_db.get_remote_invites", lambda: invites)
+    monkeypatch.setattr(
+        "backend.core.share_db.get_all_sessions",
+        lambda: [{"invite_id": inv["id"], "last_active_time": now_iso} for inv in invites],
+    )
 
     with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
         shapes = insights_prewarmer._active_analyst_shapes("svc-1")
@@ -566,10 +592,17 @@ def test_runs_anyway_when_cache_would_go_cold(monkeypatch, stub_source, stub_cro
 
 
 def test_forced_run_does_not_stop_early_between_shapes(monkeypatch, stub_source, stub_cron_run):
+    from datetime import UTC, datetime
+
+    now_iso = datetime.now(UTC).isoformat()
     stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["sessions"].return_value = [
+        {"invite_id": "inv-1", "last_active_time": now_iso},
+        {"invite_id": "inv-2", "last_active_time": now_iso},
+    ]
     stub_cron_run["invites"].return_value = [
-        {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
-        {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 168},
+        {"id": "inv-1", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
+        {"id": "inv-2", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 168},
     ]
     get_insights_mock = MagicMock(return_value={})
     monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
@@ -582,10 +615,17 @@ def test_forced_run_does_not_stop_early_between_shapes(monkeypatch, stub_source,
 
 
 def test_stops_early_between_shapes_when_ingest_starts(monkeypatch, stub_source, stub_cron_run, caplog):
+    from datetime import UTC, datetime
+
+    now_iso = datetime.now(UTC).isoformat()
     stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["sessions"].return_value = [
+        {"invite_id": "inv-1", "last_active_time": now_iso},
+        {"invite_id": "inv-2", "last_active_time": now_iso},
+    ]
     stub_cron_run["invites"].return_value = [
-        {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
-        {"revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 168},
+        {"id": "inv-1", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
+        {"id": "inv-2", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 168},
     ]
     calls: list[dict] = []
 
@@ -679,10 +719,13 @@ def test_demand_driven_warms_when_active_within_window(monkeypatch, stub_source,
 
 def test_demand_driven_resumes_after_new_request_and_warms_analyst_shapes(monkeypatch, stub_source, stub_cron_run):
     import time
+    from datetime import UTC, datetime
 
     stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["sessions"].return_value = [{"invite_id": "inv-1", "last_active_time": datetime.now(UTC).isoformat()}]
     stub_cron_run["invites"].return_value = [
         {
+            "id": "inv-1",
             "revoked": 0,
             "expires_at": None,
             "service_ids": ["svc-1"],
@@ -734,6 +777,32 @@ def test_demand_driven_idle_minutes_setting_and_env(monkeypatch, stub_source, st
     insights_prewarmer._last_insights_request.clear()
     insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
     assert get_insights_mock.call_count == 2
+
+
+def test_skips_analyst_invites_without_recent_active_session(monkeypatch, stub_source, stub_cron_run):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    stub_cron_run["mgr"].is_sharing_active.return_value = True
+    stub_cron_run["invites"].return_value = [
+        {"id": "inv-active", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 24},
+        {"id": "inv-stale", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 48},
+        {"id": "inv-unused", "revoked": 0, "service_ids": ["svc-1"], "query_window_hours": 168},
+    ]
+    stub_cron_run["sessions"].return_value = [
+        {"invite_id": "inv-active", "last_active_time": (now - timedelta(minutes=5)).isoformat()},
+        {"invite_id": "inv-stale", "last_active_time": (now - timedelta(minutes=45)).isoformat()},
+    ]
+    get_insights_mock = MagicMock(return_value={})
+    monkeypatch.setattr("backend.high_scale.insights.insights_endpoint", get_insights_mock)
+
+    insights_prewarmer._run_insights_prewarmer.__wrapped__("svc-1")
+
+    assert get_insights_mock.call_count == 2
+    keys = [
+        c.kwargs.get("clamp_cache_key") for c in get_insights_mock.call_args_list if c.kwargs.get("clamp_cache_key")
+    ]
+    assert keys == ["||24"]
 
 
 @pytest.mark.asyncio

@@ -498,7 +498,7 @@ def test_unrequested_legacy_dimension_cannot_certify_mixed_origin_coverage(secti
     svc = HighScaleService(service_id="svc-legacy", client=client, cursor_secret=b"s", request_watermark=None)
     result = origin_aggregates(svc, SimpleNamespace(filters={}), None, None, sections=sections)
     assert not result["slow_urls"]["rows"]
-    assert len([sql for sql, _ in client.calls if "origin:semantic_versions" not in sql]) == 1
+    assert len([sql for sql, _ in client.calls if "origin:legacy_requests" not in sql]) == 1
 
 
 @pytest.mark.no_postgres
@@ -621,7 +621,7 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     res_hit = origin_aggregates(svc, req, "2026-11-24T10:57:00Z", "2026-11-25T10:57:00Z", sections=sections)
     assert len(client.calls) == calls_before
     assert res_hit["is_cached"] is True
-    assert calls_before == 4
+    assert calls_before == 3
     for suffix in ("10.100", "45.900", "45.900"):
         origin_aggregates(svc, req, f"2026-11-24T10:57:{suffix}Z", "2026-11-25T10:57:00Z", sections={"summary"})
     assert len(client.calls) == calls_before + 2

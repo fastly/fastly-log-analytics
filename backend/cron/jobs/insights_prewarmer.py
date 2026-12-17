@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from backend.cron.scheduler import (
     _display_label,
@@ -79,13 +79,28 @@ def _analyst_prewarm_enabled() -> bool:
     return os.environ.get("INSIGHTS_PREWARM_ANALYST", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _active_analyst_shapes(service_id: str) -> list[tuple[str | None, str | None, int | None, bool]]:
+def _active_analyst_shapes(
+    service_id: str, *, idle_minutes: float | None = None
+) -> list[tuple[str | None, str | None, int | None, bool]]:
     from backend.core import share_db
     from backend.utils.date_utils import parse_iso_utc
 
     now = datetime.now(UTC)
+    window_mins = idle_minutes if idle_minutes is not None else DEFAULT_PREWARM_IDLE_MINUTES
+    cutoff = now - timedelta(minutes=window_mins)
+    active_invite_ids = {
+        str(sess["invite_id"])
+        for sess in share_db.get_all_sessions()
+        if sess.get("invite_id")
+        and (ts := parse_iso_utc(sess.get("last_active_time") or sess.get("login_time"))) is not None
+        and ts >= cutoff
+    }
+    if not active_invite_ids:
+        return []
     shapes: set[tuple[str | None, str | None, int | None, bool]] = set()
     for inv in share_db.get_remote_invites():
+        if str(inv.get("id") or "") not in active_invite_ids:
+            continue
         if inv.get("revoked") or service_id not in (inv.get("service_ids") or []):
             continue
         if (exp := inv.get("expires_at")) and (pe := parse_iso_utc(exp)) is not None and pe < now:
@@ -171,7 +186,7 @@ def _run_insights_prewarmer(service_id: str) -> None:
         stopped_for: str | None = None
         complete = True
         if _analyst_prewarm_enabled() and get_tunnel_manager().is_sharing_active():
-            for qs, qe, qwh, mask in _active_analyst_shapes(service_id):
+            for qs, qe, qwh, mask in _active_analyst_shapes(service_id, idle_minutes=idle_mins):
                 if not must_run and (stopped_for := _running_ingest(service_id)) is not None:
                     logger.info(
                         "[insights-prewarmer] %s: stopping early — %s started mid-tick", service_id, stopped_for

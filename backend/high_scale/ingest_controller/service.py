@@ -700,14 +700,42 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
 _memo = ResponseMemo(ttl=30.0, maxsize=128)
 _response_cache = _memo.cache
 _CacheRegistry.register("high_scale.assets._response_cache", _response_cache)
-_ASSET_TYPE_CASE = """CASE
-    WHEN path_lower LIKE '%.png' OR path_lower LIKE '%.jpg' OR path_lower LIKE '%.jpeg' OR path_lower LIKE '%.gif' OR path_lower LIKE '%.svg' OR path_lower LIKE '%.webp' OR path_lower LIKE '%.ico' THEN 'Images'
-    WHEN path_lower LIKE '%.pdf' OR path_lower LIKE '%.doc' OR path_lower LIKE '%.docx' OR path_lower LIKE '%.xls' OR path_lower LIKE '%.xlsx' OR path_lower LIKE '%.ppt' OR path_lower LIKE '%.pptx' OR path_lower LIKE '%.txt' OR path_lower LIKE '%.csv' OR path_lower LIKE '%.zip' OR path_lower LIKE '%.tar' OR path_lower LIKE '%.gz' OR path_lower LIKE '%.tgz' OR path_lower LIKE '%.rar' OR path_lower LIKE '%.7z' THEN 'Documents'
-    WHEN path_lower LIKE '%.js' OR path_lower LIKE '%.mjs' OR path_lower LIKE '%.css' THEN 'JavaScript/CSS'
-    WHEN path_lower LIKE '%.woff' OR path_lower LIKE '%.woff2' OR path_lower LIKE '%.ttf' OR path_lower LIKE '%.otf' OR path_lower LIKE '%.eot' THEN 'Fonts'
-    WHEN path_lower LIKE '%.m3u8' OR path_lower LIKE '%.ts' OR path_lower LIKE '%.mp4' OR path_lower LIKE '%.m4s' OR path_lower LIKE '%.webm' THEN 'Video'
-    ELSE 'API/Dynamic'
-END"""
+_ASSET_TYPE_CASE = """multiIf(
+    _asset_ext IN ('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico'), 'Images',
+    _asset_ext IN ('pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'zip', 'tar', 'gz', 'tgz', 'rar', '7z'), 'Documents',
+    _asset_ext IN ('js', 'mjs', 'css'), 'JavaScript/CSS',
+    _asset_ext IN ('woff', 'woff2', 'ttf', 'otf', 'eot'), 'Fonts',
+    _asset_ext IN ('m3u8', 'ts', 'mp4', 'm4s', 'webm'), 'Video',
+    'API/Dynamic'
+)"""
+_EXT_WITH_CTE = f"""WITH
+    lower(splitByChar('#', splitByChar('?', url)[1])[1]) AS path_lower,
+    arrayElement(splitByChar('/', path_lower), -1) AS _asset_fname,
+    if(position(_asset_fname, '.') > 0, arrayElement(splitByChar('.', _asset_fname), -1), '') AS _asset_ext,
+    if(trimBoth(custom_fields['cache']) != '', upper(trimBoth(custom_fields['cache'])), 'UNKNOWN') AS _asset_cache,
+    {_ASSET_TYPE_CASE} AS asset_type"""
+_COMPRESSIBLE_EXTS = "('js', 'mjs', 'css', 'svg', 'html', 'json')"
+_STATIC_ASSET_EXTS = (
+    "('png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', "
+    "'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'zip', 'tar', 'gz', 'tgz', 'rar', '7z', "
+    "'js', 'mjs', 'css', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'm3u8', 'ts', 'mp4', 'm4s', 'webm')"
+)
+
+
+def _assets_from_clause(
+    base_clauses: list[str],
+    filter_clauses: list[str],
+    branch_clauses: list[str],
+    *,
+    is_real_ch: bool,
+) -> str:
+    where_clauses = [*filter_clauses, *branch_clauses]
+    if is_real_ch:
+        where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        return f"FROM request_facts PREWHERE {' AND '.join(base_clauses)}{where_sql}"
+    all_clauses = [*base_clauses, *where_clauses]
+    return f"FROM request_facts WHERE {' AND '.join(all_clauses)}"
+
 
 from backend.repositories.utils.response_shaping.domains import compute_summary_from_dims  # noqa: E402
 
@@ -769,89 +797,71 @@ def assets_aggregates(
             "event_timestamp < {end_time:DateTime64(3)}",
             "url != ''",
         ]
-        if is_real_ch:
-            where_extra = f" WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
-            raw_from = f"FROM request_facts PREWHERE {' AND '.join(base_clauses)}{where_extra}"
-        else:
-            where = " AND ".join([*base_clauses, *filter_clauses])
-            raw_from = f"FROM request_facts WHERE {where}"
         params: dict[str, Any] = {
             "service_id": service.service_id,
             "start_time": start_dt,
             "end_time": end_dt,
             **filter_params,
         }
-        enriched_cte = f"""
-            WITH grouped_raw AS (
-                SELECT url,
-                       if(trimBoth(custom_fields['cache']) != '', upper(trimBoth(custom_fields['cache'])), 'UNKNOWN') AS cache,
-                       custom_fields['resp_header_content_encoding'] AS content_encoding,
-                       if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) AS status,
-                       count() AS req_cnt, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS sum_bytes,
-                       countIf(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS ttl_gaps,
-                       countIf(custom_fields['_fla_encoding_captured_v1'] != '1') AS encoding_gaps,
-                       sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0)) AS sum_ttl,
-                       countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) AS cnt_ttl
-                {raw_from} GROUP BY url, cache, content_encoding, status
-            ),
-            grouped_base AS (
-                SELECT url, cache, content_encoding, status, req_cnt, sum_bytes, sum_ttl, cnt_ttl,
-                       ttl_gaps, encoding_gaps,
-                       lower(url) AS url_lower,
-                       lower(splitByChar('#', splitByChar('?', url)[1])[1]) AS path_lower,
-                       lower(content_encoding) AS enc_lower
-                FROM grouped_raw
-            ),
-            assets_enriched AS (
-                SELECT url, path_lower, cache, content_encoding, status, req_cnt, sum_bytes, sum_ttl, cnt_ttl,
-                       ttl_gaps, encoding_gaps,
-                       {_ASSET_TYPE_CASE} AS asset_type,
-                       if(enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
-                       if(path_lower LIKE '%.js' OR path_lower LIKE '%.mjs' OR path_lower LIKE '%.css'
-                          OR path_lower LIKE '%.svg' OR path_lower LIKE '%.html' OR path_lower LIKE '%.json', 1, 0) AS is_compressible
-                FROM grouped_base
-            )"""
+        dims_from = _assets_from_clause(base_clauses, filter_clauses, [], is_real_ch=is_real_ch)
+        large_from = _assets_from_clause(
+            base_clauses,
+            filter_clauses,
+            [
+                "lower(custom_fields['resp_header_content_encoding']) NOT IN ('gzip', 'br', 'deflate', 'zstd')",
+                "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)",
+                f"_asset_ext IN {_COMPRESSIBLE_EXTS}",
+            ],
+            is_real_ch=is_real_ch,
+        )
+        low_ttl_from = _assets_from_clause(
+            base_clauses,
+            filter_clauses,
+            [
+                ch_outcome_in("_asset_cache", "miss"),
+                f"_asset_ext IN {_STATIC_ASSET_EXTS}",
+                "asset_type != 'API/Dynamic'",
+            ],
+            is_real_ch=is_real_ch,
+        )
         dims_sql = f"""
             /* assets:summary_dims */
-            {enriched_cte}
-            SELECT asset_type, cache AS cache_status,
-                   CASE WHEN lower(content_encoding) LIKE '%br%' THEN 'br'
-                        WHEN lower(content_encoding) LIKE '%gzip%' THEN 'gzip'
-                        WHEN lower(content_encoding) LIKE '%zstd%' THEN 'zstd'
-                        WHEN content_encoding != '' THEN content_encoding
+            {_EXT_WITH_CTE}
+            SELECT asset_type,
+                   _asset_cache AS cache_status,
+                   CASE WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%br%' THEN 'br'
+                        WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%gzip%' THEN 'gzip'
+                        WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%zstd%' THEN 'zstd'
+                        WHEN custom_fields['resp_header_content_encoding'] != '' THEN custom_fields['resp_header_content_encoding']
                         ELSE 'uncompressed' END AS content_encoding_norm,
-                   is_compressed, is_compressible,
-                   sum(ttl_gaps) AS missing_ttl, sum(encoding_gaps) AS missing_encoding,
-                   toInt64(sum(req_cnt)) AS requests, toInt64(sum(sum_bytes)) AS bytes
-            FROM assets_enriched
+                   if(lower(custom_fields['resp_header_content_encoding']) IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
+                   if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS is_compressible,
+                   countIf(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS missing_ttl,
+                   countIf(custom_fields['_fla_encoding_captured_v1'] != '1') AS missing_encoding,
+                   toInt64(count()) AS requests,
+                   toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS bytes
+            {dims_from}
             GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
         """
         hotspots_sql = f"""
             /* assets:hotspots */
-            {enriched_cte}
+            {_EXT_WITH_CTE}
             SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
-                SELECT 'large' AS kind, url, toInt64(sum(req_cnt)) AS requests,
-                       toFloat64(sum(sum_bytes)) / nullIf(toFloat64(sum(req_cnt)), 0.0) AS metric_float,
-                       toInt64(sum(sum_bytes)) AS total_bytes, toInt32(status) AS status,
+                SELECT 'large' AS kind, url, toInt64(count()) AS requests,
+                       toFloat64(sum(toInt64OrZero(custom_fields['resp_bytes']))) / nullIf(toFloat64(count()), 0.0) AS metric_float,
+                       toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS total_bytes,
+                       toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS status,
                        any(asset_type) AS asset_type
-                FROM assets_enriched
-                WHERE is_compressed = 0 AND is_compressible = 1 AND status NOT IN (304, 204)
-                  AND (path_lower LIKE '%.js'
-                       OR path_lower LIKE '%.mjs'
-                       OR path_lower LIKE '%.css'
-                       OR path_lower LIKE '%.svg'
-                       OR path_lower LIKE '%.html'
-                       OR path_lower LIKE '%.json')
+                {large_from}
                 GROUP BY url, status HAVING metric_float >= 10240 ORDER BY total_bytes DESC LIMIT 20
             )
             UNION ALL
             SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
-                SELECT 'low_ttl' AS kind, url, toInt64(sum(req_cnt)) AS requests,
-                       toFloat64(sum(sum_ttl)) / nullIf(toFloat64(sum(cnt_ttl)), 0.0) AS metric_float,
+                SELECT 'low_ttl' AS kind, url, toInt64(count()) AS requests,
+                       toFloat64(sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0))) / nullIf(toFloat64(countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL)), 0.0) AS metric_float,
                        toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
-                FROM assets_enriched
-                WHERE {ch_outcome_in("cache", "miss")} AND asset_type != 'API/Dynamic'
-                GROUP BY url, asset_type HAVING sum(cnt_ttl) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
+                {low_ttl_from}
+                GROUP BY url, asset_type HAVING countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
             )
         """
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:

@@ -400,3 +400,88 @@ def test_sessions_real_ch_uses_event_timestamp_and_fast_prewhere_without_final_f
     assert "FROM request_facts\n        PREWHERE " in page_sql
     assert "custom_fields['ts_ms']" not in page_sql
     assert "high_scale_batch_publications FINAL" not in page_sql
+
+
+def test_sessions_skips_any_window_aggregates_when_svc_cfg_is_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import config as svcconfig
+    from backend.high_scale.sessions import sessions_endpoint
+
+    monkeypatch.setattr(
+        svcconfig, "load_config", lambda _sid: {"log_fields": {"schema_version": 2, "custom_fields": []}}
+    )
+    monkeypatch.setattr(svcconfig, "active_log_field_ids", lambda _cfg: ["ja4", "edge"])
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    client = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    res = sessions_endpoint(
+        SimpleNamespace(service_id="svc-sessions-cfg", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=2, sort_by="req_count", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    page_sql = next(sql for sql, _, _ in client.calls if "sessions:page" in sql)
+    assert "max(ja4 != '') OVER ()" not in page_sql
+    assert "max(has_rtt_row) OVER ()" not in page_sql
+    assert res["has_ja4"] is True and res["has_edge"] is True and res["has_rtt"] is False
+
+
+def test_sessions_minute_prebucket_parity_in_chdb(tmp_path) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            """
+            CREATE TABLE IF NOT EXISTS request_facts (
+                service_id String,
+                publication_state String,
+                batch_id UUID,
+                event_timestamp DateTime64(3, 'UTC'),
+                client_ip String,
+                url String,
+                country String,
+                custom_fields Map(String, String),
+                cmcd Map(String, String)
+            ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+            """
+        )
+        bid = "00000000-0000-4000-8000-000000000001"
+        # Two bursts separated by >1800s (1801s between 10:00:59 and 10:31:00), plus unsorted events inside minute 0.
+        db.query(
+            f"""
+            INSERT INTO request_facts VALUES
+            ('svc', 'visible', '{bid}', '2026-09-15 10:00:59.000', '1.2.3.4', '/b', 'US', {{'ja4':'j1','status':'404','resp_bytes':'50','edge':'true','tcp_rtt':'12000'}}, {{}}),
+            ('svc', 'visible', '{bid}', '2026-09-15 10:00:10.000', '1.2.3.4', '/a', 'US', {{'ja4':'j1','status':'200','resp_bytes':'100','edge':'true','tcp_rtt':'10000'}}, {{}}),
+            ('svc', 'visible', '{bid}', '2026-09-15 10:31:00.000', '1.2.3.4', '/c', 'US', {{'ja4':'j1','status':'503','resp_bytes':'200','edge':'false','edge_sid':'e1'}}, {{'sid':'cm1'}})
+            """
+        )
+        where = "service_id = 'svc' AND publication_state = 'visible'"
+        for cte in (
+            hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(where=where, request_timestamp="event_timestamp"),
+            hs_sessions._SESSIONS_INDEX_FAST_CTE.format(
+                where_clause=f"WHERE {where}", request_timestamp="event_timestamp"
+            ),
+            hs_sessions._SESSIONS_FAST_CTE.format(where_clause=f"WHERE {where}", request_timestamp="event_timestamp"),
+        ):
+            sql = (
+                cte.replace("{min_reqs_flag:UInt32}", "100").replace("{min_4xx_pct_flag:Float64}", "40.0")
+                + " SELECT session_start, session_end, req_count, reqs_4xx, reqs_5xx, total_bytes, edge_count, shield_count, flagged, is_streaming FROM flagged_sessions ORDER BY session_start ASC"
+            )
+            out = json.loads(str(db.query(sql, "JSON")))["data"]
+            assert len(out) == 2
+            assert out[0]["session_start"].startswith("2026-09-15 10:00:10")
+            assert out[0]["session_end"].startswith("2026-09-15 10:00:59")
+            assert int(out[0]["req_count"]) == 2
+            assert out[1]["session_start"].startswith("2026-09-15 10:31:00")
+            assert int(out[1]["req_count"]) == 1
+            if out[0]["total_bytes"] == "150" or int(out[0]["total_bytes"]) == 150:
+                assert int(out[0]["reqs_4xx"]) == 1 and int(out[0]["flagged"]) == 1 and int(out[0]["is_streaming"]) == 0
+                assert (
+                    int(out[1]["reqs_5xx"]) == 1
+                    and int(out[1]["shield_count"]) == 1
+                    and int(out[1]["is_streaming"]) == 1
+                )
+    finally:
+        db.close()

@@ -249,6 +249,56 @@ def test_log_accounting_degrades_on_fastly_401_and_raises_502_on_other_errors(mo
     assert exc_info.value.status_code == 502
 
 
+@pytest.mark.no_postgres
+def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypatch):
+    from backend import config as svcconfig
+    from backend.core import metadata
+    from backend.repositories import value as value_repo
+    from backend.services import log_accounting as _la
+
+    _la._CLICKHOUSE_COUNTS_CACHE.clear()
+    value_repo._LOGGING_POLICY_CACHE.clear()
+
+    now_hr = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start = now_hr - timedelta(hours=24)
+    bucket_lbl = (now_hr - timedelta(hours=1)).strftime("%Y-%m-%dT%H")
+    seen_sql: list[str] = []
+
+    class _FakeCH:
+        def execute(self, sql, params=None):
+            seen_sql.append(sql)
+            if "request_insight_hourly_v2_effective" in sql:
+                return [{"bucket": bucket_lbl, "n": 321}]
+            raise AssertionError(f"unexpected fallback query: {sql}")
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: _FakeCH())
+    counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-rollup"}, start, now_hr, "hour")
+    assert counts == {bucket_lbl: 321}
+    assert len(seen_sql) == 1 and "request_insight_hourly_v2_effective" in seen_sql[0]
+
+    assert _la._FASTLY_COUNTS_TTL == 300.0
+    assert _la._CLICKHOUSE_COUNTS_TTL == 300.0
+
+    audit_calls = 0
+
+    def _real_style_audit(*_args, **_kwargs):
+        nonlocal audit_calls
+        audit_calls += 1
+        return []
+
+    _real_style_audit.__module__ = "backend.core.metadata.admin_state"
+    monkeypatch.setattr(metadata, "list_audit", _real_style_audit)
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {})
+
+    first = value_repo.logging_policy_start("svc-pol", {}, start, now_hr, "hour")
+    second = value_repo.logging_policy_start("svc-pol", {}, start, now_hr, "hour")
+    assert first == second == start
+    assert audit_calls == 1
+    value_repo._invalidate_logging_policy_cache("svc-pol")
+    value_repo.logging_policy_start("svc-pol", {}, start, now_hr, "hour")
+    assert audit_calls == 2
+
+
 def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
     from backend.high_scale.postgres_control.control_plane import (
         _CONCURRENT_BILLING_INDEXES,
@@ -459,6 +509,8 @@ def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
     class _FakeCHClient:
         def execute(self, sql: str, _params: dict):
             captured.append(sql)
+            if "request_insight_hourly_v2_effective" in sql:
+                return []
             return [{"bucket": "2026-12-11T10", "n": 42}]
 
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: _FakeCHClient())
@@ -466,5 +518,4 @@ def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
     start = end - timedelta(hours=2)
     counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-prewhere"}, start, end, "hour")
     assert counts == {"2026-12-11T10": 42}
-    assert len(captured) == 1
-    assert "FROM request_facts PREWHERE " in captured[0]
+    assert any("FROM request_facts PREWHERE " in sql for sql in captured)

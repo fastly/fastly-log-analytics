@@ -6,6 +6,12 @@ import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 let suspenseGate: Promise<void> | null = null
+let mockedTimeRange = { startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }
+let mockedRangeAnchor: { relativeRange: string | null; isAutoRange: boolean; anchor: string } = {
+  relativeRange: '1 hour',
+  isAutoRange: false,
+  anchor: '2026-01-01T01:00:00Z',
+}
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn(), back: vi.fn() }),
@@ -39,7 +45,8 @@ vi.mock('@/hooks/useDashboardCards', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useDashboardCards')>()
   return {
     ...actual,
-    useTimeRange: () => ({ startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }),
+    useTimeRange: () => mockedTimeRange,
+    useReportRangeAnchor: () => mockedRangeAnchor,
     useReportConfig: () => ({
       config: { effectiveInterval: '1 hour', validIntervals: ['1 hour'] },
       metric: 'requests',
@@ -87,6 +94,8 @@ function wrap(ui: React.ReactNode, searchParams = '') {
 describe('SessionsPage header stability across Suspense', () => {
   beforeEach(() => {
     suspenseGate = null
+    mockedTimeRange = { startTime: '2026-01-01T00:00:00Z', endTime: '2026-01-01T01:00:00Z' }
+    mockedRangeAnchor = { relativeRange: '1 hour', isAutoRange: false, anchor: '2026-01-01T01:00:00Z' }
     useServiceStore.setState({
       services: [{ id: 'svc-1', name: 'Svc 1', active: true, capabilities: {} }] as never,
       activeServiceId: 'svc-1',
@@ -178,5 +187,38 @@ describe('SessionsPage header stability across Suspense', () => {
       window.removeEventListener('fla:cloud-query', listener)
       setCloudModeRuntime(false)
     }
+  })
+
+  it('keys and posts quantized range_token + anchor and ignores raw endTime drift within the same quantum', async () => {
+    vi.mocked(client.POST).mockClear()
+    const queryClient = createTestQueryClient()
+    const ui = () => (
+      <QueryClientProvider client={queryClient}>
+        <NuqsTestingAdapter searchParams="">
+          <SessionsClient />
+        </NuqsTestingAdapter>
+      </QueryClientProvider>
+    )
+    const { rerender } = render(ui())
+    await waitFor(() =>
+      expect(client.POST).toHaveBeenCalledWith(
+        '/api/sessions',
+        expect.objectContaining({
+          body: expect.objectContaining({
+            range_token: '1 hour',
+            anchor: '2026-01-01T01:00:00Z',
+          }),
+        }),
+      ),
+    )
+    expect(client.POST).toHaveBeenCalledTimes(1)
+
+    // Simulate useFilterUrlWriteback bumping endTime by 3s while rangeKey and quantized anchor stay fixed.
+    mockedTimeRange = { startTime: '2026-01-01T00:00:03Z', endTime: '2026-01-01T01:00:03Z' }
+    rerender(ui())
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(client.POST).toHaveBeenCalledTimes(1)
   })
 })

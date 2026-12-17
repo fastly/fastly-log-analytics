@@ -77,12 +77,12 @@ function SessionsBody({
     void setPageParam(1)
   }, [setMin4xxPctParam, setPageParam])
   const filterKey = JSON.stringify(filterPayload)
-  useEffect(() => {
-    void setPageParam((prev) => (prev && prev > 1 ? 1 : prev))
-  }, [activeServiceId, startTime, endTime, filterKey, setPageParam])
   const isReady = useIsDataReady()
   const { relativeRange, isAutoRange, anchor } = useReportRangeAnchor()
-  const { rangeToken } = resolveRangeWire({ relativeRange, isAutoRange, startTime, endTime, anchor })
+  const { rangeKey, rangeBody, rangeToken } = resolveRangeWire({ relativeRange, isAutoRange, startTime, endTime, anchor })
+  useEffect(() => {
+    void setPageParam((prev) => (prev && prev > 1 ? 1 : prev))
+  }, [activeServiceId, rangeKey, filterKey, setPageParam])
   const cmcdEnabled = useActiveServiceCmcdEnabled(activeServiceId)
   const streamingOnly = cmcdEnabled && streamingParam
   const qc = useQueryClient()
@@ -102,7 +102,7 @@ function SessionsBody({
   }, [qc, activeServiceId])
 
   const { data, isLoading, isFetching, isError, error, refetch } = useQuery({
-    queryKey: queryKeys.sessions.list(activeServiceId, startTime, endTime, filterPayload, flaggedOnly, streamingOnly, minReqs, min4xxPct, page),
+    queryKey: queryKeys.sessions.list(activeServiceId, rangeKey, anchor, filterPayload, flaggedOnly, streamingOnly, minReqs, min4xxPct, page),
     queryFn: ({ signal }) =>
       measureCloudQuery(
         'sessions.list',
@@ -111,7 +111,8 @@ function SessionsBody({
             client.POST('/api/sessions', {
               signal,
               body: {
-                start_time: startTime, end_time: endTime, filters: filterPayload, page, limit: 100,
+                ...rangeBody,
+                filters: filterPayload, page, limit: 100,
                 sort_by: 'session_start', sort_dir: 'desc', flagged_only: flaggedOnly, streaming_only: streamingOnly,
                 min_reqs_flag: minReqs !== '' ? minReqs : undefined,
                 min_4xx_pct_flag: min4xxPct !== '' ? min4xxPct : undefined,

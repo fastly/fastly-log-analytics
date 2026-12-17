@@ -130,16 +130,17 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
         assert "custom_fields[" not in sql
         assert "_cf_cache" in sql
         assert "_cf_resp_bytes" in sql
-        assert "_cf_ttl" in sql
         assert "path_lower" in sql
-        assert (
-            "GROUP BY url, cache, content_encoding, status\n" in sql
-            or "GROUP BY url, cache, content_encoding, status" in sql
-        )
+        assert "_asset_ext IN" in sql
+        assert "GROUP BY url, cache, content_encoding, status" not in sql
+
+    dims_sql = by_marker["assets:summary_dims"]
+    assert "GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible" in dims_sql
 
     hotspots_sql = by_marker["assets:hotspots"]
+    assert "_cf_ttl" in hotspots_sql
     assert "SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (" in hotspots_sql
-    assert "path_lower LIKE '%.js'" in hotspots_sql
+    assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in hotspots_sql
     assert "lower(splitByChar('#', splitByChar('?', url)[1])[1]) LIKE" not in hotspots_sql
 
     # With filters on real CH, base clauses stay in PREWHERE and filter clauses go into WHERE.

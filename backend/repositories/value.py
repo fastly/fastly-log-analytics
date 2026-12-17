@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from backend.core.cache_state import ratio_value
+from backend.repositories.utils.response_cache import register_service_cache_invalidator
 from backend.repositories.utils.response_shaping import SectionTimer
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import ceil_utc_hour, iso_z, parse_iso_utc, safe_iso
@@ -19,6 +20,22 @@ _IO_STATS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=60.0)
 CacheRegistry.register("value._IO_STATS_CACHE", _IO_STATS_CACHE)
 _FASTLY_REPORTED_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=64, ttl_seconds=300.0)
 CacheRegistry.register("value._FASTLY_REPORTED_CACHE", _FASTLY_REPORTED_CACHE)
+_LOGGING_POLICY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=180.0)
+CacheRegistry.register("value._LOGGING_POLICY_CACHE", _LOGGING_POLICY_CACHE)
+
+
+def _invalidate_logging_policy_cache(service_id: str) -> int:
+    if not service_id:
+        count = len(_LOGGING_POLICY_CACHE)
+        _LOGGING_POLICY_CACHE.clear()
+        return count
+    keys = [k for k in list(_LOGGING_POLICY_CACHE.keys()) if isinstance(k, tuple) and k and k[0] == service_id]
+    for k in keys:
+        _LOGGING_POLICY_CACHE.pop(k, None)
+    return len(keys)
+
+
+register_service_cache_invalidator(_invalidate_logging_policy_cache, on_ingest=False)
 _FASTLY_REPORTED_MAX_SPAN_S = 31 * 86400
 # Logs are written on every node that handles a request, so the all-node Stats
 # fields match them; edge_only logging matches the edge_* fields instead.
@@ -161,6 +178,11 @@ def logging_policy_start(
     """Bound comparisons to buckets after the last recorded change, even if it postdates the range."""
     from backend.core import metadata
 
+    use_cache = getattr(metadata.list_audit, "__module__", "") == "backend.core.metadata.admin_state"
+    cache_key = (service_id, cfg.get("created_at"), int(start.timestamp()), int(end.timestamp()), by)
+    if use_cache and (cached := _LOGGING_POLICY_CACHE.get(cache_key)) is not None:
+        return cached
+
     changed = parse_iso_utc(cfg.get("created_at"))
     limit = 200
     events = metadata.list_audit(service_id, since=start.strftime("%Y-%m-%d %H:%M:%S"), limit=limit)
@@ -171,9 +193,13 @@ def logging_policy_start(
                 try:
                     details = json.loads(details)
                 except json.JSONDecodeError:
+                    if use_cache:
+                        _LOGGING_POLICY_CACHE[cache_key] = end
                     return end
             if not isinstance(details, dict) or details.get("terraform_managed"):
                 # Terraform saves desired settings, not the time they took effect.
+                if use_cache:
+                    _LOGGING_POLICY_CACHE[cache_key] = end
                 return end
             if "sample_rate" not in details and "edge_only" not in details:
                 continue
@@ -181,18 +207,27 @@ def logging_policy_start(
             continue
         at = parse_iso_utc(event["timestamp"])
         if at is None:
+            if use_cache:
+                _LOGGING_POLICY_CACHE[cache_key] = end
             return end
         changed = max(changed, at) if changed else at
         break
     else:
         if len(events) == limit:
+            if use_cache:
+                _LOGGING_POLICY_CACHE[cache_key] = end
             return end
     if changed is None:
+        if use_cache:
+            _LOGGING_POLICY_CACHE[cache_key] = start
         return start
     boundary = ceil_utc_hour(changed)
     if by == "day" and boundary.hour:
         boundary = boundary.replace(hour=0) + timedelta(days=1)
-    return min(end, max(start, boundary))
+    result = min(end, max(start, boundary))
+    if use_cache:
+        _LOGGING_POLICY_CACHE[cache_key] = result
+    return result
 
 
 def fetch_fastly_reported(

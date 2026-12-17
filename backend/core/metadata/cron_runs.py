@@ -6,6 +6,7 @@ import json
 import logging
 import statistics
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
@@ -769,12 +770,47 @@ def latest_cron_per_task(service_id: str, exclude_error_messages: tuple[str, ...
     if exclude_error_messages:
         cte_params.extend(exclude_error_messages)
     rows = con.execute(sql, tuple(cte_params)).fetchall()
-    latest_by_task: dict[str, dict[str, Any]] = {}
+    latest_by_task: dict[str, dict] = {}
     for row in rows:
         row_dict = dict(row)
         task_name = row_dict.pop("task")
         latest_by_task[task_name] = row_dict
     return latest_by_task
+
+
+def latest_cron_per_task_all(
+    service_ids: Sequence[str], exclude_error_messages: tuple[str, ...] = ()
+) -> dict[str, dict[str, dict]]:
+    """Return ``{service_id: {task: latest_completed_run_dict}}`` in a single query."""
+    sids = list(dict.fromkeys(str(s) for s in service_ids if s))
+    if not sids:
+        return {}
+    con = get_con(sids[0])
+    sid_placeholders = ",".join(["?"] * len(sids))
+    params: list[Any] = list(sids)
+    exclusion_sql = ""
+    if exclude_error_messages:
+        ex_placeholders = ",".join(["?"] * len(exclude_error_messages))
+        exclusion_sql = f" AND COALESCE(error_message, '') NOT IN ({ex_placeholders})"
+        params.extend(exclude_error_messages)
+    sql = f"""
+    SELECT service_id, task, started_at, status, duration_s, summary, error_message
+    FROM (
+        SELECT service_id, task, started_at, status, duration_s, summary, error_message,
+               ROW_NUMBER() OVER (PARTITION BY service_id, task ORDER BY started_at DESC, id DESC) AS rn
+        FROM cron_runs
+        WHERE service_id IN ({sid_placeholders}) AND status != 'running'{exclusion_sql}
+    ) ranked
+    WHERE rn = 1
+    """
+    rows = con.execute(sql, tuple(params)).fetchall()
+    out: dict[str, dict[str, dict[str, Any]]] = {sid: {} for sid in sids}
+    for row in rows:
+        row_dict = dict(row)
+        sid = str(row_dict.pop("service_id"))
+        task_name = str(row_dict.pop("task"))
+        out.setdefault(sid, {})[task_name] = row_dict
+    return out
 
 
 def adaptive_stale_minutes(

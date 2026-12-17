@@ -170,6 +170,13 @@ class _ExtentSource:
     ts_col: str = "event_timestamp"
 
 
+def _unpublished_predicate(client: Any, source_id: str, domain: str, domain_param: str) -> str:
+    if is_real_clickhouse_client(client) and callable(getattr(client, "unpublished_batch_clause", None)):
+        if (clause := client.unpublished_batch_clause(source_id, domain, domain_param)) is not None:
+            return clause
+    return f"batch_id IN ({_UNPUBLISHED_BATCH_IDS.format(param=domain_param)})"
+
+
 def _source_extents(
     client: Any, source_id: str, sources: Sequence[_ExtentSource], *, tag: str
 ) -> dict[str, tuple[int, str | None, str | None]]:
@@ -178,7 +185,7 @@ def _source_extents(
     selects: list[str] = []
     for idx, src in enumerate(sources):
         params[f"domain_{idx}"] = src.domain
-        unpublished_ids = _UNPUBLISHED_BATCH_IDS.format(param=f"domain_{idx}")
+        unpublished_pred = _unpublished_predicate(client, source_id, src.domain, f"domain_{idx}")
         cols = (
             f"{src.count_expr} AS total_rows, min({src.ts_col}) AS earliest_log_at, "
             f"max({src.ts_col}) AS latest_log_at FROM {src.table} WHERE service_id={{service_id:String}}"
@@ -187,7 +194,7 @@ def _source_extents(
         selects.append(f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'")
         selects.append(
             f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} "
-            f"AND publication_state = 'visible' AND batch_id IN ({unpublished_ids})"
+            f"AND publication_state = 'visible' AND {unpublished_pred}"
         )
     rows = client.execute(f"/* {tag} */ " + " UNION ALL ".join(selects), params)
     by_part = {
@@ -221,9 +228,10 @@ def _iso_at_or_past(hidden: str | None, edge: str | None, *, earlier: bool) -> b
 
 
 def _published_edge(client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: str) -> str | None:
+    unpublished_pred = _unpublished_predicate(client, str(params["service_id"]), src.domain, param)
     rows = client.execute(
         f"SELECT {src.ts_col} AS edge FROM {src.table} WHERE service_id={{service_id:String}} "
-        f"AND publication_state = 'visible' AND batch_id NOT IN ({_UNPUBLISHED_BATCH_IDS.format(param=param)}) "
+        f"AND publication_state = 'visible' AND NOT ({unpublished_pred}) "
         f"ORDER BY {src.ts_col} {order} LIMIT 1",
         params,
     )
@@ -246,26 +254,38 @@ def _query_source_extents(
 def _query_all_source_extents(
     client: Any,
     source_id: str,
+    *,
+    include_rum: bool = True,
 ) -> dict[str, tuple[int, str | None, str | None]]:
-    sources = [_ExtentSource(domain, table, domain) for domain, table in _HEADER_TABLES.items()]
+    tables = _HEADER_TABLES if include_rum else {"request": _HEADER_TABLES["request"]}
+    sources = [_ExtentSource(domain, table, domain) for domain, table in tables.items()]
     return _source_extents(client, source_id, sources, tag="hs_dashboard:header_metrics:all")
 
 
 def _compute_header_metrics(service: HighScaleService, *, use_pool: bool) -> dict[str, Any]:
-    totals: dict[str, int] = {}
-    earliest: dict[str, str | None] = {}
-    latest: dict[str, str | None] = {}
+    from backend import config as svcconfig
+
+    try:
+        cfg = svcconfig.load_config(service.service_id)
+    except Exception:
+        cfg = None
+    rum_enabled = True if cfg is None else svcconfig.is_rum_enabled(cfg)
+    tables = _HEADER_TABLES if rum_enabled else {"request": _HEADER_TABLES["request"]}
+
+    totals: dict[str, int] = {"request": 0, "rum_vitals": 0, "rum_errors": 0}
+    earliest: dict[str, str | None] = {"request": None, "rum_vitals": None, "rum_errors": None}
+    latest: dict[str, str | None] = {"request": None, "rum_vitals": None, "rum_errors": None}
     if use_pool:
-        extents = _query_all_source_extents(service.client, service.service_id)
-        for domain in _HEADER_TABLES:
+        extents = _query_all_source_extents(service.client, service.service_id, include_rum=rum_enabled)
+        for domain in tables:
             totals[domain], earliest[domain], latest[domain] = extents[domain]
     else:
-        for domain, table in _HEADER_TABLES.items():
+        for domain, table in tables.items():
             totals[domain], earliest[domain], latest[domain] = _query_source_extents(
                 service.client, service.service_id, table, domain=domain
             )
 
-    if totals.get("rum_errors", 0) == 0:
+    if rum_enabled and totals.get("rum_errors", 0) == 0:
         agg_total, agg_earliest, agg_latest = _query_source_extents(
             service.client,
             service.service_id,
