@@ -524,7 +524,9 @@ sub vcl_fetch {
     beresp.http.Content-Type ~ "^text/(html|plain)"
   ) {
     set beresp.cacheable = true;
-    set beresp.ttl = 60s;
+    set beresp.ttl = 3600s;
+    set beresp.stale_while_revalidate = 300s;
+    set beresp.stale_if_error = 3600s;
     set beresp.http.Vary = "Accept-Encoding";
     set beresp.http.Surrogate-Key = "fla-html";
     return(deliver);
@@ -573,16 +575,20 @@ sub vcl_fetch {
   }
   if (beresp.status == 200 && beresp.http.Content-Type ~ "^text/html") {
     set beresp.cacheable = true;
-    set beresp.ttl = 60s;
-    set beresp.http.Cache-Control = "public, max-age=60";
+    set beresp.ttl = 3600s;
+    set beresp.stale_while_revalidate = 300s;
+    set beresp.stale_if_error = 3600s;
+    set beresp.http.Cache-Control = "public, max-age=60, stale-while-revalidate=300";
     set beresp.http.Surrogate-Key = "fla-html";
     return(deliver);
   }
   # Compute marks every shared static-export file (RSC .txt, icons, the 404 page) public.
   if ((beresp.status == 200 || beresp.status == 404) && beresp.http.Cache-Control ~ "(?i)\bpublic\b") {
     set beresp.cacheable = true;
-    set beresp.ttl = 60s;
-    set beresp.http.Cache-Control = "public, max-age=60";
+    set beresp.ttl = 3600s;
+    set beresp.stale_while_revalidate = 300s;
+    set beresp.stale_if_error = 3600s;
+    set beresp.http.Cache-Control = "public, max-age=60, stale-while-revalidate=300";
     if (!beresp.http.Surrogate-Key) {
       set beresp.http.Surrogate-Key = "fla-html";
     }
@@ -735,7 +741,7 @@ sub vcl_error {
     !req.http.x-fla-fos-service &&
     (req.method == "GET" || req.method == "HEAD") &&
     req.restarts < 1 &&
-    req.url.path ~ "^/api/(files|log-extents|sync-status|header-badge|services|log-fields/catalog|rum/versions)$" &&
+    (req.http.x-fla-tick == "1" || req.url.path ~ "^/api/(files|log-extents|sync-status|header-badge|services|log-fields/catalog|rum/versions)$") &&
     obj.status >= 500 && obj.status < 600 &&
     obj.status != 620
   ) {

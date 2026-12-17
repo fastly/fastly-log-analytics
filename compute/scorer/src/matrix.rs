@@ -43,6 +43,10 @@ use std::sync::OnceLock;
 const MATRIX_STORE: &str = "scoring_matrix";
 const MATRIX_KEY: &str = "matrix";
 const FSM1_MAGIC: &[u8; 4] = b"FSM1";
+#[cfg(any(target_arch = "wasm32", test))]
+const MATRIX_CACHE_PREFIX: &str = "fla:scorer:matrix:v1";
+#[cfg(target_arch = "wasm32")]
+const MATRIX_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Decoded transition matrix. Backed by flat arrays (no `HashMap`): a route's
 /// id is its index in the sorted string table, so `prev`/`current` resolve via
@@ -234,19 +238,35 @@ fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
     })
 }
 
-/// Fetch the matrix bytes from the KV Store, returning an empty `Vec` on any
-/// miss (store unlinked / key absent / KV error). Never panics — a KV hiccup
-/// must not 5xx live traffic; an empty buffer parses to the empty default
-/// (vocab_size 0 → L2 disabled).
-fn fetch_matrix_bytes() -> Vec<u8> {
+#[cfg(any(target_arch = "wasm32", test))]
+fn format_matrix_cache_key(version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(ver) => format!("{MATRIX_CACHE_PREFIX}:{ver}"),
+        None => MATRIX_CACHE_PREFIX.to_owned(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn matrix_cache_key() -> String {
+    let version = fastly::ConfigStore::try_open("scoring_config")
+        .ok()
+        .and_then(|store| store.try_get("matrix_version").ok().flatten());
+    format_matrix_cache_key(version.as_deref())
+}
+
+/// Fetch the matrix bytes from the KV Store, returning `(bytes, cacheable)`.
+/// `ItemNotFound` is cacheable as an empty sentinel so disabled L2 does not
+/// hit KV on every request; transient open/lookup errors are not cached.
+fn fetch_matrix_from_kv() -> (Vec<u8>, bool) {
     match KVStore::open(MATRIX_STORE) {
         Ok(Some(store)) => match store.lookup(MATRIX_KEY) {
-            Ok(mut resp) => return resp.take_body_bytes(),
+            Ok(mut resp) => return (resp.take_body_bytes(), true),
             Err(KVStoreError::ItemNotFound) => {
                 eprintln!(
                     "[scoring/dbg] [ERROR] Matrix item not found in KVStore under key '{}'",
                     MATRIX_KEY
                 );
+                return (Vec::new(), true);
             }
             Err(e) => {
                 eprintln!(
@@ -267,7 +287,47 @@ fn fetch_matrix_bytes() -> Vec<u8> {
             );
         }
     }
-    Vec::new()
+    (Vec::new(), false)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_matrix_bytes() -> Vec<u8> {
+    use fastly::cache::core::{self, CacheKey, ReplaceStrategy};
+    use std::io::{Read, Write};
+
+    let cache_key = matrix_cache_key();
+    let key = CacheKey::copy_from_slice(cache_key.as_bytes());
+    if let Ok(Some(found)) = core::lookup(key.clone()).execute() {
+        if let Ok(mut stream) = found.to_stream() {
+            let mut body = Vec::new();
+            if stream.read_to_end(&mut body).is_ok() {
+                return body;
+            }
+        }
+    }
+    let (bytes, cacheable) = fetch_matrix_from_kv();
+    if cacheable {
+        if let Ok(replace) = core::replace(key)
+            .replace_strategy(ReplaceStrategy::Wait)
+            .begin()
+        {
+            if let Ok(mut stream) = replace
+                .known_length(bytes.len() as u64)
+                .surrogate_keys(["fla-scorer-matrix"])
+                .execute(MATRIX_CACHE_TTL)
+            {
+                if stream.write_all(&bytes).is_ok() {
+                    let _ = stream.finish();
+                }
+            }
+        }
+    }
+    bytes
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_matrix_bytes() -> Vec<u8> {
+    fetch_matrix_from_kv().0
 }
 
 /// Lazily fetch + decode the matrix, caching it for the Wasm instance lifetime.
@@ -622,5 +682,16 @@ mod tests {
         total_pairs_u32_max.push(0); // row_off[0] = 0
         total_pairs_u32_max.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // row_off[1] = u32::MAX
         assert!(parse_fsm1(&total_pairs_u32_max).is_none());
+    }
+
+    #[test]
+    fn format_matrix_cache_key_handles_present_empty_and_missing_versions() {
+        assert_eq!(format_matrix_cache_key(None), "fla:scorer:matrix:v1");
+        assert_eq!(format_matrix_cache_key(Some("")), "fla:scorer:matrix:v1");
+        assert_eq!(format_matrix_cache_key(Some("  ")), "fla:scorer:matrix:v1");
+        assert_eq!(
+            format_matrix_cache_key(Some(" 2026-12-17 ")),
+            "fla:scorer:matrix:v1:2026-12-17"
+        );
     }
 }

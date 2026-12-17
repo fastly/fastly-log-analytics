@@ -500,7 +500,7 @@ if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {{
   unset req.http.x-sigsci-skip-inspection-once;
 }}
 
-if (fastly.ff.visits_this_service == 0 && req.restarts == 0 && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective}") {{
+if (fastly.ff.visits_this_service == 0 && req.restarts == 0 && req.method != "OPTIONS" && req.method != "HEAD" && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective}") {{
   set req.backend = {SCORING_BACKEND_VCL_NAME};
   set req.http.x-sigsci-skip-inspection-once = "true";
   set req.http.X-Edge-Scoring-Pass = "1";

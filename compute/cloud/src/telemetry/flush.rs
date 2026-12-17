@@ -249,6 +249,8 @@ pub struct FlushReport {
     pub oldest_pending_s: Option<u64>,
     /// A committed flush that left sources unread: the next one is due at once.
     pub behind: bool,
+    /// When the next periodic flush becomes due, if computable without another scan.
+    pub next_due_at: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1146,6 +1148,8 @@ struct Collected {
     rows: Vec<LogRow>,
     /// Some source was left for a later flush.
     left: bool,
+    /// All `"audit:"` keys returned by `list_keys` so commit GC can reuse them without re-listing.
+    audit_keys: Vec<String>,
 }
 
 /// Source classes `collect` takes turns between, so a large backlog in one cannot starve the
@@ -1178,10 +1182,10 @@ fn collect(
     };
     let outbox = closed_outbox(outbox, sid, now, skip);
     let outbox_depth = outbox.len() as u64 + u64::from(truncated);
-    let (auth, _) = list_keys(runtime, "audit:", 11)?;
-    let mut auth: Vec<(u64, String)> = auth
-        .into_iter()
-        .filter_map(|key| auth_seq(&key).map(|seq| (seq, key)))
+    let (all_audit_keys, _) = list_keys(runtime, "audit:", 11)?;
+    let mut auth: Vec<(u64, String)> = all_audit_keys
+        .iter()
+        .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
         .filter(|(seq, _)| cursor.audit_seq.is_none_or(|archived| *seq > archived))
         .collect();
     auth.sort();
@@ -1431,6 +1435,7 @@ fn collect(
         manifest,
         rows,
         left,
+        audit_keys: all_audit_keys,
     })
 }
 
@@ -1728,7 +1733,15 @@ fn audit_key_gc(
     retention_days: u32,
     reserve: u32,
 ) -> Result<u32, String> {
-    audit_key_gc_leased(runtime, archived_seq, retention_days, reserve, None, None)
+    audit_key_gc_leased(
+        runtime,
+        archived_seq,
+        retention_days,
+        reserve,
+        None,
+        None,
+        None,
+    )
 }
 
 fn audit_key_gc_leased<R: Runtime>(
@@ -1738,6 +1751,7 @@ fn audit_key_gc_leased<R: Runtime>(
     reserve: u32,
     lease: Option<&Lease<'_, R>>,
     started: Option<Instant>,
+    prelisted_keys: Option<Vec<String>>,
 ) -> Result<u32, String> {
     let can_mutate = || match (lease, started) {
         (Some(l), Some(s)) => l.can_mutate(s),
@@ -1749,13 +1763,22 @@ fn audit_key_gc_leased<R: Runtime>(
     if !can_mutate() || runtime.admin_remaining_calls() < 9 + reserve {
         return Ok(0);
     }
-    let (keys, _) = list_keys(runtime, "audit:", 11)?;
+    let keys = match prelisted_keys {
+        Some(keys) => keys,
+        None => list_keys(runtime, "audit:", 11)?.0,
+    };
+    if keys.len() <= AUDIT_KEEP {
+        return Ok(0);
+    }
     let mut seqs: Vec<(u64, String)> = keys
         .into_iter()
         .filter_map(|key| auth_seq(&key).map(|seq| (seq, key)))
         .collect();
     seqs.sort();
     let candidates = seqs.len().saturating_sub(AUDIT_KEEP);
+    if candidates == 0 {
+        return Ok(0);
+    }
     let cutoff = runtime
         .now()
         .saturating_sub(u64::from(retention_days) * 86_400);
@@ -1860,6 +1883,7 @@ fn finish_committed<R: Runtime>(
     newly_committed: bool,
     lease: &Lease<'_, R>,
     started: Instant,
+    prelisted_audit_keys: Option<Vec<String>>,
 ) -> Result<(), String> {
     if gc(
         runtime,
@@ -1882,6 +1906,7 @@ fn finish_committed<R: Runtime>(
             reserve,
             Some(lease),
             Some(started),
+            prelisted_audit_keys,
         )?;
         if lease.can_mutate(started) {
             report.purged += purge_after_commit(runtime, sid, &manifest.next_cursor, reserve)?;
@@ -2129,6 +2154,7 @@ pub fn log_flush_reserving(
                                 true,
                                 &lease,
                                 started,
+                                None,
                             ),
                             Ok(false) => Ok(()),
                             Err(error) => Err(error),
@@ -2149,6 +2175,7 @@ pub fn log_flush_reserving(
                         false,
                         &lease,
                         started,
+                        None,
                     );
                     lease.release();
                     finished?;
@@ -2172,6 +2199,28 @@ pub fn log_flush_reserving(
         .map(|record| record.generation.clone());
     let fresh = cursor_record.is_none();
 
+    let dev_telemetry = super::effective_dev_telemetry(runtime);
+    let max_scan_sleep_s = if dev_telemetry {
+        180u64
+    } else {
+        u64::from(settings.flush_min_interval_s)
+    };
+    let floor_scan_max_lag = if dev_telemetry { 2u64 } else { 10u64 };
+    let closed_end = (now / 60).saturating_sub(2);
+    let floor_at = cursor
+        .last_flush_s
+        .saturating_add(u64::from(settings.flush_min_interval_s));
+    if !manual
+        && !cursor.behind
+        && !fresh
+        && cursor.purge_due.is_empty()
+        && now < floor_at
+        && closed_end.saturating_sub(cursor.scan_min) <= floor_scan_max_lag
+    {
+        report.next_due_at = Some(floor_at.min(now.saturating_add(max_scan_sleep_s)));
+        return Ok(report);
+    }
+
     // Buckets the scan finds are kept in memory, so only already-pending ones cost a second
     // lookup; a due flush reserves just those, the scan takes the rest.
     let collect_ops = if check_due(&cursor, &[], sid, now, settings, manual).due {
@@ -2183,7 +2232,7 @@ pub fn log_flush_reserving(
         .saturating_sub(FLUSH_CACHE_RESERVE)
         .saturating_sub(collect_ops);
     let mut kept = Kept::default();
-    let scan_kinds: &[LogKind] = if super::effective_dev_telemetry(runtime) {
+    let scan_kinds: &[LogKind] = if dev_telemetry {
         &CACHE_KINDS
     } else {
         &[LogKind::PlatformErrors]
@@ -2231,6 +2280,19 @@ pub fn log_flush_reserving(
                 written?;
             }
         }
+        report.next_due_at = Some(if cursor.scan_min < closed_end {
+            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+        } else if let Some(oldest) = due.oldest_s.filter(|_| cursor.pending.rows > 0) {
+            oldest
+                .saturating_add(u64::from(settings.flush_max_age_s))
+                .max(floor_at)
+                .min(now.saturating_add(max_scan_sleep_s))
+                .max(now.saturating_add(1))
+        } else {
+            floor_at
+                .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
+                .min(now.saturating_add(max_scan_sleep_s))
+        });
         return Ok(report);
     }
 
@@ -2241,8 +2303,16 @@ pub fn log_flush_reserving(
     }
     let Some(lease) = acquire_lease(runtime, None)? else {
         report.status = FlushStatus::Busy;
+        report.next_due_at = Some(if cursor.scan_min < closed_end {
+            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+        } else {
+            floor_at
+                .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
+                .min(now.saturating_add(max_scan_sleep_s))
+        });
         return Ok(report);
     };
+    let mut committed_scan_min = cursor.scan_min;
     let outcome = (|| {
         let current = runtime.admin_get(&cursor_key(sid))?;
         let unchanged = current.as_ref().map(|r| r.generation.as_str()) == generation.as_deref();
@@ -2259,6 +2329,7 @@ pub fn log_flush_reserving(
             mut manifest,
             rows,
             left,
+            audit_keys,
         } = collect(
             runtime,
             sid,
@@ -2284,6 +2355,7 @@ pub fn log_flush_reserving(
         manifest.outputs = prepared.0.iter().map(|(key, _, _)| key.clone()).collect();
         manifest.next_cursor = build_next_cursor(&cursor, &manifest, now);
         manifest.next_cursor.behind = left;
+        committed_scan_min = manifest.next_cursor.scan_min;
         if !lease.is_fresh() {
             report.status = FlushStatus::Stopped;
             return Ok(());
@@ -2318,12 +2390,20 @@ pub fn log_flush_reserving(
                 true,
                 &lease,
                 started,
+                Some(audit_keys),
             )?;
         }
         Ok(())
     })();
     lease.release();
     outcome?;
+    if report.status == FlushStatus::Committed && !report.behind {
+        report.next_due_at = Some(if committed_scan_min < closed_end {
+            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+        } else {
+            now.saturating_add(u64::from(settings.flush_min_interval_s).min(max_scan_sleep_s))
+        });
+    }
     Ok(report)
 }
 

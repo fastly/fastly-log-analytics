@@ -923,8 +923,10 @@ def test_recv_snippet_routing_scrub_and_guards():
     assert vcl.find("unset req.http.x-sigsci-skip-inspection-once;", restart_idx) > restart_idx
 
     assert "!fastly.ddos_detected" in vcl
+    assert 'req.method != "OPTIONS" && req.method != "HEAD"' in vcl
     assert (
-        vcl.find('req.http.X-Edge-Scoring-Pass != "1"')
+        vcl.find('req.method != "OPTIONS" && req.method != "HEAD"')
+        < vcl.find('req.http.X-Edge-Scoring-Pass != "1"')
         < vcl.find("!fastly.ddos_detected")
         < vcl.find("std.tolower(req.url) !~")
     )

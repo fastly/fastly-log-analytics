@@ -260,9 +260,18 @@ impl FastlyRuntime {
             None => (Vec::new(), b"miss".to_vec()),
         };
         let cache_key = Self::kv_core_cache_key(key);
+        let svc_tag;
+        let tags: [&str; 2];
+        let surrogate_keys: &[&str] = if key.starts_with("svc:") {
+            svc_tag = format!("fla-kv-{key}");
+            tags = ["fla-kvcache", svc_tag.as_str()];
+            &tags
+        } else {
+            &["fla-kvcache"]
+        };
         let _ = self.core_cache_replace(
             &cache_key,
-            &["fla-kvcache"],
+            surrogate_keys,
             std::time::Duration::from_secs(crate::shell::KV_READ_CACHE_TTL_S),
             &|_| (body.clone(), meta.clone()),
         );
@@ -282,6 +291,9 @@ impl FastlyRuntime {
             std::time::Duration::from_secs(5),
             &|_| (Vec::new(), b"gone".to_vec()),
         );
+        if key.starts_with("svc:") {
+            let _ = self.core_cache_purge(&format!("fla-kv-{key}"));
+        }
     }
 
     fn required(&self, key: &str) -> Result<String, String> {

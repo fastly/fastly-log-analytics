@@ -954,9 +954,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             ) && request.method == "GET"
             {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
-                let response = crate::admin::handle(self.runtime, &user.id, request);
+                let mut response = crate::admin::handle(self.runtime, &user.id, request);
                 if path == "/api/services" && user.role != Role::Admin {
                     return Ok(redact_services(response));
+                }
+                if response.status == 200
+                    && matches!(path, "/api/log-fields/catalog" | "/api/rum/versions")
+                {
+                    response = response.header("cache-control", "private, max-age=3600");
                 }
                 return Ok(response);
             }
@@ -964,7 +969,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 user.as_ref().ok_or(AuthError::Unauthorized)?;
                 return Ok(
                     match crate::admin::bot_sources::handle(self.runtime, request) {
-                        Ok(response) => response,
+                        Ok(response) => {
+                            if response.status == 200 {
+                                response.header("cache-control", "private, max-age=300")
+                            } else {
+                                response
+                            }
+                        }
                         Err(error) => Response::json(
                             error.status,
                             &json!({
@@ -5032,5 +5043,41 @@ mod tests {
             .cookies()
             .iter()
             .any(|c| c.starts_with("__Host-fla_cdn=;") && c.contains("Max-Age=0")));
+    }
+
+    #[test]
+    fn static_authenticated_catalogs_set_private_browser_max_age_only_on_200() {
+        let platform = platform(true);
+        seed_bootstrap_service(&platform);
+        let (state, cookie) = signed_bootstrap_state(Role::Admin);
+        let shell = Shell::new(&platform, &state, &[]);
+        let cookie_header = format!("fla_session={cookie}");
+
+        for (path, expected_cc) in [
+            ("/api/log-fields/catalog", "private, max-age=3600"),
+            ("/api/rum/versions", "private, max-age=3600"),
+            ("/api/bot-sources/classifier", "private, max-age=300"),
+        ] {
+            let ok = shell.handle(&bootstrap_request(path, Some(&cookie_header)));
+            assert_eq!(ok.status, 200, "{path}");
+            assert_eq!(
+                ok.headers.get("cache-control").map(String::as_str),
+                Some(expected_cc),
+                "{path}"
+            );
+            assert_eq!(
+                ok.headers.get("vary").map(String::as_str),
+                Some("Cookie"),
+                "{path}"
+            );
+
+            let unauth = shell.handle(&bootstrap_request(path, None));
+            assert_eq!(unauth.status, 401, "unauth {path}");
+            assert_eq!(
+                unauth.headers.get("cache-control").map(String::as_str),
+                Some("private, no-store"),
+                "unauth {path}"
+            );
+        }
     }
 }

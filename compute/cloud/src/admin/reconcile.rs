@@ -1422,7 +1422,7 @@ pub fn front(
                     resource: "backend".into(),
                     name: name.clone(),
                     action: "upsert".into(),
-                    body: json!({"name":name,"address":host,"override_host":host,"ssl_sni_hostname":host,"ssl_cert_hostname":host,"port":443,"use_ssl":1,"ssl_check_cert":1,"prefer_ipv6":0,"shield":"iad-va-us","request_condition":condition}),
+                    body: json!({"name":name,"address":host,"override_host":host,"ssl_sni_hostname":host,"ssl_cert_hostname":host,"port":443,"use_ssl":1,"ssl_check_cert":1,"prefer_ipv6":0,"connect_timeout":5000,"first_byte_timeout":60000,"between_bytes_timeout":60000,"shield":"iad-va-us","request_condition":condition}),
                 },
             ];
             let mut changes = Vec::new();

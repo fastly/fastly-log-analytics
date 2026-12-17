@@ -219,7 +219,7 @@ sub admin_shell_is_cached_without_changing_its_private_headers {
   set beresp.http.Content-Security-Policy = "default-src 'self'";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 60s);
+  assert.equal(beresp.ttl, 3600s);
   assert.equal(beresp.http.Cache-Control, "private, no-store");
   assert.equal(beresp.http.Vary, "Accept-Encoding");
   assert.equal(beresp.http.Surrogate-Key, "fla-html");
@@ -237,7 +237,7 @@ sub admin_rsc_payload_is_cached_like_its_shell {
   set beresp.http.Cache-Control = "private, no-store";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 60s);
+  assert.equal(beresp.ttl, 3600s);
   assert.state(deliver);
 }
 
@@ -296,8 +296,8 @@ sub analytics_shell_is_cached_like_the_home_page {
   set beresp.http.Vary = "Accept-Encoding";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 60s);
-  assert.equal(beresp.http.Cache-Control, "public, max-age=60");
+  assert.equal(beresp.ttl, 3600s);
+  assert.equal(beresp.http.Cache-Control, "public, max-age=60, stale-while-revalidate=300");
   assert.equal(beresp.http.Surrogate-Key, "fla-html");
   assert.equal(beresp.http.Vary, "Accept-Encoding");
   assert.state(deliver);

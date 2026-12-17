@@ -247,7 +247,7 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
                     if rum_asset_guard
                     else []
                 ),
-                f'  if (req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected{rum_asset_guard}'
+                f'  if (req.method != "OPTIONS" && req.method != "HEAD" && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected{rum_asset_guard}'
                 f' && std.tolower(req.url) !~ "{effective_regex}") {{',
                 f"    set req.backend = {SCORING_BACKEND_VCL_NAME};",
                 "    # Skip NGWAF inspection on the scoring sub-fetch ONLY.",

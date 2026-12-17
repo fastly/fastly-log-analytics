@@ -2824,11 +2824,12 @@ pub fn clock_ttl_s(runtime: &impl Runtime, path: &str) -> u64 {
             schedule::tick_wanted,
             schedule::tick_wake_at,
         ),
-        "/_flush" => schedule::next_ttl_s(
+        "/_flush" => schedule::next_ttl_s_capped(
             runtime,
             schedule::FLUSH_SCHED_KEY,
             schedule::flush_wanted,
             schedule::flush_wake_at,
+            3_600,
         ),
         _ => CLOCK_INTERVAL_S,
     }
@@ -2987,7 +2988,7 @@ const MAINT_MISS_LIMIT: u32 = 2;
 /// per probe, which otherwise doubles the outbox inflow the flush has to drain.
 const FLUSH_TAIL_CALLS: u32 = 3;
 
-/// Runs the operational-log flush stage and returns its row.
+/// Runs the operational-log flush stage and returns its row plus the next due timestamp.
 fn run_flush_stage(
     runtime: &impl Runtime,
     svc: &Service,
@@ -2996,7 +2997,7 @@ fn run_flush_stage(
     settings: &telemetry::OperationalLogSettings,
     started: std::time::Instant,
     flush_reserve: u32,
-) -> StageRow {
+) -> (StageRow, Option<u64>) {
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller("cron:log_flush");
     }
@@ -3013,6 +3014,7 @@ fn run_flush_stage(
     let stage_started = std::time::Instant::now();
     let before = runtime.admin_remaining_calls();
     let ops_before = runtime.cache_ops();
+    let mut next_due_at = None;
     match log_flush::log_flush_reserving(
         runtime,
         &svc.service_id,
@@ -3026,6 +3028,7 @@ fn run_flush_stage(
             flush.rows = report.rows;
             flush.files = report.files;
             flush.bytes = report.bytes_written;
+            next_due_at = report.next_due_at;
             (flush.outcome, flush.more_pending) = match report.status {
                 FlushStatus::Committed if report.behind => ("partial", true),
                 FlushStatus::Committed => ("done", false),
@@ -3044,7 +3047,7 @@ fn run_flush_stage(
     flush.cache_ops = runtime.cache_ops().saturating_sub(ops_before);
     flush.duration_ms = stage_started.elapsed().as_millis() as u64;
     flush.apply_span(runtime, &span);
-    flush
+    (flush, next_due_at)
 }
 
 /// Failure modes for an operational-log flush (`/_flush` on the main Compute service, never the worker).
@@ -3176,7 +3179,7 @@ fn flush_once(
     };
     let settings = telemetry::api::operational_settings(runtime);
     let pre_flush_kv = runtime.kv_ops();
-    let row = run_flush_stage(
+    let (row, next_due_at) = run_flush_stage(
         runtime,
         &svc,
         &ak,
@@ -3189,7 +3192,9 @@ fn flush_once(
         _ if row.more_pending => now,
         "busy" => now + schedule::BUSY_RETRY_S,
         "error" => now + schedule::RETRY_S,
-        _ => now + schedule::FLUSH_WAKE_S,
+        _ => next_due_at.unwrap_or_else(|| {
+            now.saturating_add(u64::from(settings.flush_min_interval_s).max(schedule::FLUSH_WAKE_S))
+        }),
     };
     let buffer = LogBuffer::new(&svc.service_id, run_id);
     let carried = row.outcome != "idle";
@@ -3207,7 +3212,9 @@ fn flush_once(
     if let Some(error) = telemetry::flush_request_buffer(runtime, &buffer).outbox_error {
         runtime.admin_event(json!({"event": "log.outbox_error", "error": error}));
     }
-    let _ = purge_status_cache(runtime, &svc.service_id);
+    if carried {
+        let _ = purge_status_cache(runtime, &svc.service_id);
+    }
     (
         json!({
             "ok": true, "configured": true, "outcome": row.outcome,

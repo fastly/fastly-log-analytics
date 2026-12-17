@@ -309,7 +309,8 @@ sub public_html_has_minute_ttl_and_surrogate_key {
   set beresp.status = 200;
   set beresp.http.Content-Type = "text/html; charset=utf-8";
   testing.call_subroutine("vcl_fetch");
-  assert.equal(beresp.ttl, 60s);
+  assert.equal(beresp.ttl, 3600s);
+  assert.equal(beresp.http.Cache-Control, "public, max-age=60, stale-while-revalidate=300");
   assert.equal(beresp.http.Surrogate-Key, "fla-html");
 }
 
@@ -323,7 +324,8 @@ sub public_static_assets_are_cached_like_html {
   set beresp.http.Surrogate-Key = "fla-html";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 60s);
+  assert.equal(beresp.ttl, 3600s);
+  assert.equal(beresp.http.Cache-Control, "public, max-age=60, stale-while-revalidate=300");
   assert.equal(beresp.http.Surrogate-Key, "fla-html");
   assert.state(deliver);
 }
@@ -337,7 +339,7 @@ sub public_static_not_found_page_is_cached {
   set beresp.http.Cache-Control = "public, max-age=60";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 60s);
+  assert.equal(beresp.ttl, 3600s);
   assert.state(deliver);
 }
 
@@ -1191,6 +1193,28 @@ sub idempotent_read_api_error_restarts_once_on_5xx_excluding_620 {
   set obj.status = 620;
   testing.call_subroutine("vcl_error");
   assert.equal(obj.status, 503);
+  assert.not_restart();
+}
+
+
+// @scope: error
+sub clock_probe_error_restarts_once_on_503 {
+  set req.method = "GET";
+  unset req.http.x-fla-fos-service;
+  set req.url = "/_tick";
+  set req.http.x-fla-tick = "1";
+  set obj.status = 503;
+  testing.call_subroutine("vcl_error");
+  assert.state(restart);
+
+  set obj.status = 620;
+  testing.call_subroutine("vcl_error");
+  assert.equal(obj.status, 503);
+  assert.not_restart();
+
+  set req.method = "POST";
+  set obj.status = 503;
+  testing.call_subroutine("vcl_error");
   assert.not_restart();
 }
 

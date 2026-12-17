@@ -286,7 +286,7 @@ def generate_capture_vcl(
                 "  #      benign traffic shapes; feeding attack traffic in pollutes the",
                 "  #      matrix even though those scores wouldn't be acted on.",
                 "  # See: https://www.fastly.com/documentation/reference/vcl/variables/miscellaneous/fastly-ddos-detected/",
-                f'  if (req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective_regex}") {{',
+                f'  if (req.method != "OPTIONS" && req.method != "HEAD" && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective_regex}") {{',
                 f"    set req.backend = {SCORING_BACKEND_VCL_NAME};",
                 "    # Skip NGWAF inspection on the scoring sub-fetch ONLY. The scorer is",
                 "    # payload-agnostic — it strips the query string and scores the path — so",

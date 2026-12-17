@@ -357,6 +357,17 @@ pub fn next_ttl_s(
     wanted: fn(&Sched, u64) -> bool,
     wake_at: fn(&Sched) -> u64,
 ) -> u64 {
+    next_ttl_s_capped(runtime, key, wanted, wake_at, REFRESH_S)
+}
+
+/// Like [`next_ttl_s`], with an explicit upper bound `max_ttl_s` instead of [`REFRESH_S`].
+pub fn next_ttl_s_capped(
+    runtime: &impl ScheduleStore,
+    key: &str,
+    wanted: fn(&Sched, u64) -> bool,
+    wake_at: fn(&Sched) -> u64,
+    max_ttl_s: u64,
+) -> u64 {
     if !runtime.on_log_shield() {
         return 1;
     }
@@ -373,7 +384,9 @@ pub fn next_ttl_s(
     if wanted(&record, now) {
         return 1;
     }
-    wake_at(&record).saturating_sub(now).clamp(1, REFRESH_S)
+    wake_at(&record)
+        .saturating_sub(now)
+        .clamp(1, max_ttl_s.max(1))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1294,5 +1307,15 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at), 45);
+
+        *store.entry.borrow_mut() = Some(encode(&Sched {
+            wake_at: now + 300,
+            lease_until: 0,
+            ..Default::default()
+        }));
+        assert_eq!(
+            next_ttl_s_capped(&store, FLUSH_SCHED_KEY, flush_wanted, flush_wake_at, 3_600),
+            300
+        );
     }
 }

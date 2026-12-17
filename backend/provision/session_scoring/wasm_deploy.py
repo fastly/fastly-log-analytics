@@ -662,7 +662,7 @@ if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {{
 #      benign traffic shapes; feeding attack traffic in pollutes the
 #      matrix even though those scores wouldn't be acted on.
 # See: https://www.fastly.com/documentation/reference/vcl/variables/miscellaneous/fastly-ddos-detected/
-if (fastly.ff.visits_this_service == 0 && req.restarts == 0 && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective_regex}") {{
+if (fastly.ff.visits_this_service == 0 && req.restarts == 0 && req.method != "OPTIONS" && req.method != "HEAD" && req.http.X-Edge-Scoring-Pass != "1" && !fastly.ddos_detected && std.tolower(req.url) !~ "{effective_regex}") {{
   set req.backend = {SCORING_BACKEND_VCL_NAME};
   # Skip NGWAF inspection on the scoring sub-fetch ONLY. The scorer is
   # payload-agnostic — it strips the query string and scores the path — so

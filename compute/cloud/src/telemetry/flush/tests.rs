@@ -4095,3 +4095,146 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
         "lease must be released when admin_get(&manifest_key) fails in !due.due path!"
     );
 }
+
+#[test]
+fn floor_gate_skips_scan_outbox_list_and_cas_when_caught_up() {
+    let rt = Rt::new();
+    rt.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 2,
+            "cache_min": NOW_MIN - 2,
+            "last_flush_s": NOW_S - 60,
+        }),
+    );
+    seed_api(&rt, NOW_MIN - 3, &["row1"]);
+    let before_calls = rt.calls.get();
+    let report = run(&rt, false);
+    assert_eq!(report.status, FlushStatus::NotDue);
+    assert_eq!(report.lookups, 0);
+    assert_eq!(rt.cache_ops.get(), 0);
+    assert_eq!(report.next_due_at, Some(NOW_S + 180));
+    // Only the 2 initial reads (`cursor`, `manifest`), no `list_keys(OUTBOX_LIST_PREFIX)`, no lease, no CAS.
+    assert_eq!(rt.calls.get() - before_calls, 2);
+}
+
+#[test]
+fn commit_reuses_collected_audit_keys_without_listing_audit_prefix_twice() {
+    struct CountingRt {
+        inner: Rt,
+        audit_lists: Cell<u32>,
+    }
+    impl SetupStores for CountingRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CountingRt {
+        fn checks(&self, front_rl: bool) -> Result<Value, String> {
+            self.inner.checks(front_rl)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.secret(key)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            if prefix.starts_with("audit:") {
+                self.audit_lists.set(self.audit_lists.get() + 1);
+            }
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner
+                .core_cache_replace(key, surrogate_keys, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let inner = Rt::new();
+    inner.set_cursor(NOW_MIN - 4);
+    seed_api(&inner, NOW_MIN - 3, &["a"]);
+    inner.put_kv(
+        "audit:000000000001",
+        json!({"time": NOW_S - 60, "event": "login", "actor": "admin"}),
+    );
+    let rt = CountingRt {
+        inner,
+        audit_lists: Cell::new(0),
+    };
+    let report = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(report.status, FlushStatus::Committed);
+    assert_eq!(rt.audit_lists.get(), 1);
+}
