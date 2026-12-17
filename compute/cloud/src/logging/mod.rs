@@ -522,7 +522,7 @@ fn scalar_macro(field: &Value, mut expr: String, limit: i64) -> String {
         "^(-?(0|[1-9][0-9]*)([.][0-9]+)?)$"
     };
     format!(
-        r#"%{{if({guard}{expr} ~ "{pattern}", if(std.strlen(re.group.1) <= {limit}, re.group.1, "null"), "null")}}V"#
+        r#"%{{if({guard}{expr} ~ "{pattern}" && std.strlen(re.group.1) <= {limit}, re.group.1, "null")}}V"#
     )
 }
 

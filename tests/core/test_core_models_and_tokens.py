@@ -1027,6 +1027,17 @@ _CFG = {
 _UUID_LEN = 36
 
 
+@pytest.mark.no_postgres
+def test_full_catalog_with_tls_cipher_cmcd_and_scoring_fits_fastly_format():
+    fields = [*_CMCD_CUSTOM_FIELDS, *_SCORING_CUSTOM_FIELDS]
+    fmt = generate_log_format(
+        {"groups": list("ABCDEFGHIJKLM"), "field_overrides": {"tls_cipher": True}, "custom_fields": fields}
+    )
+    assert len(fmt.encode()) <= 12_288
+    for name in ["tls_cipher", *(field["name"] for field in fields)]:
+        assert f'"{name}":' in fmt
+
+
 def _caps(fmt: str) -> dict[str, int]:
     out: dict[str, int] = {}
     for m in re.finditer(r'"(\w+)":"?%\{[^}]*?substr\([^,]+,\s*0,\s*(\d+)\)', fmt):
@@ -1364,7 +1375,7 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
     }
     fmt_num = generate_log_format(cfg_num)
     numeric_guard = re.compile(
-        r'x-edge-score:(\w+)\) ~ "[^"]+", if\(std\.strlen\(re\.group\.1\) <= (\d+), re\.group\.1, "null"\)'
+        r'x-edge-score:(\w+)\) ~ "[^"]+" && std\.strlen\(re\.group\.1\) <= (\d+), re\.group\.1, "null"\)'
     )
     assert dict(numeric_guard.findall(fmt_num)) == {f"n{i}": "20" for i in range(8)}
     tail = re.search(r"x-edge-score:tail, 0, (\d+)\)", fmt_num)
