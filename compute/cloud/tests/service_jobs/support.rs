@@ -124,6 +124,7 @@ pub(super) struct Platform {
     /// Requests whose first fresh lease read fails, as a transient KV REST API error would.
     pub(super) failing_lease_reads: Mutex<u32>,
     pub(super) lease_read_failed: AtomicBool,
+    pub(super) failing_job_confirms: Mutex<usize>,
     pub(super) fos_bucket_faults: Mutex<Vec<(&'static str, u16)>>,
     pub(super) fos_bucket_calls: Mutex<Vec<(String, String)>>,
 }
@@ -168,6 +169,7 @@ impl Platform {
             cron_during_extents: Default::default(),
             failing_lease_reads: Default::default(),
             lease_read_failed: AtomicBool::new(false),
+            failing_job_confirms: Default::default(),
             api_delays: Mutex::new(Vec::new()),
             api_timeouts: Mutex::new(Vec::new()),
             fos_delays: Mutex::new(Vec::new()),
@@ -407,6 +409,13 @@ impl Runtime for Platform {
             if *failing > 0 {
                 *failing -= 1;
                 self.lease_read_failed.store(true, Ordering::SeqCst);
+                return Err("admin_state_confirmation_rejected".into());
+            }
+        }
+        if key.starts_with("job:") {
+            let mut failing = self.failing_job_confirms.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
                 return Err("admin_state_confirmation_rejected".into());
             }
         }

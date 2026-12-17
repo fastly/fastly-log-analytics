@@ -1132,7 +1132,8 @@ impl Runtime for FastlyRuntime {
         let compact = crate::admin::transport::is_compaction_state(key);
         // The API can keep serving the rejected generation despite no-cache.
         // Use the equivalent escaped path on recovery without adding another call.
-        let alternate = compact && coord.as_ref().is_some_and(|c| c.dead_generation.is_some());
+        let alternate =
+            crate::admin::transport::should_use_alternate_kv_path(coordinated, coord.as_ref());
         let encoded = if alternate {
             crate::admin::transport::encode(key)
         } else {
@@ -1189,7 +1190,7 @@ impl Runtime for FastlyRuntime {
                 .then_some(record)
         };
         if status == 404 {
-            if alternate {
+            if alternate && compact {
                 return Err("admin_state_confirmation_stale".into());
             }
             if let Some(record) = fallback_local_kv() {

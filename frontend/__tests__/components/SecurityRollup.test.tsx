@@ -215,4 +215,60 @@ describe('SecurityClient High-Scale SSR key alignment', () => {
       useServiceStore.setState({ activeServiceId: null, isInitialized: false })
     }
   })
+
+  it('preserves seeded core security sections when High-Scale optInQuery resolves with default-empty fields', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-15T10:00:00Z') })
+    setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: 'svc-1', isInitialized: true })
+    const prevFilterState = useFilterStore.getState()
+    useFilterStore.setState({
+      relativeRange: '24h',
+      isAutoRange: true,
+      startTime: '2027-01-14T10:00:00Z',
+      endTime: '2027-01-15T10:00:00Z',
+    })
+    const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 60_000 } })
+    queryClient.setQueryData(
+      ['bootstrap'],
+      {
+        runtime_mode: 'high_scale',
+        active_service_id: 'svc-1',
+        services: [{ service_id: 'svc-1', name: 'Demo', active_log_field_ids: ['tls_cipher'] }],
+        settings: {},
+      },
+    )
+    const nowIso = '2027-01-15T10:00:00Z'
+    queryClient.setQueryData(
+      ['security', 'aggregates', 'svc-1', '24h', nowIso, {}, 3600, false],
+      {
+        ...summaryAnswer,
+        wellknown_bots: [{ id: 'googlebot', name: 'Googlebot', category: 'Search', request_count: 15, verified_count: 15, impersonator_count: 0, unverified_count: 0, pending_count: 0, verification_coverage: 100 }],
+      },
+    )
+    server.use(
+      http.get(`${getApiBase()}/api/security/bundle`, () =>
+        HttpResponse.json({
+          // FastAPI SecurityAggregatesResponse serializes unrequested sections as default empties.
+          ...summaryAnswer,
+          tls_fingerprints: [],
+          wellknown_bots: [],
+          proxy_dist: [],
+          req_size_dist: [],
+          verified_bots_ts: [],
+          tls_ciphers: [{ cipher: 'TLS_CHACHA20_POLY1305_SHA256', ip_count: 3, request_count: 25, share_pct: 100 }],
+        }),
+      ),
+    )
+
+    try {
+      renderWithQuery(<SecurityClient nowServerStr="2027-01-15T10:00:00.000Z" />, { queryClient, withNuqs: true })
+      expect(await screen.findByText('TLS_CHACHA20_POLY1305_SHA256')).toBeInTheDocument()
+      expect(screen.getByText('abc123')).toBeInTheDocument()
+      expect(screen.getByText('Googlebot')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+      useFilterStore.setState(prevFilterState)
+      useServiceStore.setState({ activeServiceId: null, isInitialized: false })
+    }
+  })
 })

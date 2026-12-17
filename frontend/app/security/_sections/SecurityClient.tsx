@@ -161,10 +161,17 @@ function SecurityBody({
   })
 
   const rawData = securityQuery.data
-  const data = React.useMemo(
-    () => (!cloudMode && optInQuery.data ? ({ ...rawData, ...optInQuery.data } as SecurityData) : rawData),
-    [cloudMode, rawData, optInQuery.data],
-  )
+  const data = React.useMemo(() => {
+    if (cloudMode || !optInQuery.data) return rawData
+    const merged: Record<string, unknown> = { ...(rawData ?? {}) }
+    const optIn = optInQuery.data as Record<string, unknown>
+    for (const section of activeOptInSections) {
+      if (section in optIn) {
+        merged[section] = optIn[section]
+      }
+    }
+    return merged as SecurityData
+  }, [cloudMode, rawData, optInQuery.data, activeOptInSections])
   const isCloudUnfiltered = cloudMode && unfiltered
   const rollup = isCloudUnfiltered ? readRollupMeta(rawData) : undefined
   const summary: SummaryQueryState | undefined = isCloudUnfiltered

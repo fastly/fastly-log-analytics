@@ -596,6 +596,27 @@ fn rejected_job_claim_releases_the_service_lease() {
 }
 
 #[test]
+fn failed_job_confirm_on_claim_releases_the_service_lease() {
+    let platform = Platform::new();
+    let job = platform.provision()["job"].clone();
+    let step = format!("/api/admin/jobs/{}/step", job["id"].as_str().unwrap());
+    platform.reject_job_claim.store(1, Ordering::SeqCst);
+    *platform.failing_job_confirms.lock().unwrap() = 1;
+    let unavailable = platform.call("POST", &step, json!({}));
+    assert_eq!(unavailable.status, 503);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unavailable.body).unwrap()["error"],
+        "state_unavailable"
+    );
+    assert_eq!(
+        platform.adapter.records()["reconcile_lock:fixtureService"].value["expires_at"],
+        0
+    );
+    let retried = platform.call("POST", &step, json!({}));
+    assert_eq!(retried.status, 200);
+}
+
+#[test]
 fn wedged_expired_service_lease_is_cleared_while_recent_expired_lease_is_not() {
     let platform = Platform::new();
     let job = platform.provision()["job"].clone();

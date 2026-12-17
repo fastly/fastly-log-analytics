@@ -2263,8 +2263,8 @@ fn step(context: &Context<'_, impl Runtime>, id: &str, retry: bool) -> Result<Va
     let claim = match claim_job(&record, &job) {
         Ok(claimed) => Ok(claimed),
         Err(err) if err.code == "generation_conflict" => context
-            .get_confirmed(&format!("job:{id}"))?
-            .ok_or_else(|| Error::new(404, "job_not_found"))
+            .get_confirmed(&format!("job:{id}"))
+            .and_then(|opt| opt.ok_or_else(|| Error::new(404, "job_not_found")))
             .and_then(|fresh_rec| {
                 let mut fresh_job: Job = decode_ref(&fresh_rec.value)?;
                 if fresh_job.status == "complete" || (fresh_job.status == "failed" && !retry) {

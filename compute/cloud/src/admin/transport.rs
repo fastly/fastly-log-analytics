@@ -213,15 +213,42 @@ pub fn pick_fresher_record_for_coord(
     api
 }
 
-/// Picks the fresher of `api` and `local` for a coordinated KV key, rejecting confirmation when
-/// every candidate carries a generation already known to be dead.
+/// Whether `admin_get_fresh` should switch to the fully percent-encoded KV REST path to escape
+/// an edge cache pinned on a known-dead generation.
+pub fn should_use_alternate_kv_path(coordinated: bool, coord: Option<&KvCoordState>) -> bool {
+    coordinated
+        && coord.is_some_and(|c| c.dead_generation.is_some() || !c.dead_generations.is_empty())
+}
+
+/// Picks the fresher of `api` and `local` for a coordinated KV key, falling back to an
+/// authoritative REST CAS commit recorded in `coord` when every read candidate is dead or older,
+/// and rejecting confirmation when every candidate is dead with no live REST commit.
 pub fn confirm_coordinated_record(
     api: Record,
     local: Option<Record>,
     coord: Option<&KvCoordState>,
 ) -> Result<Record, &'static str> {
     let record = pick_fresher_record_for_coord(api, local, coord);
-    if coord.is_some_and(|c| c.is_dead(&record.generation)) {
+    let rec_dead = coord.is_some_and(|c| c.is_dead(&record.generation));
+    let rec_ts = record.value["_kv_written_ms"].as_u64().unwrap_or(0);
+    if let Some(c) = coord {
+        if c.last_write_ms > 0 && (rec_dead || rec_ts < c.last_write_ms) {
+            if let (Some(gen), Some(val)) = (
+                c.last_written_generation
+                    .as_ref()
+                    .filter(|g| !g.is_empty() && !c.is_dead(g)),
+                c.last_written_value
+                    .as_ref()
+                    .filter(|v| v["_kv_written_ms"].as_u64() == Some(c.last_write_ms)),
+            ) {
+                return Ok(Record {
+                    generation: gen.clone(),
+                    value: val.clone(),
+                });
+            }
+        }
+    }
+    if rec_dead {
         return Err("admin_state_confirmation_stale");
     }
     Ok(record)
@@ -1917,6 +1944,93 @@ mod tests {
             .unwrap()
             .generation,
             "100"
+        );
+    }
+
+    #[test]
+    fn should_use_alternate_kv_path_tracks_dead_history_for_coordinated_keys() {
+        let clean = super::KvCoordState::default();
+        assert!(!super::should_use_alternate_kv_path(true, None));
+        assert!(!super::should_use_alternate_kv_path(true, Some(&clean)));
+
+        let with_dead_gen = super::KvCoordState {
+            dead_generation: Some("100".into()),
+            ..Default::default()
+        };
+        assert!(super::should_use_alternate_kv_path(
+            true,
+            Some(&with_dead_gen)
+        ));
+        assert!(!super::should_use_alternate_kv_path(
+            false,
+            Some(&with_dead_gen)
+        ));
+
+        let with_history_only = super::KvCoordState {
+            dead_generations: vec!["100".into()],
+            ..Default::default()
+        };
+        assert!(super::should_use_alternate_kv_path(
+            true,
+            Some(&with_history_only)
+        ));
+    }
+
+    #[test]
+    fn confirm_coordinated_record_uses_rest_commit_over_stale_reads_without_masking_newer() {
+        let rest_val = serde_json::json!({"status": "running", "_kv_written_ms": 2_000});
+        let mut coord = super::KvCoordState::default();
+        assert!(coord.record_dead("100", 1_000));
+        coord.record_rest_commit(2_000, rest_val.clone(), Some("200".into()));
+
+        let stale_dead = super::Record {
+            generation: "100".into(),
+            value: serde_json::json!({"status": "pending", "_kv_written_ms": 1_000}),
+        };
+        let older_live = super::Record {
+            generation: "150".into(),
+            value: serde_json::json!({"status": "pending", "_kv_written_ms": 1_500}),
+        };
+        let newer_cross_pop = super::Record {
+            generation: "250".into(),
+            value: serde_json::json!({"status": "complete", "_kv_written_ms": 2_500}),
+        };
+
+        let picked_dead = super::confirm_coordinated_record(
+            stale_dead.clone(),
+            Some(stale_dead.clone()),
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(picked_dead.generation, "200");
+        assert_eq!(picked_dead.value, rest_val);
+
+        let picked_older =
+            super::confirm_coordinated_record(older_live, Some(stale_dead.clone()), Some(&coord))
+                .unwrap();
+        assert_eq!(picked_older.generation, "200");
+        assert_eq!(picked_older.value, rest_val);
+
+        let picked_newer = super::confirm_coordinated_record(
+            newer_cross_pop,
+            Some(stale_dead.clone()),
+            Some(&coord),
+        )
+        .unwrap();
+        assert_eq!(picked_newer.generation, "250");
+
+        let no_rest_gen = super::KvCoordState {
+            dead_generation: Some("100".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::confirm_coordinated_record(
+                stale_dead.clone(),
+                Some(stale_dead),
+                Some(&no_rest_gen)
+            )
+            .err(),
+            Some("admin_state_confirmation_stale"),
         );
     }
 }
