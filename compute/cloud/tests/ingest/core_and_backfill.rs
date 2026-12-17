@@ -1638,6 +1638,26 @@ fn cron_metrics_count_successful_raw_objects_without_quarantined_objects() {
 }
 
 #[test]
+fn cron_metrics_distinguish_inflight_request_work_from_delivery() {
+    let fake = Fake::new(BASE + 3600);
+    tick_runtime(&fake);
+    put_raw(&fake, BASE, "a", &[line(BASE, "q")]);
+    fake.worker_faults
+        .borrow_mut()
+        .push_back(WorkerFault::LostReply);
+    run_tick(&fake);
+    let runs = rows(&fake, LogKind::CronRuns);
+    let stage = runs
+        .iter()
+        .find(|r| r["cron_kind"] == "request_ingest")
+        .unwrap();
+    assert_eq!(stage["outcome"], "partial");
+    assert_eq!(stage["converted_files"], 0);
+    assert_eq!(stage["rows_written"], 0);
+    assert_eq!(stage["backlog"], true);
+}
+
+#[test]
 fn cron_metrics_leave_unmeasured_bytes_null_but_preserve_successful_zero_counts() {
     let fake = Fake::new(BASE + 3600);
     tick_runtime(&fake);

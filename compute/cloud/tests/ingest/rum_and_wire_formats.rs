@@ -1310,14 +1310,14 @@ fn a_tick_ingests_the_rum_stream_after_requests_and_a_deferred_rum_goes_first_ne
     assert_eq!(processed_ips(&fake), ["q"]);
     assert!(
         fake.keys("processed/rum/").is_empty(),
-        "after a converting request step only the RUM listing fits the budget"
+        "after a converting request step a RUM conversion cannot fit the budget"
     );
-    let rum = rum_rows(&fake);
-    assert!(rum.len() <= 1);
-    if let Some(stage) = rum.first() {
-        assert_eq!(stage["more_pending"], true);
-    }
+    assert!(
+        rum_rows(&fake).is_empty(),
+        "don't spend three calls listing RUM only to discard the page"
+    );
     assert_eq!(rum_first(&fake), true);
+    assert!(admin::schedule::clock_continue_wanted(&fake, "/_tick"));
 
     put_raw(&fake, BASE + 60, "b", &[line(BASE + 60, "r")]);
     put_rum(

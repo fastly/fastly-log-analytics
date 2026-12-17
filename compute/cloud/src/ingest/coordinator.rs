@@ -82,6 +82,8 @@ const AFTER_DISPATCH: u32 = 3;
 /// `worker_dispatch` reads the `worker_secret` once per execution; Secret Store reads charge the
 /// budget.
 const DISPATCH_SECRET: u32 = 1;
+/// Two state reads, LIST, plan CAS, worker secret, one shard and its fenced tail.
+pub(crate) const MIN_PLAN_CALLS: u32 = 3 + 1 + DISPATCH_SECRET + 1 + AFTER_DISPATCH;
 /// Calls after the last manifest read of an abandon cleanup: two DeleteObjects, the delete-queue
 /// record delete and the fenced save (re-read + CAS).
 const CLEANUP_TAIL: u32 = 5;

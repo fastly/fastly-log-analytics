@@ -1788,8 +1788,18 @@ def _enrich_high_scale_ngwaf_bots(events: tuple[dict[str, Any], ...]) -> None:
 MAX_SOURCE_PAGE_SIZE = 500
 INITIAL_SOURCE_CURSOR = "__initial__"
 TERMINAL_SOURCE_CURSOR_PREFIX = "__terminal__:"
+_FORWARD_CURSOR = "__forward_v1__:"
+_SWEEP_CURSOR = "__sweep_v1__:"
 RUM_REINSPECTION_INTERVAL = 10
 RUM_SOURCE_DOMAINS = frozenset({"rum_vitals", "rum_errors"})
+
+
+def _forward_anchor(cursor: str | None) -> str | None:
+    if cursor and cursor.startswith(TERMINAL_SOURCE_CURSOR_PREFIX):
+        return cursor.removeprefix(TERMINAL_SOURCE_CURSOR_PREFIX)
+    if cursor and cursor.startswith(_FORWARD_CURSOR):
+        return json.loads(cursor.removeprefix(_FORWARD_CURSOR))[1]
+    return None
 
 
 class SourceObjectMissingError(RuntimeError):
@@ -1863,6 +1873,7 @@ class S3SourceObjectLister:
         reinspect: bool = False,
         forward_pages_since_reinspection: int = 0,
         partition_prefix: str = "",
+        discovery_time: datetime | None = None,
     ) -> SourceObjectPage:
         del service_id
         if page_size <= 0 or page_size > MAX_SOURCE_PAGE_SIZE:
@@ -1870,14 +1881,25 @@ class S3SourceObjectLister:
         domain_prefix = self._PREFIXES.get(domain)
         if domain_prefix is None:
             raise ValueError(f"unsupported source domain: {domain}")
-        if reinspect and domain not in RUM_SOURCE_DOMAINS:
-            raise ValueError("only RUM source domains support reinspection")
         if forward_pages_since_reinspection < 0:
             raise ValueError("forward_pages_since_reinspection cannot be negative")
         sub_prefix = partition_prefix.lstrip("/")
         combined_prefix = f"{domain_prefix.rstrip('/')}/{sub_prefix}" if sub_prefix else domain_prefix
         resolved_prefix = self._key(combined_prefix)
         listing_cursor = (reinspection_cursor or INITIAL_SOURCE_CURSOR) if reinspect else cursor
+        sweep_end = None
+        if reinspect and listing_cursor and listing_cursor.startswith(_SWEEP_CURSOR):
+            after, sweep_end = json.loads(listing_cursor.removeprefix(_SWEEP_CURSOR))
+            if after.startswith(resolved_prefix) and sweep_end.startswith(resolved_prefix):
+                listing_cursor = TERMINAL_SOURCE_CURSOR_PREFIX + after
+            else:
+                listing_cursor, sweep_end = INITIAL_SOURCE_CURSOR, None
+        if reinspect and discovery_time is not None and sweep_end is None:
+            sweep_end = _forward_anchor(cursor)
+            if not sweep_end or not sweep_end.startswith(resolved_prefix):
+                sweep_end = resolved_prefix + discovery_time.astimezone(UTC).strftime(
+                    "year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
+                )
         request: dict[str, Any] = {
             "Bucket": self._bucket,
             "Prefix": resolved_prefix,
@@ -1888,23 +1910,19 @@ class S3SourceObjectLister:
                 start_after = listing_cursor.removeprefix(TERMINAL_SOURCE_CURSOR_PREFIX)
                 if start_after.startswith(resolved_prefix):
                     request["StartAfter"] = start_after
+            elif listing_cursor.startswith(_FORWARD_CURSOR):
+                token, anchor = json.loads(listing_cursor.removeprefix(_FORWARD_CURSOR))
+                if anchor.startswith(resolved_prefix):
+                    request["ContinuationToken"] = token
             else:
                 request["ContinuationToken"] = listing_cursor
         page = self._list_first_page(request, domain=domain)
-        objects = tuple(
-            SourceObjectDescriptor(
-                object_key=item["Key"],
-                checksum=_source_checksum(item),
-                size_bytes=int(item.get("Size", 0)),
-                version=item.get("VersionId") or item.get("ETag"),
-            )
-            for item in page.get("Contents", [])
-            if isinstance(item.get("Key"), str)
-        )
+        objects = _source_descriptors(page)
         # Raw ListObjectsV2 pages carry NextContinuationToken; botocore only synthesizes NextToken in build_full_result().
         next_cursor = _next_continuation_token(page)
         if (
-            not objects
+            discovery_time is None
+            and not objects
             and next_cursor is None
             and not reinspect
             and listing_cursor
@@ -1921,26 +1939,21 @@ class S3SourceObjectLister:
                         "PaginationConfig": {"PageSize": page_size},
                     }
                     backscan_page = next(iter(self._client.get_paginator("list_objects_v2").paginate(**backscan_req)))
-                    objects = tuple(
-                        SourceObjectDescriptor(
-                            object_key=item["Key"],
-                            checksum=_source_checksum(item),
-                            size_bytes=int(item.get("Size", 0)),
-                            version=item.get("VersionId") or item.get("ETag"),
-                        )
-                        for item in backscan_page.get("Contents", [])
-                        if isinstance(item.get("Key"), str)
-                    )
+                    objects = _source_descriptors(backscan_page)
                     next_cursor = _next_continuation_token(backscan_page)
-        if domain not in RUM_SOURCE_DOMAINS:
+        if discovery_time is not None and not reinspect and next_cursor and objects:
+            next_cursor = _FORWARD_CURSOR + json.dumps((next_cursor, objects[-1].object_key))
+        if domain not in RUM_SOURCE_DOMAINS and not reinspect and reinspection_cursor is None:
             return SourceObjectPage(objects, next_cursor)
         if reinspect:
             has_more = bool(page.get("NextContinuationToken"))
-            next_reinspection = (
-                f"{TERMINAL_SOURCE_CURSOR_PREFIX}{objects[-1].object_key}"
-                if has_more and objects
-                else INITIAL_SOURCE_CURSOR
-            )
+            next_reinspection = INITIAL_SOURCE_CURSOR
+            if sweep_end is not None:
+                if has_more and objects and objects[-1].object_key < sweep_end:
+                    next_reinspection = _SWEEP_CURSOR + json.dumps((objects[-1].object_key, sweep_end))
+                objects = tuple(obj for obj in objects if obj.object_key <= sweep_end)
+            elif has_more and objects:
+                next_reinspection = TERMINAL_SOURCE_CURSOR_PREFIX + objects[-1].object_key
             return SourceObjectPage(
                 objects,
                 cursor or INITIAL_SOURCE_CURSOR,
@@ -1954,6 +1967,48 @@ class S3SourceObjectLister:
             next_reinspection_cursor=reinspection_cursor or INITIAL_SOURCE_CURSOR,
             forward_pages_since_reinspection=forward_pages_since_reinspection + 1,
         )
+
+    def list_recent_objects(
+        self,
+        domain: str,
+        *,
+        partition_prefix: str,
+        now: datetime,
+        cursor: str,
+        page_size: int,
+    ) -> SourceObjectPage:
+        """A keyset scan with a fixed end so new arrivals cannot prevent a wrap."""
+        if not 0 < page_size <= MAX_SOURCE_PAGE_SIZE:
+            raise ValueError(f"page_size must be between 1 and {MAX_SOURCE_PAGE_SIZE}")
+        prefix = self._key(self._PREFIXES[domain] + partition_prefix.lstrip("/"))
+        minute = now.astimezone(UTC)
+        layout = "year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
+        after = prefix + (minute - timedelta(minutes=1)).strftime(layout)
+        before = prefix + (minute + timedelta(minutes=1)).strftime(layout)
+        if cursor != INITIAL_SOURCE_CURSOR:
+            saved_after, saved_before = json.loads(cursor)
+            if saved_after.startswith(prefix) and saved_before.startswith(prefix):
+                after, before = saved_after, saved_before
+        page = self._list_first_page(
+            {
+                "Bucket": self._bucket,
+                "Prefix": prefix,
+                "StartAfter": after,
+                "PaginationConfig": {"PageSize": page_size},
+            },
+            domain=domain,
+        )
+        objects = _source_descriptors(page)
+        if len(objects) > page_size or any(
+            not obj.object_key.startswith(prefix) or obj.object_key <= after for obj in objects
+        ):
+            raise ValueError("invalid recent source listing")
+        if page.get("IsTruncated") and not objects:
+            raise ValueError("truncated recent source listing did not advance")
+        next_cursor = INITIAL_SOURCE_CURSOR
+        if page.get("IsTruncated") and objects[-1].object_key < before:
+            next_cursor = json.dumps((objects[-1].object_key, before))
+        return SourceObjectPage(tuple(obj for obj in objects if obj.object_key < before), next_cursor)
 
     def _list_first_page(self, request: dict[str, Any], *, domain: str) -> Mapping[str, Any]:
         try:
@@ -2025,6 +2080,19 @@ def _source_checksum(item: dict[str, object]) -> str:
     raise ValueError("source object listing item has no checksum or ETag")
 
 
+def _source_descriptors(page: Mapping[str, Any]) -> tuple[SourceObjectDescriptor, ...]:
+    return tuple(
+        SourceObjectDescriptor(
+            object_key=item["Key"],
+            checksum=_source_checksum(item),
+            size_bytes=int(item.get("Size", 0)),
+            version=item.get("VersionId") or item.get("ETag"),
+        )
+        for item in page.get("Contents", [])
+        if isinstance(item.get("Key"), str)
+    )
+
+
 def _next_continuation_token(page: Mapping[str, Any]) -> str | None:
     token = page.get("NextContinuationToken") if page.get("IsTruncated") else None
     return token if isinstance(token, str) and token else None
@@ -2038,7 +2106,39 @@ class SourceControlPlane(Protocol):
     def owner(self, service_id: str) -> Any: ...
     def source(self, service_id: str, object_key: str) -> Any: ...
     def source_cursor_for(self, service_id: str, domain: str, *, partition_id: str = "default") -> str: ...
-    def source_reinspection_state_for(self, service_id: str, domain: str) -> tuple[str, int]: ...
+    def acquire_discovery_page(
+        self, service_id: str, domain: str, *, partition_id: str, min_interval_seconds: float
+    ) -> tuple[str, datetime] | None: ...
+    def commit_discovery_page(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        partition_id: str,
+        version: datetime,
+        cursor: str,
+        sweep_cursor: str | None,
+        forward_pages: int | None,
+        expected_owner: str,
+        expected_owner_epoch: int,
+    ) -> bool: ...
+    def source_reinspection_state_for(
+        self, service_id: str, domain: str, *, partition_id: str = "default"
+    ) -> tuple[str, int]: ...
+    def acquire_recent_scan(
+        self, service_id: str, domain: str, *, partition_id: str, min_interval_seconds: float
+    ) -> tuple[str, datetime] | None: ...
+    def advance_recent_scan(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        partition_id: str,
+        listed_at: datetime,
+        cursor: str,
+        expected_owner: str,
+        expected_owner_epoch: int,
+    ) -> None: ...
     def advance_reinspection_state(
         self,
         service_id: str,
@@ -2046,6 +2146,7 @@ class SourceControlPlane(Protocol):
         reinspection_cursor: str,
         forward_pages_since_reinspection: int,
         *,
+        partition_id: str = "default",
         expected_owner: str,
         expected_owner_epoch: int,
     ) -> None: ...
@@ -2162,7 +2263,18 @@ class HighScaleWorkerCoordinator:
             or "try_acquire_discovery_slot" in vars(self._control)
         )
         should_list = not skip_discovery
-        if should_list and cursor is None and self._min_discovery_interval_seconds > 0 and has_discovery_slot:
+        page_version: datetime | None = None
+        if should_list and self._control is not None and hasattr(type(self._control), "acquire_discovery_page"):
+            slot = self._control.acquire_discovery_page(
+                service_id,
+                domain,
+                partition_id=partition_id,
+                min_interval_seconds=self._min_discovery_interval_seconds if cursor is None else 0,
+            )
+            should_list = slot is not None
+            if slot is not None:
+                persisted_cursor, page_version = slot
+        elif should_list and cursor is None and self._min_discovery_interval_seconds > 0 and has_discovery_slot:
             if self._control is None:
                 raise RuntimeError("discovery slot support requires a control plane")
             should_list = bool(
@@ -2173,7 +2285,7 @@ class HighScaleWorkerCoordinator:
                     min_interval_seconds=self._min_discovery_interval_seconds,
                 )
             )
-        if should_list and cursor is None:
+        if should_list and cursor is None and page_version is None:
             cursor_reader = self._control if self._control is not None else self._ownership
             if hasattr(cursor_reader, "source_cursor_for"):
                 if partition_id != "default":
@@ -2186,12 +2298,28 @@ class HighScaleWorkerCoordinator:
                 else:
                     persisted_cursor = cursor_reader.source_cursor_for(service_id, domain)
         listing_cursor = persisted_cursor if cursor is None else cursor
-        has_reinspection = self._control is not None and domain in RUM_SOURCE_DOMAINS
+        recent_lister = (
+            self._lister
+            if isinstance(self._lister, S3SourceObjectLister)
+            and self._control is not None
+            and hasattr(type(self._control), "acquire_recent_scan")
+            and cursor is None
+            else None
+        )
+        has_reinspection = self._control is not None and (
+            domain in RUM_SOURCE_DOMAINS or (domain == "request" and recent_lister is not None)
+        )
+        sweep_options = {"partition_id": partition_id} if partition_id != "default" else {}
+        recent_slot: tuple[str, datetime] | None = None
+        recent_cursor: str | None = None
+        recent_error: Exception | None = None
         page: SourceObjectPage | None = None
         if should_list:
             listing_options: dict[str, Any] = {}
             if has_reinspection and self._control is not None:
-                reinspection_cursor, fwd_pages = self._control.source_reinspection_state_for(service_id, domain)
+                reinspection_cursor, fwd_pages = self._control.source_reinspection_state_for(
+                    service_id, domain, **sweep_options
+                )
                 listing_options = {
                     "reinspection_cursor": reinspection_cursor,
                     "reinspect": fwd_pages >= RUM_REINSPECTION_INTERVAL,
@@ -2199,12 +2327,70 @@ class HighScaleWorkerCoordinator:
                 }
             if partition_prefix:
                 listing_options["partition_prefix"] = partition_prefix
+            if recent_lister is not None:
+                listing_options["discovery_time"] = now or datetime.now(UTC)
+                if self._control is not None:
+                    continuation = (
+                        listing_cursor
+                        and listing_cursor != INITIAL_SOURCE_CURSOR
+                        and not listing_cursor.startswith(TERMINAL_SOURCE_CURSOR_PREFIX)
+                    )
+                    recent_slot = self._control.acquire_recent_scan(
+                        service_id,
+                        domain,
+                        partition_id=partition_id,
+                        min_interval_seconds=self._min_discovery_interval_seconds if continuation else 0,
+                    )
             page = self._lister.list_source_objects(
                 service_id, domain, page_size=self._page_size, cursor=listing_cursor, **listing_options
             )
             objects = tuple(page.objects)
             if len(objects) > self._page_size:
                 raise ValueError("source object listing exceeded page_size")
+            # Only the forward page owns the forward token and the terminal high-water key.
+            next_cursor = page.next_cursor
+            if next_cursor is None:
+                if objects:
+                    next_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}{objects[-1].object_key}"
+                if isinstance(listing_cursor, str) and listing_cursor.startswith(TERMINAL_SOURCE_CURSOR_PREFIX):
+                    next_cursor = max(listing_cursor, next_cursor or "")
+                elif not objects and listing_cursor and listing_cursor != INITIAL_SOURCE_CURSOR:
+                    # The tail may have been deleted between pages. Legacy opaque tokens have no anchor.
+                    anchor = _forward_anchor(listing_cursor)
+                    next_cursor = TERMINAL_SOURCE_CURSOR_PREFIX + anchor if anchor else INITIAL_SOURCE_CURSOR
+            if (
+                recent_lister is not None
+                and recent_slot is not None
+                and (listing_cursor != INITIAL_SOURCE_CURSOR or page.next_cursor is not None)
+            ):
+                try:
+                    recent = recent_lister.list_recent_objects(
+                        domain,
+                        partition_prefix=partition_prefix,
+                        now=listing_options["discovery_time"],
+                        cursor=recent_slot[0],
+                        page_size=self._page_size,
+                    )
+                except Exception as exc:
+                    # Report the failed LIST after committing the independent forward page.
+                    recent_error = exc
+                else:
+                    recent_cursor = recent.next_cursor
+                    unique = {obj.object_key: obj for obj in objects}
+                    for obj in recent.objects:
+                        if unique.setdefault(obj.object_key, obj) != obj:
+                            raise ValueError(f"source identity changed for {obj.object_key}")
+                    objects = tuple(unique.values())
+                    logger.debug(
+                        "high-scale recent discovery",
+                        extra={
+                            "service_id": service_id,
+                            "domain": domain,
+                            "recent_keys": len(recent.objects),
+                            "additional_keys": len(objects) - len(page.objects),
+                            "truncated": recent_cursor != INITIAL_SOURCE_CURSOR,
+                        },
+                    )
             expired_sources = self._expired_claim_descriptors(service_id, domain)
             if self._control is not None and (
                 getattr(type(self._control), "discover_sources_batch", None) is not None
@@ -2217,20 +2403,6 @@ class HighScaleWorkerCoordinator:
                 discovered_by_key = {
                     s.object_key: self._discover(service_id, domain, s, current_owner, epoch) for s in objects
                 }
-            next_cursor = page.next_cursor
-            if next_cursor is None:
-                if objects:
-                    candidate_cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}{objects[-1].object_key}"
-                    if (
-                        isinstance(listing_cursor, str)
-                        and listing_cursor.startswith(TERMINAL_SOURCE_CURSOR_PREFIX)
-                        and listing_cursor > candidate_cursor
-                    ):
-                        next_cursor = listing_cursor
-                    else:
-                        next_cursor = candidate_cursor
-                elif isinstance(listing_cursor, str) and listing_cursor.startswith(TERMINAL_SOURCE_CURSOR_PREFIX):
-                    next_cursor = listing_cursor
         else:
             objects = ()
             expired_sources = self._expired_claim_descriptors(service_id, domain)
@@ -2384,6 +2556,7 @@ class HighScaleWorkerCoordinator:
                                 next_cursor=(
                                     next_cursor
                                     if should_list
+                                    and page_version is None
                                     and is_final_chunk
                                     and failed == 0
                                     and (page is None or not page.reinspection_page)
@@ -2465,7 +2638,39 @@ class HighScaleWorkerCoordinator:
         if should_list and failed == 0:
             if page is None:
                 raise RuntimeError("source listing completed without a page")
-            if page.reinspection_page and has_reinspection and self._control is not None:
+            if (
+                recent_slot is not None
+                and recent_cursor is not None
+                and recent_cursor != recent_slot[0]
+                and self._control is not None
+            ):
+                self._control.advance_recent_scan(
+                    service_id,
+                    domain,
+                    partition_id=partition_id,
+                    listed_at=recent_slot[1],
+                    cursor=recent_cursor,
+                    expected_owner=current_owner,
+                    expected_owner_epoch=epoch,
+                )
+            committed = True
+            if page_version is not None and self._control is not None:
+                committed = self._control.commit_discovery_page(
+                    service_id,
+                    domain,
+                    partition_id=partition_id,
+                    version=page_version,
+                    cursor=next_cursor or INITIAL_SOURCE_CURSOR,
+                    sweep_cursor=page.next_reinspection_cursor if has_reinspection else None,
+                    forward_pages=page.forward_pages_since_reinspection if has_reinspection else None,
+                    expected_owner=current_owner,
+                    expected_owner_epoch=epoch,
+                )
+                if not committed:
+                    logger.debug(
+                        "high-scale discovery page superseded", extra={"service_id": service_id, "domain": domain}
+                    )
+            elif page.reinspection_page and has_reinspection and self._control is not None:
                 self._control.advance_reinspection_state(
                     service_id,
                     domain,
@@ -2473,6 +2678,7 @@ class HighScaleWorkerCoordinator:
                     page.forward_pages_since_reinspection or 0,
                     expected_owner=current_owner,
                     expected_owner_epoch=epoch,
+                    **sweep_options,
                 )
             else:
                 self._advance_cursor(
@@ -2487,11 +2693,14 @@ class HighScaleWorkerCoordinator:
                         page.forward_pages_since_reinspection if has_reinspection else None
                     ),
                 )
+            if committed and not page.reinspection_page:
                 if (
                     page.next_cursor is None
+                    and recent_error is None
                     and self._control is not None
                     and hasattr(self._control, "advance_settled_watermark")
                     and next_cursor is not None
+                    and next_cursor != INITIAL_SOURCE_CURSOR
                 ):
                     observed = (now or datetime.now(UTC)).astimezone(UTC)
                     settled_through = observed.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
@@ -2516,6 +2725,8 @@ class HighScaleWorkerCoordinator:
                                 "advanced": advanced is not None,
                             },
                         )
+        if recent_error is not None:
+            raise recent_error
         return PageRun(listing_cursor, next_cursor, len(objects), processed, duplicates, failed, missing)
 
     def flush_archive_snapshot(

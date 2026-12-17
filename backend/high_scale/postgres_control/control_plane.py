@@ -727,6 +727,15 @@ class PostgresControlPlane:
                         "SET source_cursor=EXCLUDED.source_cursor, updated_at=clock_timestamp()",
                         (service_id, domain, partition_id, source_cursor),
                     )
+                    if reinspection_cursor is not None and forward_pages_since_reinspection is not None:
+                        _save_partition_sweep(
+                            connection,
+                            service_id,
+                            domain,
+                            partition_id,
+                            reinspection_cursor,
+                            forward_pages_since_reinspection,
+                        )
                     return current
                 _upsert_domain_cursor(
                     connection,
@@ -812,11 +821,19 @@ class PostgresControlPlane:
             ).fetchone()
         return None if row is None else (_parse_iso_or_dt(row[0]), int(row[1]))
 
-    def source_reinspection_state_for(self, service_id: str, domain: str) -> tuple[str, int]:
+    def source_reinspection_state_for(
+        self, service_id: str, domain: str, *, partition_id: str = "default"
+    ) -> tuple[str, int]:
         """Return the independent bounded-reinspection state for one domain."""
         _require_texts(service_id=service_id, domain=domain)
-        if domain not in RUM_SOURCE_DOMAINS:
-            raise ValueError("only RUM source domains support reinspection")
+        if domain != "request" and domain not in RUM_SOURCE_DOMAINS:
+            raise ValueError("unsupported source domain")
+        if partition_id != "default":
+            state = self.source_cursor_for(service_id, f"{domain}:deep", partition_id=partition_id)
+            if state == INITIAL_SOURCE_CURSOR:
+                return INITIAL_SOURCE_CURSOR, 0
+            cursor, pages = json.loads(state)
+            return str(cursor), int(pages)
         with self.transaction(read_only=True) as connection:
             row = connection.execute(
                 "SELECT reinspection_cursor, forward_pages_since_reinspection "
@@ -832,15 +849,16 @@ class PostgresControlPlane:
         reinspection_cursor: str,
         forward_pages_since_reinspection: int,
         *,
+        partition_id: str = "default",
         expected_owner: str,
         expected_owner_epoch: int,
     ) -> None:
-        """Advance only the bounded RUM sweep, leaving forward progress intact."""
+        """Advance only the bounded sweep, leaving forward progress intact."""
         _require_texts(
             service_id=service_id, domain=domain, reinspection_cursor=reinspection_cursor, expected_owner=expected_owner
         )
-        if domain not in RUM_SOURCE_DOMAINS:
-            raise ValueError("only RUM source domains support reinspection")
+        if domain != "request" and domain not in RUM_SOURCE_DOMAINS:
+            raise ValueError("unsupported source domain")
         if forward_pages_since_reinspection < 0:
             raise ValueError("forward_pages_since_reinspection cannot be negative")
         with self.transaction() as connection:
@@ -851,13 +869,59 @@ class PostgresControlPlane:
                 expected_owner=expected_owner,
                 fence_name="reinspection cursor",
             )
+            if partition_id != "default":
+                _save_partition_sweep(
+                    connection, service_id, domain, partition_id, reinspection_cursor, forward_pages_since_reinspection
+                )
+                return
             updated = connection.execute(
                 "UPDATE high_scale_source_cursors SET reinspection_cursor=%s, "
                 "forward_pages_since_reinspection=%s, updated_at=clock_timestamp() WHERE service_id=%s AND domain=%s",
                 (reinspection_cursor, forward_pages_since_reinspection, service_id, domain),
             )
             if getattr(updated, "rowcount", None) == 0:
-                raise RuntimeError("RUM reinspection cursor state disappeared during update")
+                raise RuntimeError("reinspection cursor state disappeared during update")
+
+    def acquire_recent_scan(
+        self, service_id: str, domain: str, *, partition_id: str, min_interval_seconds: float
+    ) -> tuple[str, datetime] | None:
+        """Reserve one overlap page across pods, even when forward tokens bypass the gate."""
+        with self.transaction() as connection:
+            row = connection.execute(
+                "INSERT INTO high_scale_partition_cursors (service_id, domain, partition_id, source_cursor, last_listed_at) "
+                "VALUES (%s, %s, %s, %s, clock_timestamp()) "
+                "ON CONFLICT (service_id, domain, partition_id) DO UPDATE SET last_listed_at=clock_timestamp() "
+                "WHERE high_scale_partition_cursors.last_listed_at IS NULL "
+                "OR high_scale_partition_cursors.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
+                "RETURNING source_cursor, last_listed_at",
+                (service_id, f"{domain}:recent", partition_id, INITIAL_SOURCE_CURSOR, min_interval_seconds),
+            ).fetchone()
+        return None if row is None else (str(row[0]), row[1])
+
+    def advance_recent_scan(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        partition_id: str,
+        listed_at: datetime,
+        cursor: str,
+        expected_owner: str,
+        expected_owner_epoch: int,
+    ) -> None:
+        with self.transaction() as connection:
+            self._fenced_owner(
+                connection,
+                service_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_owner=expected_owner,
+                fence_name="recent scan",
+            )
+            connection.execute(
+                "UPDATE high_scale_partition_cursors SET source_cursor=%s, updated_at=clock_timestamp() "
+                "WHERE service_id=%s AND domain=%s AND partition_id=%s AND last_listed_at=%s",
+                (cursor, service_id, f"{domain}:recent", partition_id, listed_at),
+            )
 
     def source_cursor_for(self, service_id: str, domain: str, *, partition_id: str = "default") -> str:
         """Return this domain's persisted cursor or INITIAL_SOURCE_CURSOR (never the owner-level cursor)."""
@@ -890,6 +954,18 @@ class PostgresControlPlane:
         _require_texts(service_id=service_id, domain=domain, partition_id=partition_id)
         if min_interval_seconds <= 0:
             return True
+        return (
+            self.acquire_discovery_page(
+                service_id, domain, partition_id=partition_id, min_interval_seconds=min_interval_seconds
+            )
+            is not None
+        )
+
+    def acquire_discovery_page(
+        self, service_id: str, domain: str, *, partition_id: str, min_interval_seconds: float
+    ) -> tuple[str, datetime] | None:
+        """Return the forward cursor and its progress version atomically with the LIST slot."""
+        _require_texts(service_id=service_id, domain=domain, partition_id=partition_id)
         interval_s = float(min_interval_seconds)
         prefix_len = len(TERMINAL_SOURCE_CURSOR_PREFIX)
         with self.transaction() as connection:
@@ -902,8 +978,9 @@ class PostgresControlPlane:
                     "WHERE high_scale_source_cursors.last_listed_at IS NULL "
                     "   OR high_scale_source_cursors.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
                     "   OR (high_scale_source_cursors.source_cursor <> %s "
+                    "       AND high_scale_source_cursors.last_listed_at < high_scale_source_cursors.updated_at "
                     "       AND left(high_scale_source_cursors.source_cursor, %s) <> %s) "
-                    "RETURNING 1",
+                    "RETURNING source_cursor, updated_at",
                     (
                         service_id,
                         domain,
@@ -924,8 +1001,9 @@ class PostgresControlPlane:
                     "WHERE high_scale_partition_cursors.last_listed_at IS NULL "
                     "   OR high_scale_partition_cursors.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
                     "   OR (high_scale_partition_cursors.source_cursor <> %s "
+                    "       AND high_scale_partition_cursors.last_listed_at < high_scale_partition_cursors.updated_at "
                     "       AND left(high_scale_partition_cursors.source_cursor, %s) <> %s) "
-                    "RETURNING 1",
+                    "RETURNING source_cursor, updated_at",
                     (
                         service_id,
                         domain,
@@ -937,7 +1015,51 @@ class PostgresControlPlane:
                         TERMINAL_SOURCE_CURSOR_PREFIX,
                     ),
                 ).fetchone()
-        return row is not None
+        return None if row is None else (str(row[0]), row[1])
+
+    def commit_discovery_page(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        partition_id: str,
+        version: datetime,
+        cursor: str,
+        sweep_cursor: str | None,
+        forward_pages: int | None,
+        expected_owner: str,
+        expected_owner_epoch: int,
+    ) -> bool:
+        """Fence on completed progress, not admission, so overlapping long LISTs cannot starve each other."""
+        if (sweep_cursor is None) != (forward_pages is None):
+            raise ValueError("reinspection cursor and page count must be updated together")
+        with self.transaction() as connection:
+            self._fenced_owner(
+                connection,
+                service_id,
+                expected_owner_epoch=expected_owner_epoch,
+                expected_owner=expected_owner,
+                fence_name="discovery page",
+            )
+            if partition_id == "default":
+                updated = connection.execute(
+                    "UPDATE high_scale_source_cursors SET source_cursor=%s, "
+                    "reinspection_cursor=COALESCE(%s, reinspection_cursor), "
+                    "forward_pages_since_reinspection=COALESCE(%s, forward_pages_since_reinspection), "
+                    "updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') "
+                    "WHERE service_id=%s AND domain=%s AND updated_at=%s",
+                    (cursor, sweep_cursor, forward_pages, service_id, domain, version),
+                )
+            else:
+                updated = connection.execute(
+                    "UPDATE high_scale_partition_cursors SET source_cursor=%s, "
+                    "updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') "
+                    "WHERE service_id=%s AND domain=%s AND partition_id=%s AND updated_at=%s",
+                    (cursor, service_id, domain, partition_id, version),
+                )
+                if updated.rowcount and sweep_cursor is not None and forward_pages is not None:
+                    _save_partition_sweep(connection, service_id, domain, partition_id, sweep_cursor, forward_pages)
+            return updated.rowcount == 1
 
     def source(self, service_id: str, object_key: str) -> SourceObjectRecord:
         with self.transaction(read_only=True) as connection:
@@ -3386,6 +3508,17 @@ def _fetch_required(connection: Any, sql: str, params: Sequence[Any], key: Any, 
     if row is None:
         raise KeyError(key)
     return row
+
+
+def _save_partition_sweep(
+    connection: Any, service_id: str, domain: str, partition_id: str, cursor: str, pages: int
+) -> None:
+    connection.execute(
+        "INSERT INTO high_scale_partition_cursors (service_id, domain, partition_id, source_cursor) "
+        "VALUES (%s, %s, %s, %s) ON CONFLICT (service_id, domain, partition_id) DO UPDATE "
+        "SET source_cursor=EXCLUDED.source_cursor, updated_at=clock_timestamp()",
+        (service_id, f"{domain}:deep", partition_id, json.dumps((cursor, pages))),
+    )
 
 
 def _upsert_domain_cursor(

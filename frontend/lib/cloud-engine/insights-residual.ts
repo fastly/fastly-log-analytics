@@ -340,6 +340,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           values: columns.get(field) ?? empty,
         }));
         const refStemSketches = fieldIpSketches.get(REF_STEM)!;
+        const addDistinct = Hll.cachedAdder();
         const wafCounts = fields.get("waf_sig_ind")!;
         const nonEmpty = (v: string | null | undefined) => (v ? v : null);
         const shields = new Map<string, Array<{ pop: string; us: number | null; weight: number }>>();
@@ -467,7 +468,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             if (major !== null) {
               const sb = aggOf(staleBrowser, `Chrome ${major}`);
               sb.requests += weight;
-              if (addr !== null) (sb.sketches.authPath ??= new Hll()).add(addr);
+              if (addr !== null) addDistinct(sb.sketches.authPath ??= new Hll(), addr);
             }
           }
 
@@ -481,15 +482,15 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             if (fpJa4 !== null) {
               const agg = aggOf(rfdJa4, fpJa4);
               agg.requests += weight;
-              if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
-              if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
+              if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
+              if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
             }
             const fpJa3 = nonEmpty(ja3Col[i]);
             if (fpJa3 !== null) {
               const agg = aggOf(rfdJa3, fpJa3);
               agg.requests += weight;
-              if (addr !== null) (agg.sketches.authPath ??= new Hll()).add(addr);
-              if (rfdAsnKey !== null && rfdAsnKey !== "") (agg.sketches.notFoundPath ??= new Hll()).add(rfdAsnKey);
+              if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
+              if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
             }
           }
 
@@ -502,7 +503,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
                   hll = new Hll();
                   sketches.set(key, hll);
                 }
-                hll.add(addr);
+                addDistinct(hll, addr);
               }
             }
             const stem = refStem(addr, uaVal ?? "", refererCol[i] ?? "", asciiLower);
@@ -513,7 +514,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
                 hll = new Hll();
                 refStemSketches.set(stem, hll);
               }
-              hll.add(addr);
+              addDistinct(hll, addr);
             }
             const win = aggOf(insIpWin, addr);
             win.ipTotalReqs += weight;

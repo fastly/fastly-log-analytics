@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { Hll } from "./dashboard/hll";
 import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashboard/rollup-query";
 import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
@@ -44,6 +45,38 @@ async function residualOf(buffers: ArrayBuffer[], fromMs = -Infinity, toMs = Inf
 }
 
 describe("INSIGHTS_RESIDUAL", () => {
+  it("hashes repeated IPs and ASNs once for independent fingerprint sketches", async () => {
+    const ips = ["192.0.2.1", "2001:db8::1", "192.0.2.1", null];
+    const raw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: ips.map((_, i) => new Date(i)) },
+        { name: "ip", type: "STRING", data: ips },
+        { name: "asn", type: "INT64", data: [64500, 64501, 64500, 64501].map(BigInt) },
+        { name: "ja4", type: "STRING", data: ["a", "a", "b", "b"] },
+        { name: "ja3", type: "STRING", data: ["c", "c", "c", null] },
+        { name: "p_type", type: "STRING", data: [null, "hosting", null, null] },
+      ],
+    });
+    const encode = vi.spyOn(TextEncoder.prototype, "encode");
+    let result: Rollup;
+    try {
+      result = await residualOf([raw]);
+      for (const item of ["192.0.2.1", "2001:db8::1", "64500", "64501"]) {
+        expect(encode.mock.calls.filter(([value]) => value === item), item).toHaveLength(1);
+      }
+    } finally {
+      encode.mockRestore();
+    }
+    const both = new Hll();
+    both.add("192.0.2.1");
+    both.add("2001:db8::1");
+    expect(result.fieldIpSketches?.get("ja4")?.get("a")?.toBytes()).toEqual(both.toBytes());
+    const residential = result.groups!.get("ins_ip")!.get("rfd_ja4")!;
+    expect(residential.get("a")?.sketches.authPath?.count()).toBe(1);
+    expect(residential.get("b")?.sketches.authPath?.count()).toBe(1);
+    expect(residential.get("b")?.sketches.notFoundPath?.count()).toBe(2);
+  });
+
   it("uses only the captured ASN health measurements, not custom network aliases", async () => {
     const raw = parquetWriteBuffer({
       columnData: [

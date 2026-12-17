@@ -184,6 +184,21 @@ export class Hll {
     this.addEntry(entryOf(item));
   }
 
+  /** Share only the hash work across independent sketches in one batch. */
+  static cachedAdder() {
+    const entries = new Map<string, number>();
+    return (sketch: Hll, item: string) => {
+      if (item.length > 64) return sketch.add(item);
+      let entry = entries.get(item);
+      if (entry === undefined) {
+        entry = entryOf(item);
+        if (entries.size >= 8192) entries.clear();
+        entries.set(item, entry);
+      }
+      sketch.addEntry(entry);
+    };
+  }
+
   private addEntry(e: number) {
     if (this.registers) {
       const r = denseRegister(e);

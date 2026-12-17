@@ -2977,9 +2977,6 @@ pub(crate) fn preserve_inline_deleteqs(
     Ok(())
 }
 
-/// Calls a second ingest step needs above its reserve to start: the plan and watermark reads and
-/// a LIST. The coordinator dispatches only what fits after that and leaves the rest pending.
-const SECOND_INGEST_CALLS: u32 = 3;
 /// A tick that hears nothing back from its stage worker this many times in a row moves
 /// `maint_next` on itself, so a stage whose worker always times out cannot block the others.
 const MAINT_MISS_LIMIT: u32 = 2;
@@ -4127,7 +4124,9 @@ fn dispatch(
         let second_fits = || {
             runtime.admin_elapsed(started) < crate::ingest::coordinator::DISPATCH_BY
                 && runtime.admin_remaining_calls()
-                    >= INGEST_RESERVE + crate::ingest::TICK_RESERVE + SECOND_INGEST_CALLS
+                    >= INGEST_RESERVE
+                        + crate::ingest::TICK_RESERVE
+                        + crate::ingest::coordinator::MIN_PLAN_CALLS
         };
         let mut rum_stage = None;
         let ingest_at = stages.len();
@@ -4198,6 +4197,7 @@ fn dispatch(
             stage.cache_ops += report.cache_lookups;
             stage.cache_replaces += report.cache_replaces;
             stage.purges += report.purges;
+            stage.backlog = report.backlog;
             stage.listed = report.listed;
             stage.converted = report.converted;
             stage.lines_read = report.lines_read;
