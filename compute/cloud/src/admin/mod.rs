@@ -3827,12 +3827,31 @@ fn dispatch(
     let service_version = runtime.compute_service_version();
     if !manual && !reset::fencing(&svc) {
         if let Some(ver) = service_version.as_deref() {
-            if cron_state.jobs.raw_delete.last_version.as_deref() != Some(ver) {
+            if cron_state.jobs.raw_delete.last_version.as_deref() != Some(ver)
+                && now >= cron_state.jobs.raw_delete.retry_after
+                && (!matches!(
+                    cron_state.jobs.raw_delete.last_status.as_str(),
+                    "missed" | "error" | "busy"
+                ) || cron_state
+                    .jobs
+                    .raw_delete
+                    .last_run
+                    .is_none_or(|last| now >= last.saturating_add(schedule::RETRY_S)))
+            {
                 due.raw_delete = true;
             }
             if mirror.compaction
                 && shield
                 && cron_state.jobs.compact.last_version.as_deref() != Some(ver)
+                && now >= cron_state.jobs.compact.retry_after
+                && (!matches!(
+                    cron_state.jobs.compact.last_status.as_str(),
+                    "missed" | "error" | "busy"
+                ) || cron_state
+                    .jobs
+                    .compact
+                    .last_run
+                    .is_none_or(|last| now >= last.saturating_add(schedule::COMPACT_INTERVAL_S)))
             {
                 due.compact = true;
             }
