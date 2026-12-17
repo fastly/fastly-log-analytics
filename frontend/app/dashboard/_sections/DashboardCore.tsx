@@ -27,7 +27,7 @@ import { ReportLayout } from '@/components/ReportLayout'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { TrafficOverTimeHelp, RawLogInspectorHelp } from './DashboardHelp'
 import { useShallow } from 'zustand/react/shallow'
-import { cn, TRENDS, buildTrafficData, TIME_HOVER_LAYOUT, makeTimeXAxis, resolveDashboardDefaultWindow, type BuildTrafficDataParams } from '@/lib/utils'
+import { cn, TRENDS, buildTrafficData, TIME_HOVER_LAYOUT, makeTimeXAxis, resolveDashboardDefaultWindow, DEFAULT_RANGE_TOKEN, type BuildTrafficDataParams } from '@/lib/utils'
 import { useLocalStorageString } from '@/hooks/useSSE'
 import type {
   CardGridProps,
@@ -266,17 +266,19 @@ export type DashboardSection = NonNullable<components['schemas']['AggregatesRequ
 
 interface DashboardBundleArgs {
   startTime: string | null; endTime: string | null; relativeRange: string | null; isAutoRange: boolean; anchor: string
+  readinessRangeToken?: string | null
   filterPayload: FiltersPayload; metric: string; interval: string; enabled: boolean; fields?: string[]; sections?: DashboardSection[]
 }
 
 export function useDashboardBundle({
-  startTime, endTime, relativeRange, isAutoRange, anchor,
+  startTime, endTime, relativeRange, isAutoRange, anchor, readinessRangeToken,
   filterPayload, metric, interval, enabled, fields, sections,
 }: DashboardBundleArgs) {
   const activeServiceId = useServiceStore(s => s.activeServiceId)
   return useAnalyticsReportQuery({
     namespace: ['dashboard', 'bundle'], serviceId: activeServiceId, filterPayload,
     range: { relativeRange, isAutoRange, startTime, endTime, anchor },
+    readinessRangeToken,
     keyParts: [metric, interval, fields, sections],
     queryFn: async ({ rangeBody, signal }) => {
       const body = await unwrapClient(
@@ -381,6 +383,7 @@ function DashboardBody({
   const effectiveStartTime = sub24hAutoClamped && resolvedAuto ? resolvedAuto.startTime : startTime
   const bundleEnabled = isReady && bootstrapSettled && !catalogPending && !extentsWait && !needsStoreClampSync
   const effectiveIsAutoRange = isAutoRange && !sub24hAutoClamped
+  const readinessRangeToken = sub24hAutoClamped ? DEFAULT_RANGE_TOKEN : undefined
 
   const bundleScopeKey = React.useMemo(
     () => JSON.stringify([bundleEnabled, activeServiceId, effectiveStartTime, endTime, relativeRange, effectiveIsAutoRange, filterPayload]),
@@ -398,6 +401,7 @@ function DashboardBody({
 
   const bundleQuery = useDashboardBundle({
     startTime: effectiveStartTime, endTime, relativeRange, isAutoRange: effectiveIsAutoRange, anchor,
+    readinessRangeToken,
     filterPayload, metric: bundleChart.metric, interval: bundleChart.interval,
     enabled: bundleEnabled,
     fields, sections: DASHBOARD_SECTIONS,
@@ -406,6 +410,7 @@ function DashboardBody({
   const chartQuery = useAnalyticsReportQuery({
     namespace: ['dashboard', 'aggregates', 'chart'], serviceId: activeServiceId, filterPayload,
     range: { relativeRange, isAutoRange: effectiveIsAutoRange, startTime: effectiveStartTime, endTime, anchor },
+    readinessRangeToken,
     keyParts: [metric, config.effectiveInterval],
     queryFn: async ({ rangeBody, signal }) => {
       const data = await unwrapClient(

@@ -245,6 +245,7 @@ interface AnalyticsReportQueryArgs<TData> {
   serviceId: string | null
   filterPayload: unknown
   range: RangeWireArgs
+  readinessRangeToken?: string | null
   keyParts?: readonly unknown[]
   queryFn: (ctx: AnalyticsReportQueryContext) => Promise<TData>
   queryOptions?: Omit<
@@ -261,6 +262,7 @@ export function useAnalyticsReportQuery<TData>({
   serviceId,
   filterPayload,
   range,
+  readinessRangeToken,
   keyParts,
   queryFn,
   queryOptions,
@@ -279,7 +281,12 @@ export function useAnalyticsReportQuery<TData>({
     ({ signal }) => measureCloudQuery(
       namespace.join('.'),
       () => queryFn({ rangeBody, rangeToken, signal }),
-      { range: rangeToken, filters: filterPayload, start: range.startTime, end: range.endTime },
+      {
+        range: readinessRangeToken !== undefined ? readinessRangeToken : rangeToken,
+        filters: filterPayload,
+        start: range.startTime,
+        end: range.endTime,
+      },
       serviceId,
     ),
     {

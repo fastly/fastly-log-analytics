@@ -961,6 +961,72 @@ describe('useInsightsDefaults & useAnalyticsReportQuery', () => {
       '2026-06-02T00:00:00Z', {}, 'p99',
     ])
   })
+
+  it('uses readinessRangeToken for Cloud readiness search when API window is clamped', async () => {
+    const { setCloudModeRuntime } = await import('@/lib/cloud-engine/mode')
+    setCloudModeRuntime(true)
+    const events: Array<Record<string, unknown>> = []
+    const listener = (event: Event) => events.push((event as CustomEvent).detail)
+    window.addEventListener('fla:cloud-query', listener)
+    const captured: Array<Record<string, unknown>> = []
+    const qc = createTestQueryClient({ queries: { gcTime: 5_000, staleTime: 0 } })
+    qc.setQueryData(queryKeys.bootstrap(), { services: [] })
+    const startTime = '2026-11-29T18:00:00.000Z'
+    const endTime = '2026-11-29T20:00:00.000Z'
+    try {
+      const { result: cleanRes } = renderHook(
+        () => useAnalyticsReportQuery<{ aggregates: { total_rows: number } }>({
+          namespace: ['dashboard', 'bundle'],
+          serviceId: 'svc-1',
+          filterPayload: {},
+          range: { relativeRange: null, isAutoRange: false, startTime, endTime, anchor: '2026-11-29T20:00:00Z' },
+          readinessRangeToken: '24h',
+          queryFn: async ({ rangeBody, rangeToken }) => {
+            captured.push({ rangeBody, rangeToken })
+            return { aggregates: { total_rows: 12 } }
+          },
+        }),
+        { wrapper: makeQueryWrapper(qc) },
+      )
+      await waitFor(() => expect(cleanRes.current.data).toEqual({ aggregates: { total_rows: 12 } }))
+      expect(captured[0]).toEqual({
+        rangeToken: null,
+        rangeBody: { start_time: startTime, end_time: endTime },
+      })
+      expect(events).toMatchObject([
+        { state: 'pending', section: 'dashboard.bundle', search: 'range=24h' },
+        { state: 'success', section: 'dashboard.bundle', search: 'range=24h', totalRows: 12 },
+      ])
+
+      events.length = 0
+      const qcFiltered = createTestQueryClient({ queries: { gcTime: 5_000, staleTime: 0 } })
+      qcFiltered.setQueryData(queryKeys.bootstrap(), { services: [] })
+      const filterPayload = { status_code: ['200'] }
+      const { result: filteredRes } = renderHook(
+        () => useAnalyticsReportQuery<{ aggregates: { total_rows: number } }>({
+          namespace: ['dashboard', 'bundle'],
+          serviceId: 'svc-1',
+          filterPayload,
+          range: { relativeRange: null, isAutoRange: false, startTime, endTime, anchor: '2026-11-29T20:00:00Z' },
+          readinessRangeToken: '24h',
+          queryFn: async () => ({ aggregates: { total_rows: 7 } }),
+        }),
+        { wrapper: makeQueryWrapper(qcFiltered) },
+      )
+      await waitFor(() => expect(filteredRes.current.data).toEqual({ aggregates: { total_rows: 7 } }))
+      const expectedFilteredSearch = new URLSearchParams({
+        range: '24h',
+        filters: JSON.stringify(filterPayload),
+      }).toString()
+      expect(events).toMatchObject([
+        { state: 'pending', section: 'dashboard.bundle', search: expectedFilteredSearch },
+        { state: 'success', section: 'dashboard.bundle', search: expectedFilteredSearch, totalRows: 7 },
+      ])
+    } finally {
+      window.removeEventListener('fla:cloud-query', listener)
+      setCloudModeRuntime(false)
+    }
+  })
 })
 
 describe('useCardVisibility', () => {

@@ -429,6 +429,59 @@ describe('Dashboard page & chart helpers', () => {
     })
   })
 
+  test('emits Cloud readiness with range=24h search when auto-range clamps to sub-24h earliest_log_at', async () => {
+    mockIsDataReady = true
+    setCloudModeRuntime(true)
+    const events: Array<Record<string, unknown>> = []
+    const listener = (event: Event) => events.push((event as CustomEvent).detail)
+    window.addEventListener('fla:cloud-query', listener)
+    window.history.replaceState({}, '', '/dashboard')
+    useFilterStore.setState({
+      startTime: '2026-11-28T20:00:00.000Z',
+      endTime: '2026-11-29T20:00:00.000Z',
+      isAutoRange: true,
+      relativeRange: null,
+      filters: [],
+      edgeOnly: false,
+    })
+    mockGet.mockImplementation(async (url: string) => {
+      if (url.includes('/api/log-fields/catalog')) {
+        return getOk({ fields: [{ id: 'status', label: 'HTTP Status' }], groups: [], presets: {} })
+      }
+      if (url.includes('/api/log-extents')) {
+        return getOk({
+          earliest_log_at: '2026-11-29T18:00:00.000Z',
+          latest_log_at: '2026-11-29T19:59:00.000Z',
+        })
+      }
+      return getOk({ active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] })
+    })
+    mockPost.mockResolvedValue(postOk({ aggregates: { data: {}, time_series: [], total_rows: 42 }, top_bots: { bots: [] } }))
+    const NuqsWrapper = withNuqsTestingAdapter()
+    try {
+      renderWithQuery(<NuqsWrapper><DashboardPageClient nowServerStr="2026-11-29T20:00:00.000Z" /></NuqsWrapper>, { queryClient })
+      const bundleCalls = () => mockPost.mock.calls.filter(([url]) => url === '/api/dashboard/bundle')
+      await waitFor(() => expect(
+        events.some((e) => e.section === 'dashboard.bundle' && e.state === 'success'),
+      ).toBe(true))
+      expect(bundleCalls()).toHaveLength(1)
+      expect(bundleCalls()[0][1].body).toMatchObject({
+        start_time: '2026-11-29T18:00:00.000Z',
+        end_time: '2026-11-29T20:00:00.000Z',
+      })
+      expect(bundleCalls()[0][1].body.range_token).toBeUndefined()
+      expect(events).toContainEqual(expect.objectContaining({
+        section: 'dashboard.bundle',
+        state: 'success',
+        search: 'range=24h',
+        totalRows: 42,
+      }))
+    } finally {
+      window.removeEventListener('fla:cloud-query', listener)
+      setCloudModeRuntime(false)
+    }
+  })
+
   test.each([
     { selected: ['status'], after: ['country', 'status'] },
     { selected: [], after: ['country'] },
