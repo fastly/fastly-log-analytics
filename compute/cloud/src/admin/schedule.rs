@@ -153,6 +153,10 @@ pub struct JobState {
     /// the shield Core Cache mirror does not dispatch workers until useful work can exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check_at: Option<u64>,
+    /// Compute service version that last executed this job, so a new deploy runs one
+    /// confirmation pass even when idle backoff would otherwise skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 impl JobState {

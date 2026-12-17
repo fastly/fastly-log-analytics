@@ -206,7 +206,7 @@ impl FastlyRuntime {
         let _ = self.core_cache_replace(
             &cache_key,
             &["fla-kvcoord"],
-            std::time::Duration::from_secs(300),
+            std::time::Duration::from_secs(600),
             &|_| (body.clone(), b"coord".to_vec()),
         );
     }
@@ -1231,10 +1231,11 @@ impl Runtime for FastlyRuntime {
             // Reject confirmation if every available candidate is already known to be dead.
             let local_record = read_local_kv();
             if compact {
-                return Ok(Some(crate::admin::transport::confirm_compaction_record(
+                return Ok(Some(crate::admin::transport::confirm_compaction_record_at(
                     api_record,
                     local_record,
                     coord.as_ref(),
+                    compute_common::runtime::now_ms(),
                 )?));
             }
             let record = crate::admin::transport::confirm_coordinated_record(

@@ -549,6 +549,13 @@ fn read_fresh<R: Runtime>(
     }
 }
 
+fn is_transient_state_write_error(error: &str) -> bool {
+    matches!(
+        error,
+        "admin_state_write_failed" | "backend_deadline" | "admin_state_cas_rate_limited"
+    )
+}
+
 fn read_state<R: Runtime>(
     runtime: &R,
     key: &str,
@@ -724,7 +731,7 @@ fn compact_pass_inner<R: Runtime>(
                 if error == "compact_state_conflict"
                     || error == STATE_LAG
                     || error == STATE_BUDGET
-                    || error == "admin_state_write_failed" =>
+                    || is_transient_state_write_error(&error) =>
             {
                 run.report.more_pending = true;
                 run.report.stopped = Some(
@@ -1037,7 +1044,7 @@ fn compact_pass_inner<R: Runtime>(
                 run.report.more_pending = true;
                 run.report.stopped = Some("call_budget".into());
             }
-            Err(error) if error == STATE_LAG || error == "admin_state_write_failed" => {
+            Err(error) if error == STATE_LAG || is_transient_state_write_error(&error) => {
                 run.report.more_pending = true;
                 run.report.stopped = Some("state_lag".into());
             }
@@ -2933,6 +2940,7 @@ mod tests {
         fos_lists: Cell<u32>,
         cas_calls: Cell<u32>,
         fail_cas_on_call: Cell<Option<u32>>,
+        cas_error: Cell<&'static str>,
         heap_mib: Cell<Option<u32>>,
         linear_memory_high_water_bytes: Cell<Option<u64>>,
         fos: RefCell<BTreeMap<String, Vec<u8>>>,
@@ -2947,6 +2955,7 @@ mod tests {
                 fos_lists: Cell::new(0),
                 cas_calls: Cell::new(0),
                 fail_cas_on_call: Cell::new(None),
+                cas_error: Cell::new("admin_state_write_failed"),
                 heap_mib: Cell::new(None),
                 linear_memory_high_water_bytes: Cell::new(None),
                 fos: RefCell::new(BTreeMap::new()),
@@ -3018,7 +3027,7 @@ mod tests {
             let call = self.cas_calls.get() + 1;
             self.cas_calls.set(call);
             if self.fail_cas_on_call.get() == Some(call) {
-                return Err("admin_state_write_failed".into());
+                return Err(self.cas_error.get().into());
             }
             let mut kv = self.kv.borrow_mut();
             let current = kv.get(key).map(|(g, _)| *g);
@@ -3245,6 +3254,64 @@ mod tests {
     #[test]
     fn compact_pass_treats_final_save_admin_state_write_failed_as_state_lag() {
         let rt = TestRt::new(1_700_000_000);
+        rt.fail_cas_on_call.set(Some(2));
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            64 << 20,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert_eq!(rt.cas_calls.get(), 2);
+        assert!(report.more_pending);
+        assert_eq!(report.stopped.as_deref(), Some("state_lag"));
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn compact_pass_treats_lease_acquire_backend_deadline_as_state_lag() {
+        let rt = TestRt::new(1_700_000_000);
+        rt.cas_error.set("backend_deadline");
+        rt.fail_cas_on_call.set(Some(1));
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            64 << 20,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert_eq!(rt.cas_calls.get(), 1);
+        assert!(report.more_pending);
+        assert_eq!(report.stopped.as_deref(), Some("state_lag"));
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn compact_pass_treats_final_save_backend_deadline_as_state_lag() {
+        let rt = TestRt::new(1_700_000_000);
+        rt.cas_error.set("backend_deadline");
         rt.fail_cas_on_call.set(Some(2));
         let svc = test_service();
         let store = Store {

@@ -148,6 +148,7 @@ pub(super) struct Fake {
     pub(super) fos_envelope: Cell<bool>,
     /// Every `cron:state` read fails.
     pub(super) fail_cron_state: Cell<bool>,
+    pub(super) service_version: RefCell<Option<String>>,
     /// LIST `LastModified` per key; others read as `BASE`.
     pub(super) mtimes: RefCell<BTreeMap<String, i64>>,
     /// What `heap_mib` reports.
@@ -289,6 +290,7 @@ impl Fake {
             no_fos: Cell::new(false),
             fos_envelope: Cell::new(false),
             fail_cron_state: Cell::new(false),
+            service_version: Default::default(),
             mtimes: Default::default(),
             heap_mib: Cell::new(None),
             linear_memory_high_water_bytes: Cell::new(None),
@@ -483,7 +485,7 @@ impl Runtime for Fake {
         None
     }
     fn compute_service_version(&self) -> Option<String> {
-        None
+        self.service_version.borrow().clone()
     }
     fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
         if key.starts_with("svc:") {

@@ -23,7 +23,8 @@ pub const MAX_FOS_RESPONSE_LIMIT: usize =
     24 * 1024 * 1024 + crate::ingest::compaction::checkpoint::MAX_FOOTER_BYTES + 16;
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STATE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
-pub const STATE_CAS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STATE_CAS_TIMEOUT: Duration = Duration::from_secs(8);
+pub const COMPACTION_DEAD_HEAL_MS: u64 = 180_000;
 pub const REQUEST_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_API_ATTEMPTS: u8 = 4;
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
@@ -236,12 +237,32 @@ pub fn confirm_compaction_record(
     local: Option<Record>,
     coord: Option<&KvCoordState>,
 ) -> Result<Record, &'static str> {
-    // Clock skew cannot make a rejected generation usable. The alternative still
-    // has to win the lease CAS with its own unmodified checkpoint.
+    confirm_compaction_record_at(api, local, coord, 0)
+}
+
+pub fn confirm_compaction_record_at(
+    api: Record,
+    local: Option<Record>,
+    coord: Option<&KvCoordState>,
+    now_ms: u64,
+) -> Result<Record, &'static str> {
+    // Clock skew cannot make a rejected generation usable. Prefer a non-dead local generation,
+    // and only after sustained dead-generation rejections across COMPACTION_DEAD_HEAL_MS allow
+    // the dead record through so admin_cas can attempt REST CAS and heal the stuck POP cache.
     if coord.is_some_and(|c| c.is_dead(&api.generation)) {
-        return local
-            .filter(|r| !coord.is_some_and(|c| c.is_dead(&r.generation)))
-            .ok_or("admin_state_confirmation_stale");
+        if let Some(live_local) = local.filter(|r| !coord.is_some_and(|c| c.is_dead(&r.generation)))
+        {
+            return Ok(live_local);
+        }
+        let heal_ready = coord.is_some_and(|c| {
+            c.dead_generation.as_deref() == Some(api.generation.as_str())
+                && c.dead_since_ms > 0
+                && now_ms.saturating_sub(c.dead_since_ms) >= COMPACTION_DEAD_HEAL_MS
+        });
+        if heal_ready {
+            return Ok(api);
+        }
+        return Err("admin_state_confirmation_stale");
     }
     confirm_coordinated_record(api, local, coord)
 }
@@ -290,8 +311,15 @@ pub fn allow_stale_pop_overwrite(
     tried_gen: &str,
     now_ms: u64,
 ) -> bool {
-    if is_compaction_state(key) || dead_generation != Some(tried_gen) || dead_since_ms == 0 {
+    if dead_generation != Some(tried_gen) || dead_since_ms == 0 {
         return false;
+    }
+    if is_compaction_state(key) {
+        return now_ms.saturating_sub(dead_since_ms) >= COMPACTION_DEAD_HEAL_MS
+            && new_value["lease_until"].as_u64().unwrap_or(0) > 0
+            && new_value["lease_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty());
     }
     if let Some(last) = last_written {
         if now_ms.saturating_sub(dead_since_ms) < 2_000 {
@@ -1798,5 +1826,97 @@ mod tests {
         assert!(legacy.is_dead("100"));
         assert!(legacy.dead_generations.is_empty());
         assert_eq!(legacy.last_written_generation, None);
+    }
+
+    #[test]
+    fn allow_stale_pop_overwrite_heals_compaction_after_threshold_when_holding_lease() {
+        let leased = serde_json::json!({
+            "lease_until": 250,
+            "lease_id": "abc123",
+            "_kv_written_ms": 200_000,
+        });
+        let unleased = serde_json::json!({
+            "lease_until": 250,
+            "_kv_written_ms": 200_000,
+        });
+        for key in [crate::ingest::compaction::STATE_KEY]
+            .into_iter()
+            .chain(crate::ingest::compaction::RUM_STATE_KEYS)
+        {
+            assert!(!super::allow_stale_pop_overwrite(
+                key,
+                None,
+                &leased,
+                Some("100"),
+                1_000,
+                "100",
+                1_000 + super::COMPACTION_DEAD_HEAL_MS - 1,
+            ));
+            assert!(!super::allow_stale_pop_overwrite(
+                key,
+                None,
+                &unleased,
+                Some("100"),
+                1_000,
+                "100",
+                1_000 + super::COMPACTION_DEAD_HEAL_MS,
+            ));
+            assert!(super::allow_stale_pop_overwrite(
+                key,
+                None,
+                &leased,
+                Some("100"),
+                1_000,
+                "100",
+                1_000 + super::COMPACTION_DEAD_HEAL_MS,
+            ));
+        }
+    }
+
+    #[test]
+    fn confirm_compaction_record_at_prefers_live_local_and_gates_heal_by_age() {
+        let mut coord = super::KvCoordState::default();
+        assert!(coord.record_dead("100", 1_000));
+        let stale_api = super::Record {
+            generation: "100".into(),
+            value: serde_json::json!({"_kv_written_ms": 1_000}),
+        };
+        let live_local = super::Record {
+            generation: "150".into(),
+            value: serde_json::json!({"_kv_written_ms": 1_500}),
+        };
+
+        assert_eq!(
+            super::confirm_compaction_record_at(
+                stale_api.clone(),
+                Some(live_local),
+                Some(&coord),
+                2_000,
+            )
+            .unwrap()
+            .generation,
+            "150"
+        );
+        assert_eq!(
+            super::confirm_compaction_record_at(
+                stale_api.clone(),
+                Some(stale_api.clone()),
+                Some(&coord),
+                1_000 + super::COMPACTION_DEAD_HEAL_MS - 1,
+            )
+            .err(),
+            Some("admin_state_confirmation_stale")
+        );
+        assert_eq!(
+            super::confirm_compaction_record_at(
+                stale_api.clone(),
+                Some(stale_api),
+                Some(&coord),
+                1_000 + super::COMPACTION_DEAD_HEAL_MS,
+            )
+            .unwrap()
+            .generation,
+            "100"
+        );
     }
 }

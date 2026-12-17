@@ -2775,3 +2775,130 @@ fn raw_reads_use_the_cdn_path() {
     tick(&fake).unwrap();
     assert_eq!(*fake.cdn_gets.borrow(), vec![key]);
 }
+
+#[test]
+fn deploy_version_change_runs_one_raw_delete_and_compact_and_flushes_kv() {
+    use fastly_log_analytics::admin::schedule::{peek, INGEST_GRACE_S, SCHED_KEY};
+
+    let fake = Fake::new(BASE + 3600 + INGEST_GRACE_S as i64);
+    tick_runtime(&fake);
+    // Enable compaction on the stored service record.
+    let mut svc_val = serde_json::to_value(service()).unwrap();
+    svc_val["compaction"] = json!({"mode": "size_target", "size_target_mb": 128});
+    fake.kv
+        .borrow_mut()
+        .insert(format!("svc:{SID}"), (2, svc_val));
+
+    // Seed idle raw_delete and compact state already belonging to version "10", with
+    // future next_check_at / recent last_run so normal idle cadences would skip both.
+    let now = fake.now.get();
+    fake.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({"catalog": {
+                "version": ingest::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": now + 1800,
+            }}),
+        ),
+    );
+    fake.kv.borrow_mut().insert(
+        "cron:state".into(),
+        (
+            1,
+            json!({
+                "jobs": {
+                    "ingest": {
+                        "service_id": SID,
+                        "last_run": now - 60,
+                        "last_success_period": (now / 60) - 2,
+                        "last_success_period_s": 60,
+                        "last_status": "idle",
+                        "idle_streak": 2,
+                    },
+                    "raw_delete": {
+                        "service_id": SID,
+                        "last_run": now - 120,
+                        "last_status": "idle",
+                        "more_pending": false,
+                        "retry_after": 0,
+                        "last_version": "10",
+                    },
+                    "maint": {
+                        "service_id": SID,
+                        "last_run": now - 30,
+                        "retry_after": now + 300,
+                        "next_check_at": now + 300,
+                        "last_status": "done",
+                    },
+                    "compact": {
+                        "service_id": SID,
+                        "last_run": now - 30,
+                        "next_check_at": now + 1800,
+                        "last_status": "done",
+                        "last_version": "10",
+                    },
+                }
+            }),
+        ),
+    );
+    *fake.service_version.borrow_mut() = Some("10".into());
+
+    // At version "10", idle tick does not re-run raw_delete or compact.
+    let first = run_tick(&fake);
+    assert_eq!(first["run"]["outcome"], "idle", "{first}");
+    assert_eq!(
+        fake.worker_sent.get(),
+        0,
+        "idle tick at v10 should skip compact"
+    );
+    assert_eq!(
+        fake.kv.borrow()["cron:state"].1["jobs"]["raw_delete"]["last_run"],
+        json!(now - 120)
+    );
+
+    // Deploying version "11" forces one raw_delete and one compact verification pass and
+    // flushes cron:state to KV without deferring.
+    fake.now.set(now + 60);
+    *fake.service_version.borrow_mut() = Some("11".into());
+    let cas_before = fake.cron_cas.get();
+    let v11_tick = run_tick(&fake);
+    assert_eq!(v11_tick["run"]["outcome"], "idle", "{v11_tick}");
+    assert_eq!(
+        fake.cron_cas.get(),
+        cas_before + 1,
+        "post-deploy verification tick must flush cron:state to KV immediately"
+    );
+    assert!(
+        fake.worker_sent.get() >= 1,
+        "version change should trigger compaction verification"
+    );
+    let cron_state = fake.kv.borrow()["cron:state"].1.clone();
+    assert_eq!(cron_state["jobs"]["raw_delete"]["last_version"], "11");
+    assert_eq!(
+        cron_state["jobs"]["raw_delete"]["last_run"],
+        json!(now + 60)
+    );
+    assert_eq!(cron_state["jobs"]["compact"]["last_version"], "11");
+    assert_eq!(cron_state["jobs"]["compact"]["last_run"], json!(now + 60));
+
+    let schedules = fastly_log_analytics::admin::cron_audit_snapshot(&fake).schedules;
+    let raw_delete_sched = schedules
+        .iter()
+        .find(|s| s["task"] == "raw_delete")
+        .unwrap();
+    assert_eq!(raw_delete_sched["execution"]["last_run"], json!(now + 60));
+    assert_eq!(raw_delete_sched["execution"]["status"], "idle");
+    let sched = peek(&fake, SCHED_KEY).unwrap();
+    assert!(sched.deferred_idle.is_empty());
+
+    // Subsequent idle tick at version "11" returns to deferring KV writes and skips both.
+    fake.now.set(now + 120);
+    let cas_after_v11 = fake.cron_cas.get();
+    let v11_next = run_tick(&fake);
+    assert_eq!(v11_next["run"]["outcome"], "idle", "{v11_next}");
+    assert_eq!(fake.worker_sent.get(), 0);
+    assert_eq!(fake.cron_cas.get(), cas_after_v11);
+}

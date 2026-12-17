@@ -3754,6 +3754,7 @@ fn job_state(
         idle_streak: previous.idle_streak,
         last_productive: previous.last_productive,
         next_check_at: None,
+        last_version: previous.last_version.clone(),
     }
 }
 
@@ -3823,6 +3824,20 @@ fn dispatch(
         .with_rum(rum_period)
         .with_compaction(svc.compaction.target_bytes().is_some());
     let mut due = schedule::due(&mirror, now);
+    let service_version = runtime.compute_service_version();
+    if !manual && !reset::fencing(&svc) {
+        if let Some(ver) = service_version.as_deref() {
+            if cron_state.jobs.raw_delete.last_version.as_deref() != Some(ver) {
+                due.raw_delete = true;
+            }
+            if mirror.compaction
+                && shield
+                && cron_state.jobs.compact.last_version.as_deref() != Some(ver)
+            {
+                due.compact = true;
+            }
+        }
+    }
     let ready = schedule::ready_period(now, mirror.log_period_s);
     if manual {
         due = schedule::Due {
@@ -3860,6 +3875,7 @@ fn dispatch(
         });
     }
 
+    let mut raw_delete_ran = false;
     let mut backend_requests_used = 2u32;
     let mut fos_manifest_key = None;
     let mut error = None;
@@ -4308,6 +4324,7 @@ fn dispatch(
             || held_cleanup_pending.get()
             || (converted_raw_files > 0 && inline_queues.is_empty());
         if !inline_queues.is_empty() || check_kv_delete {
+            raw_delete_ran = true;
             if let Some(usage) = runtime.usage_agg() {
                 usage.set_caller("cron:raw_delete");
             }
@@ -4368,6 +4385,9 @@ fn dispatch(
                 &jobs.raw_delete,
             );
             jobs.raw_delete.service_id = Some(svc.service_id.clone());
+            if stage.outcome != "error" {
+                jobs.raw_delete.last_version = service_version.clone();
+            }
             if stage.outcome != "idle" {
                 stages.push(stage);
             }
@@ -4418,6 +4438,9 @@ fn dispatch(
             &jobs.compact,
         );
         jobs.compact.service_id = Some(svc.service_id.clone());
+        if reply.is_some() {
+            jobs.compact.last_version = service_version.clone();
+        }
         jobs.compact.compact_idle = compact_idle;
         if pending {
             jobs.compact.retry_after = now + schedule::COMPACT_CATCHUP_S;
@@ -4511,7 +4534,8 @@ fn dispatch(
         && stages.len() == 1
         && stages[0].kind == TICK_STAGES[0]
         && stages[0].outcome == "idle"
-        && !stages[0].more_pending;
+        && !stages[0].more_pending
+        && !raw_delete_ran;
     let defer_kv_writes =
         steady_state_idle && (deferred_idle.len() + 1) < schedule::IDLE_WRITE_BATCH as usize;
 
