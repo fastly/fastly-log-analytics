@@ -503,7 +503,7 @@ JOB_COLORS = {
 }
 RESET_COLOR = "\x1b[0m"
 TYPE_ICONS = {
-    "error": "❌ ",  # Added trailing space to prevent terminal width collision
+    "error": "❌ ",  # Trailing space prevents terminal width collisions.
     "warning": "⚠️ ",
     "done": "✅ ",
     "status": "ℹ️ ",

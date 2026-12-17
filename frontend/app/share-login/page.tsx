@@ -249,10 +249,7 @@ export function ShareLoginForm() {
       }
       const data = body as LoginResponse
       if (data.tos_pending) {
-        // /share-login/acknowledge still uses bootstrap, but its own
-        // useEffect fetches heartbeat first which is unauth — no stale
-        // cache concern. Client-side push is fine here. Preserve the
-        // return param so the TOS acknowledge can bounce them back.
+        // Preserve the original destination across the terms acknowledgement.
         const ack = returnTarget
           ? `/share-login/acknowledge?return=${encodeURIComponent(returnTarget)}`
           : '/share-login/acknowledge'

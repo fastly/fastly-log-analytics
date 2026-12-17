@@ -98,8 +98,6 @@ export function ShieldingMap({
           globe: true,
           cooperativeGestures: !fillHeight,
         })
-        // Globe ⇄ Mercator toggle button (MapLibre v5 built-in), stacked under
-        // the zoom/compass control in the same corner.
         map.current.addControl(new maplibregl.GlobeControl(), 'top-right')
 
         map.current.on('load', () => {

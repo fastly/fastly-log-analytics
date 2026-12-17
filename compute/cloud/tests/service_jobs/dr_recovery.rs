@@ -4463,7 +4463,6 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         })
         .unwrap(),
     );
-    // Note: if n_keys=3 skips DR inspection (or n_keys=2 if DR rejects 409 immediately), test both DR and wedged KV state!
     let r_dr12 = p_dr12.call(
         "POST",
         "/api/admin/provision/recover",
@@ -4475,7 +4474,7 @@ fn dr_coexistence_scoring_teardown_minimal_attached_and_cold_retry_budget() {
         }),
     );
     if r_dr12.status == 409 {
-        // Even better: DR rejected poisoned Managed+Scoring at n_keys=2! Now also test n_keys=3 where DR budget skips inspection:
+        // With three keys the recovery budget skips inspection, so also exercise the wedged KV state.
         let p_dr12_wedged = Platform::new();
         let (w_sc_sid, w_k_id, w_c_id, w_m_id) = seed_gce_scoring(&p_dr12_wedged, 3);
         p_dr12_wedged.adapter.seed_object_bytes(

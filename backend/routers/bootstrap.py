@@ -259,9 +259,7 @@ def _bootstrap_sync(
     if service_id and not any(s.get("service_id") == service_id for s in services):
         valid_active_id = services[0].get("service_id") if services else None
 
-    # Resolve once and reuse across closures. Previously each closure called
-    # get_source_for_service(valid_active_id) independently — 3 redundant
-    # stat() + json.loads passes on the cold-load admin bootstrap path.
+    # Share the source across closures to avoid repeated file reads on cold loads.
     active_src = get_source_for_service(valid_active_id) if valid_active_id else None
 
     schema: list = []
@@ -329,8 +327,7 @@ def _bootstrap_sync(
 
     timer.call("log_fields_catalog", _resolve_log_fields_catalog)
 
-    # Phase D-2: fold the cached sync-status into bootstrap for admin
-    # callers. The dedicated /api/sync-status endpoint is admin-only
+    # The dedicated /api/sync-status endpoint is admin-only
     # (RemoteAccessMiddleware blocks analysts) — same restriction
     # applies here. Frontend seeds its ['sync-status', service_id]
     # React Query cache so SyncStatusBadge / useLogsPageState hit
@@ -354,11 +351,8 @@ def _bootstrap_sync(
 
     timer.call("sync_status", _resolve_sync_status)
 
-    # Phase D-3: fold the lean share-status banner into bootstrap so
-    # the header banner has its initial state on first render and
-    # skips the first ~80 B / 1-RTT poll. Polling continues on its
-    # 15-s cadence inside useShareStatusBanner for ongoing updates.
-    # Admin-only — analyst sessions don't manage sharing.
+    # Seed only the admin header banner to avoid a first-render poll.
+    # Building full share status delays SSR; only /admin/share needs it.
     share_banner_payload: dict | None = None
 
     def _resolve_share_banner():
@@ -678,14 +672,6 @@ def _bootstrap_sync(
 
     timer.call("scoring_labels", _resolve_scoring_labels)
 
-    # share_status is NOT folded into bootstrap:
-    # build_share_status cost ~2.1s and sat on the admin SSR first-paint
-    # critical path. It's a lazy-load instead: the /admin/share page
-    # refetches GET /api/admin/share/status on mount (see
-    # frontend/app/admin/share/page.tsx — unconditional mount-time useQuery
-    # on SHARE_STATUS_QUERY_KEY), ONE round-trip on the only page that
-    # needs it, with no feature loss. The small global share_banner
-    # ({sharing_active, public_url}) is KEPT above for the header.
     views: list[dict] = []
 
     def _resolve_views() -> list[dict]:

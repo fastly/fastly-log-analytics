@@ -529,8 +529,7 @@ mod tests {
         assert_eq!(r.path, "/items");
         assert_eq!(r.category, "product");
 
-        // Triple-encoded variant — paranoid coverage that the loop
-        // converges past two layers.
+        // Decoding must converge even beyond two layers.
         let r3 = normalize("/admin/%25252e%25252e/items");
         assert_eq!(r3.path, "/items");
         assert_eq!(r3.category, "product");

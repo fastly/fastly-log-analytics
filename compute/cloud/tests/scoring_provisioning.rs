@@ -434,7 +434,6 @@ fn scoring_enable_isolates_secrets_and_completes_control_plane_ops() {
     assert_ne!(new_aes, aes_key);
     assert_eq!(prev_aes, aes_key);
 
-    // Threshold + enforce-threshold + l2-enforce + exclude-regex + enforce-status-code.
     p.ok(
         "PUT",
         "/api/services/fixtureService/scoring/threshold",

@@ -5448,7 +5448,7 @@ async function dispatchCloudRequest(
       : handlePerformanceRequest(request, pathname, url, read);
   }
 
-  // Page 10: Security Analytics (/api/security/*); /api/security/ngwaf-bots is served by Compute edge.
+  // Compute serves /api/security/ngwaf-bots at the edge.
   if (pathname.startsWith("/api/security/") && pathname !== "/api/security/ngwaf-bots") {
     const secRequest =
       controlRoomPrivacy(request).maskIps &&

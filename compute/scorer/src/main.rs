@@ -36,7 +36,7 @@ static REPLAY_FLAGGED_COUNT: AtomicU64 = AtomicU64::new(0);
 // EC-05: fail-open observability. keys_fail counts key-load fail-opens (which
 // early-return before the bottom-of-function metrics flush) so they land in the
 // in-process denominator; cookie_encode_fail counts the silent drop of a rotated
-// Set-Cookie when re-encode fails. Both were previously invisible to `metrics:`.
+// Set-Cookie when re-encode fails.
 static KEYS_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 static COOKIE_ENCODE_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 const METRICS_EMIT_EVERY: u64 = 1000;
@@ -271,12 +271,8 @@ fn try_score_request<R: ScorerRuntime>(
     // alongside the other X-Edge-* headers.
     resp.set_header("X-Edge-Sid", hex::encode(updated.sid));
 
-    // ENFORCEMENT signal: when the operator has committed an
-    // enforce_threshold value via the admin UI (writes to the
-    // scoring_config ConfigStore), set X-Edge-Score-Enforce=1 when the
-    // request's score meets or exceeds it. VCL reads this in a recv-
-    // restart-2 snippet and `error 429`s the request. Missing key or
-    // unparseable value → no enforcement (fail-open).
+    // VCL chooses the response status on restart. A missing or invalid
+    // threshold must fail open, so only signal a confirmed threshold hit.
     if let Some(t) = config_store.as_ref().and_then(load_enforce_threshold) {
         if u32::from(result.score) >= t {
             ENFORCE_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -760,9 +756,7 @@ mod tests {
 
     #[test]
     fn exec_us_converts_ns_to_us_and_saturates() {
-        // 5000ns = 5µs.
         assert_eq!(exec_us(1_000, 6_000), 5);
-        // Zero elapsed.
         assert_eq!(exec_us(10_000, 10_000), 0);
         // Non-monotonic clock (t1 < t0) → 0, never a wrapped huge value
         // that would corrupt the latency percentiles.

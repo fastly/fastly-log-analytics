@@ -26,10 +26,7 @@ export const metadata: Metadata = {
 // force-dynamic is REQUIRED for the per-request SSR fetch of
 // /api/bootstrap below. Without it Next.js would statically generate
 // the layout at build time (when the backend isn't reachable) and
-// the dehydrated state would be permanently empty. Earlier comments
-// here documented the removal of force-dynamic for the modulepreload
-// optimization — that trade-off is reversed now that the layout has
-// real per-request work to do.
+// the dehydrated state would be permanently empty.
 export const dynamic = "force-dynamic";
 
 export default async function RootLayout({
@@ -127,12 +124,6 @@ export default async function RootLayout({
                 module load diverges from SSR and throws React #418 across
                 the sidebar nav + services table. */}
             <StoreHydrator />
-            {/* WebVitalsReporter renders nothing; it just registers the
-                useReportWebVitals callback that POSTs LCP/INP/CLS/FCP/
-                TTFB to /api/web-vitals as they fire. Mounting inside
-                QueryProvider keeps it under the same React tree as the
-                rest of the app so the existing fetch wrapper / origin
-                handling Just Works. */}
             <WebVitalsReporter />
             <AppLayout
               initialCollapsed={initialSidebarCollapsed}

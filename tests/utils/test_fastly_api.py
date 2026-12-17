@@ -3070,7 +3070,7 @@ def test_provisioning_tracker_marks_create_bucket_as_class_a_in_details():
     create_row = next(c for c in captured if c["method"] == "CREATE_BUCKET")
     assert "Class A" in create_row["details"]
     head_row = next(c for c in captured if c["method"] == "HEAD_BUCKET")
-    assert "Class A" not in head_row["details"]  # HEAD is Class B
+    assert "Class A" not in head_row["details"]
 
 
 def test_provisioning_tracker_records_errors_as_rows_too():

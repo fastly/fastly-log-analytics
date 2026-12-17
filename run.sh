@@ -26,10 +26,6 @@ DEV_MODE=false
 NO_RELOAD=false
 KILL_EXISTING=false
 STOP_ONLY=false
-# Track whether each port was explicitly chosen (env var now, or a CLI flag
-# in the arg loop below) vs left at the built-in default. The reserved-port
-# guard further down only trips on an explicit choice, so a bare `./run.sh`
-# still binds the documented 3000 / 8000.
 FRONTEND_PORT_EXPLICIT=false; [ -n "${FRONTEND_PORT:-}" ] && FRONTEND_PORT_EXPLICIT=true
 BACKEND_PORT_EXPLICIT=false; [ -n "${BACKEND_PORT:-}" ] && BACKEND_PORT_EXPLICIT=true
 FRONTEND_PORT=${FRONTEND_PORT:-3000}
@@ -120,7 +116,6 @@ if [ "$KILL_EXISTING" = true ]; then
     cleanup_existing || exit $?
 fi
 
-# --stop: stack is now down; return to the shell without starting a new one.
 if [ "$STOP_ONLY" = true ]; then
     echo "Stack stopped."
     exit 0

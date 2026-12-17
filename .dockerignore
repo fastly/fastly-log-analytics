@@ -23,7 +23,6 @@ scratch/
 .benchmarks/
 artifacts/
 
-# Test / lint caches
 **/.pytest_cache/
 **/.ruff_cache/
 **/.mypy_cache/
@@ -31,7 +30,6 @@ artifacts/
 htmlcov/
 *.log
 
-# Test artifacts
 tests/
 frontend/__tests__/
 frontend/**/*.test.ts
@@ -53,7 +51,6 @@ compute/scorer/target/
 compute/scorer/bin/
 compute/scorer/pkg/
 
-# Local docs / planning
 TESTING_PLAN*.md
 docs/
 local-docs/
@@ -61,7 +58,6 @@ local-docs/
 .trail/
 .codex/
 
-# IDE
 .vscode/
 .idea/
 .env*

@@ -389,7 +389,7 @@ except Exception:
 
 
 # Documents the canonical error codes this probe can surface — notably the
-# real 503 it returns when a service is degraded (previously undocumented).
+# real 503 it returns when a service is degraded.
 # 422 is deliberately left as FastAPI's auto-generated HTTPValidationError:
 # this is one of the few endpoints with typed query params (deep / stale_minutes)
 # AND it's live-fuzzed by tests/test_openapi_and_contracts.py, so the documented

@@ -1,10 +1,4 @@
-// Next.js App Router 404 boundary. Fires when:
-//   * A page calls notFound() from next/navigation
-//   * The router encounters a route that doesn't resolve to any page.tsx
-//
-// Mounted inside the root layout so the sidebar / header / filter bar
-// still render. Server component (no client interactivity needed) so
-// the 404 ships as static HTML with zero JS.
+// Keep the 404 inside the root layout so navigation and filters stay available.
 
 import Link from 'next/link'
 import { FileQuestion } from 'lucide-react'

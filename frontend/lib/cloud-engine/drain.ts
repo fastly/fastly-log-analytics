@@ -175,7 +175,7 @@ export function matchesTemplate(tokens: string[], template: string[]): boolean {
 export function clusterUrlsWithDrain(
   rows: DrainInputRow[],
   maskIps: boolean,
-  windowStart: number, // epoch ms
+  windowStartMs: number,
   bucketSizeMs: number
 ): PatternCluster[] {
   const drain = new Drain();
@@ -252,8 +252,8 @@ export function clusterUrlsWithDrain(
 
         const timestamps = row.sample_timestamps || [];
         for (const ts of timestamps) {
-          if (ts >= windowStart) {
-            const bucket = Math.floor((ts - windowStart) / bucketSizeMs);
+          if (ts >= windowStartMs) {
+            const bucket = Math.floor((ts - windowStartMs) / bucketSizeMs);
             if (bucket >= 0 && bucket < 24) {
               c.sparkline[bucket]++;
             }
@@ -308,11 +308,11 @@ export function handlePatternsRequest(
   req: PatternsRequest,
   rows: DrainInputRow[],
   maskIps: boolean,
-  windowStart: number,
-  windowEnd: number,
+  windowStartMs: number,
+  windowEndMs: number,
   capped = false
 ): PatternsResponse {
-  const bucketSizeMs = Math.max(1, (windowEnd - windowStart) / 24);
-  const clusters = clusterUrlsWithDrain(rows, maskIps, windowStart, bucketSizeMs);
+  const bucketSizeMs = Math.max(1, (windowEndMs - windowStartMs) / 24);
+  const clusters = clusterUrlsWithDrain(rows, maskIps, windowStartMs, bucketSizeMs);
   return { clusters, capped };
 }
