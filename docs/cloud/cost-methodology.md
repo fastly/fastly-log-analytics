@@ -79,7 +79,7 @@ Each hour holds `W/24` files of `L × parquet_bytes_per_row / W` bytes. `compact
 
 Priced on the "Compaction" line, per day:
 
-- **Compute:** one request per execution, plus `compactVcpuMsPerMb` × MB copied across `executionsPerDay` executions (priced per execution after subtracting `compute_vcpu_free_ms_per_request` and rounding excess ms to the nearest `compute_vcpu_rounding_ms`).
+- **Compute:** one request per dispatch (`COMPACT_IDLE_INTERVAL_S = 1,800` s when idle via `next_check_at`, scaling up to `COMPACT_JOB_INTERVAL_S = 60` s when active files arrive) + one request per execution, plus `compactVcpuMsPerMb` × MB copied across `executionsPerDay` executions (priced per execution after subtracting `compute_vcpu_free_ms_per_request` and rounding excess ms to the nearest `compute_vcpu_rounding_ms`).
   - The default of 22 ms per MB is the pre-summary worker rate (97 ms per 1,000 lines, before the 64 + 32 ms worker+summary split, ÷ 0.194 MB of Parquet per 1,000 lines ≈ 500 ms per MB written) × 0.044.
   - 0.044 is the native ratio, per output MB, of copying encoded column chunks with `append_column` (3.7 ms per MB for 13 × 42 KB sources) to converting and encoding them (83 ms per MB at 300-row windows).
   - Large sources copy at 0.6 ms per MB, so the default is conservative.

@@ -6,7 +6,7 @@ This directory contains the specification, telemetry contract, and verification 
 >
 > | Aspect | High-Scale | Cloud Serverless |
 > |---|---|---|
-> | **Scheduler** | In-process APScheduler (`backend/cron/scheduler/runner.py`) + stateless workers (`backend/high_scale/worker.py`) | Front VCL health checks (`/_tick`, `/_flush` at `clock_interval_ms`, up to 30s with IAD shield sleep TTL) + Compute dispatcher ([`clock.md`](../cloud/crons/clock.md)) |
+> | **Scheduler** | In-process APScheduler (`backend/cron/scheduler/runner.py`) + stateless workers (`backend/high_scale/worker.py`) | Front VCL health checks (`/_tick` at `clock_interval_ms` = `120 s`, `/_flush` at `240 s`) with shield claim-before-ack sleep TTL (up to `60 s` idle on `/_tick`, `3,600 s` idle on `/_flush`, `5 s` lease) + Compute dispatcher ([`clock.md`](../cloud/crons/clock.md)) |
 > | **Ingest Discovery & Conversion** | `log_discovery_{id}`, `rum_discovery_{id}`, `full_sync_{id}`, `gap_heal_{id}` + `HighScaleWorker` | `request_ingest`, `rum_ingest`, `ingest_worker` (`/_internal/ingest`), `raw_delete` |
 > | **Recovery Sweeps** | `ledger_sweep_{id}`, `ledger_rum_sweep_{id}` (`high_scale_source_objects`) | Self-resuming KV plans/watermarks + `raw_delete` queue |
 > | **Retention & Compaction** | Worker `HighScaleArchiveExpirer` + ClickHouse table `TTL`s + `metadata_cleanup_{id}` | `retention_sweep`, `log_compact`, `request_compact` / `rum_compact` (`/_internal/stage`) |
@@ -83,19 +83,19 @@ Below is the catalog of scheduled background tasks. Click the link in the **Spec
 
 | Job Identifier | Default Cadence | Executor Threadpool | Engine / Target | Role Scope | Specification File |
 |---|---|---|---|---|---|
-| `log_discovery_{id}` | Derived (`max(5, log_period)`; `cron_sync.interval_mins` / `interval_seconds` override) | streaming [10] | APScheduler + Stateless Worker | Admin | [log-discovery.md](jobs/log-discovery.md) |
-| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds`, else `max(5, rum.log_period)`, else the `log_discovery` interval; min 5s) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
+| `log_discovery_{id}` | Derived (`max(5, log_period)`; `cron_sync.interval_mins` / `interval_seconds` override; skips redundant steady-state FOS LIST when worker cursor is fresh) | streaming [10] | APScheduler + Stateless Worker | Admin | [log-discovery.md](jobs/log-discovery.md) |
+| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds`, else `max(5, rum.log_period)`, else the `log_discovery` interval; min 5s; skips redundant steady-state FOS LIST when worker cursor is fresh and deduplicates shared `rum_errors`) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
 | `ledger_sweep_{id}` | Every 15 min (`cron_ledger_sweep`, when `request_sync_enabled`) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-sweep.md](jobs/ledger-sweep.md) |
 | `ledger_rum_sweep_{id}` | Every 15 min (`cron_ledger_rum_sweep`, when RUM enabled) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-rum-sweep.md](jobs/ledger-rum-sweep.md) |
 | `full_sync_{id}` | 03:30, 09:30, 15:30, 21:30 UTC (`cron_full_sweep`) | default [10] | APScheduler + FOS / Postgres Control Plane | Admin | [full-sync.md](jobs/full-sync.md) |
-| `gap_heal_{id}` | Every 30 min (`cron_gap_heal`) | default [10] | APScheduler + Fastly Stats / ClickHouse | Admin | [gap-heal.md](jobs/gap-heal.md) |
+| `gap_heal_{id}` | Every 60 min (`cron_gap_heal`) | default [10] | APScheduler + Fastly Stats / ClickHouse | Admin | [gap-heal.md](jobs/gap-heal.md) |
 | `metadata_cleanup_{id}` | Daily 03:15 UTC (`cron_metadata_cleanup`) | maintenance [3] | APScheduler + PostgreSQL 16 | Admin | [metadata-cleanup.md](jobs/metadata-cleanup.md) |
-| `alerts_evaluation_{id}` | Every `cron_alerts.interval_seconds`, else `log_period` sec (default 10s; registered when any alert exists, enabled or disabled) | default [10] | APScheduler + ClickHouse | Admin | [alerts-evaluation.md](jobs/alerts-evaluation.md) |
+| `alerts_evaluation_{id}` | Every `cron_alerts.interval_seconds`, else `max(60, log_period)` sec (default 60s floor; caches 7-day z-score baselines & batches PG updates; registered when any alert exists, enabled or disabled) | default [10] | APScheduler + ClickHouse | Admin | [alerts-evaluation.md](jobs/alerts-evaluation.md) |
 | `insights_prewarmer_{id}` | Every 240 sec (jitter 15s, demand-driven) | maintenance [3] | APScheduler + ClickHouse | Admin | [insights-prewarmer.md](jobs/insights-prewarmer.md) |
-| `rdns_enrichment` | Every 5 min (jitter 15s) | maintenance [3] | APScheduler + ClickHouse / PostgreSQL 16 | Global / Admin | [rdns-enrichment.md](jobs/rdns-enrichment.md) |
+| `rdns_enrichment` | Every 5 min (jitter 15s, 1h active lookback) | maintenance [3] | APScheduler + ClickHouse / PostgreSQL 16 | Global / Admin | [rdns-enrichment.md](jobs/rdns-enrichment.md) |
 | `bot_data_refresh` | Daily 02:00 UTC | maintenance [3] | APScheduler | Global / Admin | [bot-data-refresh.md](jobs/bot-data-refresh.md) |
 | `ngwaf_sync_{id}` | Every 5 min (`cron_ngwaf.interval_mins`), when NGWAF linked | maintenance [3] | APScheduler + PostgreSQL 16 | Admin | [ngwaf-sync.md](jobs/ngwaf-sync.md) |
-| `dr_state_sync_{id}` | Every `snapshot_interval_minutes` (default 5 min, jitter 15s) | maintenance [3] | APScheduler + FOS `meta/dr_state.json` / Postgres | Admin | [dr-state-sync.md](jobs/dr-state-sync.md) |
+| `dr_state_sync_{id}` | Every `snapshot_interval_minutes` (default 5 min, jitter 15s; content-hashed so unchanged payloads skip FOS PUTs) | maintenance [3] | APScheduler + FOS `meta/dr_state.json` / Postgres | Admin | [dr-state-sync.md](jobs/dr-state-sync.md) |
 | `share_audit_purge` | Daily 03:45 UTC | maintenance [3] | APScheduler + PostgreSQL 16 | Global / Admin | [share-audit-purge.md](jobs/share-audit-purge.md) |
 
 
@@ -107,9 +107,9 @@ In addition to claiming and ingesting `discovered` request/RUM objects from `hig
 |---|---|---|
 | `_run_archive_flushes` | Checks every 10 s | Calls `coordinator.flush_archive_snapshot` per service and domain, consolidating appended source objects into one archive snapshot on each service's `snapshot_interval_minutes` |
 | `_run_publication_retries` | Every 30 s | Retries pending ClickHouse publication promotions |
-| `_run_deletion_sweeps` | Every `<= 30 s` | Sweeps acknowledged source objects from FOS (when `delete_after` is enabled) and runs `HighScaleArchiveExpirer` to expire Archive Parquet manifests past retention |
+| `_run_deletion_sweeps` | Every `60 s` | Sweeps acknowledged source objects from FOS (when `delete_after` is enabled, verifying replayability via `1 HEAD`/batch) and runs `HighScaleArchiveExpirer` to expire Archive Parquet manifests past retention |
 | `_run_publication_reaper` | Every 60 s (300 s grace) | Cleans stale/failed intermediate ClickHouse publication batches |
-| `_run_system_cleanups` | Every 300 s | Periodic worker memory/disk and temporary artifact cleanup |
+| `_run_system_cleanups` | Every 300 s (TTL DDL daily / startup only) | Periodic worker memory/disk, ClickHouse TTL enforcement (daily), and temporary artifact cleanup |
 
 ### 4.2 Retention
 

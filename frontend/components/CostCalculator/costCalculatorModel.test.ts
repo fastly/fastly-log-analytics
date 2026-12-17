@@ -64,8 +64,13 @@ describe('High-Scale estimator inputs', () => {
     const withoutRum = calculate(base)
     const withRum = calculate({ ...base, rumBeaconsDay: 1_000_000 })
     expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBe(3_300_000 + 288 * 30 * 3)
-    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 3)
+    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30)
     expect(withRum.costCdnRequests - withoutRum.costCdnRequests).toBeCloseTo(2.3)
+  })
+
+  it('uses content-hashed DR snapshot baseline rather than every 5m tick', () => {
+    const r = calculate({ ...DEFAULTS, snapshotIntervalMinutes: 5 })
+    expect(r.drStateSnapshotsPerMonth).toBe(30)
   })
 
   it('matches log_discovery cadence of max(5, logPeriod) for monthly syncs', () => {

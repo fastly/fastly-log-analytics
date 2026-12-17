@@ -132,11 +132,13 @@ export const DEFAULT_COMPACTION: CompactionInputs = {
 /** One execution: 4 secret reads + create + complete + 2 calls per source within 32. */
 export const COMPACT_SOURCES_PER_EXECUTION = 13;
 /**
- * The request compaction cron job's cadence once caught up (`schedule::COMPACT_INTERVAL_S`).
- * Each run is a compact-only stage execution on the worker service that reads the installed
- * service and the catalog head, and returns without a merge when nothing is due.
+ * The request compaction cron job's active cadence once caught up (`schedule::COMPACT_INTERVAL_S`),
+ * and its idle `next_check_at` backoff cap (`admin/logs.rs`: 30 min = 1,800 s) when no eligible
+ * sources exist. Each run is a compact-only stage execution on the worker service that reads the
+ * installed service and the catalog head, and returns without a merge when nothing is due.
  */
 export const COMPACT_JOB_INTERVAL_S = 60;
+export const COMPACT_IDLE_INTERVAL_S = 1_800;
 /** vCPU of one compaction job run that finds nothing to merge (assumed). */
 export const COMPACT_DISPATCH_VCPU_MS = 8;
 /** Output one execution can stream within its heap and 60 s. */
@@ -738,9 +740,19 @@ export function estimateMonthly(
     // Per execution: create and complete the multipart upload (2 Class A), plus one part PUT per
     // uploaded part; one LIST per closed hour finds the sources. DeleteObject(s) are Class A in
     // Fastly Object Storage, so each hour's merged-away sources cost one DeleteObjects call per
-    // 1,000 objects. The source reads stay on Class B. The job itself runs every
-    // COMPACT_JOB_INTERVAL_S, reading the installed service and the catalog head each time.
-    const dispatches = 86_400 / COMPACT_JOB_INTERVAL_S;
+    // 1,000 objects. The source reads stay on Class B. When active files arrive, idle
+    // `next_check_at` backoff is cleared so compaction runs up to log cadence (`COMPACT_JOB_INTERVAL_S`
+    // floor), backing off to `COMPACT_IDLE_INTERVAL_S` (1,800 s) when idle.
+    const dispatches =
+      F > 0
+        ? Math.max(
+            86_400 / COMPACT_IDLE_INTERVAL_S,
+            Math.min(
+              86_400 / COMPACT_JOB_INTERVAL_S,
+              86_400 / Math.max(COMPACT_JOB_INTERVAL_S, inputs.logPeriodS),
+            ),
+          )
+        : 86_400 / COMPACT_IDLE_INTERVAL_S;
     const deleteBatches = hour.sourcesRead > 0 ? Math.ceil(hour.sourcesRead / 1000) : 0;
     compactionDay = {
       dispatchesPerDay: dispatches,

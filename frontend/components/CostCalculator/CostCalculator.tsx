@@ -267,7 +267,7 @@ const OPS_SECTIONS = [
       ['Archive batch publish (Parquet + manifest + marker)', '3 ops/batch'],
       ['List during sync (per 1,000 objects)', '1 op/page'],
       ['Manual log checks (LIST)', '1 op/check'],
-      ['DR state snapshot (meta/dr_state.json)', '1 op/snapshot'],
+      ['DR state snapshot (meta/dr_state.json, hashed)', '1 op/change'],
     ],
   },
   {
@@ -277,7 +277,7 @@ const OPS_SECTIONS = [
     valCls: 'text-right',
     rows: [
       ['Read each .zst during ingest', '1 op/file'],
-      ['Archive publish verification reads', '3 ops/batch'],
+      ['Archive deletion verification HEAD', '1 op/batch'],
     ],
   },
   {
@@ -455,7 +455,7 @@ export function CostCalculator({ prefillData, prefillNote, scorerUsage, pending 
       {!pending && <Results s={s} r={r} />}
 
       <p className='text-xs text-muted-foreground leading-relaxed'>
-        * Estimates {s.logSizeMeasured ? 'use a recent measured' : 'assume a'} ~{s.rawCompressionRatio.toFixed(1)}× ZSTD compression ratio for raw JSON logs (.zst), a modeled Parquet size, and client-side RUM beacon batching. Consolidated FOS archive flushes and DR state snapshots (meta/dr_state.json) run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete. Storage is billed in GB-hours;
+        * Estimates {s.logSizeMeasured ? 'use a recent measured' : 'assume a'} ~{s.rawCompressionRatio.toFixed(1)}× ZSTD compression ratio for raw JSON logs (.zst), a modeled Parquet size, and client-side RUM beacon batching. Consolidated FOS archive flushes run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete, while DR state snapshots (meta/dr_state.json) skip unchanged 5m payloads by content hash. Storage is billed in GB-hours;
         the calculator converts to GB-months (1 month = 720 hours). Each object is billed for a minimum
         of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. RUM archive size and operation counts are rough approximations: beacon counts do not measure the number of metric rows. This estimate excludes Kubernetes, ClickHouse, Postgres and other hosting costs, plus RUM raw-log storage and bandwidth. Free allowances are account-wide assumptions, not verified account balances. High-Scale assumes the full Compute and KV allowances are available to the scorer.
       </p>

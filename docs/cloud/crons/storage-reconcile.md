@@ -39,8 +39,8 @@ A recursive storage-tree walk on every page load would consume too many backend 
    - build `{snapshot_id, datasets: {name: {bytes, objects[, by_kind]}}, requested_at, completed_at}`, summing folders that share a dataset name;
    - keep `storage:reconcile` with `completed_at` set (one CAS on the generation read at the start of the step, as no cursor was written in it). The schedule reads this record; the logs status reports a reconcile only while `completed_at` is unset.
 
-**Tick wiring** (`reconcile_stage`, `admin/logs.rs`)
-- The step runs on its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md)), when `enough(RECONCILE_CALLS)` (4) holds. It first runs the schedule check, then the step.
+**Tick wiring** (`reconcile_stage`, `admin/logs.rs` & `scheduled_storage_reconcile_step`, `ingest/retention.rs`)
+- The step runs on its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md)), when `enough(RECONCILE_CALLS)` (4) holds, performing both the schedule check and step progression from a single `storage:reconcile` KV read.
 - It runs with reserve `TAIL` (3).
 
 **Output:** the totals are stored as `details_json` on a `cron_runs` row with `outcome = done`, and every object is written as a `storage_inventory` row ending in a `complete` marker.

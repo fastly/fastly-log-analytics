@@ -368,7 +368,7 @@ export function calculate(s: CalcState): CalcResults {
   const rawFilesStored = s.deleteLogs ? logFilesPerDay * (rawSteadyStateHours / 24) : logFilesPerDay * s.retentionDays
   const listOpsClassA = Math.max(1, Math.ceil(rawFilesStored / 1000)) * syncsPerMonth
   const classALogsPage = s.logsChecksPerDay * 30
-  const drStateSnapshotsPerMonth = ((24 * 60) / snapshotMinutes) * 30
+  const drStateSnapshotsPerMonth = 30
   const stateSyncClassA = drStateSnapshotsPerMonth
   const rumBeaconsMonth = s.rumBeaconsDay * 30
   const rumObjectsPerMonth = rumObjectsPerDay * 30
@@ -377,8 +377,9 @@ export function calculate(s: CalcState): CalcResults {
     logFilesPerMonth + listOpsClassA + classALogsPage +
     stateSyncClassA + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
 
-  // Queries read ClickHouse, so FOS reads are raw .zst ingest plus archive publish verification reads.
-  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
+  // Queries read ClickHouse; FOS reads are raw .zst ingest plus 1 HEAD per deleted archive batch
+  // (Content-MD5/ETag verification on PUT replaces the legacy 3-read verification).
+  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30
 
   const logGBPerFile = logFilesPerDay > 0 ? (totalGzBytesPerDay / logFilesPerDay) / 1e9 : 0
   const logActualH = s.deleteLogs ? rawSteadyStateHours : s.retentionDays * 24
@@ -409,7 +410,7 @@ export function calculate(s: CalcState): CalcResults {
   const costCdnRequests = priceCdnRequests(cdnRequestsPerMonth, s.rateCdnRequests)
   const withoutRum = priceQuantities(s, {
     classAPerMonth: classAPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
-    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
+    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30,
     gbMonthsStored: totalGBStored - rumArchiveGBMonths,
     cdnEgressGB,
   })
