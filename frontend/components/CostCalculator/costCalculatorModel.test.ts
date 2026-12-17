@@ -64,8 +64,13 @@ describe('High-Scale estimator inputs', () => {
     const withoutRum = calculate(base)
     const withRum = calculate({ ...base, rumBeaconsDay: 1_000_000 })
     expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBe(3_300_000 + 288 * 30 * 3)
-    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 5)
+    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 3)
     expect(withRum.costCdnRequests - withoutRum.costCdnRequests).toBeCloseTo(2.3)
+  })
+
+  it('matches log_discovery cadence of max(5, logPeriod) for monthly syncs', () => {
+    expect(calculate({ ...DEFAULTS, logPeriod: 60 }).syncsPerMonth).toBe(1_440 * 30)
+    expect(calculate({ ...DEFAULTS, logPeriod: 3 }).syncsPerMonth).toBe(17_280 * 30)
   })
 
   it('counts the RUM archive once without inventing a second Parquet storage tier', () => {

@@ -422,8 +422,6 @@ def _resolve_rum_sync_interval(rum_cfg: dict[str, Any], cfg: dict[str, Any], def
     if rum_log_period is not None:
         try:
             period_val = int(rum_log_period)
-            if period_val >= 60:
-                return max(5, period_val // 2)
             return max(5, period_val)
         except (ValueError, TypeError):
             pass

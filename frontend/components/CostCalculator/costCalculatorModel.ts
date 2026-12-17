@@ -332,7 +332,7 @@ export function calculate(s: CalcState): CalcResults {
   const totalGzBytesPerDay = totalBytesPerDay / s.rawCompressionRatio
   const totalGzBytesPerMonth = totalGzBytesPerDay * 30
 
-  const ingestSeconds = Math.max(10, Math.floor(s.logPeriod / 2))
+  const ingestSeconds = Math.max(5, s.logPeriod)
   const syncsPerDay = (24 * 60 * 60) / ingestSeconds
   const syncsPerMonth = syncsPerDay * 30
   const logFilesPerSync = logFilesPerDay / syncsPerDay
@@ -379,7 +379,7 @@ export function calculate(s: CalcState): CalcResults {
     stateSyncClassA + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
 
   // Queries read ClickHouse, so FOS reads are raw .zst ingest plus archive publish verification reads.
-  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 5
+  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
 
   const logGBPerFile = logFilesPerDay > 0 ? (totalGzBytesPerDay / logFilesPerDay) / 1e9 : 0
   const logActualH = s.deleteLogs ? rawSteadyStateHours : s.retentionDays * 24
@@ -409,7 +409,7 @@ export function calculate(s: CalcState): CalcResults {
   const costCdnRequests = priceCdnRequests(cdnRequestsPerMonth, s.rateCdnRequests)
   const withoutRum = priceQuantities(s, {
     classAPerMonth: classAPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
-    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 5,
+    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
     gbMonthsStored: totalGBStored - rumArchiveGBMonths,
     cdnEgressGB,
   })

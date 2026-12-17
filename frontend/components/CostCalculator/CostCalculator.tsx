@@ -230,7 +230,7 @@ const OPS_SECTIONS = [
     valCls: 'text-right',
     rows: [
       ['Read each .zst during ingest', '1 op/file'],
-      ['Archive publish verification reads', '5 ops/batch'],
+      ['Archive publish verification reads', '3 ops/batch'],
     ],
   },
   {

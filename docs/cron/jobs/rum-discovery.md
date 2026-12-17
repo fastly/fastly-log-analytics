@@ -7,14 +7,14 @@
 ## 1. Overview & Objectives
 - **Job Identifier:** `rum_discovery_{service_id}`
 - **Category:** RUM Discovery & Faro Bundle Reconciliation
-- **Purpose:** Periodically lists one bounded page for each of the trailing five `raw/rum/` minute prefixes, records unseen keys in PostgreSQL `high_scale_source_objects` under the `rum_vitals` source domain, and reconciles the Faro client script bundle. Workers decode shared source objects into both `rum_vitals` and `rum_errors` outputs.
+- **Purpose:** Periodically lists one bounded page for each of the trailing two `raw/rum/` minute prefixes, records unseen keys in PostgreSQL `high_scale_source_objects` under the `rum_vitals` source domain, and reconciles the Faro client script bundle. Workers decode shared source objects into both `rum_vitals` and `rum_errors` outputs.
 - **Why It Runs:** Client-side Core Web Vitals and JS error beacons are streamed to `raw/rum/`. Discovery decouples S3 LIST operations from worker-tier batch decoding and archiving, allowing RUM ingestion to scale seamlessly alongside request ingestion.
 
 ---
 
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
-- **Default Schedule:** `_resolve_rum_sync_interval` (`backend/cron/scheduler/lifecycle.py`): `max(5, rum.sync_interval_seconds)` when configured; else the RUM log period (`rum.log_period`, falling back to top-level `rum_log_period`) as `max(5, period // 2)` when it is 60s or more and `max(5, period)` below 60s; else the request `log_discovery` interval (min 5s).
+- **Default Schedule:** `_resolve_rum_sync_interval` (`backend/cron/scheduler/lifecycle.py`): `max(5, rum.sync_interval_seconds)` when configured; else `max(5, period)` from `rum.log_period` (falling back to top-level `rum_log_period`); else the request `log_discovery` interval (min 5s).
 - **Registration Gate:** Registered when `rum.enabled == true`.
 - **Jitter & Misfire Policy:**
   - `max_instances=1`, `coalesce=True`, `misfire_grace_time=60s`.
@@ -24,7 +24,7 @@
 ## 3. Architecture Execution Matrix
 | Component | Execution Engine | Data Path | Concurrency & Locks |
 |---|---|---|---|
-| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across five trailing minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals_facts`, `rum_error_facts`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
+| **Unified ClickHouse Architecture** | APScheduler + Stateless Ingest Worker | Discovers FOS `raw/rum/` keys across two trailing minute prefixes, writes to PostgreSQL `high_scale_source_objects`, and lets workers publish verified batches to FOS Archive Parquet and ClickHouse (`rum_vitals_facts`, `rum_error_facts`). | PostgreSQL row-level locks & fenced claims on `high_scale_source_objects`. Gated by `FLA_DEV_NO_CRONS=1`. |
 
 ---
 

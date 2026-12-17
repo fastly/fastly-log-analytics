@@ -13,7 +13,7 @@
 ## 2. Scheduling & Cadence
 - **Trigger Type:** Interval timer (`interval`)
 - **Default Schedule:** Derived from `log_period`:
-  - `interval_seconds = max(5, log_period // 2)` if `log_period >= 60`, otherwise `max(5, log_period)`.
+  - `interval_seconds = max(5, log_period)`.
 - **Configurable Overrides:**
   - `provisioning.cron_sync.interval_mins` (takes top UI priority).
   - `provisioning.cron_sync.interval_seconds` (written by provisioning scripts).
@@ -43,7 +43,7 @@
 1. **Pre-Flight Checks:** Verify service configuration and FOS credentials. Check `FLA_DEV_NO_CRONS=1` (exits immediately if set).
    - Unlike the maintenance crons, `log_discovery` has no start-of-tick active-request gate (`should_defer_cron`).
 2. **FOS LIST & Discovery (`sync.py`):**
-   - Runs up to 3 adaptive fast-poll passes across the trailing 5 minutes of `raw/request/` prefixes (stopping early when no recent objects arrive or the fast-poll time budget closes). The separate `ledger_sweep` job diffs unrecorded keys via `S3SourceObjectLister` cursor.
+   - Runs a single bounded pass across the trailing 2 minutes of `raw/request/` prefixes. The separate `ledger_sweep` job diffs unrecorded keys via `S3SourceObjectLister` cursor.
    - **Backfill window:** when the caller passes `start_time` and/or `end_time` (Backfill Logs, `POST /api/admin/ingest-logs`), the run instead lists every minute partition overlapping that window, using whole-hour prefixes for fully covered hours. An omitted end means now, an omitted start means 5 minutes before the end, and the end is clamped to now. Windows longer than 7 days, reversed, or unparseable fail the run with `Backfill window rejected`. The scan has a 180 s budget, which keeps it inside the next periodic pass's 5-minute lookback while it holds the `log_discovery` lease. If the budget runs out, the run ends with status `warning` and names the partition to resume from.
    - Records unseen keys in PostgreSQL `high_scale_source_objects` under `domain='request'` with object identity, size/version metadata, and `status='discovered'`. The current control-plane row does not store `originating_task` or `originating_run_id`.
    - `log_discovery` records `files_downloaded=discovered` in `cron_runs`; actual download, conversion, quarantine capture, archive upload, and ClickHouse publication run asynchronously in `HighScaleWorker`.

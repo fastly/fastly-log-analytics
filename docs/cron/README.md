@@ -83,8 +83,8 @@ Below is the catalog of scheduled background tasks. Click the link in the **Spec
 
 | Job Identifier | Default Cadence | Executor Threadpool | Engine / Target | Role Scope | Specification File |
 |---|---|---|---|---|---|
-| `log_discovery_{id}` | Derived (`log_period // 2` when `log_period` >= 60, else `log_period`; min 5s; `cron_sync.interval_mins` / `interval_seconds` override) | streaming [10] | APScheduler + Stateless Worker | Admin | [log-discovery.md](jobs/log-discovery.md) |
-| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds`, else RUM `log_period // 2` when >= 60s or `log_period` below 60s, else the `log_discovery` interval; min 5s) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
+| `log_discovery_{id}` | Derived (`max(5, log_period)`; `cron_sync.interval_mins` / `interval_seconds` override) | streaming [10] | APScheduler + Stateless Worker | Admin | [log-discovery.md](jobs/log-discovery.md) |
+| `rum_discovery_{id}` | Derived (`rum.sync_interval_seconds`, else `max(5, rum.log_period)`, else the `log_discovery` interval; min 5s) | streaming [10] | APScheduler + Stateless Worker | Admin | [rum-discovery.md](jobs/rum-discovery.md) (Faro & RUM sync contract: [rum-sync.md](jobs/rum-sync.md)) |
 | `ledger_sweep_{id}` | Every 15 min (`cron_ledger_sweep`, when `request_sync_enabled`) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-sweep.md](jobs/ledger-sweep.md) |
 | `ledger_rum_sweep_{id}` | Every 15 min (`cron_ledger_rum_sweep`, when RUM enabled) | default [10] | APScheduler + Postgres Control Plane | Admin | [ledger-rum-sweep.md](jobs/ledger-rum-sweep.md) |
 | `full_sync_{id}` | 03:30, 09:30, 15:30, 21:30 UTC (`cron_full_sweep`) | default [10] | APScheduler + FOS / Postgres Control Plane | Admin | [full-sync.md](jobs/full-sync.md) |
