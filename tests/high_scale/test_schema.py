@@ -1503,7 +1503,8 @@ def _spread(start: datetime, end: datetime, count: int) -> list[datetime]:
 def traffic(fixture: _Fixture) -> _Fixture:
     baseline = (NOW - timedelta(hours=11, minutes=40), NOW - timedelta(hours=2, minutes=20))
     window = (NOW - timedelta(hours=1, minutes=40), NOW - timedelta(minutes=1))
-    rows: list[dict[str, Any]] = []
+    # Prove history predates the 10h baseline without changing either period's counts.
+    rows = [fixture.request(NOW - timedelta(hours=13), status=200)]
     add = rows.append
 
     def burst(start_end: tuple[datetime, datetime], count: int, url: str = "/ok", **kw: Any) -> None:
@@ -1615,7 +1616,7 @@ def traffic(fixture: _Fixture) -> _Fixture:
 
 
 def _insight_cards(service: SimpleNamespace) -> dict[str, dict[str, Any]]:
-    response = insights_endpoint(service, InsightsRequest(window_size_hrs=2, baseline_hours=10), None, None, False)  # type: ignore[arg-type]
+    response = insights_endpoint(service, InsightsRequest(window_size_hrs=2, baseline_hours=10), None, NOW.isoformat())  # type: ignore[arg-type]
     return {card["id"]: card for card in json.loads(response.model_dump_json(by_alias=True))["insights"]}
 
 

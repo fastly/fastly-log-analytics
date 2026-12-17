@@ -1306,6 +1306,7 @@ def test_generate_log_format_and_field_overrides_and_default_off():
     )
 
 
+@pytest.mark.no_postgres
 def test_custom_origin_and_edge_fields_and_budget_clamps():
     cfg_orig = {
         "groups": ["L"],
@@ -1362,8 +1363,10 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
         ],
     }
     fmt_num = generate_log_format(cfg_num)
-    num_lens = [int(m) for m in re.findall(r"x-edge-score:n\d+, 0, (\d+)\)", fmt_num)]
-    assert num_lens and all(n <= 20 for n in num_lens)
+    numeric_guard = re.compile(
+        r'x-edge-score:(\w+)\) ~ "[^"]+", if\(std\.strlen\(re\.group\.1\) <= (\d+), re\.group\.1, "null"\)'
+    )
+    assert dict(numeric_guard.findall(fmt_num)) == {f"n{i}": "20" for i in range(8)}
     tail = re.search(r"x-edge-score:tail, 0, (\d+)\)", fmt_num)
     assert tail and int(tail.group(1)) > 0
 
@@ -1374,7 +1377,7 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
         }
     )
     assert int(re.search(r"x-edge-score:sid, 0, (\d+)\)", fmt_cmcd).group(1)) > 0
-    assert int(re.search(r"x-edge-score:rtt, 0, (\d+)\)", fmt_cmcd).group(1)) > 0
+    assert dict(numeric_guard.findall(fmt_cmcd))["rtt"] == "20"
     assert int(re.search(r"x-fos-edge-data:cmcd_sid, 0, (\d+)\)", fmt_cmcd).group(1)) < 2000
 
     fmt_ip = generate_log_format({"schema_version": 2, "groups": []})

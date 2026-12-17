@@ -32,17 +32,26 @@ const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
 const T1 = T0 + 2 * HOUR;
 const range = { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString() };
+const securityValue = loadSummaryFixtures("security-value-summaries");
 const FIXTURES = {
   network: loadSummaryFixtures("network-summaries"),
   origin: loadSummaryFixtures("origin-summaries"),
   dashboard: loadSummaryFixtures("../dashboard/__fixtures__/summaries"),
-  securityValue: loadSummaryFixtures("security-value-summaries"),
+  securityValue,
+  completeProxy: securityValue,
   preValue: loadSummaryFixtures("network-summaries"),
   ttlBuckets: loadSummaryFixtures("origin-summaries"),
   preTtlBuckets: loadSummaryFixtures("origin-summaries"),
 };
 type FixtureName = keyof typeof FIXTURES;
 const EDITS: Partial<Record<FixtureName, (rows: Record<string, unknown>[]) => Record<string, unknown>[]>> = {
+  completeProxy: (rows) => {
+    // Only complete p_type coverage lets a zero proxy count mean false instead of unknown.
+    const requests = rows.find((row) => row.bundle === "overview")?.requests;
+    if (requests == null) throw new Error("Missing overview requests");
+    return rows.map((row) => row.bundle === "field_totals" && row.field === "p_type"
+      ? { ...row, count: requests } : row);
+  },
   dashboard: (rows) => [
     ...withAssetRecipe(rows),
     { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
@@ -200,9 +209,8 @@ const PAGES: Record<string, Page> = {
   },
   threatIntel: {
     spec: SECURITY_THREAT_INTEL_SUMMARY_SPEC,
-    fixtures: ["securityValue"],
+    fixtures: ["securityValue", "completeProxy"],
     answers: [security("/api/security/threat-intel")],
-    elsewhere: ["group field_totals"],
   },
   insights: {
     spec: INSIGHTS_SUMMARY_SPEC,
