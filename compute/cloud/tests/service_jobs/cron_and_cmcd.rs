@@ -99,7 +99,7 @@ fn cron_schedule_projects_due_jobs_without_claiming_or_fabricating_stage_history
     let old = platform.adapter.get("cron:state").unwrap().unwrap();
     let mut state = old.value;
     state["jobs"]["compact"] =
-        json!({"last_run": now - 10, "more_pending": true, "retry_after": now + 7});
+        json!({"last_run": now - 5, "more_pending": true, "retry_after": now + 7});
     assert!(platform
         .adapter
         .cas("cron:state", Some(&old.generation), &state)
@@ -111,10 +111,10 @@ fn cron_schedule_projects_due_jobs_without_claiming_or_fabricating_stage_history
         .find(|row| row["task"] == "request_compact")
         .unwrap();
     assert!(compact["disabled_reason"].is_null(), "{compact}");
-    assert_eq!(compact["last_run_time"], time(now - 10));
+    assert_eq!(compact["last_run_time"], time(now - 5));
     assert_eq!(
         compact["next_run_time"],
-        time(now - 10 + admin::schedule::COMPACT_INTERVAL_S)
+        time(now - 5 + admin::schedule::COMPACT_BACKLOG_INTERVAL_S)
     );
     assert_eq!(compact["interval_s"], admin::schedule::COMPACT_INTERVAL_S);
 

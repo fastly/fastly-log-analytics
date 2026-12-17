@@ -353,7 +353,7 @@ export function useRealtimeStream(): RealtimeStreamState {
   const cloudTicks = cloudStream.serviceId === activeServiceId ? cloudStream.ticks : []
   const cloudConnected = cloudStream.serviceId === activeServiceId ? cloudStream.connected : false
 
-  const { data: seed } = useQuery({
+  const { data: seed, isFetched: seedSettled } = useQuery({
     queryKey: queryKeys.realtimeSeed(activeServiceId),
     queryFn: async ({ signal }) => {
       let seedTicks: MetricsTick[] = []
@@ -384,7 +384,7 @@ export function useRealtimeStream(): RealtimeStreamState {
   }, [activeServiceId, start, reset])
 
   useEffect(() => {
-    if (!IS_CLOUD_MODE || !activeServiceId) return
+    if (!IS_CLOUD_MODE || !activeServiceId || !seedSettled) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | null = null
     let inFlight = false
@@ -497,7 +497,7 @@ export function useRealtimeStream(): RealtimeStreamState {
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [activeServiceId])
+  }, [activeServiceId, seedSettled])
 
   const liveLines = IS_CLOUD_MODE ? cloudTicks : lines
   const allTicks = useMemo(

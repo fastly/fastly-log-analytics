@@ -1312,6 +1312,36 @@ function rollupAnswer(
     ?? answerFromRollup(path, params, cloudFileSource(serviceId), signal, options);
 }
 
+async function prefetchRollupManifest(
+  serviceId: string | undefined,
+  start: string,
+  end: string,
+  request: Request,
+  entryMetaEpoch: number,
+): Promise<PrefetchedRollupManifest | undefined> {
+  if (typeof Worker === "undefined") return undefined;
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return undefined;
+  }
+  const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
+  const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
+  const rollupManifest = await fetchManifestWithSummaries(
+    cloudFileSource(serviceId).fetchJson,
+    listFrom,
+    listTo,
+    request.signal,
+  ).catch((error: unknown) => {
+    if (request.signal.aborted || isAdapterAbortError(error) || isCatalogHeadBehindError(error)) {
+      throw error;
+    }
+    return undefined;
+  });
+  assertAdapterEpoch(request, entryMetaEpoch);
+  return rollupManifest;
+}
+
 /**
  * Serves an unfiltered /network read from v3 summaries over the range and
  * service the raw scan would use, so it neither waits for queued scans nor
@@ -1347,27 +1377,7 @@ async function cloudNetworkRollup(
     Array.isArray(params.sections) &&
     params.sections.length === 1 &&
     params.sections[0] === "shielding_analysis";
-  let rollupManifest: PrefetchedRollupManifest | undefined;
-  if (typeof Worker !== "undefined" && isStandaloneShielding) {
-    const startMs = Date.parse(start);
-    const endMs = Date.parse(end);
-    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
-      const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
-      const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
-      rollupManifest = await fetchManifestWithSummaries(
-        cloudFileSource(serviceId).fetchJson,
-        listFrom,
-        listTo,
-        request.signal,
-      ).catch((error: unknown) => {
-        if (request.signal.aborted || isAdapterAbortError(error) || isCatalogHeadBehindError(error)) {
-          throw error;
-        }
-        return undefined;
-      });
-      assertAdapterEpoch(request, entryMetaEpoch);
-    }
-  }
+  const rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
   let answer: unknown;
   try {
     answer = await rollupAnswer(path, {
@@ -2039,6 +2049,7 @@ async function cloudSectionRollup(
     // rum/live-events scans so the rollup worker does not issue a duplicate
     // GET /api/files?dataset=rum&view=raw request across threads.
     let rawManifest: Manifest | undefined;
+    let rollupManifest: PrefetchedRollupManifest | undefined;
     if (path === "/api/rum/analytics") {
       const startMs = Date.parse(start);
       const endMs = Date.parse(end);
@@ -2055,6 +2066,8 @@ async function cloudSectionRollup(
         );
         assertAdapterEpoch(request, entryMetaEpoch);
       }
+    } else {
+      rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
     }
     const hasVitalsFiles = rawManifest
       ? rawManifest.files.some(
@@ -2111,7 +2124,7 @@ async function cloudSectionRollup(
       ...(path === "/api/cmcd/aggregates" && typeof serviceFlags.cmcd_available === "boolean"
         ? { available: serviceFlags.cmcd_available }
         : {}),
-    }, serviceId, request.signal, rawManifest ? { rawManifest } : undefined);
+    }, serviceId, request.signal, rawManifest ? { rawManifest } : rollupManifest ? { rollupManifest } : undefined);
     assertAdapterEpoch(request, entryMetaEpoch);
     if (!answer) return null;
     let enriched = answer;

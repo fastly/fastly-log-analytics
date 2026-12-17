@@ -88,7 +88,7 @@ from backend.high_scale.query import MAX_DECOMPRESSED_OBJECT_BYTES  # noqa: E402
 from backend.high_scale.query_service import DecodeResult, decode_source_object  # noqa: E402
 
 HIGH_SCALE_PAGE_MAX_BYTES = 64 * 1024 * 1024
-HIGH_SCALE_BATCH_DECODED_MAX_BYTES = 256 * 1024 * 1024
+HIGH_SCALE_BATCH_DECODED_MAX_BYTES = 64 * 1024 * 1024
 HIGH_SCALE_S3_OBJECT_MAX_BYTES = 128 * 1024 * 1024
 HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50
 HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES = 6 * 1024 * 1024
@@ -515,18 +515,21 @@ class HighScaleIngestController:
                     accepted_rows=decoded.accepted_rows,
                     malformed_rows=decoded.quarantined_rows,
                 )
-            archive_rows = [dict(event, _record_kind="event") for event in decoded.events]
-            archive_rows.extend(
-                {
-                    "_record_kind": "dead_letter",
-                    "source_object_key": item.source_object_key,
-                    "line_ordinal": item.line_ordinal,
-                    "raw_line_base64": item.raw_line_base64,
-                    "reason": item.reason,
-                }
-                for item in decoded.dead_letters
-            )
-            source_batches.append((archive_source, archive_rows))
+            if self._defer_archive_flush:
+                archive_rows: list[dict[str, Any]] = []
+            else:
+                archive_rows = [dict(event, _record_kind="event") for event in decoded.events]
+                archive_rows.extend(
+                    {
+                        "_record_kind": "dead_letter",
+                        "source_object_key": item.source_object_key,
+                        "line_ordinal": item.line_ordinal,
+                        "raw_line_base64": item.raw_line_base64,
+                        "reason": item.reason,
+                    }
+                    for item in decoded.dead_letters
+                )
+                source_batches.append((archive_source, archive_rows))
             all_events.extend(decoded.events)
             sibling_quarantined += src_sibling_quarantined
             sibling_events.extend(src_sibling_events)
@@ -628,12 +631,13 @@ class HighScaleIngestController:
                 "high-scale RUM sibling decode rejected retained source records",
                 extra={"domain": _RUM_SIBLING_DOMAIN[domain], "quarantined_rows": sibling_quarantined},
             )
-        if domain in _RUM_SIBLING_DOMAIN:
-            source_batches = [(replace(src, domain=domain), rows) for src, rows in source_batches]
-        elif len(source_batches) == 1 and source_batches[0][0].domain != domain:
-            source_batches = [(replace(source_batches[0][0], domain=domain), source_batches[0][1])]
+        if not self._defer_archive_flush:
+            if domain in _RUM_SIBLING_DOMAIN:
+                source_batches = [(replace(src, domain=domain), rows) for src, rows in source_batches]
+            elif len(source_batches) == 1 and source_batches[0][0].domain != domain:
+                source_batches = [(replace(source_batches[0][0], domain=domain), source_batches[0][1])]
         ngwaf_bots = _lookup_high_scale_ngwaf_bots(all_events) if domain == "request" else {}
-        if domain == "request":
+        if domain == "request" and not self._defer_archive_flush:
             for _, rows in source_batches:
                 _mark_ngwaf_enrichment(rows, ngwaf_bots)
         observed = (now or datetime.now(UTC)).astimezone(UTC)
@@ -641,6 +645,7 @@ class HighScaleIngestController:
 
         if self._defer_archive_flush:
             source_batches.clear()
+            per_source_decoded.clear()
             publication_id = _build_ingest_publication_id(
                 service_id, domain, sources_payloads, self._schema_version, self._transform_version
             )
@@ -662,10 +667,14 @@ class HighScaleIngestController:
                     source_keys=object_keys,
                 )
             except Exception as exc:
+                all_events.clear()
+                sibling_events.clear()
                 self._fail_deferred_sources(
                     service_id, object_keys, owner.owner_epoch, str(exc), tokens_by_key, released=released
                 )
                 raise
+            all_events.clear()
+            sibling_events.clear()
             if not derived_ok:
                 self._fail_deferred_sources(
                     service_id, object_keys, owner.owner_epoch, derived_err, tokens_by_key, released=released
@@ -1119,8 +1128,11 @@ class HighScaleIngestController:
 
             if domain == "request":
                 ngwaf_bots = _lookup_high_scale_ngwaf_bots(all_events)
+                all_events.clear()
                 for _, rows in source_batches:
                     _mark_ngwaf_enrichment(rows, ngwaf_bots)
+            else:
+                all_events.clear()
 
             discovered_times = [
                 (dt if dt.tzinfo else dt.replace(tzinfo=UTC)).astimezone(UTC)
@@ -1245,6 +1257,7 @@ class HighScaleIngestController:
             )
         else:
             publication = PublicationResult(batch_id, PublicationStatus.VISIBLE, 0, False)
+        del serving_rows
         agg_ok, agg_err = self._publish_aggregates_batch(
             service_id, domain, manifest_id, owner_epoch, events, source_keys=normalized_keys
         )
@@ -1485,7 +1498,7 @@ class HighScaleIngestController:
             batches_to_publish: list[HighScaleBatch] = []
             epoch_str = str(owner_epoch)
             if domain == "request" and len(event_tuple) >= 2000:
-                with ThreadPoolExecutor(max_workers=5) as pool:
+                with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_counts = pool.submit(compute_dimension_counts, domain, event_tuple)
                     fut_origin = pool.submit(build_origin_projection_rows, event_tuple)
                     fut_perf = pool.submit(build_performance_projection_rows, event_tuple)

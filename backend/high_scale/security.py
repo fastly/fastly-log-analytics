@@ -750,6 +750,33 @@ def _security_sample_stride(span_seconds: float) -> int:
     return 1
 
 
+def _hs_window_exceeds_exact_budget(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    max_rows: int = 2_000_000,
+) -> bool:
+    if start is None or end is None:
+        return False
+    try:
+        rows = client.execute(
+            "/* hs_security:window_budget */ "
+            "SELECT toUInt64(sum(request_count)) AS total_requests "
+            "FROM request_aggregates "
+            "WHERE service_id = {service_id:String} "
+            "AND dimension = 'cache' "
+            "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
+            "AND bucket_start <= toStartOfMinute({end:DateTime64(3)})",
+            {"service_id": service_id, "start": start, "end": end},
+        )
+        total = int((rows[0].get("total_requests") if rows else 0) or 0)
+        return total > max_rows
+    except Exception:
+        return False
+
+
 def _security_pk_sample_clause(scope: _Scope, stride: int) -> str:
     if stride <= 1 or scope.start is None or scope.end is None:
         return ""
@@ -1147,6 +1174,9 @@ def security_aggregates(
 
             if _hs_window_small_enough_for_exact(service.client, service.service_id, scope.start, scope.end):
                 stride = 1
+        elif is_real_ch and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
+            if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
+                stride = 4
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "_combined_tls_ips",

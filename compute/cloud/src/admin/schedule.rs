@@ -85,6 +85,8 @@ pub fn ingest_tail_poll_s(log_period_s: u64) -> u64 {
 }
 /// One maintenance stage dispatch per this many seconds (the 120 s clock's old cadence) ...
 pub const MAINT_INTERVAL_S: u64 = 120;
+/// Bounded catch-up cadence for `summary_bundle` when an ingest backlog is active.
+pub const MAINT_BACKLOG_INTERVAL_S: u64 = 30;
 /// ... or this many while `summary_bundle` has work left, so closed hours get their bundles
 /// within minutes instead of falling behind the windows ingest writes.
 pub const MAINT_CATCHUP_S: u64 = 2;
@@ -98,6 +100,8 @@ pub fn maint_catching_up(previous: bool, bundle_pending: Option<bool>) -> bool {
 /// Request and RUM compaction share one job, apart from the maintenance rotation. Only an
 /// actionable backlog gets `COMPACT_CATCHUP_S`; blocked runs without progress wait the interval.
 pub const COMPACT_INTERVAL_S: u64 = 60;
+/// Bounded catch-up cadence for compaction when both compact and ingest have active backlogs.
+pub const COMPACT_BACKLOG_INTERVAL_S: u64 = 15;
 pub const COMPACT_CATCHUP_S: u64 = 2;
 /// How often an idle schedule re-reads KV, so config changes (log period, a new install) and
 /// writes made off the shield reach the mirror without a job running.
@@ -473,17 +477,22 @@ fn bundle_catchup_yields(jobs: &Jobs, now: u64) -> bool {
         && jobs
             .maint
             .last_run
-            .is_some_and(|last| now < last.saturating_add(MAINT_INTERVAL_S))
+            .is_some_and(|last| now < last.saturating_add(MAINT_BACKLOG_INTERVAL_S))
 }
 
 fn compact_catchup_yields(jobs: &Jobs, now: u64) -> bool {
+    let interval = if jobs.compact.more_pending {
+        COMPACT_BACKLOG_INTERVAL_S
+    } else {
+        COMPACT_INTERVAL_S
+    };
     jobs.ingest.more_pending
         && match jobs.compact.last_run {
-            Some(last) => now < last.saturating_add(COMPACT_INTERVAL_S),
+            Some(last) => now < last.saturating_add(interval),
             None => jobs
                 .ingest
                 .last_productive
-                .is_none_or(|prod| now < prod.saturating_add(COMPACT_INTERVAL_S)),
+                .is_none_or(|prod| now < prod.saturating_add(interval)),
         }
 }
 
@@ -530,9 +539,14 @@ pub fn maint_at(jobs: &Jobs) -> u64 {
     if jobs.maint.more_pending && !(bundle_catchup && jobs.ingest.more_pending) {
         jobs.maint.retry_after
     } else {
+        let interval = if bundle_catchup && jobs.ingest.more_pending {
+            MAINT_BACKLOG_INTERVAL_S
+        } else {
+            MAINT_INTERVAL_S
+        };
         jobs.maint
             .last_run
-            .map_or(0, |last| last.saturating_add(MAINT_INTERVAL_S))
+            .map_or(0, |last| last.saturating_add(interval))
             .max(jobs.maint.next_check_at.unwrap_or(0))
             .max(jobs.maint.retry_after)
     }
@@ -542,19 +556,25 @@ pub fn maint_at(jobs: &Jobs) -> u64 {
 /// interval after the last run (or any mirrored `next_check_at` when idle).
 pub fn compact_at(jobs: &Jobs) -> u64 {
     // Compaction rides along the ingest tick, which waits for it, so while ingest itself has a
-    // backlog the catch-up cadence would take ingest's budget; it waits its interval instead.
+    // backlog the 2s catch-up cadence would take ingest's budget; use a bounded backlog interval
+    // when compaction also has pending work, or the full interval otherwise.
+    let interval = if jobs.compact.more_pending && jobs.ingest.more_pending {
+        COMPACT_BACKLOG_INTERVAL_S
+    } else {
+        COMPACT_INTERVAL_S
+    };
     if jobs.compact.more_pending && !jobs.ingest.more_pending {
         jobs.compact.retry_after
     } else if jobs.ingest.more_pending && jobs.compact.last_run.is_none() {
         jobs.ingest
             .last_productive
-            .map_or(u64::MAX, |prod| prod.saturating_add(COMPACT_INTERVAL_S))
+            .map_or(u64::MAX, |prod| prod.saturating_add(interval))
             .max(jobs.compact.next_check_at.unwrap_or(0))
             .max(jobs.compact.retry_after)
     } else {
         jobs.compact
             .last_run
-            .map_or(0, |last| last.saturating_add(COMPACT_INTERVAL_S))
+            .map_or(0, |last| last.saturating_add(interval))
             .max(jobs.compact.next_check_at.unwrap_or(0))
             .max(jobs.compact.retry_after)
     }
@@ -1005,7 +1025,7 @@ mod tests {
         };
         assert_eq!(compact_at(&jobs), now + COMPACT_CATCHUP_S);
         jobs.ingest.more_pending = true;
-        assert_eq!(compact_at(&jobs), now + COMPACT_INTERVAL_S);
+        assert_eq!(compact_at(&jobs), now + COMPACT_BACKLOG_INTERVAL_S);
         jobs.compact.more_pending = false;
         assert_eq!(compact_at(&jobs), now + COMPACT_INTERVAL_S);
     }
@@ -1033,7 +1053,12 @@ mod tests {
         };
         assert!(!due(&mirror, now).compact);
 
+        let past_backlog = now - COMPACT_CATCHUP_S + COMPACT_BACKLOG_INTERVAL_S;
+        assert!(due(&mirror, past_backlog).compact);
+
+        mirror.jobs.compact.more_pending = false;
         let past_interval = now - COMPACT_CATCHUP_S + COMPACT_INTERVAL_S;
+        assert!(!due(&mirror, past_backlog).compact);
         assert!(due(&mirror, past_interval).compact);
 
         mirror.jobs.compact.last_run = None;
@@ -1176,7 +1201,7 @@ mod tests {
 
         // Bundle catch-up (more_pending && retry_after > 0) yields while ingest has a backlog.
         jobs.ingest.more_pending = true;
-        assert_eq!(maint_at(&jobs), now + MAINT_INTERVAL_S);
+        assert_eq!(maint_at(&jobs), now + MAINT_BACKLOG_INTERVAL_S);
 
         // Delete Data (more_pending && retry_after == 0) never yields to an ingest backlog.
         jobs.maint.retry_after = 0;
@@ -1205,8 +1230,8 @@ mod tests {
         mirror.jobs.ingest.more_pending = false;
         assert!(due(&mirror, now).maint);
 
-        // Sustained ingest backlogs must not starve retention_sweep past MAINT_INTERVAL_S.
-        let past_interval = now - MAINT_CATCHUP_S + MAINT_INTERVAL_S;
+        // Sustained ingest backlogs must not starve retention_sweep past MAINT_BACKLOG_INTERVAL_S.
+        let past_interval = now - MAINT_CATCHUP_S + MAINT_BACKLOG_INTERVAL_S;
         mirror.jobs.ingest.more_pending = true;
         mirror.jobs.ingest.retry_after = past_interval + 60;
         assert!(due(&mirror, past_interval).maint);

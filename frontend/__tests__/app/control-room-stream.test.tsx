@@ -166,21 +166,22 @@ describe('Control Room streams', () => {
     mocks.cloudMode = true
     vi.useFakeTimers()
 
-    mocks.fetch.mockImplementation(async (input) => {
-      const url = String(input)
-      if (url.includes('/realtime-seed')) {
-        return Response.json({
-          ticks: [
-            {
-              event: 'metrics_tick',
-              event_schema_version: 2,
-              timestamp: '2026-12-15T20:00:00+00:00',
-              status: 'ok',
-              data: { requests_per_second: 1, error_rate: 0, cache_hit_ratio: 1, bandwidth_mbps: 0.1, total_requests: 1 },
-            },
-          ],
-        })
-      }
+    vi.spyOn(api, 'adminJsonResult').mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: {
+        ticks: [
+          {
+            event: 'metrics_tick',
+            event_schema_version: 2,
+            timestamp: '2026-12-15T20:00:00+00:00',
+            status: 'ok',
+            data: { requests_per_second: 1, error_rate: 0, cache_hit_ratio: 1, bandwidth_mbps: 0.1, total_requests: 1 },
+          },
+        ],
+      },
+    })
+    mocks.fetch.mockImplementation(async () => {
       return Response.json({
         cursor: 1797364802,
         tick: {
@@ -217,6 +218,9 @@ describe('Control Room streams', () => {
     })
 
     const { result } = renderHook(() => useRealtimeStream(), { wrapper })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1100)
     })

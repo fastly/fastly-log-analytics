@@ -73,7 +73,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             toUInt8(custom_fields['edge_sid'] != '') AS has_esid,
             toUInt8(cmcd['sid'] != '') AS has_cmcd
         FROM request_facts
-        WHERE {where}
+        {where_clause}
     ),
     pair_grouped AS (
         SELECT
@@ -237,7 +237,7 @@ _SESSIONS_FAST_CTE = """
                 + bitShiftLeft(toUInt64(custom_fields['edge_sid'] != ''), 1)
                 + toUInt64(cmcd['sid'] != '')) AS packed_ev
         FROM request_facts
-        WHERE {where}
+        {where_clause}
     ),
     pair_grouped AS (
         SELECT
@@ -366,7 +366,7 @@ _SESSIONS_CTE = """
             toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt,
             cmcd['sid'] AS cmcd_sid
         FROM request_facts
-        WHERE {where}
+        {where_clause}
     ),
     base AS (
         SELECT
@@ -466,6 +466,8 @@ def _enrich_paginated_sessions(
     rows: list[dict[str, Any]],
     where: str,
     params: dict[str, Any],
+    *,
+    request_timestamp: str = _REQUEST_TIMESTAMP,
 ) -> None:
     pk_idxs: list[int] = []
     pk_ips: list[str] = []
@@ -518,9 +520,9 @@ def _enrich_paginated_sessions(
     use_prewhere = is_real_ch and not has_non_publication_subquery(where)
     uip_in = "client_ip IN JSONExtract({en_uips:String}, 'Array(String)')"
     enrich_filter_sql = (
-        f"PREWHERE {where} AND {uip_in} WHERE {_REQUEST_TIMESTAMP} >= pk.pk_start AND {_REQUEST_TIMESTAMP} <= pk.pk_end "
+        f"PREWHERE {where} AND {uip_in} WHERE {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
         if use_prewhere
-        else f"WHERE {where} AND {uip_in} AND {_REQUEST_TIMESTAMP} >= pk.pk_start AND {_REQUEST_TIMESTAMP} <= pk.pk_end "
+        else f"WHERE {where} AND {uip_in} AND {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
     )
     enrich_sql = (
         "/* sessions:enrich */ "
@@ -544,8 +546,8 @@ def _enrich_paginated_sessions(
         "SELECT "
         "    pk.pk_idx AS row_idx, "
         "    count() AS en_req_count, "
-        f"    min({_REQUEST_TIMESTAMP}) AS en_session_start, "
-        f"    max({_REQUEST_TIMESTAMP}) AS en_session_end, "
+        f"    min({request_timestamp}) AS en_session_start, "
+        f"    max({request_timestamp}) AS en_session_end, "
         "    min(toInt32OrNull(custom_fields['asn'])) AS en_asn, "
         "    min(country) AS en_country, "
         "    uniq(url) AS en_unique_urls, "
@@ -634,16 +636,25 @@ def sessions_endpoint(
         if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
         else where
     )
+    request_timestamp_expr = "event_timestamp" if (is_real_ch and not precise_bounds) else _REQUEST_TIMESTAMP
     use_slim_index = is_real_ch and use_index_fast and not has_non_publication_subquery(eff_where)
-    fast_cte = (
-        _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=_REQUEST_TIMESTAMP)
-        if use_slim_index
-        else (_SESSIONS_INDEX_FAST_CTE if use_index_fast else _SESSIONS_FAST_CTE).format(
-            where=where, request_timestamp=_REQUEST_TIMESTAMP
+    use_fast_prewhere = is_real_ch and not has_non_publication_subquery(eff_where)
+    if use_slim_index:
+        fast_cte = _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=request_timestamp_expr)
+    elif use_index_fast:
+        fast_cte = _SESSIONS_INDEX_FAST_CTE.format(
+            where_clause=f"WHERE {where}", request_timestamp=request_timestamp_expr
         )
-    )
+    else:
+        fast_cte = _SESSIONS_FAST_CTE.format(
+            where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
+            request_timestamp=request_timestamp_expr,
+        )
     cte = (
-        _SESSIONS_CTE.format(where=where, request_timestamp=_REQUEST_TIMESTAMP)
+        _SESSIONS_CTE.format(
+            where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
+            request_timestamp=request_timestamp_expr,
+        )
         if sort_by in _FULL_CTE_SORTS
         else fast_cte
     )
@@ -717,8 +728,9 @@ def sessions_endpoint(
             _enrich_paginated_sessions(
                 service,
                 rows,
-                eff_where if use_slim_index else where,
+                eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
                 params,
+                request_timestamp=request_timestamp_expr,
             )
         if rows:
             total = int(rows[0]["total_sessions"])

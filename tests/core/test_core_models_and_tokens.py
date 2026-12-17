@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
@@ -774,6 +775,130 @@ def test_error_mid_reset_still_resumes_scheduler_and_releases_lock(monkeypatch, 
 def test_no_service_raises_value_error(fake_scheduler):
     with pytest.raises(ValueError, match="No service found"):
         next(reset_mod.reset_service_logs("does-not-exist"))
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_stub_storage_catalog")
+def test_reset_pauses_logging_enabled_and_purges_hs_postgres_and_archive(
+    monkeypatch, s3_mock, fos_source, fake_scheduler
+):
+    import sqlite3
+
+    _cfg_store: dict[str, Any] = {
+        "service_id": MOCK_SERVICE_ID,
+        "name": "test_service",
+        "fos_bucket": "test-bucket",
+        "logging_enabled": True,
+        "provisioning": {"cron_sync": {"enabled": True}},
+    }
+
+    def _load_cfg(_sid: str) -> dict[str, Any]:
+        return _cfg_store
+
+    def _save_cfg(_sid: str, c: dict[str, Any]) -> None:
+        _cfg_store.clear()
+        _cfg_store.update(c)
+
+    def _mutate_cfg(_sid: str, fn: Any) -> dict[str, Any]:
+        fn(_cfg_store)
+        return _cfg_store
+
+    monkeypatch.setattr(svcconfig, "load_config", _load_cfg)
+    monkeypatch.setattr(svcconfig, "save_config", _save_cfg)
+    monkeypatch.setattr(svcconfig, "mutate_config", _mutate_cfg)
+    monkeypatch.setattr(svcconfig, "update_status", lambda *a, **k: None)
+
+    sqlite_con = sqlite3.connect(":memory:")
+    sqlite_con.execute("CREATE TABLE ingested_files (source_name TEXT, table_name TEXT)")
+    sqlite_con.execute("CREATE TABLE quarantined_files (source_name TEXT)")
+    sqlite_con.execute("CREATE TABLE ingested_files_summary (source_name TEXT)")
+    monkeypatch.setattr("backend.core.metadata.get_con", lambda _sid=None: sqlite_con)
+    monkeypatch.setattr("backend.core.metadata.cron_busy", lambda _sid: False)
+    monkeypatch.setattr("backend.core.metadata.record_audit", lambda *a, **k: None)
+    monkeypatch.setattr("backend.core.metadata.clear_usage_log", lambda *a, **k: None)
+    monkeypatch.setattr(reset_mod, "purge_evidence", lambda _sid: None)
+
+    s3_mock.put_object(Bucket="test-bucket", Key="high-scale/archive/archive/manifests/m1.commit", Body=b"c")
+    s3_mock.put_object(Bucket="test-bucket", Key="high-scale/archive/archive/manifests/m1.json", Body=b"{}")
+    s3_mock.put_object(Bucket="test-bucket", Key="high-scale/archive/archive/m1.parquet", Body=b"pq")
+    s3_mock.put_object(Bucket="test-bucket", Key="high-scale/archive/other.parquet", Body=b"keep")
+
+    executed_pg: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCursor:
+        def __init__(self) -> None:
+            self._rows: list[Any] = []
+            self.rowcount = 0
+
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            executed_pg.append((sql, params))
+            if "to_regclass('high_scale_archive_manifests')" in sql:
+                self._rows = [{"tbl": "high_scale_archive_manifests"}]
+                self.rowcount = 1
+            elif "SELECT manifest_id, artifact_uri" in sql:
+                self._rows = [{"manifest_id": "m1", "artifact_uri": "s3://archive/m1.parquet"}]
+                self.rowcount = 1
+            else:
+                self._rows = []
+                self.rowcount = 1
+
+        def fetchone(self) -> Any:
+            return self._rows[0] if self._rows else None
+
+        def fetchall(self) -> list[Any]:
+            return list(self._rows)
+
+    class _FakeConn:
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    class _FakePool:
+        def connection(self) -> _FakeConn:
+            return _FakeConn()
+
+    monkeypatch.setattr("backend.core.metadata.pg_pool.is_postgres", lambda: True)
+    monkeypatch.setattr("backend.core.metadata.pg_pool.get_pg_pool", lambda: _FakePool())
+
+    observed_during_reset: list[bool] = []
+    orig_delete_hs = reset_mod._delete_hs_archive_objects
+
+    def _spy_delete(fos_client, bucket, keys):
+        observed_during_reset.append(svcconfig.is_logging_enabled(svcconfig.load_config(MOCK_SERVICE_ID) or {}))
+        return orig_delete_hs(fos_client, bucket, keys)
+
+    monkeypatch.setattr(reset_mod, "_delete_hs_archive_objects", _spy_delete)
+
+    events = list(reset_mod.reset_service_logs(MOCK_SERVICE_ID, delete_raw_logs=True, reload_scheduler=fake_scheduler))
+    assert events[-1]["type"] == "done"
+    assert observed_during_reset == [False]
+    assert svcconfig.load_config(MOCK_SERVICE_ID)["logging_enabled"] is True
+
+    remaining = {o["Key"] for o in s3_mock.list_objects_v2(Bucket="test-bucket").get("Contents", [])}
+    assert "high-scale/archive/archive/manifests/m1.commit" not in remaining
+    assert "high-scale/archive/archive/manifests/m1.json" not in remaining
+    assert "high-scale/archive/archive/m1.parquet" not in remaining
+    assert "high-scale/archive/other.parquet" in remaining
+
+    delete_sqls = [sql for sql, _ in executed_pg if sql.startswith("DELETE FROM ")]
+    assert [sql.split()[2] for sql in delete_sqls[:4]] == [
+        "high_scale_deletion_authorizations",
+        "high_scale_archive_manifest_sources",
+        "high_scale_archive_manifests",
+        "high_scale_source_objects",
+    ]
+    assert "high_scale_ownership" in delete_sqls[-1]
 
 
 def _drain(gen):

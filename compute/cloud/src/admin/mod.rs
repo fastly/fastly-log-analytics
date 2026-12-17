@@ -3903,7 +3903,7 @@ fn dispatch(
             .jobs
             .maint
             .last_run
-            .is_some_and(|last| now < last + schedule::MAINT_INTERVAL_S);
+            .is_some_and(|last| now < last + schedule::MAINT_BACKLOG_INTERVAL_S);
     let stage_body = (due.maint
         && !(bundle_catchup && due.ingest.is_some() && svc.data_reset.is_none()))
     .then(|| {

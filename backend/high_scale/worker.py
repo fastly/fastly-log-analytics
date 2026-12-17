@@ -515,6 +515,9 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
 
     validate_mock_modes()
     ensure_pg_schema()
+    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_MAX_OBJECTS", "50")
+    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_MAX_BYTES", str(8 * 1024 * 1024))
+    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES", str(8 * 1024 * 1024))
     high_scale_config = from_environment()
     topology = high_scale_config.topology_profile()
     _worker_logger.info(

@@ -190,6 +190,7 @@ _QUERY_SETTINGS = frozenset(
         "read_overflow_mode",
         "max_threads",
         "optimize_aggregation_in_order",
+        "optimize_read_in_order",
         "insert_deduplication_token",
         "schema_inference_mode",
     }

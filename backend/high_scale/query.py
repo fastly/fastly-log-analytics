@@ -11,7 +11,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -601,6 +601,7 @@ def _table_filters(
     tables: Iterable[str] | Mapping[str, str],
     *,
     scoped_by_view: bool = False,
+    fence_rewriter: Callable[[str], str] | None = None,
 ) -> str | None:
     """``additional_table_filters`` value for the fact tables the query reads, or None when nothing applies."""
     domains = tables if isinstance(tables, Mapping) else {table: _FACT_DOMAINS[table] for table in tables}
@@ -610,21 +611,30 @@ def _table_filters(
     for table, domain in domains.items():
         clauses: list[str] = []
         if not scoped_by_view:
+            fence = (
+                "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+                f"WHERE service_id = {_literal(service_id)} AND domain = '{domain}' AND publication_state = 'visible')"
+            )
+            if fence_rewriter is not None:
+                fence = fence_rewriter(fence)
             clauses += [
                 f"service_id = {_literal(service_id)}",
                 "publication_state = 'visible'",
-                "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-                f"WHERE service_id = {_literal(service_id)} AND domain = '{domain}' AND publication_state = 'visible')",
+                fence,
             ]
         if start is not None:
             scan_start = start.replace(microsecond=0) if domain == "request" else start
             clauses.append(f"event_timestamp >= {_instant(scan_start)}")
             if domain == "request" and start.microsecond:
-                clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {_instant(start)}")
+                clauses.append(
+                    f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {REQUEST_TIMESTAMP_SQL} >= {_instant(start)})"
+                )
         if end is not None:
             clauses.append(f"event_timestamp <= {_instant(end)}")
             if domain == "request":
-                clauses.append(f"{REQUEST_TIMESTAMP_SQL} <= {_instant(end)}")
+                clauses.append(
+                    f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {REQUEST_TIMESTAMP_SQL} <= {_instant(end)})"
+                )
         if clauses:
             entries.append(f"{_literal(table)}: {_literal(' AND '.join(clauses))}")
     return "{" + ", ".join(entries) + "}" if entries else None
@@ -6750,6 +6760,53 @@ def _rewrite_console_sql_with_canonicals(
         rewritable_idents = active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "ip"})
         output_positions: dict[int, int] = {}
         skip_until_idx = -1
+        _clause_stop_kws = frozenset(
+            {
+                "SELECT",
+                "FROM",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "LIMIT",
+                "OFFSET",
+                "FORMAT",
+                "SETTINGS",
+                "UNION",
+                "EXCEPT",
+                "INTERSECT",
+                "QUALIFY",
+            }
+        )
+
+        def _in_order_by_clause(sig_pos: int) -> bool:
+            depth = 0
+            pos = sig_pos - 1
+            while pos >= 0:
+                tk, tv = processed[sig_idxs[pos]]
+                if tk == "OP":
+                    if tv == ")":
+                        depth += 1
+                    elif tv == "(":
+                        if depth == 0:
+                            return False
+                        depth -= 1
+                    elif tv == ";" and depth == 0:
+                        return False
+                elif depth == 0 and tk == "IDENT" and not _is_non_kw_lex_pos(processed, sig_idxs[pos]):
+                    tu = tv.upper()
+                    if tu == "BY" and pos > 0:
+                        pk, pv = processed[sig_idxs[pos - 1]]
+                        if (
+                            pk == "IDENT"
+                            and pv.upper() == "ORDER"
+                            and not _is_non_kw_lex_pos(processed, sig_idxs[pos - 1])
+                        ):
+                            return True
+                    if tu in _clause_stop_kws:
+                        return False
+                pos -= 1
+            return False
+
         for idx, tok_pair in enumerate(processed):
             if idx <= skip_until_idx:
                 continue
@@ -6808,7 +6865,7 @@ def _rewrite_console_sql_with_canonicals(
                     f" AS {auto_alias_after_idx[idx]}" if (has_auto_alias and idx in auto_alias_after_idx) else ""
                 )
                 if low_c == "timestamp" and bool(q_domains & raw_fact_domains):
-                    if q_domains == {"request"} and qual_tok is not None:
+                    if q_domains == {"request"} and qual_tok is not None and not _in_order_by_clause(s_pos - 2):
                         qualifier_idx = sig_idxs[s_pos - 2]
                         qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
                         qualifier = qualifier.rstrip().removesuffix(".").rstrip()
@@ -6816,6 +6873,12 @@ def _rewrite_console_sql_with_canonicals(
                         precise = REQUEST_TIMESTAMP_SQL.replace("event_timestamp", f"{qualifier}.event_timestamp")
                         precise = precise.replace("custom_fields", f"{qualifier}.custom_fields")
                         append_rw(("IDENT", f"{precise}{alias_suffix}"))
+                    elif qual_tok is not None:
+                        qualifier_idx = sig_idxs[s_pos - 2]
+                        qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
+                        qualifier = qualifier.rstrip().removesuffix(".").rstrip()
+                        del rewritten_tokens[output_positions[qualifier_idx] :]
+                        append_rw(("IDENT", f"{qualifier}.event_timestamp{alias_suffix}"))
                     else:
                         append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
                 elif low_c == "ip" and "request" in q_domains:
@@ -6830,7 +6893,11 @@ def _rewrite_console_sql_with_canonicals(
                 f" AS {auto_alias_after_idx[idx]}" if (has_auto_alias and idx in auto_alias_after_idx) else ""
             )
             if low_ident == "timestamp" and touches_any_fact:
-                timestamp = REQUEST_TIMESTAMP_SQL if domains == {"request"} else "event_timestamp"
+                timestamp = (
+                    REQUEST_TIMESTAMP_SQL
+                    if (domains == {"request"} and not _in_order_by_clause(s_pos))
+                    else "event_timestamp"
+                )
                 append_rw(("IDENT", f"{timestamp}{alias_suffix}"))
             elif low_ident == "ip" and touches_request:
                 append_rw(("IDENT", f"client_ip{alias_suffix}"))
@@ -7326,6 +7393,7 @@ def query_endpoint(
         "max_result_rows": str(row_cap),
         "result_overflow_mode": "break",
         "date_time_input_format": "best_effort",
+        "optimize_read_in_order": "1",
     }
     query_params: dict[str, Any] = {}
     slo_views: dict[str, str] = {}
@@ -7423,8 +7491,18 @@ def query_endpoint(
         _assert_table_filters_enforced(client)
         filter_entries: list[str] = []
         if fact_tables:
+            fence_rewriter = (
+                (lambda clause: client.rewrite_publication_fence(clause, {"service_id": service.service_id}))
+                if hasattr(client, "rewrite_publication_fence")
+                else None
+            )
             scope = _table_filters(
-                service.service_id, start_time, end_time, fact_tables, scoped_by_view=tables is not None
+                service.service_id,
+                start_time,
+                end_time,
+                fact_tables,
+                scoped_by_view=tables is not None,
+                fence_rewriter=fence_rewriter,
             )
             if scope is not None:
                 filter_entries.append(scope[1:-1])

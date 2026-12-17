@@ -140,6 +140,16 @@ function SecurityBody({
   // Defer the `proxies` section (geo/RTT columns) until the Proxy Watchdog tab is active.
   const mainSections = rollupFirst ? WAF_ACTIVITY_RAW_SECTIONS : wafActivitySections
 
+  const rollupQuery = useAnalyticsReportQuery<SecurityData | undefined>({
+    namespace: ['security', 'aggregates', 'rollup'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketSeconds, summarySections],
+    queryOptions: { enabled: rollupFirst && activeFieldsSettled },
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(summarySections, rangeBody, signal),
+  })
+
   const securityQuery = useAnalyticsReportQuery<SecurityData | undefined>({
     namespace: ['security', 'aggregates'],
     serviceId: activeServiceId,
@@ -148,7 +158,7 @@ function SecurityBody({
     keyParts: cloudMode
       ? [bucketSeconds, mainSections]
       : [bucketSeconds, activeOptInKey || false],
-    queryOptions: { enabled: activeFieldsSettled },
+    queryOptions: { enabled: activeFieldsSettled && (!rollupFirst || rollupQuery.isSuccess || rollupQuery.isError) },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
@@ -161,16 +171,6 @@ function SecurityBody({
     keyParts: [bucketSeconds],
     queryOptions: { enabled: activeTab === 'proxy-watchdog' && activeFieldsSettled && watchdogEnabled },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(PROXIES_SECTIONS, rangeBody, signal),
-  })
-
-  const rollupQuery = useAnalyticsReportQuery<SecurityData | undefined>({
-    namespace: ['security', 'aggregates', 'rollup'],
-    serviceId: activeServiceId,
-    filterPayload,
-    range,
-    keyParts: [bucketSeconds, summarySections],
-    queryOptions: { enabled: rollupFirst && activeFieldsSettled },
-    queryFn: ({ rangeBody, signal }) => fetchSecurity(summarySections, rangeBody, signal),
   })
 
   const rawData = securityQuery.data

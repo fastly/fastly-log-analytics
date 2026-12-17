@@ -668,6 +668,8 @@ class ClickHouseClient:
                 raise ValueError(f"ClickHouse query setting {name!r} needs a nonempty string value")
             if name == "schema_inference_mode" and value not in {"default", "union"}:
                 raise ValueError("ClickHouse query setting 'schema_inference_mode' must be 'default' or 'union'")
+            if name == "optimize_read_in_order" and value not in {"0", "1"}:
+                raise ValueError("ClickHouse query setting 'optimize_read_in_order' must be '0' or '1'")
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
         sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)

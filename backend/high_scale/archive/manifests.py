@@ -810,8 +810,52 @@ def write_batch_archive_checkpoint(
     ).hexdigest()[:16]
 
     artifact_path = output_root / f"{service_id}-{domain}-{source_token}.parquet"
+    chunk_rows = 25_000
     with atomic_temp_path(artifact_path, suffix=".parquet") as temp_path:
-        pq.write_table(pa.Table.from_pylist(canonical_events), temp_path)
+        rewrite_path = temp_path.with_suffix(".rewrite.parquet")
+        writer: pq.ParquetWriter | None = None
+        active_schema: pa.Schema | None = None
+        try:
+            if len(canonical_events) <= chunk_rows:
+                pq.write_table(pa.Table.from_pylist(canonical_events), temp_path)
+                canonical_events.clear()
+            else:
+                chunks = [
+                    canonical_events[idx : idx + chunk_rows] for idx in range(0, len(canonical_events), chunk_rows)
+                ]
+                canonical_events.clear()
+                for chunk in chunks:
+                    tbl = pa.Table.from_pylist(chunk)
+                    chunk.clear()
+                    if writer is None or active_schema is None:
+                        active_schema = tbl.schema
+                        writer = pq.ParquetWriter(temp_path, active_schema)
+                    elif tbl.schema != active_schema:
+                        unified_schema = pa.unify_schemas([active_schema, tbl.schema])
+                        if unified_schema != active_schema:
+                            writer.close()
+                            writer = None
+                            temp_path.replace(rewrite_path)
+                            writer = pq.ParquetWriter(temp_path, unified_schema)
+                            pf = pq.ParquetFile(rewrite_path)
+                            for batch in pf.iter_batches(batch_size=chunk_rows):
+                                prev_tbl = pa.Table.from_batches([batch])
+                                if prev_tbl.schema != unified_schema:
+                                    prev_tbl = prev_tbl.cast(unified_schema)
+                                writer.write_table(prev_tbl)
+                            del pf
+                            rewrite_path.unlink(missing_ok=True)
+                            active_schema = unified_schema
+                        if tbl.schema != active_schema:
+                            tbl = tbl.cast(active_schema)
+                    writer.write_table(tbl)
+                    del tbl
+                chunks.clear()
+        finally:
+            if writer is not None:
+                writer.close()
+            rewrite_path.unlink(missing_ok=True)
+            pa.default_memory_pool().release_unused()
 
     artifact_checksum = _sha256(artifact_path)
     artifact = ArchiveArtifact(

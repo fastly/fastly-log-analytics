@@ -2707,7 +2707,7 @@ mod request_compaction {
         seed(&fake, 2);
         fake.vcpu_step.set(0);
         fake.get_vcpu.borrow_mut().extend([
-            ("window=", 25),
+            ("window=", compaction::VCPU_STOP_MS / 2),
             ("_compact_work/", compaction::VCPU_STOP_MS + 5),
         ]);
         let first = run(&fake, TARGET);
@@ -2786,7 +2786,7 @@ mod request_compaction {
     fn missing_work_checkpoint_aborts_explicitly_without_publishing_or_deleting_sources() {
         let fake = Fake::new(NOW);
         let sources = seed(&fake, 4);
-        fake.vcpu_step.set(3);
+        fake.vcpu_step.set(25);
         assert!(run(&fake, TARGET).more_pending);
         let key = fake.kv.borrow()[compaction::STATE_KEY].1["job"]["checkpoint"]
             .as_str()
@@ -3180,7 +3180,7 @@ mod request_compaction {
     fn retention_during_a_durable_job_abandons_obsolete_publication_and_resumes() {
         let fake = Fake::new(NOW);
         seed(&fake, 5);
-        fake.vcpu_step.set(3);
+        fake.vcpu_step.set(25);
         assert!(run(&fake, TARGET).more_pending);
         assert!(fake.kv.borrow()[compaction::STATE_KEY].1["job"].is_object());
         fake.vcpu_step.set(0);
@@ -4558,7 +4558,7 @@ mod request_compaction {
     fn request_compaction_respects_cpu_wall_and_call_budgets_without_changing_other_stages() {
         assert_eq!(ingest::bundle::VCPU_STOP_MS, 500);
         assert_eq!(ingest::bundle::WRITE_VCPU_STOP_MS, 530);
-        assert_eq!(compaction::VCPU_STOP_MS, 40);
+        assert_eq!(compaction::VCPU_STOP_MS, 300);
         assert_eq!(fastly_log_analytics::telemetry::compact::VCPU_STOP_MS, 700);
         assert_eq!(
             fastly_log_analytics::telemetry::flush::FLUSH_VCPU_SOFT_MS,

@@ -227,7 +227,7 @@ class BaseClickHouseBatchAdapter:
                 version += 1
                 last_publication_at = _monotonic()
                 self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
-            chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")))
+            chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
             inserted_any = False
             try:
                 for chunk in itertools.batched(mapped_rows, chunk_size) if mapped_rows else ((),):

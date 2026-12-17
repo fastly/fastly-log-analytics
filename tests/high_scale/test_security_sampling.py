@@ -256,3 +256,26 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert res_6h["req_size_dist"] == [{"bucket": "0-256B", "count": 100}]
     assert res_6h["tls_fingerprints"] == [{"fingerprint": "sha-1", "ip_count": 4, "request_count": 50}]
     assert res_6h["rdns_verification_available"] is True
+
+
+def test_security_escalates_1h_burst_over_exact_budget_when_not_under_pytest_guard(monkeypatch) -> None:
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:window_budget */" in sql:
+            return [{"total_requests": 3_000_000}]
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [{"bucket_ts": 1790000000, "total_rows": 10, "tls_populated": 10}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    res_1h = hs_security.security_aggregates(
+        _service(client, "svc-ch-1h-burst"),
+        SimpleNamespace(filters={}, bucket_seconds=300),
+        "2026-09-21T16:00:00Z",
+        "2026-09-21T17:00:00Z",
+        sections={"fingerprint_coverage", "req_size_dist"},
+    ).model_dump()
+    assert any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
+    overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
+    assert "line_ordinal % 4 = 0" in overview_sql
+    assert res_1h["fingerprint_coverage"] == {"tls_ciphers_sha": 1.0}

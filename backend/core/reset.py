@@ -87,6 +87,119 @@ def _purge_clickhouse_tables_gen(
         raise RuntimeError(f"Failed to purge {err_label}: {e}") from e
 
 
+def _collect_hs_archive_keys(service_id: str, *, rum_only: bool) -> list[str]:
+    from backend.core.metadata.pg_pool import get_pg_pool, is_postgres
+
+    if not is_postgres():
+        return []
+    from backend.high_scale.archive.manifests import _artifact_key
+
+    domain_op = "=" if rum_only else "!="
+    with get_pg_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('high_scale_archive_manifests') AS tbl")
+        row = cur.fetchone()
+        if not row or not (row["tbl"] if isinstance(row, dict) else row[0]):
+            return []
+        cur.execute(
+            f"SELECT manifest_id, artifact_uri FROM high_scale_archive_manifests "
+            f"WHERE service_id = %s AND domain {domain_op} 'rum'",
+            (service_id,),
+        )
+        keys: list[str] = []
+        for r in cur.fetchall():
+            mid = r["manifest_id"] if isinstance(r, dict) else r[0]
+            uri = r["artifact_uri"] if isinstance(r, dict) else r[1]
+            keys.append(f"archive/manifests/{mid}.commit")
+            keys.append(f"archive/manifests/{mid}.json")
+            if isinstance(uri, str) and uri:
+                try:
+                    keys.append(_artifact_key(uri))
+                except ValueError:
+                    pass
+        return keys
+
+
+def _purge_high_scale_pg(service_id: str, *, rum_only: bool) -> int:
+    from backend.core.metadata.pg_pool import get_pg_pool, is_postgres
+
+    if not is_postgres():
+        return 0
+    domain_op = "=" if rum_only else "!="
+    deleted_total = 0
+    with get_pg_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('high_scale_archive_manifests') AS tbl")
+        row = cur.fetchone()
+        if not row or not (row["tbl"] if isinstance(row, dict) else row[0]):
+            return 0
+        statements: list[tuple[str, tuple[str, ...]]] = [
+            (
+                f"DELETE FROM high_scale_deletion_authorizations "
+                f"WHERE object_id IN (SELECT object_id FROM high_scale_source_objects WHERE service_id = %s AND domain {domain_op} 'rum') "
+                f"OR manifest_id IN (SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum')",
+                (service_id, service_id),
+            ),
+            (
+                f"DELETE FROM high_scale_archive_manifest_sources "
+                f"WHERE manifest_id IN (SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum')",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_source_objects WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_publication_manifests WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_batch_claims WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_settled_watermarks WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_source_cursors WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_partition_cursors WHERE service_id = %s AND domain {domain_op} 'rum'",
+                (service_id,),
+            ),
+        ]
+        if not rum_only:
+            statements.append(("DELETE FROM high_scale_migration_state WHERE service_id = %s", (service_id,)))
+        statements.append(
+            (
+                "DELETE FROM high_scale_ownership o "
+                "WHERE o.service_id = %s "
+                "AND NOT EXISTS (SELECT 1 FROM high_scale_source_cursors c WHERE c.service_id = o.service_id) "
+                "AND NOT EXISTS (SELECT 1 FROM high_scale_partition_cursors p WHERE p.service_id = o.service_id)",
+                (service_id,),
+            )
+        )
+        for sql, params in statements:
+            cur.execute(sql, params)
+            if cur.rowcount and cur.rowcount > 0:
+                deleted_total += cur.rowcount
+    return deleted_total
+
+
+def _delete_hs_archive_objects(fos_client, bucket: str, keys: list[str]) -> int:
+    if not keys or not bucket:
+        return 0
+    from backend.high_scale.archive.manifests import S3ObjectStore
+
+    archive_prefix = os.getenv("HIGH_SCALE_ARCHIVE_PREFIX", "high-scale/archive").strip("/")
+    store = S3ObjectStore(fos_client, bucket=bucket, prefix=archive_prefix)
+    return len(store.delete_many(keys))
+
+
 def reset_service_logs(
     service_id: str,
     *,
@@ -106,6 +219,7 @@ def reset_service_logs(
     if not lock.acquire(timeout=_LOCK_TIMEOUT_S):
         raise RuntimeError("Another operation is in progress for this service. Please wait and try again.")
     paused_cron, original_cron_sync_enabled = False, True
+    has_original_logging, original_logging_enabled = False, True
     try:
         if metadata_db.cron_busy(service_id):
             raise RuntimeError(
@@ -114,13 +228,20 @@ def reset_service_logs(
         yield {"type": "status", "message": "Pausing background sync for this service..."}
         cfg = svcconfig.load_config(service_id) or {}
         original_cron_sync_enabled = cfg.setdefault("provisioning", {}).setdefault("cron_sync", {}).get("enabled", True)
-        if original_cron_sync_enabled:
+        should_pause_logging = svcconfig.is_logging_enabled(cfg)
+        if original_cron_sync_enabled or should_pause_logging:
 
             def _pause_cron_sync(c: dict) -> None:
-                nonlocal original_cron_sync_enabled
+                nonlocal original_cron_sync_enabled, has_original_logging, original_logging_enabled
                 fresh = c.setdefault("provisioning", {}).setdefault("cron_sync", {})
                 original_cron_sync_enabled = fresh.get("enabled", True)
                 fresh["enabled"] = False
+                if "logging_enabled" in c:
+                    has_original_logging = True
+                    original_logging_enabled = c["logging_enabled"]
+                else:
+                    has_original_logging = False
+                c["logging_enabled"] = False
 
             svcconfig.mutate_config(service_id, _pause_cron_sync)
             paused_cron = True
@@ -138,6 +259,14 @@ def reset_service_logs(
 
         fos, bucket, prefix = _db._get_fos_client(source), source.get("bucket", ""), source.get("prefix", "")
         pfx = f"{prefix}/" if prefix else ""
+        hs_archive_keys = _collect_hs_archive_keys(service_id, rum_only=False)
+        if deleted_hs_archive := _delete_hs_archive_objects(fos, bucket, hs_archive_keys):
+            yield {
+                "type": "status",
+                "message": f"Deleted {deleted_hs_archive:,} high-scale archive object(s) under high-scale/archive/.",
+            }
+        if deleted_pg := _purge_high_scale_pg(service_id, rum_only=False):
+            yield {"type": "status", "message": f"Cleared {deleted_pg:,} Postgres high-scale control-plane row(s)."}
         if deleted_errors := (
             yield from _purge_prefix(
                 fos, bucket, f"{pfx}errors/", _delete_objects_robust, label="quarantined object(s) under errors/"
@@ -209,6 +338,10 @@ def reset_service_logs(
 
                 def _resume_cron_sync(c: dict) -> None:
                     c.setdefault("provisioning", {}).setdefault("cron_sync", {})["enabled"] = original_cron_sync_enabled
+                    if has_original_logging:
+                        c["logging_enabled"] = original_logging_enabled
+                    else:
+                        c.pop("logging_enabled", None)
 
                 svcconfig.mutate_config(service_id, _resume_cron_sync)
                 if reload_scheduler:
@@ -280,9 +413,17 @@ def reset_service_rum(
                 except Exception as e:
                     logger.warning("reset_service_rum(%s): scheduler reload (pause) failed: %s", service_id, e)
 
+        fos, bucket, prefix = _db._get_fos_client(source), source.get("bucket", ""), source.get("prefix", "")
+        pfx = f"{prefix}/" if prefix else ""
+        hs_rum_archive_keys = _collect_hs_archive_keys(service_id, rum_only=True)
+        if deleted_hs_rum_archive := _delete_hs_archive_objects(fos, bucket, hs_rum_archive_keys):
+            yield {
+                "type": "status",
+                "message": f"Deleted {deleted_hs_rum_archive:,} high-scale RUM archive object(s).",
+            }
+        if deleted_pg := _purge_high_scale_pg(service_id, rum_only=True):
+            yield {"type": "status", "message": f"Cleared {deleted_pg:,} Postgres high-scale RUM row(s)."}
         if delete_raw_logs or delete_fos:
-            fos, bucket, prefix = _db._get_fos_client(source), source.get("bucket", ""), source.get("prefix", "")
-            pfx = f"{prefix}/" if prefix else ""
             deleted_rum = yield from _purge_prefix(
                 fos, bucket, f"{pfx}raw/rum/", _delete_objects_robust, label="RUM raw object(s) under raw/rum/"
             )

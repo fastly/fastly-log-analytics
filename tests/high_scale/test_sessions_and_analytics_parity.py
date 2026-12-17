@@ -383,3 +383,20 @@ def test_sessions_keep_the_where_index_while_the_final_fence_remains() -> None:
     page_sql = _sessions_page_sql(None)
     assert "FROM request_facts\n        PREWHERE " not in page_sql
     assert "high_scale_batch_publications FINAL" in page_sql
+
+
+def test_sessions_real_ch_uses_event_timestamp_and_fast_prewhere_without_final_fence() -> None:
+    from backend.high_scale.sessions import sessions_endpoint
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    client = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    sessions_endpoint(
+        SimpleNamespace(service_id="svc-sessions", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=2, sort_by="total_bytes", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    page_sql = next(sql for sql, _, _ in client.calls if "sessions:page" in sql)
+    assert "FROM request_facts\n        PREWHERE " in page_sql
+    assert "custom_fields['ts_ms']" not in page_sql
+    assert "high_scale_batch_publications FINAL" not in page_sql

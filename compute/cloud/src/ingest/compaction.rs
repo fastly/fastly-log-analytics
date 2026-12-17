@@ -67,9 +67,9 @@ pub const REQUEST_FILE_TRIGGER: usize = 8;
 /// An open hour's compacts merge together once this many have piled up, so an hour that is
 /// still receiving windows keeps a bounded file count instead of one compact per trigger.
 pub const COMPACT_TRIGGER: usize = 8;
-pub const VCPU_STOP_MS: u64 = 40;
+pub const VCPU_STOP_MS: u64 = 300;
 pub const MAX_EXECUTION_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_EXECUTION_ROWS: u64 = 100_000;
+pub const MAX_EXECUTION_ROWS: u64 = 500_000;
 pub const HEAP_STOP_MIB: u32 = 76;
 pub const LINEAR_MEMORY_STOP_BYTES: u64 = 92 * 1024 * 1024;
 /// Window files of at most this many rows are decoded and rewritten together. Copied as they

@@ -5518,3 +5518,70 @@ def test_hs_query_explain_and_portable_presets_with_categories() -> None:
         assert "SUMMARIZE" not in preset.sql.upper()
         assert "percentile_cont" not in preset.sql.lower()
         assert "starts_with(" not in preset.sql.lower()
+
+
+def test_hs_query_order_by_timestamp_rewrites_to_event_timestamp_and_read_in_order() -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _RealOrderClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params=None, settings=None):
+            if "system.one" in sql:
+                return [{"n": 0}]
+            seen.append((sql, dict(settings or {})))
+            return [{"url": "/a", "timestamp": "2026-11-19T00:10:00Z"}]
+
+        def rewrite_publication_fence(self, sql: str, params: dict[str, Any]) -> str:
+            return sql.replace(
+                "high_scale_batch_publications FINAL",
+                "high_scale_batch_publications PREWHERE updated_at >= {fence_at:DateTime64(3)}",
+            )
+
+    svc = SimpleNamespace(service_id="svc-order", client=_RealOrderClient())
+    res = hs_query.query_endpoint(
+        svc,
+        DashboardQueryRequest(sql="SELECT url, timestamp FROM logs ORDER BY timestamp DESC LIMIT 10"),
+        "2026-11-19T00:00:00Z",
+        "2026-11-19T01:00:00Z",
+        mask_ips=False,
+    )
+    assert res["total_rows"] == 1
+    assert seen
+    sql, settings = seen[0]
+    assert "ORDER BY event_timestamp DESC" in sql
+    assert settings.get("optimize_read_in_order") == "1"
+    assert "high_scale_batch_publications PREWHERE" in settings.get("additional_table_filters", "")
+    assert "high_scale_batch_publications FINAL" not in settings.get("additional_table_filters", "")
+
+
+def test_write_batch_archive_checkpoint_streams_multi_chunk_with_schema_widening(tmp_path) -> None:
+    import pyarrow.parquet as pq
+
+    from backend.high_scale.archive.manifests import ArchiveSourceObject, write_batch_archive_checkpoint
+
+    rows: list[dict[str, Any]] = [{"url": f"/{i}", "status": 200, "extra_field": None} for i in range(25_005)]
+    rows[-1]["extra_field"] = "widened"
+    src = ArchiveSourceObject(
+        service_id="svc-arc",
+        domain="request",
+        object_key="raw/request/a.gz",
+        checksum="sha256:" + ("0" * 64),
+        size_bytes=100,
+    )
+    manifest = write_batch_archive_checkpoint(
+        tmp_path,
+        service_id="svc-arc",
+        domain="request",
+        source_batches=[(src, rows)],
+        archive_epoch=1,
+        schema_version="1",
+        transform_version="1",
+        coverage_start=datetime(2026, 11, 19, 0, 0, tzinfo=UTC),
+        coverage_end=datetime(2026, 11, 19, 0, 5, tzinfo=UTC),
+    )
+    out_path = tmp_path / manifest.artifact.uri.split("/")[-1]
+    assert manifest.artifact.row_count == 25_005
+    table = pq.read_table(out_path)
+    assert table.num_rows == 25_005
+    assert table["extra_field"][-1].as_py() == "widened"
