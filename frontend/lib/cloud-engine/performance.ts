@@ -13,7 +13,7 @@
 
 import { sqlEscape } from "@/lib/sqlBuilder";
 import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
-import { compileFiltersToSql, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
+import { compileFiltersToSql, getDuckDBEngine, interpolateSqlParams, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
 import { extractFilterFieldNames, filtersPayloadToPredicates, resolveRangeTokenWindow } from "./query-params";
 import { readJsonObjectBody, roundTo, toNum } from "./engine-utils";
@@ -834,24 +834,28 @@ export async function executePerformanceAggregatesChunked(
   const response: PerformanceAggregatesResponse = { _approx: false };
   const asnNamesReady = sections.has("top_asns") ? loadAsnNames() : null;
 
-  const urlMap = new Map<string, { reqCount: number; elapsedSumUs: number; hist: Histogram }>();
-  const asnMap = new Map<string, { reqCount: number; elapsedSumUs: number; hist: Histogram }>();
+  type RankingEntry = { reqCount: number; elapsedSumUs: number; hist: Histogram };
+  const urlMap = new Map<string, number | RankingEntry>();
+  const asnMap = new Map<string, number | RankingEntry>();
   const ttlMap = new Map<string, { count: number; minTtl: number }>();
   const wfKeys = Object.keys(waterfallMetrics());
   const wfTotals: Record<string, number> = Object.fromEntries(wfKeys.map((key) => [key, 0]));
   const scatterRows: Record<string, unknown>[] = [];
 
-  const mergeHistRows = (
-    target: Map<string, { reqCount: number; elapsedSumUs: number; hist: Histogram }>,
-    rows: Record<string, unknown>[],
-  ) => {
-    for (const r of rows) {
+  const mergeHistRow = (target: Map<string, number | RankingEntry>) =>
+    (r: Record<string, unknown>) => {
       const key = String(r.k ?? "");
       const cnt = Number(r.cnt ?? 0);
-      if (!key || cnt <= 0) continue;
+      if (!key || cnt <= 0) return;
       let entry = target.get(key);
-      if (!entry) {
-        entry = { reqCount: 0, elapsedSumUs: 0, hist: new Histogram() };
+      if (entry === undefined && cnt === 1) {
+        target.set(key, Number(r.min_us));
+        return;
+      }
+      if (entry === undefined || typeof entry === "number") {
+        const hist = new Histogram();
+        if (entry !== undefined) hist.add(entry);
+        entry = { reqCount: entry === undefined ? 0 : 1, elapsedSumUs: entry ?? 0, hist };
         target.set(key, entry);
       }
       entry.reqCount += cnt;
@@ -868,8 +872,7 @@ export async function executePerformanceAggregatesChunked(
         }
         entry.hist.add(maxUs, 1);
       }
-    }
-  };
+    };
 
   await streamChunks(async (read) => {
     const chunkReq: PerformanceRequest = { ...req, customColumnTypes: read.getCustomColumnTypes() };
@@ -877,13 +880,14 @@ export async function executePerformanceAggregatesChunked(
     const availableColumns = await client.getAvailableColumns();
     const { whereSql, params } = buildBaseWhere(chunkReq, availableColumns);
 
-    if (sections.has("top_urls")) {
-      const rows = await client.query(
+    for (const field of ["url", "asn"] as const) {
+      if (!sections.has(`top_${field}s`)) continue;
+      const sql =
         `WITH raw AS (
-          SELECT CAST(url AS VARCHAR) AS k,
+          SELECT CAST(${field} AS VARCHAR) AS k,
             CAST(ROUND(TRY_CAST(elapsed AS DOUBLE)) AS BIGINT) AS us
-          FROM logs
-          WHERE (${whereSql}) AND url IS NOT NULL AND CAST(url AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
+          FROM requests
+          WHERE (${whereSql}) AND ${field} IS NOT NULL AND CAST(${field} AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
         )
         SELECT k,
           CASE WHEN us <= 0 THEN -32768
@@ -894,35 +898,8 @@ export async function executePerformanceAggregatesChunked(
           MIN(us) AS min_us,
           MAX(us) AS max_us
         FROM raw
-        GROUP BY 1, 2`,
-        params,
-        req.signal,
-      );
-      mergeHistRows(urlMap, rows);
-    }
-
-    if (sections.has("top_asns")) {
-      const rows = await client.query(
-        `WITH raw AS (
-          SELECT CAST(asn AS VARCHAR) AS k,
-            CAST(ROUND(TRY_CAST(elapsed AS DOUBLE)) AS BIGINT) AS us
-          FROM logs
-          WHERE (${whereSql}) AND asn IS NOT NULL AND CAST(asn AS VARCHAR) != '' AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL
-        )
-        SELECT k,
-          CASE WHEN us <= 0 THEN -32768
-               ELSE CAST(FLOOR(LN(CAST(us AS DOUBLE) / 100.0) / LN(600000.0) * 672.0) AS INTEGER)
-          END AS bucket,
-          COUNT(*) AS cnt,
-          SUM(CAST(us AS DOUBLE)) AS sum_us,
-          MIN(us) AS min_us,
-          MAX(us) AS max_us
-        FROM raw
-        GROUP BY 1, 2`,
-        params,
-        req.signal,
-      );
-      mergeHistRows(asnMap, rows);
+        GROUP BY 1, 2`;
+      await read.forEachRow(interpolateSqlParams(sql, params), mergeHistRow(field === "url" ? urlMap : asnMap), req.signal);
     }
 
     if (sections.has("ttl_dist")) {
@@ -969,9 +946,13 @@ export async function executePerformanceAggregatesChunked(
   });
 
   const metricKey = resolveSortColumn(req.sort_by) as "avg_ms" | "p50_ms" | "p95_ms" | "p99_ms";
+  function* qualifying(entries: Map<string, number | RankingEntry>, minimum: number): Generator<[string, RankingEntry]> {
+    for (const [key, entry] of entries) {
+      if (typeof entry !== "number" && entry.reqCount > minimum) yield [key, entry];
+    }
+  }
   if (sections.has("top_urls")) {
-    const items = [...urlMap.entries()]
-      .filter(([, entry]) => entry.reqCount > MIN_URL_REQUESTS)
+    const items = Array.from(qualifying(urlMap, MIN_URL_REQUESTS))
       .map(([url, entry]) => ({
         url,
         req_count: entry.reqCount,
@@ -985,8 +966,7 @@ export async function executePerformanceAggregatesChunked(
   }
   if (sections.has("top_asns")) {
     await asnNamesReady;
-    const rawAsns = [...asnMap.entries()]
-      .filter(([, entry]) => entry.reqCount > MIN_ASN_REQUESTS)
+    const rawAsns = Array.from(qualifying(asnMap, MIN_ASN_REQUESTS))
       .map(([asn, entry]) => ({
         asn,
         req_count: entry.reqCount,

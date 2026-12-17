@@ -9,7 +9,7 @@
  */
 
 import { sqlEscape } from "@/lib/sqlBuilder";
-import { duckSqlString, getDuckDBEngine, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
+import { duckSqlString, getDuckDBEngine, interpolateSqlParams, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
 import { Hll } from "./dashboard/hll";
 import {
   BOT_UA_CLASSIFY_LIMIT,
@@ -38,7 +38,7 @@ import {
   type SharedSecurityBreakdownSpec,
 } from "./security-breakdowns";
 import {
-  accumulateChunkedBreakdownRows,
+  accumulateChunkedBreakdownRow,
   buildChunkedBreakdownSql,
   buildDimensionBreakdownSql,
   finalizeChunkedBreakdown,
@@ -251,6 +251,7 @@ export interface SecurityEngineClient {
     opts: { startTime: string; endTime: string; serviceId: string },
   ) => Promise<Record<string, unknown>[] | null>;
   query: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+  forEachRow?: (sql: string, params: unknown[], visit: (row: Record<string, unknown>) => void, signal?: AbortSignal) => Promise<void>;
 }
 
 let customSecurityClient: SecurityEngineClient | null = null;
@@ -261,27 +262,37 @@ export function setSecurityEngineClient(client: SecurityEngineClient | null): vo
 
 export async function getSecurityEngineClient(context?: DuckDBReadContext): Promise<SecurityEngineClient> {
   if (customSecurityClient) return customSecurityClient;
-  const engine = (context ?? getDuckDBEngine().readContext()) as unknown as {
-    getPresentColumns: () => Promise<ReadonlySet<string>>;
-    querySql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
-    executeSql?: (sql: string, params?: unknown[], signal?: AbortSignal) => Promise<Record<string, unknown>[]>;
+  const engine: DuckDBReadContext & {
     queryRollup?: (
       name: string,
       opts: { startTime: string; endTime: string; serviceId: string },
     ) => Promise<Record<string, unknown>[] | null>;
-  };
+  } = context ?? getDuckDBEngine().readContext();
+  const requestsSql = (sql: string) => sql.replace(/\bFROM\s+logs\b/gi, "FROM requests");
   return {
     async getAvailableColumns(): Promise<ReadonlySet<string>> {
       return engine.getPresentColumns();
     },
     tryRollup: engine.queryRollup ? (name, opts) => engine.queryRollup!(name, opts) : undefined,
     async query(sql: string, params?: unknown[], signal?: AbortSignal): Promise<Record<string, unknown>[]> {
-      const rewritten = sql.replace(/\bFROM\s+logs\b/gi, "FROM requests");
+      const rewritten = requestsSql(sql);
       if (typeof engine.querySql === "function") return engine.querySql(rewritten, params, signal);
       if (typeof engine.executeSql === "function") return engine.executeSql(rewritten, params, signal);
       return [];
     },
+    forEachRow: (sql, params, visit, signal) => engine.forEachRow(interpolateSqlParams(requestsSql(sql), params), visit, signal),
   };
+}
+
+async function forEachSecurityRow(
+  client: SecurityEngineClient,
+  sql: string,
+  params: unknown[],
+  visit: (row: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (client.forEachRow) return client.forEachRow(sql, params, visit, signal);
+  for (const row of await client.query(sql, params, signal)) visit(row);
 }
 
 function toIsoTimestamp(value: unknown): string {
@@ -575,6 +586,42 @@ export function buildSecurityBotEfficiencySql(
     ORDER BY kind DESC, resp_bytes DESC, cnt DESC, key ASC
   `.trim();
   return { sql, params };
+}
+
+function createBotEfficiencyAccumulator() {
+  const agents = new Map<string, { count: number; bytes: number }>();
+  // A bot first seen in a later chunk can match an earlier referral stem.
+  const referrals = new Map<string, number>();
+  let siteCount = 0;
+  let siteBytes = 0;
+  return {
+    async addChunk(client: SecurityEngineClient, req: SecurityAggregatesRequest, columns: ReadonlySet<string>) {
+      const { sql, params } = buildSecurityBotEfficiencySql(req, columns);
+      let countedSite = false;
+      await forEachSecurityRow(client, sql, params, (row) => {
+        const key = String(row.key ?? "");
+        const count = Math.trunc(toNum(row.cnt));
+        if (row.kind === "ref") {
+          referrals.set(key, (referrals.get(key) ?? 0) + count);
+        } else if (row.kind === "ua") {
+          if (!countedSite) {
+            siteCount += Math.trunc(toNum(row.site_cnt));
+            siteBytes += Math.trunc(toNum(row.site_resp_bytes));
+            countedSite = true;
+          }
+          const agent = agents.get(key) ?? { count: 0, bytes: 0 };
+          agent.count += count;
+          agent.bytes += Math.trunc(toNum(row.resp_bytes));
+          agents.set(key, agent);
+        }
+      }, req.signal);
+    },
+    *rows(): Iterable<[string, string, number, number]> {
+      yield ["site", "", siteCount, siteBytes];
+      for (const [key, agent] of agents) yield ["ua", key, agent.count, agent.bytes];
+      for (const [key, count] of referrals) yield ["ref", key, count, 0];
+    },
+  };
 }
 
 export function buildSecurityConnReuseDistSql(
@@ -1435,15 +1482,9 @@ export async function executeSecurityAggregates(
     if (hasUa) {
       tasks.push(
         (async () => {
-          const { sql, params } = buildSecurityBotEfficiencySql(req, availableColumns);
-          const [rows, all] = await Promise.all([client.query(sql, params, req.signal), getBots()]);
-          const tagged: [string, string, number, number][] = [];
-          const site = rows.find((r) => r.kind === "ua");
-          if (site) tagged.push(["site", "", Math.trunc(toNum(site.site_cnt)), Math.trunc(toNum(site.site_resp_bytes))]);
-          for (const r of rows) {
-            tagged.push([String(r.kind ?? ""), String(r.key ?? ""), Math.trunc(toNum(r.cnt)), Math.trunc(toNum(r.resp_bytes))]);
-          }
-          response.bot_efficiency = await summarizeBotEfficiencyRows(tagged, all);
+          const acc = createBotEfficiencyAccumulator();
+          const [, all] = await Promise.all([acc.addChunk(client, req, availableColumns), getBots()]);
+          response.bot_efficiency = await summarizeBotEfficiencyRows(acc.rows(), all);
         })(),
       );
     }
@@ -1756,9 +1797,7 @@ export async function executeSecurityAggregatesChunked(
   const proxyDist = new Map<string, number>();
   const verifiedBotsTs = new Map<string, { time: string; bot_type: string; count: number }>();
   const wkPairs = new Map<string, { ua: string; ip: string; cnt: number }>();
-  const botEffTagged = new Map<string, { kind: string; key: string; cnt: number; respBytes: number }>();
-  let botEffSiteCnt = 0;
-  let botEffSiteBytes = 0;
+  const botEfficiency = createBotEfficiencyAccumulator();
   const topUas = new Map<string, number>();
   const proxiesAcc = createSecurityProxiesAcc();
   let anyHasUa = false;
@@ -1782,8 +1821,8 @@ export async function executeSecurityAggregatesChunked(
       const acc = chunkedBreakdowns.get(spec.section);
       if (!acc) continue;
       if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) continue;
-      const rows = await client.query(buildChunkedBreakdownSql(spec, whereSql, ipCol), params, req.signal);
-      accumulateChunkedBreakdownRows(spec, acc, rows);
+      const sql = buildChunkedBreakdownSql(spec, whereSql, ipCol);
+      await forEachSecurityRow(client, sql, params, (row) => accumulateChunkedBreakdownRow(spec, acc, row), req.signal);
     }
 
     if (sections.has("fingerprint_coverage")) {
@@ -1891,22 +1930,7 @@ export async function executeSecurityAggregatesChunked(
     }
 
     if (sections.has("bot_efficiency") && hasUa) {
-      const { sql, params: p } = buildSecurityBotEfficiencySql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      const site = rows.find((r) => r.kind === "ua");
-      if (site) {
-        botEffSiteCnt += Math.trunc(toNum(site.site_cnt));
-        botEffSiteBytes += Math.trunc(toNum(site.site_resp_bytes));
-      }
-      for (const r of rows) {
-        const kind = String(r.kind ?? "");
-        const key = String(r.key ?? "");
-        const k = `${kind}\0${key}`;
-        const cur = botEffTagged.get(k) ?? { kind, key, cnt: 0, respBytes: 0 };
-        cur.cnt += Math.trunc(toNum(r.cnt));
-        cur.respBytes += Math.trunc(toNum(r.resp_bytes));
-        botEffTagged.set(k, cur);
-      }
+      await botEfficiency.addChunk(client, chunkReq, availableColumns);
     }
 
     if (sections.has("top_bots") && hasUa) {
@@ -1976,15 +2000,7 @@ export async function executeSecurityAggregatesChunked(
       : [];
   }
   if (sections.has("bot_efficiency")) {
-    if (anyHasUa && botEffTagged.size > 0) {
-      const tagged: [string, string, number, number][] = [
-        ["site", "", botEffSiteCnt, botEffSiteBytes],
-        ...[...botEffTagged.values()].map((v) => [v.kind, v.key, v.cnt, v.respBytes] as [string, string, number, number]),
-      ];
-      response.bot_efficiency = await summarizeBotEfficiencyRows(tagged, await botsPromise!);
-    } else {
-      response.bot_efficiency = [];
-    }
+    response.bot_efficiency = anyHasUa ? await summarizeBotEfficiencyRows(botEfficiency.rows(), await botsPromise!) : [];
   }
   if (sections.has("top_bots")) {
     response.ngwaf_bots = [];

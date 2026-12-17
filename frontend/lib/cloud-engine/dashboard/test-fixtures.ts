@@ -7,8 +7,29 @@ import type { FileRollup, FileSource } from "./engine";
 import type { ManifestFile } from "./manifest";
 import {
   createNodeBackend, getDuckDBEngine as analyticalEngine, interpolateSqlParams,
-  DuckDBAnalyticalEngine as AnalyticalEngine, type DuckDBBackend,
+  DuckDBAnalyticalEngine as AnalyticalEngine, type DuckDBBackend, type DuckDBReadContext,
 } from "./duckdb";
+
+export function budgetedRead(engine: AnalyticalEngine, requests: string): DuckDBReadContext {
+  const read = engine.readContext();
+  const scoped = (sql: string) => /^DESCRIBE /i.test(sql.trim())
+    ? `DESCRIBE ${requests}` : `WITH requests AS (${requests}) SELECT * FROM (${sql})`;
+  // Node doesn't enforce the browser's materialized result limit.
+  const query = async <T>(sql: string, params?: readonly unknown[], signal?: AbortSignal) => {
+    const rows = await read.querySql<T>(scoped(sql), params, signal);
+    if (rows.length > 200_000) throw new Error(`Browser aggregate budget exceeded: ${rows.length} rows`);
+    return rows;
+  };
+  return {
+    ...read,
+    getPresentColumns: async () => new Set(
+      (await read.querySql<{ column_name: string }>(`DESCRIBE ${requests}`)).map((col) => col.column_name),
+    ),
+    querySql: query,
+    executeSql: query,
+    forEachRow: (sql, visit, signal) => read.forEachRow(scoped(sql), visit, signal),
+  };
+}
 
 /** Keeps this test's projected reads of small closed-hour fixtures on footer-planned ranges. */
 export function rangedReadsOnly(): void {

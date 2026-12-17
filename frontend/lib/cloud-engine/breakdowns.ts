@@ -127,23 +127,20 @@ export function buildChunkedBreakdownSql(
          GROUP BY 1`;
 }
 
-export function accumulateChunkedBreakdownRows(
+export function accumulateChunkedBreakdownRow(
   spec: Pick<CloudDimensionBreakdownSpec, "keyField" | "includeUniqIp">,
   acc: Map<string, ChunkedDimensionEntry>,
-  rows: readonly Record<string, unknown>[],
+  row: Record<string, unknown>,
 ): void {
-  for (const r of rows) {
-    const k = String(r[spec.keyField] ?? "");
-    const cnt = Math.trunc(toNum(r.cnt));
-    let entry = acc.get(k);
-    if (!entry) {
-      entry = { reqs: 0, ips: new Hll() };
-      acc.set(k, entry);
-    }
-    entry.reqs += cnt;
-    if (spec.includeUniqIp && r.ip != null && String(r.ip) !== "") {
-      entry.ips.add(String(r.ip));
-    }
+  const k = String(row[spec.keyField] ?? "");
+  let entry = acc.get(k);
+  if (!entry) {
+    entry = { reqs: 0, ips: new Hll() };
+    acc.set(k, entry);
+  }
+  entry.reqs += Math.trunc(toNum(row.cnt));
+  if (spec.includeUniqIp && row.ip != null && String(row.ip) !== "") {
+    entry.ips.add(String(row.ip));
   }
 }
 

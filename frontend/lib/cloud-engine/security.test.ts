@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useTimeseriesToTraces } from "@/lib/chartUtils";
 import { resetBotSourceCacheForTests } from "./bots/classify";
-import { DuckDBAnalyticalEngine, getDuckDBEngine } from "./dashboard/test-fixtures";
+import { budgetedRead, DuckDBAnalyticalEngine, getDuckDBEngine } from "./dashboard/test-fixtures";
 import {
   ACTIVE_CLIENTS_LIMIT,
   buildConnReuseBucketCaseSql,
@@ -224,6 +224,32 @@ describe("security cloud-engine module (F20)", () => {
         efficiency("Curl", "Tool", 4, 400, 4.28, 0),
         efficiency("Openai Crawler User", "Ai", 1, 50, 0.53, 1),
       ]);
+    } finally {
+      await engine.reset();
+    }
+  });
+
+  it("counts matching referrals beyond 200k distinct stems in standalone and chunked bot efficiency", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      const { executeSecurityAggregates, executeSecurityAggregatesChunked } = await import("./security");
+      const humans = `
+        SELECT 'Mozilla/5.0' AS ua, '192.0.2.1' AS ip, 'https://a' || i || '.example/' AS referer, 0 AS resp_bytes
+        FROM range(200000) t(i)
+        UNION ALL VALUES
+          ('Mozilla/5.0', '192.0.2.1', 'https://zzzexample.org/', 100),
+          ('Mozilla/5.0', '192.0.2.1', 'https://zzzexample.org/', 100)
+      `;
+      const bot = `SELECT 'ExampleSpider/1.0' AS ua, '192.0.2.2' AS ip, 200 AS resp_bytes`;
+      const req = { sections: ["bot_efficiency" as const] };
+      const expected = [{ bot_name: "Examplespider", request_count: 1, bandwidth_pct: 50, referrals: 1 }];
+      const read = budgetedRead(engine, `${humans} UNION ALL BY NAME ${bot}`);
+      expect((await executeSecurityAggregates(req, read)).bot_efficiency).toMatchObject(expected);
+      const chunked = await executeSecurityAggregatesChunked(req, async (onChunk) => {
+        await onChunk(budgetedRead(engine, humans));
+        await onChunk(budgetedRead(engine, bot));
+      });
+      expect(chunked.bot_efficiency).toMatchObject(expected);
     } finally {
       await engine.reset();
     }
@@ -983,6 +1009,35 @@ describe("security cloud-engine module (F20)", () => {
     } finally {
       await chunk1.reset();
       await chunk2.reset();
+    }
+  });
+
+  it("merges over 200k filtered cipher and IP pairs without clipping counts or shares", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      const { executeSecurityAggregatesChunked } = await import("./security");
+      const result = await executeSecurityAggregatesChunked(
+        { sections: ["tls_ciphers"], filters: { country: { mode: "include", values: ["US"] } } },
+        async (onChunk) => {
+          await onChunk(budgetedRead(engine, `
+            SELECT 'US' AS country, 'AES' AS tls_cipher, '192.0.2.1' AS ip,
+                   '10.' || (i // 65536) || '.' || (i // 256 % 256) || '.' || (i % 256) AS client_ip
+            FROM range(200001) t(i)
+            UNION ALL VALUES ('CA', 'ignored', '192.0.2.1', NULL), ('US', 'ECDHE', '192.0.2.2', '')
+          `));
+          await onChunk(budgetedRead(engine, `
+            SELECT 'US' AS country, 'ECDHE' AS tls_cipher, '192.0.2.2' AS ip FROM range(49999)
+          `));
+        },
+      );
+      expect(result.tls_ciphers).toEqual([
+        { cipher: "AES", request_count: 200001, ip_count: expect.any(Number), share_pct: 80 },
+        { cipher: "ECDHE", request_count: 50000, ip_count: 1, share_pct: 20 },
+      ]);
+      expect(result.tls_ciphers![0].ip_count).toBeGreaterThan(190_000);
+      expect(result.tls_ciphers![0].ip_count).toBeLessThan(210_000);
+    } finally {
+      await engine.reset();
     }
   });
 

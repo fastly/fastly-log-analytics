@@ -2245,7 +2245,7 @@ describe("adapter.ts domain route dispatching", () => {
             release: firstRelease,
             getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
             getCustomColumnTypes: () => new Map(),
-            executeSql: async () => {
+            forEachRow: async () => {
               fullPassExpired = true;
               throw new Error("Out of Memory Error: failed to allocate data of size 4.0 KiB (244.1 MiB/244.1 MiB used)");
             },
@@ -2256,7 +2256,7 @@ describe("adapter.ts domain route dispatching", () => {
           release: vi.fn(),
           getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
           getCustomColumnTypes: () => new Map(),
-          executeSql: async () => [],
+          forEachRow: async () => {},
         } as unknown as DuckDBReadContext;
       });
       try {

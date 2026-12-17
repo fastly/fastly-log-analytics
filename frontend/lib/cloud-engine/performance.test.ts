@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getDuckDBEngine } from "./dashboard/test-fixtures";
+import { budgetedRead, getDuckDBEngine } from "./dashboard/test-fixtures";
 import {
   buildPerfScatterSql,
   buildPerfTopAsnsSql,
@@ -500,6 +500,20 @@ describe("performance cloud-engine module (F19)", () => {
       expect(data.waterfall?.avg).toMatchObject({ edge_processing: 10, origin_wait: 10 });
     } finally {
       vi.restoreAllMocks();
+      await engine.reset();
+    }
+  });
+
+  it("ranks a URL that qualifies across chunks beyond 200k distinct URLs", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      const result = await executePerformanceAggregatesChunked({ sections: ["top_urls"] }, async visit => {
+        await visit(budgetedRead(engine, `SELECT '/' || i AS url, 100000 AS elapsed, 15169 AS asn FROM range(200001) t(i)`));
+        await visit(budgetedRead(engine, `SELECT '/200000' AS url, 40000 AS elapsed, 15169 AS asn FROM range(5)`));
+      });
+      expect(result.top_urls).toMatchObject([{ url: "/200000", requests: 6, avg: 50 }]);
+      expect(result.top_asns).toMatchObject([{ asn: 15169, requests: 200006 }]);
+    } finally {
       await engine.reset();
     }
   });

@@ -11,7 +11,7 @@ vi.mock("./active-log-fields", () => ({
   }),
 }));
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { fixtureSourceMarker, getDuckDBEngine, withFixtureCapture } from "./dashboard/test-fixtures";
+import { budgetedRead, fixtureSourceMarker, getDuckDBEngine, withFixtureCapture } from "./dashboard/test-fixtures";
 import {
   buildOriginIpHealthSql,
   buildOriginPathBreakdownSql,
@@ -44,6 +44,26 @@ describe("origin cloud-engine module (F18)", () => {
   const fields = ["cache", "ttfb", "ottfb", "ottlb", "url", "ost", "oip", "pop", "edge", "elapsed", "obytes"];
   beforeEach(() => {
     setOriginSqlExecutor(null);
+  });
+
+  it("keeps a slow URL that qualifies across chunks beyond 200k distinct URLs", async () => {
+    const engine = getDuckDBEngine();
+    const marker = fixtureSourceMarker(["url", "ottfb", "cache"]);
+    try {
+      const result = await queryOriginAggregatesChunked({
+        sections: ["slow_urls"], slow_urls_min_requests: 3,
+      }, async visit => {
+        await visit(budgetedRead(engine, `
+          SELECT '/' || i AS url, 32000 AS ottfb, 'MISS' AS cache, '${marker}' AS _fla_source_fields_v1
+          FROM range(200001) t(i)`));
+        await visit(budgetedRead(engine, `
+          SELECT '/200000' AS url, 32000 AS ottfb, 'MISS' AS cache, '${marker}' AS _fla_source_fields_v1
+          FROM range(2)`));
+      });
+      expect(result.slow_urls.rows).toEqual([{ url: "/200000", requests: 3, p50_ms: 32, p95_ms: 32, p99_ms: 32 }]);
+    } finally {
+      await engine.reset();
+    }
   });
 
   it("keeps aggregate latency but hides leg attribution across an edge capture gap", async () => {

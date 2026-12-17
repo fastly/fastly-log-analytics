@@ -100,6 +100,9 @@ describe("Cloud route column projections", () => {
       return result.toArray().map((row) => Object.fromEntries(Object.entries({ ...row })
         .map(([key, value]) => [key, typeof value === "bigint" ? Number(value) : value])));
     },
+    async forEachRow(sql: string, visit: (row: Record<string, unknown>) => void) {
+      for (const row of await read.executeSql(sql)) visit(row);
+    },
     getPresentColumns: async () => new Set(FIELDS),
     getCustomColumnTypes: () => new Map(),
   } as unknown as DuckDBReadContext;

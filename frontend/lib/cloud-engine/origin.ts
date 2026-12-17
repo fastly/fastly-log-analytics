@@ -1077,7 +1077,8 @@ export async function queryOriginAggregatesChunked(
   const obytesDigest = new TDigest();
 
   const tsMap = new Map<string, { ts: string; edge: boolean | null | undefined; missCount: number; digest: TDigest }>();
-  const urlMap = new Map<string, { requests: number; digest: TDigest }>();
+  // Keep one-off URLs as scalars until another chunk contributes a sample.
+  const urlMap = new Map<string, number | { requests: number; digest: TDigest }>();
   const statusMap = new Map<number, number>();
   const pathMap = new Map<string, { edge: boolean | null; requests: number; digest: TDigest }>();
   const popMap = new Map<string, { requests: number; digest: TDigest }>();
@@ -1183,7 +1184,7 @@ export async function queryOriginAggregatesChunked(
     }
 
     if (want("slow_urls") && actualCols.has("url")) {
-      const rows = await executor.query(`
+      await read.forEachRow(`
         SELECT "url", COUNT(*) AS n,
           MIN(${latVal}) / 1000.0 AS lat_min,
           QUANTILE_CONT((${latVal}) / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS lat_qs,
@@ -1191,17 +1192,22 @@ export async function queryOriginAggregatesChunked(
         FROM ${table}
         WHERE ${where} AND (${latVal} IS NOT NULL) AND "url" IS NOT NULL AND "url" != ''
         GROUP BY "url"
-      `, signal);
-      for (const r of rows) {
+      `, r => {
         const u = String(r.url ?? "");
-        let entry = urlMap.get(u);
-        if (!entry) {
-          entry = { requests: 0, digest: new TDigest() };
-          urlMap.set(u, entry);
+        const prev = urlMap.get(u);
+        if (prev === undefined && minUrlReqs > 1 && Number(r.n) === 1) {
+          urlMap.set(u, Number(r.lat_min));
+          return;
+        }
+        const entry = typeof prev === "object" ? prev : { requests: 0, digest: new TDigest() };
+        if (typeof prev === "number") {
+          entry.digest.add(prev);
+          entry.requests++;
         }
         entry.requests += intOrZero(r.n);
         addSummaryToDigest(entry.digest, r, "lat", "n");
-      }
+        urlMap.set(u, entry);
+      }, signal);
     }
 
     if (want("status_codes") && actualCols.has("ost")) {
@@ -1257,7 +1263,7 @@ export async function queryOriginAggregatesChunked(
     }
 
     if (want("ip_health") && actualCols.has("oip") && actualCols.has("ost")) {
-      const rows = await executor.query(`
+      await read.forEachRow(`
         SELECT "oip", COUNT(*) AS n,
           COUNT(*) FILTER (WHERE "ost" >= 500 AND "ost" < 600) AS ost_5xx,
           COUNT(${latVal}) AS lat_n,
@@ -1267,8 +1273,7 @@ export async function queryOriginAggregatesChunked(
         FROM ${table}
         WHERE ${where} AND "oip" IS NOT NULL AND "oip" != '' AND "oip" != '-' AND "ost" IS NOT NULL
         GROUP BY "oip"
-      `, signal);
-      for (const r of rows) {
+      `, r => {
         const ip = String(r.oip ?? "");
         let entry = ipMap.get(ip);
         if (!entry) {
@@ -1279,7 +1284,7 @@ export async function queryOriginAggregatesChunked(
         entry.ost5xx += intOrZero(r.ost_5xx);
         entry.ostTotal += intOrZero(r.n);
         addSummaryToDigest(entry.digest, r, "lat");
-      }
+      }, signal);
     }
   });
 
@@ -1316,17 +1321,20 @@ export async function queryOriginAggregatesChunked(
     out.timeseries = { has_data: series.length > 0, series };
   }
   if (want("slow_urls")) {
-    const rows = [...urlMap.entries()]
-      .filter(([, entry]) => entry.requests >= minUrlReqs)
-      .map(([url, entry]) => ({
+    const rows: OriginSlowUrlsSection["rows"] = [];
+    for (const [url, entry] of urlMap) {
+      if (typeof entry === "number" || entry.requests < minUrlReqs) continue;
+      const { requests, digest } = entry;
+      rows.push({
         url,
-        requests: entry.requests,
-        p50_ms: optFloat(entry.digest.quantile(0.5), 2),
-        p95_ms: optFloat(entry.digest.quantile(0.95), 2),
-        p99_ms: optFloat(entry.digest.quantile(0.99), 2),
-      }))
-      .sort((a, b) => (b.p50_ms ?? -Infinity) - (a.p50_ms ?? -Infinity) || b.requests - a.requests || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0))
-      .slice(0, slowUrlsLimit);
+        requests,
+        p50_ms: optFloat(digest.quantile(0.5), 2),
+        p95_ms: optFloat(digest.quantile(0.95), 2),
+        p99_ms: optFloat(digest.quantile(0.99), 2),
+      });
+    }
+    rows.sort((a, b) => (b.p50_ms ?? -Infinity) - (a.p50_ms ?? -Infinity) || b.requests - a.requests || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+    rows.splice(slowUrlsLimit);
     out.slow_urls = { has_data: rows.length > 0, rows };
   }
   if (want("status_codes") && statusMap.size > 0) {
