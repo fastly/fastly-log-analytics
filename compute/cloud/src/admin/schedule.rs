@@ -74,9 +74,15 @@ pub const INGEST_GRACE_S: u64 = 12;
 pub fn ingest_grace_s(_log_period_s: u64) -> u64 {
     INGEST_GRACE_S
 }
-/// While recent uploads arrived, re-poll at this interval for one log period so unsynchronized
-/// POP flushes are picked up promptly without polling during idle periods.
+/// While recent uploads arrived, re-poll at [`ingest_tail_poll_s`] for one log period so
+/// unsynchronized POP flushes are picked up promptly without polling during idle periods.
 pub const INGEST_TAIL_POLL_S: u64 = 5;
+/// Maximum active-tail polling interval for longer log periods (`period / 4`, capped at 15 s).
+pub const INGEST_TAIL_POLL_MAX_S: u64 = 15;
+
+pub fn ingest_tail_poll_s(log_period_s: u64) -> u64 {
+    (period_s(log_period_s) / 4).clamp(INGEST_TAIL_POLL_S, INGEST_TAIL_POLL_MAX_S)
+}
 /// One maintenance stage dispatch per this many seconds (the 120 s clock's old cadence) ...
 pub const MAINT_INTERVAL_S: u64 = 120;
 /// ... or this many while `summary_bundle` has work left, so closed hours get their bundles
@@ -91,7 +97,7 @@ pub fn maint_catching_up(previous: bool, bundle_pending: Option<bool>) -> bool {
 }
 /// Request and RUM compaction share one job, apart from the maintenance rotation. Only an
 /// actionable backlog gets `COMPACT_CATCHUP_S`; blocked runs without progress wait the interval.
-pub const COMPACT_INTERVAL_S: u64 = 30;
+pub const COMPACT_INTERVAL_S: u64 = 60;
 pub const COMPACT_CATCHUP_S: u64 = 2;
 /// How often an idle schedule re-reads KV, so config changes (log period, a new install) and
 /// writes made off the shield reach the mirror without a job running.
@@ -159,7 +165,7 @@ impl JobState {
     fn active_tail_next(&self, period: u64) -> Option<u64> {
         let (prod_at, last_run) = self.last_productive.zip(self.last_run)?;
         let tail_end = prod_at.saturating_add(period);
-        let tail_next = last_run.saturating_add(INGEST_TAIL_POLL_S);
+        let tail_next = last_run.saturating_add(ingest_tail_poll_s(period));
         (tail_next < tail_end).then_some(tail_next)
     }
 }

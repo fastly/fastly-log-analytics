@@ -21,7 +21,7 @@ export const CRON_EXPLANATIONS: Record<string, string> = {
   delete_history: 'Processes a manually queued operational-log history deletion on a maintenance turn.',
   storage_reconcile: 'Reconciles stored object metadata in bounded maintenance work.',
   summary_bundle: 'Bundles eligible request summaries on a maintenance turn.',
-  request_compact: 'Merges small request Parquet files into larger compacts on its own schedule: every 30 s once caught up, every 10 s while a backlog remains. Disabled when request compaction is off.',
+  request_compact: 'Merges small request Parquet files into larger compacts on its own schedule: every 60 s once caught up, every 2 s while a backlog remains. Disabled when request compaction is off.',
   delete_data: 'Resumes an explicitly queued manual data reset. This page never starts a reset.',
   log_discovery:
     'Lists recent raw/ minute prefixes in Fastly Object Storage to discover new files and registers them in the ingest ledger so stateless workers download, archive to Parquet, and publish batches into ClickHouse.',

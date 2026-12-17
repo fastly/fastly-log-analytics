@@ -481,14 +481,14 @@ describe("compaction", () => {
     expect(at90.extraStoredGb).toBeCloseTo(c.extraStoredGb);
   });
 
-  it("charges the compaction job's own 30 s dispatch cadence when enabled", () => {
+  it("charges the compaction job's own 60 s dispatch cadence when enabled", () => {
     const estimate = estimateMonthly(inputs, units, LIST_PRICE_RATES, on);
     const c = estimate.compaction!;
-    expect(COMPACT_JOB_INTERVAL_S).toBe(30);
-    expect(c.dispatchesPerDay).toBe(86_400 / 30);
-    expect(c.kvClassBPerDay).toBe(3 * 24 + 2 * (86_400 / 30));
+    expect(COMPACT_JOB_INTERVAL_S).toBe(60);
+    expect(c.dispatchesPerDay).toBe(86_400 / 60);
+    expect(c.kvClassBPerDay).toBe(3 * 24 + 2 * (86_400 / 60));
     expect(c.vcpuMsPerDay).toBeCloseTo(
-      48 * 20 * 24 + (86_400 / 30) * COMPACT_DISPATCH_VCPU_MS,
+      48 * 20 * 24 + (86_400 / 60) * COMPACT_DISPATCH_VCPU_MS,
     );
     const idleUnits = { ...units, appRequestsPerDay: 400_000, kvClassBPerDay: 50_000 };
     const idle = estimateMonthly(
@@ -498,7 +498,7 @@ describe("compaction", () => {
       on,
     );
     expect(idle.compaction!.executionsPerDay).toBe(0);
-    expect(idle.compaction!.dispatchesPerDay).toBe(86_400 / 30);
+    expect(idle.compaction!.dispatchesPerDay).toBe(86_400 / 60);
     const idleOff = estimateMonthly(
       { ...inputs, edgeRequestsPerDay: 0 },
       idleUnits,
@@ -506,8 +506,8 @@ describe("compaction", () => {
       { ...on, enabled: false },
     );
     expect(idle.total - idleOff.total).toBeCloseTo(
-      ((86_400 / 30) * 30 * LIST_PRICE_RATES.compute_request_rate_per_million) / 1e6 +
-        ((86_400 / 30) * 30 * 2 * LIST_PRICE_RATES.kv_class_b_rate_per_million) / 1e6,
+      ((86_400 / 60) * 30 * LIST_PRICE_RATES.compute_request_rate_per_million) / 1e6 +
+        ((86_400 / 60) * 30 * 2 * LIST_PRICE_RATES.kv_class_b_rate_per_million) / 1e6,
       6,
     );
   });

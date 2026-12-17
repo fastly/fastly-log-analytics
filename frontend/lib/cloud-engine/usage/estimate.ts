@@ -132,7 +132,7 @@ export const COMPACT_SOURCES_PER_EXECUTION = 13;
  * Each run is a compact-only stage execution on the worker service that reads the installed
  * service and the catalog head, and returns without a merge when nothing is due.
  */
-export const COMPACT_JOB_INTERVAL_S = 30;
+export const COMPACT_JOB_INTERVAL_S = 60;
 /** vCPU of one compaction job run that finds nothing to merge (assumed). */
 export const COMPACT_DISPATCH_VCPU_MS = 8;
 /** Output one execution can stream within its heap and 60 s. */

@@ -241,7 +241,7 @@ export function CloudHowItWorks() {
             </dt>
             <dd className="mt-1 leading-relaxed text-muted-foreground">
               When request-log compaction is on, small window files are merged
-              toward a target size, every 30 seconds once ingestion has caught
+              toward a target size, every 60 seconds once ingestion has caught
               up. Column chunks are copied without decoding, and the sources are
               deleted only after a grace period for readers.
             </dd>

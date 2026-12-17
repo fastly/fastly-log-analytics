@@ -2304,11 +2304,17 @@ fn ingest_is_scheduled_by_the_clamped_log_period_after_its_grace() {
 }
 
 #[test]
-fn active_tail_polls_every_five_seconds_for_one_period_after_productive_run_then_resumes_cadence() {
+fn active_tail_scales_poll_interval_with_log_period_then_resumes_cadence() {
     use fastly_log_analytics::admin::schedule::{
-        due, next_ingest_at, ready_period, Mirror, INGEST_GRACE_S, INGEST_TAIL_POLL_S,
+        due, ingest_tail_poll_s, next_ingest_at, ready_period, Mirror, INGEST_GRACE_S,
+        INGEST_TAIL_POLL_MAX_S, INGEST_TAIL_POLL_S,
     };
     assert_eq!(INGEST_TAIL_POLL_S, 5);
+    assert_eq!(INGEST_TAIL_POLL_MAX_S, 15);
+    assert_eq!(ingest_tail_poll_s(5), 5);
+    assert_eq!(ingest_tail_poll_s(20), 5);
+    assert_eq!(ingest_tail_poll_s(60), 15);
+    assert_eq!(ingest_tail_poll_s(300), 15);
     let base = 1_000_000 * 60;
     let now = base + INGEST_GRACE_S;
     let mut mirror = Mirror {
@@ -2321,11 +2327,11 @@ fn active_tail_polls_every_five_seconds_for_one_period_after_productive_run_then
     mirror.jobs.ingest.last_productive = Some(now);
     mirror.jobs.maint.last_run = Some(now);
 
-    assert_eq!(next_ingest_at(&mirror), now + 5);
-    assert!(due(&mirror, now + 4).ingest.is_none());
-    assert_eq!(due(&mirror, now + 5).ingest, Some(1_000_000));
+    assert_eq!(next_ingest_at(&mirror), now + 15);
+    assert!(due(&mirror, now + 14).ingest.is_none());
+    assert_eq!(due(&mirror, now + 15).ingest, Some(1_000_000));
 
-    mirror.jobs.ingest.last_run = Some(now + 56);
+    mirror.jobs.ingest.last_run = Some(now + 46);
     assert_eq!(next_ingest_at(&mirror), base + 60 + INGEST_GRACE_S);
     assert!(due(&mirror, now + 59).ingest.is_none());
     assert_eq!(due(&mirror, now + 60).ingest, Some(1_000_001));

@@ -963,7 +963,7 @@ mod simulation {
                 "ingest latency on day {n}: {} s",
                 day.max_latency_s
             );
-            // Ingest each period, request compaction every 30 s, maintenance every 120 s (plus 2 s catch-up); >85% of ticks stay idle.
+            // Ingest each period, request compaction every 60 s, maintenance every 120 s (plus 2 s catch-up); >85% of ticks stay idle.
             assert!(
                 day.tick_runs
                     <= (DAY / PERIOD_S
