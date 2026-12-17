@@ -3455,3 +3455,141 @@ def test_feature_state_custom_fields_null_desc_and_type_confusion():
                 "fos.example.com",
                 log_fields=LogFieldsConfig(custom_fields=bad_cfs),
             )
+
+
+class TestWave4DeclarativeOptimizations:
+    def test_write_only_dictionary_diff_skips_update_when_live_items_unreadable(self):
+        cur = [ServiceDictionary(name="fos_credentials", write_only=True, items={}, dictionary_id="dict1")]
+        des = [ServiceDictionary(name="fos_credentials", write_only=True, items={"access_key": "k", "secret_key": "s"})]
+        diff = compute_diff([], [], [], [], [], [], cur, des)
+        assert diff.is_empty()
+
+        # Missing or removed write_only dicts still trigger add/remove.
+        assert [d.name for d in compute_diff([], [], [], [], [], [], [], des).dictionaries_to_add] == [
+            "fos_credentials"
+        ]
+        assert compute_diff([], [], [], [], [], [], cur, []).dictionaries_to_remove == ["fos_credentials"]
+
+        # Readable dicts still compare items normally.
+        cur_rw = [ServiceDictionary(name="readable_dict", write_only=False, items={"a": "1"})]
+        des_rw = [ServiceDictionary(name="readable_dict", write_only=False, items={"a": "2"})]
+        assert [d.name for d in compute_diff([], [], [], [], [], [], cur_rw, des_rw).dictionaries_to_update] == [
+            "readable_dict"
+        ]
+
+    @pytest.mark.no_postgres
+    def test_fetch_dictionaries_skips_items_get_for_write_only_dictionaries(self):
+        calls: list[tuple[str, str]] = []
+
+        def fake_fastly(method: str, path: str, body: Any = None, **_kw: Any) -> Any:
+            calls.append((method, path))
+            if path == "/service/svc1/version/3/dictionary":
+                return [
+                    {"name": "fos_credentials", "id": "did_wo", "write_only": True},
+                    {"name": "readable", "id": "did_rw", "write_only": False},
+                ]
+            if path == "/service/svc1/dictionary/did_rw/items":
+                return [{"item_key": "k", "item_value": "v"}]
+            raise AssertionError(f"Unexpected call {method} {path}")
+
+        with patch.object(fi, "fastly", fake_fastly):
+            dicts = fi.fetch_dictionaries("svc1", 3, "tok")
+        assert [c[1] for c in calls] == [
+            "/service/svc1/version/3/dictionary",
+            "/service/svc1/dictionary/did_rw/items",
+        ]
+        assert dicts == [
+            ServiceDictionary(name="fos_credentials", write_only=True, items={}),
+            ServiceDictionary(name="readable", write_only=False, items={"k": "v"}),
+        ]
+        assert dicts[0].dictionary_id == "did_wo"
+
+    @pytest.mark.no_postgres
+    def test_sync_write_only_dictionary_items_upserts_only_on_digest_change(self, tmp_path, monkeypatch):
+        from backend.provision.declarative import fastly_ops as ops
+
+        monkeypatch.setattr("backend.config.CONFIGS_DIR", tmp_path)
+        svcconfig.save_config("srv_wo", {"service_id": "srv_wo", "log_period": 60})
+        cur = [ServiceDictionary(name="fos_credentials", write_only=True, items={}, dictionary_id="dict_wo")]
+        des = [ServiceDictionary(name="fos_credentials", write_only=True, items={"access_key": "ak1"})]
+
+        upserts: list[tuple[str, str, dict[str, str]]] = []
+        monkeypatch.setattr(
+            ops,
+            "_upsert_dictionary_items",
+            lambda sid, did, items, tok: upserts.append((sid, did, dict(items))),
+        )
+        assert ops._sync_write_only_dictionary_items("srv_wo", cur, des, "tok") is True
+        assert upserts == [("srv_wo", "dict_wo", {"access_key": "ak1"})]
+
+        # Repeat with same items -> skipped (no Fastly API PUTs).
+        upserts.clear()
+        assert ops._sync_write_only_dictionary_items("srv_wo", cur, des, "tok") is False
+        assert upserts == []
+
+        # Changed item value -> versionlessly pushed.
+        des_rotated = [ServiceDictionary(name="fos_credentials", write_only=True, items={"access_key": "ak2"})]
+        assert ops._sync_write_only_dictionary_items("srv_wo", cur, des_rotated, "tok") is True
+        assert upserts == [("srv_wo", "dict_wo", {"access_key": "ak2"})]
+
+    def test_reconcile_vcl_state_deduplicates_fetch_active_version_calls(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("backend.config.CONFIGS_DIR", tmp_path)
+        state = _state(rum_enabled=False, fos_prefix="raw")
+        svcconfig.save_config("srv_cache", {"service_id": "srv_cache", "log_period": 60, "sample_rate": 100})
+        snippets = desired_snippets(state)
+        endpoints = desired_logging_endpoints(state)
+        backends = desired_backends(state)
+        dicts = [ServiceDictionary(name="fos_credentials", write_only=True, items={})]
+
+        with (
+            patch(f"{MOD}.fastly_integration.fetch_active_version", return_value=7) as m_active,
+            patch(f"{MOD}.fastly_integration.fetch_snippets", return_value=snippets),
+            patch(f"{MOD}.fastly_integration.fetch_logging_endpoints", return_value=endpoints),
+            patch(f"{MOD}.fastly_integration.fetch_backends", return_value=backends),
+            patch(f"{MOD}.fastly_integration.fetch_dictionaries", return_value=dicts),
+            patch(f"{MOD}._load_or_bootstrap_feature_state", return_value=state),
+        ):
+            res = reconcile_vcl_state("srv_cache", "tok", dry_run=True)
+        assert res.activated_version == 7
+        assert m_active.call_count == 1
+
+    def test_reconcile_infrastructure_passes_prior_package_sha_and_skips_discover_when_scoring_enabled(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("backend.config.CONFIGS_DIR", tmp_path)
+        svcconfig.save_config(
+            "srv_inf",
+            {
+                "service_id": "srv_inf",
+                "log_period": 60,
+                "sample_rate": 100,
+                "scoring": {
+                    "enabled": True,
+                    "scoring_domain": "fos-srvinf-session-scorer.edgecompute.app",
+                    "deployed_package_sha": "prev_sha_123",
+                    "deployed_package_files_hash": "prev_fh_456",
+                },
+            },
+        )
+        with (
+            patch(f"{MOD}.discover_current_state") as m_discover,
+            patch(
+                f"{MOD}.ensure_scoring_service",
+                return_value={
+                    "scoring_service_id": "compute_id",
+                    "scoring_matrix_store_id": "matrix_id",
+                    "scoring_domain": "fos-srvinf-session-scorer.edgecompute.app",
+                },
+            ),
+            patch(f"{MOD}._write_matrix_to_kv"),
+            patch(
+                f"{MOD}._deploy_wasm_package", return_value={"sha": "prev_sha_123", "files_hash": "prev_fh_456"}
+            ) as m_deploy,
+            patch(f"{MOD}.verify_compute_scorer_readiness"),
+            patch(f"{MOD}.reconcile_vcl_state", return_value=MagicMock(activated_version=2, error=None)),
+            patch(f"{MOD}.fastly_integration.fetch_active_version", return_value=2),
+        ):
+            reconcile_infrastructure("srv_inf", "tok", dry_run=False)
+        m_discover.assert_not_called()
+        assert m_deploy.call_args.kwargs["prior_package_sha"] == "prev_sha_123"
+        assert m_deploy.call_args.kwargs["prior_files_hash"] == "prev_fh_456"

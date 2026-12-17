@@ -148,6 +148,37 @@ def save_web_out(web: Path, cache_dir: Path, web_tree_sha: str, web_out_ready: b
         (cache_dir / "web-out.sha256").write_text(web_tree_sha + "\n")
 
 
+_SCORER_PKG_REL = "compute/scorer/pkg/session-scorer.tar.gz"
+
+
+def scorer_pkg_cache_key(scorer_tree_sha: str, recipe: bytes) -> str:
+    """Key cached scorer package by compute/scorer + common workspace tree and this build recipe."""
+    return hashlib.sha256(b"scorer\0" + scorer_tree_sha.encode() + b"\0" + recipe).hexdigest()
+
+
+def restore_scorer_pkg(snapshot: Path, cache_dir: Path, cache_key: str) -> bool:
+    cached_pkg = cache_dir / "scorer-pkg/session-scorer.tar.gz"
+    cached_sha = cache_dir / "scorer-pkg.sha256"
+    if cached_pkg.is_file() and cached_sha.is_file() and cached_sha.read_text().strip() == cache_key:
+        dst = snapshot / _SCORER_PKG_REL
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cached_pkg, dst)
+        return True
+    if (cache_dir / "scorer-pkg").is_dir():
+        shutil.rmtree(cache_dir / "scorer-pkg")
+    cached_sha.unlink(missing_ok=True)
+    return False
+
+
+def save_scorer_pkg(snapshot: Path, cache_dir: Path, cache_key: str, ready: bool) -> None:
+    built_pkg = snapshot / _SCORER_PKG_REL
+    if ready and built_pkg.is_file():
+        dst = cache_dir / "scorer-pkg/session-scorer.tar.gz"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(built_pkg, dst)
+        (cache_dir / "scorer-pkg.sha256").write_text(cache_key + "\n")
+
+
 REQUIRED_STATIC_ASSETS = ("maplibre-gl-worker.mjs", "maplibre-gl-shared.mjs")
 
 
@@ -389,13 +420,21 @@ def build(root: Path, crate: str = "cloud") -> str:
     web_tree_parts = [git(root, "rev-parse", f"{sha}:{web_rel}")]
     if (root / "catalog_data").is_dir():
         web_tree_parts.append(git(root, "rev-parse", f"{sha}:catalog_data"))
-    web_out_key = web_out_cache_key(":".join(web_tree_parts), Path(__file__).read_bytes())
+    recipe_bytes = Path(__file__).read_bytes()
+    web_out_key = web_out_cache_key(":".join(web_tree_parts), recipe_bytes)
+    scorer_tree_parts = []
+    for input_path in ("compute/scorer", "compute/common", "compute/Cargo.toml", "compute/Cargo.lock"):
+        if (root / input_path).exists():
+            scorer_tree_parts.append(f"{input_path}={git(root, 'rev-parse', f'{sha}:{input_path}')}")
+    scorer_pkg_key = scorer_pkg_cache_key(":".join(scorer_tree_parts), recipe_bytes) if scorer_tree_parts else ""
     npm_ready = False
     web_out_ready = False
+    scorer_pkg_ready = False
     early_hints: bytes | None = None
     try:
         snapshot_sources(root, sha, snapshot)
-        stabilize_mtimes(snapshot / crate_rel, cache_dir / "source-mtimes.json")
+        mtime_root = snapshot / "compute" if (snapshot / "compute").is_dir() else snapshot / crate_rel
+        stabilize_mtimes(mtime_root, cache_dir / "source-mtimes.json")
         if crate != "scorer":
             if restore_web_out(web, cache_dir, web_out_key):
                 web_out_ready = True
@@ -428,12 +467,18 @@ def build(root: Path, crate: str = "cloud") -> str:
                 check=True,
             )
         if crate != "scorer" and (snapshot / "compute/scorer/fastly.toml").is_file():
-            subprocess.run(
-                ["fastly", "compute", "build", "--metadata-disable", "--non-interactive"],
-                cwd=snapshot / "compute/scorer",
-                env=environment,
-                check=True,
-            )
+            if scorer_pkg_key and restore_scorer_pkg(snapshot, cache_dir, scorer_pkg_key):
+                scorer_pkg_ready = True
+            else:
+                subprocess.run(
+                    ["fastly", "compute", "build", "--metadata-disable", "--non-interactive"],
+                    cwd=snapshot / "compute/scorer",
+                    env=environment,
+                    check=True,
+                )
+                scorer_pkg_ready = (snapshot / _SCORER_PKG_REL).is_file()
+            if (snapshot / "compute/scorer/pkg").is_dir():
+                stabilize_mtimes(snapshot / "compute/scorer/pkg", cache_dir / "scorer-pkg-mtimes.json")
         subprocess.run(
             ["fastly", "compute", "build", "--metadata-disable", "--non-interactive"],
             cwd=snapshot / crate_rel,
@@ -450,6 +495,8 @@ def build(root: Path, crate: str = "cloud") -> str:
         if crate != "scorer":
             save_web_caches(web, cache_dir, npm_ready)
             save_web_out(web, cache_dir, web_out_key, web_out_ready)
+            if scorer_pkg_key:
+                save_scorer_pkg(snapshot, cache_dir, scorer_pkg_key, scorer_pkg_ready)
         shutil.rmtree(snapshot, ignore_errors=True)
 
     provenance = {

@@ -17,6 +17,7 @@ from backend.core.fastly.client import find_service_by_name as _orig_find_servic
 from backend.core.service_defaults import DEFAULT_LOG_PERIOD_SECONDS
 from backend.provision.declarative.fastly_ops import (
     _activate_draft,
+    _active_version_cache,
     _apply_diff,
     _clone_active_version,
     _ensure_cdn_domain,
@@ -27,7 +28,10 @@ from backend.provision.declarative.fastly_ops import (
     _fetch_highest_version,
     _fetch_logging_endpoints,
     _fetch_snippets,
+    _get_cached_active_version,
+    _invalidate_active_version_cache,
     _purge_rum_surrogate_key,
+    _sync_write_only_dictionary_items,
     _update_local_config,
     _upload_rum_tracker_best_effort,
     _validate_draft,
@@ -147,7 +151,7 @@ def reconcile_vcl_state(
     result = ReconciliationResult(service_id=service_id)
     start_time = time.time()
     try:
-        with acquire_vcl_lock(service_id):
+        with acquire_vcl_lock(service_id), _active_version_cache():
             desired_state = _load_or_bootstrap_feature_state(service_id)
             if status_cb:
                 status_cb("⏳ Fetching active configuration from Fastly...")
@@ -205,6 +209,10 @@ def reconcile_vcl_state(
             )
             diff.snippets_to_remove = [n for n in diff.snippets_to_remove if _is_managed_snippet(n)]
             if diff.is_empty():
+                if not dry_run:
+                    _sync_write_only_dictionary_items(
+                        service_id, current_dictionaries, desired_dictionaries_list, token
+                    )
                 if desired_state.rum_enabled and not dry_run:
                     _upload_rum_tracker_best_effort(service_id, token, status_cb)
                 return _finalize_reconcile_early_exit(result, service_id, token, start_time)
@@ -234,6 +242,7 @@ def reconcile_vcl_state(
                 if validation_errors := _validate_draft(service_id, token, draft_version):
                     raise VclValidationError(service_id, draft_version, validation_errors)
                 result.draft_version = draft_version
+                _sync_write_only_dictionary_items(service_id, current_dictionaries, desired_dictionaries_list, token)
                 if activate:
                     if status_cb:
                         status_cb("⏳ Activating draft version...")
@@ -277,6 +286,7 @@ def _reactivate_previous_version(service_id: str, token: str, prev_ver: int | No
     if new_ver is not None and prev_ver is not None and new_ver != prev_ver:
         try:
             fastly("PUT", f"/service/{service_id}/version/{prev_ver}/activate", token=token)
+            _invalidate_active_version_cache(service_id)
         except Exception:
             logger.warning(message, prev_ver, service_id, exc_info=True)
 
@@ -294,12 +304,12 @@ def transactional_vcl_reconcile(
     """Snapshot config -> mutate -> reconcile VCL -> record deployed or roll back Fastly + config."""
     from backend import config as svcconfig
 
-    with acquire_vcl_lock(service_id):
+    with acquire_vcl_lock(service_id), _active_version_cache():
         baseline_raw = svcconfig.snapshot_config(service_id, prefer_deployed=prefer_deployed_snapshot)
         if baseline_raw is None:
             raise RuntimeError(f"No service config found for {service_id}")
         try:
-            prev_ver = fastly_integration.fetch_active_version(service_id, token)
+            prev_ver = _get_cached_active_version(service_id, token)
         except Exception:
             prev_ver = None
 
@@ -338,7 +348,7 @@ def transactional_vcl_reconcile(
         activated_ver = result.activated_version
         if activated_ver is None:
             try:
-                activated_ver = fastly_integration.fetch_active_version(service_id, token)
+                activated_ver = _get_cached_active_version(service_id, token)
             except Exception:
                 activated_ver = prev_ver
         svcconfig.record_deployed_config(service_id, activated_ver, previous_version=prev_ver)
@@ -505,7 +515,7 @@ def reconcile_cdn_service_state(
         _update_local_config(logging_service_id, _persist_cdn)
     result = ReconciliationResult(service_id=cdn_service_id, created=created_cdn_service)
     try:
-        with acquire_vcl_lock(cdn_service_id):
+        with acquire_vcl_lock(cdn_service_id), _active_version_cache():
             if status_cb:
                 status_cb("⏳ Fetching active CDN configuration from Fastly...")
             current_snippets = _fetch_snippets(cdn_service_id, token)
@@ -515,7 +525,7 @@ def reconcile_cdn_service_state(
             current_dictionaries = [
                 d for d in _fetch_dictionaries(cdn_service_id, token) if d.name in cdn_managed_dictionary_names
             ]
-            active_ver = fastly_integration.fetch_active_version(cdn_service_id, token)
+            active_ver = _get_cached_active_version(cdn_service_id, token)
             current_vcl_content = ""
             if active_ver is not None:
                 try:
@@ -574,6 +584,14 @@ def reconcile_cdn_service_state(
             )
             vcl_needs_update = current_vcl_content != desired_vcl_content
             if diff.is_empty() and not vcl_needs_update:
+                if not dry_run:
+                    _sync_write_only_dictionary_items(
+                        cdn_service_id,
+                        current_dictionaries,
+                        desired_dictionaries_list,
+                        token,
+                        config_service_id=logging_service_id,
+                    )
                 if status_cb:
                     status_cb("✓ CDN service configuration is up-to-date and matches desired state. No changes needed.")
                 return _finalize_reconcile_early_exit(
@@ -623,6 +641,13 @@ def reconcile_cdn_service_state(
                 if validation_errors := _validate_draft(cdn_service_id, token, draft_version):
                     raise VclValidationError(cdn_service_id, draft_version, validation_errors)
                 result.draft_version = draft_version
+                _sync_write_only_dictionary_items(
+                    cdn_service_id,
+                    current_dictionaries,
+                    desired_dictionaries_list,
+                    token,
+                    config_service_id=logging_service_id,
+                )
                 if activate:
                     if status_cb:
                         status_cb("⏳ Activating draft version...")
@@ -830,18 +855,19 @@ def reconcile_infrastructure(
     """The central unified IaC control loop managing all multi-service resource operations."""
     from backend.config import mutate_config, record_deployed_config, restore_config_snapshot, snapshot_config
 
-    with acquire_vcl_lock(logging_service_id):
+    with acquire_vcl_lock(logging_service_id), _active_version_cache():
         if (orig_config_content := snapshot_config(logging_service_id)) is None:
             raise RuntimeError(f"Service configuration for {logging_service_id} is required for live deployment.")
         if dry_run:
-            build_desired_state(logging_service_id, token)
-            if status_cb:
-                status_cb("⏳ Discovering active edge resources on Fastly account...")
-            discover_current_state(logging_service_id, token)
+            dry_desired = build_desired_state(logging_service_id, token)
+            if not dry_desired.compute_scorer:
+                if status_cb:
+                    status_cb("⏳ Discovering active edge resources on Fastly account...")
+                discover_current_state(logging_service_id, token)
             return
 
         try:
-            prev_ver = fastly_integration.fetch_active_version(logging_service_id, token)
+            prev_ver = _get_cached_active_version(logging_service_id, token)
         except Exception:
             prev_ver = None
 
@@ -857,9 +883,12 @@ def reconcile_infrastructure(
             _persist(pre_mutate)
 
         desired = build_desired_state(logging_service_id, token)
-        if status_cb:
-            status_cb("⏳ Discovering active edge resources on Fastly account...")
-        current = discover_current_state(logging_service_id, token)
+        if desired.compute_scorer:
+            current: dict[str, Any] = {"kv_stores": {}, "compute_scorer": None}
+        else:
+            if status_cb:
+                status_cb("⏳ Discovering active edge resources on Fastly account...")
+            current = discover_current_state(logging_service_id, token)
 
         cfg = json.loads(snapshot_config(logging_service_id) or orig_config_content)
         created_scoring_resources: dict[str, str] = {}
@@ -908,7 +937,14 @@ def reconcile_infrastructure(
                     scoring_meta.get("scoring_matrix_store_id", ""),
                 )
                 _write_matrix_to_kv(matrix_store_id, logging_service_id, token, status_cb=status_cb)
-                package_meta = _deploy_wasm_package(scoring_service_id, matrix_store_id, token, status_cb=status_cb)
+                package_meta = _deploy_wasm_package(
+                    scoring_service_id,
+                    matrix_store_id,
+                    token,
+                    status_cb=status_cb,
+                    prior_package_sha=cfg_scoring.get("deployed_package_sha", ""),
+                    prior_files_hash=cfg_scoring.get("deployed_package_files_hash", ""),
+                )
                 resolved_domain = scoring_meta.get("scoring_domain") or (
                     desired.compute_scorer.domains[0] if desired.compute_scorer.domains else ""
                 )
@@ -987,7 +1023,7 @@ def reconcile_infrastructure(
             activated_ver = getattr(vcl_result, "activated_version", None)
             if activated_ver is None:
                 try:
-                    activated_ver = fastly_integration.fetch_active_version(logging_service_id, token)
+                    activated_ver = _get_cached_active_version(logging_service_id, token)
                 except Exception:
                     activated_ver = prev_ver
             record_deployed_config(logging_service_id, activated_ver, previous_version=prev_ver)

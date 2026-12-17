@@ -2676,3 +2676,35 @@ def test_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
     assert inv["services"]["compute"]["domain"] == "team-a.edgecompute.app"
     assert inv["services"]["worker"]["domain"] == "team-a-worker.edgecompute.app"
     assert inv["services"]["front"]["domain"] == "team-a.global.ssl.fastly.net"
+
+
+def test_fastly_api_reuses_persistent_http_client_and_respects_transport_swap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t1 = httpx.MockTransport(lambda req: httpx.Response(200, json={"call": req.url.path}))
+    t2 = httpx.MockTransport(lambda req: httpx.Response(200, json={"swapped": req.url.path}))
+    created_clients: list[httpx.Client] = []
+    orig_client_factory = provision._http_client
+
+    def spy_client(*, timeout: float, transport: httpx.BaseTransport | None = None) -> httpx.Client:
+        c = orig_client_factory(timeout=timeout, transport=transport)
+        created_clients.append(c)
+        return c
+
+    monkeypatch.setattr(provision, "_http_client", spy_client)
+    monkeypatch.setattr(provision, "HTTP_TRANSPORT", t1)
+
+    with provision.FastlyAPI("tok-1") as api:
+        assert api.request("GET", "/service") == {"call": "/service"}
+        assert api.request("GET", "/service/s1") == {"call": "/service/s1"}
+        assert len(created_clients) == 1
+        assert not created_clients[0].is_closed
+
+        # Swapping module-level HTTP_TRANSPORT recycles the client cleanly.
+        monkeypatch.setattr(provision, "HTTP_TRANSPORT", t2)
+        assert api.request("GET", "/service/s2") == {"swapped": "/service/s2"}
+        assert len(created_clients) == 2
+        assert created_clients[0].is_closed
+        assert not created_clients[1].is_closed
+
+    assert created_clients[1].is_closed

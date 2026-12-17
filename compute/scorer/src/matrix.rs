@@ -10,9 +10,12 @@
 //! over ~8 K routes) but the JSON is ~1.85 MB, slow to fetch AND slow to parse
 //! into nested `HashMap`s on a COLD Wasm instance — and Fastly Compute is
 //! instance-per-request, so *every* L2 request is cold. FSM1 is ~5.6× smaller
-//! and decodes in one pass into flat arrays (no per-entry allocation); lookups
-//! are binary searches. Only the fields the scorer reads (version, vocab_size,
-//! counts, row_totals) are encoded — `categories`/`anchors` are dropped.
+//! and loads in one zero-allocation pass directly over the fetched byte buffer
+//! (retaining only header offsets instead of allocating CSR vectors); route
+//! resolution uses binary search in-place on `str_blob` and transition/row
+//! lookups scan only the target row's uvarints. Only the fields the scorer
+//! reads (version, vocab_size, counts, row_totals) are encoded —
+//! `categories`/`anchors` are dropped.
 //!
 //! Why KV (not `include_bytes!`): the matrix is per-tenant; KV lets the backend
 //! push a retrained matrix via the Fastly API with no Rust/Fastly toolchain.
@@ -48,25 +51,43 @@ const MATRIX_CACHE_PREFIX: &str = "fla:scorer:matrix:v1";
 #[cfg(target_arch = "wasm32")]
 const MATRIX_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Decoded transition matrix. Backed by flat arrays (no `HashMap`): a route's
-/// id is its index in the sorted string table, so `prev`/`current` resolve via
-/// binary search and counts via a CSR row lookup. Built once per KV fetch.
+/// Zero-allocation transition matrix view backed directly by the fetched FSM1
+/// byte buffer. A route's id is its index in the sorted string table (`route_id`
+/// binary-searches `str_blob` in-place), while `row_total` and
+/// `transition_count` stream-scan only the target route's uvarints.
 #[derive(Default)]
 pub struct TransitionMatrix {
-    version: String,
+    buf: Vec<u8>,
     vocab_size: u32,
-    /// `n_routes + 1` cumulative byte offsets into `str_blob` (route id = index).
-    str_off: Vec<u32>,
-    /// Concatenated UTF-8 route paths, sorted ascending by raw bytes.
-    str_blob: Vec<u8>,
-    /// Per route id: total outgoing transition count (0 if route is curr-only).
-    row_total: Vec<u64>,
-    /// `n_routes + 1` cumulative pair indices (CSR row pointers).
-    row_off: Vec<u32>,
-    /// Destination route ids, ascending within each row.
-    col_ids: Vec<u32>,
-    /// Transition counts, parallel to `col_ids`.
-    counts: Vec<u64>,
+    n_routes: usize,
+    ver_start: usize,
+    ver_end: usize,
+    str_off_start: usize,
+    str_blob_start: usize,
+    row_total_start: usize,
+    row_off_start: usize,
+    pairs_start: usize,
+    total_pairs: usize,
+    #[cfg(test)]
+    row_total_overrides: std::collections::BTreeMap<u32, u64>,
+}
+
+fn skip_uvarints(buf: &[u8], pos: &mut usize, count: usize) -> Option<()> {
+    for _ in 0..count {
+        let mut terminated = false;
+        for _ in 0..10 {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            if b & 0x80 == 0 {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return None;
+        }
+    }
+    Some(())
 }
 
 impl TransitionMatrix {
@@ -75,24 +96,33 @@ impl TransitionMatrix {
     }
 
     pub fn version(&self) -> &str {
-        &self.version
+        self.buf
+            .get(self.ver_start..self.ver_end)
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or("")
     }
 
     fn num_routes(&self) -> usize {
-        self.str_off.len().saturating_sub(1)
+        self.n_routes
     }
 
     /// True when the matrix has any transition rows (mirrors the old
     /// `!row_totals.is_empty()` gate that drives L2's fail-closed behaviour).
     pub fn has_rows(&self) -> bool {
-        !self.col_ids.is_empty()
+        self.total_pairs > 0
+    }
+
+    fn str_off_at(&self, idx: usize) -> usize {
+        // Safe: from_fsm1_bytes validates str_off bounds and monotonicity.
+        let at = self.str_off_start + idx * 4;
+        let b = &self.buf[at..at + 4];
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
     }
 
     fn route_bytes(&self, id: usize) -> &[u8] {
-        // Safe: parse_fsm1 validates str_off is monotonic and bounded by str_blob.
-        let a = self.str_off[id] as usize;
-        let b = self.str_off[id + 1] as usize;
-        &self.str_blob[a..b]
+        let a = self.str_blob_start + self.str_off_at(id);
+        let b = self.str_blob_start + self.str_off_at(id + 1);
+        &self.buf[a..b]
     }
 
     /// Resolve a route path to its id via binary search over the sorted string
@@ -112,23 +142,72 @@ impl TransitionMatrix {
     }
 
     pub fn row_total(&self, route_id: u32) -> u64 {
-        self.row_total.get(route_id as usize).copied().unwrap_or(0)
+        #[cfg(test)]
+        if let Some(&v) = self.row_total_overrides.get(&route_id) {
+            return v;
+        }
+        let idx = route_id as usize;
+        if idx >= self.n_routes {
+            return 0;
+        }
+        let mut pos = self.row_total_start;
+        if skip_uvarints(&self.buf, &mut pos, idx).is_none() {
+            return 0;
+        }
+        Reader {
+            buf: &self.buf,
+            pos,
+        }
+        .uvarint()
+        .unwrap_or(0)
     }
 
     /// Transition count for `prev_id → cur_id` (0 if the pair was never seen).
     pub fn transition_count(&self, prev_id: u32, cur_id: u32) -> u64 {
         let p = prev_id as usize;
-        // row_off has n_routes+1 entries; prev_id < n_routes guaranteed by caller
-        // (it came from route_id), but guard anyway to stay panic-free.
-        let (Some(&start), Some(&end)) = (self.row_off.get(p), self.row_off.get(p + 1)) else {
+        if p >= self.n_routes {
+            return 0;
+        }
+        let mut off_pos = self.row_off_start;
+        if skip_uvarints(&self.buf, &mut off_pos, p).is_none() {
+            return 0;
+        }
+        let mut r = Reader {
+            buf: &self.buf,
+            pos: off_pos,
+        };
+        let (Some(start_u64), Some(end_u64)) = (r.uvarint(), r.uvarint()) else {
             return 0;
         };
-        let (start, end) = (start as usize, end as usize);
-        let cols = &self.col_ids[start..end];
-        match cols.binary_search(&cur_id) {
-            Ok(i) => self.counts[start + i],
-            Err(_) => 0,
+        if end_u64 <= start_u64 {
+            return 0;
         }
+        let (Ok(start), Ok(end)) = (usize::try_from(start_u64), usize::try_from(end_u64)) else {
+            return 0;
+        };
+        let Some(skip_count) = start.checked_mul(2) else {
+            return 0;
+        };
+        let mut pair_pos = self.pairs_start;
+        if skip_uvarints(&self.buf, &mut pair_pos, skip_count).is_none() {
+            return 0;
+        }
+        let mut pr = Reader {
+            buf: &self.buf,
+            pos: pair_pos,
+        };
+        let target = u64::from(cur_id);
+        for _ in start..end {
+            let (Some(col), Some(cnt)) = (pr.uvarint(), pr.uvarint()) else {
+                return 0;
+            };
+            match col.cmp(&target) {
+                Ordering::Equal => return cnt,
+                Ordering::Greater => return 0,
+                Ordering::Less => {}
+            }
+        }
+        0
     }
 }
 
@@ -165,77 +244,113 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode an FSM1 byte buffer. Returns `None` on any malformed input (bad magic,
-/// unknown version, truncation, non-monotonic offsets) — the caller maps that to
-/// the empty default so the request path never panics.
-fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
-    let mut r = Reader { buf, pos: 0 };
-    if r.take(4)? != FSM1_MAGIC {
-        return None;
-    }
-    if r.u8()? != 1 {
-        return None;
-    }
-    let vocab_size = r.u32()?;
-    let n_routes = r.u32()? as usize;
-    let ver_len = r.u16()? as usize;
-    let version = std::str::from_utf8(r.take(ver_len)?).ok()?.to_string();
+/// Validate an FSM1 byte buffer and construct a zero-allocation view over it.
+/// Returns `None` on any malformed input (bad magic, unknown version, truncation,
+/// non-monotonic offsets) — the caller maps that to the empty default so the
+/// request path never panics.
+fn from_fsm1_bytes(buf: Vec<u8>) -> Option<TransitionMatrix> {
+    let (
+        vocab_size,
+        n_routes,
+        ver_start,
+        ver_end,
+        str_off_start,
+        str_blob_start,
+        row_total_start,
+        row_off_start,
+        pairs_start,
+        total_pairs,
+    ) = {
+        let mut r = Reader { buf: &buf, pos: 0 };
+        if r.take(4)? != FSM1_MAGIC {
+            return None;
+        }
+        if r.u8()? != 1 {
+            return None;
+        }
+        let vocab_size = r.u32()?;
+        let n_routes = r.u32()? as usize;
+        let ver_len = r.u16()? as usize;
+        let ver_start = r.pos;
+        std::str::from_utf8(r.take(ver_len)?).ok()?;
+        let ver_end = r.pos;
 
-    let off_count = n_routes.checked_add(1)?;
-    if off_count.checked_mul(4)? > r.buf.len() - r.pos {
-        return None;
-    }
-    let mut str_off = Vec::with_capacity(off_count);
-    for _ in 0..off_count {
-        str_off.push(r.u32()?);
-    }
-    // Offsets must be monotonic and bounded so route_bytes slicing is panic-free.
-    if str_off.windows(2).any(|w| w[0] > w[1]) {
-        return None;
-    }
-    let blob_len = *str_off.last()? as usize;
-    let str_blob = r.take(blob_len)?.to_vec();
+        let off_count = n_routes.checked_add(1)?;
+        if off_count.checked_mul(4)? > r.buf.len() - r.pos {
+            return None;
+        }
+        let str_off_start = r.pos;
+        let mut prev_str_off = 0u32;
+        for i in 0..off_count {
+            let off = r.u32()?;
+            if i > 0 && prev_str_off > off {
+                return None;
+            }
+            prev_str_off = off;
+        }
+        let blob_len = prev_str_off as usize;
+        let str_blob_start = r.pos;
+        r.take(blob_len)?;
 
-    if n_routes > r.buf.len() - r.pos {
-        return None;
-    }
-    let mut row_total = Vec::with_capacity(n_routes);
-    for _ in 0..n_routes {
-        row_total.push(r.uvarint()?);
-    }
+        let row_total_start = r.pos;
+        if n_routes > r.buf.len() - r.pos {
+            return None;
+        }
+        skip_uvarints(r.buf, &mut r.pos, n_routes)?;
 
-    if off_count > r.buf.len() - r.pos {
-        return None;
-    }
-    let mut row_off = Vec::with_capacity(off_count);
-    for _ in 0..off_count {
-        row_off.push(u32::try_from(r.uvarint()?).ok()?);
-    }
-    if row_off.windows(2).any(|w| w[0] > w[1]) {
-        return None;
-    }
-    let total_pairs = *row_off.last()? as usize;
+        let row_off_start = r.pos;
+        if off_count > r.buf.len() - r.pos {
+            return None;
+        }
+        let mut prev_row_off = 0u32;
+        for i in 0..off_count {
+            let off = u32::try_from(r.uvarint()?).ok()?;
+            if i > 0 && prev_row_off > off {
+                return None;
+            }
+            prev_row_off = off;
+        }
+        let total_pairs = prev_row_off as usize;
 
-    if total_pairs.checked_mul(2)? > r.buf.len() - r.pos {
-        return None;
-    }
-    let mut col_ids = Vec::with_capacity(total_pairs);
-    let mut counts = Vec::with_capacity(total_pairs);
-    for _ in 0..total_pairs {
-        col_ids.push(u32::try_from(r.uvarint()?).ok()?);
-        counts.push(r.uvarint()?);
-    }
+        let pairs_start = r.pos;
+        if total_pairs.checked_mul(2)? > r.buf.len() - pairs_start {
+            return None;
+        }
+
+        (
+            vocab_size,
+            n_routes,
+            ver_start,
+            ver_end,
+            str_off_start,
+            str_blob_start,
+            row_total_start,
+            row_off_start,
+            pairs_start,
+            total_pairs,
+        )
+    };
 
     Some(TransitionMatrix {
-        version,
+        buf,
         vocab_size,
-        str_off,
-        str_blob,
-        row_total,
-        row_off,
-        col_ids,
-        counts,
+        n_routes,
+        ver_start,
+        ver_end,
+        str_off_start,
+        str_blob_start,
+        row_total_start,
+        row_off_start,
+        pairs_start,
+        total_pairs,
+        #[cfg(test)]
+        row_total_overrides: std::collections::BTreeMap::new(),
     })
+}
+
+#[cfg(test)]
+fn parse_fsm1(buf: &[u8]) -> Option<TransitionMatrix> {
+    from_fsm1_bytes(buf.to_vec())
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -338,10 +453,11 @@ fn fetch_matrix_bytes() -> Vec<u8> {
 pub fn load_matrix() -> Option<&'static TransitionMatrix> {
     let m = MATRIX_CACHE.get_or_init(|| {
         let bytes = fetch_matrix_bytes();
-        match parse_fsm1(&bytes) {
+        let has_bytes = !bytes.is_empty();
+        match from_fsm1_bytes(bytes) {
             Some(parsed) => parsed,
             None => {
-                if !bytes.is_empty() {
+                if has_bytes {
                     eprintln!("[scoring/dbg] [ERROR] Failed to parse FSM1 matrix bytes");
                 }
                 TransitionMatrix::default()
@@ -460,7 +576,7 @@ impl TransitionMatrix {
     /// row_total ≠ the count-sum, mirroring the old `row_totals.insert`).
     pub fn set_row_total(&mut self, path: &str, val: u64) {
         if let Some(id) = self.route_id(path) {
-            self.row_total[id as usize] = val;
+            self.row_total_overrides.insert(id, val);
         }
     }
 }
@@ -693,5 +809,56 @@ mod tests {
             format_matrix_cache_key(Some(" 2026-12-17 ")),
             "fla:scorer:matrix:v1:2026-12-17"
         );
+    }
+
+    #[test]
+    fn streaming_lookup_handles_multi_row_early_exit_bounds_and_truncation() {
+        // Routes sorted: /alpha=0, /beta=1, /dest=2, /omega=3, /zeta=4
+        let m = TransitionMatrix::from_counts(
+            "stream-v1",
+            12,
+            &[
+                ("/alpha", &[("/beta", 11), ("/zeta", 3)]),
+                ("/beta", &[]),
+                ("/omega", &[("/alpha", 2), ("/dest", 9), ("/zeta", 4)]),
+            ],
+        );
+        let alpha = m.route_id("/alpha").unwrap();
+        let beta = m.route_id("/beta").unwrap();
+        let dest = m.route_id("/dest").unwrap();
+        let omega = m.route_id("/omega").unwrap();
+        let zeta = m.route_id("/zeta").unwrap();
+        assert_eq!((alpha, beta, dest, omega, zeta), (0, 1, 2, 3, 4));
+
+        assert_eq!(m.row_total(alpha), 14);
+        assert_eq!(m.row_total(beta), 0);
+        assert_eq!(m.row_total(dest), 0);
+        assert_eq!(m.row_total(omega), 15);
+        assert_eq!(m.row_total(zeta), 0);
+        assert_eq!(m.row_total(999), 0);
+
+        // First, middle, last rows, missing intermediate targets (early break when col > cur_id).
+        assert_eq!(m.transition_count(alpha, beta), 11);
+        assert_eq!(m.transition_count(alpha, dest), 0); // breaks at zeta > dest
+        assert_eq!(m.transition_count(alpha, zeta), 3);
+        assert_eq!(m.transition_count(beta, alpha), 0);
+        assert_eq!(m.transition_count(dest, alpha), 0);
+        assert_eq!(m.transition_count(omega, alpha), 2);
+        assert_eq!(m.transition_count(omega, dest), 9);
+        assert_eq!(m.transition_count(omega, zeta), 4);
+        assert_eq!(m.transition_count(999, alpha), 0);
+
+        // Truncated pair value in pairs[] degrades gracefully to 0 without panicking.
+        let mut raw = test_support::encode(
+            "stream-trunc",
+            5,
+            &[("/a", &[("/b", 128)])], // multi-byte count varint at tail
+        );
+        raw.pop();
+        if let Some(trunc) = from_fsm1_bytes(raw) {
+            let a = trunc.route_id("/a").unwrap();
+            let b = trunc.route_id("/b").unwrap();
+            assert_eq!(trunc.transition_count(a, b), 0);
+        }
     }
 }

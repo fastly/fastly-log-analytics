@@ -162,6 +162,35 @@ class FastlyAPI:
         self._transport = transport
         self._attempts = max(1, attempts)
         self._run_id = uuid.uuid4().hex[:12]
+        self._client: httpx.Client | None = None
+        self._client_transport: httpx.BaseTransport | None = None
+
+    def _get_client(self) -> httpx.Client:
+        active_transport = self._transport if self._transport is not None else HTTP_TRANSPORT
+        if self._client is None or self._client.is_closed or self._client_transport is not active_transport:
+            if self._client is not None and not self._client.is_closed:
+                self._client.close()
+            self._client = _http_client(timeout=90.0, transport=active_transport)
+            self._client_transport = active_transport
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            self._client.close()
+        self._client = None
+        self._client_transport = None
+
+    def __enter__(self) -> FastlyAPI:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def request(self, method: str, path: str, payload: Any = None, *, form: bool = False) -> Any:
         if not path.startswith("/") or "://" in path or "\n" in path:
@@ -226,8 +255,7 @@ class FastlyAPI:
         retry_validate_5xx = method.upper() == "GET" and path.split("?")[0].endswith("/validate")
 
         def _do_request() -> httpx.Response:
-            with _http_client(timeout=timeout, transport=self._transport) as client:
-                resp = client.request(method, url, content=data, headers=headers)
+            resp = self._get_client().request(method, url, content=data, headers=headers, timeout=timeout)
             if retry_validate_5xx and 500 <= resp.status_code < 600:
                 raise APIError(
                     f"Fastly {method} {path.split('?')[0]} returned {resp.status_code}",

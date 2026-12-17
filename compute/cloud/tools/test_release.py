@@ -15,9 +15,12 @@ from release import (
     frozen_source,
     prepare_static_export_tree,
     restore_node_modules,
+    restore_scorer_pkg,
     restore_web_out,
+    save_scorer_pkg,
     save_web_caches,
     save_web_out,
+    scorer_pkg_cache_key,
     snapshot_sources,
     stabilize_mtimes,
     verify_source,
@@ -591,3 +594,99 @@ def test_explicit_build_builds_scorer_before_cloud(
     assert commands[-2][:3] == ["fastly", "compute", "build"]
     assert commands[-1][:3] == ["fastly", "compute", "build"]
     assert json.loads(capsys.readouterr().out)["build_sha"] == frozen_source(repository)
+
+
+def test_scorer_pkg_cache_reuses_and_invalidates_by_tree_and_recipe(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    snap = tmp_path / "snap"
+    scorer_pkg = snap / "compute/scorer/pkg/session-scorer.tar.gz"
+    scorer_pkg.parent.mkdir(parents=True)
+    scorer_pkg.write_bytes(b"scorer-v1")
+
+    key1 = scorer_pkg_cache_key("scorer:common", b"recipe-1")
+    key2 = scorer_pkg_cache_key("scorer:common-changed", b"recipe-1")
+    assert key1 != scorer_pkg_cache_key("scorer:common", b"recipe-2")
+
+    assert not restore_scorer_pkg(snap, cache_dir, key1)
+    save_scorer_pkg(snap, cache_dir, key1, ready=True)
+
+    snap2 = tmp_path / "snap2"
+    snap2.mkdir()
+    assert restore_scorer_pkg(snap2, cache_dir, key1)
+    assert (snap2 / "compute/scorer/pkg/session-scorer.tar.gz").read_bytes() == b"scorer-v1"
+
+    snap3 = tmp_path / "snap3"
+    snap3.mkdir()
+    assert not restore_scorer_pkg(snap3, cache_dir, key2)
+    assert not (cache_dir / "scorer-pkg").exists()
+
+
+def test_cloud_build_caches_scorer_and_stabilizes_compute_common_mtimes(
+    repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repository / "compute/scorer/src").mkdir(parents=True)
+    (repository / "compute/scorer/fastly.toml").write_text('name = "session-scorer"\n')
+    (repository / "compute/common/src").mkdir(parents=True)
+    (repository / "compute/common/src/lib.rs").write_text("pub fn v() -> u32 { 1 }\n")
+    (repository / "compute/cloud/src").mkdir(parents=True)
+    (repository / "compute/cloud/src/main.rs").write_text("fn main() {}\n")
+    git(repository, "add", "compute")
+    git(repository, "commit", "-qm", "Add scorer and common workspace")
+
+    monkeypatch.setattr(release, "__file__", str(repository / "compute/cloud/tools/release.py"))
+    original_open = Path.open
+    original_run = subprocess.run
+    build_cwds: list[str] = []
+    common_mtimes: list[int] = []
+
+    def open_lock(path: Path, *args, **kwargs):
+        if path == Path("/tmp/fla-deploy.lock"):
+            path = repository / ".deploy.lock"
+        return original_open(path, *args, **kwargs)
+
+    def run(command: list[str], *args, **kwargs):
+        if command[0] == "git":
+            return original_run(command, *args, **kwargs)
+        cwd = Path(kwargs["cwd"])
+        if command[:2] == ["npm", "ci"]:
+            (cwd / "node_modules").mkdir()
+        elif command[:2] == ["npx", "next"]:
+            out = cwd / "out"
+            write_export(out, {"dashboard.html": 1})
+            (out / "maplibre-gl-worker.mjs").write_text("worker")
+            (out / "maplibre-gl-shared.mjs").write_text("shared")
+        elif command[:3] == ["fastly", "compute", "build"]:
+            build_cwds.append(cwd.name)
+            if cwd.name == "scorer":
+                pkg = cwd / "pkg/session-scorer.tar.gz"
+                pkg.parent.mkdir(parents=True, exist_ok=True)
+                pkg.write_bytes(b"built-scorer")
+            else:
+                common_mtimes.append((cwd.parent / "common/src/lib.rs").stat().st_mtime_ns)
+                write_package(cwd.parent.parent, kwargs["env"]["FLA_BUILD_SHA"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(Path, "open", open_lock)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    # First build compiles both scorer and cloud.
+    release.build(repository, crate="cloud")
+    assert build_cwds == ["scorer", "cloud"]
+
+    # Touch only compute/cloud -> compute/common keeps exact mtime and scorer is restored from cache!
+    build_cwds.clear()
+    (repository / "compute/cloud/src/main.rs").write_text("fn main() { let _ = 2; }\n")
+    git(repository, "add", "compute/cloud/src/main.rs")
+    git(repository, "commit", "-qm", "Edit cloud only")
+    release.build(repository, crate="cloud")
+    assert build_cwds == ["cloud"]
+    assert common_mtimes[0] == common_mtimes[1]
+
+    # Touch compute/common -> scorer cache invalidates and scorer rebuilds.
+    build_cwds.clear()
+    (repository / "compute/common/src/lib.rs").write_text("pub fn v() -> u32 { 2 }\n")
+    git(repository, "add", "compute/common/src/lib.rs")
+    git(repository, "commit", "-qm", "Edit common")
+    release.build(repository, crate="cloud")
+    assert build_cwds == ["scorer", "cloud"]

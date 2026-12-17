@@ -19,9 +19,12 @@ use fastly::{ConfigStore, Error, Request, Response};
 use session_scorer::scorer_runtime::{
     cookie_nonce, request_time, session_id, HostRuntime, ScorerError, ScorerRuntime,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::hash_map::RandomState;
+#[cfg(not(target_arch = "wasm32"))]
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
 // Process-wide Wasm instance counters emitted via `dbg_log` every
@@ -42,12 +45,18 @@ static COOKIE_ENCODE_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 const METRICS_EMIT_EVERY: u64 = 1000;
 
 // ADR-025: Key lock-free sustained-replay detection on instance first-seen timestamp past REPLAY_WINDOW_S so concurrent bursts never false-positive.
+#[cfg(not(target_arch = "wasm32"))]
 const REPLAY_CACHE_SIZE: usize = 8192; // power of two → mask indexing
+#[cfg(not(target_arch = "wasm32"))]
 const REPLAY_PROBES: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
 const REPLAY_WINDOW_S: u32 = 5;
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO_SLOT: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static REPLAY_HASH: [AtomicU64; REPLAY_CACHE_SIZE] = [ZERO_SLOT; REPLAY_CACHE_SIZE];
+#[cfg(not(target_arch = "wasm32"))]
 static REPLAY_FIRST_SEEN: [AtomicU64; REPLAY_CACHE_SIZE] = [ZERO_SLOT; REPLAY_CACHE_SIZE];
 
 const SERVICE_ID_HEADER: &str = "X-Edge-Service-Id";
@@ -523,7 +532,16 @@ fn extract_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a st
     compute_common::http::extract_cookie_value(cookie_header, name)
 }
 
+// Fastly Compute (`wasm32`) is instance-per-request, so an in-process static
+// replay table never observes a second request; skip the 128 KiB BSS and
+// per-request CSPRNG `RandomState` initialization.
+#[cfg(target_arch = "wasm32")]
+fn is_sustained_replay(_cookie_value: &str, _now_secs: u32) -> bool {
+    false
+}
+
 // ADR-025: Store `first_seen_ts` with Release before publishing the cookie hash so lock-free readers never observe `ts == 0` false positives.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_sustained_replay(cookie_value: &str, now_secs: u32) -> bool {
     static REPLAY_HASHER: OnceLock<RandomState> = OnceLock::new();
     let h = REPLAY_HASHER
@@ -533,10 +551,12 @@ fn is_sustained_replay(cookie_value: &str, now_secs: u32) -> bool {
     check_replay_hash(h, now_secs)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check_replay_hash(h: u64, now_secs: u32) -> bool {
     check_replay_hash_in(&REPLAY_HASH, &REPLAY_FIRST_SEEN, h, now_secs)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check_replay_hash_in(
     hashes: &[AtomicU64; REPLAY_CACHE_SIZE],
     first_seen: &[AtomicU64; REPLAY_CACHE_SIZE],

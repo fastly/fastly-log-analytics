@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +48,42 @@ def upload_rum_tracker_js(*args: Any, **kwargs: Any) -> dict[str, Any]:
 
 
 _vcl_lock_state = threading.local()
+_active_ver_cache_state = threading.local()
+
+
+@contextmanager
+def _active_version_cache() -> Iterator[None]:
+    """Reuse resolved active Fastly versions across reads within one reconcile pass."""
+    depth = getattr(_active_ver_cache_state, "depth", 0)
+    if depth == 0:
+        _active_ver_cache_state.values = {}
+    _active_ver_cache_state.depth = depth + 1
+    try:
+        yield
+    finally:
+        remaining = getattr(_active_ver_cache_state, "depth", 1) - 1
+        _active_ver_cache_state.depth = max(0, remaining)
+        if remaining <= 0:
+            _active_ver_cache_state.values = None
+
+
+def _get_cached_active_version(service_id: str, token: str) -> int | None:
+    values: dict[tuple[str, str], int | None] | None = getattr(_active_ver_cache_state, "values", None)
+    key = (service_id, token)
+    if values is not None and key in values:
+        return values[key]
+    active_ver = fastly_integration.fetch_active_version(service_id, token)
+    if values is not None:
+        values[key] = active_ver
+    return active_ver
+
+
+def _invalidate_active_version_cache(service_id: str) -> None:
+    values: dict[tuple[str, str], int | None] | None = getattr(_active_ver_cache_state, "values", None)
+    if values is None:
+        return
+    for key in [k for k in values if k[0] == service_id]:
+        del values[key]
 
 
 class _VclLockBusy(Exception):
@@ -401,7 +440,8 @@ def fetch_dictionaries(service_id: str, version: int, token: str) -> list[Servic
         resp = fastly("GET", f"/service/{service_id}/version/{version}/dictionary", token=token)
         for item in _unwrap_fastly_list(resp):
             dict_id, entries_dict = item.get("id", ""), {}
-            if dict_id:
+            is_write_only = bool(item.get("write_only", False))
+            if dict_id and not is_write_only:
                 try:
                     items_resp = fastly("GET", f"/service/{service_id}/dictionary/{dict_id}/items", token=token)
                     items_entries = (
@@ -416,7 +456,10 @@ def fetch_dictionaries(service_id: str, version: int, token: str) -> list[Servic
                     pass
             dicts.append(
                 ServiceDictionary(
-                    name=item.get("name", ""), write_only=item.get("write_only", False), items=entries_dict
+                    name=item.get("name", ""),
+                    write_only=is_write_only,
+                    items=entries_dict,
+                    dictionary_id=dict_id,
                 )
             )
     except Exception:
@@ -542,6 +585,60 @@ def create_or_update_dictionary(service_id: str, version: int, dictionary: Servi
         _upsert_dictionary_items(service_id, dict_id, dictionary.items, token)
 
 
+def _dictionary_items_digest(items: dict[str, str]) -> str:
+    canonical = json.dumps(items, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _sync_write_only_dictionary_items(
+    service_id: str,
+    current_dicts: list[ServiceDictionary],
+    desired_dicts: list[ServiceDictionary],
+    token: str,
+    *,
+    config_service_id: str | None = None,
+) -> bool:
+    """Versionlessly upsert changed write_only dictionary items without cloning VCL."""
+    cur_by_name = {d.name: d for d in current_dicts}
+    candidates = [
+        (cur.dictionary_id, des)
+        for des in desired_dicts
+        if (cur := cur_by_name.get(des.name)) and cur.write_only and cur.dictionary_id and des.items
+    ]
+    if not candidates:
+        return False
+    cfg_id = config_service_id or service_id
+    try:
+        from backend import config as svcconfig
+
+        cfg = svcconfig.load_config(cfg_id) or {}
+    except Exception:
+        cfg = {}
+    raw_hashes = cfg.get("_write_only_dict_hashes")
+    known_hashes = dict(raw_hashes) if isinstance(raw_hashes, dict) else {}
+    updated_hashes: dict[str, str] = {}
+    for dict_id, des in candidates:
+        cache_key = f"{service_id}:{des.name}"
+        digest = _dictionary_items_digest(des.items)
+        if known_hashes.get(cache_key) == digest:
+            continue
+        _upsert_dictionary_items(service_id, dict_id, des.items, token)
+        updated_hashes[cache_key] = digest
+    if not updated_hashes:
+        return False
+    try:
+
+        def _persist_hashes(target: dict[str, Any]) -> None:
+            hashes = target.setdefault("_write_only_dict_hashes", {})
+            if isinstance(hashes, dict):
+                hashes.update(updated_hashes)
+
+        _update_local_config(cfg_id, _persist_hashes)
+    except Exception:
+        logger.debug("Skipping _write_only_dict_hashes persist for %s", cfg_id, exc_info=True)
+    return True
+
+
 def _upsert_dictionary_items(service_id: str, dict_id: str, items: dict[str, str], token: str) -> None:
     for key, value in items.items():
         encoded_key = urllib.parse.quote(key, safe="")
@@ -591,7 +688,7 @@ def _fetch_highest_version(service_id: str, token: str, *, raise_on_error: bool 
 
 
 def _fetch_from_active(service_id: str, token: str, fetcher: Callable[[str, int, str], list[Any]]) -> list[Any]:
-    active_ver = fastly_integration.fetch_active_version(service_id, token)
+    active_ver = _get_cached_active_version(service_id, token)
     return fetcher(service_id, active_ver, token) if active_ver is not None else []
 
 
@@ -638,7 +735,7 @@ def _ensure_cdn_domain(
 
 
 def _fetch_active_version(service_id: str, token: str) -> int:
-    ver = fastly_integration.fetch_active_version(service_id, token)
+    ver = _get_cached_active_version(service_id, token)
     if ver is None:
         raise RuntimeError(f"No active version found for {service_id}")
     return ver
@@ -670,7 +767,7 @@ def _clone_active_version(service_id: str, token: str, desired_state: FeatureSta
         comment += (
             f" (Enabled: {', '.join(enabled_features)})" if enabled_features else " (All Features Disabled / Teardown)"
         )
-    ver = fastly_integration.fetch_active_version(service_id, token) or _fetch_highest_version(
+    ver = _get_cached_active_version(service_id, token) or _fetch_highest_version(
         service_id, token, raise_on_error=True
     )
     if ver is not None:
@@ -881,6 +978,7 @@ def _validate_draft(service_id: str, token: str, draft_version: int) -> str:
 
 def _activate_draft(service_id: str, token: str, draft_version: int) -> None:
     fastly_integration.activate_version(service_id, draft_version, token)
+    _invalidate_active_version_cache(service_id)
 
 
 RUM_SURROGATE_KEY = "rum-js"

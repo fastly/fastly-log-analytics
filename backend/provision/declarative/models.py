@@ -627,6 +627,7 @@ class ServiceDictionary:
     name: str
     write_only: bool = field(default=False, compare=False)
     items: dict[str, str] = field(default_factory=dict)
+    dictionary_id: str = field(default="", compare=False)
 
     def __hash__(self) -> int:
         return hash((self.name, tuple(sorted(self.items.items()))))
@@ -669,13 +670,19 @@ class DiffResult:
         }
 
 
+def _resource_changed(cur_item: Any, des_item: Any) -> bool:
+    if isinstance(cur_item, ServiceDictionary) and cur_item.write_only and isinstance(des_item, ServiceDictionary):
+        return False
+    return bool(cur_item != des_item)
+
+
 def _diff_named_resources(
     current_items: list[Any], desired_items: list[Any], label: str
 ) -> tuple[list[Any], list[Any], list[str]]:
     cur = {item.name: item for item in current_items}
     des = {item.name: item for item in desired_items}
     to_add = [item for name, item in des.items() if name not in cur]
-    to_update = [item for name, item in des.items() if name in cur and cur[name] != item]
+    to_update = [item for name, item in des.items() if name in cur and _resource_changed(cur[name], item)]
     to_remove = [name for name in cur if name not in des]
     if overlap := ({i.name for i in to_add} & {i.name for i in to_update}):
         raise RuntimeError(f"{label} in both to_add and to_update: {overlap}")
