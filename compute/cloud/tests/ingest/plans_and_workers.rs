@@ -4219,3 +4219,89 @@ fn plan_new_mixed_truncation_keeps_recent_after_before_forward_keys() {
         "raw_scan={raw_scan} must stay at recent cursor and never point at forward key {fwd_b}"
     );
 }
+
+#[test]
+fn steady_state_idle_and_small_tail_use_single_fos_list() {
+    let fake = Fake::new(BASE + 180);
+    let wm_key = raw_key(BASE + 120, "m0");
+    fake.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({
+                "key": wm_key,
+                "run_id": "prior",
+                "raw_sources": {},
+                "raw_scan_due": false,
+                "raw_scan": "",
+            }),
+        ),
+    );
+    let buffer = LogBuffer::new(SID, "req");
+    let opts = ingest::coordinator::Options::request(&fake);
+
+    let before_idle = lists();
+    let idle = ingest::coordinator::coordinate(
+        &fake,
+        &service(),
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(idle.listed, 0);
+    assert_eq!(
+        lists() - before_idle,
+        1,
+        "idle tick should coalesce to 1 FOS LIST"
+    );
+
+    // One late file in [floor, wm_key] is found & ingested with a single FOS LIST.
+    fake.new_request();
+    put_raw(&fake, BASE + 60, "late", &[line(BASE + 60, "late-tail")]);
+    let before_late = lists();
+    let late = ingest::coordinator::coordinate(
+        &fake,
+        &service(),
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(late.converted, 1);
+    assert_eq!(
+        lists() - before_late,
+        1,
+        "small tail tick should coalesce to 1 FOS LIST"
+    );
+    assert!(processed_ips(&fake).contains(&"late-tail".to_owned()));
+
+    // Overflowing [floor, wm_key] with >= LIST_PAGE files still falls back to forward listing.
+    fake.new_request();
+    let mut svc = service();
+    svc.delete_after = false;
+    for i in 0..ingest::LIST_PAGE {
+        put_raw(
+            &fake,
+            BASE + 60,
+            &format!("old-{i:03}"),
+            &[line(BASE + 60, "old-fill")],
+        );
+    }
+    put_raw(
+        &fake,
+        BASE + 180,
+        "fwd-after",
+        &[line(BASE + 180, "fwd-overflow")],
+    );
+    let before_overflow = lists();
+    let overflow =
+        ingest::coordinator::coordinate(&fake, &svc, "ak", "sk", Instant::now(), &buffer, &opts)
+            .unwrap();
+    assert!(lists() - before_overflow >= 2);
+    assert!(overflow.converted >= 1);
+}

@@ -21,7 +21,7 @@ pub struct Object {
     pub last_modified: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Page {
     pub objects: Vec<Object>,
     pub prefixes: Vec<String>,

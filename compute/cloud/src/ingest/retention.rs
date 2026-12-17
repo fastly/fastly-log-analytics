@@ -19,7 +19,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{cell::Cell, collections::BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 const QUEUES_PER_TICK: u32 = 20;
 pub const WORKER_KEYS: usize = 28;
@@ -32,6 +35,7 @@ pub const VCPU_STOP_MS: u64 = 700;
 pub const STAGE_CALL_RESERVE: u32 = 12;
 /// Present while expired objects were deleted but the front's edge copies are not yet purged.
 pub const PURGE_KEY: &str = "retention:purge";
+const DONE_DAYS_KEY: &str = "retention:done_days";
 
 /// Deletes with `DeleteObjects`; if the endpoint itself fails and the fallback is enabled, keys go
 /// to up to `retention_fanout` worker calls of at most `WORKER_KEYS` each. Keys left over are
@@ -717,6 +721,16 @@ pub fn retention_sweep_from<R: Runtime>(
         report.more_pending = true;
         runtime.now().saturating_add(1)
     };
+    let done_record = if only.is_none() && room(2) {
+        runtime.admin_get(DONE_DAYS_KEY)?
+    } else {
+        None
+    };
+    let mut done_days: BTreeMap<String, String> = done_record
+        .as_ref()
+        .and_then(|r| serde_json::from_value(r.value.clone()).ok())
+        .unwrap_or_default();
+    let mut done_days_dirty = false;
     for (index, (name, prefix, days)) in datasets(store.service, settings).into_iter().enumerate() {
         if index < from || only.is_some_and(|o| o != name) || days == 0 {
             continue;
@@ -738,6 +752,16 @@ pub fn retention_sweep_from<R: Runtime>(
             first_unfinished.get_or_insert(index);
             break;
         }
+        let now = runtime.now() as i64;
+        let cutoff_ts = (now - days as i64 * DAY_S).div_euclid(3600) * 3600;
+        let wanted = format!("{name}@{}", day_name(cutoff_ts));
+        if only.is_none() && done_days.get(&name).map(String::as_str) == Some(wanted.as_str()) {
+            report.datasets.push(json!({
+                "dataset": name, "retention_days": days, "complete": true,
+                "deleted": 0, "failed": 0,
+            }));
+            continue;
+        }
         let before = (report.deleted, report.failed);
         let finished = sweep_dataset(
             store,
@@ -753,6 +777,13 @@ pub fn retention_sweep_from<R: Runtime>(
             &room,
             &mut report,
         )?;
+        if only.is_none()
+            && finished
+            && done_days.get(&name).map(String::as_str) != Some(wanted.as_str())
+        {
+            done_days.insert(name.clone(), wanted);
+            done_days_dirty = true;
+        }
         report.more_pending |= !finished;
         if !finished {
             first_unfinished.get_or_insert(index);
@@ -761,6 +792,13 @@ pub fn retention_sweep_from<R: Runtime>(
             "dataset": name, "retention_days": days, "complete": finished,
             "deleted": report.deleted - before.0, "failed": report.failed - before.1,
         }));
+    }
+    if done_days_dirty && room(1) {
+        let _ = runtime.admin_cas(
+            DONE_DAYS_KEY,
+            done_record.as_ref().map(|r| r.generation.as_str()),
+            &json!(done_days),
+        );
     }
     // Purge-pending state is read only when the sweep has room to act on it.
     let pending = marked.get() || (room(4) && runtime.admin_get(PURGE_KEY)?.is_some());
@@ -877,7 +915,7 @@ fn sweep_dataset<R: Runtime>(
     report: &mut SweepReport,
 ) -> Result<bool, String> {
     let runtime = store.runtime;
-    if !room(1) {
+    if !room(if target.cutoff.is_some() { 1 } else { 3 }) {
         return Ok(false);
     }
     let (name, prefix, key) = (target.name, target.prefix, target.state_key.as_str());

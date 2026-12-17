@@ -25,7 +25,7 @@ from botocore.config import Config
 
 from backend import config as svcconfig
 from backend.core.fastly.client import region_endpoint
-from backend.utils.bounded_cache import BoundedLRUCache
+from backend.utils.bounded_cache import BoundedLRUCache, BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import floor_utc_hour
 from backend.utils.public_domain import validate_public_domain_syntax
@@ -694,56 +694,86 @@ def _bundled_asn_names() -> dict[int, str]:
     return out
 
 
+_ASN_NAME_CACHE: BoundedTTLCache[tuple[str, int], str] = BoundedTTLCache(maxsize=16384, ttl_seconds=3600.0)
+_CacheRegistry.register("fos_client._asn_name_cache", _ASN_NAME_CACHE)
+
+
 def get_asn_names(service_id: str, asns: list) -> dict:
-    asns_clean = [int(a) for a in (asns or ()) if a is not None]
+    asns_clean = list(dict.fromkeys(int(a) for a in (asns or ()) if a is not None))
     if not asns_clean or not service_id:
         return {}
     from backend.core import metadata as metadata_db
 
+    result: dict[int, str] = {}
+    mem_miss: list[int] = []
+    for asn in asns_clean:
+        hit = _ASN_NAME_CACHE.get((service_id, asn))
+        if hit is not None:
+            result[asn] = hit
+        else:
+            mem_miss.append(asn)
+    if not mem_miss:
+        return result
+
     try:
-        cached = metadata_db.lookup_asn_names(service_id, asns_clean, max_age_days=ASN_CACHE_TTL_DAYS)
+        cached = metadata_db.lookup_asn_names(service_id, mem_miss, max_age_days=ASN_CACHE_TTL_DAYS)
     except Exception:
         cached = {}
-    cached = {k: (normalize_asn_org_name(v) or f"AS{k}") for k, v in cached.items()}
-    need = [a for a in asns_clean if a not in cached or _BARE_ASN_RE.fullmatch(cached[a])]
-    resolved: dict[int, str] = {}
+    bundled = _bundled_asn_names()
+    for asn, raw_name in cached.items():
+        norm = normalize_asn_org_name(raw_name) or f"AS{asn}"
+        if _BARE_ASN_RE.fullmatch(norm):
+            norm = bundled.get(asn) or norm
+        result[asn] = norm
+        _ASN_NAME_CACHE[(service_id, asn)] = norm
+
+    need = [a for a in mem_miss if a not in result]
     if need:
-        bundled = _bundled_asn_names()
-        try:
-            import cymruwhois  # type: ignore
-
-            c = cymruwhois.Client()
-            if callable(orig_connect := getattr(c, "_connect", None)):
-
-                def _safe_connect() -> None:
-                    host, port = getattr(c, "host", None), getattr(c, "port", None)
-                    if isinstance(host, str) and isinstance(port, int):
-                        c.socket = sock = socket.create_connection((host, port), timeout=2.0)
-                        c.file = sock.makefile("rw", encoding="utf-8", errors="replace")
-                    else:
-                        orig_connect()
-                        sock_obj = getattr(c, "socket", None)
-                        if sock_obj is not None and hasattr(sock_obj, "settimeout"):
-                            sock_obj.settimeout(2.0)
-                        if callable(reconf := getattr(getattr(c, "file", None), "reconfigure", None)):
-                            reconf(encoding="utf-8", errors="replace")
-
-                c._connect = _safe_connect
-            for res in c.lookupmany([f"AS{asn}" for asn in need]):
-                if res and res.asn:
-                    asn_int = int(res.asn)
-                    norm = normalize_asn_org_name(res.owner)
-                    resolved[asn_int] = norm or bundled.get(asn_int) or f"AS{asn_int}"
-        except Exception as exc:
-            logger.warning("ASN resolution failed: %s", type(exc).__name__)
+        resolved: dict[int, str] = {}
+        whois_need: list[int] = []
         for asn in need:
-            resolved.setdefault(asn, bundled.get(asn) or f"AS{asn}")
+            if asn in bundled:
+                resolved[asn] = bundled[asn]
+            else:
+                whois_need.append(asn)
+        if whois_need:
+            try:
+                import cymruwhois  # type: ignore
+
+                c = cymruwhois.Client()
+                if callable(orig_connect := getattr(c, "_connect", None)):
+
+                    def _safe_connect() -> None:
+                        host, port = getattr(c, "host", None), getattr(c, "port", None)
+                        if isinstance(host, str) and isinstance(port, int):
+                            c.socket = sock = socket.create_connection((host, port), timeout=2.0)
+                            c.file = sock.makefile("rw", encoding="utf-8", errors="replace")
+                        else:
+                            orig_connect()
+                            sock_obj = getattr(c, "socket", None)
+                            if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                                sock_obj.settimeout(2.0)
+                            if callable(reconf := getattr(getattr(c, "file", None), "reconfigure", None)):
+                                reconf(encoding="utf-8", errors="replace")
+
+                    c._connect = _safe_connect
+                for res in c.lookupmany([f"AS{asn}" for asn in whois_need]):
+                    if res and res.asn:
+                        asn_int = int(res.asn)
+                        norm = normalize_asn_org_name(res.owner)
+                        resolved[asn_int] = norm or bundled.get(asn_int) or f"AS{asn_int}"
+            except Exception as exc:
+                logger.warning("ASN resolution failed: %s", type(exc).__name__)
+        for asn in need:
+            resolved.setdefault(asn, f"AS{asn}")
         if resolved:
             try:
                 metadata_db.upsert_asn_names(service_id, resolved)
             except Exception:
                 logger.warning("get_asn_names: metadata_db.upsert_asn_names failed (ignored)", exc_info=True)
-    result = {**cached, **resolved}
+            for asn, name in resolved.items():
+                result[asn] = name
+                _ASN_NAME_CACHE[(service_id, asn)] = name
     for asn in need:
         result.setdefault(asn, f"AS{asn}")
     return result

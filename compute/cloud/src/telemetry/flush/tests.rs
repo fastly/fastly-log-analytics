@@ -4237,3 +4237,28 @@ fn commit_reuses_collected_audit_keys_without_listing_audit_prefix_twice() {
     assert_eq!(report.status, FlushStatus::Committed);
     assert_eq!(rt.audit_lists.get(), 1);
 }
+
+#[test]
+fn idle_flush_skips_lease_and_cursor_write_when_scan_finishes_within_lag() {
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 5);
+    let report = run(&rt, false);
+    assert_eq!(report.status, FlushStatus::NotDue);
+    assert_eq!(
+        rt.kv.borrow()["logs:cursor:svc1"].0,
+        1,
+        "idle scan_min advance within lag must skip cursor CAS"
+    );
+    assert_eq!(rt.cursor().scan_min, NOW_MIN - 5);
+
+    // Once closed_end - stored.scan_min reaches the lag cap, the idle scan checkpoints cursor.
+    let rt2 = Rt::new();
+    rt2.set_cursor(NOW_MIN - 12);
+    let report2 = run(&rt2, false);
+    assert_eq!(report2.status, FlushStatus::NotDue);
+    assert!(
+        rt2.kv.borrow()["logs:cursor:svc1"].0 > 1,
+        "idle scan past lag cap must persist cursor"
+    );
+    assert!(rt2.cursor().scan_min > NOW_MIN - 12);
+}

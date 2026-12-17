@@ -294,6 +294,43 @@ def test_asn_helpers_enrich_lookup_and_format():
     assert format_asn_label(7922, "AS7922") == "AS7922"
 
 
+def test_get_asn_names_caches_prefers_bundled_tsv_and_respects_bare_ttl():
+    from backend.core import fos_client
+
+    fos_client._ASN_NAME_CACHE.clear()
+    try:
+        with patch("backend.core.metadata.lookup_asn_names", return_value={7922: "Comcast Cable"}) as mock_lookup:
+            assert get_asn_names("svc-cache", [7922, 7922]) == {7922: "Comcast Cable"}
+            assert get_asn_names("svc-cache", [7922]) == {7922: "Comcast Cable"}
+        assert mock_lookup.call_count == 1
+
+        # Bundled TSV match resolves without touching cymruwhois.
+        import sys
+        import types
+
+        fake_whois = types.SimpleNamespace(Client=MagicMock(side_effect=AssertionError("cymruwhois should not run")))
+        with (
+            patch("backend.core.metadata.lookup_asn_names", return_value={}),
+            patch("backend.core.metadata.upsert_asn_names") as mock_upsert,
+            patch("backend.core.fos_client._bundled_asn_names", return_value={15169: "Google LLC"}),
+            patch.dict(sys.modules, {"cymruwhois": fake_whois}),
+        ):
+            assert get_asn_names("svc-bundled", [15169]) == {15169: "Google LLC"}
+        mock_upsert.assert_called_once_with("svc-bundled", {15169: "Google LLC"})
+
+        # Cached bare private ASN in Postgres honors TTL without calling cymruwhois.
+        with (
+            patch("backend.core.metadata.lookup_asn_names", return_value={64512: "AS64512"}),
+            patch("backend.core.metadata.upsert_asn_names") as mock_upsert_bare,
+            patch("backend.core.fos_client._bundled_asn_names", return_value={}),
+            patch.dict(sys.modules, {"cymruwhois": fake_whois}),
+        ):
+            assert get_asn_names("svc-bare", [64512]) == {64512: "AS64512"}
+        mock_upsert_bare.assert_not_called()
+    finally:
+        fos_client._ASN_NAME_CACHE.clear()
+
+
 def test_reconcile_fastly_stats_guards_and_fetch():
     with patch("backend.config.is_usage_logging_enabled", return_value=False):
         assert reconcile_fastly_stats({"name": "svc", "logging_service_id": "lsi"}) == 0

@@ -400,6 +400,10 @@ class PublicationReaper:
         scan_archives: bool = True,
         scan_pending: bool = True,
     ) -> ReapResult:
+        domains = self._control.pending_publication_domains(service_id)
+        if not domains:
+            return ReapResult((), {}, 0, 0, None, pending_cursor=None)
+
         orphans = (
             self._control.committed_archive_manifests(
                 service_id, min_age_seconds=grace_seconds, max_age_seconds=max_age_seconds, after=after, limit=limit
@@ -408,9 +412,6 @@ class PublicationReaper:
             else []
         )
         cursor = (orphans[-1][2], orphans[-1][0]) if len(orphans) >= limit else None
-        domains = self._control.pending_publication_domains(service_id)
-        if not domains:
-            return ReapResult((), {}, 0, len(orphans), cursor)
 
         candidates = {
             publication_batch_id(manifest_id, manifest_domain, domain): manifest_id

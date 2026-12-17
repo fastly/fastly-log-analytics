@@ -659,11 +659,10 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         now: u64,
     ) -> Result<(User, settings::UsageLogging, u64), Error> {
         let claims = session::verify(cookie, &self.config.session_key, now)?;
-        let materialized = self
+        let (materialized, state) = self
             .store
-            .load_user(&claims.sub)?
+            .load_user_and_state(&claims.sub)?
             .ok_or(Error::Unauthorized)?;
-        let state = self.store.load()?.state;
         let digest = hash(cookie);
         if state
             .revoked_sessions

@@ -2258,7 +2258,16 @@ pub fn log_flush_reserving(
         let purged = purge_ready(runtime, &mut cursor);
         report.purged = purged;
         let stored: Cursor = parse(&cursor_record);
-        if fresh || cursor != stored {
+        let mut without_scan = cursor.clone();
+        without_scan.scan_min = stored.scan_min;
+        without_scan.cache_min = stored.cache_min;
+        let max_scan_lag = if dev_telemetry { 4u64 } else { 8u64 };
+        let scan_only_advance = !fresh
+            && purged == 0
+            && matches!(scanned.stop, ScanStop::Done)
+            && without_scan == stored
+            && closed_end.saturating_sub(stored.scan_min) < max_scan_lag;
+        if !scan_only_advance && (fresh || cursor != stored) {
             if let Some(lease) = acquire_lease(runtime, None)? {
                 let written = match runtime.admin_get(&manifest_key(sid)) {
                     Ok(record) => {

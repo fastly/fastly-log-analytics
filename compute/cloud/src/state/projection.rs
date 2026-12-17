@@ -253,12 +253,7 @@ impl<K: Kv> ProjectedStore<K> {
         self.materialize(&envelope)?;
         Ok(true)
     }
-}
-
-impl<K: Kv> StateStore for ProjectedStore<K> {
-    fn load(&self) -> Result<VersionedState, StateError> {
-        let snapshot = self.read_snapshot()?;
-        let mut state = snapshot.envelope.state;
+    fn compact_loaded_state(mut state: AuthState) -> Result<AuthState, StateError> {
         state.audit_offset = state
             .audit_offset
             .checked_add(state.audit.len() as u64)
@@ -268,6 +263,14 @@ impl<K: Kv> StateStore for ProjectedStore<K> {
             let drain_count = state.recent_audit.len() - 50;
             state.recent_audit.drain(..drain_count);
         }
+        Ok(state)
+    }
+}
+
+impl<K: Kv> StateStore for ProjectedStore<K> {
+    fn load(&self) -> Result<VersionedState, StateError> {
+        let snapshot = self.read_snapshot()?;
+        let state = Self::compact_loaded_state(snapshot.envelope.state)?;
         Ok(VersionedState {
             generation: snapshot.generation,
             state,
@@ -337,6 +340,20 @@ impl<K: Kv> StateStore for ProjectedStore<K> {
             return Err(StateError("CLI edit generation conflict".into()));
         }
         Ok(Some(user))
+    }
+    fn load_user_and_state(&self, id: &str) -> Result<Option<(User, AuthState)>, StateError> {
+        let Some(user) = self.load_user(id)? else {
+            return Ok(None);
+        };
+        let cached = self.snapshot.borrow().clone();
+        let snapshot = match cached {
+            Some(snapshot) => snapshot,
+            None => self.read_snapshot()?,
+        };
+        Ok(Some((
+            user,
+            Self::compact_loaded_state(snapshot.envelope.state)?,
+        )))
     }
     fn compare_and_swap(
         &self,

@@ -590,3 +590,84 @@ fn state_saved_before_login_tracking_still_loads_and_keeps_its_record_shape() {
         legacy["invites"]["i"]
     );
 }
+
+#[test]
+fn authenticate_full_reads_auth_kv_once_per_request_and_imports_cli_edits() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use fastly_log_analytics::auth::{AuthConfig, AuthService};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    #[derive(Clone)]
+    struct CountingKv {
+        inner: KvMemory,
+        gets: Arc<Mutex<Vec<String>>>,
+        puts: Arc<Mutex<Vec<String>>>,
+    }
+    impl Kv for CountingKv {
+        fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+            self.gets.lock().unwrap().push(key.to_owned());
+            self.inner.get(key)
+        }
+        fn put(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &[u8],
+            revision: Option<u64>,
+        ) -> Result<bool, StateError> {
+            self.puts.lock().unwrap().push(key.to_owned());
+            self.inner.put(key, expected, value, revision)
+        }
+    }
+
+    let kv = KvMemory::default();
+    let _ = initial(kv.clone());
+    let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
+    let body =
+        URL_SAFE_NO_PAD.encode(br#"{"sub":"one","role":"admin","policy_version":0,"exp":200}"#);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&cfg.session_key).unwrap();
+    mac.update(body.as_bytes());
+    let cookie = format!(
+        "{body}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    );
+
+    let counting = CountingKv {
+        inner: kv.clone(),
+        gets: Arc::new(Mutex::new(Vec::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
+    };
+    let req = ProjectedStore::new(counting.clone(), 101);
+    let (authed, _, _) = AuthService::new(&req, &cfg)
+        .authenticate_full(&cookie, 101)
+        .unwrap();
+    assert_eq!(authed.id, "one");
+    assert_eq!(
+        *counting.gets.lock().unwrap(),
+        vec![
+            "auth:state".to_owned(),
+            "auth:projection:00000000000000000001".to_owned(),
+            "user:one".to_owned(),
+        ]
+    );
+    assert!(counting.puts.lock().unwrap().is_empty());
+
+    // An out-of-band CLI edit to user:one still imports cleanly even with load_user_and_state.
+    let prev = kv.get("user:one").unwrap().unwrap();
+    let mut edited: User = serde_json::from_slice(&prev.value).unwrap();
+    edited.display_name = "CLI Renamed Owner".into();
+    assert!(kv
+        .put(
+            "user:one",
+            Some(&prev.generation),
+            &serde_json::to_vec(&edited).unwrap(),
+            None
+        )
+        .unwrap());
+    let req2 = ProjectedStore::new(kv.clone(), 102);
+    let (imported, _, _) = AuthService::new(&req2, &cfg)
+        .authenticate_full(&cookie, 102)
+        .unwrap();
+    assert_eq!(imported.display_name, "CLI Renamed Owner");
+}

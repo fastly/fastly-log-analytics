@@ -2163,3 +2163,63 @@ fn a_purge_step_with_too_little_budget_deletes_nothing() {
     assert!(fake.bucket.borrow().contains_key(&key));
     assert_eq!(quarantine_records(&fake).len(), 1);
 }
+
+#[test]
+fn completed_one_step_source_index_skips_preparing_kv_cas() {
+    let fake = Fake::new(BASE + 120);
+    put_raw(&fake, BASE + 60, "one-step", &[line(BASE + 60, "client-1")]);
+    let buffer = LogBuffer::new(SID, "req");
+    let opts = ingest::coordinator::Options::request(&fake);
+    let report = ingest::coordinator::coordinate(
+        &fake,
+        &service(),
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(report.converted, 1);
+    assert!(
+        !fake
+            .kv
+            .borrow()
+            .contains_key("ingest:source_index_preparing"),
+        "1-step completed source_index commit must not CAS ingest:source_index_preparing"
+    );
+}
+
+#[test]
+fn empty_retention_sweep_persists_done_and_skips_same_day_repeat_lists() {
+    let fake = Fake::new(BASE + 3600);
+    let mut svc = service();
+    svc.log_retention_days = 1;
+    for _ in 0..32 {
+        fake.new_request();
+        let report =
+            ingest::retention::retention_sweep(&store(&fake, &svc), &Default::default(), 4, None)
+                .unwrap();
+        if !report.more_pending {
+            break;
+        }
+    }
+    let done_days = fake
+        .kv
+        .borrow()
+        .get("retention:done_days")
+        .map(|(_, v)| v.clone())
+        .expect("retention:done_days must be persisted after empty sweep");
+    let map = done_days.as_object().expect("retention:done_days object");
+    assert!(map.contains_key("request") && map.contains_key("rum"));
+
+    // Same UTC day: a second sweep short-circuits on every dataset with 0 FOS LISTs.
+    fake.now.set((BASE + 3600 + 6 * 3600) as u64);
+    fake.new_request();
+    let before = lists();
+    let second =
+        ingest::retention::retention_sweep(&store(&fake, &svc), &Default::default(), 4, None)
+            .unwrap();
+    assert!(!second.more_pending);
+    assert_eq!(lists() - before, 0);
+}

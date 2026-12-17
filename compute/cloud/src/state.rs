@@ -38,6 +38,12 @@ pub trait StateStore {
     fn load(&self) -> Result<VersionedState, StateError>;
     /// Read `user:<id>` independently. Return only a committed materialization.
     fn load_user(&self, id: &str) -> Result<Option<User>, StateError>;
+    fn load_user_and_state(&self, id: &str) -> Result<Option<(User, AuthState)>, StateError> {
+        let Some(user) = self.load_user(id)? else {
+            return Ok(None);
+        };
+        Ok(Some((user, self.load()?.state)))
+    }
     fn compare_and_swap(
         &self,
         expected: Option<&str>,

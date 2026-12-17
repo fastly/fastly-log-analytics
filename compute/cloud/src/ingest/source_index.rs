@@ -538,7 +538,7 @@ fn prepare<R: Runtime>(
     for (day, index) in day_cache {
         work.days.insert(day, put(store, &index)?);
     }
-    if !(groups == 0 && work.done == keys.len()) {
+    if work.done < keys.len() {
         let encoded = serde_json::to_value(&work).map_err(|e| e.to_string())?;
         if serde_json::to_vec(&encoded)
             .map_err(|e| e.to_string())?

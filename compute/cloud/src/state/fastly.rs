@@ -9,11 +9,61 @@ pub struct SdkKv {
     store: Option<KVStore>,
     budget: crate::admin::BackendBudget,
     writes: RefCell<BTreeMap<String, u64>>,
+    last_root_gen: RefCell<Option<String>>,
 }
 pub type FastlyState = ProjectedStore<SdkKv>;
 
 fn now_ms() -> u64 {
     compute_common::runtime::now_ms()
+}
+
+fn auth_proj_cache_key(key: &str, root_gen: &str) -> ::fastly::cache::core::CacheKey {
+    ::fastly::cache::core::CacheKey::copy_from_slice(
+        format!("fla:authproj:v1:{root_gen}:{key}").as_bytes(),
+    )
+}
+
+fn cache_projection_marker_lookup(key: &str, root_gen: Option<&str>) -> Option<KvRecord> {
+    let root_gen = root_gen.filter(|_| key.starts_with("auth:projection:"))?;
+    let found = ::fastly::cache::core::lookup(auth_proj_cache_key(key, root_gen))
+        .execute()
+        .ok()??;
+    let mut body = Vec::new();
+    std::io::Read::read_to_end(&mut found.to_stream().ok()?, &mut body).ok()?;
+    if body != b"true" {
+        return None;
+    }
+    Some(KvRecord {
+        generation: "0".into(),
+        revision: None,
+        value: body,
+    })
+}
+
+fn cache_projection_marker_store(key: &str, root_gen: Option<&str>, value: &[u8]) {
+    if value != b"true" {
+        return;
+    }
+    let Some(root_gen) = root_gen.filter(|_| key.starts_with("auth:projection:")) else {
+        return;
+    };
+    use ::fastly::cache::core::{self, ReplaceStrategy};
+    let Ok(replace) = core::replace(auth_proj_cache_key(key, root_gen))
+        .replace_strategy(ReplaceStrategy::Wait)
+        .begin()
+    else {
+        return;
+    };
+    let Ok(mut stream) = replace
+        .known_length(value.len() as u64)
+        .surrogate_keys(["fla-auth-proj"])
+        .execute(std::time::Duration::from_secs(3600))
+    else {
+        return;
+    };
+    if std::io::Write::write_all(&mut stream, value).is_ok() {
+        let _ = stream.finish();
+    }
 }
 
 impl FastlyState {
@@ -32,6 +82,7 @@ impl FastlyState {
                 store,
                 budget,
                 writes: RefCell::new(BTreeMap::new()),
+                last_root_gen: RefCell::new(None),
             },
             now,
         ))
@@ -39,6 +90,10 @@ impl FastlyState {
 }
 impl Kv for SdkKv {
     fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+        let root_gen = self.last_root_gen.borrow().clone();
+        if let Some(record) = cache_projection_marker_lookup(key, root_gen.as_deref()) {
+            return Ok(Some(record));
+        }
         let store = self
             .store
             .as_ref()
@@ -58,13 +113,24 @@ impl Kv for SdkKv {
                     if let Some(ts) = written_ms {
                         self.writes.borrow_mut().insert(key.into(), ts);
                     }
+                    let value = response.take_body_bytes();
+                    if key == "auth:state" {
+                        *self.last_root_gen.borrow_mut() = Some(generation.clone());
+                    } else {
+                        cache_projection_marker_store(key, root_gen.as_deref(), &value);
+                    }
                     return Ok(Some(KvRecord {
                         generation,
                         revision,
-                        value: response.take_body_bytes(),
+                        value,
                     }));
                 }
-                Err(KVStoreError::ItemNotFound) => return Ok(None),
+                Err(KVStoreError::ItemNotFound) => {
+                    if key == "auth:state" {
+                        *self.last_root_gen.borrow_mut() = None;
+                    }
+                    return Ok(None);
+                }
                 Err(_) if attempt == 0 && self.budget.remaining() > 0 => continue,
                 Err(_) => return Err(StateError("KV lookup failed".into())),
             }
@@ -126,6 +192,9 @@ impl Kv for SdkKv {
             match builder.execute(key, value.to_vec()) {
                 Ok(()) => {
                     self.writes.borrow_mut().insert(key.into(), timestamp);
+                    if key == "auth:state" {
+                        *self.last_root_gen.borrow_mut() = None;
+                    }
                     return Ok(true);
                 }
                 Err(KVStoreError::ItemPreconditionFailed) => return Ok(false),

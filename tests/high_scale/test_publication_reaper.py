@@ -1527,3 +1527,30 @@ def test_publication_reaper_drain_bounded_caps_pages_per_sweep() -> None:
     assert second_drain.applied == 2
     assert second_drain.cursor is None
     assert second_drain.pending_cursor is None
+
+
+@pytest.mark.no_postgres
+def test_publication_reaper_skips_archive_scan_when_zero_pending_publications() -> None:
+    now = [1000.0]
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ()
+    control.committed_archive_manifests.side_effect = AssertionError(
+        "committed_archive_manifests should not run when pending_publication_domains is empty"
+    )
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        interval_seconds=60.0,
+        limit=2,
+        clock=lambda: now[0],
+    )
+
+    res = reaper.drain_bounded("svc-idle", max_pages=5)
+    assert res is not None
+    assert res.cursor is None
+    assert res.pending_cursor is None
+    assert res.scanned == 0
+    control.pending_publication_domains.assert_called_once_with("svc-idle")
+    control.committed_archive_manifests.assert_not_called()
+    assert reaper._cursor.get("svc-idle") is None
+    assert reaper._next_interval["svc-idle"] == 60.0

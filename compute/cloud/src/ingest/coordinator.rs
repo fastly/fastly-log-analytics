@@ -911,9 +911,28 @@ fn plan_new<R: Runtime>(
     let scan_due = !ctx.rum()
         && ctx.options.sweep
         && watermark.is_some_and(|r| r.value["raw_scan_due"] == true);
-    let page = ctx
-        .store
-        .list(&raw_prefix, start_after.as_deref(), None, LIST_PAGE, None)?;
+    let recent_floor = coalesce_recent_floor(ctx, watermark);
+    let mut prefetched_recent = None;
+    let page = if let Some(floor) = recent_floor.as_deref() {
+        let combined = ctx
+            .store
+            .list(&raw_prefix, Some(floor), None, LIST_PAGE, None)?;
+        let reached_wm = combined.next_token.is_none()
+            || combined
+                .objects
+                .last()
+                .is_some_and(|o| start_after.as_deref() < Some(o.key.as_str()));
+        prefetched_recent = Some((floor.to_owned(), combined.clone()));
+        if reached_wm {
+            combined
+        } else {
+            ctx.store
+                .list(&raw_prefix, start_after.as_deref(), None, LIST_PAGE, None)?
+        }
+    } else {
+        ctx.store
+            .list(&raw_prefix, start_after.as_deref(), None, LIST_PAGE, None)?
+    };
     let next_token = page.next_token;
     let mut passed: Option<String> = None;
     for object in page.objects {
@@ -955,7 +974,7 @@ fn plan_new<R: Runtime>(
     let mut recent_start_stop = None;
     if !ctx.report.more_pending && candidates.len() < LIST_PAGE / 2 {
         let forward_empty = candidates.is_empty();
-        if let Some(scan) = recent_candidates(ctx, watermark, forward_empty)? {
+        if let Some(scan) = recent_candidates(ctx, watermark, forward_empty, prefetched_recent)? {
             recent_start_after = Some(scan.start_after.clone());
             recent_start_stop = Some(scan.start_stop.clone());
             if forward_empty {
@@ -1158,10 +1177,39 @@ struct RecentScan {
     next_stop: String,
 }
 
+fn coalesce_recent_floor<R: Runtime>(
+    ctx: &Ctx<'_, '_, R>,
+    watermark: Option<&Record>,
+) -> Option<String> {
+    let watermark = watermark?;
+    let root = &watermark.value;
+    if (!ctx.rum() && root["raw_sources"].is_null())
+        || root["raw_scan"].as_str().is_some_and(|s| !s.is_empty())
+        || root["raw_scan_stop"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let wm_key = root["key"].as_str()?;
+    let prefix = ctx.raw_prefix();
+    let first_minute = ctx
+        .runtime()
+        .now()
+        .saturating_sub(settle_s(ctx.log_period())) as i64;
+    let minute = raw_key_minute(wm_key, &prefix)?;
+    if minute < first_minute - first_minute.rem_euclid(60) {
+        return None;
+    }
+    let floor = format!("{prefix}{}", super::minute_dir(first_minute));
+    (wm_key >= floor.as_str()).then_some(floor)
+}
+
 fn recent_candidates<R: Runtime>(
     ctx: &mut Ctx<'_, '_, R>,
     watermark: Option<&Record>,
     write_watermark: bool,
+    prefetched: Option<(String, super::storage::Page)>,
 ) -> Result<Option<RecentScan>, String> {
     let Some(watermark) = watermark else {
         return Ok(None);
@@ -1254,9 +1302,12 @@ fn recent_candidates<R: Runtime>(
         ctx.report.more_pending = false;
         return Ok(None);
     }
-    let page = ctx
-        .store
-        .list(&prefix, Some(&after), None, LIST_PAGE, None)?;
+    let page = match prefetched {
+        Some((prefetched_after, page)) if prefetched_after == after => page,
+        _ => ctx
+            .store
+            .list(&prefix, Some(&after), None, LIST_PAGE, None)?,
+    };
     let (page_objects, hit_ceiling) = match stop.as_deref() {
         Some(ceiling) => {
             let reached = page
