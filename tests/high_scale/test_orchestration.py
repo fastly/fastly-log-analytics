@@ -5363,7 +5363,10 @@ def test_archive_publication_is_replayable_for_deletion_avoids_parquet_download(
     pub = ArchivePublication(S3ObjectStore(_Client(), bucket="bkt"))
     assert pub.is_replayable_for_deletion(manifest.manifest_id) is True
     assert heads == [f"archive/artifacts/{manifest.manifest_id}.parquet"]
-    assert f"archive/artifacts/{manifest.manifest_id}.parquet" not in gets
+    assert sorted(gets) == [
+        f"archive/manifests/{manifest.manifest_id}.commit",
+        f"archive/manifests/{manifest.manifest_id}.json",
+    ]
 
 
 @pytest.mark.no_postgres

@@ -200,7 +200,7 @@ export function Inputs({ s, set }: InputsProps) {
         </Row>
         <Row
           label='Cloud snapshot interval'
-          tooltip="How often High-Scale flushes consolidated FOS Parquet archives and meta/dr_state.json DR state snapshots. Raw logs remain in FOS until archived plus a 15-minute grace period for zero data loss."
+          tooltip="How often High-Scale writes consolidated Parquet archives. DR state is separate: it is saved when it changes or once a day if unchanged."
         >
           <div className='inline-flex items-center gap-0.5 p-0.5 bg-muted/80 rounded-md' role='group' aria-label='Cloud snapshot interval'>
             {SNAPSHOT_INTERVAL_OPTIONS.map((mins) => {
@@ -224,7 +224,7 @@ export function Inputs({ s, set }: InputsProps) {
             })}
           </div>
         </Row>
-        <Row label='Raw objects per archive batch' tooltip="Upper bound of source objects per consolidated archive flush (HIGH_SCALE_SNAPSHOT_MAX_OBJECTS, default 500). Quiet services flush once per snapshot interval. The estimate includes 3 writes and 3 verification reads per batch.">
+        <Row label='Raw objects per archive batch' tooltip="Upper bound of source objects per consolidated archive flush (HIGH_SCALE_SNAPSHOT_MAX_OBJECTS, default 500). Each batch costs 3 writes. Auto-deleting raw logs adds 2 GETs and 1 HEAD per batch.">
           <NumInput value={s.archiveBatchObjects} onChange={set('archiveBatchObjects')} min={1} max={2000} />
         </Row>
         <Row label='Average bytes per log line' tooltip="Average uncompressed bytes per request, based on recent ingested files when available or estimated from your selected fields.">
@@ -267,7 +267,7 @@ const OPS_SECTIONS = [
       ['Archive batch publish (Parquet + manifest + marker)', '3 ops/batch'],
       ['List during sync (per 1,000 objects)', '1 op/page'],
       ['Manual log checks (LIST)', '1 op/check'],
-      ['DR state snapshot (meta/dr_state.json, hashed)', '1 op/change'],
+      ['DR state snapshot (on change or daily if unchanged)', '1 op/snapshot'],
     ],
   },
   {
@@ -277,7 +277,7 @@ const OPS_SECTIONS = [
     valCls: 'text-right',
     rows: [
       ['Read each .zst during ingest', '1 op/file'],
-      ['Archive deletion verification HEAD', '1 op/batch'],
+      ['Verify archive before raw log deletion (2 GETs + 1 HEAD)', '3 ops/batch'],
     ],
   },
   {

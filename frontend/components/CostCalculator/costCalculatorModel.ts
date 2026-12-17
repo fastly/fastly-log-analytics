@@ -377,9 +377,11 @@ export function calculate(s: CalcState): CalcResults {
     logFilesPerMonth + listOpsClassA + classALogsPage +
     stateSyncClassA + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30 * 3
 
-  // Queries read ClickHouse; FOS reads are raw .zst ingest plus 1 HEAD per deleted archive batch
-  // (Content-MD5/ETag verification on PUT replaces the legacy 3-read verification).
-  const classBPerMonth = logFilesPerMonth + rumObjectsPerMonth + (archivePagesPerDay + rumPagesPerDay) * 30
+  // Before deleting raw logs, read the manifest and commit marker and HEAD the Parquet object.
+  const deletionReadsPerBatch = s.deleteLogs ? 3 : 0
+  const rumClassB = rumObjectsPerMonth + rumPagesPerDay * 30 * deletionReadsPerBatch
+  const requestClassB = logFilesPerMonth + parquetFilesPerMonth * deletionReadsPerBatch
+  const classBPerMonth = requestClassB + rumClassB
 
   const logGBPerFile = logFilesPerDay > 0 ? (totalGzBytesPerDay / logFilesPerDay) / 1e9 : 0
   const logActualH = s.deleteLogs ? rawSteadyStateHours : s.retentionDays * 24
@@ -410,7 +412,7 @@ export function calculate(s: CalcState): CalcResults {
   const costCdnRequests = priceCdnRequests(cdnRequestsPerMonth, s.rateCdnRequests)
   const withoutRum = priceQuantities(s, {
     classAPerMonth: classAPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30 * 3,
-    classBPerMonth: classBPerMonth - rumObjectsPerMonth - rumPagesPerDay * 30,
+    classBPerMonth: requestClassB,
     gbMonthsStored: totalGBStored - rumArchiveGBMonths,
     cdnEgressGB,
   })

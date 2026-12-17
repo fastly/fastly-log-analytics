@@ -496,18 +496,21 @@ describe('observed Platform usage', () => {
     expect(screen.getByRole('spinbutton', { name: 'Average bytes per log line' })).toHaveValue(2450)
   })
 
-  it('lets users switch the High-Scale Cloud snapshot interval and updates DR state snapshots and total cost', () => {
+  it('changes archive volume and cost without changing the daily DR heartbeat', () => {
     render(<CostCalculator />)
     const group = screen.getByRole('group', { name: 'Cloud snapshot interval' })
     const btn5m = within(group).getByRole('button', { name: '5m' })
     const btn1h = within(group).getByRole('button', { name: '1h' })
     expect(btn5m).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByText('DR state snapshots / month').nextElementSibling?.textContent).toBe('8.6K')
+    const batches = () => screen.getByText('Archive Parquet batches pushed to FOS / month').nextElementSibling?.textContent
+    expect(batches()).toBe('8.6K')
+    expect(screen.getByText('DR state snapshots / month').nextElementSibling?.textContent).toBe('30')
     const total5m = screen.getByText('Total Estimated Monthly Cost').parentElement?.nextElementSibling?.textContent
 
     fireEvent.click(btn1h)
     expect(btn1h).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByText('DR state snapshots / month').nextElementSibling?.textContent).toBe('720')
+    expect(batches()).toBe('720')
+    expect(screen.getByText('DR state snapshots / month').nextElementSibling?.textContent).toBe('30')
     const total1h = screen.getByText('Total Estimated Monthly Cost').parentElement?.nextElementSibling?.textContent
     expect(total1h).not.toBe(total5m)
   })
@@ -772,8 +775,11 @@ describe('High-Scale cost calculator model fixes', () => {
     expect(r.cdnEgressGB).not.toBeCloseTo(r.totalGzBytesPerMonth / 1024 ** 3, 6)
   })
 
-  it('charges one verification read per archive artifact, manifest and commit', () => {
-    const r = calculate(base({ reqDay: 1_000_000, rumBeaconsDay: 0 }))
+  it('charges two metadata GETs and one artifact HEAD per batch only when deleting raw logs', () => {
+    const inputs = base({ reqDay: 1_000_000, rumBeaconsDay: 0 })
+    const retained = calculate({ ...inputs, deleteLogs: false })
+    expect(retained.classBPerMonth).toBeCloseTo(retained.logFilesPerMonth, 6)
+    const r = calculate({ ...inputs, deleteLogs: true })
     expect(r.classBPerMonth).toBeCloseTo(r.logFilesPerMonth + r.parquetFilesPerMonth * 3, 6)
   })
 })

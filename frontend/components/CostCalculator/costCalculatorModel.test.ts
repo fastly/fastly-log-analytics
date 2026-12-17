@@ -64,7 +64,9 @@ describe('High-Scale estimator inputs', () => {
     const withoutRum = calculate(base)
     const withRum = calculate({ ...base, rumBeaconsDay: 1_000_000 })
     expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBe(3_300_000 + 288 * 30 * 3)
-    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30)
+    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 3)
+    const retained = calculate({ ...base, rumBeaconsDay: 1_000_000, deleteLogs: false })
+    expect(retained.classBPerMonth).toBe(3_300_000)
     expect(withRum.costCdnRequests - withoutRum.costCdnRequests).toBeCloseTo(2.3)
   })
 

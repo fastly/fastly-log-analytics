@@ -1103,7 +1103,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       expect(busyPages).toBeLessThan(busyFiles)
     })
 
-    test('PREFILL applies snapshot_interval_minutes and longer intervals reduce archive/DR ops while lengthening raw-log steady-state window', () => {
+    test('PREFILL applies snapshot_interval_minutes; longer intervals reduce archive ops but not the DR heartbeat', () => {
       const prefilled = reducer(DEFAULTS, {
         type: 'PREFILL',
         prefill: makePrefill({ snapshot_interval_minutes: 60 }),
@@ -1114,8 +1114,8 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const at60m = calculate({ ...DEFAULTS, snapshotIntervalMinutes: 60, deleteLogs: true })
       const at24h = calculate({ ...DEFAULTS, snapshotIntervalMinutes: 1440, deleteLogs: true })
 
-      expect(at5m.drStateSnapshotsPerMonth).toBe(8640)
-      expect(at60m.drStateSnapshotsPerMonth).toBe(720)
+      expect(at5m.drStateSnapshotsPerMonth).toBe(30)
+      expect(at60m.drStateSnapshotsPerMonth).toBe(30)
       expect(at24h.drStateSnapshotsPerMonth).toBe(30)
 
       expect(at60m.parquetFilesPerMonth).toBeLessThan(at5m.parquetFilesPerMonth)
