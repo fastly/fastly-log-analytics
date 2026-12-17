@@ -262,7 +262,8 @@ def test_discover_rum_prefix_registers_discovered_objects(monkeypatch, stub_sour
 
 
 def test_sweep_rum_ledger_once_aggregates_control_plane_state(monkeypatch, stub_source):
-    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", lambda sid, **kw: 4)
+    discover = MagicMock()
+    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", discover)
     fake_ctrl = MagicMock()
     fake_ctrl.expired_claims.return_value = ["c1", "c2"]
     fake_ctrl.operational_snapshot.return_value = {
@@ -273,10 +274,11 @@ def test_sweep_rum_ledger_once_aggregates_control_plane_state(monkeypatch, stub_
     }
     monkeypatch.setattr("backend.cron.jobs.rum_ledger.PostgresControlPlane", lambda: fake_ctrl)
     summary = sweep_rum_ledger_once("svc-1")
+    discover.assert_not_called()
     assert summary == {
         "reclaimed": 2,
         "redispatched": 2,
-        "discovered": 4,
+        "discovered": 0,
         "dead_letter": 3,
     }
 

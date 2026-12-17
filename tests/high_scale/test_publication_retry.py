@@ -81,7 +81,7 @@ class _Reader:
 
 
 class _FailingArchive(ArchivePublication):
-    def publish(self, manifest, artifact):
+    def publish(self, manifest, artifact, *, skip_precheck: bool = False):
         raise RuntimeError("fos unavailable")
 
 

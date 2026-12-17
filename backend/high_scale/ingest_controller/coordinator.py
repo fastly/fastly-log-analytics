@@ -882,7 +882,8 @@ class HighScaleIngestController:
         preferred_keys: tuple[str, ...],
         only_preferred: bool,
     ) -> tuple[Any, ...]:
-        assert self._control is not None
+        if self._control is None:
+            raise RuntimeError("archive claims with affinity require a control plane")
         claim_fn: Any = self._control.claim_unarchived_appended_sources
         params: Mapping[str, Any]
         try:

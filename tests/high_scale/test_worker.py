@@ -351,9 +351,12 @@ def test_worker_run_once_continues_when_maintenance_fails(caplog: pytest.LogCapt
 @dataclass
 class _Coordinator_batch_ingest:
     calls: list[tuple[str, str]] = field(default_factory=list)
+    skipped_discovery: list[tuple[str, str]] = field(default_factory=list)
 
-    def run_page(self, *, service_id: str, domain: str) -> PageRun:
+    def run_page(self, *, service_id: str, domain: str, skip_discovery: bool = False) -> PageRun:
         self.calls.append((service_id, domain))
+        if skip_discovery:
+            self.skipped_discovery.append((service_id, domain))
         return PageRun(None, None, 1, 1, 0, 0)
 
 
@@ -376,6 +379,7 @@ def test_uncapped_loop_keeps_the_original_service_and_domain_order() -> None:
 
     expected = [(s, d) for s in ("svc-z", "svc-a", "svc-m") for d in ("request", "rum_vitals", "rum_errors")]
     assert coordinator.calls == expected
+    assert coordinator.skipped_discovery == [(s, "rum_errors") for s in ("svc-z", "svc-a", "svc-m")]
     assert [(r.service_id, r.domain) for r in results] == expected
 
 

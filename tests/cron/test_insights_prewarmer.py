@@ -1258,18 +1258,16 @@ def test_contract_resilience_per_alert_eval_failure_continues():
     assert eval_order == ["broken-1", "healthy-2"]
 
 
-def test_contract_two_phase_execution_timestamps_and_state_export_before_webhooks():
+def test_contract_persists_all_trigger_timestamps_before_webhooks_without_admin_export():
     src = _sample_source()
     alerts = [
         _make_alert("svc-alerts-contract", alert_id="a1", webhook_url="https://webhook.example/hook"),
+        _make_alert("svc-alerts-contract", alert_id="a2", webhook_url="https://webhook.example/hook"),
     ]
     execution_timeline: list[str] = []
 
     def mock_update(sid, aid, ts):
         execution_timeline.append(f"update_timestamp:{aid}")
-
-    def mock_export(sid):
-        execution_timeline.append(f"export_admin_state:{sid}")
 
     def mock_send(client_self, request, **kwargs):
         execution_timeline.append("http_post")
@@ -1286,7 +1284,7 @@ def test_contract_two_phase_execution_timestamps_and_state_export_before_webhook
             return_value=(True, "https://webhook.example/hook", {"test": "payload"}, "2026-01-01T00:00:00Z"),
         ),
         patch("backend.repositories.assets.update_last_triggered", side_effect=mock_update),
-        patch("backend.core.metadata.base.export_admin_state", side_effect=mock_export),
+        patch("backend.core.metadata.base.export_admin_state") as export_admin_state,
         patch("backend.utils.webhook_url.validate_webhook_destination", side_effect=lambda url: url),
         patch("httpx.Client.send", autospec=True, side_effect=mock_send),
         patch("backend.cron.scheduler.start_progress"),
@@ -1295,9 +1293,11 @@ def test_contract_two_phase_execution_timestamps_and_state_export_before_webhook
     ):
         metadata_job._run_service_alerts_evaluation("svc-alerts-contract")
 
+    export_admin_state.assert_not_called()
     assert execution_timeline == [
         "update_timestamp:a1",
-        "export_admin_state:svc-alerts-contract",
+        "update_timestamp:a2",
+        "http_post",
         "http_post",
     ]
 

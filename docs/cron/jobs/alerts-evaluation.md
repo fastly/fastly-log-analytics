@@ -52,8 +52,8 @@
      - Constructs a parameterized ClickHouse query over the configured lookback window.
      - Evaluates threshold expression against the target metric.
    - If triggered: captures `(alert, webhook_url, payload, max_ts)` and emits progress event to `cron_progress`.
-5. **Durable Timestamp Update & Export:**
-   - Before firing webhooks, calls `update_last_triggered` and `export_admin_state` so quiet-period debouncing persists even if an outbound webhook network request hangs.
+5. **Durable Timestamp Update:**
+   - `update_last_triggered` writes all triggered alerts' timestamps to PostgreSQL before the first webhook goes out. A stalled webhook won't reset the quiet period. The admin-state export doesn't contain alert timestamps.
 6. **Notification Dispatch:**
    - Posts legacy webhook payload if configured.
    - Posts to modern notification channels (Slack mrkdwn, PagerDuty Events API, generic HTTP webhooks) with timeouts.
