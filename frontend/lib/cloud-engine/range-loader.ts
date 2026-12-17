@@ -305,6 +305,8 @@ export async function ensureCloudRange(
     rumTables?: readonly ("vitals" | "errors")[];
     /** Restrict registration to this disjoint subset of manifest file keys (used by chunked streaming). */
     fileKeys?: ReadonlySet<string>;
+    /** Cap total compressed bytes loaded per call (for both whole-file and projected scans). */
+    maxBytes?: number;
     /**
      * Loads only these request columns, read as byte ranges, and budgets the
      * range on their footer-measured bytes (at most `maxBytes`, capped at and
@@ -338,7 +340,11 @@ export async function ensureCloudRange(
   const widerFromMs = wider ? Math.floor(Date.parse(wider.from) / 1000) * 1000 : NaN;
   if (wider && !Number.isFinite(widerFromMs)) throw new Error("Invalid Cloud projection range");
   // DuckDB registers at most MAX_REGISTERED_BYTES, so a larger projection budget could only fail later.
-  const byteLimit = Math.min(projection?.maxBytes ?? MAX_RANGE_BYTES, MAX_REGISTERED_BYTES);
+  const byteLimit = Math.min(
+    options.maxBytes ?? MAX_RANGE_BYTES,
+    projection?.maxBytes ?? MAX_RANGE_BYTES,
+    MAX_REGISTERED_BYTES,
+  );
   const fileLimit = datasets.every((dataset) => dataset === "rum")
     ? MAX_RUM_RANGE_FILES
     : Math.min(projection?.maxFiles ?? MAX_RANGE_FILES, 1024);
@@ -474,10 +480,10 @@ export async function ensureCloudRange(
       );
     }
     const wholeBytes = files.reduce((total, file) => total + file.size, 0);
-    if (!projection && wholeBytes > MAX_RANGE_BYTES) {
+    if (!projection && wholeBytes > byteLimit) {
       throw overBudget(
-        { unit: "bytes", needed: wholeBytes, limit: MAX_RANGE_BYTES },
-        packFileChunks(files, (file) => file.size, fileLimit, MAX_RANGE_BYTES, listFrom, listTo),
+        { unit: "bytes", needed: wholeBytes, limit: byteLimit },
+        packFileChunks(files, (file) => file.size, fileLimit, byteLimit, listFrom, listTo),
       );
     }
     const downloads = new AbortController();

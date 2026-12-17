@@ -1142,6 +1142,7 @@ let analyticalQueue = Promise.resolve();
 const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
 const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
 const OOM_CHUNK_MAX_BYTES = 16 * 1024 * 1024;
+const OOM_CHUNK_MIN_BYTES = 8 * 1024 * 1024;
 const FOLLOWUP_MAX_FILES = 256;
 /** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */
 type FollowUpBudget = { remaining: number; measured: number };
@@ -3585,9 +3586,9 @@ async function handleCloudRequestInner(
         }
         assertAdapterEpoch(request, entryMetaEpoch);
         read = cloudReadContext(prepared);
-        const chunkPlan = chunkedScans.get(prepared);
-        const oomPlan = !chunkPlan ? oomChunkPlans.get(prepared) : undefined;
-        const retryClone = oomPlan ? prepared.clone() : null;
+        let activePlan: ChunkedScanPlan | undefined = chunkedScans.get(prepared);
+        const oomPlan = activePlan ?? oomChunkPlans.get(prepared);
+        const retryBase = oomPlan ? prepared.clone() : null;
         const scoringRouteName = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
         const runPrepared = async (
           targetReq: Request,
@@ -3617,61 +3618,96 @@ async function handleCloudRequestInner(
           return dispatchCloudRequest(targetReq, origin, activeRead, entryMetaEpoch);
         };
         let response: Response | null;
-        try {
-          if (path === "/api/insights") {
-            const initialRead = read!;
-            read = undefined;
-            response = await runPrepared(prepared, initialRead, chunkPlan);
-          } else {
-            response = await runPrepared(prepared, read!, chunkPlan);
-          }
-        } catch (execError) {
-          if (path === "/api/insights" && isDuckDbOomError(execError)) {
-            if (insightBudget) insightBudget.measured = 0;
-            const oomBudgetErr = new CloudBudgetError(
-              execError instanceof Error ? execError.message : "Out of Memory Error",
-              { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
-            );
-            const skipped = await insightsFollowUpOverBudget(
-              request,
-              oomBudgetErr,
-              origin,
-              entryMetaEpoch,
-              insightBudget,
-            );
-            if (!skipped) throw execError;
-            success = true;
-            return skipped;
-          }
-          if (isDuckDbOomError(execError) && oomPlan && retryClone) {
-            read?.release?.();
-            read = undefined;
-            const emptyRead = createEmptyReadContext(retryClone.signal);
-            bindCloudReadContext(retryClone, emptyRead);
-            if (sessionScans.has(prepared)) sessionScans.set(retryClone, sessionScans.get(prepared)!);
-            if (scoringScans.has(prepared)) scoringScans.set(retryClone, scoringScans.get(prepared)!);
-            if (rumRequestEdgesScans.has(prepared)) rumRequestEdgesScans.set(retryClone, rumRequestEdgesScans.get(prepared)!);
-            const retryChunkPlan: ChunkedScanPlan = {
-              ...oomPlan,
-              options: oomPlan.options?.projection
-                ? {
-                    ...oomPlan.options,
-                    projection: {
-                      ...oomPlan.options.projection,
-                      maxBytes: Math.min(oomPlan.options.projection.maxBytes ?? MAX_REGISTERED_BYTES, OOM_CHUNK_MAX_BYTES),
-                    },
-                  }
-                : oomPlan.options,
-              initialSplit: true,
-              initialError: new CloudBudgetError(
-                "Cloud query exceeded the browser DuckDB memory budget; choose a shorter time range",
-                { unit: "bytes", needed: MAX_REGISTERED_BYTES + 1, limit: MAX_REGISTERED_BYTES },
-              ),
-            };
-            chunkedScans.set(retryClone, retryChunkPlan);
-            prepared = retryClone;
-            response = await runPrepared(retryClone, emptyRead, retryChunkPlan);
-          } else {
+        let oomRetries = 0;
+        const maxOomRetries = 2;
+        for (;;) {
+          try {
+            if (path === "/api/insights") {
+              const initialRead = read!;
+              read = undefined;
+              response = await runPrepared(prepared, initialRead, activePlan);
+            } else {
+              response = await runPrepared(prepared, read!, activePlan);
+            }
+            break;
+          } catch (execError) {
+            if (path === "/api/insights" && isDuckDbOomError(execError)) {
+              if (insightBudget) insightBudget.measured = 0;
+              const oomBudgetErr = new CloudBudgetError(
+                execError instanceof Error ? execError.message : "Out of Memory Error",
+                { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
+              );
+              const skipped = await insightsFollowUpOverBudget(
+                request,
+                oomBudgetErr,
+                origin,
+                entryMetaEpoch,
+                insightBudget,
+              );
+              if (!skipped) throw execError;
+              success = true;
+              return skipped;
+            }
+            const currentCap = activePlan
+              ? Math.min(
+                  activePlan.options?.maxBytes ?? MAX_REGISTERED_BYTES,
+                  activePlan.options?.projection?.maxBytes ?? MAX_REGISTERED_BYTES,
+                  MAX_REGISTERED_BYTES,
+                )
+              : MAX_REGISTERED_BYTES;
+            const nextCap = !activePlan
+              ? Math.min(
+                  oomPlan?.options?.maxBytes ?? MAX_REGISTERED_BYTES,
+                  oomPlan?.options?.projection?.maxBytes ?? MAX_REGISTERED_BYTES,
+                  OOM_CHUNK_MAX_BYTES,
+                )
+              : currentCap > OOM_CHUNK_MAX_BYTES
+                ? OOM_CHUNK_MAX_BYTES
+                : Math.max(OOM_CHUNK_MIN_BYTES, Math.floor(currentCap / 2));
+            if (
+              isDuckDbOomError(execError) &&
+              oomPlan &&
+              retryBase &&
+              oomRetries < maxOomRetries &&
+              (!activePlan || nextCap < currentCap)
+            ) {
+              oomRetries += 1;
+              const wasUnchunked = !activePlan;
+              read?.release?.();
+              read = undefined;
+              const retryReq = retryBase.clone();
+              const emptyRead = createEmptyReadContext(retryReq.signal);
+              bindCloudReadContext(retryReq, emptyRead);
+              if (sessionScans.has(prepared)) sessionScans.set(retryReq, sessionScans.get(prepared)!);
+              if (scoringScans.has(prepared)) scoringScans.set(retryReq, scoringScans.get(prepared)!);
+              if (rumRequestEdgesScans.has(prepared)) rumRequestEdgesScans.set(retryReq, rumRequestEdgesScans.get(prepared)!);
+              const baseOptions = (activePlan ?? oomPlan).options ?? {};
+              const retryChunkPlan: ChunkedScanPlan = {
+                ...(activePlan ?? oomPlan),
+                options: {
+                  ...baseOptions,
+                  maxBytes: nextCap,
+                  ...(baseOptions.projection
+                    ? {
+                        projection: {
+                          ...baseOptions.projection,
+                          maxBytes: nextCap,
+                        },
+                      }
+                    : {}),
+                },
+                initialSplit: wasUnchunked,
+                initialError: new CloudBudgetError(
+                  "Cloud query exceeded the browser DuckDB memory budget; choose a shorter time range",
+                  { unit: "bytes", needed: nextCap + 1, limit: nextCap },
+                ),
+              };
+              chunkedScans.set(retryReq, retryChunkPlan);
+              prepared = retryReq;
+              read = emptyRead;
+              activePlan = retryChunkPlan;
+              continue;
+            }
             throw execError;
           }
         }

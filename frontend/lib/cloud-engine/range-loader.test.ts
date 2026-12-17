@@ -2980,4 +2980,39 @@ describe("Cloud first-page analytical range loading", () => {
     expect(secondErr).toBeInstanceOf(CloudBudgetError);
     expect(rangeCalls).toBe(0);
   });
+
+  it("honors top-level maxBytes on unprojected whole-file scans and packs chunks to that limit", async () => {
+    const baseStartMs = Date.parse(from);
+    const files: ManifestFile[] = Array.from({ length: 4 }, (_, i) => {
+      const startMs = baseStartMs + i * 3_600_000;
+      return {
+        key: `processed/request/year=2026/month=11/day=25/hour=${String(i).padStart(2, "0")}/compact=whole-${i}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_000_000).toISOString(),
+        size: 6 * 1024 * 1024,
+        rows: 1000,
+        etag: `"whole-${i}"`,
+      };
+    });
+    vi.mocked(fetchManifest).mockResolvedValue({ files, complete: true });
+
+    const limit = 8 * 1024 * 1024;
+    const err = await ensureCloudRange(
+      new Date(baseStartMs).toISOString(),
+      new Date(baseStartMs + 4 * 3_600_000).toISOString(),
+      signal,
+      ["request"],
+      { serviceId: "fixture-service", maxBytes: limit },
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(CloudBudgetError);
+    const budgetErr = err as CloudBudgetError;
+    expect(budgetErr.detail).toEqual({
+      unit: "bytes",
+      needed: 24 * 1024 * 1024,
+      limit,
+    });
+    expect(budgetErr.chunks).toHaveLength(4);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+  });
 });

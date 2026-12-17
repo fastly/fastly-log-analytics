@@ -2281,6 +2281,130 @@ describe("adapter.ts domain route dispatching", () => {
         evictSpy.mockRestore();
       }
     });
+
+    it("steps down an already-chunked /api/security/aggregates scan from 64 MiB to 16 MiB and 8 MiB on DuckDB OOM", async () => {
+      setSecurityEngineClient(null);
+      const evictSpy = vi.spyOn(getDuckDBEngine(), "evictUnpinned");
+      const maxBytesSeen: Array<[number | undefined, number | undefined]> = [];
+      let expired64 = false;
+      let expired16 = false;
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _datasets, options) => {
+        windows.push([String(from), String(to)]);
+        const cap = options?.maxBytes;
+        const projCap = options?.projection?.maxBytes;
+        maxBytesSeen.push([cap, projCap]);
+        if (options?.fileKeys === undefined && cap === undefined && projCap === undefined) {
+          throw new CloudBudgetError(
+            "over",
+            { unit: "bytes", needed: 120 * 1024 * 1024, limit: 64 * 1024 * 1024 },
+            [
+              {
+                from: "2026-11-05T00:00:00Z",
+                to: "2026-11-05T12:00:00Z",
+                fileKeys: new Set(["f1", "f2"]),
+              },
+              {
+                from: "2026-11-05T12:00:00Z",
+                to: "2026-11-06T00:00:00Z",
+                fileKeys: new Set(["f3", "f4"]),
+              },
+            ],
+          );
+        }
+        const effectiveCap = Math.min(cap ?? 64 * 1024 * 1024, projCap ?? 64 * 1024 * 1024);
+        if (effectiveCap > 16 * 1024 * 1024) {
+          return {
+            assertCurrent: () => {
+              if (expired64) throw new Error("Cloud analytical read generation expired");
+            },
+            release: vi.fn(),
+            getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
+            getCustomColumnTypes: () => new Map(),
+            forEachRow: async () => {
+              expired64 = true;
+              throw new Error("Out of Memory Error: could not allocate block of size 256.0 KiB (244.1 MiB/244.1 MiB used)");
+            },
+          } as unknown as DuckDBReadContext;
+        }
+        if (effectiveCap > 8 * 1024 * 1024) {
+          return {
+            assertCurrent: () => {
+              if (expired16) throw new Error("Cloud analytical read generation expired");
+            },
+            release: vi.fn(),
+            getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
+            getCustomColumnTypes: () => new Map(),
+            forEachRow: async () => {
+              expired16 = true;
+              throw new Error("Out of Memory Error: could not allocate block of size 256.0 KiB (244.1 MiB/244.1 MiB used)");
+            },
+          } as unknown as DuckDBReadContext;
+        }
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
+          getCustomColumnTypes: () => new Map(),
+          forEachRow: async () => {},
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/security/aggregates", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+          body: JSON.stringify({
+            filters: { status: { mode: "include", values: ["200"] } },
+            sections: ["bot_efficiency"],
+            start_time: "2026-11-05T00:00:00Z",
+            end_time: "2026-11-06T00:00:00Z",
+          }),
+        }));
+        expect(res?.status).toBe(200);
+        expect(await res!.json()).toMatchObject({ bot_efficiency: [] });
+        expect(maxBytesSeen.some(([c, p]) => c === 16 * 1024 * 1024 && p === 16 * 1024 * 1024)).toBe(true);
+        expect(maxBytesSeen.some(([c, p]) => c === 8 * 1024 * 1024 && p === 8 * 1024 * 1024)).toBe(true);
+      } finally {
+        evictSpy.mockRestore();
+      }
+    });
+
+    it("rethrows after exhausting bounded 16 MiB and 8 MiB chunked OOM retries", async () => {
+      setSecurityEngineClient(null);
+      const caps: number[] = [];
+      vi.mocked(ensureCloudRange).mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+        if (options?.fileKeys === undefined && options?.maxBytes === undefined && options?.projection?.maxBytes === undefined) {
+          throw new CloudBudgetError(
+            "over",
+            { unit: "bytes", needed: 120 * 1024 * 1024, limit: 64 * 1024 * 1024 },
+            [
+              { from: "2026-11-05T00:00:00Z", to: "2026-11-05T12:00:00Z", fileKeys: new Set(["f1"]) },
+              { from: "2026-11-05T12:00:00Z", to: "2026-11-06T00:00:00Z", fileKeys: new Set(["f2"]) },
+            ],
+          );
+        }
+        caps.push(Math.min(options?.maxBytes ?? 64 * 1024 * 1024, options?.projection?.maxBytes ?? 64 * 1024 * 1024));
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "status", "ip", "ua", "referer", "resp_bytes"]),
+          getCustomColumnTypes: () => new Map(),
+          forEachRow: async () => {
+            throw new Error("Out of Memory Error: could not allocate block of size 256.0 KiB");
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      await expect(handleCloudAnalyticalRequest(new Request("http://localhost/api/security/aggregates", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify({
+          filters: { status: { mode: "include", values: ["200"] } },
+          sections: ["bot_efficiency"],
+          start_time: "2026-11-05T00:00:00Z",
+          end_time: "2026-11-06T00:00:00Z",
+        }),
+      }))).rejects.toThrow("Out of Memory Error");
+      expect(caps).toEqual([64 * 1024 * 1024, 16 * 1024 * 1024, 8 * 1024 * 1024]);
+    });
   });
 
   it("answers unfiltered /network reads from summaries before any raw scan, over the scan's range and service", async () => {
