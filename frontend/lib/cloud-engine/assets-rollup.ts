@@ -1,5 +1,5 @@
 import { ASSET_KEY_VERSION, ASSET_SOURCES, computeSummaryFromDims, emptyAssetsAggregates, missingAssetFields, selectAssetsSections, type DimRowInput } from "./assets";
-import type { RollupResult } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, RollupResult } from "./dashboard/rollup-query";
 import { queryRollup } from "./dashboard/rollup-query";
 import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
@@ -147,6 +147,7 @@ export async function assetsFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   spec: SummarySpec | null = ASSETS_SUMMARY_SPEC,
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!assetsRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time ?? undefined);
@@ -175,6 +176,7 @@ export async function assetsFromRollup(
     residual: ASSETS_RESIDUAL,
     acceptPartId: strictFirstPass ? "assets-v3:strict-src" : "assets-v3",
     acceptPart: strictFirstPass ? acceptCapturedSource : currentAssetRecipe,
+    ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
   });
   if (
     !strictFirstPass &&
@@ -190,6 +192,7 @@ export async function assetsFromRollup(
       residual: ASSETS_RESIDUAL,
       acceptPartId: "assets-v3:strict-src",
       acceptPart: acceptCapturedSource,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
   }
   return result ? assetsAggregatesFromRollup(result, body) : null;

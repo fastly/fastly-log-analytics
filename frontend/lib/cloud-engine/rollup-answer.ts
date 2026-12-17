@@ -31,34 +31,34 @@ type Answer = (
 
 const network: Answer = (path, params, source, signal, options) =>
   networkFromRollup(path, params as NetworkQueryParams, source, signal, undefined, options);
-const performance: Answer = (path, params, source, signal) =>
-  performanceFromRollup(path, params as PerformanceRollupBody, source, signal);
+const performance: Answer = (path, params, source, signal, options) =>
+  performanceFromRollup(path, params as PerformanceRollupBody, source, signal, undefined, options);
 
-const security: Answer = (path, params, source, signal) =>
-  securityFromRollup(path, params as SecurityRollupBody, source, signal);
+const security: Answer = (path, params, source, signal, options) =>
+  securityFromRollup(path, params as SecurityRollupBody, source, signal, undefined, options);
 
 const ANSWERS: Record<string, Answer> = {
   "/api/network-health": network,
   "/api/network-quality": network,
   "/api/network/bundle": network,
-  "/api/origin/aggregates": (path, params, source, signal) =>
-    originFromRollup(path, params as OriginRollupBody, source, signal),
+  "/api/origin/aggregates": (path, params, source, signal, options) =>
+    originFromRollup(path, params as OriginRollupBody, source, signal, undefined, options),
   "/api/performance": performance,
   "/api/performance/aggregates": performance,
   "/api/security/aggregates": security,
   "/api/security/bundle": security,
   "/api/security/threat-intel": security,
-  "/api/assets/aggregates": (path, params, source, signal) =>
-    assetsFromRollup(path, params as AssetsRollupBody, source, signal),
+  "/api/assets/aggregates": (path, params, source, signal, options) =>
+    assetsFromRollup(path, params as AssetsRollupBody, source, signal, undefined, options),
   "/api/cmcd/aggregates": (_path, params, source, signal) =>
     cmcdFromRollup(params as CmcdQueryParams, source, signal),
   "/api/rum/analytics": (_path, params, source, signal, options) =>
     queryRumWireFromRollup(source, { ...(params as RumQueryParams), signal }, options),
-  "/api/value/summary": (path, params, source, signal) =>
-    valueFromRollup(path, params as ValueRollupBody, source, signal),
+  "/api/value/summary": (path, params, source, signal, options) =>
+    valueFromRollup(path, params as ValueRollupBody, source, signal, undefined, options),
   // The adapter passes only unfiltered baselines; the window is read raw on the page.
-  "/api/insights": async (_path, body, source, signal): Promise<RollupResult | null> => {
-    const result = await insightsBaselineFromRollup(body as InsightsRequest, [], source, signal);
+  "/api/insights": async (_path, body, source, signal, options): Promise<RollupResult | null> => {
+    const result = await insightsBaselineFromRollup(body as InsightsRequest, [], source, signal, undefined, options);
     return result && insightsBaselineRollup(result);
   },
   "/api/insights/rollup": (_path, body, source, signal) =>

@@ -465,19 +465,20 @@ describe("adapter.ts domain route dispatching", () => {
       bytes_in: 0, bytes_deleted: bytes, bytes_deleted_complete: true,
     });
     const fosUsage = [deletion(40, 9_000), deletion(1, 2_000), deletion(1 / 48, 500)];
+    const periodFrom = now - rangeDays * 86_400_000;
     const input = {
       ...fixtureUsageInput,
       telemetryCoverage: { fos_usage: true },
       rows: {
         ...fixtureUsageInput.rows,
-        fos_usage: rangeDays >= 30 ? fosUsage : [],
+        fos_usage: fosUsage.filter((row) => row.timestamp >= periodFrom),
       },
     };
     const summary = usage.summarizeUsage(input);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({ ...summary, input, summary, lines: [], totalUsd: 0 });
     const fetchKind = vi
       .spyOn(usage, "fetchUsageKindWithCoverage")
-      .mockResolvedValue({ rows: fosUsage, complete: true });
+      .mockResolvedValue({ rows: fosUsage.filter((row) => row.timestamp < periodFrom), complete: true });
     vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
       intervals: [],
       complete: true,
@@ -511,7 +512,7 @@ describe("adapter.ts domain route dispatching", () => {
     });
     const range = { from: now - (30 + rangeDays) * 86_400_000, to: now };
     expect(fetchKind).toHaveBeenCalledTimes(1);
-    expect(fetchKind.mock.calls[0][1]).toEqual(range);
+    expect(fetchKind.mock.calls[0][1]).toEqual({ from: range.from, to: periodFrom });
     expect(vi.mocked(usage.fetchIngestDeletedIntervals).mock.calls[0][0]).toEqual(range);
   });
 
@@ -520,9 +521,21 @@ describe("adapter.ts domain route dispatching", () => {
     const day = 86_400_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const currentFosRows = [400, 1500].map((bytes_deleted) => ({
+      ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS" as const, dataset: "raw_request",
+      timestamp: now - day, bytes_deleted, bytes_deleted_complete: true,
+    }));
+    const currentInput = {
+      ...fixtureUsageInput,
+      telemetryCoverage: { fos_usage: true },
+      rows: {
+        ...fixtureUsageInput.rows,
+        fos_usage: currentFosRows,
+      },
+    };
+    const summary = usage.summarizeUsage(currentInput);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input: currentInput, summary, lines: [], totalUsd: 0,
     });
     vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
       intervals: [], complete: true, snapshotId: "snap-1", observedAt: now, provenance: "cloud:inventory",
@@ -539,10 +552,7 @@ describe("adapter.ts domain route dispatching", () => {
       ] }), options),
     );
     vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
-      rows: [400, 1500].map((bytes_deleted) => ({
-        ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS", dataset: "raw_request",
-        timestamp: now - day, bytes_deleted, bytes_deleted_complete: true,
-      })),
+      rows: [],
       complete: true,
     });
     const response = await handleCloudAnalyticalRequest(
@@ -617,12 +627,13 @@ describe("adapter.ts domain route dispatching", () => {
     const now = fixtureUsageInput.now;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const input = { ...fixtureUsageInput, rows: { ...fixtureUsageInput.rows, fos_usage: [] } };
+    const summary = usage.summarizeUsage(input);
     let summaryDone = false;
     vi.spyOn(usage, "fetchUsageSummary").mockImplementation(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
       summaryDone = true;
-      return { ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0 };
+      return { ...summary, input, summary, lines: [], totalUsd: 0 };
     });
     const startedEarly: string[] = [];
     vi.spyOn(usage, "fetchCloudStorageInventory").mockImplementation(async () => {
@@ -684,9 +695,18 @@ describe("adapter.ts domain route dispatching", () => {
     const now = fixtureUsageInput.now;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const rumFosRows = [{
+      ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE" as const, dataset: "raw_rum",
+      timestamp: now - 5000, bytes_deleted: 700, bytes_deleted_complete: true,
+    }];
+    const rumInput = {
+      ...fixtureUsageInput,
+      telemetryCoverage: { fos_usage: true },
+      rows: { ...fixtureUsageInput.rows, fos_usage: rumFosRows },
+    };
+    const summary = usage.summarizeUsage(rumInput);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input: rumInput, summary, lines: [], totalUsd: 0,
     });
     const requestedAt = now - 3_600_000;
     const snapshot_id = `snap-${requestedAt / 1000}-abcd`;
@@ -707,8 +727,7 @@ describe("adapter.ts domain route dispatching", () => {
       ] }), options),
     );
     vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
-      rows: [{ ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE", dataset: "raw_rum",
-        timestamp: now - 5000, bytes_deleted: 700, bytes_deleted_complete: true }],
+      rows: [],
       complete: true,
     });
     const response = await handleCloudAnalyticalRequest(
@@ -724,9 +743,23 @@ describe("adapter.ts domain route dispatching", () => {
     const now = fixtureUsageInput.now;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const exactFosRows = [{
+      ...fixtureUsageInput.rows.fos_usage[0],
+      op: "DELETE_OBJECTS" as const,
+      dataset: "raw_request",
+      timestamp: now - 60_000,
+      bytes_in: 0,
+      bytes_deleted: 700,
+      bytes_deleted_complete: true,
+    }];
+    const exactInput = {
+      ...fixtureUsageInput,
+      telemetryCoverage: { fos_usage: true },
+      rows: { ...fixtureUsageInput.rows, fos_usage: exactFosRows },
+    };
+    const summary = usage.summarizeUsage(exactInput);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input: exactInput, summary, lines: [], totalUsd: 0,
     });
     vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
       intervals: [],
@@ -736,15 +769,7 @@ describe("adapter.ts domain route dispatching", () => {
       provenance: "cloud:inventory",
     });
     vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
-      rows: [{
-        ...fixtureUsageInput.rows.fos_usage[0],
-        op: "DELETE_OBJECTS",
-        dataset: "raw_request",
-        timestamp: now - 60_000,
-        bytes_in: 0,
-        bytes_deleted: 700,
-        bytes_deleted_complete: true,
-      }],
+      rows: [],
       complete: true,
     });
     vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
@@ -840,9 +865,10 @@ describe("adapter.ts domain route dispatching", () => {
     const now = fixtureUsageInput.now;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const input = { ...fixtureUsageInput, rows: { ...fixtureUsageInput.rows, fos_usage: [] } };
+    const summary = usage.summarizeUsage(input);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input, summary, lines: [], totalUsd: 0,
     });
     const intervals = Array.from({ length: 257 }, (_, index) => ({
       id: `raw_request:raw/${index}.zst`,
@@ -890,9 +916,24 @@ describe("adapter.ts domain route dispatching", () => {
     const observedAt = now - 3_600_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const compactFosRows = [{
+      ...fixtureUsageInput.rows.fos_usage[0],
+      op: "DELETE_OBJECTS" as const,
+      dataset: "pq_request",
+      caller: "worker:request_compact",
+      timestamp: now - 1_800_000,
+      bytes_in: 0,
+      bytes_deleted: 400,
+      bytes_deleted_complete: true,
+    }];
+    const compactInput = {
+      ...fixtureUsageInput,
+      telemetryCoverage: { fos_usage: true },
+      rows: { ...fixtureUsageInput.rows, fos_usage: compactFosRows },
+    };
+    const summary = usage.summarizeUsage(compactInput);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input: compactInput, summary, lines: [], totalUsd: 0,
     });
     vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
       intervals: [
@@ -927,16 +968,7 @@ describe("adapter.ts domain route dispatching", () => {
       provenance: "cloud:inventory",
     });
     vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
-      rows: [{
-        ...fixtureUsageInput.rows.fos_usage[0],
-        op: "DELETE_OBJECTS",
-        dataset: "pq_request",
-        caller: "worker:request_compact",
-        timestamp: now - 1_800_000,
-        bytes_in: 0,
-        bytes_deleted: 400,
-        bytes_deleted_complete: true,
-      }],
+      rows: [],
       complete: true,
     });
     vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
@@ -1137,7 +1169,20 @@ describe("adapter.ts domain route dispatching", () => {
       const input = {
         ...fixtureUsageInput,
         telemetryCoverage: { fos_usage: true },
-        rows: { ...fixtureUsageInput.rows, fos_usage: [] },
+        rows: {
+          ...fixtureUsageInput.rows,
+          fos_usage: [
+            {
+              ...fixtureUsageInput.rows.fos_usage[0],
+              op: "DELETE_OBJECTS" as const,
+              dataset: "pq_request",
+              timestamp: from,
+              bytes_in: 0,
+              bytes_deleted: BYTES_PER_GB,
+              bytes_deleted_complete: true,
+            },
+          ],
+        },
       };
       const summary = usage.summarizeUsage(input);
       vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
@@ -1171,17 +1216,7 @@ describe("adapter.ts domain route dispatching", () => {
         provenance: "cloud:ingest_files",
       });
       vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({
-        rows: [
-          {
-            ...fixtureUsageInput.rows.fos_usage[0],
-            op: "DELETE_OBJECTS",
-            dataset: "pq_request",
-            timestamp: from,
-            bytes_in: 0,
-            bytes_deleted: BYTES_PER_GB,
-            bytes_deleted_complete: true,
-          },
-        ],
+        rows: [],
         complete: true,
       });
       const params = new URLSearchParams({
@@ -5848,7 +5883,19 @@ describe("adapter.ts domain route dispatching", () => {
         expect.objectContaining({ asn: "AS15169", matched_requests: 1, edge_avg: 55.25 }),
       ]);
       expect(vi.mocked(ensureCloudRange).mock.calls.map((c) => c[3])).toEqual([["rum"], ["request"]]);
-      expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]).toEqual({ serviceId: "svc-1", rumTables: ["vitals"] });
+      expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]).toEqual({
+        serviceId: "svc-1",
+        rumTables: ["vitals"],
+        prefetchedManifest: {
+          dataset: "rum",
+          from,
+          to,
+          manifest: {
+            complete: true,
+            files: [{ key: "processed/rum/client_vitals/f1.parquet", start: from, end: to, size: 100 }],
+          },
+        },
+      });
       expect(vi.mocked(ensureCloudRange).mock.calls[1]?.[0]).toBe(new Date(t0 - 600_000).toISOString());
       expect(vi.mocked(ensureCloudRange).mock.calls[1]?.[1]).toBe(new Date(t1 + 600_000).toISOString());
 
@@ -6048,9 +6095,10 @@ describe("adapter.ts domain route dispatching", () => {
     const from = "2026-11-10T00:00:00.000Z";
     const to = "2026-11-11T00:00:00.000Z";
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
-    const summary = usage.summarizeUsage(fixtureUsageInput);
+    const input = { ...fixtureUsageInput, rows: { ...fixtureUsageInput.rows, fos_usage: [] } };
+    const summary = usage.summarizeUsage(input);
     vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
-      ...summary, input: fixtureUsageInput, summary, lines: [], totalUsd: 0,
+      ...summary, input, summary, lines: [], totalUsd: 0,
     });
     vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({ rows: [], complete: true });
     vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({

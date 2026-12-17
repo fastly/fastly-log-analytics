@@ -1,4 +1,4 @@
-import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, RollupAgg, RollupResult } from "./dashboard/rollup-query";
 import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rollupGroup } from "./dashboard/rollup-query";
 import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
@@ -227,6 +227,7 @@ export async function performanceFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   spec: SummarySpec | null = PERFORMANCE_SUMMARY_SPEC,
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!performanceRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time ?? undefined);
@@ -254,6 +255,7 @@ export async function performanceFromRollup(
       residual: PERFORMANCE_RESIDUAL,
       acceptPart,
       acceptPartId,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     }),
     needAsns ? loadAsnNames() : Promise.resolve(null),
   ]);

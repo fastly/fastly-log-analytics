@@ -72,6 +72,9 @@ export type BotsSectionProps = {
   setFingerprintVisibility?: Dispatch<SetStateAction<ColumnVisibilityState>>
   onFingerprintVisChange?: (id: string, vis: boolean) => void
   activeOptInSections?: readonly string[]
+  optInLoading?: boolean
+  optInFetching?: boolean
+  optInError?: Error | null
   summary?: SummaryQueryState
   hasActiveFilters?: boolean
 }
@@ -99,6 +102,9 @@ export function BotsSection({
   setFingerprintVisibility,
   onFingerprintVisChange,
   activeOptInSections,
+  optInLoading,
+  optInFetching,
+  optInError,
   summary,
   hasActiveFilters = false,
 }: BotsSectionProps) {
@@ -304,9 +310,9 @@ export function BotsSection({
             helpTitle={help.title}
             helpContent={help.body}
             data={data?.[card.section]}
-            isLoading={sum.isLoading}
-            isFetching={sum.isFetching}
-            error={sumErr}
+            isLoading={optInLoading ?? sum.isLoading}
+            isFetching={optInFetching ?? sum.isFetching}
+            error={(optInError ?? sumErr) as AnalyticsCardError | null}
             loadingMessage={card.loadingMessage}
             emptyMessage={card.emptyMessage}
             optInFieldId={card.optInFieldId}

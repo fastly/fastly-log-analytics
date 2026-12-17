@@ -13,7 +13,7 @@ import { client, extractApiError } from '@/lib/api'
 import { Shield } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
-import { mergeRollupMeta, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
+import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
@@ -40,12 +40,7 @@ const securityTabParser = parseAsStringLiteral(SECURITY_TABS).withDefault('waf-a
 
 type SecuritySections = NonNullable<components['schemas']['SecurityAggregatesRequest']['sections']>
 const SECURITY_SECTIONS: SecuritySections = [...SECURITY_SSR_SECTIONS, 'proxies']
-// Row-level sections, read apart so the distributions paint first: Cloud answers them from the
-// bot, header-IP and proxy summary rows when unfiltered, or from raw Parquet when summaries predate them.
-const RAW_SECTIONS: SecuritySections = ['wellknown_bots', 'bot_efficiency', 'top_ips_header', 'proxies']
-const SUMMARY_SECTIONS = SECURITY_SECTIONS.filter((s) => !RAW_SECTIONS.includes(s))
 const WAF_ACTIVITY_SECTIONS: SecuritySections = SECURITY_SECTIONS.filter((s) => s !== 'proxies')
-const WAF_ACTIVITY_RAW_SECTIONS: SecuritySections = ['wellknown_bots', 'bot_efficiency', 'top_ips_header']
 const PROXIES_SECTIONS: SecuritySections = ['proxies']
 
 type SecurityFilters = components['schemas']['SecurityAggregatesRequest']['filters']
@@ -97,11 +92,6 @@ function SecurityBody({
     [activeFieldsReady, isFieldActive],
   )
   const activeOptInKey = activeOptInSections.join(',')
-  const summarySections = React.useMemo<SecuritySections>(
-    () => (activeOptInKey ? [...SUMMARY_SECTIONS, ...activeOptInSections] : SUMMARY_SECTIONS),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeOptInKey],
-  )
   const wafActivitySections = React.useMemo<SecuritySections>(
     () => (activeOptInKey ? [...WAF_ACTIVITY_SECTIONS, ...activeOptInSections] : WAF_ACTIVITY_SECTIONS),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -110,7 +100,6 @@ function SecurityBody({
 
   const cloudMode = isCloudMode()
   const unfiltered = !hasFilterValues(filterPayload)
-  const rollupFirst = cloudMode && unfiltered
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const fetchSecurity = async (sections: SecuritySections, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) => {
     if (!cloudMode && unfiltered) {
@@ -137,29 +126,27 @@ function SecurityBody({
     return data
   }
 
-  // Defer the `proxies` section (geo/RTT columns) until the Proxy Watchdog tab is active.
-  const mainSections = rollupFirst ? WAF_ACTIVITY_RAW_SECTIONS : wafActivitySections
-
-  const rollupQuery = useAnalyticsReportQuery<SecurityData | undefined>({
-    namespace: ['security', 'aggregates', 'rollup'],
-    serviceId: activeServiceId,
-    filterPayload,
-    range,
-    keyParts: [bucketSeconds, summarySections],
-    queryOptions: { enabled: rollupFirst && activeFieldsSettled },
-    queryFn: ({ rangeBody, signal }) => fetchSecurity(summarySections, rangeBody, signal),
-  })
-
   const securityQuery = useAnalyticsReportQuery<SecurityData | undefined>({
     namespace: ['security', 'aggregates'],
     serviceId: activeServiceId,
     filterPayload,
     range,
     keyParts: cloudMode
-      ? [bucketSeconds, mainSections]
-      : [bucketSeconds, activeOptInKey || false],
-    queryOptions: { enabled: activeFieldsSettled && (!rollupFirst || rollupQuery.isSuccess || rollupQuery.isError) },
-    queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
+      ? [bucketSeconds, wafActivitySections]
+      : [bucketSeconds, false],
+    queryOptions: { enabled: cloudMode ? activeFieldsSettled : true },
+    queryFn: ({ rangeBody, signal }) =>
+      fetchSecurity(cloudMode ? wafActivitySections : WAF_ACTIVITY_SECTIONS, rangeBody, signal),
+  })
+
+  const optInQuery = useAnalyticsReportQuery<SecurityData | undefined>({
+    namespace: ['security', 'aggregates', 'opt-in'],
+    serviceId: activeServiceId,
+    filterPayload,
+    range,
+    keyParts: [bucketSeconds, activeOptInKey],
+    queryOptions: { enabled: !cloudMode && activeOptInSections.length > 0 },
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(activeOptInSections, rangeBody, signal),
   })
 
   const watchdogEnabled = !activeFieldsReady || isFieldActive('rtt_min') || (cloudMode && isFieldActive('tcpi_min_rtt'))
@@ -174,18 +161,17 @@ function SecurityBody({
   })
 
   const rawData = securityQuery.data
-  const rollupData = rollupFirst ? rollupQuery.data : undefined
   const data = React.useMemo(
-    () => (rollupData ? ({ ...rawData, ...rollupData } as SecurityData) : rawData),
-    [rawData, rollupData],
+    () => (!cloudMode && optInQuery.data ? ({ ...rawData, ...optInQuery.data } as SecurityData) : rawData),
+    [cloudMode, rawData, optInQuery.data],
   )
-  const rowRollup = rollupFirst ? readRollupMeta(rawData) : undefined
-  const rollup = mergeRollupMeta(readRollupMeta(rollupData), rowRollup)
-  const summary: SummaryQueryState | undefined = rollupFirst
+  const isCloudUnfiltered = cloudMode && unfiltered
+  const rollup = isCloudUnfiltered ? readRollupMeta(rawData) : undefined
+  const summary: SummaryQueryState | undefined = isCloudUnfiltered
     ? {
-        isLoading: rollupQuery.isLoading,
-        isFetching: rollupQuery.isFetching,
-        error: rollupQuery.error ?? null,
+        isLoading: securityQuery.isLoading,
+        isFetching: securityQuery.isFetching,
+        error: securityQuery.error ?? null,
         rollup,
       }
     : undefined
@@ -212,7 +198,7 @@ function SecurityBody({
 
       <TabsContent value="waf-activity" className="space-y-6">
         <RollupDataThroughSlot
-          reserve={rollupFirst}
+          reserve={isCloudUnfiltered}
           meta={rollup}
         />
         {data?._approx === true && (
@@ -238,6 +224,9 @@ function SecurityBody({
           setBotEfficiencyVisibility={setBotEfficiencyVisibility}
           onBotEfficiencyVisChange={onBotEfficiencyVisChange}
           activeOptInSections={activeOptInSections}
+          optInLoading={!cloudMode && activeOptInSections.length > 0 ? optInQuery.isLoading : undefined}
+          optInFetching={!cloudMode && activeOptInSections.length > 0 ? optInQuery.isFetching : undefined}
+          optInError={!cloudMode && activeOptInSections.length > 0 ? (optInQuery.error ?? null) : undefined}
         />
         <HeaderAnomaliesSection
           {...qCommon}
@@ -260,7 +249,7 @@ function SecurityBody({
 
       <TabsContent value="proxy-watchdog">
         <RollupDataThroughSlot
-          reserve={rollupFirst}
+          reserve={isCloudUnfiltered}
           meta={readRollupMeta(proxiesQuery.data)}
           className="mb-6"
         />

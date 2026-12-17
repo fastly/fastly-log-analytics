@@ -6,7 +6,7 @@ import type { FileSource } from "./dashboard/engine";
 import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
-import { bucketMs, planSummaryFirstRollup } from "./dashboard/rollup-query";
+import { bucketMs, planSummaryFirstRollup, type PrefetchedRollupManifest } from "./dashboard/rollup-query";
 import { SUMMARY_VERSION } from "./dashboard/summaries";
 import {
   defineSummarySpec,
@@ -422,6 +422,7 @@ type PendingSecurityBatch = {
   fromMs: number;
   toMs: number;
   hourly: boolean;
+  manifest?: PrefetchedRollupManifest;
   waiters: Array<{
     spec: SummarySpec | null;
     cancelled: boolean;
@@ -709,18 +710,21 @@ async function executeSecurityRollupQuery(
   spec: SummarySpec | null,
   controller: AbortController,
   callEpoch: number,
+  manifest?: PrefetchedRollupManifest,
 ): Promise<SecurityRollup | null> {
   activeSecurityRollupControllers.add(controller);
   try {
     const from = new Date(fromMs).toISOString();
     const to = new Date(toMs).toISOString();
-    const { raw, summaries } = await fetchSecurityManifestShared(
-      source,
-      from,
-      to,
-      controller.signal,
-      callEpoch,
-    );
+    const { raw, summaries } = manifest
+      ? { raw: manifest.raw, summaries: manifest.summaries }
+      : await fetchSecurityManifestShared(
+          source,
+          from,
+          to,
+          controller.signal,
+          callEpoch,
+        );
     controller.signal.throwIfAborted();
     if (callEpoch !== securityRollupEpoch) throw abortError();
     if (!raw.complete || !summaries.complete) return null;
@@ -734,7 +738,7 @@ async function executeSecurityRollupQuery(
       const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
       if (!plan || plan.files.length === 0) return null;
       const unbundledCount = plan.files.filter(
-        (use) => !use.file.key.includes("/day_bundle=") && !use.file.key.includes("/hour_bundle="),
+        (use) => !use.file.key.includes("/day_bundle="),
       ).length;
       const effectiveSpec =
         spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
@@ -798,6 +802,7 @@ function launchSharedQuery(
   hourly: boolean,
   spec: SummarySpec | null,
   callEpoch: number,
+  manifest?: PrefetchedRollupManifest,
 ): InflightSecurityQuery {
   const controller = new AbortController();
   const created: InflightSecurityQuery = {
@@ -808,7 +813,7 @@ function launchSharedQuery(
     settled: false,
     promise: undefined as unknown as Promise<SecurityRollup | null>,
   };
-  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, hourly, spec, controller, callEpoch).finally(() => {
+  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, hourly, spec, controller, callEpoch, manifest).finally(() => {
     created.settled = true;
     const list = inflightSecurityQueries.get(key);
     if (!list) return;
@@ -838,7 +843,7 @@ function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): vo
   const mergedSpec = mergeSummarySpecs(active.map((waiter) => waiter.spec));
   const shared =
     findInflightQuery(key, batch.callEpoch, mergedSpec) ??
-    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, batch.hourly, mergedSpec, batch.callEpoch);
+    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, batch.hourly, mergedSpec, batch.callEpoch, batch.manifest);
   for (const waiter of active) {
     joinSharedWork(shared, waiter.signal).then(waiter.resolve, waiter.reject);
   }
@@ -846,9 +851,9 @@ function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): vo
 
 export async function querySecurityRollup(
   source: Source,
-  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null },
+  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null; manifest?: PrefetchedRollupManifest },
 ): Promise<SecurityRollup | null> {
-  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS) } = range;
+  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS), manifest } = range;
   signal?.throwIfAborted();
   const callEpoch = securityRollupEpoch;
   const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}\0${hourly ? 1 : 0}`;
@@ -858,9 +863,11 @@ export async function querySecurityRollup(
   }
   let batch = pendingSecurityBatches.get(key);
   if (!batch) {
-    batch = { callEpoch, source, fromMs, toMs, hourly, waiters: [] };
+    batch = { callEpoch, source, fromMs, toMs, hourly, ...(manifest ? { manifest } : {}), waiters: [] };
     pendingSecurityBatches.set(key, batch);
     queueMicrotask(() => flushPendingSecurityBatch(key, batch!));
+  } else if (manifest && !batch.manifest) {
+    batch.manifest = manifest;
   }
   return new Promise((resolve, reject) => {
     const waiter: PendingSecurityBatch["waiters"][number] = {
@@ -1313,6 +1320,7 @@ export async function securityFromRollup(
   signal?: AbortSignal,
   spec: SummarySpec | null = THREAT_INTEL_PATH.test(path)
     ? SECURITY_THREAT_INTEL_SUMMARY_SPEC : securitySummarySpec(body.sections),
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!securityRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time ?? undefined);
@@ -1322,7 +1330,14 @@ export async function securityFromRollup(
   const expanded = threatIntel ? null : expandSecuritySections(body.sections);
   const hourly = Boolean(expanded?.has("ipv6_adoption"));
   const [rollup] = await Promise.all([
-    querySecurityRollup(source, { fromMs, toMs, hourly, signal, spec }),
+    querySecurityRollup(source, {
+      fromMs,
+      toMs,
+      hourly,
+      signal,
+      spec,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+    }),
     expanded?.has("proxies") ? loadAsnNames() : Promise.resolve(null),
   ]);
   if (!rollup) return null;

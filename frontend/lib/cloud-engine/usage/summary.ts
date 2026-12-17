@@ -109,6 +109,33 @@ const API_TELEMETRY_COLUMNS = [
   "files_fetched",
 ] as const;
 
+export const CRON_RUN_USAGE_COLUMNS = [
+  "timestamp",
+  "event_id",
+  "started_at",
+  "cron_kind",
+  "outcome",
+  "vcpu_ms",
+  "cache_lookups",
+  "backend_requests_used",
+  "details_json",
+  "idle_ticks",
+  "idle_vcpu_ms",
+  "run_id",
+  "trigger",
+  "worker_executions",
+  "listed_files",
+  "converted_files",
+  "deleted_files",
+  "rows_written",
+  "lines_read",
+  "bytes_written",
+  "parquet_files_written",
+  "kv_ops",
+  "cache_replaces",
+  "purges",
+] as const;
+
 const INITIAL_INVENTORY_LOOKBACK_DAYS = 2;
 const DEFAULT_INVENTORY_LOOKBACK_DAYS = 30;
 const INVENTORY_TTL_MS = 60_000;
@@ -1916,7 +1943,9 @@ export async function fetchUsageInput(
           : read(kind, cronRunsRange, {
               ...resolvedIdentity,
               signal,
-              rangeProject: false,
+              columns: CRON_RUN_USAGE_COLUMNS,
+              rangeProject: true,
+              sort: false,
             }),
     ),
   ]);
@@ -2022,12 +2051,14 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
     {
       ...resolvedIdentity,
       signal,
-      rangeProject: kind === "fos_usage" || kind === "api_telemetry",
+      rangeProject: kind === "fos_usage" || kind === "api_telemetry" || kind === "cron_runs",
       ...(kind === "fos_usage"
         ? { columns: FOS_USAGE_COLUMNS, sort: false }
         : kind === "api_telemetry"
           ? { columns: API_TELEMETRY_COLUMNS, sort: false }
-          : {}),
+          : kind === "cron_runs"
+            ? { columns: CRON_RUN_USAGE_COLUMNS, sort: false }
+            : {}),
     },
   );
   assertOpsEpoch(startOpsEpoch, signal);

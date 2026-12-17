@@ -9,7 +9,7 @@ import { server } from '@/__tests__/helpers/msw/handlers'
 import { getApiBase } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import SecurityClient from '@/app/security/_sections/SecurityClient'
-import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
+import { useFilterStore, useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 
 const layout = vi.hoisted(() => ({ filterPayload: {} as Record<string, unknown> }))
 
@@ -40,10 +40,10 @@ const ALL_SECTIONS = [
   'fingerprint_coverage', 'req_size_dist', 'top_ips_header', 'ipv6_adoption', 'proxy_dist', 'conn_reuse_dist', 'proxies',
 ]
 const WAF_ACTIVITY_SECTIONS = ALL_SECTIONS.filter((s) => s !== 'proxies')
-const WAF_ACTIVITY_RAW_SECTIONS = ['wellknown_bots', 'bot_efficiency', 'top_ips_header']
 
 const summaryAnswer = {
   ngwaf_configured: false, ngwaf_verified_bots: [], ngwaf_verified_bots_ts: [],
+  wellknown_bots: [], bot_efficiency: [], top_ips_header: [],
   tls_fingerprints: [{ fingerprint: 'abc123', ip_count: 12, request_count: 1234 }],
   fingerprint_coverage: { tls_ciphers_sha: 0.5 },
   req_size_dist: [{ bucket: '0-256B', count: 7 }],
@@ -54,10 +54,9 @@ const summaryAnswer = {
 
 const meta = {
   data_from: '2027-01-15T08:00:00.000Z', data_through: '2027-01-15T09:45:00.000Z',
-  approximate: ['tls_fingerprints.ip_count'], lower_bound: ['tls_fingerprints.request_count', 'req_size_dist', 'proxy_dist'],
+  approximate: ['tls_fingerprints.ip_count', 'bot_efficiency.referrals'],
+  lower_bound: ['tls_fingerprints.request_count', 'req_size_dist', 'proxy_dist', 'wellknown_bots'],
 }
-
-const never = () => new Promise<never>(() => {})
 
 function recordPosts(answer: (sections: string[] | undefined) => Promise<unknown> | unknown) {
   const sections: (string[] | undefined)[] = []
@@ -81,9 +80,9 @@ afterEach(() => {
 })
 
 describe('SecurityClient on Cloud', () => {
-  it('paints summary-served sections while the row-level ones load, with ≈ and ≥ marks', async () => {
+  it('fetches all WAF Activity sections in a single POST with ≈ and ≥ marks', async () => {
     setCloudModeRuntime(true)
-    const sections = recordPosts((asked) => asked?.includes('wellknown_bots') ? never() : { ...summaryAnswer, rollup: meta })
+    const sections = recordPosts(() => ({ ...summaryAnswer, rollup: meta }))
     renderWithQuery(<SecurityClient />, { withNuqs: true })
 
     const slot = screen.getByTestId('rollup-data-through-slot')
@@ -92,35 +91,13 @@ describe('SecurityClient on Cloud', () => {
     const row = (await screen.findByText('abc123')).closest('tr')!
     expect(within(row).getByText('≈12')).toBeInTheDocument()
     expect(within(row).getByText('≥1,234')).toBeInTheDocument()
+    expect(screen.getByText('Well-Known Bots (≥ counts)')).toBeInTheDocument()
+    expect(screen.getByText('Bot & Crawler Cost vs. Referrals (≈ referrals)')).toBeInTheDocument()
     expect(screen.getByText('Request Header Size Distribution (≥ counts)')).toBeInTheDocument()
     expect(screen.getByText('Proxy/Anonymizer Breakdown (≥ counts)')).toBeInTheDocument()
     expect(screen.getByText('Connection Reuse (Requests per Connection)')).toBeInTheDocument()
     expect(screen.getAllByTestId('plot').map((plot) => plot.textContent)).toContain(JSON.stringify([['0-256B'], [7]]))
-    expect(sections).toEqual(expect.arrayContaining([
-      WAF_ACTIVITY_SECTIONS.filter((s) => !WAF_ACTIVITY_RAW_SECTIONS.includes(s)),
-      WAF_ACTIVITY_RAW_SECTIONS,
-    ]))
-    expect(screen.getByText('Loading well-known bots...')).toBeInTheDocument()
-    expect(screen.getByText('Loading oversized request headers...')).toBeInTheDocument()
-    expect(screen.queryByText('Loading TLS fingerprints...')).not.toBeInTheDocument()
-    expect(screen.queryByText('Loading IPv6 adoption data...')).not.toBeInTheDocument()
-  })
-
-  it('marks the row-level sections Cloud answered from summaries', async () => {
-    setCloudModeRuntime(true)
-    const rowMeta = {
-      data_from: '2027-01-15T08:00:00.000Z', data_through: '2027-01-15T09:30:00.000Z',
-      approximate: ['bot_efficiency.referrals'], lower_bound: ['wellknown_bots'],
-    }
-    recordPosts((asked) => asked?.includes('wellknown_bots')
-      ? { wellknown_bots: [], bot_efficiency: [], top_ips_header: [], rollup: rowMeta }
-      : { ...summaryAnswer, rollup: meta })
-    renderWithQuery(<SecurityClient />, { withNuqs: true })
-
-    expect(await screen.findByText('Well-Known Bots (≥ counts)')).toBeInTheDocument()
-    expect(screen.getByText('Bot & Crawler Cost vs. Referrals (≈ referrals)')).toBeInTheDocument()
-    expect(await screen.findByText('Request Header Size Distribution (≥ counts)')).toBeInTheDocument()
-    expect(within(screen.getAllByTestId('rollup-data-through-slot')[0]).getByText(/Data through 09:30/)).toBeInTheDocument()
+    expect(sections).toEqual([WAF_ACTIVITY_SECTIONS])
   })
 
   it('keeps one raw read, with no summary labels, when a filter is applied', async () => {
@@ -155,7 +132,7 @@ describe('SecurityClient on Cloud', () => {
   it('waits for pending bootstrap active log fields before fetching /api/security/aggregates so opt-in tls_ciphers does not cause duplicate fetches', async () => {
     setCloudModeRuntime(true)
     useServiceStore.setState({ activeServiceId: 'svc-1', isInitialized: true })
-    const queryClient = createTestQueryClient({ queries: { retry: false } })
+    const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 60_000 } })
     let releaseBootstrap!: () => void
     const bootstrapGate = new Promise<void>((resolve) => { releaseBootstrap = resolve })
     const sections: (string[] | undefined)[] = []
@@ -172,9 +149,7 @@ describe('SecurityClient on Cloud', () => {
       http.post(`${getApiBase()}/api/security/aggregates`, async ({ request }) => {
         const body = await request.json() as { sections?: string[] }
         sections.push(body.sections)
-        return HttpResponse.json(body.sections?.includes('wellknown_bots')
-          ? { wellknown_bots: [], bot_efficiency: [], top_ips_header: [] }
-          : { ...summaryAnswer, tls_ciphers: [], rollup: meta })
+        return HttpResponse.json({ ...summaryAnswer, tls_ciphers: [], rollup: meta })
       }),
     )
 
@@ -185,12 +160,58 @@ describe('SecurityClient on Cloud', () => {
 
       releaseBootstrap()
       await screen.findByText('abc123')
-      expect(sections).toHaveLength(2)
-      expect(sections).toEqual(expect.arrayContaining([
-        [...WAF_ACTIVITY_SECTIONS.filter((s) => !WAF_ACTIVITY_RAW_SECTIONS.includes(s)), 'tls_ciphers'],
-        WAF_ACTIVITY_RAW_SECTIONS,
-      ]))
+      expect(sections).toEqual([[...WAF_ACTIVITY_SECTIONS, 'tls_ciphers']])
     } finally {
+      useServiceStore.setState({ activeServiceId: null, isInitialized: false })
+    }
+  })
+})
+
+describe('SecurityClient High-Scale SSR key alignment', () => {
+  it('reuses the SSR-seeded main security cache when tls_cipher is active and fetches only tls_ciphers', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-15T10:00:00Z') })
+    setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: 'svc-1', isInitialized: true })
+    const prevFilterState = useFilterStore.getState()
+    useFilterStore.setState({
+      relativeRange: '24h',
+      isAutoRange: true,
+      startTime: '2027-01-14T10:00:00Z',
+      endTime: '2027-01-15T10:00:00Z',
+    })
+    const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 60_000 } })
+    queryClient.setQueryData(
+      ['bootstrap'],
+      {
+        runtime_mode: 'high_scale',
+        active_service_id: 'svc-1',
+        services: [{ service_id: 'svc-1', name: 'Demo', active_log_field_ids: ['tls_cipher', 'tls_ciphers_sha'] }],
+        settings: {},
+      },
+    )
+    const nowIso = '2027-01-15T10:00:00Z'
+    queryClient.setQueryData(
+      ['security', 'aggregates', 'svc-1', '24h', nowIso, {}, 3600, false],
+      summaryAnswer,
+    )
+    const bundleCalls: (string[] | null)[] = []
+    server.use(
+      http.get(`${getApiBase()}/api/security/bundle`, ({ request }) => {
+        const url = new URL(request.url)
+        bundleCalls.push(url.searchParams.getAll('sections'))
+        return HttpResponse.json({
+          tls_ciphers: [{ cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 4, request_count: 40, share_pct: 100 }],
+        })
+      }),
+    )
+
+    try {
+      renderWithQuery(<SecurityClient nowServerStr="2027-01-15T10:00:00.000Z" />, { queryClient, withNuqs: true })
+      expect(await screen.findByText('TLS_AES_128_GCM_SHA256')).toBeInTheDocument()
+      expect(bundleCalls).toEqual([['tls_ciphers']])
+    } finally {
+      vi.useRealTimers()
+      useFilterStore.setState(prevFilterState)
       useServiceStore.setState({ activeServiceId: null, isInitialized: false })
     }
   })

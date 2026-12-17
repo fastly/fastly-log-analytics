@@ -2609,9 +2609,7 @@ async function runRollup(
       return raceAbort(existingMerged);
     }
     const unbundledCount = plan.files.filter(
-      (use) =>
-        !use.file.key.includes("/day_bundle=") &&
-        !use.file.key.includes("/hour_bundle="),
+      (use) => !use.file.key.includes("/day_bundle="),
     ).length;
     const effectiveSpec =
       spec && spec.wholeBelowBytes === undefined && unbundledCount > 8

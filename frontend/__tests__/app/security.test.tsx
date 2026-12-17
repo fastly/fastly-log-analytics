@@ -337,7 +337,9 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
     })
     const cipherRender = renderWithQuery(<SecurityClient />, { queryClient })
     await waitFor(() => {
-      const cipherSections = (mockGet.mock.calls.find((c) => c[0] === '/api/security/bundle')?.[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []
+      const cipherSections = mockGet.mock.calls
+        .filter((c) => c[0] === '/api/security/bundle')
+        .flatMap((c) => ((c[1] as { params?: { query?: { sections?: string[] } } })?.params?.query?.sections ?? []))
       expect(cipherSections).toContain('tls_ciphers')
     })
     expect(await screen.findByText('Client Cipher Breakdown')).toBeInTheDocument()

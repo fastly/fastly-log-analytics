@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ManifestFile } from "./dashboard/manifest";
-import { decodeRollup, mergeRollups, type RollupResult } from "./dashboard/rollup-query";
+import { clearRollupQueryCache, decodeRollup, mergeRollups, type PrefetchedRollupManifest, type RollupResult } from "./dashboard/rollup-query";
 import { browserSource } from "./dashboard/sources";
 import {
   FIXTURE_START,
@@ -129,6 +129,32 @@ describe("answerFromRollup", () => {
     expect(await answerFromRollup("/api/network-health", { ...health, filter_country: "US" }, source())).toBeNull();
     expect(await answerFromRollup("/api/network/bundle", { ...health, sections: ["shielding_analysis"] }, source())).toBeNull();
     expect(await answerFromRollup("/api/network/bundle", { ...health, sections: ["quality"] }, source())).not.toBeNull();
+  });
+
+  it.each([
+    ["/api/origin/aggregates", origin, originSource, (k: SummaryFixture["kind"]) => ORIGIN.files(k)],
+    ["/api/performance/aggregates", performance, source, (k: SummaryFixture["kind"]) => fixtureFiles(k)],
+    ["/api/security/aggregates", security, source, (k: SummaryFixture["kind"]) => fixtureFiles(k)],
+    ["/api/assets/aggregates", { ...range, sections: ["summary"] }, source, (k: SummaryFixture["kind"]) => fixtureFiles(k)],
+    ["/api/value/summary", { ...range, sections: ["overview"], chart_interval: "1 day" }, source, (k: SummaryFixture["kind"]) => fixtureFiles(k)],
+    ["/api/insights", insights, source, (k: SummaryFixture["kind"]) => fixtureFiles(k)],
+  ] as const)("reuses options.rollupManifest without re-listing manifests for %s", async (path, params, make, filesOf) => {
+    clearRollupQueryCache();
+    vi.useFakeTimers({ toFake: ["Date"], now: T1 });
+    const rollupManifest: PrefetchedRollupManifest = {
+      raw: { files: filesOf("raw"), complete: true },
+      summaries: { files: filesOf("window"), complete: true },
+    };
+    const wrapped = make();
+    const fetchJsonSpy = vi.fn(async (url: string) => {
+      throw new Error(`unexpected manifest fetch: ${url}`);
+    });
+    const noManifestSource = { ...wrapped, fetchJson: fetchJsonSpy };
+    const baseline = await answerFromRollup(path, params, make());
+    clearRollupQueryCache();
+    const fromPrefetch = await answerFromRollup(path, params, noManifestSource, undefined, { rollupManifest });
+    expect(fetchJsonSpy).not.toHaveBeenCalled();
+    expect(fromPrefetch).toStrictEqual(baseline);
   });
 });
 

@@ -1,5 +1,5 @@
 import type { Histogram } from "./dashboard/histogram";
-import type { RollupAgg, RollupResult } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, RollupAgg, RollupResult } from "./dashboard/rollup-query";
 import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rebucketSeries, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs } from "./dashboard/rollup-query";
 import { parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
@@ -548,6 +548,7 @@ export async function originFromRollup(
   signal?: AbortSignal,
   /** Null reads whole files; undefined picks the unfiltered or minute spec. */
   spec?: SummarySpec | null,
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!originRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time);
@@ -599,6 +600,7 @@ export async function originFromRollup(
     residual: ORIGIN_RESIDUAL,
     acceptPart,
     acceptPartId,
+    ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
   });
   if (!result) return null;
   return originAggregatesFromRollup(result, body);

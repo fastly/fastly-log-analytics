@@ -105,4 +105,64 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
       .toBe(200);
     expect(assetsFromRollup).not.toHaveBeenCalled();
   });
+
+  it("skips prefetching request rollup manifests for /api/cmcd/aggregates while still prefetching for request-summary routes", async () => {
+    const requestedUrls: string[] = [];
+    const createdWorkers: Array<{ onerror?: ((err: unknown) => void) | null }> = [];
+    vi.stubGlobal(
+      "Worker",
+      class {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((err: unknown) => void) | null = null;
+        constructor() {
+          createdWorkers.push(this);
+        }
+        postMessage(msg: { id: number; type: string }) {
+          if (msg.type === "rollup") {
+            queueMicrotask(() => {
+              this.onmessage?.({ data: { id: msg.id, type: "rollupResult", result: { served: "worker" } } });
+            });
+          }
+        }
+        terminate = vi.fn();
+      },
+    );
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("/api/log-extents")) {
+        return Response.json({ latest_log_at: "2026-11-06T00:00:00Z" });
+      }
+      if (url.includes("/api/services")) {
+        return Response.json({ services: [{ service_id: "svc-1", cmcd: { enabled: true } }] });
+      }
+      if (url.includes("/api/files")) {
+        return Response.json({ files: [], next_cursor: null, complete: true });
+      }
+      return Response.json({});
+    });
+
+    try {
+      const cmcdRes = await post("/api/cmcd/aggregates", {
+        sections: ["summary"],
+        start_time: "2026-11-05T00:00:00Z",
+        end_time: "2026-11-06T00:00:00Z",
+      }, "svc-1");
+      expect(await cmcdRes?.json()).toEqual({ served: "worker" });
+      const cmcdFileRequests = requestedUrls.filter((url) => url.includes("/api/files"));
+      expect(cmcdFileRequests).toEqual([]);
+
+      requestedUrls.length = 0;
+      const assetsRes = await post("/api/assets/aggregates", {
+        sections: ["summary"],
+        start_time: "2026-11-05T00:00:00Z",
+        end_time: "2026-11-06T00:00:00Z",
+      }, "svc-1");
+      expect(await assetsRes?.json()).toEqual({ served: "worker" });
+      const assetFileRequests = requestedUrls.filter((url) => url.includes("/api/files"));
+      expect(assetFileRequests.some((url) => url.includes("view=summary"))).toBe(true);
+    } finally {
+      for (const worker of createdWorkers) worker.onerror?.(new Error("teardown"));
+    }
+  });
 });

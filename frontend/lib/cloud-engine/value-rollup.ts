@@ -6,7 +6,7 @@ import {
   type WellKnownBot,
 } from "./bots/classify";
 import { cacheOutcome, cacheRatio, type CacheOutcome } from "./cache-state";
-import type { Rollup, RollupResult, RollupValue } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, Rollup, RollupResult, RollupValue } from "./dashboard/rollup-query";
 import {
   allCacheOutcomesKnown,
   CACHE_V2_COLUMN,
@@ -604,6 +604,7 @@ export async function valueFromRollup(
   signal?: AbortSignal,
   /** Null reads whole files; undefined picks the summary-tab, unfiltered, or filtered spec. */
   spec?: SummarySpec | null,
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!valueRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time ?? undefined);
@@ -623,6 +624,7 @@ export async function valueFromRollup(
         return !found || cacheOutcomesKnown(found);
       },
       acceptPartId: `val-filt-v2:${filter.field}=${filter.value}`,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
     return result ? filteredValueOverview(result, filter) : null;
   }
@@ -658,6 +660,7 @@ export async function valueFromRollup(
       return true;
     },
     acceptPartId,
+    ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
   });
   return result ? valueSummaryFromRollup(result, body, preloadedBots) : null;
 }

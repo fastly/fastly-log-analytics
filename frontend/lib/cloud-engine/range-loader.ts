@@ -2,7 +2,7 @@ import { abortError } from "./abort";
 import { joinSharedWork, type SharedWork } from "./shared-work";
 import { ALL_TABLE_FIELDS, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import type { CustomField } from "./dashboard/summaries";
-import { fetchManifest, type ManifestFile } from "./dashboard/manifest";
+import { fetchManifest, type Manifest, type ManifestFile } from "./dashboard/manifest";
 import { assertStrongFileRevision } from "./dashboard/file-errors";
 import { IncompleteManifestError, ManifestRequestError } from "./dashboard/catalog-manifest";
 import {
@@ -303,6 +303,8 @@ export async function ensureCloudRange(
     serviceId?: string;
     customFields?: readonly CustomField[];
     rumTables?: readonly ("vitals" | "errors")[];
+    /** Reuse an already-listed raw manifest when dataset and bounds match. */
+    prefetchedManifest?: { dataset: string; from: string; to: string; manifest: Manifest };
     /** Restrict registration to this disjoint subset of manifest file keys (used by chunked streaming). */
     fileKeys?: ReadonlySet<string>;
     /** Cap total compressed bytes loaded per call (for both whole-file and projected scans). */
@@ -374,7 +376,12 @@ export async function ensureCloudRange(
     let manifests: Awaited<ReturnType<typeof fetchManifest>>[];
     try {
       manifests = await Promise.all(datasets.map((dataset) =>
-        fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw"),
+        options.prefetchedManifest &&
+        options.prefetchedManifest.dataset === dataset &&
+        options.prefetchedManifest.from === listFrom &&
+        options.prefetchedManifest.to === listTo
+          ? Promise.resolve(options.prefetchedManifest.manifest)
+          : fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw"),
       ));
     } catch (error) {
       if (

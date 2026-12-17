@@ -69,19 +69,42 @@ export type Scalar = string | number | boolean;
 export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "time_series", "field_totals", "all_fields", "dim_totals", "ins_source"],
   columns: [...SUMMARY_COLUMNS, "ip_sketch"],
-  only: { ip_sketch: ["overview"] },
+  only: {
+    ip_sketch: ["overview"],
+    count: ["all_fields", "field_totals"],
+    requests: ["overview", "time_series"],
+    cache_state_v2_requests: ["overview", "time_series"],
+    status_4xx: ["time_series"],
+    status_5xx: ["time_series"],
+    hits: ["time_series"],
+    miss_requests: ["time_series"],
+    cache_total: ["time_series"],
+    resp_bytes_sum: ["time_series"],
+  },
 });
 
 /** `DASHBOARD_SUMMARY_SPEC` plus the pivot slices that answer filtered runs. */
 export const DASHBOARD_FILTERED_SUMMARY_SPEC = defineSummarySpec({
   groups: [...DASHBOARD_SUMMARY_SPEC.groups, ...SLICE_GROUPS],
   columns: [...SUMMARY_COLUMNS, ...SLICE_COLUMNS, "ip_sketch"],
-  only: { ip_sketch: ["overview", "slice_overview"] },
+  only: {
+    ip_sketch: ["overview", "slice_overview"],
+    count: ["all_fields", "field_totals", "pivot_totals", "slice_totals", "slice_fields"],
+    requests: ["overview", "time_series", "slice_ts"],
+    cache_state_v2_requests: ["overview", "time_series", "slice_ts"],
+    status_4xx: ["time_series", "slice_ts"],
+    status_5xx: ["time_series", "slice_ts"],
+    hits: ["time_series", "slice_ts"],
+    miss_requests: ["time_series", "slice_ts"],
+    cache_total: ["time_series", "slice_ts"],
+    resp_bytes_sum: ["time_series", "slice_ts"],
+    pivot: SLICE_GROUPS,
+    pivot_value: SLICE_GROUPS,
+  },
 });
 
 const UNBUNDLED_SUMMARY_PROJECTION_BYTES = 256 * 1024;
-const isUnbundledSummaryFile = (key: string) =>
-  !key.includes("/day_bundle=") && !key.includes("/hour_bundle=");
+const isUnbundledSummaryFile = (key: string) => !key.includes("/day_bundle=");
 const summarySpecForCount = (spec: SummarySpec, unbundledCount: number): SummarySpec =>
   spec.wholeBelowBytes === undefined && unbundledCount > 8
     ? { ...spec, wholeBelowBytes: UNBUNDLED_SUMMARY_PROJECTION_BYTES }

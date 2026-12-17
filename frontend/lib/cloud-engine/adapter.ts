@@ -235,6 +235,7 @@ import {
   resetUsageSettingsCache,
   fetchUsageSummary,
   reconcileSnapshot,
+  type FosUsageRow,
 } from "./usage/summary";
 import { handleValueRequest, queryValueSummaryChunked, valueScanColumns, type ValueQueryParams } from "./value";
 import { valueRollupEligible } from "./value-rollup";
@@ -357,12 +358,13 @@ async function storageBillingIntervals(
   const defaultMinWindowMs = defaultMinDays * 86_400_000;
   const historyWindow = (minimumMs: number) => ({ from: fromMs - minimumMs, to: Math.min(toMs, now) });
   const defaultWindow = historyWindow(defaultMinWindowMs);
-  const defaultCovers =
-    fromMs <= defaultWindow.from && toMs >= defaultWindow.to;
+  const histEndFor = (win: { from: number; to: number }) => Math.min(fromMs, win.to);
+  const defaultHistEnd = histEndFor(defaultWindow);
+  const defaultCovers = fromMs <= defaultWindow.from && toMs >= defaultWindow.to;
 
-  // Start settingsRead and speculative fos_usage immediately alongside inventoryRead,
-  // then await inventoryRead first so inventory.observedAt is settled before dispatching
-  // the speculative lifecycle scan (still in parallel with fetchUsageSettings).
+  // Start settingsRead and speculative historical fos_usage immediately alongside inventoryRead,
+  // scoping readFosDeletions strictly before [fromMs, toMs] so it never duplicates the summary
+  // fos_usage scan. Wait for inventoryRead before dispatching speculative ingest lifecycle scans.
   const settingsRead = fetchUsageSettings(signal);
   settingsRead.catch(() => {});
   const speculativeController = new AbortController();
@@ -372,16 +374,17 @@ async function storageBillingIntervals(
   } else {
     signal.addEventListener("abort", onParentAbort, { once: true });
   }
-  const speculativeFosRead = defaultCovers
-    ? null
-    : fetchUsageKindWithCoverage(
-        "fos_usage",
-        defaultWindow,
-        identity,
-        undefined,
-        speculativeController.signal,
-        { deletionsOnly: true },
-      );
+  const speculativeFosRead =
+    defaultCovers || !(defaultWindow.from < defaultHistEnd)
+      ? null
+      : fetchUsageKindWithCoverage(
+          "fos_usage",
+          { from: defaultWindow.from, to: defaultHistEnd },
+          identity,
+          undefined,
+          speculativeController.signal,
+          { deletionsOnly: true },
+        );
   speculativeFosRead?.catch(() => {});
 
   let settings: Awaited<ReturnType<typeof fetchUsageSettings>>;
@@ -389,7 +392,7 @@ async function storageBillingIntervals(
   let deletionWindow: { from: number; to: number };
   let inventory: Awaited<typeof inventoryRead>;
   let ingest: Awaited<ReturnType<typeof fetchIngestDeletedIntervals>>;
-  let fosSource: Awaited<NonNullable<typeof speculativeFosRead>>;
+  let fosSource: { rows: FosUsageRow[]; complete: boolean };
   try {
     inventory = await inventoryRead;
     checkUsageEpoch();
@@ -434,21 +437,42 @@ async function storageBillingIntervals(
     ingestRead.catch(() => {});
     const coversBillingWindow =
       fromMs <= deletionWindow.from && toMs >= deletionWindow.to;
-    const fosSourceRead = coversBillingWindow
-      ? getSummaryRead().then(({ input }) => ({
-          rows: input.rows.fos_usage,
-          complete: input.telemetryCoverage?.fos_usage === true,
-        }))
+    const histEnd = histEndFor(deletionWindow);
+    const needsHistFos = !coversBillingWindow && deletionWindow.from < histEnd;
+    const needsSummaryFos = deletionWindow.to > fromMs;
+    const histFosRead = !needsHistFos
+      ? null
       : matchesDefault && speculativeFosRead
         ? speculativeFosRead
         : fetchUsageKindWithCoverage(
             "fos_usage",
-            deletionWindow,
+            { from: deletionWindow.from, to: histEnd },
             identity,
             undefined,
             signal,
             { deletionsOnly: true },
           );
+    const summaryFosRead = !needsSummaryFos
+      ? null
+      : getSummaryRead().then(({ input }) => ({
+          rows: input.rows.fos_usage,
+          complete: input.telemetryCoverage?.fos_usage === true,
+        }));
+    histFosRead?.catch(() => {});
+    summaryFosRead?.catch(() => {});
+    const fosSourceRead = (async () => {
+      const [hist, curr] = await Promise.all([
+        histFosRead ?? Promise.resolve({ rows: [] as FosUsageRow[], complete: true }),
+        summaryFosRead ?? Promise.resolve({ rows: [] as FosUsageRow[], complete: true }),
+      ]);
+      const histRows = needsSummaryFos
+        ? hist.rows.filter((row) => row.timestamp < fromMs)
+        : hist.rows;
+      return {
+        rows: [...histRows, ...curr.rows],
+        complete: hist.complete && curr.complete,
+      };
+    })();
     fosSourceRead.catch(() => {});
 
     [ingest, fosSource] = await Promise.all([ingestRead, fosSourceRead]);
@@ -1956,6 +1980,7 @@ async function enrichRumRollupResourceTimings(
   serviceId: string | undefined,
   signal: AbortSignal,
   entryMetaEpoch: number,
+  prefetchedManifest?: { dataset: string; from: string; to: string; manifest: Manifest },
 ) {
   const previous = analyticalQueue;
   let releaseQueue!: () => void;
@@ -1981,7 +2006,11 @@ async function enrichRumRollupResourceTimings(
           end,
           signal,
           ["rum"],
-          { serviceId, rumTables: ["vitals"] },
+          {
+            serviceId,
+            rumTables: ["vitals"],
+            ...(prefetchedManifest ? { prefetchedManifest } : {}),
+          },
           async (rumRead) => {
             rumRead.assertCurrent();
             assertEpochSignal(signal, entryMetaEpoch);
@@ -2048,6 +2077,7 @@ async function cloudSectionRollup(
     // rum/live-events scans so the rollup worker does not issue a duplicate
     // GET /api/files?dataset=rum&view=raw request across threads.
     let rawManifest: Manifest | undefined;
+    let rawPrefetched: { dataset: string; from: string; to: string; manifest: Manifest } | undefined;
     let rollupManifest: PrefetchedRollupManifest | undefined;
     if (path === "/api/rum/analytics") {
       const startMs = Date.parse(start);
@@ -2064,8 +2094,9 @@ async function cloudSectionRollup(
           "raw",
         );
         assertAdapterEpoch(request, entryMetaEpoch);
+        rawPrefetched = { dataset: "rum", from: listFrom, to: listTo, manifest: rawManifest };
       }
-    } else {
+    } else if (path !== "/api/cmcd/aggregates") {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
     }
     const hasVitalsFiles = rawManifest
@@ -2087,6 +2118,7 @@ async function cloudSectionRollup(
           serviceId,
           request.signal,
           entryMetaEpoch,
+          rawPrefetched,
         );
         const maskRum = resolveRequestMaskIpsAndRole(request, params).maskIps;
         const rawSlowestUrls = timings?.slowest_urls ?? [];
@@ -2141,6 +2173,7 @@ async function cloudSectionRollup(
           serviceId,
           request.signal,
           entryMetaEpoch,
+          rawPrefetched,
         );
         if (timings) {
           enriched = { ...(answer as Record<string, unknown>), ...timings };
@@ -3904,11 +3937,42 @@ async function insightsFollowUpOverBudget(
     unsupported_detectors?: Array<{ id: string; reason: string }>;
     unavailable_detectors?: unknown[];
   };
+  const insServiceId = bodyOrHeaderServiceId(request, body, decodeUriStrict);
+  const hasEnd = Boolean(body.end_time ?? body.end ?? body.clamp_end);
+  const hasEarliest = Object.hasOwn(body, "earliest_log_at");
+  const hasEdgeOnly = typeof body.edge_only === "boolean";
+  const [extentsRes, insightFlags] = await Promise.all([
+    !hasEnd || !hasEarliest
+      ? withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal)).catch((err: unknown) => {
+          if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(err)) {
+            throw err;
+          }
+          return null;
+        })
+      : Promise.resolve(null),
+    !hasEdgeOnly
+      ? loadServiceRollupFlags(insServiceId, request.signal)
+      : Promise.resolve(null),
+  ]);
+  assertAdapterEpoch(request, entryMetaEpoch);
+  const sharedBody: Record<string, unknown> = { ...body };
+  if (extentsRes?.ok) {
+    const extents = (await extentsRes.json().catch(() => null)) as {
+      earliest_log_at?: string | null;
+      latest_log_at?: string | null;
+    } | null;
+    assertAdapterEpoch(request, entryMetaEpoch);
+    if (!hasEnd && extents?.latest_log_at) sharedBody.clamp_end = extents.latest_log_at;
+    if (!hasEarliest) sharedBody.earliest_log_at = extents?.earliest_log_at ?? null;
+  }
+  if (!hasEdgeOnly && typeof insightFlags?.edge_only === "boolean") {
+    sharedBody.edge_only = insightFlags.edge_only;
+  }
   const detectorIds = body.detectors.map(String);
   const preliminaryChunks = insightFollowUpChunks(detectorIds);
   const hasBaselineEligible = preliminaryChunks.some((chunk) => !chunk.windowOnly && chunk.summaryCovered);
   const baselineResult = hasBaselineEligible
-    ? await loadInsightsBaselineRollup(request, body, entryMetaEpoch)
+    ? await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch)
     : null;
   const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
   const baselineSchemaUnevaluated = baselineResult
@@ -3982,7 +4046,7 @@ async function insightsFollowUpOverBudget(
     let detail = error.detail;
     let read: DuckDBReadContext | undefined;
     if (budget && budget.remaining <= 0) {
-      skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
+      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
       continue;
     }
     const chunkBaseline: RollupResult | null =
@@ -3991,7 +4055,7 @@ async function insightsFollowUpOverBudget(
         ? null
         : baselineResult;
     if (!chunk.windowOnly && chunkBaseline === null && failedFullRangeFilesDetail) {
-      skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
+      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
       continue;
     }
     const chunkCols = colInfoFor(chunk.ids).set;
@@ -4003,7 +4067,7 @@ async function insightsFollowUpOverBudget(
         queue.unshift(...chunk.fallbackChunks);
         continue;
       }
-      skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
+      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
       continue;
     }
     let chargeBudget = true;
@@ -4015,7 +4079,7 @@ async function insightsFollowUpOverBudget(
         method: request.method,
         headers,
         signal: request.signal,
-        body: JSON.stringify({ ...body, detectors: chunk.ids }),
+        body: JSON.stringify({ ...sharedBody, detectors: chunk.ids }),
       }), entryMetaEpoch, budget, chunkBaseline);
       assertAdapterEpoch(prepared, entryMetaEpoch);
       read = cloudReadContext(prepared);
@@ -4044,7 +4108,7 @@ async function insightsFollowUpOverBudget(
         if (!chunk.windowOnly && budgetError.detail?.unit === "files" && chunkBaseline === null) {
           chargeBudget = false;
           for (const sub of chunk.fallbackChunks) {
-            skipped.push(insightsOverBudget({ ...body, detectors: sub.ids } as OverBudgetBody, budgetError.detail));
+            skipped.push(insightsOverBudget({ ...sharedBody, detectors: sub.ids } as OverBudgetBody, budgetError.detail));
           }
           continue;
         }
@@ -4070,11 +4134,11 @@ async function insightsFollowUpOverBudget(
       read?.release?.();
       if (budget && chargeBudget) budget.remaining -= budget.measured;
     }
-    skipped.push(insightsOverBudget({ ...body, detectors: chunk.ids } as OverBudgetBody, detail));
+    skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
   }
   if (evaluated.length === 0 && skipped.length === 0) {
     console.warn(`fla: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
-    return jsonResponse(insightsOverBudget(body as OverBudgetBody, error.detail), request);
+    return jsonResponse(insightsOverBudget(sharedBody as OverBudgetBody, error.detail), request);
   }
   // Every scan covers the same selected window and baseline, so any envelope frames the answer.
   const frame = evaluated[0] ?? skipped[0];
@@ -5849,14 +5913,20 @@ async function dispatchCloudRequest(
     const { maskIps } = resolveMaskIpsAndRole(params);
     const insightServiceId =
       typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
+    const hasEarliest = Object.hasOwn(params, "earliest_log_at");
     let earliestLogAtMs: number | null = null;
     const [extentsRes, insightFlags] = await Promise.all([
-      fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null),
+      hasEarliest
+        ? Promise.resolve(null)
+        : fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null),
       typeof params.edge_only === "boolean"
         ? Promise.resolve({ edge_only: params.edge_only })
         : loadServiceRollupFlags(insightServiceId, request.signal),
     ]);
-    if (extentsRes?.ok) {
+    if (hasEarliest) {
+      const parsed = typeof params.earliest_log_at === "string" ? Date.parse(params.earliest_log_at) : Number.NaN;
+      if (Number.isFinite(parsed)) earliestLogAtMs = parsed;
+    } else if (extentsRes?.ok) {
       const extents = (await extentsRes.json().catch(() => null)) as { earliest_log_at?: string | null } | null;
       const parsed = extents?.earliest_log_at ? Date.parse(extents.earliest_log_at) : Number.NaN;
       if (Number.isFinite(parsed)) earliestLogAtMs = parsed;

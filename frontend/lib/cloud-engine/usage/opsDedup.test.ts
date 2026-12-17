@@ -196,7 +196,7 @@ describe("Cloud /usage ops deduplication and memoization", () => {
 
     const { readLogs } = await import("../telemetry/client");
     const { currentOpsIdentity } = await import("../telemetry/sources");
-    const { fetchIngestDeletedIntervals } = await import("./summary");
+    const { CRON_RUN_USAGE_COLUMNS, fetchIngestDeletedIntervals } = await import("./summary");
     const dayFrom = FLOOR_NOW - 86_400_000;
     const deletionFrom = dayFrom - 30 * 86_400_000;
 
@@ -223,7 +223,7 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     const lastSync = readLogs("cron_runs", {
       from: new Date(FIXED_NOW - 3_600_000).toISOString(),
       to: new Date(FIXED_NOW).toISOString(),
-    });
+    }, { columns: CRON_RUN_USAGE_COLUMNS, sort: false });
 
     await Promise.all([prefill, storageFos, storageIngest, inventory, summary, lastSync]);
 
@@ -258,6 +258,7 @@ describe("Cloud /usage ops deduplication and memoization", () => {
       vi.fn(async () => Response.json({ enabled: true, retention_days: 30, min_billed_days: 30 })),
     );
 
+    const { CRON_RUN_USAGE_COLUMNS } = await import("./summary");
     const { readLogs } = await import("../telemetry/client");
     const dayFrom = FLOOR_NOW - 86_400_000;
     const deletionFrom = dayFrom - 30 * 86_400_000;
@@ -283,7 +284,7 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     const lastSync = readLogs("cron_runs", {
       from: new Date(FIXED_NOW - 3_600_000).toISOString(),
       to: new Date(FIXED_NOW).toISOString(),
-    });
+    }, { columns: CRON_RUN_USAGE_COLUMNS, sort: false });
 
     await Promise.all([storageFos, storageIngest, inventory, summary, lastSync]);
 
@@ -363,6 +364,9 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     expect(postedByKind.api_telemetry.sort).toBe(false);
     expect(postedByKind.api_telemetry.columns).toContain("vcpu_ms");
     expect(postedByKind.api_telemetry.columns).not.toContain("details_json");
-    expect(postedByKind.cron_runs.rangeProject).toBe(false);
+    expect(postedByKind.cron_runs.rangeProject).not.toBe(false);
+    expect(postedByKind.cron_runs.sort).toBe(false);
+    expect(postedByKind.cron_runs.columns).toContain("started_at");
+    expect(postedByKind.cron_runs.columns).not.toContain("tick_event_id");
   });
 });

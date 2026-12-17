@@ -691,13 +691,14 @@ export async function insightsBaselineFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   spec: SummarySpec | null = INSIGHTS_BASELINE_SUMMARY_SPEC,
+  options?: { rollupManifest?: PrefetchedRollupManifest },
 ): Promise<RollupResult | null> {
   if (filters.length) return null;
   const { start, windowStart } = resolveInsightWindow(body);
   const key = baselineCacheKey(source.cacheScope, start, windowStart, spec);
   const cached = getCachedBaselineRollup(key);
   if (cached) return cached.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? cached : null;
-  const manifest = await buildSummaryFirstManifest(source, start, windowStart, spec, signal);
+  const manifest = options?.rollupManifest ?? await buildSummaryFirstManifest(source, start, windowStart, spec, signal);
   if (!manifest) return null;
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest);
   if (derivedHit) {

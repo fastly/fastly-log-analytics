@@ -112,7 +112,7 @@ export function TimezoneSwitcher() {
   )
 }
 
-const SHARE_POLL_MS = 15_000
+const SHARE_POLL_MS = 5 * 60_000
 
 function toBanner(raw: { [key: string]: unknown } | null | undefined): ShareBanner | null {
   if (!raw) return null

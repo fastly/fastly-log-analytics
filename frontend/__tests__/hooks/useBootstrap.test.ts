@@ -1298,7 +1298,7 @@ describe('useShareStatusBanner', () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
   })
 
-  it('seeds from bootstrap.share_banner without fetching, returns null when disabled, and polls on 15s cadence', async () => {
+  it('seeds from bootstrap.share_banner without fetching, returns null when disabled, and polls on 5m cadence', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
       let bannerHits = 0
@@ -1318,7 +1318,7 @@ describe('useShareStatusBanner', () => {
       expect(result.current.node).not.toBeNull()
       expect(bannerHits).toBe(0)
 
-      await act(async () => { await vi.advanceTimersByTimeAsync(15_100) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_100) })
       await waitFor(() => expect(bannerHits).toBeGreaterThanOrEqual(1))
       await waitFor(() => expect(result.current.sharingActive).toBe(false))
     } finally {
