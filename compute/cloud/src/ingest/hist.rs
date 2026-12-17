@@ -451,6 +451,19 @@ impl Hist {
         })
     }
 
+    /// Reads exact `max` from a canonical V3 blob without decoding buckets.
+    pub(super) fn packed_max(blob: &[u8]) -> Option<i64> {
+        if blob.first() != Some(&VERSION_V3) {
+            return None;
+        }
+        let mut at = 1;
+        let _under = varint::get(blob, &mut at, true)?;
+        let _over = varint::get(blob, &mut at, true)?;
+        let _min = unzigzag(varint::get(blob, &mut at, true)?);
+        let max = unzigzag(varint::get(blob, &mut at, true)?);
+        Some(max)
+    }
+
     /// The `q` quantile (nearest rank), returning exact `min`/`max` for boundary ranks
     /// (`rank == 1` or `rank == n`), and reading interior ranks at the bucket's geometric
     /// middle clamped to `[min, max]`.
@@ -522,5 +535,17 @@ mod tests {
         let decoded = Hist::from_bytes(&scratch).unwrap();
         assert_eq!(decoded, h);
         assert_eq!(decoded.buckets.capacity(), decoded.buckets.len());
+    }
+
+    #[test]
+    fn packed_max_reads_v3_max_without_decoding() {
+        let mut h = Hist::default();
+        for v in [-10, 0, 123, 7_500_000] {
+            h.add(v);
+        }
+        let encoded = h.to_bytes().unwrap();
+        assert_eq!(Hist::packed_max(&encoded), Some(7_500_000));
+        assert_eq!(Hist::packed_max(&[]), None);
+        assert_eq!(Hist::packed_max(&[VERSION, 0, 0, 0, 0]), None);
     }
 }

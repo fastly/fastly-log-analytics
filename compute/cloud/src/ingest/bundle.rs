@@ -159,6 +159,9 @@ const PACKED_MAGIC: &[u8; 5] = b"FLPB\x04";
 const PACKED_HEAD: usize = PACKED_MAGIC.len() + 4 + 8;
 /// A raw partial is a few times its bundle; larger means a corrupt length.
 const PARTIAL_RAW_MAX: u64 = 64 << 20;
+/// Cap packed partial chunk objects at 4 MiB (matches `storage::RETRYABLE_PAYLOAD_LIMIT`, half of
+/// `CDN_READ_LIMIT`) so single PUTs stay well within Compute Wasm memory headroom.
+const PARTIAL_PART_LIMIT: usize = 4 * 1024 * 1024;
 
 fn pack_partial_chunks(
     raw_len: usize,
@@ -265,6 +268,11 @@ impl std::io::Write for ChunkedSink {
             }
             let avail = self.limit - self.current.len();
             let take = buf.len().min(avail);
+            let need = self.current.len() + take;
+            if need > self.current.capacity() {
+                let target = need.next_power_of_two().min(self.limit);
+                self.current.reserve_exact(target - self.current.len());
+            }
             self.current.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
         }
@@ -1419,6 +1427,31 @@ fn merge_cell(into: &mut Cell, from: Cell, op: Op) {
         (Cell::S(a), Cell::S(b), Min) if b < *a => *a = b,
         (Cell::S(a), Cell::S(b), Max) if b > *a => *a = b,
         (Cell::H(a), Cell::H(b), Merge) => a.merge(&b),
+        (cell @ Cell::PackedHist(_), Cell::PackedHist(other), Merge) => {
+            if let Cell::PackedHist(bytes) = cell {
+                if let Some(mut hist) = Hist::from_bytes(bytes) {
+                    hist.merge_bytes(&other);
+                    match hist.to_bytes() {
+                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
+                        None => *cell = Cell::Null,
+                    }
+                }
+            }
+        }
+        (cell @ Cell::PackedHist(_), Cell::H(b), Merge) => {
+            if let Cell::PackedHist(bytes) = cell {
+                if let Some(mut hist) = Hist::from_bytes(bytes) {
+                    hist.merge(&b);
+                    match hist.to_bytes() {
+                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
+                        None => *cell = Cell::Null,
+                    }
+                }
+            }
+        }
+        (Cell::H(a), Cell::PackedHist(other), Merge) => {
+            a.merge_bytes(&other);
+        }
         (Cell::Sketch(a), Cell::Sketch(b), MergeHll) => a.merge(&b),
         _ => {}
     }
@@ -1523,7 +1556,10 @@ impl<'a> Cols<'a> {
                 .bin(c, i)
                 .and_then(Hll::from_bytes)
                 .map_or(Cell::Null, |h| Cell::Sketch(Box::new(h))),
-            (Ty::Bin, _) => self.hist(c, i).map_or(Cell::Null, |h| Cell::H(Box::new(h))),
+            (Ty::Bin, _) => match self.bin(c, i) {
+                Some(blob) if Hist::can_forward(blob) => Cell::PackedHist(blob.into()),
+                _ => self.hist(c, i).map_or(Cell::Null, |h| Cell::H(Box::new(h))),
+            },
             (Ty::Bool, _) => Cell::Null,
         }
     }
@@ -1539,7 +1575,7 @@ impl<'a> Cols<'a> {
         cols.iter().map(|(c, op)| self.cell(*c, *op, i)).collect()
     }
 
-    fn merge_into(&self, into: &mut [Cell], cols: &[(C, Op)], i: usize) {
+    fn merge_into(&self, into: &mut [Cell], cols: &[(C, Op)], i: usize, repack_merged: bool) {
         for (cell, (c, op)) in into.iter_mut().zip(cols) {
             match COLS[*c as usize].1 {
                 Ty::I64 | Ty::Ts => {
@@ -1575,7 +1611,22 @@ impl<'a> Cols<'a> {
                         };
                         if let Some(mut hist) = Hist::from_bytes(bytes) {
                             hist.merge_bytes(blob);
-                            *cell = Cell::H(Box::new(hist));
+                            *cell = if repack_merged {
+                                hist.to_bytes()
+                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()))
+                            } else {
+                                Cell::H(Box::new(hist))
+                            };
+                        }
+                    }
+                    (Cell::H(a), Merge) => {
+                        if let Some(blob) = self.bin(*c, i) {
+                            a.merge_bytes(blob);
+                            if repack_merged {
+                                *cell = a
+                                    .to_bytes()
+                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()));
+                            }
                         }
                     }
                     (Cell::H(a), _) => {
@@ -1593,11 +1644,16 @@ impl<'a> Cols<'a> {
                             *cell = Cell::Sketch(Box::new(h));
                         }
                     }
-                    (cell, _) => {
-                        if let Some(h) = self.hist(*c, i) {
-                            *cell = Cell::H(Box::new(h));
+                    (cell, _) => match self.bin(*c, i) {
+                        Some(blob) if Hist::can_forward(blob) => {
+                            *cell = Cell::PackedHist(blob.into());
                         }
-                    }
+                        _ => {
+                            if let Some(h) = self.hist(*c, i) {
+                                *cell = Cell::H(Box::new(h));
+                            }
+                        }
+                    },
                 },
                 Ty::Bool => {}
             }
@@ -1667,6 +1723,11 @@ impl GroupAcc {
         let mut elapsed_cnt: i64 = 0;
         let mut elapsed_max: i64 = 0;
         let mut ttfb_max: i64 = 0;
+        let cell_max = |cell: Option<&Cell>| match cell {
+            Some(Cell::H(h)) if !h.is_empty() => Some(h.max),
+            Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes),
+            _ => None,
+        };
         for c in rows.values() {
             reqs = reqs.saturating_add(int(c.first().unwrap_or(&Cell::Null)));
             if let Some(Cell::F(s)) = c.get(2) {
@@ -1675,15 +1736,11 @@ impl GroupAcc {
             if let Some(Cell::I(cnt)) = c.get(3) {
                 elapsed_cnt = elapsed_cnt.saturating_add(*cnt);
             }
-            if let Some(Cell::H(h)) = c.get(4) {
-                if !h.is_empty() {
-                    ttfb_max = ttfb_max.max(h.max);
-                }
+            if let Some(max) = cell_max(c.get(4)) {
+                ttfb_max = ttfb_max.max(max);
             }
-            if let Some(Cell::H(h)) = c.get(5) {
-                if !h.is_empty() {
-                    elapsed_max = elapsed_max.max(h.max);
-                }
+            if let Some(max) = cell_max(c.get(5)) {
+                elapsed_max = elapsed_max.max(max);
             }
         }
         let elapsed_avg = if elapsed_cnt > 0 {
@@ -2000,8 +2057,14 @@ impl ShieldJoin {
                 if e != u32::MAX && s != u32::MAX {
                     // Negative values collapse into the same histogram slot as zero.
                     let delta = e.checked_sub(s)?;
-                    if matches!(hist, Cell::Null) {
-                        *hist = Cell::H(Box::default());
+                    match hist {
+                        Cell::Null => *hist = Cell::H(Box::default()),
+                        Cell::PackedHist(bytes) => {
+                            let decoded = Hist::from_bytes(bytes)?;
+                            *hist = Cell::H(Box::new(decoded));
+                        }
+                        Cell::H(_) => {}
+                        _ => return None,
                     }
                     let Cell::H(h) = hist else { return None };
                     h.add(i64::from(delta));
@@ -2321,6 +2384,7 @@ impl Acc {
     }
 
     fn fold_row(&mut self, cols: &Cols<'_>, i: usize, bundle: &str) {
+        let repack_merged = self.step == HOUR_S * 1000;
         let f_str = cols.s(C::FieldName, i).unwrap_or_default();
         let v_str = cols.s(C::Value, i).unwrap_or_default();
         match bundle {
@@ -2335,7 +2399,7 @@ impl Acc {
                     .overview
                     .entry(hour)
                     .or_insert_with(|| (vec![Cell::Null; OV_COLS.len()], Hll::default(), false));
-                cols.merge_into(&mut entry.0, OV_COLS, i);
+                cols.merge_into(&mut entry.0, OV_COLS, i, repack_merged);
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
                     entry.1.merge_bytes(blob);
                 }
@@ -2347,7 +2411,7 @@ impl Acc {
                     .minutes
                     .entry(minute)
                     .or_insert_with(|| vec![Cell::Null; TS_COLS.len()]);
-                cols.merge_into(entry, TS_COLS, i);
+                cols.merge_into(entry, TS_COLS, i, repack_merged);
             }
             "field_totals" => {
                 let acc = self.field_acc(f_str);
@@ -2394,7 +2458,7 @@ impl Acc {
                 let Some(ip) = cols.s(C::Ip, i) else { return };
                 let key = (ip.to_owned(), cols.s(C::Ja4, i).map(str::to_owned));
                 match self.sessions.get_mut(&key) {
-                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i),
+                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged),
                     None => {
                         self.sessions.insert(key, cols.cells(SESSION_COLS, i));
                     }
@@ -2440,7 +2504,7 @@ impl Acc {
                     return;
                 };
                 match slice.minutes.get_mut(&minute) {
-                    Some(cells) => cols.merge_into(cells, TS_COLS, i),
+                    Some(cells) => cols.merge_into(cells, TS_COLS, i, repack_merged),
                     None => {
                         slice.minutes.insert(minute, cols.cells(TS_COLS, i));
                     }
@@ -2503,7 +2567,7 @@ impl Acc {
                     None => acc.values.entry(v_str.to_owned()).or_default(),
                 };
                 match rows.get_mut(&bucket) {
-                    Some(cells) => cols.merge_into(cells, group.cols, i),
+                    Some(cells) => cols.merge_into(cells, group.cols, i, repack_merged),
                     None => {
                         rows.insert(bucket, cols.cells(group.cols, i));
                     }
@@ -2990,7 +3054,7 @@ impl Acc {
                     .map_err(|_| "partial_unreadable".to_string())
             }
             fn cells(&mut self) -> Result<Vec<Cell>, String> {
-                self.read_cells(false)
+                self.read_cells(true)
             }
             fn read_cells(&mut self, keep_packed: bool) -> Result<Vec<Cell>, String> {
                 let len = self.u32()? as usize;
@@ -3133,7 +3197,7 @@ impl Acc {
         }
 
         let mut acc = Self::new(unit);
-        for (group, fields) in GROUPS.iter().zip(&mut acc.groups) {
+        for (_group, fields) in GROUPS.iter().zip(&mut acc.groups) {
             let f_len = cur.u32()? as usize;
             if f_len > cur.remaining / 5 {
                 return Err("partial_unreadable".to_string());
@@ -3157,7 +3221,7 @@ impl Acc {
                     let mut rows = BTreeMap::new();
                     for _ in 0..r_len {
                         let bucket = cur.i64()?;
-                        rows.insert(bucket, cur.read_cells(group.timed)?);
+                        rows.insert(bucket, cur.read_cells(true)?);
                     }
                     values.insert(val, rows);
                 }
@@ -4591,11 +4655,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let objects = if keep_for_open {
                     acc.as_ref()
                         .ok_or("bundle_acc_missing")?
-                        .encode_packed_ref(CDN_READ_LIMIT)?
+                        .encode_packed_ref(PARTIAL_PART_LIMIT)?
                 } else {
                     acc.take()
                         .ok_or("bundle_acc_missing")?
-                        .encode_packed_owned(CDN_READ_LIMIT)?
+                        .encode_packed_owned(PARTIAL_PART_LIMIT)?
                 };
                 if !self.room(objects.len() as u32) {
                     return Ok(Step::Pending);
@@ -6236,8 +6300,10 @@ mod tests {
             let routes = &decoded.groups[group_index("shield_routes").unwrap()];
             let cells = &routes["route"].values[r#"["CHI","IAD"]"#][&0];
             assert_eq!(int(&cells[0]), 3);
-            let Cell::H(h) = &cells[1] else {
-                panic!("missing overhead distribution")
+            let h = match &cells[1] {
+                Cell::H(h) => h.as_ref().clone(),
+                Cell::PackedHist(bytes) => Hist::from_bytes(bytes).unwrap(),
+                _ => panic!("missing overhead distribution"),
             };
             assert_eq!((h.count(), h.min, h.max), (3, 25_000, 40_000));
             assert!(routes.contains_key("!complete_v2"));
@@ -10645,5 +10711,105 @@ mod tests {
             projected.write(start, Some(Unit::Day), "day").unwrap(),
             unprojected.write(start, Some(Unit::Day), "day").unwrap(),
         );
+    }
+
+    #[test]
+    fn day_partial_keeps_nontimed_histograms_packed_and_matches_direct_day_bundle() {
+        let base = 1_800_000_000;
+        let h0 = merge(&[&rich_window(base)], base, Unit::Hour).unwrap();
+        let h1 = merge(&[&rich_window(base + HOUR_S)], base + HOUR_S, Unit::Hour).unwrap();
+
+        let mut day = Acc::new(Unit::Day);
+        day.fold(h0.clone(), 1).unwrap();
+        day.prune();
+        let packed = day.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+
+        let mut resumed = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
+        let dims_idx = group_index("dims").unwrap();
+        assert!(resumed.groups[dims_idx]
+            .values()
+            .flat_map(|g| g.values.values())
+            .flat_map(|rows| rows.values())
+            .flatten()
+            .any(|cell| matches!(cell, Cell::PackedHist(_))));
+
+        resumed.fold(h1.clone(), 1).unwrap();
+        resumed.prune();
+        assert!(resumed.groups[dims_idx]
+            .values()
+            .flat_map(|g| g.values.values())
+            .flat_map(|rows| rows.values())
+            .flatten()
+            .any(|cell| matches!(cell, Cell::PackedHist(_))));
+
+        let day_start = base - base.rem_euclid(DAY_S);
+        assert_eq!(
+            resumed.write(day_start, Some(Unit::Day), "day").unwrap(),
+            merge(&[&h0, &h1], day_start, Unit::Day).unwrap()
+        );
+    }
+
+    #[test]
+    fn url_metrics_reads_packed_and_unpacked_histograms_identically() {
+        let mut ttfb = Hist::default();
+        ttfb.add(7_500_000);
+        let mut elapsed = Hist::default();
+        elapsed.add(10_111_570);
+        let ttfb_bytes = ttfb.to_bytes().unwrap().into_boxed_slice();
+        let elapsed_bytes = elapsed.to_bytes().unwrap().into_boxed_slice();
+
+        let unpacked = BTreeMap::from([(
+            0,
+            vec![
+                Cell::I(12),
+                Cell::I(12),
+                Cell::F(240_000.0),
+                Cell::I(12),
+                Cell::H(Box::new(ttfb)),
+                Cell::H(Box::new(elapsed)),
+            ],
+        )]);
+        let packed = BTreeMap::from([(
+            0,
+            vec![
+                Cell::I(12),
+                Cell::I(12),
+                Cell::F(240_000.0),
+                Cell::I(12),
+                Cell::PackedHist(ttfb_bytes),
+                Cell::PackedHist(elapsed_bytes),
+            ],
+        )]);
+        assert_eq!(
+            GroupAcc::url_metrics(&packed),
+            GroupAcc::url_metrics(&unpacked)
+        );
+        assert_eq!(
+            GroupAcc::url_metrics(&packed),
+            (12, 10_111_570, 20_000, 7_500_000)
+        );
+    }
+
+    #[test]
+    fn chunked_sink_caps_chunk_len_and_capacity_at_limit() {
+        use std::io::Write;
+        let limit = 4096;
+        let mut sink = ChunkedSink::new(limit).unwrap();
+        let payload = vec![0x5a_u8; limit * 3 + 123];
+        sink.write_all(&payload).unwrap();
+        let objects = sink.finish(payload.len()).unwrap();
+        assert_eq!(objects.len(), 4);
+        for (idx, chunk) in objects.iter().enumerate() {
+            assert!(chunk.len() <= limit, "chunk {idx} len {}", chunk.len());
+            assert!(
+                chunk.capacity() <= limit,
+                "chunk {idx} capacity {}",
+                chunk.capacity()
+            );
+        }
+        assert_eq!(objects[0].len(), limit);
+        assert_eq!(objects[1].len(), limit);
+        assert_eq!(objects[2].len(), limit);
+        assert_eq!(objects[3].len(), 123 + PACKED_HEAD);
     }
 }
