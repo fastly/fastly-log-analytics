@@ -758,11 +758,12 @@ fn templates_json_exports_rum_and_sigv4_vcl_snippets() {
         tpl["rum_error"].as_str().unwrap()
     );
     assert_eq!(
-        logging::rum::asset_fetch_vcl("iad-va-us", Some("2.13.0")).unwrap(),
+        logging::rum::asset_fetch_vcl("iad-va-us", Some(logging::rum::DEFAULT_FARO_VERSION))
+            .unwrap(),
         tpl["rum_asset_fetch"].as_str().unwrap()
     );
     assert_eq!(
-        logging::rum::sigv4_sign_vcl(Some("2.13.0")).unwrap(),
+        logging::rum::sigv4_sign_vcl(Some(logging::rum::DEFAULT_FARO_VERSION)).unwrap(),
         tpl["rum_sigv4_sign"].as_str().unwrap()
     );
 }
@@ -977,6 +978,7 @@ fn rum_fos_request_scrubbing_and_sigv4_backend_path_guard() {
         .contains("; Path=/; SameSite=Lax; Secure\""));
 
     let with_faro = logging::rum::sigv4_sign_vcl(Some("2.13.0")).unwrap();
+    assert!(with_faro.contains("/rum/faro-web-sdk-v2.13.0.iife.js"));
     assert!(with_faro.contains(
         r#"if (req.http.X-FOS-Request == "1" && req.backend == F_fos_origin && !req.backend.is_shield && (req.url.path == "/js/rum.js" || req.url.path == "/js/faro-sdk.js")) {"#
     ));

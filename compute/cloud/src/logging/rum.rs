@@ -3,12 +3,9 @@ use serde_json::{json, Value};
 
 /// Vendored Faro Web SDK bundles, newest first. A service pins the version stored in its
 /// `svc:<id>` config; only an admin settings change moves it.
-pub const SUPPORTED_FARO_VERSIONS: &[&str] = &["2.13.0", "2.10.0"];
+pub const SUPPORTED_FARO_VERSIONS: &[&str] = &["2.17.0", "2.13.0", "2.10.0"];
 /// The version new services start on.
-pub const DEFAULT_FARO_VERSION: &str = "2.13.0";
-/// The version every service used before versions were selectable, so a stored RUM config
-/// without one keeps it instead of silently upgrading.
-pub const LEGACY_FARO_VERSION: &str = "2.10.0";
+pub const DEFAULT_FARO_VERSION: &str = SUPPORTED_FARO_VERSIONS[0];
 pub const DEFAULT_RUM_ENDPOINT_NAME: &str = "Fastly RUM Logs";
 pub const DEFAULT_RUM_LOG_PERIOD: u32 = 300;
 pub const TRACKER_OBJECT_KEY: &str = "rum/rum-tracker.js";
@@ -16,6 +13,11 @@ pub const TRACKER_OBJECT_KEY: &str = "rum/rum-tracker.js";
 /// `package/dist/bundle/faro-web-sdk.iife.js` from the `@grafana/faro-web-sdk` npm tarball,
 /// verified against the registry's sha512 integrity before vendoring.
 const FARO_BUNDLES: &[(&str, &[u8], &str)] = &[
+    (
+        "2.17.0",
+        include_bytes!("../../../../backend/static/faro-web-sdk-v2.17.0.iife.js"),
+        "212014c1445bbebd0708648064c65083e166525fd3e5ce537890e72933962c46",
+    ),
     (
         "2.13.0",
         include_bytes!("../../../../backend/static/faro-web-sdk-v2.13.0.iife.js"),
@@ -56,7 +58,6 @@ pub struct Config {
     pub endpoint_name: String,
     pub log_period: u32,
     pub custom_condition: String,
-    #[serde(default = "legacy_faro_version")]
     pub faro_version: String,
     pub capture_vitals: bool,
     pub capture_performance: bool,
@@ -106,10 +107,6 @@ pub fn shield_for_region(region: &str) -> &'static str {
     crate::catalog::data()["fos_regions"][region]
         .as_str()
         .unwrap_or("iad-va-us")
-}
-
-fn legacy_faro_version() -> String {
-    LEGACY_FARO_VERSION.into()
 }
 
 pub fn faro_bundle_bytes(version: &str) -> Result<&'static [u8], String> {

@@ -22,20 +22,21 @@ fn vendored_bundles_match_their_recorded_sha256() {
 
 #[test]
 fn supported_versions_are_newest_first_and_new_services_default_to_the_newest() {
-    assert_eq!(rum::SUPPORTED_FARO_VERSIONS, &["2.13.0", "2.10.0"]);
-    assert_eq!(rum::DEFAULT_FARO_VERSION, "2.13.0");
-    assert_eq!(rum::Config::default().faro_version, "2.13.0");
+    assert_eq!(
+        rum::SUPPORTED_FARO_VERSIONS,
+        &["2.17.0", "2.13.0", "2.10.0"]
+    );
+    assert_eq!(rum::Config::default().faro_version, "2.17.0");
 }
 
 #[test]
-fn a_stored_rum_config_without_a_version_stays_on_the_previous_default() {
+fn only_unpinned_rum_configs_take_the_newest_bundle() {
     let stored: rum::Config = serde_json::from_value(json!({"enabled": true})).unwrap();
-    assert_eq!(stored.faro_version, rum::LEGACY_FARO_VERSION);
-    assert_eq!(rum::LEGACY_FARO_VERSION, "2.10.0");
+    assert_eq!(stored.faro_version, rum::DEFAULT_FARO_VERSION);
     let state = json!({"log_period": 60, "rum": {"enabled": true}});
     assert_eq!(
         logging::rum_from_state(&state).unwrap().faro_version,
-        "2.10.0"
+        "2.17.0"
     );
     let pinned: rum::Config =
         serde_json::from_value(json!({"enabled": true, "faro_version": "2.10.0"})).unwrap();

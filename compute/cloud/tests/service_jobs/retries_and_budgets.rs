@@ -1063,8 +1063,8 @@ fn fos_deadline_is_clipped_to_remaining_time_and_reports_expiration() {
 fn rum_provision_reconcile_and_teardown_manage_backend_dictionary_fos_assets_and_endpoints() {
     let platform = Platform::new();
     let versions = platform.json("GET", "/api/rum/versions", json!({}));
-    assert_eq!(versions["default"], "2.13.0");
-    assert_eq!(versions["versions"], json!(["2.13.0", "2.10.0"]));
+    assert_eq!(versions["default"], "2.17.0");
+    assert_eq!(versions["versions"], json!(["2.17.0", "2.13.0", "2.10.0"]));
 
     let result = platform.json(
         "POST",

@@ -454,7 +454,7 @@ pub struct Provision {
     pub log_fields: Value,
     #[serde(default)]
     pub cmcd: crate::logging::cmcd::Config,
-    #[serde(default, deserialize_with = "deserialize_new_rum")]
+    #[serde(default)]
     pub rum: crate::logging::rum::Config,
     #[serde(default)]
     pub rum_enabled: Option<bool>,
@@ -608,18 +608,6 @@ fn deserialize_condition<'de, D: serde::Deserializer<'de>>(
 ) -> Result<String, D::Error> {
     let value = Option::<String>::deserialize(deserializer)?;
     Ok(value.unwrap_or_default())
-}
-/// A stored RUM config without a version keeps the legacy Faro pin; a new service without
-/// one starts on the newest vendored version.
-fn deserialize_new_rum<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<crate::logging::rum::Config, D::Error> {
-    let mut value = Value::deserialize(deserializer)?;
-    if let Some(rum) = value.as_object_mut() {
-        rum.entry("faro_version")
-            .or_insert_with(|| crate::logging::rum::DEFAULT_FARO_VERSION.into());
-    }
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 fn deserialize_fields<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

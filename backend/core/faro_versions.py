@@ -18,7 +18,7 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 
 REGISTRY_URL = "https://registry.npmjs.org/@grafana/faro-web-sdk"
 _BUNDLE_MEMBER_NAME = "package/dist/bundle/faro-web-sdk.iife.js"
-DEFAULT_FARO_VERSION = "2.13.0"
+DEFAULT_FARO_VERSION = "2.17.0"
 
 
 _TIMEOUT = 10.0
