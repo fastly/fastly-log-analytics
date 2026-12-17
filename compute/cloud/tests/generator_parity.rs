@@ -253,12 +253,16 @@ fn managed_cmcd_scalars_fit_both_wire_formats_with_all_groups_and_scoring() {
         .unwrap()["config"]
         .clone();
     config["custom_fields"] = json!([]);
+    config["field_overrides"]["tls_cipher"] = json!(true);
     let cmcd = logging::cmcd::Config {
         enabled: true,
         ..Default::default()
     };
     logging::cmcd::reconcile_fields(&mut config, &cmcd, None, false).unwrap();
     fastly_log_analytics::admin::scoring::merge_scoring_custom_fields(&mut config);
+    assert!(logging::generate_log_format(&config)
+        .unwrap()
+        .contains("\"tls_cipher\":"));
     assert_scalar_formats(config, &["cmcd_br", "cmcd_bs", "cmcd_su", "edge_score"]);
 }
 
