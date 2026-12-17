@@ -343,7 +343,7 @@ export function BotFindingModal({ isOpen, onOpenChange, data }: BotFindingModalP
       footer={
         <DialogFooter className="flex items-center justify-between sm:justify-between gap-2">
           {investigateHref ? (
-            <Link href={investigateHref} target="_blank" rel="noopener noreferrer">
+            <Link href={investigateHref} prefetch={false} target="_blank" rel="noopener noreferrer">
               <Button variant="outline" size="sm">
                 Investigate in Logs <ArrowUpRight className="ml-1.5 h-3.5 w-3.5" />
               </Button>

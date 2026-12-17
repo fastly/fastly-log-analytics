@@ -203,6 +203,7 @@ export function InsightItemRow({
         {investigateHref && (
           <Link
             href={investigateHref}
+            prefetch={false}
             className="text-primary hover:underline flex items-center gap-0.5 text-[11px] sm:text-[10px] mt-0.5"
             target="_blank"
             rel="noopener noreferrer"
