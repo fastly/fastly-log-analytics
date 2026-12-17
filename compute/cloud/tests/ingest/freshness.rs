@@ -688,6 +688,10 @@ fn sixty_second_clock_discovers_below_watermark_late_pop_in_active_tail() {
     fake.mtimes.borrow_mut().insert(pop_a.clone(), BASE + 10);
 
     let probe_every_s = cron_audit_snapshot(&fake).clock_interval_s().max(1);
+    assert_eq!(probe_every_s, 120);
+    // Reconcile scales per-POP `check_interval` for at least 4 staggered probing POPs, so the
+    // shield sees probes at `probe_every_s / 4` (30 s for a 60 s log period).
+    let shield_probe_every_s = (probe_every_s / 4).max(1);
     let mut cache_until = 0u64;
     let mut continue_at: Option<u64> = None;
     let mut pop_b_uploaded = false;
@@ -701,7 +705,7 @@ fn sixty_second_clock_discovers_below_watermark_late_pop_in_active_tail() {
             fake.mtimes.borrow_mut().insert(pop_b, BASE + 18);
             pop_b_uploaded = true;
         }
-        let probe_due = (t - (BASE as u64 + 12)).is_multiple_of(probe_every_s);
+        let probe_due = (t - (BASE as u64 + 12)).is_multiple_of(shield_probe_every_s);
         let cont_due = continue_at == Some(t);
         if cont_due || (probe_due && t >= cache_until) {
             continue_at = None;
@@ -722,7 +726,7 @@ fn sixty_second_clock_discovers_below_watermark_late_pop_in_active_tail() {
     let visible = pop_b_visible_at.expect("POP B never became visible by T+140s");
     assert!(
         visible <= BASE as u64 + 75,
-        "expected POP B visible within period + 15s (<= T+75s), got T+{}s (probe_every_s={probe_every_s})",
+        "expected POP B visible within period + 15s (<= T+75s), got T+{}s (probe_every_s={probe_every_s}, shield_probe_every_s={shield_probe_every_s})",
         visible - BASE as u64
     );
 }

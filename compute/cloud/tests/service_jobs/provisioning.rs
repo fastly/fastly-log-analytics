@@ -959,8 +959,12 @@ fn reconcile_sets_the_front_clock_health_checks_from_the_log_periods() {
     if record["rum"]["enabled"] == true {
         period = period.min(record["rum"]["log_period"].as_u64().unwrap().max(5));
     }
-    let want = (period * 1000 / 2).clamp(1000, 30_000);
-    assert_ne!(want, 1000, "fixture log period should need a slower clock");
+    let want_tick = (period * 2_000).clamp(1_000, 120_000);
+    let want_flush = 240_000u64;
+    assert_ne!(
+        want_tick, 1000,
+        "fixture log period should need a slower clock"
+    );
     let intervals = || {
         platform
             .adapter
@@ -1004,8 +1008,8 @@ fn reconcile_sets_the_front_clock_health_checks_from_the_log_periods() {
     assert_eq!(
         intervals(),
         vec![
-            ("fla_clock".to_owned(), Some(want)),
-            ("fla_flush".to_owned(), Some(want))
+            ("fla_clock".to_owned(), Some(want_tick)),
+            ("fla_flush".to_owned(), Some(want_flush))
         ]
     );
 

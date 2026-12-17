@@ -2787,7 +2787,7 @@ fn run_step(
     }
 }
 
-/// Floor and initial bootstrap interval (1 s) for `/_tick` and `/_flush`; `reconcile` scales health checks to `1..=30` s (`clock_interval_ms`).
+/// Floor and initial bootstrap interval (1 s) for `/_tick` and `/_flush`; `reconcile` scales `fla_clock` to `1..=120` s (`clock_interval_ms`) and sets `fla_flush` to 240 s (`FLUSH_CLOCK_INTERVAL_MS`).
 pub const CLOCK_INTERVAL_S: u64 = 1;
 /// The `bucket` label on cron_runs rows: two-minute buckets, as before the 1 s dispatcher.
 pub const ROW_BUCKET_S: u64 = 120;

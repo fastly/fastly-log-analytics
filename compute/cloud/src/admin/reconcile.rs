@@ -1293,12 +1293,20 @@ fn upsert(
     }
 }
 
-/// The front clock health checks' interval (`fla_clock` on `/_tick`, `fla_flush` on `/_flush`):
-/// half the shortest log period the clock serves (request, and RUM when enabled, whose
-/// ingest runs at least every 5 s), between 1 s and 30 s. Every Fastly POP sends both probes at
-/// this interval and each is a billed front request, so a 1 s clock costs ~9M requests a day.
-/// Half a period suffices because a turn that stops with work left continues itself
-/// (`Shell::continue_clock`) instead of waiting for the next probe.
+/// Maximum per-POP interval for `fla_clock` (`/_tick`), assuming at least 4 probing POPs so
+/// shield arrival stays at or below half the shortest log period.
+pub const CLOCK_MAX_INTERVAL_MS: u64 = 120_000;
+/// Fixed per-POP interval for `fla_flush` (`/_flush`): `4 × FLUSH_WAKE_S` (60 s), decoupled
+/// from `log_period`.
+pub const FLUSH_CLOCK_INTERVAL_MS: u64 = 240_000;
+
+/// The front clock health check interval (`fla_clock` on `/_tick`):
+/// twice the shortest log period the clock serves (request, and RUM when enabled, whose
+/// ingest runs at least every 5 s), clamped to `1..=120` s (i.e. 4× `period / 2` so even with
+/// only 4 active POPs probes arrive at the shield within half a log period). Every Fastly POP
+/// sends probes independently, and a turn that stops with work left continues itself
+/// (`Shell::continue_clock`) instead of waiting for the next probe. `fla_flush` (`/_flush`) is
+/// fixed at `FLUSH_CLOCK_INTERVAL_MS` (240 s).
 pub fn clock_interval_ms(service: &Service) -> u64 {
     clock_interval_ms_for(
         service.log_period,
@@ -1311,11 +1319,12 @@ fn clock_interval_ms_for(log_period_s: u32, rum_log_period_s: Option<u32>) -> u6
     if let Some(rum) = rum_log_period_s {
         period = period.min(u64::from(rum.max(5)));
     }
-    (period * 1000 / 2).clamp(1000, 30_000)
+    (period * 2_000).clamp(1_000, CLOCK_MAX_INTERVAL_MS)
 }
 
-/// Clock health check changes that bring the front's existing checks to `clock_interval_ms`.
-/// Missing checks are left to the provisioner, which creates them with their host and path.
+/// Clock health check changes that bring the front's existing checks to `clock_interval_ms`
+/// (`fla_clock`) and `FLUSH_CLOCK_INTERVAL_MS` (`fla_flush`). Missing checks are left to the
+/// provisioner, which creates them with their host and path.
 fn clock_changes(
     context: &Context<'_, impl Runtime>,
     sid: &str,
@@ -1323,7 +1332,7 @@ fn clock_changes(
     token: &str,
     service: &Service,
 ) -> Result<Vec<Change>, Error> {
-    let interval = clock_interval_ms(service);
+    let tick_interval = clock_interval_ms(service);
     let checks = context.api(
         "GET",
         &format!("/service/{sid}/version/{active}/healthcheck"),
@@ -1331,21 +1340,24 @@ fn clock_changes(
         None,
     )?;
     let checks = list(&checks)?;
-    Ok(["fla_clock", "fla_flush"]
-        .into_iter()
-        .filter_map(|name| {
-            let found = checks.iter().find(|v| v["name"] == name)?;
-            let current = found["check_interval"]
-                .as_u64()
-                .or_else(|| found["check_interval"].as_str()?.parse().ok());
-            (current != Some(interval)).then(|| Change {
-                resource: "healthcheck".into(),
-                name: name.into(),
-                action: "upsert".into(),
-                body: json!({"check_interval": interval}),
-            })
+    Ok([
+        ("fla_clock", tick_interval),
+        ("fla_flush", FLUSH_CLOCK_INTERVAL_MS),
+    ]
+    .into_iter()
+    .filter_map(|(name, interval)| {
+        let found = checks.iter().find(|v| v["name"] == name)?;
+        let current = found["check_interval"]
+            .as_u64()
+            .or_else(|| found["check_interval"].as_str()?.parse().ok());
+        (current != Some(interval)).then(|| Change {
+            resource: "healthcheck".into(),
+            name: name.into(),
+            action: "upsert".into(),
+            body: json!({"check_interval": interval}),
         })
-        .collect())
+    })
+    .collect())
 }
 
 /// Brings the front service in line: the FOS region backend and dictionaries (provision), or with
@@ -1612,16 +1624,19 @@ pub(super) fn activation_generation(
 
 #[cfg(test)]
 mod clock_tests {
-    use super::clock_interval_ms_for;
+    use super::{clock_interval_ms_for, FLUSH_CLOCK_INTERVAL_MS};
+    use crate::admin::schedule;
 
     #[test]
-    fn the_clock_runs_at_half_the_shortest_log_period_between_1_and_30_s() {
-        assert_eq!(clock_interval_ms_for(60, None), 30_000);
-        assert_eq!(clock_interval_ms_for(300, None), 30_000);
-        assert_eq!(clock_interval_ms_for(40, None), 20_000);
-        assert_eq!(clock_interval_ms_for(1, None), 1_000);
-        assert_eq!(clock_interval_ms_for(60, Some(20)), 10_000);
-        // RUM ingest runs at least every 5 s, so a shorter RUM period still clocks at 2.5 s.
-        assert_eq!(clock_interval_ms_for(60, Some(1)), 2_500);
+    fn the_clock_runs_at_twice_the_shortest_log_period_between_1_and_120_s() {
+        assert_eq!(clock_interval_ms_for(60, None), 120_000);
+        assert_eq!(clock_interval_ms_for(300, None), 120_000);
+        assert_eq!(clock_interval_ms_for(40, None), 80_000);
+        assert_eq!(clock_interval_ms_for(1, None), 2_000);
+        assert_eq!(clock_interval_ms_for(60, Some(20)), 40_000);
+        // RUM ingest runs at least every 5 s, so a shorter RUM period clocks at 10 s.
+        assert_eq!(clock_interval_ms_for(60, Some(1)), 10_000);
+        assert_eq!(FLUSH_CLOCK_INTERVAL_MS, 240_000);
+        assert_eq!(FLUSH_CLOCK_INTERVAL_MS, schedule::FLUSH_WAKE_S * 4_000);
     }
 }

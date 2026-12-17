@@ -484,28 +484,34 @@ const count = (n: number) => Math.round(n).toLocaleString("en-US");
 const gb = (n: number) =>
   n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString("en-US");
 
+export const FLUSH_CLOCK_INTERVAL_S = 240;
+
 /**
- * The front clock health checks' interval in seconds, as reconcile sets it
- * (`clock_interval_ms` in compute/cloud/src/admin/reconcile.rs): half the shortest log
+ * The front `/_tick` health check's interval in seconds, as reconcile sets it
+ * (`clock_interval_ms` in compute/cloud/src/admin/reconcile.rs): twice the shortest log
  * period the clock serves (request, and RUM when it has pageviews, whose ingest runs at least
- * every 5 s), between 1 and 30 s.
+ * every 5 s), between 1 and 120 s.
  */
 export function clockIntervalS(inputs: Pick<EstimateInputs, "logPeriodS" | "rumLogPeriodS" | "rumPageviewsPerDay">): number {
   let period = Math.max(1, inputs.logPeriodS);
   if (inputs.rumPageviewsPerDay > 0) period = Math.min(period, Math.max(5, inputs.rumLogPeriodS));
-  return Math.min(30, Math.max(1, period / 2));
+  return Math.min(120, Math.max(1, period * 2));
 }
 
 /**
- * Billed front requests a day from the two clock health checks: every probing POP sends both at
- * the clock interval. Billed totals can't stand in for this, since they hold whatever interval the
- * window ran at.
+ * Billed front requests a day from the two clock health checks: every probing POP sends
+ * `fla_clock` at `clockIntervalS` and `fla_flush` at `FLUSH_CLOCK_INTERVAL_S`. Billed totals
+ * can't stand in for this, since they hold whatever interval the window ran at.
  */
 export function clockProbesPerDay(
   inputs: Pick<EstimateInputs, "logPeriodS" | "rumLogPeriodS" | "rumPageviewsPerDay">,
   units: Pick<UnitCosts, "clockProbeSources">,
 ): number {
-  return (2 * units.clockProbeSources * 86_400) / clockIntervalS(inputs);
+  return (
+    units.clockProbeSources *
+    86_400 *
+    (1 / clockIntervalS(inputs) + 1 / FLUSH_CLOCK_INTERVAL_S)
+  );
 }
 
 /** Monthly cost: what the install spends at rest plus per-file and per-line work at this traffic. */
@@ -882,7 +888,7 @@ export function estimateMonthly(
     {
       id: "delivery",
       label: "CDN delivery",
-      detail: `${gb(all.egressGb)} GB (100 GB free) · ${count(all.frontRequests)} front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day every ${probeIntervalS} s`,
+      detail: `${gb(all.egressGb)} GB (100 GB free) · ${count(all.frontRequests)} front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day (${probeIntervalS} s tick / ${FLUSH_CLOCK_INTERVAL_S} s flush)`,
       ...priced([
         { label: "Egress", usd: priceCdnEgress(all.egressGb, rates.cdn_egress_rate_per_gb) },
         { label: "Requests", usd: priceCdnRequests(all.frontRequests, rates.cdn_request_rate_per_10k) },

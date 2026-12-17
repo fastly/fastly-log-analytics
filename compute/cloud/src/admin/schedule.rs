@@ -1,7 +1,7 @@
 //! The `/_tick` dispatcher's schedule.
 //!
-//! The front service's `/_tick` health check probes `fla` every `1..=30` s (`clock_interval_ms`,
-//! shield-cached for `1` s or up to `60` s via `x-fla-tick-ttl`). Each
+//! The front service's `/_tick` health check probes `fla` every `1..=120` s (`clock_interval_ms`,
+//! shield-cached for `1` s, up to `5` s while a lease is held, or up to `60` s while idle via `x-fla-tick-ttl`). Each
 //! tick claims the Core Cache schedule record with one serialized replace (`ReplaceStrategy::
 //! Wait` queues concurrent replaces of the key, so two ticks cannot both take the lease). The
 //! claim either records an idle tick (`last_seen` and the idle counters, nothing else: no
@@ -64,6 +64,8 @@ pub const SCHED_KEY: &str = "fla-sched-v1";
 pub const FLUSH_SCHED_KEY: &str = "fla-flush-sched-v1";
 /// The holder's whole execution: the 40 s work guard, the telemetry and state tail, margin.
 pub const LEASE_S: u64 = 55;
+/// Maximum shield-cache TTL while a lease is actively held, avoiding 1/sec no-op Compute wakes.
+pub const LEASE_POLL_TTL_S: u64 = 5;
 /// v3's `sync_interval = max(5, log_period)`.
 pub const MIN_PERIOD_S: u64 = 5;
 /// Log-delivery grace allowance past a polling period boundary.
@@ -340,8 +342,9 @@ pub fn flush_wake_at(record: &Sched) -> u64 {
 }
 
 /// How many seconds the shield may cache a probe response before Compute next wants a wake.
-/// Returns `1` off the shield, when no record is cached, while a lease is held, or when work is
-/// already due; otherwise sleeps until `wake_at(record)`, capped at [`REFRESH_S`].
+/// Returns `1` off the shield, when no record is cached, or when work is already due with no
+/// lease held; returns up to [`LEASE_POLL_TTL_S`] (capped at remaining lease time) while a lease
+/// is held; otherwise sleeps until `wake_at(record)`, capped at [`REFRESH_S`].
 pub fn next_ttl_s(
     runtime: &impl ScheduleStore,
     key: &str,
@@ -355,7 +358,13 @@ pub fn next_ttl_s(
     let Some(record) = peek(runtime, key) else {
         return 1;
     };
-    if record.lease_until > now || wanted(&record, now) {
+    if record.lease_until > now {
+        return record
+            .lease_until
+            .saturating_sub(now)
+            .clamp(1, LEASE_POLL_TTL_S);
+    }
+    if wanted(&record, now) {
         return 1;
     }
     wake_at(&record).saturating_sub(now).clamp(1, REFRESH_S)
@@ -1173,5 +1182,111 @@ mod tests {
         mirror.jobs.ingest.more_pending = true;
         mirror.jobs.maint.retry_after = 0;
         assert!(due(&mirror, now).maint);
+    }
+
+    #[test]
+    fn next_ttl_s_caps_lease_hold_and_respects_shield_and_due_state() {
+        struct TtlStore {
+            now: u64,
+            shield: bool,
+            entry: RefCell<Option<CoreCacheEntry>>,
+        }
+
+        impl crate::shell::Clock for TtlStore {
+            fn now(&self) -> u64 {
+                self.now
+            }
+        }
+
+        impl ScheduleStore for TtlStore {
+            fn vcpu_ms(&self) -> u64 {
+                1
+            }
+            fn on_log_shield(&self) -> bool {
+                self.shield
+            }
+            fn core_cache_lookup(
+                &self,
+                _key: &str,
+            ) -> Result<Option<CoreCacheEntry>, crate::shell::CoreCacheError> {
+                Ok(self.entry.borrow().clone())
+            }
+            fn core_cache_replace(
+                &self,
+                _key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: Duration,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                let next = update(self.entry.borrow_mut().take());
+                *self.entry.borrow_mut() = Some(next);
+                Ok(())
+            }
+        }
+
+        let now = 1_800_000_000;
+        let off_shield = TtlStore {
+            now,
+            shield: false,
+            entry: RefCell::new(None),
+        };
+        assert_eq!(
+            next_ttl_s(&off_shield, SCHED_KEY, tick_wanted, tick_wake_at),
+            1
+        );
+
+        let no_record = TtlStore {
+            now,
+            shield: true,
+            entry: RefCell::new(None),
+        };
+        assert_eq!(
+            next_ttl_s(&no_record, SCHED_KEY, tick_wanted, tick_wake_at),
+            1
+        );
+
+        let store = TtlStore {
+            now,
+            shield: true,
+            entry: RefCell::new(Some(encode(&Sched {
+                refreshed_at: now,
+                lease_until: now + 20,
+                ..Default::default()
+            }))),
+        };
+        assert_eq!(
+            next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at),
+            LEASE_POLL_TTL_S
+        );
+
+        *store.entry.borrow_mut() = Some(encode(&Sched {
+            refreshed_at: now,
+            lease_until: now + 3,
+            ..Default::default()
+        }));
+        assert_eq!(next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at), 3);
+
+        *store.entry.borrow_mut() = Some(encode(&Sched {
+            refreshed_at: now,
+            lease_until: now + 1,
+            ..Default::default()
+        }));
+        assert_eq!(next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at), 1);
+
+        // No lease held + work wanted -> 1 s.
+        *store.entry.borrow_mut() = Some(encode(&Sched {
+            refreshed_at: now - REFRESH_S,
+            lease_until: 0,
+            ..Default::default()
+        }));
+        assert_eq!(next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at), 1);
+
+        // No lease held + idle -> remaining time until wake_at, clamped 1..=REFRESH_S.
+        *store.entry.borrow_mut() = Some(encode(&Sched {
+            refreshed_at: now - 15,
+            lease_until: 0,
+            ..Default::default()
+        }));
+        assert_eq!(next_ttl_s(&store, SCHED_KEY, tick_wanted, tick_wake_at), 45);
     }
 }

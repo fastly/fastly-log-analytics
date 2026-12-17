@@ -45,15 +45,15 @@ const feature = (estimate: ReturnType<typeof estimateMonthly>, id: EstimateFeatu
   estimate.featureUsd[id];
 
 describe("front clock probes", () => {
-  it("ticks at half the shortest log period, between 1 and 30 s, as reconcile sets it", () => {
+  it("ticks at twice the shortest log period, between 1 and 120 s, as reconcile sets it", () => {
     const off = { ...DEFAULT_INPUTS, rumPageviewsPerDay: 0 };
-    expect(clockIntervalS({ ...off, logPeriodS: 60 })).toBe(30);
-    expect(clockIntervalS({ ...off, logPeriodS: 40 })).toBe(20);
-    expect(clockIntervalS({ ...off, logPeriodS: 300 })).toBe(30);
-    expect(clockIntervalS({ ...off, logPeriodS: 1 })).toBe(1);
-    expect(clockIntervalS({ ...off, logPeriodS: 60, rumLogPeriodS: 20 })).toBe(30);
-    expect(clockIntervalS({ ...DEFAULT_INPUTS, rumPageviewsPerDay: 1, logPeriodS: 60, rumLogPeriodS: 20 })).toBe(10);
-    expect(clockIntervalS({ ...DEFAULT_INPUTS, rumPageviewsPerDay: 1, logPeriodS: 60, rumLogPeriodS: 1 })).toBe(2.5);
+    expect(clockIntervalS({ ...off, logPeriodS: 60 })).toBe(120);
+    expect(clockIntervalS({ ...off, logPeriodS: 40 })).toBe(80);
+    expect(clockIntervalS({ ...off, logPeriodS: 300 })).toBe(120);
+    expect(clockIntervalS({ ...off, logPeriodS: 1 })).toBe(2);
+    expect(clockIntervalS({ ...off, logPeriodS: 60, rumLogPeriodS: 20 })).toBe(120);
+    expect(clockIntervalS({ ...DEFAULT_INPUTS, rumPageviewsPerDay: 1, logPeriodS: 60, rumLogPeriodS: 20 })).toBe(40);
+    expect(clockIntervalS({ ...DEFAULT_INPUTS, rumPageviewsPerDay: 1, logPeriodS: 60, rumLogPeriodS: 1 })).toBe(10);
   });
 
   it("prices both health checks from every probing POP as front requests and bytes", () => {
@@ -62,13 +62,14 @@ describe("front clock probes", () => {
     const quiet = { ...DEFAULT_INPUTS, requestsPerDay: 0, edgeRequestsPerDay: 0, rumPageviewsPerDay: 0 };
     const delivery = (logPeriodS: number) =>
       line(estimateMonthly({ ...quiet, logPeriodS }, units, rates), "delivery").usd;
-    const probes = (2 * 53 * 86_400) / 30 * 30;
+    const probes60 = 53 * 86_400 * (1 / 120 + 1 / 240) * 30;
+    const probes20 = 53 * 86_400 * (1 / 40 + 1 / 240) * 30;
     const summaryReads = 24 * 30;
-    expect(delivery(60)).toBeCloseTo(((probes + summaryReads - 1_000_000) / 10_000) * 0.01);
-    expect(delivery(20)).toBeCloseTo(((probes * 3 + summaryReads - 1_000_000) / 10_000) * 0.01);
+    expect(delivery(60)).toBeCloseTo(((probes60 + summaryReads - 1_000_000) / 10_000) * 0.01);
+    expect(delivery(20)).toBeCloseTo(((probes20 + summaryReads - 1_000_000) / 10_000) * 0.01);
     expect(delivery(300)).toBeCloseTo(delivery(60));
     expect(line(estimateMonthly({ ...quiet, logPeriodS: 60 }, units, rates), "delivery").detail)
-      .toContain("305,280 clock probes/day every 30 s");
+      .toContain("57,240 clock probes/day (120 s tick / 240 s flush)");
   });
 });
 
