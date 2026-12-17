@@ -18,7 +18,7 @@ Import Logs (manual `log_discovery` on High-Scale; `POST /api/cron-runs/trigger`
 
 ## Tabs
 
-1. **Cron Runs**: collapsible schedule overview plus the `cron_runs` table filterable by task and status, a live elapsed counter for running jobs, and **Purge Logs**. On Cloud the heading also shows the clock probe cadence and which log period sets it (e.g. "Each POP probes every 30 s (½ of the 60 s request log period)"), and `Purge Logs` starts an async `delete_history` job (`POST /api/admin/logs/delete-history` for `cron_runs`).
+1. **Cron Runs**: collapsible schedule overview plus the `cron_runs` table filterable by task and status, a live elapsed counter for running jobs, and **Purge Logs**. On Cloud the heading also shows the clock probe cadence and which log period sets it (e.g. "Each POP probes every 120 s (2× the 60 s request log period)"), and `Purge Logs` starts an async `delete_history` job (`POST /api/admin/logs/delete-history` for `cron_runs`).
 2. **Service History**: configuration and lifecycle audit events (`audit_logs` on High-Scale; Cloud operational `admin_audit` Parquet).
 3. **Ingestion History**: filterable list of `ingested_files` (read-only).
 4. **Archive Storage** (`storage`, *lazy-mounted*): hierarchical browser over processed Parquet archive objects (`GET /api/admin/storage-tree`). Single-file downloads use `/api/download` (and ZIP folders) on High-Scale vs `/api/file?service_id=...&key=...` on Cloud (no ZIP download).

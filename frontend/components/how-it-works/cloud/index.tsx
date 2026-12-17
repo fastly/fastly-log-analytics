@@ -104,10 +104,11 @@ export function CloudHowItWorks() {
             Many probes. One shared fetch.
           </h2>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-            Health checks arrive from across Fastly&apos;s network at half the
-            shortest configured log period, capped at 30 seconds (every 30
-            seconds at Cloud&apos;s 60-second minimum). They should wake the
-            app, not all run the same job. Two layers of caching and a
+            Health checks arrive from across Fastly&apos;s network —{" "}
+            <code>/_tick</code> at twice the shortest configured log period,
+            capped at 120 seconds (every 120 seconds at Cloud&apos;s 60-second
+            minimum), and <code>/_flush</code> every 240 seconds. They should
+            wake the app, not all run the same job. Two layers of caching and a
             Compute-side lease turn that heartbeat into coordinated work.
           </p>
         </div>
@@ -151,12 +152,12 @@ export function CloudHowItWorks() {
                 another full sleep interval.
               </p>
               <p>
-                While work is due or running, the cache TTL stays at one second,
-                and a turn that stops with work left continues itself
-                immediately rather than waiting for the next probe. When the
-                entry expires, the next matching miss wakes Compute again; most
-                probes get a cached answer instead of starting a Compute
-                execution.
+                While work is due with no lease held, the cache TTL stays at one
+                second (and up to five seconds while a lease is already held),
+                and a turn that stops with work left continues itself immediately
+                rather than waiting for the next probe. When the entry expires,
+                the next matching miss wakes Compute again; most probes get a
+                cached answer instead of starting a Compute execution.
               </p>
             </CardContent>
           </Card>

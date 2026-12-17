@@ -44,13 +44,13 @@ describe.each([
 })
 
 describe('/how-it-works factual accuracy', () => {
-  test('Cloud mode describes the 30-second health-check cadence and 6-hour inventory snapshots', () => {
+  test('Cloud mode describes the 120-second health-check cadence and 6-hour inventory snapshots', () => {
     mode.cloud = true
     const { container } = render(<HowItWorksPage />)
     const text = container.textContent ?? ''
     expect(text).not.toMatch(/once a second/i)
     expect(text).not.toMatch(/every second/i)
-    expect(text).toMatch(/30 seconds/)
+    expect(text).toMatch(/120 seconds/)
     expect(text).toMatch(/six-hour inventory snapshot/i)
   })
 
