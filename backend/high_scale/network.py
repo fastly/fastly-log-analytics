@@ -1555,6 +1555,15 @@ def network_quality(
                 dim_having = "(reqs > 0 OR dimension = 'pop')" if want_pop_rollup else "reqs > 0"
                 dim_limit = 200 if want_pop_rollup else (30 if top_asn_sink is not None else 25)
 
+                def _build_region_sql(r_hash: str, r_scale: int) -> str:
+                    return (
+                        f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({_RTT} / 1000.0) AS rtt_ms, "
+                        f"toUInt64(count() * {r_scale}) AS reqs{pop_zero} "
+                        f"FROM request_facts PREWHERE {_BASE_WHERE}{r_hash} AND country = {{region_country:String}} "
+                        "AND custom_fields['region'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
+                        f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
+                    )
+
                 def _build_bars_sql(d_sample: str, d_scale: int | float) -> str:
                     scale_mul = f" * {d_scale}" if d_scale != 1 else ""
                     reqs_expr = (
@@ -1588,12 +1597,7 @@ def network_quality(
                         f"GROUP BY dimension, label HAVING {dim_having} "
                         f"ORDER BY dimension ASC, reqs DESC LIMIT {dim_limit} BY dimension) "
                         "UNION ALL "
-                        f"SELECT {outer_cols} FROM ("
-                        f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({_RTT} / 1000.0) AS rtt_ms, "
-                        f"toUInt64(count() * {region_scale}) AS reqs{pop_zero} "
-                        f"FROM request_facts PREWHERE {_BASE_WHERE}{region_hash} AND country = {{region_country:String}} "
-                        "AND custom_fields['region'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                        f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25)"
+                        f"SELECT {outer_cols} FROM ({_build_region_sql(region_hash, region_scale)})"
                     )
 
                 out: dict[str, list[dict]] = {"country": [], "asn": [], "pop": [], "region": []}
@@ -1601,6 +1605,23 @@ def network_quality(
                 bar_rows = service.client.execute(_build_bars_sql(dim_sample, dim_scale), params)
                 if dim_sample and not any(str(r.get("dimension") or "") in ("country", "asn", "pop") for r in bar_rows):
                     bar_rows = service.client.execute(_build_bars_sql("", 1), params)
+                if (
+                    region_hash
+                    and not any(str(r.get("dimension") or "") == "region" for r in bar_rows)
+                    and any(
+                        str(r.get("dimension") or "") == "country" and str(r.get("label") or "") == region_country
+                        for r in bar_rows
+                    )
+                ):
+                    fb_stride = _burst_ordinal_fallback_stride(q_span_s, region_scale)
+                    if fb_stride > 1:
+                        region_rows = service.client.execute(
+                            _build_region_sql(f" AND line_ordinal % {fb_stride} = 0", fb_stride),
+                            params,
+                        )
+                        if not region_rows:
+                            region_rows = service.client.execute(_build_region_sql("", 1), params)
+                        bar_rows = [*bar_rows, *region_rows]
                 for r in bar_rows:
                     dim = str(r.get("dimension") or "")
                     lbl = str(r.get("label") or "")

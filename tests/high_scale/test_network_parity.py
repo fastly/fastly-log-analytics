@@ -1085,3 +1085,101 @@ def test_network_health_map_only_uses_fast_prewhere_path(monkeypatch: pytest.Mon
     assert "PREWHERE" in map_sql
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql
     assert resp.map_buckets[0].cities[0].reqs == 500
+
+
+@pytest.mark.no_postgres
+def test_network_quality_region_retries_unsampled_when_sampled_window_misses_traffic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as network_mod
+    from backend.high_scale.network import network_quality
+    from backend.models.analytics import NetworkQualityRequest
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(network_mod, "_hs_window_small_enough_for_exact", lambda *a, **kw: False)
+    start_s, end_s = "2026-08-15T00:00:00Z", "2026-09-14T00:00:00Z"
+
+    def responder_ordinal_hits(sql: str, params: dict[str, Any]):
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "asn", "label": "15169", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "pop", "label": "IAD", "rtt_ms": 20.0, "reqs": 1000},
+            ]
+        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" in sql:
+            return [{"dimension": "region", "label": "CA", "rtt_ms": 15.0, "reqs": 420}]
+        if "cache_state" in sql:
+            return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
+        return []
+
+    client_ord = _RecordingClient(responder_ordinal_hits)
+    svc_ord = HighScaleService(
+        service_id="svc-region-ordinal", client=client_ord, cursor_secret=b"secret", request_watermark=None
+    )
+    resp_ord = network_quality(svc_ord, NetworkQualityRequest(), start_s, end_s)
+
+    assert len(client_ord.matching("FROM network_minute_dimensions")) == 1
+    ord_followups = [
+        sql for sql, _ in client_ord.matching("'region' AS dimension") if "FROM network_minute_dimensions" not in sql
+    ]
+    assert len(ord_followups) == 1
+    assert "line_ordinal % 10 = 0" in ord_followups[0]
+    assert "toUInt64(count() * 10) AS reqs" in ord_followups[0]
+    assert [(r.value, r.reqs) for r in resp_ord.by_region] == [("CA", 420)]
+
+    _clear_network_caches()
+
+    def responder_missing_both(sql: str, params: dict[str, Any]):
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "asn", "label": "15169", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "pop", "label": "IAD", "rtt_ms": 20.0, "reqs": 1000},
+            ]
+        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" not in sql:
+            return [{"dimension": "region", "label": "NV", "rtt_ms": 18.0, "reqs": 95}]
+        if "cache_state" in sql:
+            return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
+        return []
+
+    client_exact = _RecordingClient(responder_missing_both)
+    svc_exact = HighScaleService(
+        service_id="svc-region-exact", client=client_exact, cursor_secret=b"secret", request_watermark=None
+    )
+    resp_exact = network_quality(svc_exact, NetworkQualityRequest(), start_s, end_s)
+
+    exact_followups = [
+        sql for sql, _ in client_exact.matching("'region' AS dimension") if "FROM network_minute_dimensions" not in sql
+    ]
+    assert len(exact_followups) == 2
+    assert "line_ordinal % 10 = 0" in exact_followups[0]
+    assert "toUInt64(count() * 1) AS reqs" in exact_followups[1]
+    assert "OR (" not in exact_followups[1]
+    assert "line_ordinal %" not in exact_followups[1]
+    assert [(r.value, r.reqs) for r in resp_exact.by_region] == [("NV", 95)]
+
+    _clear_network_caches()
+
+    def responder_with_region(sql: str, params: dict[str, Any]):
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "region", "label": "TX", "rtt_ms": 12.0, "reqs": 300},
+            ]
+        if "cache_state" in sql:
+            return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
+        return []
+
+    client_present = _RecordingClient(responder_with_region)
+    svc_present = HighScaleService(
+        service_id="svc-region-present", client=client_present, cursor_secret=b"secret", request_watermark=None
+    )
+    resp_present = network_quality(svc_present, NetworkQualityRequest(), start_s, end_s)
+    region_present_followups = [
+        sql
+        for sql, _ in client_present.matching("'region' AS dimension")
+        if "FROM network_minute_dimensions" not in sql
+    ]
+    assert region_present_followups == []
+    assert [(r.value, r.reqs) for r in resp_present.by_region] == [("TX", 300)]
