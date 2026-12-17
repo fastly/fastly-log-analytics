@@ -552,7 +552,9 @@ describe("adapter.ts domain route dispatching", () => {
     expect(body).toMatchObject({
       regular_log_bytes: 900, deleted_bytes: 900, deleted_bytes_complete: false, storage_billing_complete: false,
     });
-    expect(body.deleted_billed_gb_hours).toBeCloseTo((3000 * 30 + 1000 * 30 + 700 * 2 + 200) * 24 / 1e9, 12);
+    expect(body.deleted_billed_gb_hours).toBeCloseTo((1000 * 30 + 200) * 24 / 1e9, 12);
+    expect(body.minimum_billed_gb_hours).toBeCloseTo((3000 * 30 + 700 * 2) * 24 / 1e9, 12);
+    expect(body.total_billed_gb_hours).toBeCloseTo((3000 * 30 + 1000 * 30 + 700 * 2 + 200) * 24 / 1e9, 12);
     if (include === "1") {
       expect(body.storage_intervals).toContainEqual(expect.objectContaining({ provenance: "cloud:fos_usage", bytes: 200 }));
     }
@@ -1121,7 +1123,7 @@ describe("adapter.ts domain route dispatching", () => {
         storage_billing_complete: true,
         storage_billing_provenance: ["cloud:ingest_files", "cloud:inventory"],
         live_billed_gb_hours: 2,
-        deleted_billed_gb_hours: 2,
+        deleted_billed_gb_hours: 0,
         minimum_billed_gb_hours: 2,
         total_billed_gb_hours: 4,
         observed_at: new Date(from).toISOString(),

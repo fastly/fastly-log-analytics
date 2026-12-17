@@ -1347,6 +1347,7 @@ describe("parseComputeBilling", () => {
       cdnRequests: null,
       kvClassA: 0,
       kvClassB: 0,
+      kvIncomplete: true,
       secrets: null,
       byRole: {
         app: { requests: 100, vcpuMs: 250.5 },
@@ -1392,6 +1393,7 @@ describe("parseComputeBilling", () => {
       cdnRequests: 0,
       kvClassA: 0,
       kvClassB: 0,
+      kvIncomplete: true,
       secrets: null,
       byRole: {
         app: { requests: 100, vcpuMs: 250 },
@@ -1704,6 +1706,18 @@ describe("incurredCost", () => {
     expect(delivery.detail).toContain("Compute bandwidth from Fastly stats");
   });
 
+  it("prorates KV capacity at the configured rate only with complete operation counts", () => {
+    const app = { role: "app", kv_store_class_a_operations: 0, kv_store_class_b_operations: 0 };
+    const kv = (service: Record<string, unknown>) => incurredCost({
+      ...base,
+      hours: 360,
+      settings: { ...settings, kv_storage_rate_per_gb_month: 0.2 },
+      billing: { ...parseComputeBilling({ services: [service] }), kvStorageGb: 3 },
+    }).lines.find((line) => line.id === "kv");
+    expect(kv(app)?.usd).toBeCloseTo(0.2, 10);
+    expect(kv({ ...app, kv_store_class_b_operations: null })).toMatchObject({ usd: null, source: "none" });
+  });
+
   it("does not present delivery as complete when scorer bandwidth is unavailable", () => {
     const { lines } = incurredCost({
       ...base,
@@ -1725,11 +1739,11 @@ describe("incurredCost", () => {
     const byId = Object.fromEntries(lines.map((l) => [l.id, l]));
     expect(byId.compute.usd).toBeCloseTo(0.5);
     expect(byId.compute.source).toBe("logged");
-    expect(byId.delivery.usd).toBeCloseTo(0.24);
+    expect(byId.delivery.usd).toBe(0);
     expect(byId.kv.usd).toBeNull();
     expect(byId.kv.label).toBe("KV Store (app + worker + front)");
     expect(byId.secrets.usd).toBeNull();
-    expect(total).toBeCloseTo(0.0265 + 0.5 + 0.24);
+    expect(total).toBeCloseTo(0.0265 + 0.5);
     expect(telemetryUsd).toBeCloseTo(0.42);
   });
 
@@ -2202,6 +2216,7 @@ describe("session scorer billing", () => {
   const scorer = {
     role: "scorer",
     service_id: "scorerSvc",
+    bandwidth: 0,
     compute_requests: 1_000_000,
     compute_execution_time_ms: 500_000,
     compute_request_time_billed_ms: 2_000_000,
@@ -2292,6 +2307,45 @@ describe("session scorer billing", () => {
     expect(line("scorer_kv")).toMatchObject({ label: "KV Store (session scorer)", detail: "A 4 · B 200,000", source: "fastly" });
     expect(line("scorer_kv")?.usd).toBeCloseTo((4 / 1e6) * 6.5 + (200_000 / 1e6) * 0.55, 10);
     expect(total).toBeCloseTo(lines.reduce((sum, l) => sum + (l.usd ?? 0), 0), 10);
+  });
+
+  it("keeps scorer Compute priced without claiming a missing KV class or bandwidth is free", () => {
+    const billing = parseComputeBilling({
+      services: [app, { ...scorer, bandwidth: null, kv_store_class_a_operations: null }],
+    });
+    const { lines } = incurredCost({ ...base, billing });
+    const line = (id: string) => lines.find((l) => l.id === id);
+    expect(line("scorer_compute")).toMatchObject({ usd: 0.5, source: "fastly" });
+    expect(line("scorer_kv")).toMatchObject({ usd: null, source: "none" });
+    expect(line("delivery")).toMatchObject({ usd: null, source: "none" });
+    expect(line("kv")?.source).toBe("fastly");
+  });
+
+  it("prices the scorer and front together once at custom rates over a partial month", () => {
+    const billing = parseComputeBilling({
+      services: [
+        { role: "front", requests: 110_000, bandwidth: 9e9 },
+        { ...scorer, bandwidth: 3e9, compute_execution_time_ms: 26e6 },
+      ],
+    });
+    const { lines } = incurredCost({
+      ...base,
+      hours: 72,
+      billing,
+      settings: {
+        ...settings,
+        cdn_egress_rate_per_gb: 0.2,
+        cdn_request_rate_per_10k: 0.03,
+        compute_request_rate_per_million: 0,
+        compute_vcpu_excess_rate_per_second: 0.001,
+        kv_class_a_rate_per_million: 0,
+        kv_class_b_rate_per_million: 2,
+      },
+    });
+    const line = (id: string) => lines.find((l) => l.id === id);
+    expect(line("delivery")?.usd).toBeCloseTo(0.43, 10);
+    expect(line("scorer_compute")?.usd).toBeCloseTo(10, 10);
+    expect(line("scorer_kv")?.usd).toBeCloseTo(0.4, 10);
   });
 
   it("shows the scorer lines unpriced when its stats could not be read", () => {

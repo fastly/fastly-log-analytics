@@ -1,9 +1,9 @@
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
-import { billedVcpuForExecutions, priceCdnEgress, priceCdnRequests } from '@/lib/cloud-engine/usage/pricing'
+import { billedVcpuForExecutions, excessVcpuRate, priceCdnEgress, priceCdnRequests, priceKvStorageGb } from '@/lib/cloud-engine/usage/pricing'
 import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 
 export type IncurredCostLine = {
-  id: string
+  id: 'storage' | 'ops' | 'delivery' | 'compute' | 'kv' | 'scorer_compute' | 'scorer_kv' | 'secrets' | 'config'
   label: string
   /** USD, or null when the quantity is unavailable. */
   usd: number | null
@@ -42,31 +42,16 @@ export type ScorerRates = Pick<
 
 const fmt = (n: number) => Math.round(n).toLocaleString('en-US')
 
-/**
- * High-Scale's incurred Fastly charges in Cloud's line format: Object Storage capacity and
- * operations, CDN egress, and, when session scoring runs, the scorer Compute service and its KV store.
- * A null quantity (its measurement failed) leaves that line unpriced.
- */
-export function highScaleIncurredLines(input: {
+type StorageUsage = {
   billedGbHours: number | null
   classA: number | null
   classB: number | null
   operationsSource?: string
-  egressGb: number | null
-  cdnRequests: number | null
-  coveredDays: number
-  compute?: ComputeUsageResponse
-  rates: HighScaleRates
-}): IncurredCostLine[] {
-  const r = input.rates
+}
+
+export function incurredStorageLines(input: StorageUsage, r: HighScaleRates): IncurredCostLine[] {
   const accountOps = input.operationsSource === 'fastly'
-  const compute = input.compute
-  const scorerBandwidthUnavailable =
-    (compute?.source === 'logged' || (compute?.source === 'unavailable' && compute.scope === 'scorer')) ||
-    (compute?.source === 'fastly' && compute.scope === 'scorer' && compute.bandwidth_bytes == null)
-  const scorerGb = compute?.source === 'fastly' && compute.scope === 'scorer' ? (compute.bandwidth_bytes ?? 0) / 1e9 : 0
-  const deliveryGb = input.egressGb == null ? null : input.egressGb + scorerGb
-  const lines: IncurredCostLine[] = [
+  return [
     input.billedGbHours == null
       ? { id: 'storage', label: 'Object Storage', usd: null, detail: 'Storage measurement unavailable', source: 'none' }
       : {
@@ -85,90 +70,148 @@ export function highScaleIncurredLines(input: {
           detail: `A ${fmt(input.classA)} · B ${fmt(input.classB)}${accountOps ? ' (account-wide)' : ''}`,
           source: accountOps ? 'fastly' : 'logged',
         },
-    deliveryGb == null || input.cdnRequests == null || scorerBandwidthUnavailable
-      ? { id: 'delivery', label: 'CDN delivery', usd: null, detail: scorerBandwidthUnavailable ? 'Scorer bandwidth measurement unavailable' : 'Delivery measurement unavailable', source: 'none' }
-      : {
-          id: 'delivery',
-          label: 'CDN delivery',
-          usd:
-            priceCdnEgress(deliveryGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30 +
-            priceCdnRequests(
-              input.cdnRequests * 30 / input.coveredDays,
-              r.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k,
-            ) * input.coveredDays / 30,
-          detail: `${deliveryGb.toFixed(2)} GB · ${fmt(input.cdnRequests)} reqs over ${input.coveredDays} days${scorerGb > 0 ? ' (includes scorer Fastly stats)' : ''}`,
-          source: 'logged',
-          parts: [
-            {
-              label: 'Egress',
-              usd: priceCdnEgress(deliveryGb * 30 / input.coveredDays, r.cdn_egress_rate_per_gb) * input.coveredDays / 30,
-            },
-            {
-              label: 'Requests',
-              usd: priceCdnRequests(
-                input.cdnRequests * 30 / input.coveredDays,
-                r.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k,
-              ) * input.coveredDays / 30,
-            },
-          ],
-        },
   ]
+}
 
-  if (compute?.source === 'logged') {
-    // Each logged preflight is one Compute request; vCPU and KV operations aren't logged.
-    const sampled = compute.sample_rate != null && compute.sample_rate < 100 ? `, scaled from ${compute.sample_rate}% sample` : ''
-    lines.push(
-      {
-        id: 'compute',
-        label: 'Compute (session scorer)',
-        usd:
-          (compute.requests / 1e6) *
-          (r.compute_request_rate_per_million ?? LIST_RATES.compute_request_rate_per_million),
-        detail: `${fmt(compute.requests)} reqs (logged${sampled}) · vCPU not logged`,
-        source: 'logged',
-      },
-      { id: 'kv', label: 'KV Store (session scorer)', usd: null, detail: 'Needs Fastly stats', source: 'none' },
-    )
-  } else if (compute?.source === 'unavailable' && compute.scope === 'scorer') {
-    const detail = `Fastly stats unavailable (${compute.reason.replaceAll('_', ' ')})`
-    lines.push(
-      { id: 'compute', label: 'Compute (session scorer)', usd: null, detail, source: 'none' },
-      { id: 'kv', label: 'KV Store (session scorer)', usd: null, detail, source: 'none' },
-    )
-  } else if (compute?.source === 'fastly' && compute.scope === 'scorer') {
-    const rate = (value: number | null | undefined, fallback: number) =>
-      value != null && Number.isFinite(value) ? value : fallback
-    const vcpu = billedVcpuForExecutions(compute.vcpu_ms, compute.requests, {
-      compute_vcpu_free_ms_per_request: rate(r.compute_vcpu_free_ms_per_request, LIST_RATES.compute_vcpu_free_ms_per_request),
-      compute_vcpu_excess_rate_per_second: rate(
-        r.compute_vcpu_excess_rate_per_second,
-        LIST_RATES.compute_vcpu_excess_rate_per_second,
-      ),
-      compute_vcpu_rounding_ms: rate(r.compute_vcpu_rounding_ms, LIST_RATES.compute_vcpu_rounding_ms),
-      compute_vcpu_rate_per_million_ms: rate(r.compute_vcpu_rate_per_million_ms, LIST_RATES.compute_vcpu_rate_per_million_ms),
-    })
-    const kvA = compute.kv_class_a ?? 0
-    const kvB = compute.kv_class_b ?? 0
-    lines.push(
-      {
-        id: 'compute',
-        label: 'Compute (session scorer)',
-        usd:
-          (compute.requests / 1e6) * rate(r.compute_request_rate_per_million, LIST_RATES.compute_request_rate_per_million) +
-          vcpu.usd,
-        detail: `${fmt(compute.requests)} reqs · ${fmt(compute.vcpu_ms)} vCPU ms`,
-        source: 'fastly',
-      },
-      {
-        id: 'kv',
-        label: 'KV Store (session scorer)',
-        usd:
-          (kvA / 1e6) * rate(r.kv_class_a_rate_per_million, LIST_RATES.kv_class_a_rate_per_million) +
-          (kvB / 1e6) * rate(r.kv_class_b_rate_per_million, LIST_RATES.kv_class_b_rate_per_million),
-        detail: `A ${fmt(kvA)} · B ${fmt(kvB)}`,
-        source: 'fastly',
-      },
-    )
+// Platform Metrics reports whole hours, even for shorter selections.
+const billingMonths = (days: number) => Math.max(1, days * 24) / 720
+
+/** Apply monthly CDN allowances and tier boundaries in proportion to the measured period. */
+export function pricePeriodEgress(gb: number, days: number, rate: number): number | null {
+  if (!Number.isFinite(days) || days <= 0) return null
+  const months = billingMonths(days)
+  return priceCdnEgress(gb / months, rate) * months
+}
+
+export function incurredDeliveryLine(input: {
+  gb: number | null
+  requests: number | null
+  days: number
+  source: 'fastly' | 'logged'
+  requestDetail: string
+  scorerBandwidthUnavailable?: boolean
+}, rates: HighScaleRates): IncurredCostLine {
+  const { gb, requests, days, source, requestDetail, scorerBandwidthUnavailable } = input
+  const label = 'CDN delivery'
+  const egressUsd = gb == null ? null : pricePeriodEgress(gb, days, rates.cdn_egress_rate_per_gb)
+  if (scorerBandwidthUnavailable || gb == null || requests == null || egressUsd == null) {
+    const detail = scorerBandwidthUnavailable ? 'Scorer bandwidth measurement unavailable' : 'Delivery measurement unavailable'
+    return { id: 'delivery', label, usd: null, detail, source: 'none' }
+  }
+  const months = billingMonths(days)
+  const requestsUsd = priceCdnRequests(
+    requests / months,
+    rates.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k,
+  ) * months
+  return {
+    id: 'delivery',
+    label,
+    usd: egressUsd + requestsUsd,
+    detail: `${gb.toFixed(2)} GB · ${fmt(requests)} ${requestDetail}`,
+    source,
+    parts: [
+      { label: 'Egress', usd: egressUsd },
+      { label: 'Requests', usd: requestsUsd },
+    ],
+  }
+}
+
+const rate = (value: number | null | undefined, fallback: number) =>
+  value != null && Number.isFinite(value) ? value : fallback
+
+type KvUsage = { kvClassA?: number; kvClassB?: number; kvIncomplete?: boolean }
+
+export function incurredKvLine(
+  id: 'kv' | 'scorer_kv',
+  usage: KvUsage,
+  rates: ScorerRates & { kv_storage_rate_per_gb_month?: number },
+  storage?: { gb: number; months: number },
+): IncurredCostLine {
+  const label = storage ? 'KV Store (app + worker + front)' : 'KV Store (session scorer)'
+  const { kvClassA, kvClassB } = usage
+  if (usage.kvIncomplete || kvClassA == null || kvClassB == null) {
+    return { id, label, usd: null, detail: 'KV operations measurement unavailable', source: 'none' }
+  }
+  const storageUsd = storage ? priceKvStorageGb(storage.gb, rates.kv_storage_rate_per_gb_month) * storage.months : 0
+  return {
+    id,
+    label,
+    usd: storageUsd +
+      (kvClassA / 1e6) * rate(rates.kv_class_a_rate_per_million, LIST_RATES.kv_class_a_rate_per_million) +
+      (kvClassB / 1e6) * rate(rates.kv_class_b_rate_per_million, LIST_RATES.kv_class_b_rate_per_million),
+    detail: `${storage ? `${storage.gb.toFixed(2)} GB (est.) · ` : ''}A ${fmt(kvClassA)} · B ${fmt(kvClassB)}`,
+    source: 'fastly',
+  }
+}
+
+type ScorerUsage =
+  | ({ source: 'fastly'; requests: number; vcpuMs: number } & KvUsage)
+  | { source: 'logged'; requests: number; sample_rate: number | null }
+  | { source: 'unavailable'; reason: string }
+
+export function incurredScorerLines(
+  edition: 'cloud' | 'high-scale',
+  scorer: ScorerUsage,
+  r: ScorerRates,
+): IncurredCostLine[] {
+  const id = edition === 'cloud' ? 'scorer_compute' : 'compute'
+  const kvId = edition === 'cloud' ? 'scorer_kv' : 'kv'
+  const label = 'Compute (session scorer)'
+  const kvLabel = 'KV Store (session scorer)'
+  if (scorer.source === 'unavailable') {
+    const detail = `Fastly stats unavailable (${scorer.reason.replaceAll('_', ' ')})`
+    return [
+      { id, label, usd: null, detail, source: 'none' },
+      { id: kvId, label: kvLabel, usd: null, detail, source: 'none' },
+    ]
+  }
+  const requestsUsd = (scorer.requests / 1e6) * rate(r.compute_request_rate_per_million, LIST_RATES.compute_request_rate_per_million)
+  if (scorer.source === 'logged') {
+    const sampled = scorer.sample_rate != null && scorer.sample_rate < 100 ? `, scaled from ${scorer.sample_rate}% sample` : ''
+    return [
+      { id, label, usd: requestsUsd, detail: `${fmt(scorer.requests)} reqs (logged${sampled}) · vCPU not logged`, source: 'logged' },
+      { id: kvId, label: kvLabel, usd: null, detail: 'Needs Fastly stats', source: 'none' },
+    ]
+  }
+  const vcpu = billedVcpuForExecutions(scorer.vcpuMs, scorer.requests, {
+    compute_vcpu_free_ms_per_request: rate(r.compute_vcpu_free_ms_per_request, LIST_RATES.compute_vcpu_free_ms_per_request),
+    compute_vcpu_rounding_ms: rate(r.compute_vcpu_rounding_ms, LIST_RATES.compute_vcpu_rounding_ms),
+    compute_vcpu_excess_rate_per_second: excessVcpuRate(r),
+  })
+  return [
+    {
+      id, label, usd: requestsUsd + vcpu.usd,
+      detail: `${fmt(scorer.requests)} reqs · ${fmt(scorer.vcpuMs)} vCPU ms`,
+      source: 'fastly',
+    },
+    incurredKvLine(kvId, scorer, r),
+  ]
+}
+
+export function highScaleIncurredLines(input: StorageUsage & {
+  egressGb: number | null
+  cdnRequests: number | null
+  coveredDays: number
+  compute?: ComputeUsageResponse
+  rates: HighScaleRates
+}): IncurredCostLine[] {
+  const { compute, rates, egressGb, cdnRequests, coveredDays } = input
+  const scorer = compute && compute.source !== 'not_applicable' && compute.scope === 'scorer' ? compute : null
+  const scorerBytes = !scorer ? 0 : scorer.source === 'fastly' ? scorer.bandwidth_bytes : null
+  const lines = incurredStorageLines(input, rates)
+  lines.push(incurredDeliveryLine({
+    gb: egressGb == null || scorerBytes == null ? null : egressGb + scorerBytes / 1e9,
+    requests: cdnRequests,
+    days: coveredDays,
+    source: 'fastly',
+    requestDetail: `reqs over ${coveredDays} days${scorerBytes ? ' (includes scorer Fastly stats)' : ''}`,
+    scorerBandwidthUnavailable: scorerBytes == null,
+  }, rates))
+  if (scorer) {
+    const usage: ScorerUsage = scorer.source === 'fastly'
+      ? { source: 'fastly', requests: scorer.requests, vcpuMs: scorer.vcpu_ms, kvClassA: scorer.kv_class_a, kvClassB: scorer.kv_class_b }
+      : scorer
+    lines.push(...incurredScorerLines('high-scale', usage, rates))
   }
   return lines
 }

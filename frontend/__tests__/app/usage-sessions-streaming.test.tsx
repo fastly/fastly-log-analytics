@@ -144,8 +144,8 @@ vi.mock('@/hooks/useDashboardCards', async (importOriginal) => {
 
 vi.mock('@/components/CostCalculator/CostCalculator', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/CostCalculator/CostCalculator')>()),
-  CostCalculator: ({ prefillNote }: { prefillNote?: string }) => (
-    <div data-testid="cost-calculator">{prefillNote}</div>
+  CostCalculator: ({ prefillNote, scorerUsage }: { prefillNote?: string; scorerUsage?: { requests?: number } }) => (
+    <div data-testid="cost-calculator" data-scored={scorerUsage?.requests}>{prefillNote}</div>
   ),
 }))
 
@@ -669,6 +669,8 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
   })
 
   test('UsagePage keeps local selected-period storage authoritative when Platform storage is present and flags incomplete operations', async () => {
+    useMockAdminFetch = true
+    mockAdminFetch.mockImplementation(async () => Response.json({ source: 'not_applicable', data: [] }))
     mockGet.mockImplementation(async (path: string) => {
       if (path === '/api/usage/current-storage') {
         return {
@@ -708,7 +710,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
 
     renderWithQuery(<UsagePage />, { queryClient })
 
-    expect(await screen.findAllByText('720.00 GB-hrs')).toHaveLength(2)
+    await waitFor(() => expect(screen.getAllByText('720.00 GB-hrs')).toHaveLength(2))
     expect(screen.queryByText('48.00 GB-hrs')).not.toBeInTheDocument()
     expect(screen.queryByText('48.00 GB-hours · 3 buckets')).not.toBeInTheDocument()
     expect(screen.queryByText('NGWAF Outcomes')).not.toBeInTheDocument()
@@ -781,6 +783,51 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       '/api/usage/compute?start_time=2026-01-01T00%3A00%3A00Z&end_time=2026-01-01T01%3A00%3A00Z',
       expect.anything(),
     )
+  })
+
+  test('High-Scale estimates from the last seven days without changing the chart window', async () => {
+    useMockAdminFetch = true
+    mockGet.mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/usage/prefill')) return { data: makePrefill({}) }
+      return undefined
+    })
+    mockAdminFetch.mockReset().mockImplementation(async (url: string) => {
+      const params = new URL(url, 'http://localhost').searchParams
+      const from = Date.parse(params.get('start_time')!)
+      const to = Date.parse(params.get('end_time')!)
+      return Response.json({
+        source: 'fastly', scope: 'scorer', requests: (to - from) / 3_600_000,
+        vcpu_ms: 0, billed_ms: 0, kv_class_a: 1, kv_class_b: 2, data: [],
+      })
+    })
+    const { rerender } = renderWithQuery(<UsagePage />, { queryClient })
+    await waitFor(() => expect(screen.getByTestId('cost-calculator')).toHaveAttribute('data-scored', '168'))
+    expect(mockAdminFetch).toHaveBeenCalledTimes(2)
+    expect(mockAdminFetch.mock.calls[0][0]).toContain('start_time=2026-01-01T00%3A00%3A00Z')
+    const [url, options] = mockAdminFetch.mock.calls[1]
+    expect(options.headers).toEqual({ 'x-service-id': 'test-svc' })
+    const to = Date.parse(new URL(url, 'http://localhost').searchParams.get('end_time')!)
+    expect(Math.abs(Date.now() - to)).toBeLessThan(61_000)
+    reportLayoutChildArgs = { ...reportLayoutChildArgs!, endTime: '2026-01-01T03:00:00Z' }
+    rerender(<UsagePage />)
+    await waitFor(() => expect(mockAdminFetch).toHaveBeenCalledTimes(3))
+    expect(mockAdminFetch.mock.calls[2][0]).toContain('end_time=2026-01-01T03%3A00%3A00Z')
+    expect(screen.getByTestId('cost-calculator')).toHaveAttribute('data-scored', '168')
+  })
+
+  test('shares the High-Scale scorer read when the selected week uses equivalent UTC timestamps', async () => {
+    useMockAdminFetch = true
+    const end = Date.UTC(2026, 10, 10, 12)
+    using _clock = vi.spyOn(Date, 'now').mockReturnValue(end)
+    const iso = (ms: number) => new Date(ms).toISOString().replace('.000Z', 'Z')
+    reportLayoutChildArgs = { ...reportLayoutChildArgs!, startTime: iso(end - 7 * 86_400_000), endTime: iso(end) }
+    mockGet.mockImplementation(async (path: string) => path.startsWith('/api/usage/prefill') ? { data: makePrefill({}) } : undefined)
+    mockAdminFetch.mockReset().mockImplementation(async () => Response.json({
+      source: 'fastly', scope: 'scorer', requests: 700, vcpu_ms: 0, billed_ms: 0, data: [],
+    }))
+    renderWithQuery(<UsagePage />, { queryClient })
+    await waitFor(() => expect(screen.getByTestId('cost-calculator')).toHaveAttribute('data-scored', '700'))
+    expect(mockAdminFetch).toHaveBeenCalledTimes(1)
   })
 
   test('High-Scale UsagePage queries /api/usage/compute and suppresses Compute UI when source is not_applicable', async () => {
@@ -1046,7 +1093,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       const filesPerDay = (86400 / DEFAULTS.logPeriod) * DEFAULTS.logNodes
       const pagesPerDay = Math.ceil(filesPerDay / Math.min(DEFAULTS.archiveBatchObjects, (filesPerDay * snapshotSeconds) / 86400))
       expect(pagesPerDay).toBe(288)
-      expect(defaults.classBPerMonth).toBeCloseTo((filesPerDay + pagesPerDay * 5) * 30, 6)
+      expect(defaults.classBPerMonth).toBeCloseTo((filesPerDay + pagesPerDay * 3) * 30, 6)
       const busy = calculate({ ...DEFAULTS, logNodes: 60 })
       const busyPeriods = 86400 / DEFAULTS.logPeriod
       const busyReqEffective = (DEFAULTS.edgeOnly ? DEFAULTS.edgeReqDay : DEFAULTS.reqDay) * (DEFAULTS.sampleRate / 100)

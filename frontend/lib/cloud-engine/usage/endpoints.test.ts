@@ -4,13 +4,61 @@ import { fixtureUsageInput, FIXTURE_NOW } from "./fixtures";
 import { summarizeUsage } from "./summary";
 import { calculateStorageBilling } from "./storageBilling";
 import { storageImpactBreakdown } from "./storageImpact";
-import { buildCloudUsageEndpoints } from "./endpoints";
+import { buildCloudPrefillResponse, buildCloudUsageEndpoints } from "./endpoints";
 
 const DAY = 86_400_000;
 
 describe("buildCloudUsageEndpoints", () => {
   const fromMs = FIXTURE_NOW - 2 * DAY;
   const toMs = FIXTURE_NOW;
+
+  it.each([true, false])("keeps cron estimates distinct from measured FOS operations (logging enabled=%s)", (enabled) => {
+    const input = {
+      ...fixtureUsageInput,
+      settings: { ...fixtureUsageInput.settings, enabled },
+      telemetryCoverage: { fos_usage: enabled },
+      rows: {
+        ...fixtureUsageInput.rows,
+        fos_usage: [],
+        cron_runs: [{ ...fixtureUsageInput.rows.cron_runs[2], converted_files: 4, parquet_files_written: 1 }],
+      },
+    };
+    const ops = buildCloudUsageEndpoints({
+      fromMs, toMs, by: "day", input, summary: summarizeUsage(input),
+    }).operations();
+    expect(ops.data.reduce((sum, p) => sum + p.class_a, 0)).toBe(enabled ? 2 : 0);
+    expect(ops.data.reduce((sum, p) => sum + p.class_b, 0)).toBe(enabled ? 4 : 0);
+    expect(ops).toMatchObject({
+      total_class_a: enabled ? 2 : 0,
+      total_class_b: enabled ? 4 : 0,
+      complete: false,
+      provenance: enabled ? ["cron_runs"] : ["fos_usage"],
+      fos_fields_found: [],
+    });
+  });
+
+  it("returns configured rates, including zero overrides, before measured prefill", () => {
+    const overrides = {
+      cdn_request_rate_per_10k: 0,
+      compute_request_rate_per_million: 0.21,
+      compute_vcpu_rate_per_million_ms: 0.09,
+      compute_vcpu_free_ms_per_request: 0,
+      compute_vcpu_excess_rate_per_second: 0.00009,
+      compute_vcpu_rounding_ms: 8,
+      kv_class_a_rate_per_million: 1.2,
+      kv_class_b_rate_per_million: 0,
+      secret_rate_per_month: 3,
+    };
+    const input = {
+      ...fixtureUsageInput,
+      settings: { ...fixtureUsageInput.settings, ...overrides },
+    };
+    const rates = buildCloudUsageEndpoints({
+      fromMs, toMs, by: "day", input, summary: summarizeUsage(input),
+    }).prefillRates();
+    expect(rates).toMatchObject(overrides);
+    expect(rates).not.toHaveProperty("enabled");
+  });
 
   it.each([
     { complete: true, expectedBytes: 0 },
@@ -124,7 +172,7 @@ describe("buildCloudUsageEndpoints", () => {
           parquetBytesPerRow: 120,
         },
         units: DEFAULT_UNITS,
-        measuredInputs: { requestsPerDay: true },
+        measuredInputs: { requestsPerDay: true, edgeRequestsPerDay: true },
         measuredUnits: {},
         window: { days: 7, files: 10, lines: 1_000 },
         compaction: DEFAULT_COMPACTION,
@@ -195,6 +243,10 @@ describe("buildCloudUsageEndpoints", () => {
       fos_region: "us-east-1",
     });
     expect(prefill.cloud_measured).toBeDefined();
+    const missingEdge = buildCloudPrefillResponse({
+      prefillEstimate: { ...prefill.cloud_measured!, measuredInputs: { requestsPerDay: true } },
+    });
+    expect(missingEdge).toMatchObject({ requests_per_day: 10_000, edge_requests_per_day: null, edge_ratio: null });
 
     const rates = endpoints.prefillRates();
     expect(rates).toMatchObject({

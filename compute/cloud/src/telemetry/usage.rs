@@ -479,13 +479,20 @@ pub const TRAFFIC_FIELDS: [&str; 2] = ["requests", "edge_requests"];
 /// Sums hourly `{start_time, <field>}` buckets into `(utc_day_start, total)` pairs, oldest first.
 pub fn daily_totals(buckets: &[Value], field: &str) -> Vec<(u64, f64)> {
     let mut days = std::collections::BTreeMap::<u64, f64>::new();
+    let mut incomplete = BTreeSet::new();
     for bucket in buckets {
         if let Some(start) = bucket["start_time"].as_u64() {
-            *days.entry(start - start % 86_400).or_default() +=
-                bucket[field].as_f64().unwrap_or(0.0);
+            let day = start - start % 86_400;
+            if field == "edge_requests" && bucket[field].is_null() {
+                incomplete.insert(day);
+            } else {
+                *days.entry(day).or_default() += bucket[field].as_f64().unwrap_or(0.0);
+            }
         }
     }
-    days.into_iter().collect()
+    days.into_iter()
+        .filter(|(day, _)| !incomplete.contains(day))
+        .collect()
 }
 
 /// Billed Stats API fields on the front VCL service, besides its hourly `bandwidth`.
@@ -696,7 +703,7 @@ pub(crate) fn billing_stats_field_buckets(
 }
 
 /// Sums one Platform Metrics response and returns `(total, first, last, buckets)` where each bucket
-/// has `{"start_time": u64, "<field>": f64}`.
+/// has `{"start_time": u64, "<field>": f64}`. Missing edge counts stay unknown, not sparse zeros.
 pub fn stats_field_buckets(body: &Value, field: &str) -> Result<StatsBuckets, String> {
     let rows = body["data"].as_array().ok_or("platform_metrics_shape")?;
     let mut total = 0.0;
@@ -723,7 +730,11 @@ pub fn stats_field_buckets(body: &Value, field: &str) -> Result<StatsBuckets, St
         total += value;
         first = Some(first.map_or(start, |f| f.min(start)));
         last = Some(last.map_or(start, |l| l.max(start)));
-        buckets.push(json!({"start_time": start, field: value}));
+        if field == "edge_requests" && row.get(field).is_none() {
+            buckets.push(json!({"start_time": start}));
+        } else {
+            buckets.push(json!({"start_time": start, field: value}));
+        }
     }
     Ok((total, first, last, buckets))
 }
@@ -972,6 +983,19 @@ mod billing_tests {
             sum_stats_field(&ms, "compute_execution_time_ms").unwrap().0,
             1.25
         );
+    }
+
+    #[test]
+    fn edge_traffic_keeps_explicit_zero_but_omits_incomplete_days() {
+        let body = json!({"data": [
+            {"timestamp": "1970-01-01T00:00:00Z", "requests": 10, "edge_requests": 5},
+            {"timestamp": "1970-01-01T01:00:00Z", "requests": 10},
+            {"timestamp": "1970-01-02T00:00:00Z", "requests": 10, "edge_requests": 0}
+        ]});
+        let buckets = super::stats_field_buckets(&body, "edge_requests")
+            .unwrap()
+            .3;
+        assert_eq!(daily_totals(&buckets, "edge_requests"), vec![(86_400, 0.0)]);
     }
 
     #[test]

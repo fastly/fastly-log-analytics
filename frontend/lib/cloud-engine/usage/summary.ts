@@ -22,13 +22,16 @@ import {
 } from "../telemetry/sources";
 import { DAY_MS, FREE_SECRETS, LIST_RATES } from "./rates";
 import {
-  billedVcpuForExecutions,
-  billedVcpuMsPerRequest,
-  priceCdnEgress,
-  priceCdnRequests,
-  priceKvStorageGb,
-} from "./pricing";
+  incurredDeliveryLine,
+  incurredKvLine,
+  incurredScorerLines,
+  incurredStorageLines,
+  pricePeriodEgress,
+  type IncurredCostLine as IncurredLine,
+} from "../../usage-incurred";
+import { billedVcpuForExecutions, billedVcpuMsPerRequest } from "./pricing";
 export { billedVcpuMsPerRequest, billedVcpuForExecutions };
+export type { IncurredLine };
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
 
 const readLogs: UsageLogReader = clientReadLogs;
@@ -597,6 +600,7 @@ export interface UsageLoggingSettings {
   cdn_request_rate_per_10k: number;
   kv_class_a_rate_per_million: number;
   kv_class_b_rate_per_million: number;
+  kv_storage_rate_per_gb_month?: number;
   secret_rate_per_month: number;
 }
 
@@ -1371,12 +1375,20 @@ export function deriveFosUsageFromCronRuns(
   return derived;
 }
 
+export function selectFosUsage(
+  { fos_usage, cron_runs }: { fos_usage: FosUsageRow[]; cron_runs?: CronRunRow[] },
+  settings: UsageLoggingSettings,
+) {
+  if (fos_usage.length || !settings.enabled || !cron_runs?.length) {
+    return { rows: fos_usage, derived: false };
+  }
+  const rows = deriveFosUsageFromCronRuns(cron_runs, settings);
+  return { rows, derived: rows.length > 0 };
+}
+
 export function summarizeUsage(input: UsageInput): UsageSummary {
-  const { fos_usage, api_telemetry, cron_runs, cron_ticks } = input.rows;
-  const effectiveFosUsage =
-    fos_usage.length > 0 || !input.settings.enabled
-      ? fos_usage
-      : deriveFosUsageFromCronRuns(cron_runs, input.settings);
+  const { api_telemetry, cron_runs, cron_ticks } = input.rows;
+  const { rows: effectiveFosUsage } = selectFosUsage(input.rows, input.settings);
   const totals = emptyTotals();
   const telemetryOps = emptyTotals();
   const days = new Map<string, OpTotals>();
@@ -2058,13 +2070,14 @@ export interface ComputeBilling {
   coveredTo: number | null;
   cdnBandwidthBytes?: number;
   cdnBandwidthByHour?: Array<{ t: number; bytes: number }>;
-  /** Delivery bandwidth Fastly bills on the app and worker Compute services. */
+  /** Delivery bandwidth on all Compute services, including the scorer. */
   computeBandwidthBytes: number;
   /** Front-service CDN requests; null when the front service was not read. */
   cdnRequests: number | null;
   cdnRequestsByHour?: Array<{ t: number; requests: number }>;
   kvClassA: number;
   kvClassB: number;
+  kvIncomplete?: boolean;
   kvStorageGb?: number | null;
   kvByHour?: Array<{ t: number; classA: number; classB: number }>;
   /** Hourly app and worker Compute, merged by hour; absent when the response has no buckets. */
@@ -2083,9 +2096,11 @@ export interface ScorerBilling {
   requests: number;
   vcpuMs: number;
   bandwidthBytes: number;
+  bandwidthIncomplete?: boolean;
   billedMs: number;
   kvClassA: number;
   kvClassB: number;
+  kvIncomplete?: boolean;
   /** Unix ms span of the hourly buckets Platform Metrics returned. */
   coveredFrom: number | null;
   coveredTo: number | null;
@@ -2135,15 +2150,19 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
     return hour;
   };
   for (const service of body.services as Record<string, unknown>[]) {
+    const kvIncomplete = service.kv_store_class_a_operations == null || service.kv_store_class_b_operations == null;
     if (service.role === "scorer") {
-      billing.computeBandwidthBytes += num(service, "bandwidth", "billing.scorer");
+      const bandwidth = optNum(service, "bandwidth", "billing.scorer");
+      billing.computeBandwidthBytes += bandwidth ?? 0;
       billing.scorer = {
         requests: num(service, "compute_requests", "billing.scorer"),
         vcpuMs: num(service, "compute_execution_time_ms", "billing.scorer"),
-        bandwidthBytes: num(service, "bandwidth", "billing.scorer"),
+        bandwidthBytes: bandwidth ?? 0,
+        ...(bandwidth == null && { bandwidthIncomplete: true }),
         billedMs: num(service, "compute_request_time_billed_ms", "billing.scorer"),
         kvClassA: num(service, "kv_store_class_a_operations", "billing.scorer"),
         kvClassB: num(service, "kv_store_class_b_operations", "billing.scorer"),
+        ...(kvIncomplete && { kvIncomplete: true }),
         coveredFrom: typeof service.covered_from === "number" ? service.covered_from * 1000 : null,
         coveredTo: typeof service.covered_to === "number" ? service.covered_to * 1000 : null,
       };
@@ -2197,6 +2216,7 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
       );
       role.vcpuMs += num(service, "compute_execution_time_ms", "billing");
     }
+    if (kvIncomplete) billing.kvIncomplete = true;
     billing.kvClassA += num(service, "kv_store_class_a_operations", "billing");
     billing.kvClassB += num(service, "kv_store_class_b_operations", "billing");
     if (Array.isArray(service.kv_class_a_buckets)) {
@@ -2298,27 +2318,6 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
   return billing;
 }
 
-export interface IncurredLine {
-  id:
-    | "storage"
-    | "ops"
-    | "delivery"
-    | "compute"
-    | "kv"
-    | "scorer_compute"
-    | "scorer_kv"
-    | "secrets"
-    | "config";
-  label: string;
-  /** USD, or null when the quantity is unavailable to this viewer. */
-  usd: number | null;
-  detail: string;
-  /** "fastly" when the quantity comes from Fastly's Stats/API; "logged" from this app's telemetry. */
-  source: "fastly" | "logged" | "none";
-  /** The line's priced components, shown under its total (CDN delivery: egress and requests). */
-  parts?: Array<{ label: string; usd: number }>;
-}
-
 export interface IncurredInput {
   settings: UsageLoggingSettings;
   /** Selected period length in hours. */
@@ -2412,10 +2411,8 @@ export function telemetryCostUsd(
 }
 
 /**
- * Every Fastly charge this install incurs over the period, at marginal list rates: Object Storage
- * capacity and operations, CDN delivery (front requests plus bandwidth on all three services),
- * Compute on the app and worker services, KV Store operations, Secret Store secrets, and the
- * Config Store, which has no usage charge. Fastly's own figures are used when available.
+ * Cloud adds app and worker Compute, KV capacity, Secret Store and Config Store to the
+ * shared incurred charges. Logged deliveries and executions stand in for missing Fastly figures.
  */
 export function incurredCost(input: IncurredInput): {
   total: number;
@@ -2426,33 +2423,14 @@ export function incurredCost(input: IncurredInput): {
   const months = input.hours / 720;
   const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
   const gb = (bytes: number) => bytes / 1e9;
-  const lines: IncurredLine[] = [
-    {
-      id: "storage",
-      label: "Object Storage",
-      usd: (input.billedGbHours / 720) * r.storage_rate_per_gb_month,
-      detail: `${input.billedGbHours.toFixed(2)} GB-hrs`,
-      source: "logged",
-    },
-    {
-      id: "ops",
-      label: "Storage operations",
-      usd:
-        (input.classA / 1000) * r.class_a_rate_per_1k +
-        (input.classB / 10000) * r.class_b_rate_per_10k,
-      detail: `A ${fmt(input.classA)} · B ${fmt(input.classB)}`,
-      source: "logged",
-    },
-  ];
+  const lines = incurredStorageLines(input, r);
   if (billing) {
     // Fastly bills every request and byte on the front VCL service, its own health probes
     // (`/_tick`, `/_flush`) included, so price its Platform Metrics totals plus Compute egress on
-    // app and worker. Logged `/fos/...` file deliveries stand in only when the front wasn't read.
+    // every Compute service. Logged `/fos/...` deliveries stand in only when the front wasn't read.
     const frontRead = billing.cdnRequests !== null;
-    const bytes = (frontRead ? (billing.cdnBandwidthBytes ?? 0) : input.loggedCdnBytes) + billing.computeBandwidthBytes;
-    const requests = frontRead
-      ? (billing.cdnRequests ?? 0)
-      : input.classB + (input.cdnHits ?? 0);
+    const frontBytes = frontRead ? billing.cdnBandwidthBytes : input.loggedCdnBytes;
+    const requests = billing.cdnRequests ?? input.classB + (input.cdnHits ?? 0);
     const roleEntries = Object.entries(billing.byRole ?? {}).filter(
       ([role, v]) => role !== "front" && (v.requests > 0 || v.vcpuMs > 0),
     );
@@ -2465,25 +2443,15 @@ export function incurredCost(input: IncurredInput): {
           )
         : billedVcpuForExecutions(billing.executionTimeMs, billing.requests, r)
             .usd;
-    const coveredDays = Math.max(input.hours / 24, 1 / 24);
-    const monthlyScale = 30 / coveredDays;
-    const periodScale = coveredDays / 30;
-    const egressUsd = priceCdnEgress(gb(bytes) * monthlyScale, r.cdn_egress_rate_per_gb) * periodScale;
-    const requestsUsd = priceCdnRequests(requests * monthlyScale, r.cdn_request_rate_per_10k) * periodScale;
     lines.push(
-      {
-        id: "delivery",
-        label: "CDN delivery",
-        usd: billing.scorerUnavailable ? null : egressUsd + requestsUsd,
-        detail: billing.scorerUnavailable
-          ? "Scorer bandwidth measurement unavailable"
-          : `${gb(bytes).toFixed(2)} GB · ${fmt(requests)} front reqs${frontRead ? "" : " (front logged; Compute bandwidth from Fastly stats)"}`,
-        source: billing.scorerUnavailable ? "none" : frontRead ? "fastly" : "logged",
-        parts: billing.scorerUnavailable ? undefined : [
-          { label: "Egress", usd: egressUsd },
-          { label: "Requests", usd: requestsUsd },
-        ],
-      },
+      incurredDeliveryLine({
+        gb: frontBytes == null ? null : gb(frontBytes + billing.computeBandwidthBytes),
+        requests,
+        days: input.hours / 24,
+        source: frontRead ? "fastly" : "logged",
+        requestDetail: frontRead ? "front reqs" : "front reqs (front logged; Compute bandwidth from Fastly stats)",
+        scorerBandwidthUnavailable: Boolean(billing.scorerUnavailable || billing.scorer?.bandwidthIncomplete),
+      }, r),
       {
         id: "compute",
         label: "Compute (app + worker)",
@@ -2493,18 +2461,10 @@ export function incurredCost(input: IncurredInput): {
         detail: `${fmt(billing.requests)} reqs · ${fmt(billing.executionTimeMs)} vCPU ms`,
         source: "fastly",
       },
-      {
-        id: "kv",
-        label: "KV Store (app + worker + front)",
-        usd:
-          priceKvStorageGb(billing.kvStorageGb ?? 0.005) * months +
-          (billing.kvClassA / 1e6) * r.kv_class_a_rate_per_million +
-          (billing.kvClassB / 1e6) * r.kv_class_b_rate_per_million,
-        detail: `${(billing.kvStorageGb ?? 0.005).toFixed(2)} GB (est.) · A ${fmt(billing.kvClassA)} · B ${fmt(billing.kvClassB)}`,
-        source: "fastly",
-      },
+      incurredKvLine("kv", billing, r, { gb: billing.kvStorageGb ?? 0.005, months }),
     );
   } else {
+    const egress = pricePeriodEgress(gb(input.loggedCdnBytes), input.hours / 24, r.cdn_egress_rate_per_gb);
     const loggedVcpuUsd =
       input.loggedComputeSegments && input.loggedComputeSegments.length > 0
         ? input.loggedComputeSegments.reduce(
@@ -2521,12 +2481,10 @@ export function incurredCost(input: IncurredInput): {
       {
         id: "delivery",
         label: "CDN delivery",
-        usd: gb(input.loggedCdnBytes) * r.cdn_egress_rate_per_gb,
+        usd: egress,
         detail: `${gb(input.loggedCdnBytes).toFixed(2)} GB read; requests not logged`,
         source: "logged",
-        parts: [
-          { label: "Egress", usd: gb(input.loggedCdnBytes) * r.cdn_egress_rate_per_gb },
-        ],
+        parts: egress == null ? [] : [{ label: "Egress", usd: egress }],
       },
       {
         id: "compute",
@@ -2548,33 +2506,9 @@ export function incurredCost(input: IncurredInput): {
     );
   }
   if (billing?.scorer) {
-    const s = billing.scorer;
-    lines.push(
-      {
-        id: "scorer_compute",
-        label: "Compute (session scorer)",
-        usd:
-          (s.requests / 1e6) * r.compute_request_rate_per_million +
-          billedVcpuForExecutions(s.vcpuMs, s.requests, r).usd,
-        detail: `${fmt(s.requests)} reqs · ${fmt(s.vcpuMs)} vCPU ms`,
-        source: "fastly",
-      },
-      {
-        id: "scorer_kv",
-        label: "KV Store (session scorer)",
-        usd:
-          (s.kvClassA / 1e6) * r.kv_class_a_rate_per_million +
-          (s.kvClassB / 1e6) * r.kv_class_b_rate_per_million,
-        detail: `A ${fmt(s.kvClassA)} · B ${fmt(s.kvClassB)}`,
-        source: "fastly",
-      },
-    );
+    lines.push(...incurredScorerLines("cloud", { source: "fastly", ...billing.scorer }, r));
   } else if (billing?.scorerUnavailable) {
-    const detail = `Fastly stats unavailable (${billing.scorerUnavailable.replaceAll("_", " ")})`;
-    lines.push(
-      { id: "scorer_compute", label: "Compute (session scorer)", usd: null, detail, source: "none" },
-      { id: "scorer_kv", label: "KV Store (session scorer)", usd: null, detail, source: "none" },
-    );
+    lines.push(...incurredScorerLines("cloud", { source: "unavailable", reason: billing.scorerUnavailable }, r));
   }
   const secrets = billing?.secrets ?? null;
   lines.push(
@@ -2679,7 +2613,7 @@ export async function fetchUsageSummary(options: {
       );
       const summary = summarizeUsage(input);
       const incurred = incurredCost({
-        hours: days * 24,
+        hours: (toMs - fromMs) / 3_600_000,
         settings: input.settings,
         billedGbHours: summary.storage.billedGbMonths * 720,
         classA: summary.totals.classA,

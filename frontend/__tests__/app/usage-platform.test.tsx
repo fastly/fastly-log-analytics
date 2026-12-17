@@ -357,6 +357,13 @@ describe('observed Platform usage', () => {
     expect(screen.getAllByText(/Logged scorer preflights/).length).toBe(2)
   })
 
+  it('does not label a pending scorer estimate as a complete total', () => {
+    const { rerender } = render(<CostCalculator pending />)
+    expect(screen.queryByText('Total Estimated Monthly Cost')).not.toBeInTheDocument()
+    rerender(<CostCalculator scorerUsage={{ source: 'not_applicable', data: [] }} />)
+    expect(screen.getByText('Total Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
   it('adds the measured session scorer Compute and KV to the High-Scale monthly estimate', () => {
     const { rerender } = render(<CostCalculator prefillData={{ edge_requests_per_day: 1_000_000 } as never} />)
     expect(screen.queryByText('Compute (session scorer)')).not.toBeInTheDocument()
@@ -369,6 +376,7 @@ describe('observed Platform usage', () => {
           ...scorerCompute,
           requests: 1_000_000,
           vcpu_ms: 500_000,
+          bandwidth_bytes: 0,
           kv_class_a: 2,
           kv_class_b: 100_000,
           covered_from: '2026-11-01T00:00:00Z',
@@ -381,9 +389,46 @@ describe('observed Platform usage', () => {
     expect(screen.getByText('KV Store (session scorer)')).toBeInTheDocument()
     // 500k scored requests/day over 1M edge requests/day.
     expect(screen.getByRole('spinbutton', { name: 'Edge requests scored (%)' })).toHaveValue(50)
-    // 15M scored requests/month at $0.50/1M.
-    expect(screen.getByText(/15(\.0+)?M scored reqs @ \$0\.5\/1M · 0\.50 vCPU ms\/req \(measured\)/)).toBeInTheDocument()
+    expect(screen.getByText('15,000,000 reqs (50% of edge requests) · 7,500,000 vCPU ms')).toBeInTheDocument()
+    const kv = screen.getByText('KV Store (session scorer)').closest('[data-estimate-line]')!
+    expect(kv).toHaveTextContent('A 30 · B 1,500,000 matrix reads')
+    expect(kv).toHaveTextContent(/Class A\s*\$0\.0000/)
+    expect(kv).toHaveTextContent(/Class B\s*\$0\.2750/)
     expect(screen.getByText('Total Estimated Monthly Cost').parentElement?.parentElement?.textContent).not.toBe(totalWithout)
+  })
+
+  it('does not retain measured KV charges when the scorer falls back to logged requests', () => {
+    const prefillData = { edge_requests_per_day: 1_000_000 } as ComponentProps<typeof CostCalculator>['prefillData']
+    const { rerender } = render(<CostCalculator prefillData={prefillData} scorerUsage={{ ...scorerCompute, kv_class_a: 500_000 }} />)
+    expect(screen.getByText('KV Store (session scorer)').closest('[data-estimate-line]')).toHaveTextContent('Class A')
+    rerender(<CostCalculator prefillData={prefillData} scorerUsage={{
+      ...scorerCompute, source: 'logged', scope: 'scorer', sample_rate: 100, reason: 'request_failed',
+    }} />)
+    const kv = screen.getByText('KV Store (session scorer)').closest('[data-estimate-line]')!
+    expect(kv).toHaveTextContent('Unavailable')
+    expect(kv).not.toHaveTextContent('$')
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
+  it('distinguishes free KV operations from missing measurements and a missing edge denominator', () => {
+    const prefillData = { edge_requests_per_day: 1_000_000 } as ComponentProps<typeof CostCalculator>['prefillData']
+    const { rerender } = render(<CostCalculator prefillData={prefillData} scorerUsage={{ ...scorerCompute, kv_class_b: 2 }} />)
+    const kv = () => screen.getByText('KV Store (session scorer)').closest('[data-estimate-line]')
+    expect(kv()).toHaveTextContent('A 120 · B 60 matrix reads')
+    expect(kv()).toHaveTextContent('$0.0000')
+    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).toHaveTextContent('Scorer bandwidth unavailable')
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+    rerender(<CostCalculator prefillData={prefillData} scorerUsage={{ ...scorerCompute, kv_class_b: undefined }} />)
+    expect(kv()).toHaveTextContent('Unavailable')
+    rerender(<CostCalculator scorerUsage={scorerCompute} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Edge requests scored (%)' })).not.toBeInTheDocument()
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
+  it('does not report incomplete operations as measured zeroes on High-Scale', () => {
+    render(<UsageStatCards {...statProps} highScale operationsComplete={false} />)
+    expect(screen.queryByText('A 0 · B 0')).not.toBeInTheDocument()
+    expect(screen.getByText(/Operations measurement unavailable/i)).toBeInTheDocument()
   })
 
   it('adds a session scorer series to the Cloud Compute charts', () => {
@@ -620,7 +665,7 @@ describe('observed Platform usage', () => {
     expect(opsTrace.x).toEqual(['2026-11-22T12:00', '2026-11-22T13:00'])
     expect(opsTrace.y).toEqual([0.005, 0])
     expect(egressTrace.x).toEqual(['2026-11-22T12:00', '2026-11-22T13:00'])
-    expect(egressTrace.y).toEqual([0.12, 0.24])
+    expect(egressTrace.y).toEqual([0, 0])
 
     plotlyMock.mockClear()
     rerender(
@@ -675,8 +720,20 @@ describe('observed Platform usage', () => {
       p.data.some((t) => t.name === 'CDN Egress'),
     )
     expect(incompleteCostCall).toBeDefined()
+    expect(incompleteCostCall![0].data.map((t) => t.name)).toEqual(['CDN Egress'])
     expect(incompleteCostCall![0].data[0].y).toEqual([0])
-    expect(incompleteCostCall![0].data[1].y).toEqual([0.12])
+
+    plotlyMock.mockClear()
+    rerender(<UsageChartsGrid {...baseGridProps} ops={undefined}
+      bw={{ data: [
+        { time: '2026-11-22T00:00', bandwidth_bytes: 2e9 },
+        { time: '2026-11-22T01:00', bandwidth_bytes: 8e9 },
+      ], total_bytes: 10e9 } as never}
+      logActivity={{ data: [{ time: '2026-11-22T00:00', row_count: 100, api_requests: 1234, fastly_log_records: 98 }] } as never}
+    />)
+    const traces = plotlyMock.mock.calls.flatMap(([props]) => props.data)
+    expect(traces.find((t) => t.name === 'Fastly Log Records')?.y).toEqual([98])
+    expect(traces.find((t) => t.name === 'CDN Egress')?.y).toEqual([expect.closeTo(0.16), expect.closeTo(0.64)])
   })
 })
 
@@ -715,9 +772,9 @@ describe('High-Scale cost calculator model fixes', () => {
     expect(r.cdnEgressGB).not.toBeCloseTo(r.totalGzBytesPerMonth / 1024 ** 3, 6)
   })
 
-  it('charges 5 archive Class B verification reads per batch', () => {
+  it('charges one verification read per archive artifact, manifest and commit', () => {
     const r = calculate(base({ reqDay: 1_000_000, rumBeaconsDay: 0 }))
-    expect(r.classBPerMonth).toBeCloseTo(r.logFilesPerMonth + r.parquetFilesPerMonth * 5, 6)
+    expect(r.classBPerMonth).toBeCloseTo(r.logFilesPerMonth + r.parquetFilesPerMonth * 3, 6)
   })
 })
 

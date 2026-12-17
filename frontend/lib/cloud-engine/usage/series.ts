@@ -1,6 +1,7 @@
 import {
+  DEFAULT_SETTINGS,
   LIST_RATES,
-  deriveFosUsageFromCronRuns,
+  selectFosUsage,
   type UsageInput,
 } from "./summary";
 
@@ -51,6 +52,7 @@ export function bucketUsage(
     classBPerMillion: LIST_RATES.kv_class_b_rate_per_million,
   },
   cdnRequestsByHour?: Array<{ t: number; requests: number }>,
+  fosUsage = selectFosUsage(rows, DEFAULT_SETTINGS).rows,
 ): UsagePoint[] {
   const points = new Map<number, UsagePoint>(
     bucketStarts(range.from, range.to, range.by).map((t) => [
@@ -71,13 +73,13 @@ export function bucketUsage(
     ]),
   );
   const useCdnBw = cdnBandwidthByHour !== undefined;
-  const effectiveFosUsage =
-    rows.fos_usage.length > 0 || !rows.cron_runs || rows.cron_runs.length === 0
-      ? rows.fos_usage
-      : deriveFosUsageFromCronRuns(rows.cron_runs);
-  for (const row of effectiveFosUsage) {
+  // Platform Metrics reports whole hours, even when the selected range starts mid-hour.
+  const overlapsHour = (t: number) =>
+    Math.max(t, range.from) < Math.min(t + STEP_MS.hour, range.to);
+  const inRange = (t: number) => t >= range.from && t <= range.to;
+  for (const row of fosUsage) {
     const point = points.get(floorTo(row.timestamp, range.by));
-    if (!point || row.timestamp < range.from) continue;
+    if (!point || !inRange(row.timestamp)) continue;
     if (row.op_class === "A") point.classA += row.op_count;
     else if (row.op_class === "B") point.classB += row.op_count;
     point.usd += row.est_cost_usd;
@@ -85,14 +87,14 @@ export function bucketUsage(
   }
   if (useCdnBw && cdnBandwidthByHour) {
     for (const bucket of cdnBandwidthByHour) {
-      if (bucket.t < range.from) continue;
+      if (!overlapsHour(bucket.t)) continue;
       const point = points.get(floorTo(bucket.t, range.by));
       if (point) point.bytesOut += bucket.bytes;
     }
   }
   if (kvByHour) {
     for (const bucket of kvByHour) {
-      if (bucket.t < range.from) continue;
+      if (!overlapsHour(bucket.t)) continue;
       const point = points.get(floorTo(bucket.t, range.by));
       if (point) {
         point.kvClassA += bucket.classA;
@@ -105,22 +107,24 @@ export function bucketUsage(
   }
   if (cdnRequestsByHour) {
     for (const bucket of cdnRequestsByHour) {
-      if (bucket.t < range.from) continue;
+      if (!overlapsHour(bucket.t)) continue;
       const point = points.get(floorTo(bucket.t, range.by));
       if (point) point.requests += bucket.requests;
     }
   }
   for (const row of rows.api_telemetry) {
-    if (row.source !== "compute_api" || row.timestamp < range.from) continue;
+    if (row.source !== "compute_api" || !inRange(row.timestamp)) continue;
     const point = points.get(floorTo(row.timestamp, range.by));
     if (point) point.computeRequests += row.files_fetched || 1;
   }
   const deriveRequestsFromCrons = rows.api_telemetry.length === 0;
   for (const run of rows.cron_runs ?? []) {
-    if (run.started_at < range.from) continue;
+    if (!inRange(run.started_at)) continue;
     const point = points.get(floorTo(run.started_at, range.by));
     if (point) {
-      point.ingestedRows += run.rows_written ?? 0;
+      if (run.cron_kind === "request_ingest" || run.cron_kind === "rum_ingest") {
+        point.ingestedRows += run.rows_written ?? 0;
+      }
       if (deriveRequestsFromCrons) {
         point.computeRequests +=
           1 + (run.worker_executions ?? 0) + (run.idle_ticks ?? 0);

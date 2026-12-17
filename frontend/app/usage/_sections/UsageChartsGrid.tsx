@@ -17,7 +17,7 @@ import {
   rollupComputeByDay,
   type ComputeUsageResponse,
 } from '@/lib/cloud-engine/usage/computeSeries'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { pricePeriodEgress } from '@/lib/usage-incurred'
 import type { PlotlyTrace } from '@/types/api'
 import type { operations } from '@/types/api.generated'
 import {
@@ -82,6 +82,7 @@ export function buildEstimatedCostSeries({
   bwTimes,
   bwBytes,
   rateEgress,
+  coveredDays,
 }: {
   effectiveInterval: ChartInterval
   opsIncomplete: boolean
@@ -93,6 +94,7 @@ export function buildEstimatedCostSeries({
   bwTimes: readonly string[]
   bwBytes: readonly (number | null | undefined)[]
   rateEgress: number
+  coveredDays: number
 }): {
   costDates: string[]
   costOpsY: number[]
@@ -110,10 +112,7 @@ export function buildEstimatedCostSeries({
     const ms = Date.parse(iso)
     if (!Number.isFinite(ms)) return { key: trimmed, sortMs: Number.POSITIVE_INFINITY }
     const utc = new Date(ms).toISOString()
-    const key =
-      isDailyInterval && utc.endsWith('T00:00:00.000Z')
-        ? utc.slice(0, 10)
-        : `${utc.slice(0, 13)}:00`
+    const key = isDailyInterval ? utc.slice(0, 10) : `${utc.slice(0, 13)}:00`
     return { key, sortMs: ms }
   }
 
@@ -126,10 +125,13 @@ export function buildEstimatedCostSeries({
       costBucketMap.set(key, entry)
     })
   }
+  // Apply the allowance once for the selected period, not once per chart bucket.
+  const totalBytes = bwBytes.reduce<number>((sum, bytes) => sum + (bytes ?? 0), 0)
+  const periodEgress = pricePeriodEgress(totalBytes / 1e9, coveredDays, rateEgress)
   bwTimes.forEach((raw: string, i: number) => {
     const { key, sortMs } = canonicalBucket(raw)
     const entry = costBucketMap.get(key) ?? { sortMs, opsUsd: 0, egressUsd: 0 }
-    entry.egressUsd += ((bwBytes[i] ?? 0) / 1e9) * rateEgress
+    if (totalBytes > 0 && periodEgress != null) entry.egressUsd += periodEgress * ((bwBytes[i] ?? 0) / totalBytes)
     costBucketMap.set(key, entry)
   })
   const costEntries = Array.from(costBucketMap.entries()).sort((a, b) =>
@@ -170,6 +172,7 @@ export function UsageChartsGrid({
   isFetchingAny,
   isLoadingInitial,
   isDark,
+  coveredDays = 1,
   rateA,
   rateB,
   rateEgress,
@@ -204,6 +207,7 @@ export function UsageChartsGrid({
   isFetchingAny: boolean
   isLoadingInitial: boolean
   isDark: boolean
+  coveredDays?: number
   rateA: number
   rateB: number
   rateEgress: number
@@ -382,8 +386,7 @@ export function UsageChartsGrid({
   const logProcData = useMemo<PlotlyTrace[]>(() => {
     const genTimes = logActivity?.data?.map((p) => p.time) ?? []
     const ingestCounts = logActivity?.data?.map((p) => p.row_count) ?? []
-    const apiCounts = logActivity?.data?.map((p) => p.api_requests) ?? []
-    const hasApiCounts = apiCounts.some((v) => v != null && v > 0)
+    const emitted = logActivity?.data?.map((p) => p.fastly_log_records ?? null) ?? []
 
     const traces: PlotlyTrace[] = [
       {
@@ -395,22 +398,23 @@ export function UsageChartsGrid({
         hovertemplate: 'Ingested: %{y:,}<extra></extra>',
       },
     ]
-    if (hasApiCounts) {
+    if (emitted.some((v) => v != null)) {
       traces.push({
         type: 'scatter',
         mode: 'lines+markers',
-        name: 'Fastly Requests',
+        name: 'Fastly Log Records',
         x: genTimes,
-        y: apiCounts,
+        y: emitted,
         line: { color: CHART_COLORS.warning, width: 2 },
         marker: { color: CHART_COLORS.warning, size: 6 },
-        hovertemplate: 'Requests: %{y:,}<extra></extra>',
+        hovertemplate: 'Emitted: %{y:,}<extra></extra>',
       })
     }
     return traces
   }, [logActivity?.data, accent])
 
-  const opsIncomplete = ops?.complete === false
+  const opsIncomplete = !ops || ops.complete === false
+  const bwIncomplete = !bw || bw.complete === false || !Number.isFinite(coveredDays) || coveredDays <= 0
   const { costDates, costOpsY, costEgressY, costTickFormat } = buildEstimatedCostSeries({
     effectiveInterval,
     opsIncomplete,
@@ -419,9 +423,10 @@ export function UsageChartsGrid({
     opsClassB,
     rateA,
     rateB,
-    bwTimes,
-    bwBytes,
+    bwTimes: bwIncomplete ? [] : bwTimes,
+    bwBytes: bwIncomplete ? [] : bwBytes,
     rateEgress,
+    coveredDays,
   })
 
   const costChartData = useMemo(
@@ -442,8 +447,8 @@ export function UsageChartsGrid({
         marker: { color: CHART_COLORS.warning },
         hovertemplate: `$%{y:${costTickFormat}}<extra></extra>`,
       },
-    ],
-    [costDates, costOpsY, costEgressY, accent, costTickFormat],
+    ].filter((trace) => trace.name === 'Operations' ? !opsIncomplete : !bwIncomplete),
+    [costDates, costOpsY, costEgressY, accent, costTickFormat, opsIncomplete, bwIncomplete],
   )
   const costLayout = useMemo(
     () => ({
@@ -601,7 +606,7 @@ export function UsageChartsGrid({
         title={hasKvOps ? 'FOS & KV Store Operations' : 'FOS Operations'}
         description={
           ops?.complete === false
-            ? 'Local Object Storage operation telemetry is unavailable for this period'
+            ? ops.note || 'Local Object Storage operation telemetry is unavailable for this period'
             : ops?.source === 'fastly'
               ? `Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics${hasKvOps ? '; KV Store operations' : ''}`
               : `Service-local Class A and Class B Object Storage operations${hasKvOps ? '; KV Store operations' : ''}`
@@ -635,7 +640,7 @@ export function UsageChartsGrid({
 
       <AnalyticsCard
         title="Estimated Cost"
-        description="Operations and CDN egress cost per period"
+        description="Measured storage operations and front CDN egress, with the period allowance shared across buckets"
         headerAction={fosOpsIntervalButtons}
         isLoading={loadingOps || loadingBw}
         isFetching={fetchingOps || fetchingBw}
@@ -650,11 +655,7 @@ export function UsageChartsGrid({
 
       <AnalyticsCard
         title="Log Activity (Processed)"
-        description={
-          isCloudMode()
-            ? 'Log rows ingested and processed (bytes reflect CDN Egress Bytes)'
-            : 'Log rows ingested and processed (with Fastly emission overlay)'
-        }
+        description="Log rows ingested and processed, with Fastly log records when available"
         headerAction={restictedIntervalButtons}
         isLoading={loadingActivity}
         isFetching={fetchingActivity}

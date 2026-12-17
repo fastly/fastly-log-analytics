@@ -107,15 +107,44 @@ describe("bucketUsage", () => {
     expect(withCdnReqs.find((p) => p.t !== day)?.requests).toBe(0);
   });
 
-  it("sums ingested log rows from request_ingest cron_runs into each bucket", () => {
+  it.each(["hour", "day"] as const)("keeps exactly the overlapping CDN and KV hours when grouping by %s", (by) => {
+    const hour = Date.UTC(2026, 9, 29, 12);
+    const times = [hour - HOUR, hour, hour + HOUR, hour + 2 * HOUR];
+    const points = bucketUsage(
+      { fos_usage: [], api_telemetry: [] },
+      { from: hour + HOUR / 2, to: hour + 2 * HOUR, by },
+      times.map((t, i) => ({ t, bytes: 10 ** i })),
+      times.map((t, i) => ({ t, classA: 2 * 10 ** i, classB: 3 * 10 ** i })),
+      { classAPerMillion: 10, classBPerMillion: 1 },
+      times.map((t, i) => ({ t, requests: 4 * 10 ** i })),
+    );
+    expect(points.reduce((n, p) => n + p.bytesOut, 0)).toBe(110);
+    expect(points.reduce((n, p) => n + p.requests, 0)).toBe(440);
+    expect(points.reduce((n, p) => n + p.kvClassA, 0)).toBe(220);
+    expect(points.reduce((n, p) => n + p.kvClassB, 0)).toBe(330);
+    expect(points.reduce((n, p) => n + p.kvUsd, 0)).toBeCloseTo(0.00253, 8);
+  });
+
+  it("does not count the surrounding hour for a zero-duration selection", () => {
+    const t = FIXTURE_NOW + HOUR / 2;
+    const points = bucketUsage(
+      { fos_usage: [], api_telemetry: [] },
+      { from: t, to: t, by: "hour" },
+      [{ t: FIXTURE_NOW, bytes: 500 }],
+    );
+    expect(points.reduce((n, p) => n + p.bytesOut, 0)).toBe(0);
+  });
+
+  it("counts request and RUM ingestion but not telemetry flushes or rewrites", () => {
     const withIngest = bucketUsage(
       {
         ...fixtureUsageInput.rows,
         cron_runs: [
-          {
-            ...fixtureUsageInput.rows.cron_runs[2],
-            rows_written: 1_250,
-          },
+          { ...fixtureUsageInput.rows.cron_runs[2], rows_written: 1_250 },
+          { ...fixtureUsageInput.rows.cron_runs[2], cron_kind: "rum_ingest", rows_written: 50 },
+          { ...fixtureUsageInput.rows.cron_runs[1], rows_written: 400 },
+          { ...fixtureUsageInput.rows.cron_runs[2], cron_kind: "summary_bundle", rows_written: 900 },
+          { ...fixtureUsageInput.rows.cron_runs[2], started_at: FIXTURE_NOW + 1, rows_written: 800 },
         ],
       },
       { from, to: FIXTURE_NOW, by: "day" },
@@ -124,7 +153,7 @@ describe("bucketUsage", () => {
       (sum, p) => sum + p.ingestedRows,
       0,
     );
-    expect(totalIngested).toBe(1_250);
+    expect(totalIngested).toBe(1_300);
   });
 
   it("uses CDN bandwidth buckets for bytesOut when provided", () => {

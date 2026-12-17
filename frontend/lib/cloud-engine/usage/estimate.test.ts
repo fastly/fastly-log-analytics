@@ -805,6 +805,14 @@ describe("measureEstimate", () => {
     expect(zero.inputs.edgeRequestsPerDay).toBe(0);
     expect(zero.measuredInputs.edgeRequestsPerDay).toBe(true);
   });
+  it("models a year of storage for unlimited request and RUM retention", () => {
+    const { inputs } = measureEstimate({
+      ...base,
+      service: { ...base.service!, log_retention_days: 0, rum_enabled: true, rum_retention_days: 0 },
+    });
+    expect(inputs).toMatchObject({ retentionDays: 365, rumRetentionDays: 365 });
+  });
+
   it("takes traffic and logging settings from the logged service", () => {
     const { inputs, measuredInputs } = measureEstimate(base);
     expect(inputs).toMatchObject({
@@ -1156,6 +1164,18 @@ describe("contract CPU terms parity across /calculator and /usage", () => {
 });
 
 describe("session scorer in the Cloud monthly estimate", () => {
+  it.each([0, 0.001])("uses the excess vCPU rate %s after one shared allowance", (rate) => {
+    const estimate = estimateMonthly(
+      { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: 50, rumPageviewsPerDay: 0 },
+      { ...zeroUnits, appRequestsPerDay: 1_000_000, appVcpuMsPerDay: 30_000_000, scorerVcpuMsPerRequest: 30 },
+      { ...LIST_PRICE_RATES, compute_vcpu_excess_rate_per_second: rate },
+      { ...DEFAULT_COMPACTION, enabled: false },
+    );
+    const cpu = (id: string) => line(estimate, id).parts?.find((p) => p.label === "vCPU")?.usd;
+    expect(cpu("compute")).toBeCloseTo(200_000 * rate, 8);
+    expect(cpu("scorer_compute")).toBeCloseTo(150_000 * rate, 8);
+  });
+
   const scored = (sharePct: number | null) =>
     estimateMonthly(
       { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: sharePct },
@@ -1238,6 +1258,21 @@ describe("session scorer in the Cloud monthly estimate", () => {
     expect(measured.units.scorerBandwidthBytesPerRequest).toBeCloseTo(200, 10);
     expect(measured.units.scorerKvBPerRequest).toBeCloseTo(0.2, 10);
     expect(measured.units.scorerKvAPerDay).toBeCloseTo(1, 10);
+  });
+
+  it("keeps partial scorer measurements separate from explicit zeroes", () => {
+    const result = measureEstimate({
+      ...base,
+      billing: { ...billing, scorer: {
+        requests: 10_500, vcpuMs: 5_250, bandwidthBytes: 0, billedMs: 0,
+        kvClassA: 0, kvClassB: 0, kvIncomplete: true, bandwidthIncomplete: true,
+        coveredFrom: 0, coveredTo: 7 * 86_400_000,
+      } },
+    });
+    expect(result.inputs.scorerSharePct).toBe(50);
+    expect(result.units.scorerKvAPerDay).toBeUndefined();
+    expect(result.units.scorerKvBPerRequest).toBeUndefined();
+    expect(result.units.scorerBandwidthBytesPerRequest).toBeUndefined();
   });
 
   it("does not invent scorer usage when billing is unavailable", () => {

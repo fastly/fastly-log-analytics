@@ -3,7 +3,6 @@ import type {
   FosUsageRow,
   UsageLoggingSettings,
 } from "./summary";
-import { billedVcpuForExecutions } from "./pricing";
 import {
   INGEST_ASSUMPTIONS,
   INGEST_LIMITS,
@@ -13,6 +12,8 @@ import {
 import { DAY_MS, LIST_RATES } from "./rates";
 import {
   KV_BINARY_GIB,
+  billedVcpuForExecutions,
+  excessVcpuRate,
   priceCdnEgress,
   priceCdnRequests,
   priceComputeRequests,
@@ -27,6 +28,9 @@ import {
 } from "./pricing";
 
 export const MONTH_DAYS = 30;
+
+// Unlimited retention has no steady state. Project one year in both editions.
+export const projectedRetentionDays = (days: number) => days === 0 ? 365 : days;
 
 import type { components } from "../cloud-api.generated";
 
@@ -414,7 +418,7 @@ export interface ProductUsage {
   egressGb: number;
   frontRequests: number;
   computeRequests: number;
-  vcpuUsd: number;
+  billedVcpuMs: number;
   vcpuMs: number;
   kvA: number;
   kvB: number;
@@ -427,7 +431,7 @@ const NO_USAGE: ProductUsage = {
   egressGb: 0,
   frontRequests: 0,
   computeRequests: 0,
-  vcpuUsd: 0,
+  billedVcpuMs: 0,
   vcpuMs: 0,
   kvA: 0,
   kvB: 0,
@@ -443,6 +447,8 @@ export interface EstimateLine {
   usd: number;
   /** Priced components, shown under the total; `usd` is their sum. */
   parts?: EstimatePart[];
+  unavailable?: boolean;
+  partial?: boolean;
 }
 
 export interface EstimatePart {
@@ -483,6 +489,86 @@ export interface Estimate {
 const count = (n: number) => Math.round(n).toLocaleString("en-US");
 const gb = (n: number) =>
   n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString("en-US");
+
+export function storageLine(detail: string, a: number, b: number, rateA: number, rateB: number,
+  storageUsd: number, aUsd: number, bUsd: number): EstimateLine {
+  return {
+    id: "storage",
+    label: "Object Storage",
+    detail: [detail, `A ${count(a)} @ $${rateA}/1k`, `B ${count(b)} @ $${rateB}/1k`].filter(Boolean).join(" · "),
+    ...priced([
+      { label: "Storage", usd: storageUsd },
+      { label: "Class A", usd: aUsd },
+      { label: "Class B", usd: bUsd },
+    ]),
+  };
+}
+
+export function deliveryLine(egressGb: number, requests: number, detail: string,
+  egressUsd: number, requestsUsd: number, missingScorerBandwidth: boolean): EstimateLine {
+  return {
+    id: "delivery",
+    label: "CDN delivery",
+    detail: `${gb(egressGb)} GB (100 GB free) · ${count(requests)} ${detail}${missingScorerBandwidth ? " · Scorer bandwidth unavailable" : ""}`,
+    partial: missingScorerBandwidth,
+    ...priced([{ label: "Egress", usd: egressUsd }, { label: "Requests", usd: requestsUsd }]),
+  };
+}
+
+export function measuredScorerShare(requests: number, days: number, edgePerDay: number) {
+  if (![requests, days, edgePerDay].every((n) => Number.isFinite(n) && n > 0)) return null;
+  return Math.min(100, (requests / days / edgePerDay) * 100);
+}
+
+export function scorerVolume(edgePerDay: number, share: number, bytesPerRequest = 0) {
+  const requests = MONTH_DAYS * edgePerDay * (share / 100);
+  return { requests, egressGb: requests * bytesPerRequest / 1e9 };
+}
+
+type ScorerRates = Pick<EstimateRates,
+  "compute_request_rate_per_million" | "compute_vcpu_rate_per_million_ms" |
+  "compute_vcpu_free_ms_per_request" | "compute_vcpu_excess_rate_per_second" |
+  "compute_vcpu_rounding_ms" | "kv_class_a_rate_per_million" | "kv_class_b_rate_per_million">;
+
+// Cloud's app and worker consume account allowances first. High-Scale has no such base usage.
+export function estimateScorer(
+  requests: number, share: number,
+  units: Pick<UnitCosts, "scorerVcpuMsPerRequest" | "scorerKvBPerRequest" | "scorerKvAPerDay">,
+  rates: ScorerRates,
+  base = { computeRequests: 0, billedVcpuMs: 0, kvA: 0, kvB: 0 },
+) {
+  const marginal = (price: (n: number) => number, used: number, extra: number) => price(used + extra) - price(used);
+  const vcpuMs = units.scorerVcpuMsPerRequest == null ? null : requests * units.scorerVcpuMsPerRequest;
+  const costRequests = marginal((n) => priceComputeRequests(n, rates.compute_request_rate_per_million), base.computeRequests, requests);
+  const billed = billedVcpuForExecutions(vcpuMs ?? 0, requests, rates);
+  const costVcpu = marginal((n) => priceComputeVcpuMs(n, excessVcpuRate(rates) * 1000), base.billedVcpuMs, billed.billedMs);
+  const compute: EstimateLine = {
+    id: "scorer_compute",
+    label: "Compute (session scorer)",
+    detail: `${count(requests)} reqs (${Math.round(share * 10) / 10}% of edge requests) · ${vcpuMs == null ? "vCPU not measured" : `${count(vcpuMs)} vCPU ms`}`,
+    partial: vcpuMs == null,
+    ...priced([
+      { label: "Requests", usd: costRequests },
+      ...(vcpuMs == null ? [] : [{ label: "vCPU", usd: costVcpu }]),
+    ]),
+  };
+  const kvA = units.scorerKvAPerDay == null ? null : MONTH_DAYS * units.scorerKvAPerDay;
+  const kvB = units.scorerKvBPerRequest == null ? null : requests * units.scorerKvBPerRequest;
+  const kv: EstimateLine = {
+    id: "scorer_kv",
+    label: "KV Store (session scorer)",
+    ...(kvA == null || kvB == null
+      ? { unavailable: true, detail: "KV operations need Fastly stats; not included", usd: 0 }
+      : {
+          detail: `A ${count(kvA)} · B ${count(kvB)} matrix reads`,
+          ...priced([
+            { label: "Class A", usd: marginal((n) => priceKvClassA(n, rates.kv_class_a_rate_per_million), base.kvA, kvA) },
+            { label: "Class B", usd: marginal((n) => priceKvClassB(n, rates.kv_class_b_rate_per_million), base.kvB, kvB) },
+          ]),
+        }),
+  };
+  return { compute, kv, costRequests, costVcpu };
+}
 
 export const FLUSH_CLOCK_INTERVAL_S = 240;
 
@@ -545,11 +631,10 @@ export function estimateMonthly(
   const frontRequests = month(
     units.frontRequestsPerDay + units.frontRequestsPerFile * F + probesPerDay,
   );
+  const scorer = scorerVolume(inputs.edgeRequestsPerDay, inputs.scorerSharePct ?? 0, units.scorerBandwidthBytesPerRequest);
   const deliveryGb = month(
-    units.deliveryGbPerDay + rawGbPerDay + (probesPerDay * units.clockProbeBytes) / 1e9
-      + (inputs.edgeRequestsPerDay * (inputs.scorerSharePct ?? 0) / 100
-        * (units.scorerBandwidthBytesPerRequest ?? 0)) / 1e9,
-  );
+    units.deliveryGbPerDay + rawGbPerDay + (probesPerDay * units.clockProbeBytes) / 1e9,
+  ) + scorer.egressGb;
   const computeRequests = month(
     units.appRequestsPerDay + units.workerRequestsPerFile * F,
   );
@@ -573,8 +658,8 @@ export function estimateMonthly(
     priceCdnRequests(n, rates.cdn_request_rate_per_10k);
   const requestUsd = (n: number) =>
     (n / 1e6) * rates.compute_request_rate_per_million;
-  const vcpuExecUsd = (dailyVcpuMs: number, dailyExecutions: number) =>
-    month(billedVcpuForExecutions(dailyVcpuMs, dailyExecutions, rates).usd);
+  const monthlyBilledMs = (dailyVcpuMs: number, dailyExecutions: number) =>
+    month(billedVcpuForExecutions(dailyVcpuMs, dailyExecutions, rates).billedMs);
 
   // Window summaries are read through the front service into 24 hour bundles, and those into a day bundle.
   const windowFiles = units.windowFilesPerFile * F;
@@ -687,11 +772,11 @@ export function estimateMonthly(
   // per-execution free allowance twice. Ingest keeps the window-write share; summaries take the
   // incremental excess, so ingest's worker vCPU + summaries' vCPU == the single combined price.
   const workerExecutionsPerDay = units.workerRequestsPerFile * F;
-  const ingestOnlyWorkerVcpuUsd = vcpuExecUsd(
+  const ingestOnlyWorkerMs = monthlyBilledMs(
     (units.vcpuMsPer1kLines * L) / 1000,
     workerExecutionsPerDay,
   );
-  const combinedWorkerVcpuUsd = vcpuExecUsd(
+  const combinedWorkerMs = monthlyBilledMs(
     ((units.vcpuMsPer1kLines + units.summaryVcpuMsPer1kLines) * L) / 1000,
     workerExecutionsPerDay,
   );
@@ -703,9 +788,9 @@ export function estimateMonthly(
     egressGb: deliveryGb,
     frontRequests,
     computeRequests,
-    vcpuUsd:
-      vcpuExecUsd(units.appVcpuMsPerDay, units.appRequestsPerDay) +
-      ingestOnlyWorkerVcpuUsd,
+    billedVcpuMs:
+      monthlyBilledMs(units.appVcpuMsPerDay, units.appRequestsPerDay) +
+      ingestOnlyWorkerMs,
     vcpuMs,
     kvA,
     kvB,
@@ -715,7 +800,7 @@ export function estimateMonthly(
     fosA: month(summaries.classAPerDay),
     fosB: month(summaries.classBPerDay),
     frontRequests: month(summaries.classBPerDay),
-    vcpuUsd: combinedWorkerVcpuUsd - ingestOnlyWorkerVcpuUsd,
+    billedVcpuMs: combinedWorkerMs - ingestOnlyWorkerMs,
     vcpuMs: month(summaries.vcpuMsPerDay),
   });
   const g = ingestDay;
@@ -731,7 +816,7 @@ export function estimateMonthly(
       egressGb: month(g.extraRawGbPerDay),
       frontRequests: reads,
       computeRequests: month(g.extraWorkerRequestsPerDay),
-      vcpuUsd: vcpuExecUsd(
+      billedVcpuMs: monthlyBilledMs(
         g.skipVcpuMsPerDay,
         g.extraWorkerRequestsPerDay > 0 ? g.extraWorkerRequestsPerDay : split * S,
       ),
@@ -744,7 +829,7 @@ export function estimateMonthly(
   if (g.relayRequestsPerDay > 0) {
     record("relay", {
       computeRequests: month(g.relayRequestsPerDay),
-      vcpuUsd: vcpuExecUsd(g.relayVcpuMsPerDay, g.relayRequestsPerDay),
+      billedVcpuMs: monthlyBilledMs(g.relayVcpuMsPerDay, g.relayRequestsPerDay),
       vcpuMs: month(g.relayVcpuMsPerDay),
     });
   }
@@ -792,7 +877,7 @@ export function estimateMonthly(
       egressGb: month(rawGb),
       frontRequests: month(r.beaconsPerDay + units.frontRequestsPerFile * r.filesPerDay),
       computeRequests: month(units.workerRequestsPerFile * r.filesPerDay),
-      vcpuUsd: vcpuExecUsd(
+      billedVcpuMs: monthlyBilledMs(
         (units.vcpuMsPer1kLines * r.linesPerDay) / 1000,
         units.workerRequestsPerFile * r.filesPerDay > 0
           ? units.workerRequestsPerFile * r.filesPerDay
@@ -814,7 +899,7 @@ export function estimateMonthly(
       fosB: month(c.classBPerDay) - saved,
       frontRequests: month(c.classBPerDay) - saved,
       computeRequests: month(c.dispatchesPerDay + c.executionsPerDay),
-      vcpuUsd: vcpuExecUsd(c.vcpuMsPerDay, c.dispatchesPerDay + c.executionsPerDay),
+      billedVcpuMs: monthlyBilledMs(c.vcpuMsPerDay, c.dispatchesPerDay + c.executionsPerDay),
       vcpuMs: month(c.vcpuMsPerDay),
       kvA: month(c.kvClassAPerDay),
       kvB: month(c.kvClassBPerDay),
@@ -828,79 +913,30 @@ export function estimateMonthly(
     },
     { ...NO_USAGE },
   );
-  const billedVcpuMs =
-    rates.compute_vcpu_rate_per_million_ms > 0
-      ? (all.vcpuUsd / rates.compute_vcpu_rate_per_million_ms) * 1e6
-      : 0;
-  // The session scorer is its own Compute service on the same account, so its lines are priced at
-  // the marginal tier cost on top of the app and worker usage, which already took the free tiers.
-  const scorerLines = (): EstimateLine[] => {
-    const share = inputs.scorerSharePct;
-    if (share == null) return [];
-    const requests = month(inputs.edgeRequestsPerDay) * (share / 100);
-    const vcpuMs = requests * (units.scorerVcpuMsPerRequest ?? 0);
-    const scorerVcpuUsd = billedVcpuForExecutions(vcpuMs, requests, rates).usd;
-    const scorerBilledMs =
-      rates.compute_vcpu_rate_per_million_ms > 0 ? (scorerVcpuUsd / rates.compute_vcpu_rate_per_million_ms) * 1e6 : 0;
-    const kvB = requests * (units.scorerKvBPerRequest ?? 0);
-    const kvA = month(units.scorerKvAPerDay ?? 0);
-    const marginal = (price: (n: number) => number, base: number, extra: number) => price(base + extra) - price(base);
-    return [
-      {
-        id: "scorer_compute",
-        label: "Compute (session scorer)",
-        detail: `${count(requests)} reqs (${Math.round(share * 10) / 10}% of edge requests) · ${count(vcpuMs)} vCPU ms`,
-        help: "One Compute request per edge request your VCL preflights to the session scorer: first-pass edge requests outside its URL exclusion (static assets by default), not DDoS-flagged.",
-        ...priced([
-          {
-            label: "Requests",
-            usd: marginal((n) => priceComputeRequests(n, rates.compute_request_rate_per_million), all.computeRequests, requests),
-          },
-          {
-            label: "vCPU",
-            usd: marginal((n) => priceComputeVcpuMs(n, rates.compute_vcpu_rate_per_million_ms), billedVcpuMs, scorerBilledMs),
-          },
-        ]),
-      },
-      {
-        id: "scorer_kv",
-        label: "KV Store (session scorer)",
-        detail: `A ${count(kvA)} · B ${count(kvB)} matrix reads`,
-        ...priced([
-          { label: "Class A", usd: marginal((n) => priceKvClassA(n, rates.kv_class_a_rate_per_million), all.kvA, kvA) },
-          { label: "Class B", usd: marginal((n) => priceKvClassB(n, rates.kv_class_b_rate_per_million), all.kvB, kvB) },
-        ]),
-      },
-    ];
-  };
+  const vcpuRate = excessVcpuRate(rates);
+  const scorerLines = inputs.scorerSharePct == null ? null :
+    estimateScorer(scorer.requests, inputs.scorerSharePct, units, rates, all);
   const lines: EstimateLine[] = [
     {
-      id: "storage",
-      label: "Object Storage",
-      detail: `Raw logs: ${gb(rawGbMonths)} GB-mo · Parquet: ${gb(parquetGbMonths)} GB-mo · Summaries: ${gb(summaries.storedGb + (features.segments?.storageGb ?? 0))} GB-mo · RUM: ${gb(rumDay?.storedGb ?? 0)} GB-mo · Compaction: ${gb(compactionDay?.extraStoredGb ?? 0)} GB-mo · Other: ${gb(units.fixedStoredGb)} GB-mo · A ${count(all.fosA)} @ $${rates.class_a_rate_per_1k}/1k · B ${count(all.fosB)} @ $${rates.class_b_rate_per_10k / 10}/1k`,
+      ...storageLine(
+        `Raw logs: ${gb(rawGbMonths)} GB-mo · Parquet: ${gb(parquetGbMonths)} GB-mo · Summaries: ${gb(summaries.storedGb + (features.segments?.storageGb ?? 0))} GB-mo · RUM: ${gb(rumDay?.storedGb ?? 0)} GB-mo · Compaction: ${gb(compactionDay?.extraStoredGb ?? 0)} GB-mo · Other: ${gb(units.fixedStoredGb)} GB-mo`,
+        all.fosA, all.fosB, rates.class_a_rate_per_1k, rates.class_b_rate_per_10k / 10,
+        priceStorageGb(all.storageGb, rates.storage_rate_per_gb_month),
+        priceFosClassA(all.fosA, rates.class_a_rate_per_1k), priceFosClassB(all.fosB, rates.class_b_rate_per_10k),
+      ),
       help: "Raw logs, Parquet, summary bundles, RUM and fixed pq_ops storage (telemetry plus event-driven meta/cloud_dr_state.json DR snapshots), merged-away compaction sources billed their minimum days, and every feature's Class A and Class B operations.",
-      ...priced([
-        { label: "Storage", usd: priceStorageGb(all.storageGb, rates.storage_rate_per_gb_month) },
-        { label: "Class A", usd: priceFosClassA(all.fosA, rates.class_a_rate_per_1k) },
-        { label: "Class B", usd: priceFosClassB(all.fosB, rates.class_b_rate_per_10k) },
-      ]),
     },
-    {
-      id: "delivery",
-      label: "CDN delivery",
-      detail: `${gb(all.egressGb)} GB (100 GB free) · ${count(all.frontRequests)} front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day (${probeIntervalS} s tick / ${FLUSH_CLOCK_INTERVAL_S} s flush)`,
-      ...priced([
-        { label: "Egress", usd: priceCdnEgress(all.egressGb, rates.cdn_egress_rate_per_gb) },
-        { label: "Requests", usd: priceCdnRequests(all.frontRequests, rates.cdn_request_rate_per_10k) },
-      ]),
-    },
+    deliveryLine(all.egressGb, all.frontRequests,
+      `front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day (${probeIntervalS} s tick / ${FLUSH_CLOCK_INTERVAL_S} s flush)`,
+      egressUsd(all.egressGb), frontUsd(all.frontRequests),
+      scorer.requests > 0 && units.scorerBandwidthBytesPerRequest == null),
     {
       id: "compute",
       label: "Compute (app + worker)",
       detail: `${count(all.computeRequests)} reqs · ${count(all.vcpuMs)} vCPU ms`,
       ...priced([
         { label: "Requests", usd: priceComputeRequests(all.computeRequests, rates.compute_request_rate_per_million) },
-        { label: "vCPU", usd: priceComputeVcpuMs(billedVcpuMs, rates.compute_vcpu_rate_per_million_ms) },
+        { label: "vCPU", usd: priceComputeVcpuMs(all.billedVcpuMs, vcpuRate * 1000) },
       ]),
     },
     {
@@ -913,7 +949,7 @@ export function estimateMonthly(
         { label: "Class B", usd: priceKvClassB(all.kvB, rates.kv_class_b_rate_per_million) },
       ]),
     },
-    ...scorerLines(),
+    ...(scorerLines ? [scorerLines.compute, scorerLines.kv] : []),
     {
       id: "secrets",
       label: "Secret Store",
@@ -940,7 +976,7 @@ export function estimateMonthly(
     u.egressGb * effectiveEgressUsdPerGb +
     u.frontRequests * effectiveFrontUsdPerReq +
     requestUsd(u.computeRequests) +
-    u.vcpuUsd +
+    (u.billedVcpuMs / 1000) * vcpuRate +
     (u.kvA / 1e6) * rates.kv_class_a_rate_per_million +
     (u.kvB / 1e6) * rates.kv_class_b_rate_per_million;
   const byFeature = Object.fromEntries(
@@ -1075,14 +1111,14 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     setInput("samplePct", m.service.sample_rate);
     setInput("edgeOnly", m.service.edge_only);
     setInput("deleteAfter", m.service.delete_after);
-    setInput("retentionDays", m.service.log_retention_days);
+    setInput("retentionDays", projectedRetentionDays(m.service.log_retention_days));
     if (m.service.rum_enabled) {
       if (m.service.rum_log_period !== undefined)
         setInput("rumLogPeriodS", m.service.rum_log_period);
       if (m.service.rum_sample_rate !== undefined)
         setInput("rumSamplePct", m.service.rum_sample_rate * 100);
       if (m.service.rum_retention_days !== undefined)
-        setInput("rumRetentionDays", m.service.rum_retention_days);
+        setInput("rumRetentionDays", projectedRetentionDays(m.service.rum_retention_days));
     }
   }
   if (m.rum && m.rum.lines > 0) {
@@ -1194,19 +1230,23 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
         s?.coveredFrom != null && s.coveredTo != null && s.coveredTo > s.coveredFrom
           ? (s.coveredTo - s.coveredFrom) / DAY_MS
           : W;
-      if (s.requests > 0 && days > 0 && measuredInputs.edgeRequestsPerDay && inputs.edgeRequestsPerDay > 0) {
-        const edge = inputs.edgeRequestsPerDay;
-        setInput("scorerSharePct", Math.min(100, (s.requests / days / edge) * 100));
+      const share = measuredScorerShare(s.requests, days, measuredInputs.edgeRequestsPerDay ? inputs.edgeRequestsPerDay : 0);
+      if (share != null) {
+        setInput("scorerSharePct", share);
         setUnit("scorerVcpuMsPerRequest", s.vcpuMs / s.requests);
-        setUnit("scorerBandwidthBytesPerRequest", s.bandwidthBytes / s.requests);
-        setUnit("scorerKvBPerRequest", s.kvClassB / s.requests);
-        setUnit("scorerKvAPerDay", s.kvClassA / days);
+        if (!s.bandwidthIncomplete) setUnit("scorerBandwidthBytesPerRequest", s.bandwidthBytes / s.requests);
+        if (!s.kvIncomplete) {
+          setUnit("scorerKvBPerRequest", s.kvClassB / s.requests);
+          setUnit("scorerKvAPerDay", s.kvClassA / days);
+        }
       } else {
         scorerUnavailable = "scorer_rate_unavailable";
       }
     }
-    split(b.kvClassA, "kvClassAPerDay", "kvClassAPerFile");
-    split(b.kvClassB, "kvClassBPerDay", "kvClassBPerFile");
+    if (!b.kvIncomplete) {
+      split(b.kvClassA, "kvClassAPerDay", "kvClassAPerFile");
+      split(b.kvClassB, "kvClassBPerDay", "kvClassBPerFile");
+    }
     if (b.secrets !== null) setUnit("secrets", b.secrets);
   }
 

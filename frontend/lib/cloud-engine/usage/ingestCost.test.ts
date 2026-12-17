@@ -49,7 +49,7 @@ describe("high-RPS ingest costs", () => {
       NO_COMPACTION,
       { relay: 0 },
     );
-    expect(defaults.total).toBeCloseTo(14.29398152593652, 9);
+    expect(defaults.total).toBeCloseTo(6.8527815259365195, 9);
     expect(defaults.lines.map((l) => l.id)).toEqual(BASE_IDS);
     const unsplit = estimateMonthly(
       atRps(1_000),

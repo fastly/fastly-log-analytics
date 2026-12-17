@@ -1,4 +1,9 @@
 export const DAY_MS = 86_400_000;
+export const UNIT_WINDOW_DAYS = 7;
+
+export function estimateWindow(to = Math.floor(Date.now() / 60_000) * 60_000) {
+  return { from: to - UNIT_WINDOW_DAYS * DAY_MS, to };
+}
 export const FREE_SECRETS = 10;
 
 /**

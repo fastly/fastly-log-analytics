@@ -10,6 +10,7 @@ import { AnalyticsCard, useInViewOnce } from '@/components/AnalyticsCard'
 import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import type { EstimateRates } from '@/lib/cloud-engine/usage/estimate'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
+import { DAY_MS, estimateWindow, LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Skeleton, SkeletonGrid } from '@/components/ui/skeleton'
@@ -101,6 +102,25 @@ function quantizeUsageTime(value: string | null, shouldQuantize: boolean): strin
   const ms = Date.parse(value)
   if (!Number.isFinite(ms) || ms % 60_000 === 0) return value
   return new Date(Math.floor(ms / 60_000) * 60_000).toISOString()
+}
+
+function computeQuery(serviceId: string | null, start: string | null, end: string | null) {
+  const cacheTime = (time: string | null) => time?.replace(/\.000Z$/, 'Z') ?? null
+  return {
+    queryKey: queryKeys.usage.compute(serviceId, cacheTime(start), cacheTime(end)),
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<ComputeUsageResponse> => {
+      const params = new URLSearchParams()
+      if (start) params.set('start_time', start)
+      if (end) params.set('end_time', end)
+      const response = await adminFetch(`/api/usage/compute?${params}`, {
+        signal,
+        ...(serviceId && { headers: { 'x-service-id': serviceId } }),
+      })
+      if (!response.ok) throw new Error(`Compute usage failed (${response.status})`)
+      return response.json()
+    },
+    staleTime: 60_000,
+  }
 }
 
 export function UsagePageContent({
@@ -302,20 +322,8 @@ export function UsagePageContent({
     isFetching: fetchingCompute,
     error: errorCompute,
   } = useQuery({
-    queryKey: queryKeys.usage.compute(activeServiceId, queryStartTime, queryEndTime),
-    queryFn: async ({ signal }): Promise<ComputeUsageResponse> => {
-      const params = new URLSearchParams()
-      if (queryStartTime) params.set('start_time', queryStartTime)
-      if (queryEndTime) params.set('end_time', queryEndTime)
-      const response = await adminFetch(`/api/usage/compute?${params}`, {
-        signal,
-        ...(serviceHeaders ? { headers: serviceHeaders } : {}),
-      })
-      if (!response.ok) throw new Error(`Compute usage failed (${response.status})`)
-      return response.json()
-    },
+    ...computeQuery(activeServiceId, queryStartTime, queryEndTime),
     enabled: isReady,
-    staleTime: 60_000,
   })
 
   type PrefillWire = components['schemas']['PrefillResponse'] & {
@@ -360,11 +368,25 @@ export function UsagePageContent({
         }
       : undefined
   )
-  const showCompute = Boolean(compute && compute.source !== 'not_applicable')
+  const showCompute = Boolean(errorCompute || (compute && compute.source !== 'not_applicable'))
   // Edition decides the estimator: High-Scale now also reports Compute (its session scorer), Compute
   // rates and null Cloud-only storage keys, so none of those can signal Cloud.
   const useCloudEstimator = Boolean(IS_CLOUD_MODE || isCloudMode() || cloudPrefill)
+  // Keep this range stable across chart changes. Cloud already reads it in /prefill.
+  const estimateRange = React.useMemo(() => estimatorVisible && activeServiceId ? estimateWindow() : null,
+    [estimatorVisible, activeServiceId])
+  const scorerQuery = useQuery({
+    ...computeQuery(activeServiceId, estimateRange && new Date(estimateRange.from).toISOString(),
+      estimateRange && new Date(estimateRange.to).toISOString()),
+    enabled: Boolean(isReady && estimateRange && !useCloudEstimator && showCompute),
+    staleTime: 5 * 60_000,
+  })
+  const scorerUsage: ComputeUsageResponse | undefined = compute?.source === 'not_applicable' ? compute
+    : !estimateRange ? undefined
+    : scorerQuery.isError ? { source: 'unavailable', scope: 'scorer', reason: 'request_failed' }
+    : scorerQuery.data
   const rateSettings = cloudPrefill?.rates ?? prefill
+  const pendingEstimate = estimatorVisible && (loadingPrefillFull || (!useCloudEstimator && !scorerUsage && (loadingCompute || scorerQuery.isLoading)))
   const loadingPrefill = !prefillRates && !prefillFull
   const estimatedBytesPerLine = prefillFullWire?.estimated_bytes_per_line ?? prefillRatesWire?.estimated_bytes_per_line ?? null
 
@@ -376,17 +398,16 @@ export function UsagePageContent({
   const totalClassB = ops?.total_class_b ?? null
   const totalBwGB = bw?.total_bytes != null ? bw.total_bytes / 1e9 : null
   const totalCdnRequests = bw?.total_requests ?? null
-  const coveredDays =
-    bw?.covered_from != null && bw.covered_to != null
-      ? Math.max(1 / 24, (bw.covered_to - bw.covered_from) / (24 * 60 * 60))
-      : 1
+  const selectedMs = Date.parse(queryEndTime ?? '') - Date.parse(queryStartTime ?? '')
+  const coveredDays = selectedMs > 0 ? selectedMs / DAY_MS
+    : bw?.covered_from != null && bw.covered_to != null ? (bw.covered_to - bw.covered_from) / 86_400 : 1
 
-  const rateA = rateSettings?.class_a_rate_per_1k ?? 0.0025
-  const rateBPer10k = rateSettings?.class_b_rate_per_10k ?? 0.004
+  const rateA = rateSettings?.class_a_rate_per_1k ?? LIST_RATES.class_a_rate_per_1k
+  const rateBPer10k = rateSettings?.class_b_rate_per_10k ?? LIST_RATES.class_b_rate_per_10k
   const rateB = rateBPer10k / 10
-  const rateEgress = rateSettings?.cdn_egress_rate_per_gb ?? 0.12
-  const rateCdnRequests = rateSettings?.cdn_request_rate_per_10k ?? 0.01
-  const rateStorage = rateSettings?.storage_rate_per_gb_month ?? 0.02
+  const rateEgress = rateSettings?.cdn_egress_rate_per_gb ?? LIST_RATES.cdn_egress_rate_per_gb
+  const rateCdnRequests = rateSettings?.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k
+  const rateStorage = rateSettings?.storage_rate_per_gb_month ?? LIST_RATES.storage_rate_per_gb_month
 
   const prefillNote =
     prefill && !loadingPrefill && (prefillFull || prefillFullFailed)
@@ -422,6 +443,7 @@ export function UsagePageContent({
         activeServiceId={activeServiceId}
         onNavigateToAdmin={(href) => router.push(href)}
         compute={compute}
+        loadingCompute={loadingCompute}
         errorCompute={errorCompute}
         localStorageGbHours={localStorageGbHours}
         storageBillingComplete={storageWithMeta?.storage_billing_complete}
@@ -429,7 +451,7 @@ export function UsagePageContent({
         operationsSource={opsWithMeta?.source}
         operationsComplete={opsWithMeta?.complete}
         highScale={!useCloudEstimator}
-        scorerRates={prefillRatesWire}
+        scorerRates={prefill}
       />
 
       <UsageChartsGrid
@@ -458,6 +480,7 @@ export function UsagePageContent({
         rateA={rateA}
         rateB={rateB}
         rateEgress={rateEgress}
+        coveredDays={coveredDays}
         effectiveInterval={config.effectiveInterval}
         setChartInterval={setChartInterval}
         showCompute={showCompute}
@@ -479,21 +502,22 @@ export function UsagePageContent({
           title="Cost Estimator"
           description={useCloudEstimator
             ? 'Estimate monthly Cloud Compute, storage, CDN and store costs from your service and contract rates.'
-            : 'Estimate your monthly FOS cost based on your configuration and contract rates. Pre-filled from your active service and rate settings.'}
+            : 'Estimate monthly storage, CDN and session scoring costs from your service and contract rates.'}
           helpContent={<CostEstimatorHelp />}
         >
-          {loadingPrefill || (!useCloudEstimator && estimatorVisible && loadingPrefillFull) ? (
+          {loadingPrefill && !prefillFullFailed ? (
             <div className={useCloudEstimator ? 'space-y-3 min-h-[820px]' : 'space-y-3 min-h-[580px]'}>
               <SkeletonGrid count={4} height="36px" className="rounded-md" />
             </div>
           ) : (
             <>
-              {estimatorVisible && loadingPrefillFull && (
+              {pendingEstimate && (
                 <p className="text-xs text-muted-foreground" role="status">Loading current service data...</p>
               )}
               {useCloudEstimator ? (
                 <CloudCostCalculator
                   key={activeServiceId}
+                  pending={pendingEstimate}
                   prefillData={cloudPrefill}
                   rates={prefillRates}
                   estimatedBytesPerLine={estimatedBytesPerLine}
@@ -501,9 +525,10 @@ export function UsagePageContent({
               ) : (
                 <CostCalculator
                   key={activeServiceId}
+                  pending={pendingEstimate}
                   prefillData={prefill ?? undefined}
                   prefillNote={prefillNote}
-                  scorerUsage={compute}
+                  scorerUsage={scorerUsage}
                 />
               )}
             </>

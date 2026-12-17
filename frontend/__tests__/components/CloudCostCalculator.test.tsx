@@ -84,6 +84,8 @@ describe('Cloud cost calculator', () => {
     // The scorer's measured per-request KV and vCPU reach the estimate; other units stay canonical.
     expect(screen.getByText(/A 30 · B 3,000,000 matrix reads/)).toBeInTheDocument()
     expect(screen.getByText(/7,500,000 vCPU ms/)).toBeInTheDocument()
+    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).toHaveTextContent('Scorer bandwidth unavailable')
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
     const share = screen.getByRole('spinbutton', { name: 'Edge requests scored (%)' })
     expect(share).toHaveValue(50)
     expect(screen.getByRole('spinbutton', { name: 'Edge requests per day' })).toHaveValue(1_000_000)
@@ -105,6 +107,15 @@ describe('Cloud cost calculator', () => {
     expect(delivery.textContent).not.toBe(before)
   })
 
+  it('keeps what-if edits without displaying a complete estimate while prefill is pending', () => {
+    const { rerender } = render(<CloudCostCalculator pending />)
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Total requests per day' }), { target: { value: '456' } })
+    expect(screen.queryByText('Total Estimated Monthly Cost')).not.toBeInTheDocument()
+    rerender(<CloudCostCalculator prefillData={{ inputs: DEFAULT_INPUTS }} />)
+    expect(screen.getByRole('spinbutton', { name: 'Total requests per day' })).toHaveValue(456)
+    expect(screen.getByText('Total Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
   it('hides the scored-share input when session scoring is off', () => {
     render(<CloudCostCalculator prefillData={{ inputs: { ...DEFAULT_INPUTS } }} />)
     expect(screen.queryByRole('spinbutton', { name: 'Edge requests scored (%)' })).not.toBeInTheDocument()
@@ -117,6 +128,17 @@ describe('Cloud cost calculator', () => {
       scorerUnavailable: 'attached_scorer_discovery_unavailable',
     }} />)
     expect(screen.getByText(/Scorer costs are unavailable and not included/)).toBeInTheDocument()
+    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+  })
+
+  it('drops stale what-if scorer costs when measurements become unavailable', () => {
+    const { rerender } = render(<CloudCostCalculator prefillData={{
+      inputs: { ...DEFAULT_INPUTS, scorerSharePct: 50 },
+      units: { ...DEFAULT_UNITS, scorerKvBPerRequest: 0.2, scorerKvAPerDay: 1, scorerVcpuMsPerRequest: 0.5 },
+    }} />)
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Edge requests scored (%)' }), { target: { value: '80' } })
+    rerender(<CloudCostCalculator prefillData={{ inputs: DEFAULT_INPUTS, scorerUnavailable: 'request_failed' }} />)
+    expect(screen.queryByText('Compute (session scorer)')).not.toBeInTheDocument()
     expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
   })
 

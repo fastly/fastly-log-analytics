@@ -25,6 +25,8 @@ import {
   scorerPrefillFromUsage,
 } from './costCalculatorModel'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
+import { deliveryLine, storageLine, type EstimateLine } from '@/lib/cloud-engine/usage/estimate'
+import { UNIT_WINDOW_DAYS } from '@/lib/cloud-engine/usage/rates'
 
 export {
   type PrefillResponse,
@@ -111,6 +113,66 @@ export function ResultRow({ label, detail, cost, highlight, parts }: {
   )
 }
 
+export function MonthlyBreakdown({ lines, total, scorerUnavailable, children }: {
+  lines: EstimateLine[]
+  total: number
+  scorerUnavailable: boolean
+  children?: React.ReactNode
+}) {
+  const partial = scorerUnavailable || lines.some((line) => line.unavailable || line.partial)
+  return (
+    <>
+      <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-4">Monthly Estimate Breakdown</h3>
+      {partial && (
+        <p className="mb-3 text-xs text-amber-700 dark:text-amber-400">
+          {scorerUnavailable ? 'Scorer costs are unavailable and not included in this estimate.'
+            : 'Only measured scorer components are included in this estimate.'}
+        </p>
+      )}
+      <div className="space-y-0">
+        {lines.map((line) => (
+          <ResultRow key={line.id} label={line.label} detail={line.detail}
+            cost={line.unavailable ? 'Unavailable' : formatUSD(line.usd)}
+            parts={line.parts?.map((part) => ({ label: part.label, cost: formatUSD(part.usd) }))}
+          />
+        ))}
+        {scorerUnavailable && <ResultRow label="Session scorer" cost="Unavailable" />}
+        {children}
+        <ResultRow label={partial ? 'Partial Estimated Monthly Cost' : 'Total Estimated Monthly Cost'} cost={formatUSD(total)} highlight />
+      </div>
+    </>
+  )
+}
+
+export function EdgeInputs({ edgeOnly, edgeRequests, share, setEdgeOnly, setEdgeRequests, setShare, logged }: {
+  edgeOnly: boolean
+  edgeRequests: number
+  share?: number | null
+  setEdgeOnly: (value: boolean) => void
+  setEdgeRequests: (value: number) => void
+  setShare: (value: number) => void
+  logged?: boolean
+}) {
+  return (
+    <>
+      <Row label="Edge-only logging" tooltip="Use only edge requests, excluding shield requests, to estimate log volume.">
+        <Switch aria-label="Edge-only logging" checked={edgeOnly} onCheckedChange={setEdgeOnly} />
+      </Row>
+      {(edgeOnly || share != null) && (
+        <Row label="Edge requests per day" tooltip="Requests handled directly at the edge. Session scoring uses this volume regardless of log sampling.">
+          <NumInput value={Math.round(edgeRequests)} onChange={setEdgeRequests} wide />
+        </Row>
+      )}
+      {share != null && (
+        <Row label="Edge requests scored (%)"
+          tooltip={`Share of edge requests sent to the session scorer after URL and DDoS exclusions. Based on ${logged ? 'logged' : 'Fastly-billed'} scorer requests over the last ${UNIT_WINDOW_DAYS} days.`}>
+          <NumInput value={Math.round(share * 10) / 10} onChange={setShare} step={0.1} min={0} max={100} />
+        </Row>
+      )}
+    </>
+  )
+}
+
 interface InputsProps {
   s: CalcState
   set: (key: keyof CalcState) => (value: number | boolean) => void
@@ -130,24 +192,9 @@ export function Inputs({ s, set }: InputsProps) {
         <Row label='Estimated RUM Beacons / day' tooltip="Estimated RUM metric events collected by Real User Monitoring (RUM) scripts on client browsers. Client browsers batch vitals and errors into a single beacon per pageview, written as ZSTD-compressed (.zst) RUM log files.">
           <NumInput value={s.rumBeaconsDay} onChange={set('rumBeaconsDay')} wide />
         </Row>
-        <Row label='Edge-only logging' tooltip="Only log requests handled by the Edge, omitting Shield requests. This uses the 'Edge requests per day' volume for calculation.">
-          <Switch aria-label="Edge-only logging" checked={s.edgeOnly} onCheckedChange={set('edgeOnly')} />
-        </Row>
-        {(s.edgeOnly || s.scoringEnabled) && (
-          <Row label='Edge requests per day' tooltip="Total requests handled directly by the Edge (excluding Shield requests). If 'Edge only logging' is enabled, this lower volume is used to calculate costs. Session scoring scores edge requests.">
-            <NumInput value={s.edgeReqDay} onChange={set('edgeReqDay')} wide />
-          </Row>
-        )}
-        {s.scoringEnabled && (
-          <Row
-            label='Edge requests scored (%)'
-            tooltip={`Share of edge requests your VCL preflights to the session-scoring Compute service: first-pass edge requests not matched by the scorer's URL exclusion (static assets by default) and not DDoS-flagged. ${
-              s.scorerMeasured ? `Pre-filled from the scorer's ${s.scorerMeasured === 'fastly' ? 'Fastly-billed' : 'logged'} requests over the selected period.` : 'Not measured yet; assumes every edge request.'
-            }`}
-          >
-            <NumInput value={Math.round(s.scorerSharePct * 10) / 10} onChange={set('scorerSharePct')} min={0} max={100} />
-          </Row>
-        )}
+        <EdgeInputs edgeOnly={s.edgeOnly} edgeRequests={s.edgeReqDay} share={s.scorerMeasured ? s.scorerSharePct : null}
+          setEdgeOnly={set('edgeOnly')} setEdgeRequests={set('edgeReqDay')} setShare={set('scorerSharePct')}
+          logged={s.scorerMeasured === 'logged'} />
         <Row label='Log file period (seconds)' tooltip="How often Fastly closes and uploads a log file. Controlled by the Fastly logging configuration.">
           <NumInput value={s.logPeriod} onChange={set('logPeriod')} min={1} />
         </Row>
@@ -177,7 +224,7 @@ export function Inputs({ s, set }: InputsProps) {
             })}
           </div>
         </Row>
-        <Row label='Raw objects per archive batch' tooltip="Upper bound of source objects per consolidated archive flush (HIGH_SCALE_SNAPSHOT_MAX_OBJECTS, default 500). Quiet services flush once per snapshot interval. Each flush costs 3 writes (Parquet artifact, manifest, commit marker) and 3 verification reads.">
+        <Row label='Raw objects per archive batch' tooltip="Upper bound of source objects per consolidated archive flush (HIGH_SCALE_SNAPSHOT_MAX_OBJECTS, default 500). Quiet services flush once per snapshot interval. The estimate includes 3 writes and 3 verification reads per batch.">
           <NumInput value={s.archiveBatchObjects} onChange={set('archiveBatchObjects')} min={1} max={2000} />
         </Row>
         <Row label='Average bytes per log line' tooltip="Average uncompressed bytes per request, based on recent ingested files when available or estimated from your selected fields.">
@@ -191,7 +238,7 @@ export function Inputs({ s, set }: InputsProps) {
         <Row label='Manual log checks per day' tooltip="Each click of 'Refresh' on the Ingestion tab performs 1 Class A list operation against FOS.">
           <NumInput value={s.logsChecksPerDay} onChange={set('logsChecksPerDay')} />
         </Row>
-        <Row label='CDN fronting FOS reads' tooltip="Use a Fastly CDN service to cache reads from Fastly Object Storage, reducing Class B operations.">
+        <Row label='CDN fronting FOS reads' tooltip="Include CDN requests and egress for raw log reads. Measured session scorer bandwidth is billed separately from raw log reads.">
           <Switch aria-label="CDN fronting FOS reads" checked={s.cdnEnabled} onCheckedChange={set('cdnEnabled')} />
         </Row>
         <Row label='Data retention (days)' tooltip={`The service's data retention. ClickHouse rows and FOS archive Parquet artifacts are deleted after this many days (archive a day later). A retention of 0 keeps data forever and is modelled as a year here. Deleted objects are still billed for the configured ${s.minDays}-day minimum.`}>
@@ -248,17 +295,21 @@ type OpsSectionFlatRow =
   | { kind: 'header'; key: string; title: string; cls: string }
   | { kind: 'row'; key: string; label: string; value: string; rowCls: string; valCls: string }
 
-function OpsSectionsTable() {
+type OpsSections = readonly {
+  title: string; cls: string; rowCls: string; valCls: string; rows: readonly (readonly [string, string])[]
+}[]
+
+function OpsSectionsTable({ sections }: { sections: OpsSections }) {
   const data = useMemo<OpsSectionFlatRow[]>(() => {
     const out: OpsSectionFlatRow[] = []
-    for (const sec of OPS_SECTIONS) {
+    for (const sec of sections) {
       out.push({ kind: 'header', key: `hdr-${sec.title}`, title: sec.title, cls: sec.cls })
       for (const [l, r] of sec.rows) {
         out.push({ kind: 'row', key: `${sec.title}-${l}`, label: l, value: r, rowCls: sec.rowCls, valCls: sec.valCls })
       }
     }
     return out
-  }, [])
+  }, [sections])
   const columns = useMemo<BasicColumnDef<OpsSectionFlatRow>[]>(
     () => [
       { id: 'label', cell: ({ row }) => (row.original.kind === 'header' ? row.original.title : row.original.label) },
@@ -292,13 +343,13 @@ function OpsSectionsTable() {
   )
 }
 
-export function Operations() {
+export function Operations({ sections = OPS_SECTIONS }: { sections?: OpsSections }) {
   const activeServiceId = useServiceStore((st) => st.activeServiceId)
   return (
     <section>
       <a href={buildServiceHref('/admin', activeServiceId)} className='text-xs text-primary underline font-medium'>Update pricing in Admin</a>
       <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mt-4 mb-3'>What generates operations</h3>
-      <OpsSectionsTable />
+      <OpsSectionsTable sections={sections} />
     </section>
   )
 }
@@ -312,54 +363,15 @@ export function Results({ s, r }: ResultsProps) {
   const storageTierDetail = r.storageTiers
     .map((tier) => `${tier.label}: ${Math.max(0.001, tier.gbMonths).toFixed(3)} GB-mo${tier.flagged ? '*' : ''}`)
     .join(' · ')
-  const objectStorageTotal = r.costStorage + r.costA + r.costB
+  const lines = [
+    storageLine(storageTierDetail, r.classAPerMonth, r.classBPerMonth, s.rateA, s.rateB, r.costStorage, r.costA, r.costB),
+    deliveryLine(r.cdnEgressGB, r.cdnRequestsPerMonth, 'raw-file reads (1M free)', r.costEgress, r.costCdnRequests,
+      r.scorerRequestsPerMonth > 0 && s.scorerBandwidthBytesPerReq == null),
+    ...r.scorerLines,
+  ]
   return (
     <div className='bg-muted/30 border rounded-lg p-5'>
-      <h3 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-4'>Monthly Estimate Breakdown</h3>
-      <div className='space-y-0'>
-        <ResultRow
-          label='Object Storage'
-          detail={`${storageTierDetail} · A ${fmtN(Math.round(r.classAPerMonth))} @ $${s.rateA}/1k · B ${fmtN(Math.round(r.classBPerMonth))} @ $${s.rateB}/1k`}
-          cost={formatUSD(objectStorageTotal)}
-          parts={[
-            { label: 'Storage', cost: formatUSD(r.costStorage) },
-            { label: 'Class A', cost: formatUSD(r.costA) },
-            { label: 'Class B', cost: formatUSD(r.costB) },
-          ]}
-        />
-        <ResultRow
-          label='CDN delivery'
-          detail={`${r.cdnEgressGB.toFixed(3)} GB egress · ${fmtN(Math.round(r.cdnRequestsPerMonth))} raw-file reads`}
-          cost={formatUSD(r.costEgress + r.costCdnRequests)}
-          parts={[
-            { label: 'Egress', cost: formatUSD(r.costEgress) },
-            { label: 'Requests', cost: formatUSD(r.costCdnRequests) },
-          ]}
-        />
-        {s.scoringEnabled && (
-          <>
-            <ResultRow
-              label='Compute (session scorer)'
-              detail={`${fmtN(Math.round(r.scorerRequestsPerMonth))} scored reqs @ $${s.rateComputeReqPerM}/1M · ${
-                s.scorerMeasured === 'fastly' ? `${s.scorerVcpuMsPerReq.toFixed(2)} vCPU ms/req (measured)` : 'vCPU not measured'
-              }`}
-              cost={formatUSD(r.costScorerCompute)}
-              parts={[
-                { label: 'Requests', cost: formatUSD(r.costScorerRequests) },
-                { label: 'vCPU', cost: formatUSD(r.costScorerVcpu) },
-              ]}
-            />
-            <ResultRow
-              label='KV Store (session scorer)'
-              detail={
-                s.scorerMeasured === 'fastly'
-                  ? `B ${fmtN(Math.round(r.scorerKvBPerMonth))} matrix reads @ $${s.rateKvBPerM}/1M · A ${fmtN(Math.round(s.scorerKvAPerMonth))} @ $${s.rateKvAPerM}/1M`
-                  : 'KV operations need Fastly stats; not included'
-              }
-              cost={formatUSD(r.costScorerKv)}
-            />
-          </>
-        )}
+      <MonthlyBreakdown lines={lines} total={r.totalCost} scorerUnavailable={s.scoringEnabled && !s.scorerMeasured}>
         {s.rumBeaconsDay > 0 && (
           <ResultRow
             label='Real User Monitoring (RUM) Cost Portion'
@@ -367,12 +379,7 @@ export function Results({ s, r }: ResultsProps) {
             cost={formatUSD(r.costRum)}
           />
         )}
-        <ResultRow
-          label='Total Estimated Monthly Cost'
-          cost={formatUSD(r.totalCost)}
-          highlight
-        />
-      </div>
+      </MonthlyBreakdown>
 
       <div className='mt-5 pt-4 border-t border-border/40'>
         <h4 className='text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3'>Volume Estimates</h4>
@@ -405,23 +412,24 @@ export function Results({ s, r }: ResultsProps) {
 }
 
 interface CostCalculatorProps {
+  pending?: boolean
   prefillData?: PrefillResponse
   prefillNote?: string
-  /** The session scorer's measured usage for the page range (`/api/usage/compute`). */
+  /** Trailing scorer usage, independent of the chart range. */
   scorerUsage?: ComputeUsageResponse
 }
 
-export function CostCalculator({ prefillData, prefillNote, scorerUsage }: CostCalculatorProps) {
+export function CostCalculator({ prefillData, prefillNote, scorerUsage, pending }: CostCalculatorProps) {
   const [s, dispatch] = useReducer(reducer, DEFAULTS)
 
   useEffect(() => {
     if (prefillData) dispatch({ type: 'PREFILL', prefill: prefillData })
   }, [prefillData])
 
-  const prefillEdgeReqDay = prefillData?.edge_requests_per_day ?? DEFAULTS.edgeReqDay
+  const prefillEdgeReqDay = prefillData?.edge_requests_per_day ?? 0
   useEffect(() => {
     const scorer = scorerPrefillFromUsage(scorerUsage, prefillEdgeReqDay)
-    if (scorer) dispatch({ type: 'SCORER', scorer })
+    dispatch({ type: 'SCORER', scorer: scorer ?? { scoringEnabled: false } })
   }, [scorerUsage, prefillEdgeReqDay])
 
   const set = (key: keyof CalcState) => (value: number | boolean) => dispatch({ type: 'SET', key, value })
@@ -444,12 +452,12 @@ export function CostCalculator({ prefillData, prefillNote, scorerUsage }: CostCa
         </div>
       </div>
 
-      <Results s={s} r={r} />
+      {!pending && <Results s={s} r={r} />}
 
       <p className='text-xs text-muted-foreground leading-relaxed'>
         * Estimates {s.logSizeMeasured ? 'use a recent measured' : 'assume a'} ~{s.rawCompressionRatio.toFixed(1)}× ZSTD compression ratio for raw JSON logs (.zst), a modeled Parquet size, and client-side RUM beacon batching. Consolidated FOS archive flushes and DR state snapshots (meta/dr_state.json) run on the configured snapshot interval, keeping raw logs in FOS for snapshot interval + 15m grace before auto-delete. Storage is billed in GB-hours;
         the calculator converts to GB-months (1 month = 720 hours). Each object is billed for a minimum
-        of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. RUM archive size and operation counts are rough approximations: beacon counts do not measure the number of metric rows. This estimate excludes Kubernetes, ClickHouse, Postgres and other hosting costs, plus RUM raw-log storage and bandwidth. Account-wide usage, contract terms and unmeasured operations may change the bill.
+        of {s.minDays} days regardless of when it is deleted. Analytical queries execute against ClickHouse, so interactive dashboard reads do not incur FOS Class B operations. RUM archive size and operation counts are rough approximations: beacon counts do not measure the number of metric rows. This estimate excludes Kubernetes, ClickHouse, Postgres and other hosting costs, plus RUM raw-log storage and bandwidth. Free allowances are account-wide assumptions, not verified account balances. High-Scale assumes the full Compute and KV allowances are available to the scorer.
       </p>
     </div>
   )

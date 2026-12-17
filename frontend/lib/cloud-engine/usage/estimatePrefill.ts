@@ -14,7 +14,7 @@ import {
   type EstimateRates,
   type EstimatePrefill,
 } from "./estimate";
-import { DAY_MS } from "./rates";
+import { estimateWindow, UNIT_WINDOW_DAYS } from "./rates";
 import {
   fetchComputeBilling,
   fetchUsageKind,
@@ -24,8 +24,7 @@ import {
   type UsageLogReader,
 } from "./summary";
 
-/** Days of conversions and billing the unit costs are measured over. */
-export const UNIT_WINDOW_DAYS = 7;
+export { UNIT_WINDOW_DAYS } from "./rates";
 
 const PREFILL_TTL_MS = 15_000;
 const sharedPrefills = createSharedRequests<MeasuredEstimate>();
@@ -85,7 +84,7 @@ async function computeEstimatePrefill(
   hasExplicitNow: boolean,
   startOpsEpoch: number,
 ): Promise<MeasuredEstimate> {
-  const range = { from: resolvedNow - UNIT_WINDOW_DAYS * DAY_MS, to: resolvedNow };
+  const range = estimateWindow(resolvedNow);
   // When using the default minute-quantized window, extend cron_runs by 60s to the
   // ceiling minute so concurrent 24h usage summary AND unquantized 1h last-sync reads
   // both slice from this single 7d cron_runs read.
@@ -215,7 +214,7 @@ export async function fetchEstimatePrefill(
   assertOpsEpoch(startOpsEpoch, signal);
   const resolvedIdentity = currentOpsIdentity(identity);
   const hasExplicitNow = now !== undefined;
-  const resolvedNow = now ?? Math.floor(Date.now() / 60_000) * 60_000;
+  const resolvedNow = estimateWindow(now).to;
   const isDefaultRead = read === (readLogs as UsageLogReader & Reader);
   if (!isDefaultRead || hasExplicitNow) {
     return computeEstimatePrefill(

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { calculate, DEFAULTS, priceQuantities, reducer, scorerPrefillFromUsage, type CalcState } from './costCalculatorModel'
+import { calculate, DEFAULTS, priceQuantities, reducer, scorerPrefillFromUsage, type CalcState, type PrefillResponse } from './costCalculatorModel'
 
 describe('High-Scale estimator inputs', () => {
   it('uses the recent file measurements and preserves edits when they refresh', () => {
@@ -87,14 +87,26 @@ const withScorer = (over: Partial<CalcState> = {}): CalcState => ({
   ...DEFAULTS,
   edgeReqDay: 1_000_000,
   scoringEnabled: true,
+  scorerMeasured: 'fastly',
   scorerSharePct: 50,
   scorerVcpuMsPerReq: 0.5,
   scorerKvBPerReq: 0.2,
-  scorerKvAPerMonth: 30,
+  scorerKvAPerDay: 1,
   ...over,
 })
 
 describe('session scorer in the High-Scale monthly estimate', () => {
+  it.each([0, 0.001])('applies the configured excess rate %s after the monthly allowance', (rate) => {
+    const result = calculate(withScorer({ scorerVcpuMsPerReq: 30, vcpuExcessPerSecond: rate }))
+    expect(result.costScorerVcpu).toBeCloseTo(50_000 * rate, 8)
+  })
+
+  it('includes scorer delivery even when raw-file reads bypass the CDN', () => {
+    const result = calculate(withScorer({ cdnEnabled: false, scorerBandwidthBytesPerReq: 10_000 }))
+    expect(result.cdnEgressGB).toBe(150)
+    expect(result.costEgress).toBeCloseTo(6)
+  })
+
   it('adds nothing when session scoring is off', () => {
     const off = calculate({ ...withScorer(), scoringEnabled: false })
     const base = calculate(DEFAULTS)
@@ -152,11 +164,20 @@ describe('session scorer in the High-Scale monthly estimate', () => {
         kv_class_a_rate_per_million: 0,
       } as never,
     })
+
     const r = calculate(s)
 
     // Custom contract rates apply above the free tiers: (15M − 10M) × $1/1M and (3M − 1M) × $1/1M.
     expect(r.costScorerRequests).toBeCloseTo(5, 10)
     expect(r.costScorerKv).toBeCloseTo(2, 10)
+  })
+
+  it('uses legacy per-million pricing when prefill has no excess rate', () => {
+    const state = reducer(withScorer({ scorerVcpuMsPerReq: 30 }), {
+      type: 'PREFILL',
+      prefill: { compute_vcpu_rate_per_million_ms: 2 } as PrefillResponse,
+    })
+    expect(calculate(state).costScorerVcpu).toBeCloseTo(100)
   })
 })
 
@@ -174,7 +195,7 @@ describe('scorerPrefillFromUsage', () => {
       scorerSharePct: 50,
       scorerVcpuMsPerReq: 0.25,
       scorerKvBPerReq: 0.2,
-      scorerKvAPerMonth: 60,
+      scorerKvAPerDay: 2,
       scorerMeasured: 'fastly',
     })
   })
@@ -185,7 +206,7 @@ describe('scorerPrefillFromUsage', () => {
       1_000_000,
     )
 
-    expect(p).toMatchObject({ scoringEnabled: true, scorerSharePct: 20, scorerVcpuMsPerReq: 0, scorerKvBPerReq: 0, scorerMeasured: 'logged' })
+    expect(p).toEqual({ scoringEnabled: true, scorerSharePct: 20, scorerMeasured: 'logged' })
   })
 
   it('caps the share at 100% and reports scoring off when the scorer is not provisioned', () => {
@@ -196,7 +217,7 @@ describe('scorerPrefillFromUsage', () => {
     expect(scorerPrefillFromUsage(undefined, 1_000)).toBeNull()
   })
 
-  it('keeps scoring on at the default share when usage cannot be measured', () => {
+  it('does not assume a share when usage cannot be measured', () => {
     expect(scorerPrefillFromUsage({ source: 'unavailable', reason: 'request_failed', scope: 'scorer' }, 1_000)).toEqual({
       scoringEnabled: true,
     })

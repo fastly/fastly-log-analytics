@@ -219,6 +219,18 @@ export function billedVcpuMsPerRequest(
   return roundingMs > 0 ? Math.round(excess / roundingMs) * roundingMs : excess;
 }
 
+export function excessVcpuRate(settings: {
+  compute_vcpu_excess_rate_per_second?: number | null;
+  compute_vcpu_rate_per_million_ms?: number | null;
+}): number {
+  const seconds = settings.compute_vcpu_excess_rate_per_second;
+  if (seconds != null && Number.isFinite(seconds) && seconds >= 0) return seconds;
+  const legacy = settings.compute_vcpu_rate_per_million_ms;
+  return legacy != null && Number.isFinite(legacy) && legacy >= 0
+    ? legacy / 1000
+    : LIST_RATES.compute_vcpu_excess_rate_per_second;
+}
+
 export function billedVcpuForExecutions(
   totalVcpuMs: number,
   executions: number,
@@ -240,20 +252,12 @@ export function billedVcpuForExecutions(
     settings.compute_vcpu_rounding_ms >= 0
       ? settings.compute_vcpu_rounding_ms
       : LIST_RATES.compute_vcpu_rounding_ms;
-  const excessRatePerSecond =
-    Number.isFinite(settings.compute_vcpu_excess_rate_per_second) &&
-    settings.compute_vcpu_excess_rate_per_second >= 0
-      ? settings.compute_vcpu_excess_rate_per_second
-      : Number.isFinite(settings.compute_vcpu_rate_per_million_ms) &&
-          (settings.compute_vcpu_rate_per_million_ms ?? 0) > 0
-        ? (settings.compute_vcpu_rate_per_million_ms ?? 0) / 1000
-        : 0;
   const perExecBilled = billedVcpuMsPerRequest(
     totalVcpuMs / executions,
     freeMs,
     roundingMs,
   );
   const billedMs = perExecBilled * executions;
-  const usd = (billedMs / 1000) * excessRatePerSecond;
+  const usd = (billedMs / 1000) * excessVcpuRate(settings);
   return { billedMs, usd };
 }

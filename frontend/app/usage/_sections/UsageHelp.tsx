@@ -116,13 +116,13 @@ export const CdnBandwidthHelp = () => (
 
 export const EstimatedCostChartHelp = () => (
   <HelpSection
-    intro="Plots period-over-period estimated spend split across Object Storage operations and CDN egress."
+    intro="Shows measured Object Storage operations and front CDN egress. The incurred cost card also includes other charges, such as Compute bandwidth."
     items={[
       {
         icon: DollarSign,
         color: 'text-emerald-500',
         label: 'Series Breakdown',
-        body: 'Helps separate baseline recurring ingestion costs from bursty query or egress charges within individual hours or days.',
+        body: 'The chart applies the CDN allowance once for the selected period, then divides the egress cost among hours or days in proportion to bytes delivered.',
       },
       {
         icon: Activity,
@@ -142,7 +142,7 @@ export const LogActivityHelp = () => (
         icon: Activity,
         color: 'text-blue-500',
         label: 'Processed Volume',
-        body: 'Reflects the actual rows landed into Parquet/ClickHouse per interval across request and RUM telemetry pipelines.',
+        body: 'Counts ingested log rows, not internal API requests or housekeeping jobs. The Fastly series appears only when emission counts are available.',
       },
       {
         icon: Zap,
@@ -232,13 +232,13 @@ export const CostEstimatorHelp = () => (
         icon: Calculator,
         color: 'text-blue-500',
         label: 'What-If Modeling',
-        body: 'Adjust RPS, retention days, log fields, logging period, or RUM sampling to preview monthly storage, operations, and Compute spend before changing live config.',
+        body: 'Change requests per day, bytes per log line, retention or the logging period to see how they affect monthly costs. Edits stay in this calculator.',
       },
       {
         icon: DollarSign,
         color: 'text-emerald-500',
         label: 'How to Interpret',
-        body: 'Calculated outputs scale directly from measured bytes-per-line on your service; keep retention and log period aligned with your budget targets.',
+        body: 'The scorer estimate uses the last seven days, not the chart dates. Cloud applies free Compute and KV allowances to the app and worker first. High-Scale assumes the full allowances are available to the scorer. A partial total excludes missing measurements.',
       },
     ]}
   />

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { highScaleIncurredLines } from './usage-incurred'
+import { highScaleIncurredLines, pricePeriodEgress } from './usage-incurred'
 
 const RATES = {
   class_a_rate_per_1k: 0.0025,
@@ -37,6 +37,21 @@ const base = {
   coveredDays: 2,
 }
 
+describe('pricePeriodEgress', () => {
+  it('applies at least one hourly allowance and rejects unknown periods', () => {
+    expect(pricePeriodEgress(0.1, 1 / 48, 0.12)).toBe(0)
+    expect(pricePeriodEgress(1, 0, 0.12)).toBeNull()
+    expect(pricePeriodEgress(1, NaN, 0.12)).toBeNull()
+  })
+
+  it('prorates the free allowance and next tier, including custom rates', () => {
+    expect(pricePeriodEgress(0, 3, 0.12)).toBe(0)
+    expect(pricePeriodEgress(10, 3, 0.12)).toBe(0)
+    expect(pricePeriodEgress(1010, 3, 0.12)).toBeCloseTo(119.6)
+    expect(pricePeriodEgress(1010, 3, 0.2)).toBeCloseTo(200)
+  })
+})
+
 describe('highScaleIncurredLines', () => {
   it('prices storage, operations and CDN egress at the High-Scale rates', () => {
     const lines = highScaleIncurredLines({ ...base, rates: RATES })
@@ -46,7 +61,7 @@ describe('highScaleIncurredLines', () => {
     expect(lines[0].usd).toBeCloseTo(0.04, 10)
     expect(lines[1]).toMatchObject({ label: 'Storage operations', detail: 'A 20,000 · B 500,000', source: 'logged' })
     expect(lines[1].usd).toBeCloseTo(0.05 + 0.2, 10)
-    expect(lines[2]).toMatchObject({ label: 'CDN delivery', detail: '10.00 GB · 2,000,000 reqs over 2 days' })
+    expect(lines[2]).toMatchObject({ label: 'CDN delivery', detail: '10.00 GB · 2,000,000 reqs over 2 days', source: 'fastly' })
     // 10 GB / 2 days projects to 150 GB/month; 100 GB is free, then the
     // monthly $6 is prorated back to the two covered days.
     // Requests project to 30M/month; 1M is free, then $29/month is prorated.
@@ -82,6 +97,20 @@ describe('highScaleIncurredLines', () => {
     const delivery = lines.find(line => line.id === 'delivery')!
     expect(delivery.parts?.[0].usd).toBeCloseTo(1.6)
     expect(delivery.detail).toContain('20.00 GB')
+    expect(delivery.source).toBe('fastly')
+  })
+
+  it('does not confuse a missing KV class with a measured zero', () => {
+    const kv = (kv_class_b?: number) => highScaleIncurredLines({
+      ...base, compute: { ...scorer, kv_class_a: 0, kv_class_b }, rates: RATES,
+    }).find(line => line.id === 'kv')
+    expect(kv()).toMatchObject({ usd: null, source: 'none' })
+    expect(kv(0)).toMatchObject({ usd: 0, source: 'fastly' })
+  })
+
+  it('leaves delivery unpriced without a period to prorate', () => {
+    const lines = highScaleIncurredLines({ ...base, coveredDays: 0, rates: RATES })
+    expect(lines.find(line => line.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
   })
 
   it('marks delivery unavailable when scorer bandwidth was not measured', () => {
@@ -126,6 +155,15 @@ describe('highScaleIncurredLines', () => {
 
     expect(lines.find((l) => l.id === 'compute')?.usd).toBeCloseTo(0.001 + 0.03, 10)
     expect(lines.find((l) => l.id === 'kv')?.usd).toBe(0)
+  })
+
+  it('uses a legacy vCPU rate when the per-second rate is absent', () => {
+    const lines = highScaleIncurredLines({
+      ...base,
+      compute: { ...scorer, requests: 1_000, vcpu_ms: 50_000 },
+      rates: { ...RATES, compute_request_rate_per_million: 0, compute_vcpu_rate_per_million_ms: 2 },
+    })
+    expect(lines.find(line => line.id === 'compute')?.usd).toBeCloseTo(0.06, 10)
   })
 
   it('honors an explicitly zero vCPU rate even when the legacy rate is nonzero', () => {
@@ -176,6 +214,7 @@ describe('highScaleIncurredLines', () => {
     })
     expect(lines.find((l) => l.id === 'compute')?.usd).toBeCloseTo(0.175, 10)
     expect(lines.find((l) => l.id === 'kv')).toMatchObject({ usd: null, source: 'none', detail: 'Needs Fastly stats' })
+    expect(lines.find((l) => l.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
   })
 
   it('omits the scorer lines when session scoring is off', () => {

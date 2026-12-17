@@ -1,12 +1,8 @@
 'use client'
 
-import { useMemo, useState } from 'react'
-import { flexRender, useTable } from '@tanstack/react-table'
-import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
-import { buildServiceHref, formatBytes, formatCount, formatUSD } from '@/lib/utils'
-import { useServiceStore } from '@/stores/filterStore'
+import { useState } from 'react'
+import { formatBytes, formatCount } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
-import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table'
 import {
   DEFAULT_INPUTS,
   DEFAULT_UNITS,
@@ -18,7 +14,9 @@ import {
 import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import {
   NumInput,
-  ResultRow,
+  EdgeInputs,
+  MonthlyBreakdown,
+  Operations,
   Row,
   fmtN,
 } from './CostCalculator'
@@ -92,61 +90,13 @@ const CLOUD_OPS_SECTIONS = [
   },
 ] as const
 
-type OpsSectionFlatRow =
-  | { kind: 'header'; key: string; title: string; cls: string }
-  | { kind: 'row'; key: string; label: string; value: string; rowCls: string; valCls: string }
-
-function CloudOpsSectionsTable() {
-  const data = useMemo<OpsSectionFlatRow[]>(() => {
-    const out: OpsSectionFlatRow[] = []
-    for (const sec of CLOUD_OPS_SECTIONS) {
-      out.push({ kind: 'header', key: `hdr-${sec.title}`, title: sec.title, cls: sec.cls })
-      for (const [l, r] of sec.rows) {
-        out.push({ kind: 'row', key: `${sec.title}-${l}`, label: l, value: r, rowCls: sec.rowCls, valCls: sec.valCls })
-      }
-    }
-    return out
-  }, [])
-  const columns = useMemo<BasicColumnDef<OpsSectionFlatRow>[]>(
-    () => [
-      { id: 'label', cell: ({ row }) => (row.original.kind === 'header' ? row.original.title : row.original.label) },
-      { id: 'value', cell: ({ row }) => (row.original.kind === 'row' ? row.original.value : null) },
-    ],
-    [],
-  )
-  const table = useTable({ features: basicTableFeatures, data, columns })
-  return (
-    <Table scrollFocusable className="w-full text-xs text-muted-foreground">
-      <TableBody>
-        {table.getRowModel().rows.map((row) => {
-          const item = row.original
-          if (item.kind === 'header') {
-            return (
-              <TableRow key={item.key}>
-                <TableCell colSpan={2} className={item.cls}>{item.title}</TableCell>
-              </TableRow>
-            )
-          }
-          const cells = row.getVisibleCells()
-          return (
-            <TableRow key={item.key}>
-              <TableCell className={item.rowCls}>{flexRender(cells[0].column.columnDef.cell, cells[0].getContext())}</TableCell>
-              <TableCell className={item.valCls}>{flexRender(cells[1].column.columnDef.cell, cells[1].getContext())}</TableCell>
-            </TableRow>
-          )
-        })}
-      </TableBody>
-    </Table>
-  )
-}
-
-export function CloudCostCalculator({ prefillData, prefillNote, rates: configuredRates, estimatedBytesPerLine }: {
+export function CloudCostCalculator({ prefillData, prefillNote, rates: configuredRates, estimatedBytesPerLine, pending }: {
+  pending?: boolean
   prefillData?: Partial<MeasuredEstimate>
   prefillNote?: string
   rates?: Partial<Record<keyof EstimateRates, number | null>>
   estimatedBytesPerLine?: number | null
 }) {
-  const activeServiceId = useServiceStore((st) => st.activeServiceId)
   const [edits, setEdits] = useState<Partial<EstimateInputs>>({})
   const [lineBytes, setLineBytes] = useState<number | undefined>(undefined)
 
@@ -201,6 +151,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
   }
 
   const inputs = applyWhatIfs(base, edits, lineBytes)
+  if (base.scorerSharePct == null || prefillData?.scorerUnavailable) inputs.scorerSharePct = null
   const rates = { ...LIST_PRICE_RATES }
   for (const key of Object.keys(rates) as (keyof EstimateRates)[]) {
     const value = prefillData?.rates?.[key] ?? configuredRates?.[key]
@@ -254,28 +205,8 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
                   <NumInput aria-label="RUM pageviews per day" value={inputs.rumPageviewsPerDay} onChange={set('rumPageviewsPerDay')} wide />
                 </Row>
               )}
-              <Row label="Edge-only logging" tooltip="Only log requests handled by the Edge, omitting Shield requests. Uses the Edge requests per day volume for calculation.">
-                <Switch aria-label="Edge-only logging" checked={inputs.edgeOnly} onCheckedChange={set('edgeOnly')} />
-              </Row>
-              {(inputs.edgeOnly || inputs.scorerSharePct != null) && (
-                <Row label="Edge requests per day" tooltip="Total requests handled directly by the Edge (excluding Shield requests). Session scoring scores edge requests.">
-                  <NumInput aria-label="Edge requests per day" value={Math.round(inputs.edgeRequestsPerDay)} onChange={set('edgeRequestsPerDay')} wide />
-                </Row>
-              )}
-              {inputs.scorerSharePct != null && (
-                <Row
-                  label="Edge requests scored (%)"
-                  tooltip="Share of edge requests your VCL preflights to the session-scoring Compute service: first-pass edge requests outside its URL exclusion (static assets by default), not DDoS-flagged. Pre-filled from the scorer's Fastly-billed requests when measured."
-                >
-                  <NumInput
-                    aria-label="Edge requests scored (%)"
-                    value={Math.round(inputs.scorerSharePct * 10) / 10}
-                    onChange={set('scorerSharePct')}
-                    min={0}
-                    max={100}
-                  />
-                </Row>
-              )}
+              <EdgeInputs edgeOnly={inputs.edgeOnly} edgeRequests={inputs.edgeRequestsPerDay} share={inputs.scorerSharePct}
+                setEdgeOnly={set('edgeOnly')} setEdgeRequests={set('edgeRequestsPerDay')} setShare={set('scorerSharePct')} />
               <Row label="Log file period (seconds)" tooltip="How often Fastly closes and uploads a log file. Controlled by the Fastly logging configuration.">
                 <NumInput aria-label="Log file period (seconds)" value={inputs.logPeriodS} onChange={set('logPeriodS')} min={1} />
               </Row>
@@ -309,36 +240,12 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
         </div>
 
         <div className="space-y-6">
-          <section>
-            <a href={buildServiceHref('/admin', activeServiceId)} className="text-xs text-primary underline font-medium">Update pricing in Admin</a>
-            <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mt-4 mb-3">What generates operations</h3>
-            <CloudOpsSectionsTable />
-          </section>
+          <Operations sections={CLOUD_OPS_SECTIONS} />
         </div>
       </div>
 
       <div className="bg-muted/30 border rounded-lg p-5">
-        <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-4">Monthly Estimate Breakdown</h3>
-        {prefillData?.scorerUnavailable && (
-          <p className="mb-3 text-xs text-amber-700 dark:text-amber-400">
-            Scorer costs are unavailable and not included in this estimate.
-          </p>
-        )}
-        <div className="space-y-0">
-          {result.lines.map((line) => (
-            <ResultRow
-              key={line.id}
-              label={line.label}
-              detail={line.detail}
-              cost={formatUSD(line.usd)}
-              parts={line.parts?.map((part) => ({ label: part.label, cost: formatUSD(part.usd) }))}
-            />
-          ))}
-          {prefillData?.scorerUnavailable && (
-            <ResultRow label="Session scorer" cost="Unavailable" />
-          )}
-          <ResultRow label={prefillData?.scorerUnavailable ? 'Partial Estimated Monthly Cost' : 'Total Estimated Monthly Cost'} cost={formatUSD(result.total)} highlight />
-        </div>
+        {!pending && <MonthlyBreakdown lines={result.lines} total={result.total} scorerUnavailable={Boolean(prefillData?.scorerUnavailable)} />}
 
         <div className="mt-5 pt-4 border-t border-border/40">
           <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">Volume Estimates</h4>
@@ -366,7 +273,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
         * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Account-wide usage, contract terms, unmeasured dashboard activity and other costs may change the bill.
       </p>
       <p className="text-xs text-amber-700 dark:text-amber-400">
-        Free allowances are account-wide assumptions, not verified account balances. Other usage and contract terms may change your bill, even when a line shows $0.
+        Free allowances are account-wide assumptions, not verified account balances. Cloud applies Compute and KV allowances to the app and worker before the scorer.
       </p>
     </div>
   )

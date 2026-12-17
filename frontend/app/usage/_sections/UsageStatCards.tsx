@@ -25,7 +25,7 @@ import {
 } from '@/lib/utils'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
 import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
-import { highScaleIncurredLines, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
+import { highScaleIncurredLines, pricePeriodEgress, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
 import type { operations } from '@/types/api.generated'
 import {
   ClassAOpsHelp,
@@ -120,6 +120,7 @@ export function UsageStatCards({
   onNavigateToAdmin,
   compute,
   errorCompute,
+  loadingCompute = false,
   localStorageGbHours,
   storageBillingComplete,
   storageBillingProvenance,
@@ -154,6 +155,7 @@ export function UsageStatCards({
   /** Platform Metrics Compute summary for the range when Compute is applicable. */
   compute?: ComputeUsageResponse
   errorCompute?: unknown
+  loadingCompute?: boolean
   localStorageGbHours?: number | null
   storageBillingComplete?: boolean
   storageBillingProvenance?: string[]
@@ -170,16 +172,18 @@ export function UsageStatCards({
   const storageIncomplete = (storageBillingComplete ?? storage?.storage_billing_complete) === false
   const storageProvenance = storageBillingProvenance ?? storage?.storage_billing_provenance
   const opsIncomplete = operationsComplete === false
+  const loadingCost = loadingOps || loadingStorage || loadingBw || (highScale && loadingCompute)
   const opsUnavailable = Boolean(errorOps) || opsIncomplete
   const classAMissing = opsUnavailable || totalClassA == null
   const classBMissing = opsUnavailable || totalClassB == null
   const opsMissing = classAMissing || classBMissing
   const storageMissing = Boolean(errorStorage) || resolvedLocalGbHours == null
-  const bwMissing = Boolean(errorBw) || totalBwGB == null
+  const egressCost = errorBw || totalBwGB == null ? null : pricePeriodEgress(totalBwGB, coveredDays, rateEgress)
+  const bwMissing = egressCost == null
   const roughCostA = classAMissing ? 0 : (totalClassA / 1000) * rateA
   const roughCostB = classBMissing ? 0 : (totalClassB / 1000) * rateB
   const roughStorage = storageMissing ? 0 : (resolvedLocalGbHours / 720) * rateStorage
-  const roughBandwidth = bwMissing ? 0 : totalBwGB * rateEgress
+  const roughBandwidth = egressCost ?? 0
   const highScaleLines = useMemo(
     () =>
       highScale && !storage?.incurred
@@ -208,7 +212,9 @@ export function UsageStatCards({
   // High-Scale its own Fastly charges in the same format; operations still follow this card's own availability.
   const pricedLines =
     ((errorStorage ? null : storage?.incurred?.lines) ?? highScaleLines)?.map((line) =>
-      line.id === 'ops' && opsMissing ? { ...line, usd: null } : line,
+      line.id === 'ops' && opsMissing
+        ? { ...line, usd: null, source: 'none' as const, detail: 'Operations measurement unavailable', parts: undefined }
+        : line,
     ) ?? null
   const hasAnyCost = pricedLines
     ? pricedLines.some((line) => line.usd != null)
@@ -405,7 +411,7 @@ export function UsageStatCards({
           <div className="flex flex-col items-end">
             {errorBw ? (
               <strong className="text-destructive">n/a</strong>
-            ) : totalBwGB == null ? (
+            ) : bwMissing ? (
               <strong className="text-muted-foreground">—</strong>
             ) : (
               <strong className="text-foreground">{fmtUSD(roughBandwidth)}</strong>
@@ -460,7 +466,7 @@ export function UsageStatCards({
       rateBPer10k,
       roughBandwidth,
       errorBw,
-      totalBwGB,
+      bwMissing,
       rateEgress,
       storage,
       computeRow,
@@ -608,7 +614,7 @@ export function UsageStatCards({
         value={hasAnyCost ? fmtUSD(roughTotal) : <span className="text-muted-foreground">—</span>}
         sub={
           <div className={useCloudHeight ? 'min-h-[320px]' : 'min-h-[96px]'}>
-            {loadingOps || loadingStorage || loadingBw ? (
+            {loadingCost ? (
               <div className="flex flex-col gap-1.5 mt-2">
                 <Skeleton className="h-3 w-full" />
                 <Skeleton className="h-3 w-full" />
@@ -654,7 +660,7 @@ export function UsageStatCards({
           </div>
         }
         icon={DollarSign}
-        loading={loadingOps || loadingStorage || loadingBw}
+        loading={loadingCost}
         tooltip="Estimated cost for available usage in the selected period at configured rates. Some charges and account-wide billing terms are not measured."
       />
     </div>

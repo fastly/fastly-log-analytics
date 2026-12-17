@@ -1,8 +1,16 @@
 import type { components } from "@/types/api.generated";
+import type { EstimateRates } from "./estimate";
 import type { MeasuredEstimate } from "./estimatePrefill";
 import { bucketUsage, type UsageBucketBy } from "./series";
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
-import { DEFAULT_SETTINGS, buildSevenLineCostTable, type ComputeBilling, type UsageInput, type UsageSummary } from "./summary";
+import {
+  DEFAULT_SETTINGS,
+  buildSevenLineCostTable,
+  selectFosUsage,
+  type ComputeBilling,
+  type UsageInput,
+  type UsageSummary,
+} from "./summary";
 
 type ApiSchemas = components["schemas"];
 
@@ -117,6 +125,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     estimatedBytesPerLine = null,
   } = args;
 
+  const { rows: fosRows, derived: derivedFos } = selectFosUsage(input.rows, input.settings);
   const points = bucketUsage(
     input.rows,
     { from: fromMs, to: toMs, by },
@@ -127,6 +136,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       classBPerMillion: input.settings.kv_class_b_rate_per_million,
     },
     cdnRequestsByHour,
+    fosRows,
   );
   const startIso = new Date(fromMs).toISOString();
   const endIso = new Date(toMs).toISOString();
@@ -176,7 +186,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         storage_billing_complete: sb?.summary.complete ?? false,
         storage_billing_provenance: sb?.summary.provenance ?? [],
         live_billed_gb_hours: sb?.summary.liveGbHours ?? 0,
-        deleted_billed_gb_hours: (sb?.summary.deletedGbHours ?? 0) + (sb?.summary.minimumBilledGbHours ?? 0),
+        deleted_billed_gb_hours: sb?.summary.deletedGbHours ?? 0,
         minimum_billed_gb_hours: sb?.summary.minimumBilledGbHours ?? 0,
         ...(includeIntervals ? { storage_intervals: intervals.map(toSnakeCaseStorageInterval) } : {}),
         observed_at: observedAtMs !== null ? new Date(observedAtMs).toISOString() : null,
@@ -213,16 +223,18 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     },
 
     operations(): CloudUsageOperationsResponse {
-      const complete = input.telemetryCoverage?.fos_usage === true;
+      const complete = input.settings.enabled && !derivedFos && input.telemetryCoverage?.fos_usage === true;
       return {
         _is_cached: false,
         source: "local",
         complete,
-        provenance: ["fos_usage"],
+        provenance: [derivedFos ? "cron_runs" : "fos_usage"],
         granularity: by,
-        note: complete
-          ? "Measured from this service's local Object Storage operation ledger."
-          : "Local Object Storage operation ledger is incomplete or disabled for this range.",
+        note: derivedFos
+          ? "Estimated from cron runs because the Object Storage operation ledger is empty."
+          : complete
+            ? "Measured from this service's local Object Storage operation ledger."
+            : "Local Object Storage operation ledger is incomplete or disabled for this range.",
         fos_fields_found: complete ? ["fos_usage.class_a", "fos_usage.class_b"] : [],
         total_class_a: summary.totals.classA,
         total_class_b: summary.totals.classB,
@@ -296,9 +308,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
   };
 }
 
-export type CloudPrefillRatesResponse = ApiSchemas["PrefillRatesResponse"] & {
-  compute_request_rate_per_million?: number;
-};
+export type CloudPrefillRatesResponse = ApiSchemas["PrefillRatesResponse"] & EstimateRates;
 
 export function buildCloudPrefillRatesResponse(args: {
   settings: UsageInput["settings"];
@@ -313,9 +323,17 @@ export function buildCloudPrefillRatesResponse(args: {
     class_a_rate_per_1k: settings.class_a_rate_per_1k,
     class_b_rate_per_10k: settings.class_b_rate_per_10k,
     cdn_egress_rate_per_gb: settings.cdn_egress_rate_per_gb,
+    cdn_request_rate_per_10k: settings.cdn_request_rate_per_10k,
     storage_rate_per_gb_month: settings.storage_rate_per_gb_month,
     min_billed_days: settings.min_billed_days,
     compute_request_rate_per_million: settings.compute_request_rate_per_million,
+    compute_vcpu_rate_per_million_ms: settings.compute_vcpu_rate_per_million_ms,
+    compute_vcpu_free_ms_per_request: settings.compute_vcpu_free_ms_per_request,
+    compute_vcpu_excess_rate_per_second: settings.compute_vcpu_excess_rate_per_second,
+    compute_vcpu_rounding_ms: settings.compute_vcpu_rounding_ms,
+    kv_class_a_rate_per_million: settings.kv_class_a_rate_per_million,
+    kv_class_b_rate_per_million: settings.kv_class_b_rate_per_million,
+    secret_rate_per_month: settings.secret_rate_per_month,
     billing_zone: zone,
     fos_region: prefillEstimate?.fosRegion ?? null,
     data_days: prefillEstimate?.window.days ?? dataDays,
@@ -338,6 +356,9 @@ export function buildCloudPrefillResponse(args: {
   const { prefillEstimate = null, settings = DEFAULT_SETTINGS, dataDays = 0, estimatedBytesPerLine = null } = args;
   const rates = prefillEstimate?.rates ?? settings;
   const inputs = prefillEstimate?.inputs;
+  const measured = prefillEstimate?.measuredInputs;
+  const requests = inputs && measured?.requestsPerDay ? inputs.requestsPerDay : null;
+  const edge = inputs && measured?.edgeRequestsPerDay ? inputs.edgeRequestsPerDay : null;
   const zone = resolveBillingZone(rates.cdn_egress_rate_per_gb);
   const fallbackBytes = inputs
     ? Math.max(1, Math.round(inputs.gzBytesPerLine * inputs.rawBytesPerGzByte))
@@ -360,10 +381,10 @@ export function buildCloudPrefillResponse(args: {
     log_retention_days: inputs?.retentionDays ?? 30,
     rum_retention_days: inputs?.rumRetentionDays ?? 30,
     snapshot_interval_minutes: 5,
-    requests_per_day: inputs ? Math.round(inputs.requestsPerDay) : null,
-    edge_requests_per_day: inputs ? Math.round(inputs.edgeRequestsPerDay) : null,
-    edge_ratio: inputs && inputs.requestsPerDay > 0
-      ? Number(((inputs.edgeRequestsPerDay / inputs.requestsPerDay) * 100).toFixed(2))
+    requests_per_day: requests == null ? null : Math.round(requests),
+    edge_requests_per_day: edge == null ? null : Math.round(edge),
+    edge_ratio: edge != null && requests != null && requests > 0
+      ? Number(((edge / requests) * 100).toFixed(2))
       : null,
     rum_beacons_per_day: inputs ? Math.round(inputs.rumPageviewsPerDay) : null,
     ...(prefillEstimate ? { ...prefillEstimate, cloud_measured: prefillEstimate } : { rates }),
