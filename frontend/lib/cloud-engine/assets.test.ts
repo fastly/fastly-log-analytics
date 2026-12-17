@@ -277,12 +277,14 @@ describe("Feature F22 — Assets & Shielding cloud-engine", () => {
       expect(res.low_ttl_assets.map((r) => r.url)).toEqual(["/short.png"]);
 
       const read = engine.readContext();
-      const readSpy = vi.spyOn(read, "executeSql");
+      const readSpy = vi.spyOn(read, "forEachRow");
+      const execSpy = vi.spyOn(read, "executeSql");
       const chunked = await queryAssetsAggregatesChunked(
         { filters: {} },
         async (onChunk) => { await onChunk(read); },
       );
       expect(readSpy).toHaveBeenCalledTimes(1);
+      expect(execSpy).not.toHaveBeenCalled();
       expect(chunked.summary.total_requests).toBe(3);
       expect(chunked.large_uncompressed_assets.map((r) => r.url)).toEqual(["/big.css?v=1"]);
       expect(chunked.low_ttl_assets.map((r) => r.url)).toEqual(["/short.png"]);

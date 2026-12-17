@@ -372,7 +372,8 @@ def test_deliver_stage_emits_capture_and_log_format_and_coexistence():
         ],
     }
     fmt = generate_log_format(cfg_fmt)
-    assert '"edge_score":%{if(fastly.ff.visits_this_service == 0 && ' in fmt
+    assert '&& ("" +' not in fmt
+    assert '"edge_score":%{if(fastly.ff.visits_this_service == 0 && substr("" + req.http.x-edge-score, 0)' in fmt
     assert re.search(
         r'"edge_cookie_compliance":"%\{json\.escape\('
         r"if\(fastly\.ff\.visits_this_service == 0, "

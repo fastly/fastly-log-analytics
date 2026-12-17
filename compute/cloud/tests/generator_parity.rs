@@ -274,7 +274,12 @@ fn assert_scalar_formats(mut config: Value, names: &[&str]) {
     for name in names {
         let expr = object.split_once(&format!("\"{name}\":")).unwrap().1;
         let expr = expr.split_once("}V").unwrap().0;
-        assert!(!expr.contains("substr("), "{expr}");
+        assert!(
+            !expr.contains(", 0, ")
+                && !expr.contains("if((\"\" + ")
+                && !expr.contains("&& (\"\" + "),
+            "{expr}"
+        );
         assert!(array.contains(&format!("{expr}}}V")), "{expr}");
     }
 }

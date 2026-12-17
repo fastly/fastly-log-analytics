@@ -668,13 +668,12 @@ export async function queryAssetsAggregatesChunked(
       customColumnTypes: read.getCustomColumnTypes?.(),
     };
     const where = buildAssetsWhere(chunkParams);
-    const rows = await read.executeSql<Record<string, unknown>>(
-      buildAssetsCombinedSql(where, want, false),
-      [],
-      params.signal,
-    );
-    observeAssetSources(coverage, rows);
-    for (const r of rows) {
+    let coverageCount = 0;
+    await read.forEachRow(buildAssetsCombinedSql(where, want, false), (r) => {
+      if (r.kind === "coverage") {
+        coverage.observe(++coverageCount > 256 ? null : r.marker);
+        return;
+      }
       if (r.kind === "dim") {
         const key = JSON.stringify([
           r.asset_type ?? null, r.cache_status ?? null, r.content_encoding ?? null,
@@ -726,7 +725,7 @@ export async function queryAssetsAggregatesChunked(
           cur.ttl_count += ttlCount;
         }
       }
-    }
+    }, params.signal);
   });
 
   const missingFields = missingAssetFields(activeFields, coverage.has);

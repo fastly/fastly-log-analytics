@@ -142,7 +142,7 @@ def generate_log_format(log_fields_config: dict) -> str:
             guard = ""
             if stage == "deliver":
                 guard = "fastly.ff.visits_this_service == 0 && "
-                expr = f'("" + {expr})'
+                expr = f'substr("" + {expr}, 0)'
             if value_type == "boolean":
                 vcl_macro = (
                     f'if({guard}{expr} ~ "(?i)^(1|true)$", "1", if({guard}{expr} ~ "(?i)^(0|false)$", "0", "null"))'

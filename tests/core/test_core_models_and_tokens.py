@@ -1375,7 +1375,7 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
     }
     fmt_num = generate_log_format(cfg_num)
     numeric_guard = re.compile(
-        r'x-edge-score:(\w+)\) ~ "[^"]+" && std\.strlen\(re\.group\.1\) <= (\d+), re\.group\.1, "null"\)'
+        r'x-edge-score:(\w+), 0\) ~ "[^"]+" && std\.strlen\(re\.group\.1\) <= (\d+), re\.group\.1, "null"\)'
     )
     assert dict(numeric_guard.findall(fmt_num)) == {f"n{i}": "20" for i in range(8)}
     tail = re.search(r"x-edge-score:tail, 0, (\d+)\)", fmt_num)

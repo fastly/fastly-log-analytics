@@ -504,7 +504,7 @@ fn scalar_macro(field: &Value, mut expr: String, limit: i64) -> String {
         return "null".to_owned();
     }
     let guard = if field["collection_stage"] == "deliver" {
-        expr = format!("(\"\" + {expr})");
+        expr = format!("substr(\"\" + {expr}, 0)");
         "fastly.ff.visits_this_service == 0 && "
     } else {
         ""
