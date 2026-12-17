@@ -564,6 +564,41 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         .then(|| self.clock_response(path))
     }
 
+    /// Claims a due clock turn in Core Cache *before* building the `200 OK` ack so the front
+    /// health check receives `x-fla-tick-ttl: 5` instead of `1` while the turn runs.
+    pub fn prepare_clock(
+        &self,
+        request: &Request,
+    ) -> Option<(Response, crate::admin::PreparedClock)> {
+        let path = request.path.split('?').next().unwrap_or_default();
+        if !(request.method == "GET"
+            && matches!(path, "/_tick" | "/_flush")
+            && self.front_authorized(request)
+            && !crate::admin::clock_forbidden(self.runtime))
+        {
+            return None;
+        }
+        let prepared = crate::admin::prepare_clock_turn(self.runtime, path).ok()?;
+        Some((self.clock_response(path), prepared))
+    }
+
+    pub fn finish_clock(
+        &self,
+        request: &Request,
+        prepared: crate::admin::PreparedClock,
+    ) -> Response {
+        let path = request.path.split('?').next().unwrap_or_default();
+        match crate::admin::finish_clock_turn(self.runtime, prepared) {
+            Ok((ran, _)) => {
+                if ran {
+                    self.continue_clock(request, path);
+                }
+                self.clock_response(path)
+            }
+            Err(reason) => auth_error(storage(reason), &request.path),
+        }
+    }
+
     pub fn handle(&self, request: &Request) -> Response {
         self.trace.take();
         if !self.front_authorized(request) {
@@ -5079,5 +5114,123 @@ mod tests {
                 "unauth {path}"
             );
         }
+    }
+
+    #[test]
+    fn prepare_clock_claims_lease_before_ack_and_avoids_double_wake_on_shield() {
+        struct ShieldPlatform {
+            inner: Platform,
+            cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
+        }
+        impl SetupStores for ShieldPlatform {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for ShieldPlatform {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.inner)
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.inner.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn on_log_shield(&self) -> bool {
+                true
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                let mut cache = self.cache.borrow_mut();
+                let existing = cache.get(key).cloned();
+                cache.insert(key.into(), update(existing));
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self.cache.borrow().get(key).cloned())
+            }
+        }
+
+        let state = MemoryStore::default();
+        let mut inner = platform(true);
+        inner
+            .config
+            .insert("fla_service_id".into(), "svc-coordinator".into());
+        let shield_platform = ShieldPlatform {
+            inner,
+            cache: RefCell::new(BTreeMap::new()),
+        };
+
+        let shell = Shell::new(&shield_platform, &state, &[]);
+        let tick_request = Request {
+            method: "GET".into(),
+            path: "/_tick".into(),
+            headers: BTreeMap::from([(
+                "x-fla-front-key".into(),
+                "front-test-key-never-real".into(),
+            )]),
+            ..Default::default()
+        };
+
+        let (ack, prepared) = shell.prepare_clock(&tick_request).expect("claimed ack");
+        assert_eq!(ack.status, 200);
+        assert_eq!(
+            ack.headers.get("x-fla-tick-ttl").map(String::as_str),
+            Some("5"),
+            "claiming before ack must advertise the 5s lease TTL instead of 1s"
+        );
+        let sched =
+            crate::admin::schedule::peek(&shield_platform, crate::admin::schedule::SCHED_KEY)
+                .expect("sched cached");
+        assert!(sched.lease_until > Runtime::now(&shield_platform));
+
+        let done = shell.finish_clock(&tick_request, prepared);
+        assert_eq!(done.status, 200);
+        let sched_after =
+            crate::admin::schedule::peek(&shield_platform, crate::admin::schedule::SCHED_KEY)
+                .expect("sched after release");
+        assert_eq!(sched_after.lease_until, 0);
+
+        let (idle_ack, idle_prepared) = shell.prepare_clock(&tick_request).expect("idle ack");
+        assert!(matches!(idle_prepared, crate::admin::PreparedClock::Idle));
+        assert_ne!(
+            idle_ack.headers.get("x-fla-tick-ttl").map(String::as_str),
+            Some("1")
+        );
+        let idle_done = shell.finish_clock(&tick_request, idle_prepared);
+        assert_eq!(idle_done.status, 200);
     }
 }

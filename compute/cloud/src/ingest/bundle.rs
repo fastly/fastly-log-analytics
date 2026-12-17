@@ -5602,18 +5602,20 @@ pub fn bundle_datasets<R: Runtime>(
     }
     let mut watermark: Option<Option<crate::admin::Record>> = Some(initial_watermark);
     let mut request_record = Some(runtime.admin_get(STATE_KEY)?);
-    // A reset service skips non-catalog bundling (see `cmcd_bundle` / `rum_bundle`), so their
-    // state is not read.
+    // A reset service skips non-catalog bundling (see `cmcd_bundle` / `rum_bundle`), and
+    // disabled optional datasets are never read.
     let reset = store.service.data_reset.is_some();
-    let mut cmcd_record = if reset {
-        None
-    } else {
+    let cmcd_enabled = !reset && store.service.cmcd_active();
+    let rum_enabled = !reset && store.service.rum.enabled;
+    let mut cmcd_record = if cmcd_enabled {
         Some(runtime.admin_get(CMCD_STATE_KEY)?)
-    };
-    let mut rum_record = if reset {
-        None
     } else {
+        None
+    };
+    let mut rum_record = if rum_enabled {
         Some(runtime.admin_get(RUM_STATE_KEY)?)
+    } else {
+        None
     };
     let led = |record: Option<&crate::admin::Record>| {
         record.and_then(|r| r.value["led"].as_i64()).unwrap_or(0)
@@ -5623,12 +5625,14 @@ pub fn bundle_datasets<R: Runtime>(
         0,
         Kind::Request,
     )];
-    if !reset {
+    if cmcd_enabled {
         order.push((
             led(cmcd_record.as_ref().and_then(|r| r.as_ref())),
             1,
             Kind::Cmcd,
         ));
+    }
+    if rum_enabled {
         order.push((
             led(rum_record.as_ref().and_then(|r| r.as_ref())),
             2,
@@ -5684,7 +5688,7 @@ pub fn bundle_datasets<R: Runtime>(
             || v.get("revisit").is_some_and(|x| !x.is_null())
             || v.get("retire")
                 .and_then(|x| x.as_object())
-                .is_some_and(|m| !m.is_empty())
+                .is_some_and(|m| m.values().any(|at| at.as_i64().is_some_and(|t| t <= now_s)))
             || v.get("next_hour")
                 .and_then(|x| x.as_i64())
                 .is_some_and(|h| h + HOUR_S + CLOSE_SLACK_S <= now_s)

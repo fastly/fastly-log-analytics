@@ -149,6 +149,10 @@ pub struct JobState {
     /// Timestamp of the last productive run (found/converted work), driving active-tail polling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_productive: Option<u64>,
+    /// Downstream idle check hint (`next_compaction_check`, idle maintenance cycle backoff) so
+    /// the shield Core Cache mirror does not dispatch workers until useful work can exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_at: Option<u64>,
 }
 
 impl JobState {
@@ -525,12 +529,13 @@ pub fn maint_at(jobs: &Jobs) -> u64 {
         jobs.maint
             .last_run
             .map_or(0, |last| last.saturating_add(MAINT_INTERVAL_S))
+            .max(jobs.maint.next_check_at.unwrap_or(0))
             .max(jobs.maint.retry_after)
     }
 }
 
 /// When the compaction job next runs: its catch-up time while it has a backlog, otherwise its
-/// interval after the last run.
+/// interval after the last run (or any mirrored `next_check_at` when idle).
 pub fn compact_at(jobs: &Jobs) -> u64 {
     // Compaction rides along the ingest tick, which waits for it, so while ingest itself has a
     // backlog the catch-up cadence would take ingest's budget; it waits its interval instead.
@@ -540,11 +545,13 @@ pub fn compact_at(jobs: &Jobs) -> u64 {
         jobs.ingest
             .last_productive
             .map_or(u64::MAX, |prod| prod.saturating_add(COMPACT_INTERVAL_S))
+            .max(jobs.compact.next_check_at.unwrap_or(0))
             .max(jobs.compact.retry_after)
     } else {
         jobs.compact
             .last_run
             .map_or(0, |last| last.saturating_add(COMPACT_INTERVAL_S))
+            .max(jobs.compact.next_check_at.unwrap_or(0))
             .max(jobs.compact.retry_after)
     }
 }
@@ -683,9 +690,12 @@ pub fn task_schedules(
             } else if !super::reset::fencing(service)
                 && job.service_id.as_deref() == Some(service.service_id.as_str())
                 && job.last_status == "done"
-                && job
-                    .last_run
-                    .is_some_and(|at| at <= now && now - at < COMPACT_INTERVAL_S)
+                && job.last_run.is_some_and(|at| {
+                    at <= now
+                        && now
+                            < at.saturating_add(COMPACT_INTERVAL_S)
+                                .max(job.next_check_at.unwrap_or(0))
+                })
             {
                 let idle = job.compact_idle.unwrap_or_default();
                 for (kind, verified) in [
@@ -1317,5 +1327,29 @@ mod tests {
             next_ttl_s_capped(&store, FLUSH_SCHED_KEY, flush_wanted, flush_wake_at, 3_600),
             300
         );
+    }
+
+    #[test]
+    fn compact_at_and_maint_at_honor_next_check_at_until_pending_or_cleared() {
+        let mut jobs = Jobs::default();
+        jobs.compact.last_run = Some(1_000);
+        jobs.compact.next_check_at = Some(1_600);
+        assert_eq!(compact_at(&jobs), 1_600);
+        jobs.compact.more_pending = true;
+        jobs.compact.retry_after = 1_002;
+        assert_eq!(compact_at(&jobs), 1_002);
+        jobs.compact.more_pending = false;
+        jobs.compact.next_check_at = None;
+        assert_eq!(compact_at(&jobs), 1_060);
+
+        jobs.maint.last_run = Some(2_000);
+        jobs.maint.next_check_at = Some(2_300);
+        assert_eq!(maint_at(&jobs), 2_300);
+        jobs.maint.more_pending = true;
+        jobs.maint.retry_after = 2_002;
+        assert_eq!(maint_at(&jobs), 2_002);
+        jobs.maint.more_pending = false;
+        jobs.maint.next_check_at = None;
+        assert_eq!(maint_at(&jobs), 2_000 + MAINT_INTERVAL_S);
     }
 }

@@ -5231,9 +5231,8 @@ mod rum_compaction {
         );
         assert!(reply["ran"].is_null(), "{reply}");
 
-        // A lease on one otherwise not-due table invalidates only RUM.
-        fake.now
-            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        // A lease on one otherwise not-due table invalidates only RUM once the scheduled check arrives.
+        fake.now.set(fake.now.get() + 120);
         fake.kv
             .borrow_mut()
             .get_mut(compaction::RUM_STATE_KEYS[1])

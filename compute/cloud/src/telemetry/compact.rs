@@ -30,7 +30,7 @@ const LOOKBACK_DAYS: i64 = 30;
 /// Compacted days stay under review this long, so a window flushed late is still picked up.
 const REVISIT_DAYS: i64 = 2;
 const REVISIT_INTERVAL_S: i64 = 6 * 3600;
-const OPEN_DAY_INTERVAL_S: i64 = 15 * 60;
+const OPEN_DAY_INTERVAL_S: i64 = 60 * 60;
 const OPEN_DAY_WINDOW_AGE_S: u64 = 5 * 60;
 /// Day LIST, queue read, two source GETs, PUT and queue insert.
 const MIN_CHUNK_CALLS: u32 = 6;
@@ -901,6 +901,9 @@ pub fn log_compact<R: Runtime>(
     // Pass 2: open days (`> closed_last`) compact full batches (`>= CHUNK_SOURCES`) without advancing `done`.
     if !budget_hit {
         'open: for kind in LogKind::ALL {
+            if kind == LogKind::CronTicks {
+                continue;
+            }
             let lookback = lookback_for(kind);
             let open_days = (closed_last + 1).max(today - lookback)..=today;
             for day in open_days {

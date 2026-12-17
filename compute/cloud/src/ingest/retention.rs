@@ -1152,6 +1152,45 @@ impl std::fmt::Display for StorageReconcileError {
 
 impl std::error::Error for StorageReconcileError {}
 
+/// Reads `storage:reconcile` once for the scheduled maintenance stage: skips when not due,
+/// starts a new snapshot when due, or resumes an active snapshot without a second KV read.
+pub fn scheduled_storage_reconcile_step<R: Runtime>(
+    store: &Store<'_, R>,
+    reserve: u32,
+) -> Result<Option<ReconcileReport>, StorageReconcileError> {
+    let runtime = store.runtime;
+    let record = runtime.admin_get(RECONCILE_KEY)?;
+    let record = match record.as_ref().map(|r| completed_at(&r.value)) {
+        None => {
+            if !start_reconcile(runtime, "system:schedule", None)? {
+                return Err(StorageReconcileError::Conflict);
+            }
+            let Some(fresh) = runtime.admin_get(RECONCILE_KEY)? else {
+                return Ok(None);
+            };
+            fresh
+        }
+        Some(Some(at)) => {
+            if runtime.now().saturating_sub(at) < RECONCILE_INTERVAL_S {
+                return Ok(None);
+            }
+            if !start_reconcile(
+                runtime,
+                "system:schedule",
+                record.as_ref().map(|r| r.generation.as_str()),
+            )? {
+                return Err(StorageReconcileError::Conflict);
+            }
+            let Some(fresh) = runtime.admin_get(RECONCILE_KEY)? else {
+                return Ok(None);
+            };
+            fresh
+        }
+        Some(None) => record.expect("Some checked above"),
+    };
+    storage_reconcile_step_record(store, reserve, record)
+}
+
 /// Advances a requested reconcile by as many LIST pages as the budget allows. The last
 /// cursor pins the completion time before the terminal outbox write, so a lost final
 /// CAS replays exactly the same marker without repeating the last LISTs.
@@ -1159,11 +1198,19 @@ pub fn storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
 ) -> Result<Option<ReconcileReport>, StorageReconcileError> {
-    let runtime = store.runtime;
-    let started_with = runtime.admin_remaining_calls();
-    let Some(record) = runtime.admin_get(RECONCILE_KEY)? else {
+    let Some(record) = store.runtime.admin_get(RECONCILE_KEY)? else {
         return Ok(None);
     };
+    storage_reconcile_step_record(store, reserve, record)
+}
+
+fn storage_reconcile_step_record<R: Runtime>(
+    store: &Store<'_, R>,
+    reserve: u32,
+    record: crate::admin::Record,
+) -> Result<Option<ReconcileReport>, StorageReconcileError> {
+    let runtime = store.runtime;
+    let started_with = runtime.admin_remaining_calls();
     let mut state: ReconcileState =
         serde_json::from_value(record.value).map_err(|_| "reconcile_state_invalid".to_string())?;
     if state.completed_at.is_some() {

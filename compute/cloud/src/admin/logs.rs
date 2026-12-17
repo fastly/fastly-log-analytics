@@ -876,6 +876,8 @@ pub(super) struct MaintOutcome {
     /// `summary_bundle`'s turn came and it left work (`Some(true)`) or none (`Some(false)`);
     /// `None` when the rotation did not reach it.
     pub(super) bundle_pending: Option<bool>,
+    /// True only when all maintenance stages were actually checked without hitting budget stops.
+    pub(super) idle: bool,
 }
 
 pub(super) struct CompactOutcome {
@@ -885,6 +887,8 @@ pub(super) struct CompactOutcome {
     /// At least one request or RUM dataset can use a catch-up pass.
     pub(super) compact_pending: bool,
     pub(super) idle: super::schedule::CompactIdle,
+    /// Future compaction check timestamp when idle, capped by the dispatcher.
+    pub(super) next_check_at: Option<u64>,
 }
 
 /// A maintenance execution runs no rotating stage once the Delete Data step left it past this.
@@ -918,6 +922,7 @@ pub(super) fn maintenance_stage(
         worker_executions_metrics: Vec::new(),
         delete_pending: false,
         bundle_pending: None,
+        idle: false,
     };
     let fencing = reset::fencing(tick.service);
     if store.within_wall() {
@@ -965,6 +970,13 @@ pub(super) fn maintenance_stage(
         .rows
         .iter()
         .any(|row| row.kind == "delete_data" && row.more_pending);
+    outcome.idle = outcome.ran.is_none()
+        && !outcome.delete_pending
+        && outcome.bundle_pending != Some(true)
+        && !spent
+        && store.within_wall()
+        && runtime.admin_remaining_calls()
+            >= bundle::STAGE_CALL_RESERVE.max(TAIL + 1) + MIN_BUNDLE_CALLS;
     for row in outcome.rows.iter().filter(|row| row.outcome != "idle") {
         write_log(
             runtime,
@@ -1007,17 +1019,26 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         worker_executions_metrics: Vec::new(),
         compact_pending: false,
         idle: Default::default(),
+        next_check_at: None,
     };
     if reset::fencing(tick.service) || !store.within_wall() {
         return outcome;
     }
-    let (rum_due, rum_verified) = rum_compact_due(&store);
+    let (rum_due, rum_verified, rum_next_check) = rum_compact_due(&store);
     let reserve = if rum_due.is_empty() {
         Duration::ZERO
     } else {
         RUM_COMPACT_RESERVE
     };
-    let row = request_compact_stage(&store, &buffer, tick.run_id, &mut outcome, reserve);
+    let mut req_next_check = None;
+    let row = request_compact_stage(
+        &store,
+        &buffer,
+        tick.run_id,
+        &mut outcome,
+        &mut req_next_check,
+        reserve,
+    );
     outcome.idle.rum_compact = rum_due.is_empty();
     let rum_row = (!rum_due.is_empty() && store.within_wall())
         .then(|| rum_compact_stage(&store, &buffer, tick.run_id, &mut outcome, &rum_due))
@@ -1041,6 +1062,23 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         }
     }
     outcome.rows.extend(row.into_iter().chain(rum_row));
+    let rum_all_clear = !tick.service.rum.enabled || outcome.idle.rum_compact;
+    if outcome.idle.request_compact && rum_all_clear && !outcome.compact_pending {
+        let now = runtime.now();
+        outcome.next_check_at = [
+            req_next_check,
+            if tick.service.rum.enabled {
+                rum_next_check
+            } else {
+                None
+            },
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|at| *at > now)
+        .min()
+        .map(|at| at.min(now.saturating_add(1_800)));
+    }
     if let Some(error) = telemetry::flush_request_buffer(runtime, &buffer).outbox_error {
         runtime.admin_event(json!({"event": "log.outbox_error", "error": error}));
     }
@@ -1262,6 +1300,7 @@ fn request_compact_stage<R: Runtime>(
     buffer: &LogBuffer,
     turn: &str,
     outcome: &mut CompactOutcome,
+    req_next_check: &mut Option<u64>,
     reserve: Duration,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
@@ -1282,6 +1321,7 @@ fn request_compact_stage<R: Runtime>(
     }
     if !catalog.compaction_due && catalog.next_compaction_check > runtime.now() {
         outcome.idle.request_compact = true;
+        *req_next_check = Some(catalog.next_compaction_check);
         return None;
     }
     caller(runtime, "cron:request_compact");
@@ -1298,8 +1338,9 @@ fn request_compact_stage<R: Runtime>(
 }
 
 /// The RUM tables whose compaction state asks for a pass, when the service compacts and RUM is
-/// on. The second value rules out an idle verdict when any check was skipped or failed.
-fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool) {
+/// on. The second value rules out an idle verdict when any check was skipped or failed; the third
+/// holds the earliest `next_check` across verified idle tables.
+fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool, Option<u64>) {
     let runtime = store.runtime;
     let service = store.service;
     if service.compaction.target_bytes().is_none()
@@ -1310,13 +1351,14 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool
             MIN_COMPACT_CALLS + compaction::RUM_TABLES.len() as u32 + 1,
         )
     {
-        return (Vec::new(), false);
+        return (Vec::new(), false, None);
     }
     let now = runtime.now();
     let watermark = runtime.admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM));
     let mut verified = watermark.is_ok();
     let rum_watermark_gen = watermark.ok().flatten().map(|r| r.generation);
     let mut due = Vec::new();
+    let mut min_next_check: Option<u64> = None;
     for table in compaction::RUM_TABLES {
         let key = compaction::Dataset::Rum(table).state_key();
         let Ok(record) = runtime.admin_get(key) else {
@@ -1328,13 +1370,19 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool
             due.push(table);
         } else {
             // rum_due schedules work, not lease or pending-state confirmation.
-            verified &= state.is_some_and(|value| {
-                value["lease_until"].as_u64().unwrap_or(0) <= now
-                    && value["next_check"].as_u64().is_some_and(|at| at > now)
+            let next_check = state.and_then(|value| {
+                let lease_ok = value["lease_until"].as_u64().unwrap_or(0) <= now;
+                value["next_check"]
+                    .as_u64()
+                    .filter(|at| lease_ok && *at > now)
             });
+            verified &= next_check.is_some();
+            if let Some(at) = next_check {
+                min_next_check = Some(min_next_check.map_or(at, |m| m.min(at)));
+            }
         }
     }
-    (due, verified)
+    (due, verified, min_next_check)
 }
 
 /// Merges small RUM window files of each `due` table, chaining each table's passes in turn
@@ -1906,13 +1954,7 @@ fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {
     let mut row = StageRow::new("storage_reconcile", runtime.now());
     // Usage needs a recent complete inventory snapshot for live storage; one is taken on its own
     // every `RECONCILE_INTERVAL_S` (the retention sweep's 6 hours).
-    if let Err(error) = retention::request_scheduled_reconcile(runtime) {
-        row.outcome = "error";
-        row.error = Some(error);
-        finish_row(runtime, &mut row, before, began, &span);
-        return Some(row);
-    }
-    match retention::storage_reconcile_step(store, TAIL) {
+    match retention::scheduled_storage_reconcile_step(store, TAIL) {
         Ok(Some(report)) => {
             if let Some(snapshot) = report.snapshot {
                 row.outcome = "done";

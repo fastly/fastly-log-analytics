@@ -118,6 +118,17 @@ impl Service {
                 .unwrap_or_else(|| crate::catalog::active_log_field_ids(&self.log_fields))
         }
     }
+
+    /// Whether CMCD bundling/reads apply for this service (explicitly enabled, or inferred in
+    /// Attached capture mode from active `cmcd_*` log fields).
+    pub fn cmcd_active(&self) -> bool {
+        self.cmcd.enabled
+            || (self.capture == Capture::Attached
+                && self
+                    .active_log_field_ids()
+                    .iter()
+                    .any(|id| id.starts_with("cmcd_")))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -707,9 +718,7 @@ pub fn service_value(service: &Service, generation: &str) -> Value {
         obj.remove("legacy_custom_slots");
     }
     let active_ids = service.active_log_field_ids();
-    let cmcd_enabled = service.cmcd.enabled
-        || (service.capture == Capture::Attached
-            && active_ids.iter().any(|id| id.starts_with("cmcd_")));
+    let cmcd_enabled = service.cmcd_active();
     value["generation"] = generation.into();
     value["active_log_field_ids"] = json!(active_ids);
     value["rum_enabled"] = json!(service.rum.enabled);

@@ -68,6 +68,16 @@ pub fn reply_compact_pending(reply: &Value) -> bool {
     reply["compact_pending"].as_bool() == Some(true)
 }
 
+/// Optional next compaction check timestamp (`next_compaction_check`) when idle.
+pub fn reply_compact_next_check(reply: &Value) -> Option<u64> {
+    reply["next_check_at"].as_u64().filter(|ts| *ts > 0)
+}
+
+/// Whether the maintenance stage ran all slots and found no work to perform.
+pub fn reply_maint_idle(reply: &Value) -> bool {
+    reply["idle"].as_bool() == Some(true)
+}
+
 /// Whether the reply's Delete Data step stopped only for its budget, with more to delete now.
 pub fn reply_delete_pending(reply: &Value) -> bool {
     reply["delete_pending"].as_bool() == Some(true)
@@ -155,17 +165,20 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
             "ran": outcome.rows.first().map(|row| row.kind),
             "compact_pending": outcome.compact_pending,
             "compact_idle": outcome.idle,
+            "next_check_at": outcome.next_check_at,
             "worker_executions_metrics": outcome.worker_executions_metrics,
         }));
     }
     let settings = telemetry::api::operational_settings(runtime);
     let outcome = logs::maintenance_stage(runtime, &tick, &settings, body.start);
+    let maint_idle = outcome.idle;
     reply(json!({
         "status": "ok",
         "ran": outcome.ran.map(|index| MAINT_STAGES[index]),
         "next": outcome.next,
         "delete_pending": outcome.delete_pending,
         "bundle_pending": outcome.bundle_pending,
+        "idle": maint_idle,
         "worker_executions_metrics": outcome.worker_executions_metrics,
     }))
 }

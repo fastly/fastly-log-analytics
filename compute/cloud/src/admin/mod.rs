@@ -3117,6 +3117,176 @@ impl std::error::Error for TickError {}
 /// flush only when its wake time has passed (every `FLUSH_WAKE_S`, or the next probe after a
 /// flush that left work); the KV flush lease stays the authority on who flushes. Errors are
 /// recorded in cron_runs, not returned, so the probe stays healthy and is not retried early.
+#[must_use]
+pub enum PreparedClock {
+    OffShield,
+    Idle,
+    Busy,
+    Tick {
+        execution_started: std::time::Instant,
+        now: u64,
+        run_id: String,
+        idle: (u64, u64),
+        cached_sched: Option<Box<schedule::Sched>>,
+    },
+    Flush {
+        started: std::time::Instant,
+        now: u64,
+        run_id: String,
+        idle: (u64, u64),
+    },
+}
+
+enum FlushClaim {
+    Run((u64, u64)),
+    Idle,
+    Busy,
+}
+
+fn prepare_flush_claim(runtime: &impl Runtime, run_id: &str) -> FlushClaim {
+    match schedule::claim(
+        runtime,
+        schedule::FLUSH_SCHED_KEY,
+        run_id,
+        false,
+        schedule::flush_wanted,
+    ) {
+        Ok(schedule::Claim::Run {
+            idle_ticks,
+            idle_vcpu_ms,
+        }) => FlushClaim::Run((idle_ticks, idle_vcpu_ms)),
+        Ok(schedule::Claim::Idle) => FlushClaim::Idle,
+        Ok(schedule::Claim::Busy) => FlushClaim::Busy,
+        Err(error) => {
+            runtime.admin_event(json!({"event": "cron.schedule_unavailable", "error": error}));
+            FlushClaim::Run((0, 0))
+        }
+    }
+}
+
+fn finish_flush_run(
+    runtime: &impl Runtime,
+    started: std::time::Instant,
+    now: u64,
+    run_id: &str,
+    idle: (u64, u64),
+) -> Value {
+    let (result, carried, wake_at) = flush_once(runtime, started, now, run_id, idle);
+    let back = if carried { (0, 0) } else { idle };
+    if let Err(error) = schedule::release(
+        runtime,
+        schedule::FLUSH_SCHED_KEY,
+        run_id,
+        &|record| record.wake_at = wake_at,
+        back,
+    ) {
+        runtime.admin_event(json!({"event": "cron.schedule_unavailable", "error": error}));
+    }
+    result
+}
+
+pub fn prepare_clock_turn(runtime: &impl Runtime, path: &str) -> Result<PreparedClock, TickError> {
+    if clock_forbidden(runtime) {
+        return Err(TickError::WorkerForbidden);
+    }
+    if !runtime.on_log_shield() {
+        return Ok(PreparedClock::OffShield);
+    }
+    let now = runtime.now();
+    let suffix = hex::encode(&runtime.random().unwrap_or([0; 32])[..8]);
+    match path {
+        "/_flush" => {
+            let started = std::time::Instant::now();
+            let run_id = format!("flush-{now}-{suffix}");
+            Ok(match prepare_flush_claim(runtime, &run_id) {
+                FlushClaim::Run(idle) => PreparedClock::Flush {
+                    started,
+                    now,
+                    run_id,
+                    idle,
+                },
+                FlushClaim::Idle => PreparedClock::Idle,
+                FlushClaim::Busy => PreparedClock::Busy,
+            })
+        }
+        "/_tick" => {
+            let execution_started = std::time::Instant::now();
+            let run_id = format!("cron-{now}-{suffix}");
+            match schedule::claim_with_record(
+                runtime,
+                schedule::SCHED_KEY,
+                &run_id,
+                false,
+                schedule::tick_wanted,
+            ) {
+                Ok((
+                    schedule::Claim::Run {
+                        idle_ticks,
+                        idle_vcpu_ms,
+                    },
+                    record,
+                )) => Ok(PreparedClock::Tick {
+                    execution_started,
+                    now,
+                    run_id,
+                    idle: (idle_ticks, idle_vcpu_ms),
+                    cached_sched: Some(Box::new(record)),
+                }),
+                Ok((schedule::Claim::Idle, _)) => Ok(PreparedClock::Idle),
+                Ok((schedule::Claim::Busy, _)) => Ok(PreparedClock::Busy),
+                Err(error) => {
+                    runtime
+                        .admin_event(json!({"event": "cron.schedule_unavailable", "error": error}));
+                    Ok(PreparedClock::Tick {
+                        execution_started,
+                        now,
+                        run_id,
+                        idle: (0, 0),
+                        cached_sched: None,
+                    })
+                }
+            }
+        }
+        _ => Err(TickError::Other("unsupported_clock_path".into())),
+    }
+}
+
+pub fn finish_clock_turn(
+    runtime: &impl Runtime,
+    prepared: PreparedClock,
+) -> Result<(bool, Value), String> {
+    match prepared {
+        PreparedClock::OffShield => Ok((false, json!({"ok": true, "outcome": "off_shield"}))),
+        PreparedClock::Idle => Ok((false, json!({"ok": true, "outcome": "idle"}))),
+        PreparedClock::Busy => Ok((false, json!({"ok": true, "outcome": "busy"}))),
+        PreparedClock::Flush {
+            started,
+            now,
+            run_id,
+            idle,
+        } => Ok((true, finish_flush_run(runtime, started, now, &run_id, idle))),
+        PreparedClock::Tick {
+            execution_started,
+            now,
+            run_id,
+            idle,
+            cached_sched,
+        } => finish_tick_run(
+            runtime,
+            "clock",
+            "clock",
+            execution_started,
+            now,
+            run_id,
+            true,
+            idle,
+            cached_sched.as_deref(),
+        )
+        .map(|value| (true, value))
+        .map_err(|err| err.to_string()),
+    }
+}
+
 pub fn record_flush(runtime: &impl Runtime) -> Result<Value, FlushError> {
     let started = std::time::Instant::now();
     if clock_forbidden(runtime) {
@@ -3128,31 +3298,12 @@ pub fn record_flush(runtime: &impl Runtime) -> Result<Value, FlushError> {
     let now = runtime.now();
     let suffix = hex::encode(&runtime.random().unwrap_or([0; 32])[..8]);
     let run_id = format!("flush-{now}-{suffix}");
-    let key = schedule::FLUSH_SCHED_KEY;
-    let idle = match schedule::claim(runtime, key, &run_id, false, schedule::flush_wanted) {
-        Ok(schedule::Claim::Run {
-            idle_ticks,
-            idle_vcpu_ms,
-        }) => (idle_ticks, idle_vcpu_ms),
-        Ok(schedule::Claim::Idle) => return Ok(json!({"ok": true, "outcome": "idle"})),
-        Ok(schedule::Claim::Busy) => return Ok(json!({"ok": true, "outcome": "busy"})),
-        Err(error) => {
-            runtime.admin_event(json!({"event": "cron.schedule_unavailable", "error": error}));
-            (0, 0)
-        }
+    let idle = match prepare_flush_claim(runtime, &run_id) {
+        FlushClaim::Run(idle) => idle,
+        FlushClaim::Idle => return Ok(json!({"ok": true, "outcome": "idle"})),
+        FlushClaim::Busy => return Ok(json!({"ok": true, "outcome": "busy"})),
     };
-    let (result, carried, wake_at) = flush_once(runtime, started, now, &run_id, idle);
-    let back = if carried { (0, 0) } else { idle };
-    if let Err(error) = schedule::release(
-        runtime,
-        key,
-        &run_id,
-        &|record| record.wake_at = wake_at,
-        back,
-    ) {
-        runtime.admin_event(json!({"event": "cron.schedule_unavailable", "error": error}));
-    }
-    Ok(result)
+    Ok(finish_flush_run(runtime, started, now, &run_id, idle))
 }
 
 fn flush_once(
@@ -3447,6 +3598,31 @@ pub fn record_tick(runtime: &impl Runtime, trigger: &str, actor: &str) -> Result
             }
         }
     }
+    finish_tick_run(
+        runtime,
+        trigger,
+        actor,
+        execution_started,
+        now,
+        run_id,
+        shield,
+        idle,
+        cached_sched.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_tick_run(
+    runtime: &impl Runtime,
+    trigger: &str,
+    actor: &str,
+    execution_started: std::time::Instant,
+    now: u64,
+    run_id: String,
+    shield: bool,
+    idle: (u64, u64),
+    cached_sched: Option<&schedule::Sched>,
+) -> Result<Value, TickError> {
     let carried = std::cell::Cell::new(false);
     let phase = |stage: &str| {
         if telemetry::effective_dev_telemetry(runtime) {
@@ -3467,7 +3643,7 @@ pub fn record_tick(runtime: &impl Runtime, trigger: &str, actor: &str) -> Result
         shield,
         idle,
         &carried,
-        cached_sched.as_ref(),
+        cached_sched,
         execution_started,
     );
     phase("dispatch_end");
@@ -3577,6 +3753,7 @@ fn job_state(
         last_duration_ms: duration_ms,
         idle_streak: previous.idle_streak,
         last_productive: previous.last_productive,
+        next_check_at: None,
     }
 }
 
@@ -3700,6 +3877,8 @@ fn dispatch(
     // `None`: no stage was dispatched; `Some(None)`: the worker did not answer.
     let mut maint_reply: Option<Option<usize>> = None;
     let mut maint_bundle_pending: Option<bool> = None;
+    let mut maint_idle = false;
+    let mut delete_pending = false;
     let maint_start = cron_state.maint_next % logs::MAINT_STAGES.len();
     let mut stage_rows = Vec::new();
     let bundle_catchup = cron_state.jobs.maint.more_pending
@@ -3752,18 +3931,22 @@ fn dispatch(
         .collect();
     let compact_at = usize::from(maint_sent);
     let answered = |replies: &[Result<Value, String>]| {
-        let reply = replies.first().filter(|_| maint_sent)?.as_ref().ok()?;
+        let reply = replies
+            .first()
+            .filter(|_| maint_sent)
+            .and_then(|r| r.as_ref().ok())?;
         Some((
             stage::reply_next(reply)?,
             stage::reply_rows(reply),
             stage::reply_delete_pending(reply),
             stage::reply_bundle_pending(reply),
+            stage::reply_maint_idle(reply),
         ))
     };
-    let mut delete_pending = false;
     // `None`: not dispatched; `Some(None)`: unanswered; `Some(Some(pending))`: ran.
     let mut compact_reply: Option<Option<bool>> = None;
     let mut compact_idle = None;
+    let mut compact_next_check: Option<u64> = None;
     let mut compact_rows = Vec::new();
     let mut compact_answered = |replies: &[Result<Value, String>]| {
         if !compact_sent {
@@ -3774,6 +3957,7 @@ fn dispatch(
             if reply["status"] == "ok" {
                 compact_reply = Some(Some(stage::reply_compact_pending(reply)));
                 compact_idle = schedule::CompactIdle::deserialize(&reply["compact_idle"]).ok();
+                compact_next_check = stage::reply_compact_next_check(reply);
                 compact_rows = stage::reply_rows(reply);
             }
         }
@@ -3966,9 +4150,12 @@ fn dispatch(
                 inline_queues.push(pq);
             }
             // The stage worker may have run even when the ingest step failed.
-            if let Some((next, rows, pending, bundle_pending)) = answered(&report.extra_results) {
+            if let Some((next, rows, pending, bundle_pending, idle_flag)) =
+                answered(&report.extra_results)
+            {
                 maint_reply = Some(Some(next));
                 maint_bundle_pending = bundle_pending;
+                maint_idle = idle_flag;
                 stage_rows = rows;
                 delete_pending = pending;
             }
@@ -4052,9 +4239,10 @@ fn dispatch(
             observe_extras(&replies);
             compact_answered(&replies);
             backend_requests_used += extras.len() as u32;
-            if let Some((next, rows, pending, bundle_pending)) = answered(&replies) {
+            if let Some((next, rows, pending, bundle_pending, idle_flag)) = answered(&replies) {
                 maint_reply = Some(Some(next));
                 maint_bundle_pending = bundle_pending;
+                maint_idle = idle_flag;
                 stage_rows = rows;
                 delete_pending = pending;
             }
@@ -4086,9 +4274,10 @@ fn dispatch(
         if let Some((stage, reply)) = rum_stage {
             if let Some(replies) = reply {
                 compact_answered(&replies);
-                if let Some((next, rows, pending, bundle_pending)) = answered(&replies) {
+                if let Some((next, rows, pending, bundle_pending, idle_flag)) = answered(&replies) {
                     maint_reply = Some(Some(next));
                     maint_bundle_pending = bundle_pending;
+                    maint_idle = idle_flag;
                     stage_rows = rows;
                     delete_pending = pending;
                 }
@@ -4112,7 +4301,10 @@ fn dispatch(
         }
         let check_kv_delete = jobs.raw_delete.more_pending
             || due.raw_delete
-            || due.maint
+            || jobs
+                .raw_delete
+                .last_run
+                .is_none_or(|last| now >= last.saturating_add(3_600))
             || held_cleanup_pending.get()
             || (converted_raw_files > 0 && inline_queues.is_empty());
         if !inline_queues.is_empty() || check_kv_delete {
@@ -4206,6 +4398,12 @@ fn dispatch(
         if catching_up && !delete_now {
             jobs.maint.retry_after = now + schedule::MAINT_CATCHUP_S;
         }
+        jobs.maint.next_check_at = (!delete_now
+            && !catching_up
+            && maint_idle
+            && converted_raw_files == 0
+            && svc.data_reset.is_none())
+        .then_some(now.saturating_add(300));
     }
     if let Some(reply) = compact_reply {
         // Preserve a known compaction backlog when the stage worker does not answer before
@@ -4224,6 +4422,16 @@ fn dispatch(
         if pending {
             jobs.compact.retry_after = now + schedule::COMPACT_CATCHUP_S;
         }
+        jobs.compact.next_check_at =
+            if !pending && converted_raw_files == 0 && svc.data_reset.is_none() {
+                compact_next_check
+            } else {
+                None
+            };
+    }
+    if converted_raw_files > 0 || svc.data_reset.is_some() {
+        jobs.maint.next_check_at = None;
+        jobs.compact.next_check_at = None;
     }
     if let Some(reason) = ingest_error.clone() {
         error = Some(reason);
@@ -4496,6 +4704,10 @@ fn dispatch(
         state.runs.insert(0, run.clone());
         state.runs.truncate(MAX_HISTORY_ENTRIES);
         state.jobs.merge(&jobs);
+        if converted_raw_files > 0 || svc.data_reset.is_some() {
+            state.jobs.maint.next_check_at = None;
+            state.jobs.compact.next_check_at = None;
+        }
         // Relative to the start this tick dispatched: a concurrent writer that already moved
         // `maint_next` wins, so a stale reply never moves it backwards.
         match maint_reply.filter(|_| state.maint_next % logs::MAINT_STAGES.len() == maint_start) {

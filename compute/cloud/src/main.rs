@@ -114,11 +114,11 @@ fn main() -> Result<(), fastly::Error> {
             } else {
                 let state = FastlyState::open_with_budget(runtime.backend_budget())?;
                 let shell = Shell::new(&runtime, &state, fastly_log_analytics::ASSETS);
-                match shell.clock_ack(&input) {
+                match shell.prepare_clock(&input) {
                     // The work's own outcome is recorded in cron_runs and admin events.
-                    Some(ack) => {
+                    Some((ack, prepared)) => {
                         let status = send_raw(ack);
-                        (status, Some(shell.handle(&input).status))
+                        (status, Some(shell.finish_clock(&input, prepared).status))
                     }
                     None => {
                         let mut output = shell.handle(&input).compress_hint();

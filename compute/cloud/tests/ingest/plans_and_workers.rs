@@ -2502,9 +2502,12 @@ mod summary_bundles {
         let day0 = BASE - 8 * HOUR;
         let now = day0 + 6 * DAY + 3 * HOUR;
         let fake = Fake::new(now);
+        let mut svc = service();
+        svc.cmcd.enabled = true;
+        svc.rum.enabled = true;
         watermark(&fake, now);
         fake.new_request();
-        let _ = bundle::bundle_datasets(&store(&fake, &service()), "ck", 1, 10).unwrap();
+        let _ = bundle::bundle_datasets(&store(&fake, &svc), "ck", 1, 10).unwrap();
         {
             let mut kv = fake.kv.borrow_mut();
             let patch = |kv: &mut BTreeMap<String, (u64, Value)>,
@@ -2525,7 +2528,7 @@ mod summary_bundles {
         }
         fake.new_request();
         fake.calls.set(BUDGET - 14);
-        let reports = bundle::bundle_datasets(&store(&fake, &service()), "ck", 1, 10).unwrap();
+        let reports = bundle::bundle_datasets(&store(&fake, &svc), "ck", 1, 10).unwrap();
         assert!(reports.cmcd_first);
         let cmcd_rep = reports.cmcd.unwrap().unwrap();
         assert!(
@@ -2756,6 +2759,11 @@ mod summary_bundles {
     fn the_tick_bundles_cmcd_summaries_after_request_summaries() {
         let fake = Fake::new(BASE + 3 * HOUR);
         tick_runtime(&fake);
+        fake.kv
+            .borrow_mut()
+            .get_mut(&format!("svc:{SID}"))
+            .unwrap()
+            .1["cmcd"]["enabled"] = json!(true);
         watermark(&fake, BASE + 3 * HOUR);
         seed_hour(&fake, BASE, 3);
         for m in 0..3 {
@@ -2786,6 +2794,11 @@ mod summary_bundles {
     fn a_request_bundle_backlog_does_not_starve_cmcd_bundles() {
         let fake = Fake::new(BASE + 3 * HOUR);
         tick_runtime(&fake);
+        fake.kv
+            .borrow_mut()
+            .get_mut(&format!("svc:{SID}"))
+            .unwrap()
+            .1["cmcd"]["enabled"] = json!(true);
         watermark(&fake, BASE + 3 * HOUR);
         // Each request hour takes more than one execution's folds and calls.
         seed_hour(&fake, BASE, 50);

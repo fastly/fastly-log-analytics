@@ -1866,6 +1866,7 @@ fn rum_bundling_runs_in_bundle_datasets_and_waits_for_delete_data() {
     use fastly_log_analytics::admin::{DataReset, ResetPhase};
     let fake = Fake::default();
     let mut svc = service();
+    svc.rum.enabled = true;
     rum_hour(&fake, BASE, 6);
     fake.now.set(BASE + 2 * HOUR);
     watermark(&fake, fake.now.get());
@@ -1980,7 +1981,8 @@ fn linear_memory_high_water_stops_folding_and_defers_final_write() {
 #[test]
 fn bundle_datasets_stops_chaining_on_high_linear_memory() {
     let fake = Fake::default();
-    let svc = service();
+    let mut svc = service();
+    svc.rum.enabled = true;
     minute(&fake, BASE, &bodies());
     rum_hour(&fake, BASE, 6);
     fake.now.set(BASE + 2 * HOUR);
@@ -2057,7 +2059,9 @@ fn catalog_block_walk_records_inventory_blocks_for_worker_pass_continuation() {
 #[test]
 fn bundle_datasets_flags_more_pending_and_rotates_idle_leaders_when_calls_run_out_before_request() {
     let fake = Fake::default();
-    let svc = service();
+    let mut svc = service();
+    svc.cmcd.enabled = true;
+    svc.rum.enabled = true;
     minute(&fake, BASE, &bodies());
     fake.now.set(BASE + 2 * HOUR);
     watermark(&fake, fake.now.get());
@@ -2474,5 +2478,97 @@ fn late_windows_in_bundled_closed_hour_rebuild_before_revisit_interval() {
         fake.gets.get(),
         gets_before_idle,
         "idle pass should not re-read unchanged day"
+    );
+}
+
+#[test]
+fn future_dated_retire_entries_do_not_trigger_bundle_datasets_catch_up() {
+    let any_pending = |reports: &bundle::DatasetReports| {
+        [&reports.request, &reports.cmcd, &reports.rum]
+            .into_iter()
+            .flatten()
+            .any(|r| r.as_ref().is_ok_and(|b| b.more_pending))
+    };
+
+    let fake = Fake::default();
+    fake.now.set(BASE + 4 * HOUR);
+    let mut svc = service();
+    svc.cmcd.enabled = true;
+    svc.rum.enabled = true;
+
+    let now = fake.now.get();
+    let stale_req = format!("processed/summary/hour={BASE}/stale.parquet");
+    let stale_cmcd = format!("processed/cmcd/summary/hour={BASE}/stale.parquet");
+    let stale_rum = format!("processed/rum/summary/hour={BASE}/stale.parquet");
+    fake.bucket.borrow_mut().insert(stale_req.clone(), vec![1]);
+    fake.bucket.borrow_mut().insert(stale_cmcd.clone(), vec![1]);
+    fake.bucket.borrow_mut().insert(stale_rum.clone(), vec![1]);
+    watermark(&fake, now);
+
+    // Future retire entry (grace period not yet elapsed) must not trigger catch-up even when calls run out after the leader.
+    fake.kv.borrow_mut().insert(
+        bundle::STATE_KEY.into(),
+        (
+            1,
+            json!({"led": 1, "next_hour": now, "retire": {stale_req: now + 300}}),
+        ),
+    );
+    fake.kv.borrow_mut().insert(
+        bundle::CMCD_STATE_KEY.into(),
+        (
+            1,
+            json!({"led": 100, "next_hour": now, "retire": {stale_cmcd.clone(): now + 300}}),
+        ),
+    );
+    fake.kv.borrow_mut().insert(
+        bundle::RUM_STATE_KEY.into(),
+        (
+            1,
+            json!({"led": 100, "next_hour": now, "retire": {stale_rum: now + 300}}),
+        ),
+    );
+    fake.new_execution();
+    fake.calls.set(BUDGET - (RESERVE + 8));
+
+    let reports = bundle::bundle_datasets(&store(&fake, &svc), "ck", RESERVE, 4).unwrap();
+    assert!(reports.request.is_some());
+    assert!(
+        reports.cmcd.is_none() && reports.rum.is_none(),
+        "unvisited datasets should remain skipped when calls stop after leader: {reports:?}"
+    );
+    assert!(
+        !any_pending(&reports),
+        "future-dated retire entries must not trigger more_pending: {reports:?}"
+    );
+
+    // Once the retire timestamp has arrived, pending work IS detected on the unvisited dataset.
+    let fake_due = Fake::default();
+    fake_due.now.set(now);
+    fake_due
+        .bucket
+        .borrow_mut()
+        .insert(stale_cmcd.clone(), vec![1]);
+    watermark(&fake_due, now);
+    fake_due.kv.borrow_mut().insert(
+        bundle::STATE_KEY.into(),
+        (1, json!({"led": 1, "next_hour": now})),
+    );
+    fake_due.kv.borrow_mut().insert(
+        bundle::CMCD_STATE_KEY.into(),
+        (
+            1,
+            json!({"led": 100, "next_hour": now, "retire": {stale_cmcd: now - 1}}),
+        ),
+    );
+    fake_due.kv.borrow_mut().insert(
+        bundle::RUM_STATE_KEY.into(),
+        (1, json!({"led": 100, "next_hour": now})),
+    );
+    fake_due.new_execution();
+    fake_due.calls.set(BUDGET - (RESERVE + 8));
+    let due_report = bundle::bundle_datasets(&store(&fake_due, &svc), "ck", RESERVE, 4).unwrap();
+    assert!(
+        any_pending(&due_report),
+        "expired retire entry on an unvisited dataset must flag more_pending: {due_report:?}"
     );
 }
