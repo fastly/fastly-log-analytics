@@ -2760,11 +2760,16 @@ class PostgresControlPlane:
         limit: int = 500,
         max_bytes: int | None = None,
         now: datetime | None = None,
+        preferred_keys: Sequence[str] | None = None,
+        only_preferred: bool = False,
     ) -> tuple[SourceObjectRecord, ...]:
         """Lease a bounded batch of 'appended' sources for consolidated archive flushing."""
         _require_texts(service_id=service_id, domain=domain, worker_id=worker_id)
         if expected_owner_epoch <= 0:
             raise ValueError("owner epoch must be positive")
+        preferred_list = list(dict.fromkeys(preferred_keys)) if preferred_keys else []
+        if only_preferred and not preferred_list:
+            return ()
         observed = (now or datetime.now(UTC)).astimezone(UTC)
         lease_until = observed + timedelta(seconds=max(1.0, float(lease_seconds)))
         with self.transaction() as connection:
@@ -2774,13 +2779,31 @@ class PostgresControlPlane:
                 expected_owner_epoch=expected_owner_epoch,
                 expected_owner="high_scale",
             )
-            rows = connection.execute(
-                "SELECT * FROM high_scale_source_objects "
-                "WHERE service_id=%s AND domain=%s AND status='appended' AND archive_manifest_id IS NULL "
-                "AND (lease_until IS NULL OR lease_until <= %s) "
-                "ORDER BY discovered_at, object_key LIMIT %s FOR UPDATE SKIP LOCKED",
-                (service_id, domain, observed, max(1, int(limit))),
-            ).fetchall()
+            if only_preferred:
+                rows = connection.execute(
+                    "SELECT * FROM high_scale_source_objects "
+                    "WHERE service_id=%s AND domain=%s AND status='appended' AND archive_manifest_id IS NULL "
+                    "AND (lease_until IS NULL OR lease_until <= %s) "
+                    "AND object_key = ANY(%s) "
+                    "ORDER BY discovered_at, object_key LIMIT %s FOR UPDATE SKIP LOCKED",
+                    (service_id, domain, observed, preferred_list, max(1, int(limit))),
+                ).fetchall()
+            elif preferred_list:
+                rows = connection.execute(
+                    "SELECT * FROM high_scale_source_objects "
+                    "WHERE service_id=%s AND domain=%s AND status='appended' AND archive_manifest_id IS NULL "
+                    "AND (lease_until IS NULL OR lease_until <= %s) "
+                    "ORDER BY (object_key = ANY(%s)) DESC, discovered_at, object_key LIMIT %s FOR UPDATE SKIP LOCKED",
+                    (service_id, domain, observed, preferred_list, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM high_scale_source_objects "
+                    "WHERE service_id=%s AND domain=%s AND status='appended' AND archive_manifest_id IS NULL "
+                    "AND (lease_until IS NULL OR lease_until <= %s) "
+                    "ORDER BY discovered_at, object_key LIMIT %s FOR UPDATE SKIP LOCKED",
+                    (service_id, domain, observed, max(1, int(limit))),
+                ).fetchall()
             candidates = [_source_from_row(row) for row in rows]
             if not candidates:
                 return ()

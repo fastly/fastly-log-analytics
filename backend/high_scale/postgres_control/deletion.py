@@ -76,7 +76,13 @@ class DeletionController:
     def _verify_manifest_replayable(self, manifest_id: str) -> None:
         if manifest_id in self._verified_manifests:
             return
-        if not self._publication.is_replayable(manifest_id):
+        check_fn = getattr(self._publication, "is_replayable_for_deletion", None)
+        replayable = (
+            bool(check_fn(manifest_id))
+            if callable(check_fn) and type(self._publication).__name__ == "ArchivePublication"
+            else bool(self._publication.is_replayable(manifest_id))
+        )
+        if not replayable:
             raise ValueError("source deletion requires a replayable archive")
         if len(self._verified_manifests) >= 4096:
             self._verified_manifests.clear()

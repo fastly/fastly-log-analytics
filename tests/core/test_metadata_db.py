@@ -2388,3 +2388,29 @@ def test_cdn_get_refuses_a_cdn_host_that_resolves_to_a_private_address(monkeypat
     with pytest.raises(urllib.error.URLError, match="restricted"):
         _cdn_get(_src(cdn_url="https://cdn.attacker-example.com", cdn_secret="SENTINEL"), "meta/admin_state.json")
     assert connects == []
+
+
+@pytest.mark.no_postgres
+def test_export_dr_state_skips_unchanged_payload_and_puts_when_changed():
+    from backend.core.metadata import state_sync
+    from backend.core.metadata.base import export_dr_state
+
+    state_sync._LAST_DR_STATE_SIG.clear()
+    s3 = MagicMock()
+    views = [{"id": "v1", "name": "View 1"}]
+    with (
+        patch("backend.core.metadata.base.get_source_for_service", return_value=_src()),
+        patch("backend.core.metadata.base._get_fos_client", return_value=s3),
+        patch("backend.core.metadata.base.svcconfig.load_config", return_value={"service_id": "svc-dedup"}),
+        patch("backend.core.metadata.list_views", side_effect=lambda *a, **kw: views),
+        patch("backend.core.metadata.list_alerts", return_value=[]),
+        patch("backend.scoring.list_labels", return_value=[]),
+        patch("backend.core.metadata.export_audit", return_value=[]),
+    ):
+        assert export_dr_state("svc-dedup") is not None
+        assert export_dr_state("svc-dedup") is not None
+        assert s3.put_object.call_count == 1
+        views = [{"id": "v1", "name": "View 1 updated"}]
+        assert export_dr_state("svc-dedup") is not None
+        assert s3.put_object.call_count == 2
+    state_sync._LAST_DR_STATE_SIG.clear()

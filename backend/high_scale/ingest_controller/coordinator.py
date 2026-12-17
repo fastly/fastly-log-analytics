@@ -724,12 +724,19 @@ class HighScaleIngestController:
                 local_manifest,
                 artifact=replace(local_manifest.artifact, uri=f"s3://archive/{local_manifest.manifest_id}.parquet"),
             )
+            found_in_control = False
             if self._control is not None:
                 try:
                     manifest = self._control.archive_manifest(manifest.manifest_id).manifest
+                    found_in_control = True
                 except KeyError:
                     pass
-            self._archive.publish(manifest, artifact)
+            if isinstance(self._archive, ArchivePublication):
+                self._archive.publish(
+                    manifest, artifact, skip_precheck=(self._control is not None and not found_in_control)
+                )
+            else:
+                self._archive.publish(manifest, artifact)
             del artifact
         if self._control is not None:
             self._publish_control_manifest(manifest, owner.owner_epoch)
@@ -854,6 +861,58 @@ class HighScaleIngestController:
             self._pending_payload_cache_bytes = max(0, self._pending_payload_cache_bytes - len(payload))
         return payload
 
+    def _cached_payload_summary(self, service_id: str, domain: str) -> tuple[tuple[str, ...], int]:
+        keys: list[str] = []
+        total_bytes = 0
+        for (sid, dom, obj_key), payload in self._pending_payload_cache.items():
+            if sid == service_id and dom == domain:
+                keys.append(obj_key)
+                total_bytes += len(payload)
+        return tuple(keys), total_bytes
+
+    def _claim_unarchived_with_affinity(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        expected_owner_epoch: int,
+        limit: int,
+        max_bytes: int,
+        now: datetime,
+        preferred_keys: tuple[str, ...],
+        only_preferred: bool,
+    ) -> tuple[Any, ...]:
+        assert self._control is not None
+        claim_fn: Any = self._control.claim_unarchived_appended_sources
+        params: Mapping[str, Any]
+        try:
+            params = inspect.signature(claim_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "preferred_keys" in params and "only_preferred" in params:
+            return claim_fn(
+                service_id,
+                domain,
+                self._worker_id,
+                expected_owner_epoch=expected_owner_epoch,
+                lease_seconds=self._lease_seconds,
+                limit=limit,
+                max_bytes=max_bytes,
+                now=now,
+                preferred_keys=preferred_keys,
+                only_preferred=only_preferred,
+            )
+        return claim_fn(
+            service_id,
+            domain,
+            self._worker_id,
+            expected_owner_epoch=expected_owner_epoch,
+            lease_seconds=self._lease_seconds,
+            limit=limit,
+            max_bytes=max_bytes,
+            now=now,
+        )
+
     def flush_archive_snapshot(
         self,
         *,
@@ -895,24 +954,62 @@ class HighScaleIngestController:
         if count <= 0:
             return SnapshotFlushResult(service_id, domain, None, 0, 0, 0)
 
+        cached_keys, cached_bytes = self._cached_payload_summary(service_id, domain)
+        snapshot_interval_s = max(1, int(snapshot_interval_minutes)) * 60
+        orphan_grace_s = snapshot_interval_s + 60
+        elapsed = 0.0
+        if oldest_at is not None:
+            oldest_utc = (oldest_at if oldest_at.tzinfo else oldest_at.replace(tzinfo=UTC)).astimezone(UTC)
+            elapsed = (observed - oldest_utc).total_seconds()
+
         if not force and count < resolved_max_objects and total_bytes < resolved_max_bytes:
-            if oldest_at is not None:
-                oldest_utc = (oldest_at if oldest_at.tzinfo else oldest_at.replace(tzinfo=UTC)).astimezone(UTC)
-                elapsed = (observed - oldest_utc).total_seconds()
-                if elapsed < max(1, int(snapshot_interval_minutes)) * 60:
-                    return SnapshotFlushResult(service_id, domain, None, 0, 0, 0)
+            if oldest_at is not None and elapsed < snapshot_interval_s:
+                return SnapshotFlushResult(service_id, domain, None, 0, 0, 0)
 
         if self._control is not None:
-            claimed = self._control.claim_unarchived_appended_sources(
-                service_id,
-                domain,
-                self._worker_id,
-                expected_owner_epoch=owner.owner_epoch,
-                lease_seconds=self._lease_seconds,
-                limit=resolved_max_objects,
-                max_bytes=resolved_max_bytes,
-                now=observed,
-            )
+            if not force and oldest_at is not None and elapsed < orphan_grace_s:
+                if cached_keys:
+                    only_pref = count < resolved_max_objects * 2 and total_bytes < resolved_max_bytes * 2
+                    if only_pref and (
+                        len(cached_keys) < resolved_max_objects
+                        and cached_bytes < resolved_max_bytes
+                        and elapsed < snapshot_interval_s
+                    ):
+                        return SnapshotFlushResult(service_id, domain, None, 0, 0, 0)
+                    claimed = self._claim_unarchived_with_affinity(
+                        service_id,
+                        domain,
+                        expected_owner_epoch=owner.owner_epoch,
+                        limit=resolved_max_objects,
+                        max_bytes=resolved_max_bytes,
+                        now=observed,
+                        preferred_keys=cached_keys,
+                        only_preferred=only_pref,
+                    )
+                elif count < resolved_max_objects * 2 and total_bytes < resolved_max_bytes * 2:
+                    return SnapshotFlushResult(service_id, domain, None, 0, 0, 0)
+                else:
+                    claimed = self._claim_unarchived_with_affinity(
+                        service_id,
+                        domain,
+                        expected_owner_epoch=owner.owner_epoch,
+                        limit=resolved_max_objects,
+                        max_bytes=resolved_max_bytes,
+                        now=observed,
+                        preferred_keys=(),
+                        only_preferred=False,
+                    )
+            else:
+                claimed = self._claim_unarchived_with_affinity(
+                    service_id,
+                    domain,
+                    expected_owner_epoch=owner.owner_epoch,
+                    limit=resolved_max_objects,
+                    max_bytes=resolved_max_bytes,
+                    now=observed,
+                    preferred_keys=cached_keys,
+                    only_preferred=False,
+                )
         else:
             claimed = self._ledger.unarchived_appended_sources(
                 service_id,
@@ -1056,12 +1153,19 @@ class HighScaleIngestController:
                         uri=f"s3://archive/{local_manifest.manifest_id}.parquet",
                     ),
                 )
+                found_in_control = False
                 if self._control is not None:
                     try:
                         manifest = self._control.archive_manifest(manifest.manifest_id).manifest
+                        found_in_control = True
                     except KeyError:
                         pass
-                self._archive.publish(manifest, artifact)
+                if isinstance(self._archive, ArchivePublication):
+                    self._archive.publish(
+                        manifest, artifact, skip_precheck=(self._control is not None and not found_in_control)
+                    )
+                else:
+                    self._archive.publish(manifest, artifact)
                 del artifact
 
             if self._control is not None:
@@ -1726,7 +1830,7 @@ class S3SourceObjectLister:
     def _should_backscan_minute(self, start_after: str) -> bool:
         now_mono = time.monotonic()
         count, last_mono = self._minute_backscans.get(start_after, (0, 0.0))
-        if count >= 12 or (count > 0 and now_mono - last_mono < 1.5):
+        if count >= 2 or (count > 0 and now_mono - last_mono < 1.5):
             return False
         self._minute_backscans[start_after] = (count + 1, now_mono)
         if len(self._minute_backscans) > 256:
@@ -2021,6 +2125,7 @@ class HighScaleWorkerCoordinator:
         self._lease_seconds = lease_seconds
         self._object_concurrency = object_concurrency
         self._min_discovery_interval_seconds = float(min_discovery_interval_seconds)
+        self._last_settled_hour: dict[tuple[str, str], datetime] = {}
 
     def retry_archived_publications(self, *, service_id: str, limit: int = 4) -> ArchiveRetryResult:
         return self._controller.retry_archived_publications(service_id, limit=limit)
@@ -2034,10 +2139,27 @@ class HighScaleWorkerCoordinator:
         partition_id: str = "default",
         partition_prefix: str = "",
         now: datetime | None = None,
+        skip_discovery: bool = False,
     ) -> PageRun:
         current_owner, epoch, persisted_cursor = _owner_fields(self._owner(service_id))
         self._require_high_scale(current_owner, service_id)
-        if cursor is None:
+        has_discovery_slot = self._control is not None and (
+            getattr(type(self._control), "try_acquire_discovery_slot", None) is not None
+            or "try_acquire_discovery_slot" in vars(self._control)
+        )
+        should_list = not skip_discovery
+        if should_list and cursor is None and self._min_discovery_interval_seconds > 0 and has_discovery_slot:
+            if self._control is None:
+                raise RuntimeError("discovery slot support requires a control plane")
+            should_list = bool(
+                getattr(self._control, "try_acquire_discovery_slot")(
+                    service_id,
+                    domain,
+                    partition_id=partition_id,
+                    min_interval_seconds=self._min_discovery_interval_seconds,
+                )
+            )
+        if should_list and cursor is None:
             cursor_reader = self._control if self._control is not None else self._ownership
             if hasattr(cursor_reader, "source_cursor_for"):
                 if partition_id != "default":
@@ -2050,22 +2172,6 @@ class HighScaleWorkerCoordinator:
                 else:
                     persisted_cursor = cursor_reader.source_cursor_for(service_id, domain)
         listing_cursor = persisted_cursor if cursor is None else cursor
-        has_discovery_slot = self._control is not None and (
-            getattr(type(self._control), "try_acquire_discovery_slot", None) is not None
-            or "try_acquire_discovery_slot" in vars(self._control)
-        )
-        should_list = True
-        if cursor is None and self._min_discovery_interval_seconds > 0 and has_discovery_slot:
-            if self._control is None:
-                raise RuntimeError("discovery slot support requires a control plane")
-            should_list = bool(
-                getattr(self._control, "try_acquire_discovery_slot")(
-                    service_id,
-                    domain,
-                    partition_id=partition_id,
-                    min_interval_seconds=self._min_discovery_interval_seconds,
-                )
-            )
         has_reinspection = self._control is not None and domain in RUM_SOURCE_DOMAINS
         page: SourceObjectPage | None = None
         if should_list:
@@ -2375,23 +2481,27 @@ class HighScaleWorkerCoordinator:
                 ):
                     observed = (now or datetime.now(UTC)).astimezone(UTC)
                     settled_through = observed.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
-                    advanced = self._control.advance_settled_watermark(
-                        service_id,
-                        domain,
-                        settled_through=settled_through,
-                        source_cursor=next_cursor,
-                        expected_owner=current_owner,
-                        expected_owner_epoch=epoch,
-                    )
-                    logger.info(
-                        "high-scale settled watermark",
-                        extra={
-                            "service_id": service_id,
-                            "domain": domain,
-                            "settled_through": settled_through.isoformat(),
-                            "advanced": advanced is not None,
-                        },
-                    )
+                    if self._last_settled_hour.get((service_id, domain)) != settled_through:
+                        advanced = self._control.advance_settled_watermark(
+                            service_id,
+                            domain,
+                            settled_through=settled_through,
+                            source_cursor=next_cursor,
+                            expected_owner=current_owner,
+                            expected_owner_epoch=epoch,
+                        )
+                        advanced_dt = advanced[0] if isinstance(advanced, tuple) and advanced else advanced
+                        if isinstance(advanced_dt, datetime) and advanced_dt >= settled_through:
+                            self._last_settled_hour[(service_id, domain)] = settled_through
+                        logger.info(
+                            "high-scale settled watermark",
+                            extra={
+                                "service_id": service_id,
+                                "domain": domain,
+                                "settled_through": settled_through.isoformat(),
+                                "advanced": advanced is not None,
+                            },
+                        )
         return PageRun(listing_cursor, next_cursor, len(objects), processed, duplicates, failed, missing)
 
     def flush_archive_snapshot(

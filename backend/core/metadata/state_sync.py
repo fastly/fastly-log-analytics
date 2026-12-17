@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +27,9 @@ from backend.core.metadata.admin_state import (
 from backend.utils.pii_masking import redact_error_text
 
 logger = logging.getLogger(__name__)
+_DR_STATE_LOCK = threading.Lock()
+_LAST_DR_STATE_SIG: dict[tuple[str, str, str], tuple[str, float]] = {}
+_DR_STATE_HEARTBEAT_S = 86400.0
 
 
 def _meta_prefix(source: dict) -> str:
@@ -383,8 +388,19 @@ def export_dr_state(
         s3 = _get_fos_client(source)
         bucket = source["bucket"]
         key = get_dr_state_key(source)
+        comparable = {k: v for k, v in payload.items() if k != "exported_at"}
+        digest = hashlib.sha256(
+            json.dumps(comparable, sort_keys=True, default=_json_default).encode("utf-8")
+        ).hexdigest()
+        cache_key = (service_id, bucket, key)
+        with _DR_STATE_LOCK:
+            prev = _LAST_DR_STATE_SIG.get(cache_key)
+            if prev is not None and prev[0] == digest and (time.monotonic() - prev[1]) < _DR_STATE_HEARTBEAT_S:
+                return payload
         body = json.dumps(payload, default=_json_default).encode("utf-8")
         s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json")
+        with _DR_STATE_LOCK:
+            _LAST_DR_STATE_SIG[cache_key] = (digest, time.monotonic())
         logger.debug(f"[state_sync] Exported DR state to {key}")
         return payload
     except Exception as e:

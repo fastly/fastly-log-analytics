@@ -422,10 +422,10 @@ def _resolve_rum_sync_interval(rum_cfg: dict[str, Any], cfg: dict[str, Any], def
     if rum_log_period is not None:
         try:
             period_val = int(rum_log_period)
-            return max(5, period_val)
+            return max(300, period_val)
         except (ValueError, TypeError):
             pass
-    return max(5, int(default_request_interval))
+    return max(300, int(default_request_interval))
 
 
 def _display_label(src: dict, service_id: str) -> str:

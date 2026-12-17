@@ -12,6 +12,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -33,6 +34,9 @@ from backend.utils.telemetry import parse_iso_utc
 logger = logging.getLogger(__name__)
 
 _TASK_TO_CRON_KEY = {"sync": "cron_sync"}
+_RECONCILE_LOCK = threading.Lock()
+_LAST_RECONCILE_ATTEMPT: dict[str, float] = {}
+_RECONCILE_MIN_INTERVAL_SECONDS = 3600.0
 
 
 def validate_cdn_url(raw: object) -> str:
@@ -921,21 +925,29 @@ def backfill_fastly_edge_writes(source: dict) -> int:
         return 0
 
 
-def reconcile_fastly_stats(source: dict, hours_back: int = 12) -> int:
+def reconcile_fastly_stats(source: dict, hours_back: int = 12, *, force: bool = False) -> int:
     if not svcconfig.is_usage_logging_enabled():
         return 0
     service_id, logging_svc_id = _source_service_id(source), source.get("logging_service_id", "")
     if not service_id or not logging_svc_id or not (api_key := svcconfig.get_fastly_api_key(logging_svc_id)):
         return 0
+    if not force:
+        with _RECONCILE_LOCK:
+            last_attempt = _LAST_RECONCILE_ATTEMPT.get(service_id)
+            if last_attempt is not None and (time.monotonic() - last_attempt) < _RECONCILE_MIN_INTERVAL_SECONDS:
+                return 0
     try:
         from backend.core import metadata as metadata_db
         from backend.core.fastly.client import StatsResponse, fastly_platform_metrics
 
         now_dt = datetime.now(UTC)
-        if latest_recon := metadata_db.get_latest_reconciliation_ts(service_id):
-            latest_dt = parse_iso_utc(latest_recon) if isinstance(latest_recon, str) else None
-            if latest_dt is not None and (now_dt - latest_dt) < timedelta(hours=1):
-                return 0
+        if not force:
+            if latest_recon := metadata_db.get_latest_reconciliation_ts(service_id):
+                latest_dt = parse_iso_utc(latest_recon) if isinstance(latest_recon, str) else None
+                if latest_dt is not None and (now_dt - latest_dt) < timedelta(hours=1):
+                    with _RECONCILE_LOCK:
+                        _LAST_RECONCILE_ATTEMPT[service_id] = time.monotonic()
+                    return 0
         now = floor_utc_hour(now_dt)
         from_ts, to_ts = (
             int((now - timedelta(hours=hours_back)).timestamp()),
@@ -963,7 +975,10 @@ def reconcile_fastly_stats(source: dict, hours_back: int = 12) -> int:
             for rec in StatsResponse.model_validate(payload).data
             if rec.start_time is not None
         ]
-        return metadata_db.reconcile_fastly_stats(service_id, hourly)
+        written = metadata_db.reconcile_fastly_stats(service_id, hourly)
+        with _RECONCILE_LOCK:
+            _LAST_RECONCILE_ATTEMPT[service_id] = time.monotonic()
+        return written
     except Exception as e:
         logger.debug("[usage_log] Fastly stats reconciliation failed: %s", e)
         return 0

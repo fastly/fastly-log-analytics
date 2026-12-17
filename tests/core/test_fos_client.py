@@ -345,6 +345,7 @@ def test_reconcile_fastly_stats_guards_and_fetch():
     )
     assert [(h["class_a"], h["class_b"]) for h in mock_recon.call_args.args[1]] == [(7, 3), (2, 1)]
 
+    fos_mod._LAST_RECONCILE_ATTEMPT.clear()
     with (
         patch("backend.config.is_usage_logging_enabled", return_value=True),
         patch("backend.config.get_fastly_api_key", return_value="tok"),
@@ -354,7 +355,21 @@ def test_reconcile_fastly_stats_guards_and_fetch():
         assert reconcile_fastly_stats({"name": "svc", "logging_service_id": "lsi"}) == 0
 
 
-def test_usage_and_cron_forwarding_helpers():
+@pytest.mark.no_postgres
+@patch("backend.config.is_usage_logging_enabled", return_value=True)
+@patch("backend.config.get_fastly_api_key", return_value="tok")
+def test_reconcile_fastly_stats_skips_repeat_calls_within_hour_even_when_zero_written(_key, _enabled):
+    fos_mod._LAST_RECONCILE_ATTEMPT.clear()
+    src = {"name": "svc-hourly-gate", "logging_service_id": "lsi-hourly"}
+    with (
+        patch("backend.core.metadata.get_latest_reconciliation_ts", return_value=None),
+        patch("backend.core.fastly.client.fastly_platform_metrics", return_value={"data": []}) as mock_metrics,
+        patch("backend.core.metadata.reconcile_fastly_stats", return_value=0),
+    ):
+        assert reconcile_fastly_stats(src) == 0
+        assert reconcile_fastly_stats(src) == 0
+        assert mock_metrics.call_count == 1
+    fos_mod._LAST_RECONCILE_ATTEMPT.clear()
     with (
         patch("backend.config.load_usage_logging_config", return_value={"retention_days": 7}),
         patch("backend.core.metadata.purge_usage_log") as mock_purge,

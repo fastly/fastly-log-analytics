@@ -5221,3 +5221,293 @@ def test_archive_publication_publish_verifies_each_object_once_without_double_re
         "archive/manifests/m-single-read.commit",
     ]
     assert exists_calls == ["archive/manifests/m-single-read.json"]
+
+
+@pytest.mark.no_postgres
+def test_worker_loop_skips_rum_errors_discovery_when_rum_vitals_active() -> None:
+    from backend.high_scale.worker import HighScaleWorkerLoop
+
+    calls: list[tuple[str, bool]] = []
+
+    class _Coord:
+        def run_page(self, *, service_id: str, domain: str, skip_discovery: bool = False):
+            calls.append((domain, skip_discovery))
+            return SimpleNamespace(processed=0)
+
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-rum", _Coord()),),
+        domains=("request", "rum_vitals", "rum_errors"),
+    )
+    loop.run_once()
+    assert ("request", False) in calls
+    assert ("rum_vitals", False) in calls
+    assert ("rum_errors", True) in calls
+
+
+@pytest.mark.no_postgres
+def test_run_page_skips_source_cursor_lookup_when_throttled() -> None:
+    class _ThrottleControl:
+        def __init__(self) -> None:
+            self.cursor_calls = 0
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor="cur-0")
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, partition_id: str = "default", min_interval_seconds: float = 15.0) -> bool:
+            return False
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            self.cursor_calls += 1
+            return "cur-0"
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return ()
+
+    control = _ThrottleControl()
+    lister = MagicMock()
+    coordinator = HighScaleWorkerCoordinator(
+        lister=lister,
+        reader=MagicMock(),
+        controller=MagicMock(),
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="w-1",
+        control_plane=control,
+        min_discovery_interval_seconds=15.0,
+    )
+    coordinator.run_page(service_id="svc-t", domain="request")
+    assert control.cursor_calls == 0
+    lister.list_source_objects.assert_not_called()
+
+
+@pytest.mark.no_postgres
+def test_s3_object_store_put_verified_uses_content_md5_and_etag_without_get() -> None:
+    import hashlib
+
+    from backend.high_scale.archive.manifests import S3ObjectStore
+
+    payload = b"parquet-bytes"
+    expected_etag = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    gets: list[str] = []
+    puts: list[dict[str, Any]] = []
+
+    class _Client:
+        def put_object(self, **kwargs: Any) -> dict[str, str]:
+            puts.append(kwargs)
+            return {"ETag": f'"{expected_etag}"'}
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            gets.append(kwargs["Key"])
+            return {}
+
+        def head_object(self, **kwargs: Any) -> dict[str, Any]:
+            return {"ContentLength": len(payload)}
+
+    store = S3ObjectStore(_Client(), bucket="bkt", prefix="p")
+    store.put_verified("archive/artifacts/a.parquet", payload, "artifact")
+    assert len(puts) == 1 and "ContentMD5" in puts[0]
+    assert gets == []
+    assert store.head_size("archive/artifacts/a.parquet") == len(payload)
+
+
+@pytest.mark.no_postgres
+def test_archive_publication_is_replayable_for_deletion_avoids_parquet_download() -> None:
+    import io
+    from dataclasses import asdict
+
+    from backend.high_scale.archive.manifests import S3ObjectStore, _checksum, _json_bytes
+
+    now = datetime(2026, 9, 10, tzinfo=UTC)
+    payload = b"artifact-body"
+    manifest = replace(
+        _manifest_for("m-del-head", now=now),
+        artifact=ArchiveArtifact(
+            "s3://archive/artifacts/m-del-head.parquet",
+            _checksum(payload),
+            len(payload),
+            10,
+            len(payload),
+            "sha256:events",
+            "request.v1",
+            "normalize.v1",
+        ),
+    )
+    manifest_bytes = _json_bytes(asdict(manifest))
+    commit_bytes = _json_bytes(
+        {
+            "manifest_id": manifest.manifest_id,
+            "manifest_checksum": _checksum(manifest_bytes),
+            "artifact_checksum": manifest.artifact.checksum,
+        }
+    )
+    objects = {
+        f"archive/manifests/{manifest.manifest_id}.json": manifest_bytes,
+        f"archive/manifests/{manifest.manifest_id}.commit": commit_bytes,
+        f"archive/artifacts/{manifest.manifest_id}.parquet": payload,
+    }
+    gets: list[str] = []
+    heads: list[str] = []
+
+    class _Client:
+        def put_object(self, **kwargs: Any) -> dict[str, str]:
+            return {}
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            gets.append(kwargs["Key"])
+            return {"Body": io.BytesIO(objects[kwargs["Key"]])}
+
+        def head_object(self, **kwargs: Any) -> dict[str, Any]:
+            heads.append(kwargs["Key"])
+            return {"ContentLength": len(objects[kwargs["Key"]])}
+
+    pub = ArchivePublication(S3ObjectStore(_Client(), bucket="bkt"))
+    assert pub.is_replayable_for_deletion(manifest.manifest_id) is True
+    assert heads == [f"archive/artifacts/{manifest.manifest_id}.parquet"]
+    assert f"archive/artifacts/{manifest.manifest_id}.parquet" not in gets
+
+
+@pytest.mark.no_postgres
+def test_flush_archive_snapshot_uses_worker_affinity_before_orphan_grace() -> None:
+    from collections.abc import Sequence
+
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    claim_calls: list[tuple[tuple[str, ...], bool]] = []
+
+    class _AffinityControl:
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1)
+
+        def unarchived_appended_summary(self, service_id: str, domain: str):
+            return 2, 100, datetime(2026, 9, 10, 12, 0, 0, tzinfo=UTC)
+
+        def claim_unarchived_appended_sources(
+            self,
+            service_id: str,
+            domain: str,
+            worker_id: str,
+            *,
+            expected_owner_epoch: int,
+            lease_seconds: float = 300.0,
+            limit: int = 500,
+            max_bytes: int | None = None,
+            now: datetime | None = None,
+            preferred_keys: Sequence[str] | None = None,
+            only_preferred: bool = False,
+        ):
+            claim_calls.append((tuple(preferred_keys or ()), bool(only_preferred)))
+            return ()
+
+    control = _AffinityControl()
+    ctrl = HighScaleIngestController(
+        ownership=control,  # type: ignore[arg-type]
+        ledger=control,  # type: ignore[arg-type]
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=MagicMock(),
+        worker_id="worker-a",
+        defer_archive_flush=True,
+    )
+    now_early = datetime(2026, 9, 10, 12, 2, 0, tzinfo=UTC)
+    ctrl.flush_archive_snapshot(service_id="svc-a", domain="request", reader=MagicMock(), snapshot_interval_minutes=5, now=now_early)
+    assert claim_calls == []
+
+    ctrl._cache_pending_payloads("svc-a", "request", [(SourceObjectDescriptor("raw/k1.gz", "sha256:k1", 5), b"hello")])
+    now_due = datetime(2026, 9, 10, 12, 5, 10, tzinfo=UTC)
+    ctrl.flush_archive_snapshot(service_id="svc-a", domain="request", reader=MagicMock(), snapshot_interval_minutes=5, now=now_due)
+    assert claim_calls[-1] == (("raw/k1.gz",), True)
+
+    now_orphan = datetime(2026, 9, 10, 12, 6, 15, tzinfo=UTC)
+    ctrl.flush_archive_snapshot(service_id="svc-a", domain="request", reader=MagicMock(), snapshot_interval_minutes=5, now=now_orphan)
+    assert claim_calls[-1] == (("raw/k1.gz",), False)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_adapter_skips_pre_insert_count_for_new_batches() -> None:
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.query import decode_source_object
+
+    source = ArchiveSourceObject("svc-ch", "request", "raw/request/test.json", "sha256:test", 100)
+    decoded = decode_source_object(
+        source,
+        b'{"timestamp":"2026-09-10T00:00:00Z","client_ip":"1.2.3.4","request":"GET / HTTP/1.1","status":200,"url":"/","method":"GET","service_id":"svc-ch"}\n',
+        transform_version="normalize.v1",
+    )
+    batch = HighScaleBatch("fresh-batch-1", "svc-ch", "request", "1", decoded.events)
+
+    class _CountingClickHouse:
+        def __init__(self) -> None:
+            self.count_queries = 0
+            self.inserted_fact_rows = 0
+
+        def execute(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "FROM high_scale_batch_publications" in sql:
+                return []
+            if "SELECT count() AS row_count" in sql:
+                self.count_queries += 1
+                return [{"row_count": self.inserted_fact_rows}]
+            raise AssertionError(sql)
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+            if table != "high_scale_batch_publications":
+                self.inserted_fact_rows += len(rows)
+
+    client = _CountingClickHouse()
+    ClickHouseBatchAdapter(client).insert(batch)
+    assert client.count_queries == 1
+
+
+@pytest.mark.no_postgres
+def test_coordinator_caches_settled_through_hour_within_same_utc_hour() -> None:
+    settled_calls: list[datetime] = []
+
+    class _SettledControl:
+        def __init__(self) -> None:
+            self.cursor = f"{TERMINAL_SOURCE_CURSOR_PREFIX}raw/1.gz"
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor=self.cursor)
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            return self.cursor
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, partition_id: str = "default", min_interval_seconds: float = 15.0) -> bool:
+            return True
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return ()
+
+        def advance_source_cursor(self, service_id: str, cursor: str, **kwargs: object) -> None:
+            self.cursor = cursor
+
+        def advance_settled_watermark(
+            self,
+            service_id: str,
+            domain: str,
+            *,
+            settled_through: datetime,
+            source_cursor: str,
+            expected_owner: str,
+            expected_owner_epoch: int,
+        ):
+            settled_calls.append(settled_through)
+            return settled_through, 1
+
+    class _EmptyLister:
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            return SourceObjectPage((), None)
+
+    control = _SettledControl()
+    coord = HighScaleWorkerCoordinator(
+        lister=_EmptyLister(),
+        reader=MagicMock(),
+        controller=MagicMock(),
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="w-settled",
+        control_plane=control,
+    )
+    t1 = datetime(2026, 9, 10, 12, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 9, 10, 12, 20, 0, tzinfo=UTC)
+    coord.run_page(service_id="svc-settled", domain="request", now=t1)
+    coord.run_page(service_id="svc-settled", domain="request", now=t2)
+    assert settled_calls == [datetime(2026, 9, 10, 11, 0, 0, tzinfo=UTC)]

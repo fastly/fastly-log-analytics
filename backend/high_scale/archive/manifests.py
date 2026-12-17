@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -264,6 +266,42 @@ class S3ObjectStore:
     def put(self, key: str, payload: bytes) -> None:
         self._client.put_object(Bucket=self._bucket, Key=self._key(key), Body=payload)
 
+    def head_size(self, key: str) -> int | None:
+        try:
+            response = self._client.head_object(Bucket=self._bucket, Key=self._key(key))
+        except Exception as exc:
+            if _is_not_found(exc):
+                return None
+            raise
+        if isinstance(response, Mapping) and response.get("ContentLength") is not None:
+            return int(response["ContentLength"])
+        return None
+
+    def put_verified(self, key: str, payload: bytes, label: str = "object") -> None:
+        resolved_key = self._key(key)
+        md5_digest = hashlib.md5(payload, usedforsecurity=False)
+        content_md5 = base64.b64encode(md5_digest.digest()).decode("ascii")
+        expected_etag = md5_digest.hexdigest().lower()
+        try:
+            response = self._client.put_object(
+                Bucket=self._bucket, Key=resolved_key, Body=payload, ContentMD5=content_md5
+            )
+        except TypeError:
+            self.put(key, payload)
+            if self.get(key) != payload:
+                raise ValueError(f"{label} verification failed after upload")
+            return
+        if isinstance(response, Mapping):
+            raw_etag = response.get("ETag")
+            if isinstance(raw_etag, str):
+                etag = raw_etag.strip().strip('"').lower()
+                if "-" not in etag and _HEX_32_RE.fullmatch(etag):
+                    if etag != expected_etag:
+                        raise ValueError(f"{label} verification failed after upload")
+                    return
+        if self.get(key) != payload:
+            raise ValueError(f"{label} verification failed after upload")
+
     def get(self, key: str, *, max_bytes: int = 128 * 1024 * 1024) -> bytes:
         resolved_key = self._key(key)
         response = self._client.get_object(Bucket=self._bucket, Key=resolved_key)
@@ -398,6 +436,10 @@ class ArchivePublication:
         self._store = store
 
     def _put_verified(self, key: str, payload: bytes, label: str) -> None:
+        put_verified = getattr(self._store, "put_verified", None)
+        if callable(put_verified):
+            put_verified(key, payload, label)
+            return
         self._store.put(key, payload)
         if self._store.get(key) != payload:
             raise ValueError(f"{label} verification failed after upload")
@@ -419,7 +461,7 @@ class ArchivePublication:
             for key in tail:
                 self._store.delete(key)
 
-    def publish(self, manifest: ArchiveManifest, artifact: bytes) -> PublicationResult:
+    def publish(self, manifest: ArchiveManifest, artifact: bytes, *, skip_precheck: bool = False) -> PublicationResult:
         manifest.validate()
         artifact_key = _artifact_key(manifest.artifact.uri)
         manifest_key = f"archive/manifests/{manifest.manifest_id}.json"
@@ -429,7 +471,7 @@ class ArchivePublication:
         if len(artifact) != manifest.artifact.size_bytes:
             raise ValueError("artifact size does not match manifest")
 
-        if self.is_replayable(manifest.manifest_id):
+        if not skip_precheck and self.is_replayable(manifest.manifest_id):
             return PublicationResult(
                 manifest.manifest_id, PublicationState.MANIFEST_COMMITTED, artifact_key, manifest_key, commit_key
             )
@@ -484,11 +526,15 @@ class ArchivePublication:
     def read_committed_manifest(self, manifest_id: str) -> ArchiveManifest | None:
         manifest_key = f"archive/manifests/{manifest_id}.json"
         commit_key = f"archive/manifests/{manifest_id}.commit"
-        if not self._store.exists(manifest_key) or not self._store.exists(commit_key):
-            return None
         try:
             manifest_payload = self._store.get(manifest_key)
-            commit = json.loads(self._store.get(commit_key))
+            commit_payload = self._store.get(commit_key)
+        except Exception as exc:
+            if isinstance(exc, KeyError) or _is_not_found(exc):
+                return None
+            raise
+        try:
+            commit = json.loads(commit_payload)
             if not isinstance(commit, dict):
                 logger.warning("archive_manifest_commit_not_dict", manifest_id=manifest_id)
                 return None
@@ -506,6 +552,16 @@ class ArchivePublication:
         except (KeyError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             logger.warning("archive_manifest_commit_invalid", manifest_id=manifest_id, error=str(exc))
             return None
+
+    def is_replayable_for_deletion(self, manifest_id: str) -> bool:
+        head_size = getattr(self._store, "head_size", None)
+        if not callable(head_size):
+            return self.is_replayable(manifest_id)
+        manifest = self.read_committed_manifest(manifest_id)
+        if manifest is None:
+            return False
+        size = head_size(_artifact_key(manifest.artifact.uri))
+        return size is not None and int(size) == manifest.artifact.size_bytes
 
     def list_committed_manifests(self, *, service_id: str | None = None) -> list[ArchiveManifest]:
         prefix = "archive/manifests/"
@@ -596,6 +652,9 @@ def _json_default(value: Any) -> str:
     if isinstance(value, datetime):
         return value.isoformat()
     raise TypeError(f"cannot serialize {type(value).__name__}")
+
+
+_HEX_32_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def _is_not_found(exc: Exception) -> bool:

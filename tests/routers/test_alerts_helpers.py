@@ -283,3 +283,29 @@ def test_assets_repository_shim_and_evaluate_hook() -> None:
     assert assets_repo.evaluate_alert is None
     assert getattr(repos_pkg, "alerts", None) is assets_repo
     assert getattr(repos_pkg, "usage", None) is assets_repo
+
+
+def test_evaluate_alert_shares_max_ts_across_tick_and_caches_zscore_baseline() -> None:
+    now = datetime.now(UTC).replace(microsecond=0)
+    queries: list[str] = []
+
+    def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "SELECT max(event_timestamp)" in sql:
+            return [{"max_ts": now - timedelta(minutes=1), "cnt": 200}]
+        if "stddevSamp(val)" in sql:
+            return [{"mean_val": 10.0, "stddev_val": 2.0}]
+        return [{"val": 12.0, "req_count": 100}]
+
+    client = _ScriptedClickHouseClient(handler)
+    a1 = _make_alert(evaluation_type="anomaly_zscore", baseline_period_days=7, zscore_threshold=3.0).model_dump()
+    a2 = _make_alert(evaluation_type="anomaly_zscore", baseline_period_days=7, zscore_threshold=3.0).model_dump()
+    tick_state: dict[str, Any] = {}
+    with (
+        patch.object(alerts_mod, "_resolve_ch_client", return_value=client),
+        patch.object(alerts_mod, "visible_publication_fence_sql", return_value="1=1"),
+    ):
+        alerts_mod._evaluate_alert("svc-zs-cache", {"name": "prod"}, a1, _tick_state=tick_state)
+        alerts_mod._evaluate_alert("svc-zs-cache", {"name": "prod"}, a2, _tick_state=tick_state)
+    assert sum(1 for sql in queries if "SELECT max(event_timestamp)" in sql) == 1
+    assert sum(1 for sql in queries if "stddevSamp(val)" in sql) == 1

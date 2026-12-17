@@ -186,7 +186,7 @@ def test_crawler_disparity_uses_prewhere_single_regex_stem_and_ua_prefilter() ->
     assert f"FROM request_facts PREWHERE {det.prewhere} WHERE " in rendered
 
 
-def test_s3_lister_should_backscan_minute_allows_12_with_1_5s_cooldown(
+def test_s3_lister_should_backscan_minute_allows_2_with_1_5s_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_now = {"t": 100.0}
@@ -199,9 +199,8 @@ def test_s3_lister_should_backscan_minute_allows_12_with_1_5s_cooldown(
     fake_now["t"] += 1.4
     assert lister._should_backscan_minute(key) is False
 
-    for _ in range(11):
-        fake_now["t"] += 1.5
-        assert lister._should_backscan_minute(key) is True
+    fake_now["t"] += 1.5
+    assert lister._should_backscan_minute(key) is True
 
     fake_now["t"] += 10.0
     assert lister._should_backscan_minute(key) is False

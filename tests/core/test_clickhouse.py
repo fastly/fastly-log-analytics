@@ -1378,6 +1378,9 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
     cl2 = MagicMock()
     schema.maintain_clickhouse_system_tables(cl2)
     assert cl2.execute.call_count == 9
+    cl_trunc_only = MagicMock()
+    schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)
+    assert cl_trunc_only.execute.call_count == 3
 
     cl = MagicMock()
     with (

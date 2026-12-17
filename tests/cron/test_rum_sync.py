@@ -23,6 +23,17 @@ from backend.cron.jobs.rum_ledger import (
     sweep_rum_ledger_once,
 )
 from backend.cron.jobs.rum_sync import _faro_purge_surrogate_key, _reconcile_faro_bundle
+
+
+@pytest.fixture(autouse=True)
+def _reset_faro_intact_cache():
+    from backend.cron.jobs import rum_sync as _rs_mod
+
+    _rs_mod._LAST_FARO_INTACT_OK.clear()
+    yield
+    _rs_mod._LAST_FARO_INTACT_OK.clear()
+
+
 from backend.cron.scheduler import (
     CronHeartbeat,
     Scheduler,
@@ -120,6 +131,15 @@ def test_reconcile_faro_bundle_restores_when_bundle_corrupt(monkeypatch):
     assert ok is True
     dl_mock.assert_awaited_once_with("svc-1", "2.2.2", "tok-123", expected_current_version="2.2.2")
     purge_mock.assert_called_once_with("svc-1", "tok-123")
+
+
+def test_reconcile_faro_bundle_throttles_repeat_head_checks(monkeypatch):
+    cfg = _rum_cfg(True, faro_last_upstream_check=time.time())
+    monkeypatch.setattr("backend.config.load_config", lambda sid: cfg)
+    with patch("backend.provision.rum_assets.faro_bundle_intact", return_value=True) as intact_mock:
+        assert _reconcile_faro_bundle("svc-throttle", run_id=21) is True
+        assert _reconcile_faro_bundle("svc-throttle", run_id=22) is True
+        assert intact_mock.call_count == 1
 
 
 def test_reconcile_faro_bundle_returns_false_when_restore_fails(monkeypatch):

@@ -437,7 +437,12 @@ def enrich_batch(limit: int | None = None) -> dict:
         _run_async_resolve(stale_ips)
 
     try:
-        discovered = _discover_new_ips(max_new=500)
+        discovered = _discover_new_ips(max_new=500, hours=1)
+    except TypeError:
+        try:
+            discovered = _discover_new_ips(max_new=500)
+        except Exception as e:
+            logger.error("[rdns_cache] Discovery pass failed: %s", e)
     except Exception as e:
         logger.error("[rdns_cache] Discovery pass failed: %s", e)
 
@@ -547,7 +552,7 @@ def _select_stale_ips(*, limit: int) -> list[tuple[str]]:
             con.close()
 
 
-def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
+def _discover_new_ips_gen(max_new: int = 500, days: int = 30, hours: int | None = None):
     """Query all ClickHouse sources for IPs not yet in the rDNS cache.
     Yields progress events.
     """
@@ -588,11 +593,12 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
             continue
         yield {"type": "status", "message": f"Scanning {svc_id}..."}
         try:
+            lookback_clause = f"INTERVAL {int(hours)} HOUR" if hours is not None else f"INTERVAL {int(days)} DAY"
             rows = client.execute(
                 f"SELECT DISTINCT client_ip FROM request_facts "
                 f"WHERE service_id = {{service_id:String}} "
                 f"AND client_ip != '' "
-                f"AND event_timestamp >= now() - INTERVAL {int(days)} DAY "
+                f"AND event_timestamp >= now() - {lookback_clause} "
                 f"LIMIT {int(remaining * 2)}",
                 {"service_id": svc_id},
             )
@@ -640,9 +646,9 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30):
     yield {"type": "count", "count": len(new_ips)}
 
 
-def _discover_new_ips(max_new: int = 500, days: int = 30) -> int:
+def _discover_new_ips(max_new: int = 500, days: int = 30, hours: int | None = None) -> int:
     count = 0
-    for event in _discover_new_ips_gen(max_new, days):
+    for event in _discover_new_ips_gen(max_new, days, hours=hours):
         if event["type"] == "count":
             count = event["count"]
     return count

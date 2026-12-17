@@ -386,7 +386,8 @@ def test_gap_heal_triggers_full_sweep_and_throttles_subsequent_runs(monkeypatch,
 
 
 def test_sweep_ledger_once_aggregates_request_domain(monkeypatch, stub_source):
-    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", lambda sid, **kw: 7)
+    disc = MagicMock(return_value=7)
+    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", disc)
     fake_ctrl = MagicMock()
     fake_ctrl.expired_claims.return_value = ["c1"]
     fake_ctrl.operational_snapshot.return_value = {
@@ -397,10 +398,11 @@ def test_sweep_ledger_once_aggregates_request_domain(monkeypatch, stub_source):
     }
     monkeypatch.setattr("backend.cron.jobs.rum_ledger.PostgresControlPlane", lambda: fake_ctrl)
     summary = sweep_ledger_once("svc-1")
+    disc.assert_not_called()
     assert summary == {
         "reclaimed": 1,
         "redispatched": 1,
-        "discovered": 7,
+        "discovered": 0,
         "dead_letter": 2,
     }
 
@@ -422,10 +424,12 @@ def test_sweep_ledger_uses_count_sources_by_status_without_operational_snapshot(
         def operational_snapshot(self, service_id: str):
             raise AssertionError("operational_snapshot must not be called when count_sources_by_status exists")
 
-    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", lambda sid, **kw: 3)
+    disc = MagicMock(return_value=3)
+    monkeypatch.setattr("backend.cron.jobs.rum_ledger._discover_high_scale_prefix", disc)
     monkeypatch.setattr("backend.cron.jobs.rum_ledger.PostgresControlPlane", _NarrowControl)
     summary = sweep_rum_ledger_once("svc-1")
-    assert summary == {"reclaimed": 0, "redispatched": 0, "discovered": 3, "dead_letter": 4}
+    disc.assert_not_called()
+    assert summary == {"reclaimed": 0, "redispatched": 0, "discovered": 0, "dead_letter": 4}
 
 
 def test_run_ledger_sweep_records_summary(monkeypatch, stub_sync_env):

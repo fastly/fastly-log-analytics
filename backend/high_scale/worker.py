@@ -148,7 +148,7 @@ class HighScaleWorkerLoop:
         publication_retry_interval_seconds: float = 30.0,
         publication_retry_limit: int = 4,
         snapshot_interval_loader: Callable[[str], int] | None = None,
-        archive_flush_check_interval_seconds: float = 10.0,
+        archive_flush_check_interval_seconds: float = 30.0,
         refresh_fn: Callable[
             [],
             tuple[
@@ -196,6 +196,8 @@ class HighScaleWorkerLoop:
         self._deletion_thread: Thread | None = None
         self._last_deletion_sweep = 0.0
         self._last_system_cleanup = 0.0
+        self._last_ch_system_cleanup = 0.0
+        self._last_ch_ttl_maintenance = 0.0
         self._publication_retry_interval_seconds = publication_retry_interval_seconds
         self._publication_retry_limit = publication_retry_limit
         self._last_publication_retry: float | None = None
@@ -271,7 +273,12 @@ class HighScaleWorkerLoop:
                     continue
             try:
                 with process_context_scope(f"worker:ingest:{domain}"):
-                    page = coordinators[service_id].run_page(service_id=service_id, domain=domain)
+                    if domain == "rum_errors" and "rum_vitals" in self._domains:
+                        page = coordinators[service_id].run_page(
+                            service_id=service_id, domain=domain, skip_discovery=True
+                        )
+                    else:
+                        page = coordinators[service_id].run_page(service_id=service_id, domain=domain)
             except Exception as exc:
                 _worker_logger.exception(
                     "high-scale worker page failed", extra={"service_id": service_id, "domain": domain}
@@ -347,7 +354,9 @@ class HighScaleWorkerLoop:
         if not targets or (self._deletion_thread is not None and self._deletion_thread.is_alive()):
             return
         now = time.time()
-        min_interval = min(30.0, self._interval_seconds * 15.0)
+        sweeper_intervals = [float(getattr(sw, "_min_sweep_interval_seconds", 0.0) or 0.0) for _, sw in targets]
+        sweeper_floor = min((v for v in sweeper_intervals if v > 0), default=0.0)
+        min_interval = max(min(30.0, self._interval_seconds * 15.0), sweeper_floor)
         if self._last_deletion_sweep > 0.0 and now - self._last_deletion_sweep < min_interval:
             return
         self._last_deletion_sweep = now
@@ -413,12 +422,28 @@ class HighScaleWorkerLoop:
                     _worker_logger.debug("periodic usage log cleanup failed", extra={"service_id": service_id})
             if not ran_any_cleanup:
                 return
+            if self._last_ch_system_cleanup > 0.0 and (now - self._last_ch_system_cleanup) < 3600.0:
+                return
             try:
+                import inspect
+
                 from backend.core.clickhouse import get_clickhouse_client, maintain_clickhouse_system_tables
 
                 client = get_clickhouse_client()
                 if client is not None:
-                    maintain_clickhouse_system_tables(client)
+                    apply_ttl = self._last_ch_ttl_maintenance == 0.0 or (now - self._last_ch_ttl_maintenance) >= 86400.0
+                    sig_params: Mapping[str, Any]
+                    try:
+                        sig_params = inspect.signature(maintain_clickhouse_system_tables).parameters
+                    except (TypeError, ValueError):
+                        sig_params = {}
+                    if "apply_ttl" in sig_params:
+                        maintain_clickhouse_system_tables(client, apply_ttl=apply_ttl)
+                    else:
+                        maintain_clickhouse_system_tables(client)
+                    self._last_ch_system_cleanup = now
+                    if apply_ttl:
+                        self._last_ch_ttl_maintenance = now
             except Exception:
                 _worker_logger.debug("periodic clickhouse system tables maintenance failed")
 

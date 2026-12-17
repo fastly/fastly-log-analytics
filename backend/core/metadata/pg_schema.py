@@ -769,11 +769,9 @@ def cleanup_metadata(
 
     total_steps = len(_CLEANUP_TABLES) + 2
 
-    def _snapshot_counts(only_tables: set[str] | None = None) -> dict[str, int]:
+    def _snapshot_counts() -> dict[str, int]:
         counts: dict[str, int] = {}
         for table, _, _ in _CLEANUP_TABLES:
-            if only_tables is not None and table not in only_tables:
-                continue
             try:
                 if table == "ingested_files":
                     t_where, t_params = _tenant_where_clause(table, service_id)
@@ -905,9 +903,7 @@ def cleanup_metadata(
         }
     )
 
-    changed_tables = {t for t, n in deleted.items() if n > 0}
-    recounted = _snapshot_counts(changed_tables) if changed_tables else {}
-    after = {table: recounted[table] if table in recounted else before[table] for table, _, _ in _CLEANUP_TABLES}
+    after = {table: max(0, before[table] - deleted.get(table, 0)) for table, _, _ in _CLEANUP_TABLES}
     _emit(
         {
             "type": "progress",

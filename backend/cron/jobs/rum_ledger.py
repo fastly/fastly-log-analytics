@@ -131,7 +131,7 @@ def _sweep_high_scale_ledger(service_id: str, *, domain: str, run_id: int | None
     control = PostgresControlPlane()
     control.initialize_owner(service_id, owner="high_scale", source_cursor=INITIAL_SOURCE_CURSOR)
     expired = control.expired_claims(service_id, domain, limit=MAX_SOURCE_PAGE_SIZE)
-    discovered = _discover_high_scale_prefix(service_id, domain=domain)
+    discovered = 0
     if getattr(type(control), "count_sources_by_status", None) is not None:
         dead_letter = int(control.count_sources_by_status(service_id, domain, "source_missing"))
     else:

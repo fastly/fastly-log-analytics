@@ -8,6 +8,8 @@ import time
 from backend import config as svcconfig
 
 logger = logging.getLogger("backend.scheduler")
+_LAST_FARO_INTACT_OK: dict[tuple[str, str], float] = {}
+_FARO_INTACT_CHECK_INTERVAL_S = 1800.0
 
 
 def _faro_purge_surrogate_key(logging_service_id: str, token: str) -> None:
@@ -141,7 +143,19 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
                 svcconfig.mutate_config(service_id, _restore_faro_pin)
                 return False
 
-        if not faro_bundle_intact(cfg, pinned_version):
+        faro_cache_key = (service_id, pinned_version)
+        last_intact_ok = _LAST_FARO_INTACT_OK.get(faro_cache_key)
+        intact = (
+            True
+            if last_intact_ok is not None and (time.monotonic() - last_intact_ok) < _FARO_INTACT_CHECK_INTERVAL_S
+            else faro_bundle_intact(cfg, pinned_version)
+        )
+        if intact:
+            _LAST_FARO_INTACT_OK.setdefault(faro_cache_key, time.monotonic())
+            if last_intact_ok is None or (time.monotonic() - last_intact_ok) >= _FARO_INTACT_CHECK_INTERVAL_S:
+                _LAST_FARO_INTACT_OK[faro_cache_key] = time.monotonic()
+        else:
+            _LAST_FARO_INTACT_OK.pop(faro_cache_key, None)
             report(f"Faro bundle v{pinned_version} missing/corrupt in FOS, restoring")
             if not _upload_and_purge(
                 pinned_version,
@@ -150,6 +164,7 @@ def _reconcile_faro_bundle(service_id: str, run_id: int | None) -> bool:
                 "Faro bundle restore",
             ):
                 return False
+            _LAST_FARO_INTACT_OK[faro_cache_key] = time.monotonic()
 
         # 2. Throttled upstream drift check. Reload cfg first so the timestamp write
         # below doesn't clobber a freshly restored faro_content_hash.

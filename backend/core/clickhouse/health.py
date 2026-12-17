@@ -561,23 +561,21 @@ def _record_schema(identity: str) -> None:
         )
 
 
-def maintain_clickhouse_system_tables(client: ClickHouseClient) -> None:
+def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bool = True) -> None:
     """Ensure internal system tables do not accumulate unbounded parts and trigger merge OOMs."""
     log = logging.getLogger("backend.core.clickhouse")
-    for profiler_tbl in ("trace_log", "processors_profile_log"):
+    for profiler_tbl in ("trace_log", "processors_profile_log", "metric_log"):
         try:
             client.execute(f"TRUNCATE TABLE IF EXISTS system.{profiler_tbl}")
         except Exception as e:
             log.debug("Failed to truncate system.%s: %s", profiler_tbl, e)
 
-    for tbl in ("metric_log", "asynchronous_metric_log", "text_log", "query_log", "part_log", "error_log", "trace_log"):
+    if not apply_ttl:
+        return
+
+    for tbl in ("asynchronous_metric_log", "text_log", "query_log", "part_log", "error_log", "trace_log"):
         try:
-            sql = (
-                "TRUNCATE TABLE IF EXISTS system.metric_log"
-                if tbl == "metric_log"
-                else f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY"
-            )
-            client.execute(sql)
+            client.execute(f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY")
         except Exception as e:
             log.debug("Failed to alter TTL on system.%s: %s", tbl, e)
 

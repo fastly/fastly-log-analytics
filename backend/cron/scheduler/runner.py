@@ -200,7 +200,7 @@ class Scheduler:
             elif sync_cfg.get("interval_seconds"):
                 interval_seconds = max(5, int(sync_cfg["interval_seconds"]))
             else:
-                interval_seconds = max(5, log_period)
+                interval_seconds = max(300, log_period)
             if request_sync_enabled:
                 job_id = f"log_discovery_{service_id}"
                 seen_ids.add(job_id)
@@ -281,7 +281,11 @@ class Scheduler:
                     )
             alerts_cfg = prov.get("cron_alerts", {})
             alerts_enabled = alerts_cfg.get("enabled", True)
-            alerts_seconds = int(alerts_cfg.get("interval_seconds") or log_period)
+            alerts_seconds = (
+                max(5, int(alerts_cfg["interval_seconds"]))
+                if alerts_cfg.get("interval_seconds")
+                else max(60, log_period)
+            )
             self._register_alerts_evaluation_job(service_id, alerts_seconds, seen_ids, enabled=alerts_enabled)
             full_sweep_cfg = prov.get("cron_full_sweep", {})
             if request_sync_enabled and full_sweep_cfg.get("enabled", True):
@@ -306,7 +310,7 @@ class Scheduler:
             has_logging_svc = bool(cfg.get("logging_service_id") or cfg.get("service_id"))
             if request_sync_enabled and heal_cfg.get("enabled", True) and has_logging_svc:
                 heal_job_id = f"gap_heal_{service_id}"
-                interval_mins = int(heal_cfg.get("interval_minutes", 30))
+                interval_mins = int(heal_cfg.get("interval_minutes", 60))
                 self._register_reschedulable_job(
                     heal_job_id,
                     _run_gap_heal,

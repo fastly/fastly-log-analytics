@@ -121,6 +121,17 @@ _BACKFILL_MAX_WINDOW = timedelta(days=7)
 # Staying well under that pass's 5-minute lookback keeps the minutes that land
 # meanwhile inside the next periodic scan.
 _BACKFILL_MAX_SECONDS = 180.0
+_LAST_USAGE_CLEANUP: dict[str, float] = {}
+_USAGE_CLEANUP_INTERVAL_SECONDS = 3600.0
+
+
+def _should_run_usage_cleanup(service_id: str) -> bool:
+    now = time.monotonic()
+    last = _LAST_USAGE_CLEANUP.get(service_id)
+    if last is not None and (now - last) < _USAGE_CLEANUP_INTERVAL_SECONDS:
+        return False
+    _LAST_USAGE_CLEANUP[service_id] = now
+    return True
 
 
 def _backfill_window(start_time: str | None, end_time: str | None, now: datetime) -> tuple[datetime, datetime]:
@@ -365,7 +376,8 @@ def _run_log_discovery_cron(
                             logger.info("[usage_log] %s: %s", service_id, msg_fn(count))
                 except Exception as e:
                     logger.warning("[usage_log] %s failed for %s: %s", log_label, service_id, e)
-            run_usage_log_cleanup(service_id)
+            if _should_run_usage_cleanup(service_id):
+                run_usage_log_cleanup(service_id)
         except Exception as e:
             logger.warning("[scheduler] %s: usage_log phase failed: %s", service_id, e)
         _record_heavy_refresh_cost(service_id, time.time() - _t0)

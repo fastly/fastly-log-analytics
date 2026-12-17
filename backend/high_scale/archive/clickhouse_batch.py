@@ -198,7 +198,11 @@ class BaseClickHouseBatchAdapter:
             version = 1
 
         expected = len(batch.rows)
-        existing_rows = self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+        existing_rows = (
+            0
+            if existing is None
+            else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+        )
         if existing_rows not in (0, expected):
             if existing is not None:
                 expired_candidates = _count_ttl_expired_rows(table, columns, mapped_rows)

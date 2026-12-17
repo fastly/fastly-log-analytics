@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -72,6 +73,19 @@ def _get_relative_time_range(ts_str: str) -> str:
 
     mins = math.ceil(seconds / 900) * 15
     return f"-{max(mins, 1)}min"
+
+
+_LAST_NGWAF_CLEANUP: dict[str, float] = {}
+_NGWAF_CLEANUP_INTERVAL_S = 3600.0
+
+
+def _should_cleanup_ngwaf_bots(service_id: str) -> bool:
+    now = time.monotonic()
+    last = _LAST_NGWAF_CLEANUP.get(service_id)
+    if last is not None and (now - last) < _NGWAF_CLEANUP_INTERVAL_S:
+        return False
+    _LAST_NGWAF_CLEANUP[service_id] = now
+    return True
 
 
 def _extract_bot_record(r: dict) -> dict | None:
@@ -434,7 +448,7 @@ def _run_ngwaf_bot_sync(service_id: str) -> None:
                 if run.elapsed() >= 240:
                     budget_exceeded = True
                     break
-            deleted = cleanup_old_bots(retention_days)
+            deleted = cleanup_old_bots(retention_days) if _should_cleanup_ngwaf_bots(service_id) else 0
             budget_note = " (budget reached — will continue next run)" if budget_exceeded else ""
             summary = f"Synced {total_records} bot record(s){budget_note}, cleaned {deleted} old row(s)."
             run.success(summary, files_downloaded=total_records)
@@ -445,17 +459,16 @@ def _run_ngwaf_bot_sync(service_id: str) -> None:
                 job = get_scheduler().get_job(f"ngwaf_sync_{service_id}")
                 if job:
                     base_mins = max(1, int(prov.get("cron_ngwaf", {}).get("interval_mins", 5)))
-                    if budget_exceeded or total_records >= 500:
-                        expedited_mins = max(1, min(2, base_mins))
-                        job.reschedule("interval", minutes=expedited_mins)
-                        logger.info(
-                            "👾 [ngwaf_sync] %s: High NGWAF volume (%d records) — expedited next run to %dm.",
-                            svc_display,
-                            total_records,
-                            expedited_mins,
-                        )
-                    else:
-                        job.reschedule("interval", minutes=base_mins)
+                    target_mins = max(1, min(2, base_mins)) if (budget_exceeded or total_records >= 500) else base_mins
+                    if getattr(getattr(job, "trigger", None), "interval", None) != timedelta(minutes=target_mins):
+                        job.reschedule("interval", minutes=target_mins)
+                        if target_mins != base_mins:
+                            logger.info(
+                                "👾 [ngwaf_sync] %s: High NGWAF volume (%d records) — expedited next run to %dm.",
+                                svc_display,
+                                total_records,
+                                target_mins,
+                            )
             except Exception:
                 pass
         except Exception as e:
@@ -588,11 +601,20 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
         evaluated_items: list[tuple[dict, bool, str | None]] = []
         eval_ts = datetime.now(UTC).isoformat()
         repo_eval = getattr(alert_repo, "evaluate_alert", None)
+        eval_tick_state: dict[str, Any] = {}
+        try:
+            eval_accepts_tick_state = "_tick_state" in inspect.signature(_evaluate_alert).parameters
+        except (TypeError, ValueError):
+            eval_accepts_tick_state = False
         for alert in enabled_alerts:
             try:
                 if repo_eval is not None:
                     fired, webhook_url, payload, max_ts = repo_eval(
                         None, src, alert, display_name=display_name, service_id=service_id
+                    )
+                elif eval_accepts_tick_state:
+                    fired, webhook_url, payload, max_ts = _evaluate_alert(
+                        service_id, src, alert, display_name=display_name, _tick_state=eval_tick_state
                     )
                 else:
                     fired, webhook_url, payload, max_ts = _evaluate_alert(
@@ -625,9 +647,6 @@ def _run_service_alerts_evaluation(service_id: str) -> None:
             if triggered_items:
                 for alert, _, _, max_ts in triggered_items:
                     alert_repo.update_last_triggered(service_id, alert["id"], max_ts)
-                from backend.core.metadata.base import export_admin_state
-
-                export_admin_state(service_id)
                 for alert, webhook_url, payload, _ in triggered_items:
                     if webhook_url and payload:
                         try:

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -252,11 +255,19 @@ def _missing_fields_for_alert(service_id: str, metric: str, eval_scope: str) -> 
     return [field for field in required if field not in active]
 
 
+_ZSCORE_BASELINE_LOCK = threading.Lock()
+_ZSCORE_BASELINE_CACHE: OrderedDict[tuple[Any, ...], tuple[float, float, float]] = OrderedDict()
+_ZSCORE_BASELINE_TTL_S = 3600.0
+_ZSCORE_BASELINE_MAX_ENTRIES = 512
+
+
 def _evaluate_alert(
     service_id: str,
     src: dict[str, Any],
     alert: dict[str, Any],
     display_name: str = "",
+    *,
+    _tick_state: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None, str | None]:
     from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
@@ -291,22 +302,32 @@ def _evaluate_alert(
         client = _resolve_ch_client(service_id)
         fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
         now_utc = datetime.now(UTC)
-        max_rows = client.execute(
-            f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
-            f"WHERE service_id={{service_id:String}} AND {fence} "
-            f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
-            {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
-        )
-        if not max_rows or not int(max_rows[0].get("cnt") or 0):
-            return False, None, None, None
-        raw_max_ts = max_rows[0].get("max_ts")
-        if not raw_max_ts:
-            return False, None, None, None
-        max_ts_dt = parse_iso_utc(str(raw_max_ts)) if isinstance(raw_max_ts, str) else ensure_utc(raw_max_ts)
+        max_ts_dt: datetime | None = _tick_state.get("max_ts") if _tick_state is not None else None
         if max_ts_dt is None:
-            return False, None, None, None
-        if (now_utc - max_ts_dt) > timedelta(minutes=30):
-            return False, None, None, None
+            if _tick_state is not None and _tick_state.get("no_data"):
+                return False, None, None, None
+            max_rows = client.execute(
+                f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
+                f"WHERE service_id={{service_id:String}} AND {fence} "
+                f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
+                {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
+            )
+            if not max_rows or not int(max_rows[0].get("cnt") or 0):
+                if _tick_state is not None:
+                    _tick_state["no_data"] = True
+                return False, None, None, None
+            raw_max_ts = max_rows[0].get("max_ts")
+            if not raw_max_ts:
+                if _tick_state is not None:
+                    _tick_state["no_data"] = True
+                return False, None, None, None
+            max_ts_dt = parse_iso_utc(str(raw_max_ts)) if isinstance(raw_max_ts, str) else ensure_utc(raw_max_ts)
+            if max_ts_dt is None or (now_utc - max_ts_dt) > timedelta(minutes=30):
+                if _tick_state is not None:
+                    _tick_state["no_data"] = True
+                return False, None, None, None
+            if _tick_state is not None:
+                _tick_state["max_ts"] = max_ts_dt
 
         agg_expr = _ch_metric_expr(metric, status_codes)
         scope_clause = _ch_scope_clause(eval_scope)
@@ -340,25 +361,51 @@ def _evaluate_alert(
         elif eval_type == "anomaly_zscore":
             days = int(alert.get("baseline_period_days") or 7)
             zscore_thresh = float(alert.get("zscore_threshold") or 3.0)
-            base_rows = client.execute(
-                f"SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
-                f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM request_facts "
-                f"WHERE service_id={{service_id:String}} AND {fence} "
-                f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}} "
-                f"AND toHour(event_timestamp) = {{target_hour:UInt8}}{scope_clause} GROUP BY hr)",
-                {
-                    "service_id": service_id,
-                    "start": max_ts_dt - timedelta(days=days),
-                    "end": max_ts_dt - timedelta(hours=1),
-                    "target_hour": max_ts_dt.hour,
-                },
+            status_key = tuple(sorted(str(c) for c in (status_codes or ())))
+            zkey = (
+                id(client),
+                service_id,
+                metric,
+                status_key,
+                eval_scope,
+                days,
+                max_ts_dt.strftime("%Y-%m-%dT%H"),
             )
-            base_row = base_rows[0] if base_rows else {}
-            mean_val = base_row.get("mean_val")
-            if mean_val is None:
-                return False, None, None, None
-            stddev_val = float(base_row.get("stddev_val") or 0.0001) or 0.0001
-            val = (val - float(mean_val)) / stddev_val
+            cached_z: tuple[float, float] | None = None
+            now_mono = time.monotonic()
+            with _ZSCORE_BASELINE_LOCK:
+                entry = _ZSCORE_BASELINE_CACHE.get(zkey)
+                if entry is not None and (now_mono - entry[2]) < _ZSCORE_BASELINE_TTL_S:
+                    _ZSCORE_BASELINE_CACHE.move_to_end(zkey)
+                    cached_z = (entry[0], entry[1])
+            if cached_z is not None:
+                mean_float, stddev_val = cached_z
+            else:
+                base_rows = client.execute(
+                    f"SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                    f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM request_facts "
+                    f"WHERE service_id={{service_id:String}} AND {fence} "
+                    f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}} "
+                    f"AND toHour(event_timestamp) = {{target_hour:UInt8}}{scope_clause} GROUP BY hr)",
+                    {
+                        "service_id": service_id,
+                        "start": max_ts_dt - timedelta(days=days),
+                        "end": max_ts_dt - timedelta(hours=1),
+                        "target_hour": max_ts_dt.hour,
+                    },
+                )
+                base_row = base_rows[0] if base_rows else {}
+                mean_val = base_row.get("mean_val")
+                if mean_val is None:
+                    return False, None, None, None
+                mean_float = float(mean_val)
+                stddev_val = float(base_row.get("stddev_val") or 0.0001) or 0.0001
+                with _ZSCORE_BASELINE_LOCK:
+                    _ZSCORE_BASELINE_CACHE[zkey] = (mean_float, stddev_val, now_mono)
+                    _ZSCORE_BASELINE_CACHE.move_to_end(zkey)
+                    while len(_ZSCORE_BASELINE_CACHE) > _ZSCORE_BASELINE_MAX_ENTRIES:
+                        _ZSCORE_BASELINE_CACHE.popitem(last=False)
+            val = (val - mean_float) / stddev_val
             alert["operator"] = ">"
             alert["threshold"] = zscore_thresh
     except Exception as e:
