@@ -1610,6 +1610,9 @@ fn sweep_and_reconcile_endpoints_run_on_demand_and_are_audited() {
 
 #[test]
 fn ticks_delete_converted_raw_objects_and_sweep_every_six_hours() {
+    use fastly_log_analytics::admin::schedule::MAINT_INTERVAL_S;
+
+    const SIX_HOURS: u64 = 6 * 3600;
     let fake = Fake::new(BASE + 40 * DAY);
     tick_runtime(&fake);
     let done: serde_json::Map<String, Value> = LogKind::ALL
@@ -1631,10 +1634,16 @@ fn ticks_delete_converted_raw_objects_and_sweep_every_six_hours() {
         .collect();
     let old = put_processed(&fake, "processed/request/", BASE, "1-2-a-n1");
     let first = freshness::finish_tick(&fake);
-    for _ in 0..16 {
-        fake.now.set(fake.now.get() + 120);
+    let marker = || fake.kv.borrow()["retention:last_sweep"].1.clone();
+    // Maintenance rotates between stages, and a sweep can exhaust its call budget mid-dataset.
+    for _ in 0..SIX_HOURS / MAINT_INTERVAL_S {
+        if marker()["complete"] == true {
+            break;
+        }
+        fake.now.set(fake.now.get() + MAINT_INTERVAL_S);
         run_tick(&fake);
     }
+    assert_eq!(marker()["complete"], true, "sweep stalled: {}", marker());
     assert!(raws.iter().all(|k| !fake.bucket.borrow().contains_key(k)));
     assert_eq!(
         first["runs"]
@@ -1657,8 +1666,8 @@ fn ticks_delete_converted_raw_objects_and_sweep_every_six_hours() {
         .filter(|r| r["cron_kind"] == "retention_sweep")
         .collect();
     assert!(
-        !sweeps.is_empty(),
-        "a sweep spanning ticks reports each leg"
+        sweeps.iter().any(|r| r["outcome"] == "done"),
+        "a sweep spanning ticks reports its completion"
     );
     assert!(
         sweeps
@@ -1668,22 +1677,22 @@ fn ticks_delete_converted_raw_objects_and_sweep_every_six_hours() {
             >= 1
     );
     assert!(!fake.bucket.borrow().contains_key(&old));
-    let marker = || fake.kv.borrow()["retention:last_sweep"].1.clone();
-    assert_eq!(marker()["complete"], true);
     let swept_at = marker()["at"].as_u64().unwrap();
-    fake.now.set(fake.now.get() + 120);
-    run_tick(&fake);
-    assert_eq!(
-        marker()["at"].as_u64().unwrap(),
-        swept_at,
-        "not due again for six hours"
-    );
-    fake.now.set(fake.now.get() + 6 * 3600);
+    for elapsed in [MAINT_INTERVAL_S, SIX_HOURS - MAINT_INTERVAL_S] {
+        fake.now.set(swept_at + elapsed);
+        run_tick(&fake);
+        assert_eq!(
+            marker()["at"].as_u64().unwrap(),
+            swept_at,
+            "not due again for six hours"
+        );
+    }
+    fake.now.set(swept_at + SIX_HOURS);
     for _ in 0..4 {
         run_tick(&fake);
-        fake.now.set(fake.now.get() + 120);
+        fake.now.set(fake.now.get() + MAINT_INTERVAL_S);
     }
-    assert!(marker()["at"].as_u64().unwrap() >= swept_at + 6 * 3600);
+    assert!(marker()["at"].as_u64().unwrap() >= swept_at + SIX_HOURS);
 }
 
 mod compaction {
