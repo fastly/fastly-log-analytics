@@ -534,6 +534,44 @@ pub fn generate_log_format(config: &Value) -> Result<String, String> {
     generate_log_format_for_fields(config, fields)
 }
 
+/// `req.url` with the configured PII query params scrubbed or redacted. Multiple filter names must
+/// be joined with `querystring.filtersep()`: a literal `"&"` makes one name that matches nothing.
+fn scrubbed_url_expr(config: &Value) -> Result<String, String> {
+    let mut url_expr = "req.url".to_string();
+    let Some(pii_rules) = config["pii_query_params"].as_object() else {
+        return Ok(url_expr);
+    };
+    let mut scrub_params = Vec::new();
+    let mut hmac_params = Vec::new();
+    for (k, v) in pii_rules {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(format!("unsafe pii_query_params key: {k}"));
+        }
+        if v == "scrub" {
+            scrub_params.push(k.as_str());
+        } else if v == "hmac" {
+            hmac_params.push(k.as_str());
+        }
+    }
+    if !scrub_params.is_empty() {
+        let params_str = scrub_params
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(" + querystring.filtersep() + ");
+        url_expr = format!("querystring.filter({url_expr}, {params_str})");
+    }
+    for p in hmac_params {
+        let escaped_p = p.replace('.', "\\\\.");
+        url_expr = format!("regsuball({url_expr}, \"({escaped_p}=)[^&]+\", \"\\\\1REDACTED\")");
+    }
+    Ok(url_expr)
+}
+
 fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<String, String> {
     if config["wire_format"].as_str() == Some("array") {
         return generate_compact_log_format_for_fields(config, false, fields);
@@ -575,40 +613,7 @@ fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<St
         }
         budget -= limit;
         if id == "url" {
-            let mut url_expr = "req.url".to_string();
-
-            if let Some(pii_rules) = config["pii_query_params"].as_object() {
-                let mut scrub_params = Vec::new();
-                let mut hmac_params = Vec::new();
-                for (k, v) in pii_rules {
-                    if k.is_empty()
-                        || !k
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-                    {
-                        return Err(format!("unsafe pii_query_params key: {k}"));
-                    }
-                    if v == "scrub" {
-                        scrub_params.push(k.clone());
-                    } else if v == "hmac" {
-                        hmac_params.push(k.clone());
-                    }
-                }
-                if !scrub_params.is_empty() {
-                    let params_str = scrub_params
-                        .iter()
-                        .map(|p| format!("\"{p}\""))
-                        .collect::<Vec<_>>()
-                        .join(" + \"&\" + ");
-                    url_expr = format!("querystring.filter({url_expr}, {params_str})");
-                }
-                for p in hmac_params {
-                    let escaped_p = p.replace('.', "\\\\.");
-                    url_expr = format!(
-                        "regsuball({url_expr}, \"({escaped_p}=)[^&]+\", \"\\\\1REDACTED\")"
-                    );
-                }
-            }
+            let url_expr = scrubbed_url_expr(config)?;
 
             vcl = vcl.replace(
                 "substr(req.url, 0, 2000)",
@@ -788,40 +793,7 @@ fn generate_compact_log_format_for_fields(
             if limit / 6 == 0 {
                 captured.remove(id);
             }
-            let mut url_expr = "req.url".to_string();
-
-            if let Some(pii_rules) = config["pii_query_params"].as_object() {
-                let mut scrub_params = Vec::new();
-                let mut hmac_params = Vec::new();
-                for (k, v) in pii_rules {
-                    if k.is_empty()
-                        || !k
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-                    {
-                        return Err(format!("unsafe pii_query_params key: {k}"));
-                    }
-                    if v == "scrub" {
-                        scrub_params.push(k.clone());
-                    } else if v == "hmac" {
-                        hmac_params.push(k.clone());
-                    }
-                }
-                if !scrub_params.is_empty() {
-                    let params_str = scrub_params
-                        .iter()
-                        .map(|p| format!("\"{p}\""))
-                        .collect::<Vec<_>>()
-                        .join(" + \"&\" + ");
-                    url_expr = format!("querystring.filter({url_expr}, {params_str})");
-                }
-                for p in hmac_params {
-                    let escaped_p = p.replace('.', "\\\\.");
-                    url_expr = format!(
-                        "regsuball({url_expr}, \"({escaped_p}=)[^&]+\", \"\\\\1REDACTED\")"
-                    );
-                }
-            }
+            let url_expr = scrubbed_url_expr(config)?;
 
             vcl = vcl.replace(
                 "substr(req.url, 0, 2000)",
@@ -1895,5 +1867,26 @@ mod edge_capture_tests {
             &"set req.http.x-fos-edge-data:srv_region = substr(req.http.X-Region, 0, 18);"
                 .to_owned()
         ));
+    }
+
+    #[test]
+    fn url_scrub_joins_params_with_filtersep_in_both_wire_formats() {
+        let config = json!({
+            "field_overrides": {"url": true},
+            "pii_query_params": {"email": "scrub", "token": "scrub", "sid": "hmac"},
+        });
+        for format in [
+            generate_log_format(&config).unwrap(),
+            generate_compact_log_format(&config).unwrap(),
+        ] {
+            assert!(
+                format.contains(
+                    r#"querystring.filter(req.url, "email" + querystring.filtersep() + "token")"#
+                ),
+                "{format}"
+            );
+            assert!(!format.contains(r#"+ "&" +"#), "{format}");
+            assert!(format.contains(r#"regsuball("#), "{format}");
+        }
     }
 }
