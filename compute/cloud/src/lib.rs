@@ -14,6 +14,7 @@ pub mod setup;
 pub mod shell;
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 pub mod mcp;
+mod pii_filter;
 pub mod site;
 pub mod state;
 pub mod telemetry;
