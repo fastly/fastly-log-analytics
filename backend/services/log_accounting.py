@@ -195,8 +195,8 @@ def _clickhouse_row_counts_per_bucket(
                     "WHERE service_id = {service_id:String} "
                     "  AND shape = 'misc' "
                     f"  AND {fence} "
-                    "  AND bucket_start >= {start:DateTime('UTC')} "
-                    "  AND bucket_start < {end:DateTime('UTC')} "
+                    "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
+                    "  AND bucket_start < {end:DateTime64(6, 'UTC')} "
                     "GROUP BY bucket"
                 )
                 try:

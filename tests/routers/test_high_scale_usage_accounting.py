@@ -250,6 +250,35 @@ def test_log_accounting_degrades_on_fastly_401_and_raises_502_on_other_errors(mo
 
 
 @pytest.mark.no_postgres
+def test_rollup_accepts_serialized_utc_bounds_without_scanning_facts(monkeypatch):
+    from backend.core.clickhouse.params import _date_value
+    from backend.services import log_accounting as accounting
+
+    chdb = pytest.importorskip("chdb")
+    end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start = end - timedelta(hours=1)
+    queries = []
+
+    class RollupClient:
+        def execute(self, sql, params):
+            queries.append(sql)
+            fixture = (
+                "WITH request_insight_hourly_v2_effective AS ("
+                "SELECT 'bounds' AS service_id, 'misc' AS shape, 7 AS row_count, "
+                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') + number * 3600 AS bucket_start FROM numbers(2)) "
+            )
+            bound = {k: _date_value(v) if isinstance(v, datetime) else v for k, v in params.items()}
+            return json.loads(str(chdb.query(fixture + sql, "JSON", params=bound)))["data"]
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", RollupClient)
+    monkeypatch.setattr("backend.high_scale._common.visible_publication_fence_sql", lambda *a, **kw: "1")
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    counts = accounting._clickhouse_row_counts_per_bucket({"name": "bounds"}, start, end, "hour")
+    assert counts == {start.strftime("%Y-%m-%dT%H"): 7}
+    assert len(queries) == 1
+
+
+@pytest.mark.no_postgres
 def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypatch):
     from backend import config as svcconfig
     from backend.core import metadata
