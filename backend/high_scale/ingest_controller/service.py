@@ -795,7 +795,6 @@ def assets_aggregates(
             *visible_fact_clauses("request"),
             "event_timestamp >= {start_time:DateTime64(3)}",
             "event_timestamp < {end_time:DateTime64(3)}",
-            "url != ''",
         ]
         params: dict[str, Any] = {
             "service_id": service.service_id,
@@ -803,22 +802,22 @@ def assets_aggregates(
             "end_time": end_dt,
             **filter_params,
         }
-        dims_from = _assets_from_clause(base_clauses, filter_clauses, [], is_real_ch=is_real_ch)
+        dims_from = _assets_from_clause([*base_clauses, "url != ''"], filter_clauses, [], is_real_ch=is_real_ch)
+        # Both extension allowlists exclude empty URLs. Read URLs only after filtering candidate rows.
         large_from = _assets_from_clause(
-            base_clauses,
-            filter_clauses,
             [
+                *base_clauses,
                 "lower(custom_fields['resp_header_content_encoding']) NOT IN ('gzip', 'br', 'deflate', 'zstd')",
                 "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)",
-                f"_asset_ext IN {_COMPRESSIBLE_EXTS}",
             ],
+            filter_clauses,
+            [f"_asset_ext IN {_COMPRESSIBLE_EXTS}"],
             is_real_ch=is_real_ch,
         )
         low_ttl_from = _assets_from_clause(
-            base_clauses,
+            [*base_clauses, ch_outcome_in("_asset_cache", "miss")],
             filter_clauses,
             [
-                ch_outcome_in("_asset_cache", "miss"),
                 f"_asset_ext IN {_STATIC_ASSET_EXTS}",
                 "asset_type != 'API/Dynamic'",
             ],

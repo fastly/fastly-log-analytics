@@ -145,7 +145,6 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     for sql in by_marker.values():
         assert "SELECT *" not in sql
         assert "FROM request_facts PREWHERE " in sql
-        assert "url != ''" in sql
         assert "custom_fields[" not in sql
         assert "_cf_cache" in sql
         assert "_cf_resp_bytes" in sql
@@ -154,9 +153,16 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
         assert "GROUP BY url, cache, content_encoding, status" not in sql
 
     dims_sql = by_marker["assets:summary_dims"]
+    assert "url != ''" in dims_sql
     assert "GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible" in dims_sql
 
     hotspots_sql = by_marker["assets:hotspots"]
+    large, low_ttl = hotspots_sql.split("UNION ALL")
+    for branch, predicate in ((large, "_cf_resp_header_content_encoding"), (low_ttl, "match(")):
+        early, late = branch.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
+        assert predicate in early
+        assert "url" not in early
+        assert "_asset_ext IN" in late
     assert "_cf_ttl" in hotspots_sql
     assert "SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (" in hotspots_sql
     assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in hotspots_sql
