@@ -892,11 +892,16 @@ def test_reset_pauses_logging_enabled_and_purges_hs_postgres_and_archive(
     assert "high-scale/archive/other.parquet" in remaining
 
     delete_sqls = [sql for sql, _ in executed_pg if sql.startswith("DELETE FROM ")]
-    assert [sql.split()[2] for sql in delete_sqls[:4]] == [
-        "high_scale_deletion_authorizations",
+    delete_auth_sqls = [sql for sql in delete_sqls if "high_scale_deletion_authorizations" in sql]
+    assert len(delete_auth_sqls) == 2
+    assert all(" OR " not in sql for sql in delete_auth_sqls)
+    assert any("da.manifest_id" in sql for sql in delete_auth_sqls)
+    assert any("da.object_id" in sql for sql in delete_auth_sqls)
+    assert [sql.split()[2] for sql in delete_sqls[2:6]] == [
         "high_scale_archive_manifest_sources",
         "high_scale_archive_manifests",
         "high_scale_source_objects",
+        "high_scale_publication_manifests",
     ]
     assert "high_scale_ownership" in delete_sqls[-1]
 

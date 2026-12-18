@@ -133,10 +133,18 @@ def _purge_high_scale_pg(service_id: str, *, rum_only: bool) -> int:
             return 0
         statements: list[tuple[str, tuple[str, ...]]] = [
             (
-                f"DELETE FROM high_scale_deletion_authorizations "
-                f"WHERE object_id IN (SELECT object_id FROM high_scale_source_objects WHERE service_id = %s AND domain {domain_op} 'rum') "
-                f"OR manifest_id IN (SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum')",
-                (service_id, service_id),
+                f"DELETE FROM high_scale_deletion_authorizations AS da "
+                f"USING (SELECT manifest_id FROM high_scale_archive_manifests "
+                f"WHERE service_id = %s AND domain {domain_op} 'rum') AS doomed "
+                "WHERE da.manifest_id = doomed.manifest_id",
+                (service_id,),
+            ),
+            (
+                f"DELETE FROM high_scale_deletion_authorizations AS da "
+                f"USING (SELECT object_id FROM high_scale_source_objects "
+                f"WHERE service_id = %s AND domain {domain_op} 'rum') AS doomed "
+                "WHERE da.object_id = doomed.object_id",
+                (service_id,),
             ),
             (
                 f"DELETE FROM high_scale_archive_manifest_sources "
