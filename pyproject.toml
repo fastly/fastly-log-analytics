@@ -176,8 +176,13 @@ catalog_data = ["bot_sources.json", "catalogs.json"]
 [tool.deptry]
 # Treat ``backend`` and ``catalog_data`` as first-party so internal imports
 # don't show as DEP003 (transitive — they're our own packages).
-known_first_party = ["backend", "catalog_data"]
-extend_exclude = ["tests/.*", "scripts/.*", "scratch/.*", "compute/cloud/infra/.*", "compute/cloud/tools/.*"]
+known_first_party = ["backend", "catalog_data", "compute", "scripts", "tests"]
+extend_exclude = [
+    "tests/.*",
+    "scratch/.*",
+    "compute/cloud/infra/test_.*",
+    "compute/cloud/tools/test_.*",
+]
 
 [tool.deptry.per_rule_ignores]
 # DEP002 — declared but not directly imported. Runtime/CLI/security-floor packages
