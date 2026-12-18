@@ -428,36 +428,6 @@ _COMPAT_SYSTEM_SCHEMA_TYPES: dict[str, set[str]] = {
 }
 
 
-def _sync_missing_schema_fields() -> bool:
-    """Insert missing logged and system-feature fields before trailing ``custom_fields``; return True if updated."""
-    contract = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    shared: list[dict[str, Any]] = contract["shared"]
-    covered = {col["name"] for col in shared} | {col["name"] for col in contract.get("extensions", {}).get("cloud", [])}
-    candidates = [
-        *[entry for entry in catalog.LOG_FIELD_CATALOG if entry.get("vcl") is not None],
-        *_system_feature_schema_entries(),
-    ]
-    missing = [entry for entry in candidates if str(entry["id"]) not in covered]
-    if not missing:
-        return False
-    insert_at = next(
-        (i for i, col in enumerate(shared) if col.get("name") == "custom_fields"),
-        len(shared),
-    )
-    for offset, entry in enumerate(missing):
-        shared.insert(
-            insert_at + offset,
-            {
-                "name": str(entry["id"]),
-                "type": _schema_target_type(entry),
-                "nullable": str(entry["id"]) != "timestamp",
-                "aliases": [],
-            },
-        )
-    SCHEMA_PATH.write_text(json.dumps(contract, indent=2) + "\n", encoding="utf-8")
-    return True
-
-
 def _check_schema_contracts() -> list[str]:
     contract = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     shared = contract["shared"]
@@ -490,9 +460,6 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-
-    if not args.check:
-        _sync_missing_schema_fields()
 
     errors = _check_schema_contracts()
     if errors:

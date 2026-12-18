@@ -269,7 +269,7 @@ def test_virtual_csv_source_rejects_mismatched_compute_and_query_types(
         '"extension_count":1',
         sql_type,
         1,
-        duckdb_type=override,
+        query_type=override,
     )
     field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field="extension_count")
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, source, field]))
@@ -403,14 +403,9 @@ def test_synthetic_catalog_field_reaches_generated_contracts(monkeypatch: pytest
     monkeypatch.setattr(generator, "CATALOGS_PATH", MemoryFile(json.dumps(definitions)))
 
     assert any("extension_probe" in error for error in generator._check_schema_contracts())
-    assert generator._sync_missing_schema_fields()
-    assert generator._check_schema_contracts() == []
-    assert next(col for col in json.loads(schema.value)["shared"] if col["name"] == "extension_probe") == {
-        "name": "extension_probe",
-        "type": "VARCHAR",
-        "nullable": True,
-        "aliases": [],
-    }
+    original_schema = schema.value
+    assert generator._check_schema_contracts()
+    assert schema.value == original_schema
 
     rendered = generator._render_ts()
 

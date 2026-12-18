@@ -66,12 +66,12 @@ class _CatalogEntry(dict[str, Any]):
         return None if val is None else str(val)
 
     @property
-    def sql_type(self) -> str:
+    def storage_kind(self) -> str:
         return str(super().__getitem__("sql_type"))
 
     @property
-    def duckdb_type(self) -> str:
-        return str(super().__getitem__("sql_type"))
+    def query_type(self) -> str:
+        return str(super().get("cloud_duckdb_type", super().__getitem__("sql_type")))
 
     def __getitem__(self, key: str) -> Any:
         if super().__contains__(key):
@@ -164,7 +164,7 @@ def vcl_encode_chain(vcl_var: str, encode: dict[str, str]) -> str:
 
 def _f(
     id: str, group: str | None, label: str, description: str, vcl: str | None,
-    sql_type: str = "VARCHAR", typical_bytes: int = 0, required_by: list[str] | None = None, *,
+    storage_kind: str = "VARCHAR", typical_bytes: int = 0, required_by: list[str] | None = None, *,
     wire_slot: int | None = None,
     edge_capture: tuple[str, str] | None = None,
     materialized_cf: str | None = None,
@@ -178,7 +178,7 @@ def _f(
     cloud_card_category: str | None = None,
     dashboard_cloud_only: bool = False,
     filter_common: bool = False,
-    duckdb_type: str | None = None,
+    query_type: str | None = None,
     formatter: str | None = None, precision: int | None = None, unit: str | None = None,
     note: str | None = None, individually_toggleable: bool | None = None,
     pii: bool | None = None, pii_kind: str | None = None, default_off: bool | None = None,
@@ -199,7 +199,7 @@ def _f(
     for k, v in (("formatter", formatter), ("precision", precision), ("unit", unit), ("note", note)):
         if v is not None:
             d[k] = v
-    d.update({"vcl": vcl, "sql_type": sql_type, "typical_bytes": typical_bytes})
+    d.update({"vcl": vcl, "sql_type": storage_kind, "typical_bytes": typical_bytes})
     if pii_kind is not None:
         pii = True
         d["pii_kind"] = pii_kind
@@ -240,8 +240,8 @@ def _f(
         d["dashboard_cloud_only"] = dashboard_cloud_only
     if filter_common:
         d["filter_common"] = True
-    if duckdb_type is not None:
-        d["cloud_duckdb_type"] = duckdb_type
+    if query_type is not None:
+        d["cloud_duckdb_type"] = query_type
     if default_limit is not None:
         d["default_limit"] = default_limit
     if edge_http_header is not None:
@@ -266,8 +266,15 @@ def _f(
     return d
 
 
-def _m(id: str, label: str, description: str, formatter: str, sql_type: str = "DOUBLE", unit: str | None = None) -> _CatalogEntry:
-    return _f(id, "METRICS", label, description, None, sql_type, 0, formatter=formatter, unit=unit)
+def _m(
+    id: str,
+    label: str,
+    description: str,
+    formatter: str,
+    storage_kind: str = "DOUBLE",
+    unit: str | None = None,
+) -> _CatalogEntry:
+    return _f(id, "METRICS", label, description, None, storage_kind, 0, formatter=formatter, unit=unit)
 
 
 def _v(
@@ -333,8 +340,8 @@ def _g(
 
 
 LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
-    _f('timestamp', None, 'Timestamp', 'UTC timestamp of the request start time (ISO 8601 with timezone).', '"timestamp":"%{strftime(\\{"%Y-%m-%dT%H:%M:%S%z"\\},time.start)}V"', 'TIMESTAMP', 40, wire_slot=0, duckdb_type='TIMESTAMPTZ'),
-    _f('ts_ms', None, 'Timestamp (ms)', 'Request start time in milliseconds since the Unix epoch. Routes rows into windows and orders window files.', '"ts_ms":%{time.start.msec}V', 'TIMESTAMP', 22, wire_slot=1, duckdb_type='BIGINT'),
+    _f('timestamp', None, 'Timestamp', 'UTC timestamp of the request start time (ISO 8601 with timezone).', '"timestamp":"%{strftime(\\{"%Y-%m-%dT%H:%M:%S%z"\\},time.start)}V"', 'TIMESTAMP', 40, wire_slot=0, query_type='TIMESTAMPTZ'),
+    _f('ts_ms', None, 'Timestamp (ms)', 'Request start time in milliseconds since the Unix epoch. Routes rows into windows and orders window files.', '"ts_ms":%{time.start.msec}V', 'TIMESTAMP', 22, wire_slot=1, query_type='BIGINT'),
     _f('ip', None, 'Client IP', 'Client IP address. Captured at the real edge via x-fos-edge-data header; falls back to client.ip for requests answered before capture ran (e.g. redirects).', '"ip":"%{json.escape(if(req.http.x-fos-edge-data:ip != "", req.http.x-fos-edge-data:ip, if(req.http.Fastly-Client-IP != "", req.http.Fastly-Client-IP, client.ip)))}V"', 'VARCHAR', 22, ['low_and_slow', 'credential_enumeration', 'content_discovery', 'botnet_grouping'], wire_slot=2, edge_capture=('ip', 'client.ip'), hs_dimension_col='client_ip', hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, pii_kind='ip'),
     _f('status', None, 'Response Status', 'HTTP response status code (e.g. 200, 404, 503).', '"status":%{if(resp.status > 0, "" + resp.status, "null")}V', 'USMALLINT', 17, ['error_spikes', 'city_error_spikes', 'credential_enumeration', 'content_discovery', 'waf_signal_spikes', 'image_optimization_opportunities'], wire_slot=3, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, formatter='status'),
     _f('elapsed', None, 'Elapsed Time (µs)', 'Total request processing time in microseconds.', '"elapsed":%{if(time.elapsed.usec != "", time.elapsed.usec, "null")}V', 'UBIGINT', 18, ['latency_regression', 'city_latency_regressions', 'network_asn_health', 'tail_latency', 'region_latency'], wire_slot=4, materialized_cf='String', formatter='number', unit='µs'),
@@ -393,8 +400,8 @@ LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
     _f('q_rtt_var', 'K', 'QUIC RTT Variance (µs)', 'QUIC RTT variance in microseconds. Null for TCP connections.', '"q_rtt_var":%{if(req.http.x-fos-edge-data:q_rtt_var ~ "^[0-9]+$", req.http.x-fos-edge-data:q_rtt_var, if(transport.type == "quic", "" + quic.rtt.variance, "null"))}V', 'UINTEGER', 19, wire_slot=57, edge_capture=('q_rtt_var', 'if(transport.type == "quic", "" + quic.rtt.variance, "null")'), dashboard_category='quic', formatter='number', unit='µs'),
     _f('q_lost', 'K', 'QUIC Packets Lost', 'QUIC packets lost counter. Null for TCP connections.', '"q_lost":%{if(req.http.x-fos-edge-data:q_lost ~ "^[0-9]+$", req.http.x-fos-edge-data:q_lost, if(transport.type == "quic", "" + quic.num_packets.lost, "null"))}V', 'UINTEGER', 17, wire_slot=58, edge_capture=('q_lost', 'if(transport.type == "quic", "" + quic.num_packets.lost, "null")'), dashboard_category='quic', formatter='number'),
     _f('q_cwnd', 'K', 'QUIC Congestion Window', 'QUIC congestion window size. Null for TCP connections.', '"q_cwnd":%{if(req.http.x-fos-edge-data:q_cwnd ~ "^[0-9]+$", req.http.x-fos-edge-data:q_cwnd, if(transport.type == "quic", "" + quic.cc.cwnd, "null"))}V', 'UINTEGER', 16, wire_slot=59, edge_capture=('q_cwnd', 'if(transport.type == "quic", "" + quic.cc.cwnd, "null")'), dashboard_category='quic', formatter='number'),
-    _f('ottfb', 'L', 'Origin TTFB (µs)', 'µs from fetch start to first byte of origin/shield response headers. Null on HITs.', '"ottfb":%{if(req.http.x-of-ttfb ~ "^[0-9]+$", req.http.x-of-ttfb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike', 'region_latency'], wire_slot=60, materialized_cf='String', dashboard_category='origin', duckdb_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
-    _f('ottlb', 'L', 'Origin TTLB (µs)', 'µs from fetch start to full response body received. Null on HITs.', '"ottlb":%{if(req.http.x-of-ttlb ~ "^[0-9]+$", req.http.x-of-ttlb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike'], wire_slot=61, materialized_cf='String', dashboard_category='origin', duckdb_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
+    _f('ottfb', 'L', 'Origin TTFB (µs)', 'µs from fetch start to first byte of origin/shield response headers. Null on HITs.', '"ottfb":%{if(req.http.x-of-ttfb ~ "^[0-9]+$", req.http.x-of-ttfb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike', 'region_latency'], wire_slot=60, materialized_cf='String', dashboard_category='origin', query_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
+    _f('ottlb', 'L', 'Origin TTLB (µs)', 'µs from fetch start to full response body received. Null on HITs.', '"ottlb":%{if(req.http.x-of-ttlb ~ "^[0-9]+$", req.http.x-of-ttlb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike'], wire_slot=61, materialized_cf='String', dashboard_category='origin', query_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
     _f('oconnect_ms', 'L', 'Origin Connect (ms)', 'Milliseconds to establish the connection (TCP + TLS handshake) to origin/shield, from beresp.handshake_time_to_origin_ms. Distinct from ottfb (first byte). Null on HITs and on failed fetches that never connected — connection timeouts land in vcl_error, where beresp (and therefore the handshake timing) is unavailable.', '"oconnect_ms":%{if(req.http.x-of-connect ~ "^[0-9]+$", req.http.x-of-connect, "null")}V', 'UINTEGER', 16, ['timeout_split'], wire_slot=62, materialized_cf='String', formatter='number', unit='ms', origin_timing_hook=True),
     _f('ost', 'L', 'Origin Status', 'HTTP status returned by origin or shield. Null on HITs.', '"ost":%{if(req.http.x-of-status ~ "^[0-9]+$", req.http.x-of-status, "null")}V', 'USMALLINT', 10, ['origin_error_rate', 'origin_ip_failure'], wire_slot=63, materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True, cloud_summary=True, dashboard_category='origin', formatter='status', origin_timing_hook=True),
     _f('obytes', 'L', 'Origin Bytes', "Bytes written in the response (resp.bytes_written). Null on HITs. Same variable as resp_bytes but null-on-HIT makes it queryable as 'total bytes fetched from origin'.", '"obytes":%{if(req.http.x-of-start ~ "^[0-9]+$", "" + resp.bytes_written, "null")}V', 'UBIGINT', 15, wire_slot=64, materialized_cf='String', dashboard_category='origin', origin_timing_hook=True),
@@ -1927,7 +1934,7 @@ class LogField:
     code: str
     label: str
     group: Group
-    sql_type: SqlType
+    storage_kind: SqlType
     description: str = ""
     vcl: str | None = None
     typical_bytes: int = 0
@@ -1979,7 +1986,7 @@ def _field_from_dict(d: Mapping[str, Any]) -> LogField:
         code=code,
         label=str(d.get("label", code)),
         group=Group.from_legacy(raw_group if raw_group is None else str(raw_group)),
-        sql_type=SqlType(str(d["sql_type"])),
+        storage_kind=SqlType(str(d["sql_type"])),
         description=str(d.get("description", "")),
         vcl=vcl,
         typical_bytes=int(d.get("typical_bytes", 0) or 0),

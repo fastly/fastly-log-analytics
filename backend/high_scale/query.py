@@ -254,13 +254,13 @@ def _get_request_key_action(k: str) -> int:
     else:
         field = try_get(k) or try_get(_FIELD_ALIASES.get(k, ""))
         if field is not None:
-            if field.sql_type in _INT_SQL_TYPES:
+            if field.storage_kind in _INT_SQL_TYPES:
                 action = 1
-            elif field.sql_type in _FLOAT_SQL_TYPES:
+            elif field.storage_kind in _FLOAT_SQL_TYPES:
                 action = 2
-            elif field.sql_type == SqlType.BOOLEAN:
+            elif field.storage_kind == SqlType.BOOLEAN:
                 action = 3
-            elif field.sql_type == SqlType.VARCHAR:
+            elif field.storage_kind == SqlType.VARCHAR:
                 action = 4
             else:
                 action = 0

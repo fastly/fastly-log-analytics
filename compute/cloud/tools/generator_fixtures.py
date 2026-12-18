@@ -965,14 +965,10 @@ def sync_catalog_and_templates(
         for mode in ("query_string", "headers")
         for version in (1, 2)
     ]
-    if cmcd_path.is_file():
-        existing_cmcd = json.loads(cmcd_path.read_text(encoding="utf-8"))
-        cmcd_fields = existing_cmcd.get("fields") or cmcd_mod._CMCD_CUSTOM_FIELDS
-    else:
-        cmcd_fields = [
-            {("duckdb_type" if k == "sql_type" else k): v for k, v in field.items()}
-            for field in cmcd_mod._CMCD_CUSTOM_FIELDS
-        ]
+    cmcd_fields = [
+        {("duckdb_type" if k == "sql_type" else k): v for k, v in field.items()}
+        for field in cmcd_mod._CMCD_CUSTOM_FIELDS
+    ]
     emit(
         cmcd_path,
         {
