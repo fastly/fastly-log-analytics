@@ -53,15 +53,15 @@ For **High-Scale edition** deployments:
 
 Choose between the **Cloud edition** (zero origin servers) and the **High-Scale edition** (Docker Compose or Kubernetes):
 
-| Deployment Topology | Intended Throughput (requests/sec at your VCL service, 100% logged) | Analytical & Control Plane | Ingest Topology | Best For |
+| Deployment Topology | Throughput and constraints | Analytical & Control Plane | Ingest Topology | Best For |
 |---|---|---|---|---|
 | **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install)** *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest)* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
-| **Single-Host Docker Compose** | **Up to ~2,175 sustained RPS per worker** *(absorbs larger bursts via Fastly Object Storage)* | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
-| **Multi-Pod Kubernetes (Helm)** | **~13,000–28,000+ sustained ingest RPS on 6–12 worker pods** *(absorbs bursts to 1,000,000 RPS via Fastly Object Storage — see [measured capacity](#measured-capacity))* | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+| **Single-Host Docker Compose** | Not benchmarked in the RC2 ladder | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
+| **Multi-Pod Kubernetes (Helm)** | 973 live RPS tested; separate [mixed ingestion tests](#measured-capacity) added synthetic rows directly to storage | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
 
 > [!NOTE]
 > **Requests per second at your VCL service:**
-> Sizing figures are the request rate at your Fastly VCL service when every request is logged (one log line per request, streamed to Fastly Object Storage). Fastly services handling tens or hundreds of thousands of requests per second can also reduce ingest volume by leveraging Fastly VCL log conditions:
+> Only live RPS measures requests through VCL. Direct storage writes exercise ingestion and queries, not edge delivery. You can reduce ingest volume with Fastly VCL log conditions:
 > - **Sampling:** Stream 1-in-10 (`randombool(1, 10)`) or 1-in-50 requests for statistical sampling of high-volume traffic.
 > - **Conditional Logging:** Log only requests meeting specific criteria (e.g., HTTP errors `resp.status >= 400`, backend origin fetches, requests with origin latency above a threshold, or security/WAF events).
 >
@@ -69,11 +69,17 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 
 ### Measured capacity
 
+**RC2:** At 498 live RPS for 10 minutes, Cloud matched all 296,611 requests and 10,726 RUM beacons. Ingest lag reached 385 seconds, and the warm six-hour Insights view failed its readiness check. Don't size for continuous 500 RPS on that result. At 973 live RPS, High-Scale completed all 200 page checks, but one request never reached raw storage. The next live stage hit transport errors before reaching 2,500 RPS.
+
+With 12 workers, High-Scale also passed a 10-minute test at **245 live RPS plus 9,749 synthetic request rows/s**. Page p95 was 5.37 seconds. At the 15,000 combined target, all request IDs matched but the browser completed only 132 of 200 checks. These are short tests, not sustained capacity ratings. See the [RC2 measurements and resource limits](docs/runbooks/high-scale-capacity-and-recovery.md#rc2-measurements).
+
+#### Earlier synthetic benchmarks
+
 Tested on a Kubernetes deployment running a single ClickHouse replica (6 vCPU / 8 GB RAM), PostgreSQL 16 metadata and control plane, one backend API replica, and stateless ingest workers (`python -m backend.high_scale.worker`) with all background crons enabled. Using a synthetic traffic generator and step-up harness, we stepped load from 500 RPS to 1,000,000 RPS across 34 stages without clearing data between stages, growing the live `request_facts` table to **101.1 million rows**. Every stage ingested **100% of expected rows** with zero data loss.
 
 #### 6 worker pods (`500` → `30,000` RPS across `10 s`, `60 s`, and `300 s` periods)
 
-Each worker pod sustains **~2,175 rows/s** end-to-end (Fastly Object Storage download, zstd + JSON decode, canonical Parquet archive checkpoint + FOS upload, and 50,000-row micro-batched ClickHouse insert), giving a 6-pod cluster a steady-state ingest ceiling of **~13,050 rows/s**. When edge traffic exceeds the steady-state worker drain rate during a burst, Fastly Object Storage buffers the `.log.zst` objects cleanly until the workers catch up.
+The earlier six-pod test averaged about 2,175 rows/s per worker. When input exceeds the drain rate, raw objects accumulate in Fastly Object Storage and dashboard freshness falls behind.
 
 | Log rate | `10 s` period (`lag_p50` / `lag_p95`) | `60 s` period (`lag_p50` / `lag_p95`) | `300 s` period (`lag_p50` / `lag_p95`) | Warm page load p50 (Dash / Origin / Perf / Net / Sec) | Cold 24 h page load p50 (Dash / Origin / Perf) |
 |---|---|---|---|---|---|
@@ -87,7 +93,7 @@ Each worker pod sustains **~2,175 rows/s** end-to-end (Fastly Object Storage dow
 
 #### 12 worker pods / 24 worker threads (`50,000` → `1,000,000` RPS bursts, up to `101.1M` rows)
 
-Scaling the ingest deployment to 12 pods (`HIGH_SCALE_WORKER_THREADS=2`, 24 concurrent worker threads) raises sustained cluster ingest throughput to **27,500–28,250 rows/s** and lets the cluster absorb multi-million-row edge bursts up to **1,000,000 RPS** without dropping a single log line:
+With 12 pods (`HIGH_SCALE_WORKER_THREADS=2`, 24 concurrent worker threads), peak drain rates reached 28,249 rows/s. The target column describes burst input, not the rate at which users could query fresh data:
 
 | Period | Target RPS | Rows Ingested | Peak Window Ingest Rate | `lag_p50` / `lag_p95` | `lag_ok` | Notes |
 |---|---|---|---|---|---|---|
@@ -105,7 +111,7 @@ Measured against the **102,484,916-row** ClickHouse dataset on a single 6 vCPU /
 
 - **Warm (30 s response cache hit):** **13–21 ms** for Dashboard (`57 ms` SSR HTML), Origin, Performance, Security (`42 ms` full waterfall), and Sessions (`62 ms`); **25 ms** (`170 ms` full 5-endpoint waterfall) for Network.
 - **Cold (uncached arbitrary 24 h window across 102.5M rows):** **219–407 ms** for Origin, **261–449 ms** for Dashboard, **490–491 ms** for Performance, **882–1,052 ms** for Sessions, **1,603–1,617 ms** for Security, and **2,178–2,358 ms** for Network (all 6 full-page waterfalls complete in **under 2.4 seconds**).
-- **Scaling out:** Ingest throughput scales linearly with worker replicas (~2,175–2,350 rows/s per worker pod). When scaling worker pods, keep `METADATA_PG_POOL_MAX=64` (the default) on the `backend` API deployment so its 40 FastAPI worker threads and APScheduler crons never wait on a metadata connection; worker code defaults to `METADATA_PG_POOL_MAX=8` (`backend/high_scale/worker.py`), and multi-pod Kubernetes clusters should tune it down to `4`–`6` (e.g., `4` on 12-pod deployments) so horizontal worker scaling stays well inside PostgreSQL's `max_connections`. Note that `deploy/chart/clickhouse/values.yaml` defaults ClickHouse to a 2 CPU / 4 GiB limit for light evaluation; heavy High-Scale clusters should allocate **6 vCPU / 8 GiB+ RAM** for ClickHouse as used in the benchmarks above.
+- **Scaling out:** Don't extrapolate linearly from worker count. Check ClickHouse headroom, query latency and the total PostgreSQL connection budget across replicas. For example, 12 workers with `METADATA_PG_POOL_MAX=4` can use 48 connections before accounting for the backend and other clients.
 
 ### Storage sizing
 

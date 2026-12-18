@@ -143,6 +143,32 @@ count is therefore not automatically a valid-vital row count. Review the
 reconstructed actual projections; genuine exceptions never become zero/default
 vitals.
 
+## RC2 measurements
+
+These 10-minute tests used one Kubernetes deployment at revision `8b3fa623e`. The logging period was 10 seconds. The live stream went through Fastly. The synthetic stream wrote compressed request logs directly to object storage, with staggered flushes from 54 simulated POPs. We reconciled the two sets of request IDs separately. Only live traffic generated RUM.
+
+| Component | Replicas | Configured CPU / memory per replica | Peak observed CPU / memory per pod at the 10k target |
+|---|---:|---|---|
+| ClickHouse | 1 | 6 / 8 GiB | 7.08 / 7,977 MiB |
+| PostgreSQL | 1 | 4 / 6 GiB | 0.21 / 3,730 MiB |
+| Backend | 1 | 4 / 12 GiB | 0.35 / 339 MiB |
+| Ingest worker | 12 | 1 / 2 GiB | 0.90 / 550 MiB |
+
+The ClickHouse container reported no CPU quota despite its configured limit. Don't assume a hard six-core cap will reproduce these numbers. CPU and memory peaks are independent samples, not reservations. No second resource tier was qualified. The backend allowed four ClickHouse threads per query. Each ingest worker used one worker thread.
+
+| Target | Live requests/s | Synthetic rows/s | Live ingest lag | Page p50 / p95 | Browser checks |
+|---:|---:|---:|---:|---:|---|
+| 1,000 | 973 | 0 | 0.4 s | 1.89 / 3.07 s | 200/200 |
+| 2,500 | 251 | 2,250 | 21.5 s | 1.82 / 3.28 s | 200/200 |
+| 5,000 | 249 | 4,750 | 21.8 s | 1.98 / 4.00 s | 200/200 |
+| 10,000 | 245 | 9,749 | 22.8 s | 2.22 / 5.37 s | 200/200 |
+| 15,000 | 245 | 14,749 | 123.5 s | Incomplete | 132/200, failed |
+| 25,000 | 244 | 17,593 | 155.3 s | Incomplete | 132/200, failed; generator missed target |
+
+Rates are rounded. Live RPS excludes warm-up and drain. Lag is the observed live-stream catch-up metric, not a per-event percentile. Browser times combine cold and warm visits across routes and ranges. The first live 500 RPS run missed 50 requests and two beacons. A repeat at 495 RPS matched all IDs but didn't explain the first gaps. The 1,000 stage missed one request before raw storage. At 10,000, one duplicate was already in raw storage. At 15,000 all 8.85 million seeded IDs and all live IDs matched, but Sessions timed out. A separate live-only 2,500 RPS attempt failed on the client transport path.
+
+Three live requests at the 25,000 target were missing before raw storage. The tests retained data between stages. A subsequent 100 RPS check after a Sessions optimization still exceeded latency limits on Network and Dashboard. Before sizing a deployment, repeat the workload with representative history and concurrent readers. Require bounded lag, complete ID reconciliation and acceptable page latency together. A drained queue alone isn't a pass.
+
 ## Capacity profiles
 
 The portable production profile uses two ClickHouse replicas per shard and
