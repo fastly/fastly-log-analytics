@@ -62,6 +62,8 @@ _HELPER_COLUMNS = (
 _DETAIL_LIMIT = 500
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
+# A half-open 30-minute bucket cannot contain a session break (>1800 whole seconds).
+# Its first and last event suffice for the gaps to both neighboring buckets.
 _SESSIONS_INDEX_FAST_CTE = """
     WITH raw_events AS (
         SELECT
@@ -75,11 +77,11 @@ _SESSIONS_INDEX_FAST_CTE = """
         FROM request_facts
         {where_clause}
     ),
-    minute_buckets AS (
+    gap_buckets AS (
         SELECT
             ip,
             ja4,
-            intDiv(ts_ms, 60000) AS bucket_min,
+            intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
             toUInt64(count()) AS b_reqs,
@@ -88,7 +90,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             toUInt8(max(has_esid)) AS b_esid,
             toUInt8(max(has_cmcd)) AS b_cmcd
         FROM raw_events
-        GROUP BY ip, ja4, bucket_min
+        GROUP BY ip, ja4, gap_bucket
     ),
     pair_grouped AS (
         SELECT
@@ -102,7 +104,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             max(b_esid) AS p_esid,
             max(b_cmcd) AS p_cmcd,
             if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
-        FROM minute_buckets
+        FROM gap_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (
@@ -173,16 +175,16 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         FROM request_facts
         PREWHERE {where}
     ),
-    minute_buckets AS (
+    gap_buckets AS (
         SELECT
             ip,
             ja4,
-            intDiv(ts_ms, 60000) AS bucket_min,
+            intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
             toUInt64(count()) AS b_reqs
         FROM raw_events
-        GROUP BY ip, ja4, bucket_min
+        GROUP BY ip, ja4, gap_bucket
     ),
     pair_grouped AS (
         SELECT
@@ -192,7 +194,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             max(b_max_ms) AS p_max_ms,
             sum(b_reqs) AS p_reqs,
             if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
-        FROM minute_buckets
+        FROM gap_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (
@@ -272,11 +274,11 @@ _SESSIONS_FAST_CTE = """
         FROM request_facts
         {where_clause}
     ),
-    minute_buckets AS (
+    gap_buckets AS (
         SELECT
             ip,
             ja4,
-            intDiv(ts_ms, 60000) AS bucket_min,
+            intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
             toUInt64(count()) AS b_reqs,
@@ -290,7 +292,7 @@ _SESSIONS_FAST_CTE = """
             toUInt8(max(has_esid)) AS b_esid,
             toUInt64(sum(is_cmcd)) AS b_stream
         FROM raw_events
-        GROUP BY ip, ja4, bucket_min
+        GROUP BY ip, ja4, gap_bucket
     ),
     pair_grouped AS (
         SELECT
@@ -309,7 +311,7 @@ _SESSIONS_FAST_CTE = """
             max(b_esid) AS p_esid,
             sum(b_stream) AS p_stream,
             if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs, b_4xx, b_5xx, b_missing, b_bytes, b_edge, b_shield, b_rtt, b_esid, b_stream)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8, UInt8, UInt64))')) AS raw_buckets
-        FROM minute_buckets
+        FROM gap_buckets
         GROUP BY ip, ja4
     ),
     pair_sorted AS (

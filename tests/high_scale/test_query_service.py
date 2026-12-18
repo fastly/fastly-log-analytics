@@ -718,7 +718,7 @@ def test_session_ctes_avoid_sibling_select_aliases_for_clickhouse_24_8() -> None
     }
     for cte_name, aliases in expected_aliases.items():
         cte = getattr(hs_sessions, cte_name)
-        m = re.search(r"pair_grouped AS \(\s*SELECT(.*?)FROM minute_buckets\s+GROUP BY", cte, re.DOTALL)
+        m = re.search(r"pair_grouped AS \(\s*SELECT(.*?)FROM gap_buckets\s+GROUP BY", cte, re.DOTALL)
         assert m is not None, cte_name
         pair_grouped_select = m.group(1)
         for alias in aliases:

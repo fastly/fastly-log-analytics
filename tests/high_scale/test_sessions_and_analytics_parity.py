@@ -424,7 +424,7 @@ def test_sessions_skips_any_window_aggregates_when_svc_cfg_is_loaded(monkeypatch
     assert res["has_ja4"] is True and res["has_edge"] is True and res["has_rtt"] is False
 
 
-def test_sessions_minute_prebucket_parity_in_chdb(tmp_path) -> None:
+def test_sessions_prebucket_parity_in_chdb(tmp_path) -> None:
     import json
 
     chdb = pytest.importorskip("chdb.session")
@@ -454,10 +454,20 @@ def test_sessions_minute_prebucket_parity_in_chdb(tmp_path) -> None:
             INSERT INTO request_facts VALUES
             ('svc', 'visible', '{bid}', '2026-09-15 10:00:59.000', '1.2.3.4', '/b', 'US', {{'ja4':'j1','status':'404','resp_bytes':'50','edge':'true','tcp_rtt':'12000'}}, {{}}),
             ('svc', 'visible', '{bid}', '2026-09-15 10:00:10.000', '1.2.3.4', '/a', 'US', {{'ja4':'j1','status':'200','resp_bytes':'100','edge':'true','tcp_rtt':'10000'}}, {{}}),
-            ('svc', 'visible', '{bid}', '2026-09-15 10:31:00.000', '1.2.3.4', '/c', 'US', {{'ja4':'j1','status':'503','resp_bytes':'200','edge':'false','edge_sid':'e1'}}, {{'sid':'cm1'}})
+            ('svc', 'visible', '{bid}', '2026-09-15 10:31:00.000', '1.2.3.4', '/c', 'US', {{'ja4':'j1','status':'503','resp_bytes':'200','edge':'false','edge_sid':'e1'}}, {{'sid':'cm1'}}),
+            ('svc', 'visible', '{bid}', '2026-09-15 11:01:00.000', '1.2.3.4', '/d', 'US', {{'ja4':'j1','status':'200','resp_bytes':'10','edge':'true'}}, {{}})
             """
         )
         where = "service_id = 'svc' AND publication_state = 'visible'"
+        db.query(
+            f"""
+            INSERT INTO request_facts
+            SELECT 'busy', 'visible', toUUID('{bid}'),
+                   toDateTime64('2026-09-15 10:00:00', 3, 'UTC') + toIntervalMinute(number),
+                   '1.2.3.4', '/', 'US', map('ja4','j1'), map()
+            FROM numbers(60)
+            """
+        )
         for cte in (
             hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(where=where, request_timestamp="event_timestamp"),
             hs_sessions._SESSIONS_INDEX_FAST_CTE.format(
@@ -465,17 +475,22 @@ def test_sessions_minute_prebucket_parity_in_chdb(tmp_path) -> None:
             ),
             hs_sessions._SESSIONS_FAST_CTE.format(where_clause=f"WHERE {where}", request_timestamp="event_timestamp"),
         ):
+            cte = cte.replace("{min_reqs_flag:UInt32}", "100").replace("{min_4xx_pct_flag:Float64}", "40.0")
             sql = (
-                cte.replace("{min_reqs_flag:UInt32}", "100").replace("{min_4xx_pct_flag:Float64}", "40.0")
+                cte
                 + " SELECT session_start, session_end, req_count, reqs_4xx, reqs_5xx, total_bytes, edge_count, shield_count, flagged, is_streaming FROM flagged_sessions ORDER BY session_start ASC"
             )
+            busy = cte.replace("service_id = 'svc'", "service_id = 'busy'")
+            buckets = busy + " SELECT length(raw_buckets) AS n FROM pair_grouped"
+            assert int(json.loads(str(db.query(buckets, "JSON")))["data"][0]["n"]) == 2
             out = json.loads(str(db.query(sql, "JSON")))["data"]
             assert len(out) == 2
             assert out[0]["session_start"].startswith("2026-09-15 10:00:10")
             assert out[0]["session_end"].startswith("2026-09-15 10:00:59")
             assert int(out[0]["req_count"]) == 2
             assert out[1]["session_start"].startswith("2026-09-15 10:31:00")
-            assert int(out[1]["req_count"]) == 1
+            assert out[1]["session_end"].startswith("2026-09-15 11:01:00")
+            assert int(out[1]["req_count"]) == 2
             if out[0]["total_bytes"] == "150" or int(out[0]["total_bytes"]) == 150:
                 assert int(out[0]["reqs_4xx"]) == 1 and int(out[0]["flagged"]) == 1 and int(out[0]["is_streaming"]) == 0
                 assert (
