@@ -386,11 +386,15 @@ describe('Dashboard page & chart helpers', () => {
     expect(new Set(chartMetrics())).toEqual(new Set(['requests']))
   })
 
-  test('clamps default auto-range to [earliest_log_at, now] in a single bundle call when service has <24h of data', async () => {
+  test.each([
+    ['2026-11-29T18:00:00.000Z', '2026-11-29T19:59:00.000Z', '2026-11-29T20:00:00.000Z', '2026-11-29T18:00:00.000Z', '2026-11-29T20:00:00.000Z'],
+    ['2026-11-29T18:00:29.551Z', '2026-11-29T19:59:59.999Z', '2026-11-29T20:00:08.333Z', '2026-11-29T18:00:00.000Z', '2026-11-29T20:00:00.000Z'],
+    ['2026-11-29T18:00:29.551Z', '2026-11-29T20:00:00.000Z', '2026-11-29T20:00:08.333Z', '2026-11-29T18:00:29.551Z', '2026-11-29T20:00:08.333Z'],
+  ])('loads one default bundle without excluding the latest event (%s to %s)', async (earliest, latest, now, start, end) => {
     mockIsDataReady = true
     useFilterStore.setState({
       startTime: '2026-11-28T20:00:00.000Z',
-      endTime: '2026-11-29T20:00:00.000Z',
+      endTime: now,
       isAutoRange: true,
       relativeRange: null,
       filters: [],
@@ -402,8 +406,8 @@ describe('Dashboard page & chart helpers', () => {
       }
       if (url.includes('/api/log-extents')) {
         return getOk({
-          earliest_log_at: '2026-11-29T18:00:00.000Z',
-          latest_log_at: '2026-11-29T19:59:00.000Z',
+          earliest_log_at: earliest,
+          latest_log_at: latest,
         })
       }
       return getOk({ active_service_id: 'test-svc', services: [{ service_id: 'test-svc', name: 'Test' }] })
@@ -417,14 +421,14 @@ describe('Dashboard page & chart helpers', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
     expect(bundleCalls()).toHaveLength(1)
     expect(bundleCalls()[0][1].body).toMatchObject({
-      start_time: '2026-11-29T18:00:00.000Z',
-      end_time: '2026-11-29T20:00:00.000Z',
+      start_time: start,
+      end_time: end,
       chart_interval: '1 minute',
     })
     expect(bundleCalls()[0][1].body.range_token).toBeUndefined()
     expect(useFilterStore.getState()).toMatchObject({
-      startTime: '2026-11-29T18:00:00.000Z',
-      endTime: '2026-11-29T20:00:00.000Z',
+      startTime: start,
+      endTime: end,
       isAutoRange: true,
     })
   })

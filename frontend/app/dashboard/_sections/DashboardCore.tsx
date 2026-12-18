@@ -28,6 +28,7 @@ import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { TrafficOverTimeHelp, RawLogInspectorHelp } from './DashboardHelp'
 import { useShallow } from 'zustand/react/shallow'
 import { cn, TRENDS, buildTrafficData, TIME_HOVER_LAYOUT, makeTimeXAxis, resolveDashboardDefaultWindow, DEFAULT_RANGE_TOKEN, type BuildTrafficDataParams } from '@/lib/utils'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useLocalStorageString } from '@/hooks/useSSE'
 import type {
   CardGridProps,
@@ -371,14 +372,16 @@ function DashboardBody({
     return resolveDashboardDefaultWindow(
       new Date(endMs),
       logExtents?.earliest_log_at,
+      isCloudMode() ? null : logExtents?.latest_log_at,
     )
-  }, [autoDefaultActive, endTime, anchor, logExtents?.earliest_log_at])
+  }, [autoDefaultActive, endTime, anchor, logExtents?.earliest_log_at, logExtents?.latest_log_at])
   const sub24hAutoClamped = Boolean(resolvedAuto?.clampedToExtents)
   const storeStartTime = useFilterStore((state) => state.startTime)
-  const needsStoreClampSync = Boolean(sub24hAutoClamped && resolvedAuto && storeStartTime !== resolvedAuto.startTime)
+  const needsStoreClampSync = Boolean(sub24hAutoClamped && resolvedAuto &&
+    (storeStartTime !== resolvedAuto.startTime || endTime !== resolvedAuto.endTime))
   React.useEffect(() => {
     if (!needsStoreClampSync || !resolvedAuto) return
-    useFilterStore.setState({ startTime: resolvedAuto.startTime })
+    useFilterStore.setState({ startTime: resolvedAuto.startTime, endTime: resolvedAuto.endTime })
   }, [needsStoreClampSync, resolvedAuto])
   const effectiveStartTime = sub24hAutoClamped && resolvedAuto ? resolvedAuto.startTime : startTime
   const bundleEnabled = isReady && bootstrapSettled && !catalogPending && !extentsWait && !needsStoreClampSync

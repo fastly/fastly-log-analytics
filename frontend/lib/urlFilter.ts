@@ -64,11 +64,23 @@ export interface DashboardDefaultWindow {
 export function resolveDashboardDefaultWindow(
   now: Date = new Date(),
   earliestLogAt?: string | null,
+  latestLogAt?: string | null,
 ): DashboardDefaultWindow {
   const endMs = now.getTime()
   const defaultStartMs = endMs - DEFAULT_DASHBOARD_WINDOW_MS
   const earliestMs = parseExtentMs(earliestLogAt, 'earliest')
   if (earliestMs !== null && earliestMs > defaultStartMs) {
+    // Partial minutes bypass ClickHouse projections. Only trim an empty trailing minute.
+    const latestMs = parseExtentMs(latestLogAt, 'latest')
+    const minuteMs = ANCHOR_QUANTUM_SECONDS * 1000
+    const minuteEnd = Math.floor(endMs / minuteMs) * minuteMs
+    if (latestMs !== null && earliestMs <= latestMs && latestMs < minuteEnd) {
+      return {
+        startTime: new Date(Math.floor(earliestMs / minuteMs) * minuteMs).toISOString(),
+        endTime: new Date(minuteEnd).toISOString(),
+        clampedToExtents: true,
+      }
+    }
     const startMs = Math.min(earliestMs, endMs - MIN_DASHBOARD_AUTO_WINDOW_MS)
     return {
       startTime: new Date(startMs).toISOString(),
