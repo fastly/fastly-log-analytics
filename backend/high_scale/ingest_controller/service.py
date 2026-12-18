@@ -709,9 +709,9 @@ _ASSET_TYPE_CASE = """multiIf(
     'API/Dynamic'
 )"""
 _EXT_WITH_CTE = f"""WITH
-    lower(splitByChar('#', splitByChar('?', url)[1])[1]) AS path_lower,
-    arrayElement(splitByChar('/', path_lower), -1) AS _asset_fname,
-    if(position(_asset_fname, '.') > 0, arrayElement(splitByChar('.', _asset_fname), -1), '') AS _asset_ext,
+    substringIndex(substringIndex(url, '?', 1), '#', 1) AS _asset_path,
+    substringIndex(_asset_path, '/', -1) AS _asset_fname,
+    if(position(_asset_fname, '.') > 0, lower(substringIndex(_asset_fname, '.', -1)), '') AS _asset_ext,
     if(trimBoth(custom_fields['cache']) != '', upper(trimBoth(custom_fields['cache'])), 'UNKNOWN') AS _asset_cache,
     {_ASSET_TYPE_CASE} AS asset_type"""
 _COMPRESSIBLE_EXTS = "('js', 'mjs', 'css', 'svg', 'html', 'json')"

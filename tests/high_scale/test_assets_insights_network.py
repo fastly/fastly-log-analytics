@@ -96,6 +96,25 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
     assert len(client.calls) == 2
 
 
+def test_asset_extension_uses_only_the_final_path_component() -> None:
+    chdb = pytest.importorskip("chdb")
+    sql = f"""
+        {hs_service._EXT_WITH_CTE}
+        SELECT _asset_ext, asset_type FROM values('id UInt8, url String',
+            (1, '/dir.js/app.MJS#?v=photo.png'), (2, '/file.TAR.GZ?a=/style.css#x'),
+            (3, '/foo.css/no-extension'), (4, '/img.png/'), (5, '/.JPG'), (6, '/v1/foo.'))
+        ORDER BY id
+    """
+    assert str(chdb.query(sql, "TSV")).splitlines() == [
+        "mjs\tJavaScript/CSS",
+        "gz\tDocuments",
+        "\tAPI/Dynamic",
+        "\tAPI/Dynamic",
+        "jpg\tImages",
+        "\tAPI/Dynamic",
+    ]
+
+
 def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> None:
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "assets:summary_dims" in sql:
@@ -130,7 +149,7 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
         assert "custom_fields[" not in sql
         assert "_cf_cache" in sql
         assert "_cf_resp_bytes" in sql
-        assert "path_lower" in sql
+        assert "splitByChar(" not in sql
         assert "_asset_ext IN" in sql
         assert "GROUP BY url, cache, content_encoding, status" not in sql
 
@@ -141,7 +160,6 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     assert "_cf_ttl" in hotspots_sql
     assert "SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (" in hotspots_sql
     assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in hotspots_sql
-    assert "lower(splitByChar('#', splitByChar('?', url)[1])[1]) LIKE" not in hotspots_sql
 
     # With filters on real CH, base clauses stay in PREWHERE and filter clauses go into WHERE.
     real_client.calls.clear()
