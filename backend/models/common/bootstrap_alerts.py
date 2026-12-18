@@ -209,6 +209,7 @@ class BootstrapCapabilities(BaseModel):
     sqlite_debug_profiler: bool
     fos_multi_service_restore: bool
     heartbeat_required: bool
+    invitable_roles: list[ProductRole]
 
 
 class BootstrapResponse(BaseResponse):

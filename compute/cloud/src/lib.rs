@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod auth;
+pub mod capabilities_generated;
 pub mod catalog;
 pub mod checks;
 pub mod csp;

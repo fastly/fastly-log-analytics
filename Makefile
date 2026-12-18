@@ -111,7 +111,7 @@ cloud-sync-catalog:
 	uv run python scripts/generate_catalog_artifacts.py
 
 cloud-sync-check:
-	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts
+	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts frontend/lib/generated/capabilities.generated.ts compute/cloud/src/capabilities_generated.rs
 
 generated-check:
 	$(MAKE) cloud-sync-catalog
@@ -166,6 +166,7 @@ format-check:
 
 typecheck:
 	uv run mypy backend/
+	uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
 # Enforce no cross-router imports + core ↛ routers. Same gate CI
 # runs in .github/workflows/ci.yml. Pre-existing edges are baselined
@@ -245,7 +246,7 @@ security-scan-bandit:
 # the runtime-only and extras-served cases that can't be detected
 # statically. A NEW transitive import or NEW unused dep fails this.
 deps-check:
-	uv run deptry backend/
+	uv run deptry backend/ scripts/ compute/cloud/infra/ compute/cloud/tools/
 
 # Knip frontend dead-code scan: dead exports + unused deps. Config in
 # frontend/knip.config.ts. Advisory target — useful after a refactor

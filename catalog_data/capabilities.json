@@ -1,0 +1,33 @@
+{
+  "high_scale": {
+    "edition": "high_scale",
+    "auth_mode": "share_passcode_oauth",
+    "alerts": true,
+    "operational_logs": true,
+    "postgres_metadata_storage": true,
+    "ngwaf_workspaces": true,
+    "sqlite_debug_profiler": true,
+    "fos_multi_service_restore": true,
+    "heartbeat_required": true,
+    "invitable_roles": [
+      "analyst",
+      "analyst_masked"
+    ]
+  },
+  "cloud": {
+    "edition": "cloud",
+    "auth_mode": "passkey",
+    "alerts": false,
+    "operational_logs": false,
+    "postgres_metadata_storage": false,
+    "ngwaf_workspaces": true,
+    "sqlite_debug_profiler": false,
+    "fos_multi_service_restore": false,
+    "heartbeat_required": false,
+    "invitable_roles": [
+      "admin",
+      "analyst",
+      "analyst_masked"
+    ]
+  }
+}

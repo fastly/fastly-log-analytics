@@ -281,7 +281,7 @@ disallow_untyped_defs = false
 check_untyped_defs = false
 ignore_missing_imports = true
 implicit_optional = true
-exclude = ["frontend/", "docs/", "scripts/", "compute/cloud/infra/", "compute/cloud/tools/"]
+exclude = ["frontend/", "docs/"]
 
 # Keep this override block empty under default settings; add a module here only
 # when a fix is genuinely impractical and document why alongside the entry.

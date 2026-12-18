@@ -5002,6 +5002,8 @@ export interface components {
             fos_multi_service_restore: boolean;
             /** Heartbeat Required */
             heartbeat_required: boolean;
+            /** Invitable Roles */
+            invitable_roles: components["schemas"]["ProductRole"][];
         };
         /**
          * BootstrapDebugState

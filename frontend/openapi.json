@@ -40679,6 +40679,13 @@
           "heartbeat_required": {
             "type": "boolean",
             "title": "Heartbeat Required"
+          },
+          "invitable_roles": {
+            "items": {
+              "$ref": "#/components/schemas/ProductRole"
+            },
+            "type": "array",
+            "title": "Invitable Roles"
           }
         },
         "type": "object",
@@ -40691,7 +40698,8 @@
           "ngwaf_workspaces",
           "sqlite_debug_profiler",
           "fos_multi_service_restore",
-          "heartbeat_required"
+          "heartbeat_required",
+          "invitable_roles"
         ],
         "title": "BootstrapCapabilities"
       },

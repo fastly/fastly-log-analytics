@@ -82,7 +82,9 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type check (mypy)
-        run: uv run mypy backend/
+        run: |
+          uv run mypy backend/
+          uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
       - name: Architectural contracts (import-linter)
         # Enforces:
@@ -95,7 +97,7 @@ jobs:
         run: uv run lint-imports
 
       - name: Dependency hygiene (deptry)
-        run: uv run deptry backend/
+        run: uv run deptry backend/ scripts/ compute/cloud/infra/ compute/cloud/tools/
 
       - name: Security pattern scan (bandit HIGH)
         run: uv run bandit -r backend/ -lll --quiet

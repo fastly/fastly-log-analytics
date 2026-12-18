@@ -10,6 +10,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 
+from backend.core.capabilities import capability_profile
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.product_role import ProductRole
 from backend.core.request_context import get_service_id, get_source, require_admin
@@ -66,17 +67,7 @@ _CacheRegistry.register("routers.bootstrap._header_badge_cache", _header_badge_c
 # registry rather than importing this router keeps them import-independent.
 
 
-_HIGH_SCALE_CAPABILITIES = {
-    "edition": "high_scale",
-    "auth_mode": "share_passcode_oauth",
-    "alerts": True,
-    "operational_logs": True,
-    "postgres_metadata_storage": True,
-    "ngwaf_workspaces": True,
-    "sqlite_debug_profiler": True,
-    "fos_multi_service_restore": True,
-    "heartbeat_required": True,
-}
+_HIGH_SCALE_CAPABILITIES = capability_profile("high_scale")
 
 
 def _startup_stub_response(request: Request) -> BootstrapResponse:

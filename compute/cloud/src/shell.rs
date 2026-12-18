@@ -1,5 +1,6 @@
 use crate::{
     auth::{self, AuthConfig, AuthService, Error as AuthError, Invite, Role, SignedIn, User},
+    capabilities_generated::{CapabilityProfile, CLOUD_CAPABILITIES},
     http::{Request, Response},
     setup::{missing_entries, SetupStores},
     site::{self, Asset},
@@ -9,6 +10,21 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub type CoreCacheEntry = (Vec<u8>, Vec<u8>);
+
+fn capability_json(profile: CapabilityProfile) -> Value {
+    json!({
+        "edition": profile.edition,
+        "auth_mode": profile.auth_mode,
+        "alerts": profile.alerts,
+        "operational_logs": profile.operational_logs,
+        "postgres_metadata_storage": profile.postgres_metadata_storage,
+        "ngwaf_workspaces": profile.ngwaf_workspaces,
+        "sqlite_debug_profiler": profile.sqlite_debug_profiler,
+        "fos_multi_service_restore": profile.fos_multi_service_restore,
+        "heartbeat_required": profile.heartbeat_required,
+        "invitable_roles": profile.invitable_roles,
+    })
+}
 
 /// Core Cache lookups, replaces and purges one execution may make. Fastly enforces an
 /// undocumented per-execution transaction limit, after which every later backend send fails
@@ -1732,17 +1748,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     "query_debug_visibility": "disabled",
                     "api_call_debug_visibility": "disabled"
                 },
-                "capabilities": {
-                    "edition": "cloud",
-                    "auth_mode": "passkey",
-                    "alerts": false,
-                    "operational_logs": false,
-                    "postgres_metadata_storage": false,
-                    "ngwaf_workspaces": true,
-                    "sqlite_debug_profiler": false,
-                    "fos_multi_service_restore": false,
-                    "heartbeat_required": false
-                }
+                "capabilities": capability_json(CLOUD_CAPABILITIES)
             }))
         };
         let (user, settings, stale_session) = match request.cookie("fla_session") {
@@ -1884,17 +1890,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "query_debug_visibility": settings.query_debug_visibility,
                 "api_call_debug_visibility": settings.api_call_debug_visibility
             },
-            "capabilities": {
-                "edition": "cloud",
-                "auth_mode": "passkey",
-                "alerts": false,
-                "operational_logs": false,
-                "postgres_metadata_storage": false,
-                "ngwaf_workspaces": true,
-                "sqlite_debug_profiler": false,
-                "fos_multi_service_restore": false,
-                "heartbeat_required": false
-            }
+            "capabilities": capability_json(CLOUD_CAPABILITIES)
         })))
     }
 
@@ -3493,7 +3489,8 @@ mod tests {
                     "ngwaf_workspaces": true,
                     "sqlite_debug_profiler": false,
                     "fos_multi_service_restore": false,
-                    "heartbeat_required": false
+                    "heartbeat_required": false,
+                    "invitable_roles": ["admin", "analyst", "analyst_masked"]
                 })
             );
             if cookie.is_some() {
@@ -3539,7 +3536,8 @@ mod tests {
                 "ngwaf_workspaces": true,
                 "sqlite_debug_profiler": false,
                 "fos_multi_service_restore": false,
-                "heartbeat_required": false
+                "heartbeat_required": false,
+                "invitable_roles": ["admin", "analyst", "analyst_masked"]
             })
         );
         assert_eq!(

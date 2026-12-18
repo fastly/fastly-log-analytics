@@ -2219,6 +2219,7 @@ def test_bootstrap_exposes_high_scale_capabilities_across_modes(client, tmp_path
         "sqlite_debug_profiler": True,
         "fos_multi_service_restore": True,
         "heartbeat_required": True,
+        "invitable_roles": ["analyst", "analyst_masked"],
     }
     resp = _get(client)
     assert resp.status_code == 200
@@ -2239,6 +2240,8 @@ def test_bootstrap_exposes_high_scale_capabilities_across_modes(client, tmp_path
 
 @pytest.mark.no_postgres
 def test_bootstrap_capabilities_model_and_stub_no_postgres():
+    from backend.core.capabilities import capability_profile
+    from backend.core.product_role import parse_invitable_role
     from backend.models.common.bootstrap_alerts import BootstrapCapabilities
 
     expected_caps = {
@@ -2251,6 +2254,7 @@ def test_bootstrap_capabilities_model_and_stub_no_postgres():
         "sqlite_debug_profiler": True,
         "fos_multi_service_restore": True,
         "heartbeat_required": True,
+        "invitable_roles": ["analyst", "analyst_masked"],
     }
     caps = BootstrapCapabilities(**expected_caps)
     assert caps.model_dump() == expected_caps
@@ -2268,3 +2272,6 @@ def test_bootstrap_capabilities_model_and_stub_no_postgres():
     remote_req.client = None
     remote_payload = _bootstrap_sync(remote_req, None).model_dump(by_alias=True)
     assert remote_payload["capabilities"] == expected_caps
+    assert "admin" in capability_profile("cloud")["invitable_roles"]
+    with pytest.raises(ValueError, match="cannot be invited"):
+        parse_invitable_role("admin")

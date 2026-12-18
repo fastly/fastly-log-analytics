@@ -25,6 +25,11 @@ import {
   SCOPED_BOOTSTRAP_HEADER,
   setLatestBootstrapActiveServiceId,
 } from '@/lib/cloud-engine/bootstrap-scope'
+import {
+  CLOUD_CAPABILITIES,
+  HIGH_SCALE_CAPABILITIES,
+  type GeneratedBootstrapCapabilities,
+} from '@/lib/generated/capabilities.generated'
 import { subscribeCloudMetadataInvalidation } from '@/lib/cloud-engine/metadata-cache'
 import { publishCloudService } from '@/lib/cloud-engine/readiness'
 import { DEFAULT_POP_GEO, DEFAULT_POP_LOCATIONS } from '@/lib/popGeo'
@@ -86,44 +91,7 @@ export function useDebouncedFilterPayload(includeEdgeOnly = false): FiltersPaylo
 
 const subscribeNever = () => () => {}
 
-export interface BootstrapCapabilities {
-  edition: 'high_scale' | 'cloud'
-  auth_mode: 'share_passcode_oauth' | 'passkey'
-  alerts: boolean
-  operational_logs: boolean
-  postgres_metadata_storage: boolean
-  ngwaf_workspaces: boolean
-  sqlite_debug_profiler: boolean
-  fos_multi_service_restore: boolean
-  heartbeat_required: boolean
-  invitable_roles: ProductRole[]
-}
-
-const HIGH_SCALE_CAPABILITIES: BootstrapCapabilities = {
-  edition: 'high_scale',
-  auth_mode: 'share_passcode_oauth',
-  alerts: true,
-  operational_logs: true,
-  postgres_metadata_storage: true,
-  ngwaf_workspaces: true,
-  sqlite_debug_profiler: true,
-  fos_multi_service_restore: true,
-  heartbeat_required: true,
-  invitable_roles: ['analyst', 'analyst_masked'],
-}
-
-const CLOUD_CAPABILITIES: BootstrapCapabilities = {
-  edition: 'cloud',
-  auth_mode: 'passkey',
-  alerts: false,
-  operational_logs: false,
-  postgres_metadata_storage: false,
-  ngwaf_workspaces: true,
-  sqlite_debug_profiler: false,
-  fos_multi_service_restore: false,
-  heartbeat_required: false,
-  invitable_roles: ['admin', 'analyst', 'analyst_masked'],
-}
+export type BootstrapCapabilities = GeneratedBootstrapCapabilities
 
 function applyBootstrapRuntimeMode(data: unknown): void {
   const payload = data as
