@@ -1,0 +1,494 @@
+{
+  "version": "rum-v1",
+  "tables": {
+    "client_vitals": {
+      "duckdb_columns": {
+        "event_id": "VARCHAR",
+        "request_event_id": "VARCHAR",
+        "req_id": "VARCHAR",
+        "resource_url": "VARCHAR",
+        "client_id": "VARCHAR",
+        "metric_name": "VARCHAR",
+        "metric_value": "DOUBLE",
+        "rating": "VARCHAR",
+        "url": "VARCHAR",
+        "page_url": "VARCHAR",
+        "path": "VARCHAR",
+        "browser_name": "VARCHAR",
+        "browser_version": "VARCHAR",
+        "os_name": "VARCHAR",
+        "os_version": "VARCHAR",
+        "device_type": "VARCHAR",
+        "connection_type": "VARCHAR",
+        "country": "VARCHAR",
+        "region": "VARCHAR",
+        "city": "VARCHAR",
+        "pop": "VARCHAR",
+        "tls": "VARCHAR",
+        "ttfb": "DOUBLE",
+        "asn": "BIGINT",
+        "as_name": "VARCHAR",
+        "session_id": "VARCHAR",
+        "nav_type": "VARCHAR",
+        "element": "VARCHAR",
+        "attribution": "VARCHAR",
+        "service_id": "VARCHAR",
+        "sample_rate": "DOUBLE",
+        "trace_id": "VARCHAR",
+        "edge_sid": "VARCHAR"
+      },
+      "ingest_columns": [
+        {
+          "name": "timestamp",
+          "type": "TIMESTAMP_MILLISECOND_UTC"
+        },
+        {
+          "name": "metric_name",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "metric_value",
+          "type": "DOUBLE"
+        },
+        {
+          "name": "metric_rating",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "pathname",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "browser",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "os",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "device",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "cid",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "req_id",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "city",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "region",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "country",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "pop",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "tls",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "resource_url",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "asn",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "ttfb",
+          "type": "DOUBLE"
+        },
+        {
+          "name": "sample_rate",
+          "type": "DOUBLE"
+        }
+      ],
+      "high_scale_columns": [
+        {
+          "name": "service_id",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "event_id",
+          "type": "UUID"
+        },
+        {
+          "name": "event_timestamp",
+          "type": "DateTime64(3, 'UTC')"
+        },
+        {
+          "name": "ingest_timestamp",
+          "type": "DateTime64(3, 'UTC')"
+        },
+        {
+          "name": "source_object_key",
+          "type": "String"
+        },
+        {
+          "name": "source_object_version",
+          "type": "String"
+        },
+        {
+          "name": "line_ordinal",
+          "type": "UInt64"
+        },
+        {
+          "name": "transform_version",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "batch_id",
+          "type": "UUID"
+        },
+        {
+          "name": "publication_state",
+          "type": "Enum8('pending' = 1, 'visible' = 2)"
+        },
+        {
+          "name": "client_id",
+          "type": "String"
+        },
+        {
+          "name": "request_event_id",
+          "type": "Nullable(UUID)"
+        },
+        {
+          "name": "req_id",
+          "type": "String"
+        },
+        {
+          "name": "metric_name",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "metric_value",
+          "type": "Float64"
+        },
+        {
+          "name": "metric_rating",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "pathname",
+          "type": "String"
+        },
+        {
+          "name": "country",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "browser",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "os",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "device",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "city",
+          "type": "String"
+        },
+        {
+          "name": "region",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "pop",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "tls",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "ttfb",
+          "type": "Nullable(Float64)"
+        },
+        {
+          "name": "edge_sid",
+          "type": "Nullable(String)"
+        },
+        {
+          "name": "trace_id",
+          "type": "Nullable(String)"
+        },
+        {
+          "name": "resource_url",
+          "type": "String"
+        },
+        {
+          "name": "asn",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "sample_rate",
+          "type": "Float64 DEFAULT 1"
+        }
+      ]
+    },
+    "client_errors": {
+      "duckdb_columns": {
+        "event_id": "VARCHAR",
+        "request_event_id": "VARCHAR",
+        "req_id": "VARCHAR",
+        "resource_url": "VARCHAR",
+        "client_id": "VARCHAR",
+        "message": "VARCHAR",
+        "error_message": "VARCHAR",
+        "error_type": "VARCHAR",
+        "filename": "VARCHAR",
+        "source": "VARCHAR",
+        "lineno": "BIGINT",
+        "colno": "BIGINT",
+        "stack": "VARCHAR",
+        "url": "VARCHAR",
+        "page_url": "VARCHAR",
+        "path": "VARCHAR",
+        "browser_name": "VARCHAR",
+        "os_name": "VARCHAR",
+        "os_version": "VARCHAR",
+        "device_type": "VARCHAR",
+        "country": "VARCHAR",
+        "region": "VARCHAR",
+        "city": "VARCHAR",
+        "pop": "VARCHAR",
+        "tls": "VARCHAR",
+        "ttfb": "DOUBLE",
+        "asn": "BIGINT",
+        "session_id": "VARCHAR",
+        "service_id": "VARCHAR",
+        "sample_rate": "DOUBLE",
+        "trace_id": "VARCHAR",
+        "edge_sid": "VARCHAR"
+      },
+      "ingest_columns": [
+        {
+          "name": "timestamp",
+          "type": "TIMESTAMP_MILLISECOND_UTC"
+        },
+        {
+          "name": "error_message",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "error_file",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "error_line",
+          "type": "INT32"
+        },
+        {
+          "name": "error_col",
+          "type": "INT32"
+        },
+        {
+          "name": "pathname",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "browser",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "os",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "device",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "cid",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "req_id",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "city",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "region",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "country",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "pop",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "tls",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "resource_url",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "asn",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "ttfb",
+          "type": "DOUBLE"
+        },
+        {
+          "name": "sample_rate",
+          "type": "DOUBLE"
+        }
+      ],
+      "high_scale_columns": [
+        {
+          "name": "service_id",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "event_id",
+          "type": "UUID"
+        },
+        {
+          "name": "event_timestamp",
+          "type": "DateTime64(3, 'UTC')"
+        },
+        {
+          "name": "ingest_timestamp",
+          "type": "DateTime64(3, 'UTC')"
+        },
+        {
+          "name": "source_object_key",
+          "type": "String"
+        },
+        {
+          "name": "source_object_version",
+          "type": "String"
+        },
+        {
+          "name": "line_ordinal",
+          "type": "UInt64"
+        },
+        {
+          "name": "transform_version",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "batch_id",
+          "type": "UUID"
+        },
+        {
+          "name": "publication_state",
+          "type": "Enum8('pending' = 1, 'visible' = 2)"
+        },
+        {
+          "name": "client_id",
+          "type": "String"
+        },
+        {
+          "name": "request_event_id",
+          "type": "Nullable(UUID)"
+        },
+        {
+          "name": "req_id",
+          "type": "String"
+        },
+        {
+          "name": "error_message",
+          "type": "String"
+        },
+        {
+          "name": "error_file",
+          "type": "String"
+        },
+        {
+          "name": "pathname",
+          "type": "String"
+        },
+        {
+          "name": "country",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "error_line",
+          "type": "UInt32"
+        },
+        {
+          "name": "error_col",
+          "type": "UInt32"
+        },
+        {
+          "name": "browser",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "os",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "device",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "city",
+          "type": "String"
+        },
+        {
+          "name": "region",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "pop",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "tls",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "ttfb",
+          "type": "Nullable(Float64)"
+        },
+        {
+          "name": "edge_sid",
+          "type": "Nullable(String)"
+        },
+        {
+          "name": "trace_id",
+          "type": "Nullable(String)"
+        },
+        {
+          "name": "resource_url",
+          "type": "String"
+        },
+        {
+          "name": "asn",
+          "type": "LowCardinality(String)"
+        },
+        {
+          "name": "sample_rate",
+          "type": "Float64 DEFAULT 1"
+        }
+      ]
+    }
+  }
+}

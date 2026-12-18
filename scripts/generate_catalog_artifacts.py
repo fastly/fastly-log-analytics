@@ -20,7 +20,7 @@ CATALOGS_PATH = ROOT / "catalog_data" / "catalogs.json"
 SOURCE_MARKER_METADATA_PATH = ROOT / "compute" / "cloud" / "src" / "logging" / "source_marker_metadata.json"
 TS_PATH = ROOT / "frontend" / "lib" / "generated" / "catalogMeta.generated.ts"
 REQUEST_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "request_schema.sql"
-RUM_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "rum_schema.sql"
+RUM_SCHEMA_PATH = ROOT / "catalog_data" / "rum_schema.json"
 DUCKDB_TS_PATH = ROOT / "frontend" / "lib" / "cloud-engine" / "dashboard" / "duckdb.ts"
 _CF_MAT_BLOCK_RE = re.compile(r"(?ms)^-- CF_MATERIALIZED_BEGIN\n.*?^-- CF_MATERIALIZED_END$")
 
@@ -353,33 +353,28 @@ def _normalize_rum_query_type(raw_type: str) -> str:
     return "string"
 
 
-def _parse_duckdb_rum_columns(duckdb_ts: str, const_name: str) -> dict[str, str]:
-    match = re.search(rf"export const {const_name}:[^=]*=\s*\{{(.*?)\n\}};", duckdb_ts, re.S)
-    if not match:
-        raise ValueError(f"{const_name} not found in {DUCKDB_TS_PATH}")
-    return {
-        col: _normalize_rum_query_type(col_type)
-        for col, col_type in re.findall(r'^\s*([A-Za-z0-9_]+):\s*"([^"]+)"', match.group(1), re.M)
-    }
-
-
-def _parse_clickhouse_rum_columns(sql_text: str, table_name: str) -> dict[str, str]:
-    cols: dict[str, str] = {}
-    create_m = re.search(rf"CREATE TABLE IF NOT EXISTS {table_name}\s*\((.*?)\)\s*ENGINE", sql_text, re.S)
-    if create_m:
-        for line in create_m.group(1).splitlines():
-            line = line.strip().rstrip(",")
-            if not line or line.startswith("INDEX "):
-                continue
-            m = re.match(r"([a-z_][a-z0-9_]*)\s+(.+)$", line)
-            if m:
-                cols[m.group(1)] = _normalize_rum_query_type(m.group(2))
-    return cols
+def _load_rum_schema() -> dict[str, Any]:
+    contract = json.loads(RUM_SCHEMA_PATH.read_text(encoding="utf-8"))
+    if contract.get("version") != "rum-v1":
+        raise ValueError("catalog_data/rum_schema.json has an unsupported version")
+    tables = contract.get("tables")
+    if not isinstance(tables, dict) or set(tables) != {"client_vitals", "client_errors"}:
+        raise ValueError("catalog_data/rum_schema.json must define client_vitals and client_errors")
+    for table_name, table in tables.items():
+        if not isinstance(table, dict):
+            raise ValueError(f"{table_name}: RUM schema table must be an object")
+        columns = table.get("duckdb_columns")
+        if not isinstance(columns, dict) or not columns:
+            raise ValueError(f"{table_name}: duckdb_columns must be a non-empty object")
+        if any(not isinstance(name, str) or not name for name in columns):
+            raise ValueError(f"{table_name}: duckdb column names must be non-empty strings")
+        if any(value not in {"BIGINT", "DOUBLE", "BOOLEAN", "VARCHAR"} for value in columns.values()):
+            raise ValueError(f"{table_name}: unsupported DuckDB column type")
+    return contract
 
 
 def _build_rum_query_schemas() -> dict[str, list[dict[str, str]]]:
-    sql_text = RUM_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
-    duckdb_ts = DUCKDB_TS_PATH.read_text(encoding="utf-8")
+    contract = _load_rum_schema()
     internal_cols = frozenset(
         {
             "service_id",
@@ -393,19 +388,46 @@ def _build_rum_query_schemas() -> dict[str, list[dict[str, str]]]:
         }
     )
     out: dict[str, list[dict[str, str]]] = {}
-    for dataset, ch_table, ts_const in (
-        ("client_vitals", "rum_vitals_facts", "RUM_VITALS_COLUMNS"),
-        ("client_errors", "rum_error_facts", "RUM_ERRORS_COLUMNS"),
-    ):
+    for dataset in ("client_vitals", "client_errors"):
         merged: dict[str, str] = {"timestamp": "timestamp"}
-        for col, col_type in _parse_clickhouse_rum_columns(sql_text, ch_table).items():
+        for column in contract["tables"][dataset]["high_scale_columns"]:
+            col = str(column["name"])
+            col_type = _normalize_rum_query_type(str(column["type"]))
             if col in internal_cols or col == "event_timestamp":
                 continue
             merged.setdefault(col, col_type)
-        for col, col_type in _parse_duckdb_rum_columns(duckdb_ts, ts_const).items():
+        for col, raw_type in contract["tables"][dataset]["duckdb_columns"].items():
+            col_type = _normalize_rum_query_type(raw_type)
             merged.setdefault(col, col_type)
         out[dataset] = [{"name": name, "type": typ} for name, typ in merged.items()]
     return out
+
+
+def _render_rum_duckdb_maps() -> str:
+    contract = _load_rum_schema()
+    lines: list[str] = []
+    for dataset, const_name in (
+        ("client_vitals", "RUM_VITALS_COLUMNS"),
+        ("client_errors", "RUM_ERRORS_COLUMNS"),
+    ):
+        lines.append(f"export const {const_name}: Readonly<Record<string, DuckDBColumnType>> = {{")
+        lines.extend(
+            f'  {name}: "{column_type}",' for name, column_type in contract["tables"][dataset]["duckdb_columns"].items()
+        )
+        lines.append("};")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _replace_rum_duckdb_maps(duckdb_ts: str) -> str:
+    rendered = _render_rum_duckdb_maps()
+    pattern = re.compile(
+        r"export const RUM_VITALS_COLUMNS:.*?\n\};\n\nexport const RUM_ERRORS_COLUMNS:.*?\n\};",
+        re.S,
+    )
+    if not pattern.search(duckdb_ts):
+        raise ValueError(f"RUM DuckDB maps not found in {DUCKDB_TS_PATH}")
+    return pattern.sub(rendered, duckdb_ts, count=1)
 
 
 def _render_cf_materialized_block() -> str:
@@ -469,6 +491,8 @@ def main() -> int:
 
     rendered_ts = _render_ts()
     sql_text = REQUEST_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+    duckdb_text = DUCKDB_TS_PATH.read_text(encoding="utf-8")
+    rendered_duckdb = _replace_rum_duckdb_maps(duckdb_text)
     if not _CF_MAT_BLOCK_RE.search(sql_text):
         print(
             f"Missing CF_MATERIALIZED_BEGIN/END markers in {REQUEST_SCHEMA_SQL_PATH.relative_to(ROOT)}", file=sys.stderr
@@ -486,12 +510,17 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+        if duckdb_text != rendered_duckdb:
+            print(f"stale generated RUM DuckDB maps: {DUCKDB_TS_PATH.relative_to(ROOT)}", file=sys.stderr)
+            return 1
         return 0
 
     TS_PATH.parent.mkdir(parents=True, exist_ok=True)
     TS_PATH.write_text(rendered_ts, encoding="utf-8")
     if sql_text != rendered_sql:
         REQUEST_SCHEMA_SQL_PATH.write_text(rendered_sql, encoding="utf-8")
+    if duckdb_text != rendered_duckdb:
+        DUCKDB_TS_PATH.write_text(rendered_duckdb, encoding="utf-8")
     return 0
 
 

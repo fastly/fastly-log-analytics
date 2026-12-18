@@ -889,6 +889,98 @@ fn rum_validators_match_python_golden_vectors() {
     }
 }
 
+fn rum_contract() -> Value {
+    serde_json::from_str(include_str!("../../../catalog_data/rum_schema.json")).unwrap()
+}
+
+fn rum_type_name(data_type: &arrow_schema::DataType) -> &'static str {
+    use arrow_schema::DataType;
+    match data_type {
+        DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, Some(_)) => {
+            "TIMESTAMP_MILLISECOND_UTC"
+        }
+        DataType::Utf8 => "VARCHAR",
+        DataType::Float64 => "DOUBLE",
+        DataType::Int32 => "INT32",
+        other => panic!("unexpected RUM contract type: {other:?}"),
+    }
+}
+
+#[test]
+fn rum_ingest_schemas_match_canonical_contract() {
+    use fastly_log_analytics::ingest::rum;
+
+    let contract = rum_contract();
+    for (dataset, schema) in [
+        ("client_vitals", rum::vitals_schema()),
+        ("client_errors", rum::errors_schema()),
+    ] {
+        let expected = contract["tables"][dataset]["ingest_columns"]
+            .as_array()
+            .unwrap();
+        assert_eq!(schema.fields().len(), expected.len(), "{dataset}");
+        for (field, expected) in schema.fields().iter().zip(expected) {
+            assert_eq!(
+                field.name(),
+                expected["name"].as_str().unwrap(),
+                "{dataset}"
+            );
+            assert_eq!(
+                rum_type_name(field.data_type()),
+                expected["type"].as_str().unwrap(),
+                "{dataset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_vcl_vectors_reject_the_union_and_preserve_url_contracts() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../catalog_data/vcl_validation_vectors.json"
+    ))
+    .unwrap();
+    for entry in vectors["vcl"]["custom_condition"].as_array().unwrap() {
+        let rejected = logging::validate_vcl_condition(entry["value"].as_str().unwrap()).is_err();
+        assert_eq!(
+            rejected,
+            !entry["valid"].as_bool().unwrap(),
+            "{}",
+            entry["name"]
+        );
+    }
+    for entry in vectors["vcl"]["log_expression"].as_array().unwrap() {
+        let rejected =
+            !logging::validate_vcl_log_expression(entry["value"].as_str().unwrap()).is_empty();
+        assert_eq!(
+            rejected,
+            !entry["valid"].as_bool().unwrap(),
+            "{}",
+            entry["name"]
+        );
+    }
+    for entry in vectors["url"].as_array().unwrap() {
+        let output = logging::generate_log_format(&entry["config"]).unwrap();
+        for fragment in entry["contains"].as_array().unwrap() {
+            assert!(
+                output.contains(fragment.as_str().unwrap()),
+                "{} missing {:?} in {}",
+                entry["name"],
+                fragment,
+                output
+            );
+        }
+    }
+    for entry in vectors["budget"].as_array().unwrap() {
+        let output = logging::generate_log_format(&entry["config"]).unwrap();
+        assert!(
+            output.len() <= entry["max_bytes"].as_u64().unwrap() as usize,
+            "{}",
+            entry["name"]
+        );
+    }
+}
+
 /// fla's hash and its exact small counts; the sketch bytes diverge on purpose (Cloud summary v3
 /// keeps sparse HLL++ at p=12, fla dense p=8 registers).
 #[test]

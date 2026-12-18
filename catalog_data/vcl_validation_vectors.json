@@ -1,0 +1,462 @@
+{
+  "version": "vcl-validation-v1",
+  "vcl": {
+    "custom_condition": [
+      {
+        "name": "simple path",
+        "value": "req.url.path == \"/health\"",
+        "valid": true
+      },
+      {
+        "name": "header comparison",
+        "value": "req.http.X-Test == \"ok\"",
+        "valid": true
+      },
+      {
+        "name": "semicolon",
+        "value": "req.url.path == \"/ok\"; return(pass)",
+        "valid": false
+      },
+      {
+        "name": "comment",
+        "value": "req.url.path == \"/ok\" // bypass",
+        "valid": false
+      },
+      {
+        "name": "template marker",
+        "value": "req.url.path == \"${SECRET}\"",
+        "valid": false
+      },
+      {
+        "name": "cookie header",
+        "value": "req.http.Cookie == \"x\"",
+        "valid": false
+      },
+      {
+        "name": "secret dictionary",
+        "value": "table.lookup(fos_credentials, \"x\")",
+        "valid": false
+      },
+      {
+        "name": "forbidden keyword",
+        "value": "req.url.path == \"x\" && req.http.x-fla-front-key == \"x\"",
+        "valid": false
+      },
+      {
+        "name": "proxy authorization",
+        "value": "req.http.proxy-authorization == \"x\"",
+        "valid": false
+      },
+      {
+        "name": "line separator",
+        "value": "req.url.path == \"x\"\u2028",
+        "valid": false
+      }
+    ],
+    "log_expression": [
+      {
+        "name": "simple header",
+        "value": "req.http.X-Test",
+        "valid": true
+      },
+      {
+        "name": "quoted value",
+        "value": "if(req.url.path == \"/health\", \"ok\", \"no\")",
+        "valid": true
+      },
+      {
+        "name": "semicolon",
+        "value": "req.http.X-Test; unset req.http.X-Test",
+        "valid": false
+      },
+      {
+        "name": "comment",
+        "value": "req.http.X-Test /* exfil */",
+        "valid": false
+      },
+      {
+        "name": "cookie",
+        "value": "req.http.Cookie",
+        "valid": false
+      },
+      {
+        "name": "secret header",
+        "value": "req.http.Authorization",
+        "valid": false
+      },
+      {
+        "name": "forbidden keyword",
+        "value": "req.http.x-fla-front-key",
+        "valid": false
+      },
+      {
+        "name": "template marker",
+        "value": "req.http.X-${BAD}",
+        "valid": false
+      }
+    ]
+  },
+  "url": [
+    {
+      "name": "multi scrub",
+      "config": {
+        "groups": [
+          "A",
+          "L"
+        ],
+        "pii_query_params": {
+          "email": "scrub",
+          "token": "scrub"
+        }
+      },
+      "contains": [
+        "querystring.filter(req.url, \"email\" + querystring.filtersep() + \"token\")"
+      ]
+    },
+    {
+      "name": "scrub and hmac",
+      "config": {
+        "groups": [
+          "A",
+          "L"
+        ],
+        "pii_query_params": {
+          "email": "scrub",
+          "sid": "hmac"
+        }
+      },
+      "contains": [
+        "querystring.filter(req.url, \"email\")",
+        "regsuball(querystring.filter(req.url, \"email\"), \"(sid=)[^&]+\"",
+        "REDACTED"
+      ]
+    },
+    {
+      "name": "three mixed params",
+      "config": {
+        "groups": [
+          "A",
+          "L"
+        ],
+        "pii_query_params": {
+          "a": "scrub",
+          "b": "scrub",
+          "c": "hmac"
+        }
+      },
+      "contains": [
+        "querystring.filter(req.url, \"a\" + querystring.filtersep() + \"b\")",
+        "regsuball(querystring.filter(req.url, \"a\" + querystring.filtersep() + \"b\"), \"(c=)[^&]+\"",
+        "REDACTED"
+      ]
+    }
+  ],
+  "budget": [
+    {
+      "name": "full-tls-cipher-cmcd-scoring",
+      "config": {
+        "groups": [
+          "A",
+          "B",
+          "C",
+          "D",
+          "E",
+          "F",
+          "G",
+          "H",
+          "I",
+          "J",
+          "K",
+          "L",
+          "M"
+        ],
+        "field_overrides": {
+          "tls_cipher": true,
+          "waf": false,
+          "waf_resp": false,
+          "waf_ms": false,
+          "waf_sig": false,
+          "waf_req_id": false
+        },
+        "pii_query_params": {
+          "email": "scrub",
+          "token": "scrub",
+          "sid": "hmac"
+        },
+        "custom_fields": [
+          {
+            "name": "cmcd_sid",
+            "label": "CMCD Session ID",
+            "vcl_log_expression": "req.http.x-cmcd:sid",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 40,
+            "byte_limit": 288,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_cid",
+            "label": "CMCD Content ID",
+            "vcl_log_expression": "req.http.x-cmcd:cid",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 30,
+            "byte_limit": 288,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_br",
+            "label": "Encoded Bitrate (kbps)",
+            "vcl_log_expression": "req.http.x-cmcd:br",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_bl",
+            "label": "Buffer Length (ms)",
+            "vcl_log_expression": "req.http.x-cmcd:bl",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_bs",
+            "label": "Buffer Starvation",
+            "vcl_log_expression": "req.http.x-cmcd:bs",
+            "collection_stage": "edge",
+            "sql_type": "BOOLEAN",
+            "value_type": "boolean",
+            "bytes_estimate": 1,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_d",
+            "label": "Object Duration (ms)",
+            "vcl_log_expression": "req.http.x-cmcd:d",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_dl",
+            "label": "Deadline (ms)",
+            "vcl_log_expression": "req.http.x-cmcd:dl",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_mtp",
+            "label": "Measured Throughput (kbps)",
+            "vcl_log_expression": "req.http.x-cmcd:mtp",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_ot",
+            "label": "Object Type",
+            "vcl_log_expression": "req.http.x-cmcd:ot",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 2,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_sf",
+            "label": "Streaming Format",
+            "vcl_log_expression": "req.http.x-cmcd:sf",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 2,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_st",
+            "label": "Stream Type",
+            "vcl_log_expression": "req.http.x-cmcd:st",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 2,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_su",
+            "label": "Startup",
+            "vcl_log_expression": "req.http.x-cmcd:su",
+            "collection_stage": "edge",
+            "sql_type": "BOOLEAN",
+            "value_type": "boolean",
+            "bytes_estimate": 1,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_tb",
+            "label": "Top Bitrate (kbps)",
+            "vcl_log_expression": "req.http.x-cmcd:tb",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "cmcd_rtp",
+            "label": "Requested Max Throughput (kbps)",
+            "vcl_log_expression": "req.http.x-cmcd:rtp",
+            "collection_stage": "edge",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "edge_score",
+            "label": "Edge Score",
+            "description": "Combined session-anomaly score (0\u2013100, quantized to nearest 5) from the edge scorer.",
+            "vcl_log_expression": "req.http.x-edge-score:score",
+            "collection_stage": "deliver",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 4,
+            "enabled": true
+          },
+          {
+            "name": "edge_score_l1",
+            "label": "Edge Score (Layer 1)",
+            "description": "Layer-1 (universal behavioral) score contribution.",
+            "vcl_log_expression": "req.http.x-edge-score:l1",
+            "collection_stage": "deliver",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 4,
+            "enabled": true
+          },
+          {
+            "name": "edge_score_l2",
+            "label": "Edge Score (Layer 2)",
+            "description": "Layer-2 (route transition) score contribution.",
+            "vcl_log_expression": "req.http.x-edge-score:l2",
+            "collection_stage": "deliver",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 4,
+            "enabled": true
+          },
+          {
+            "name": "edge_cookie_compliance",
+            "label": "Cookie Compliance",
+            "description": "ok | missing | tampered | unknown.",
+            "vcl_log_expression": "req.http.x-edge-score:compliance",
+            "collection_stage": "deliver",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 10,
+            "byte_limit": 64,
+            "enabled": true
+          },
+          {
+            "name": "edge_score_reason",
+            "label": "Score Reason",
+            "description": "Comma-separated list of fired scoring rules.",
+            "vcl_log_expression": "req.http.x-edge-score:reason",
+            "collection_stage": "deliver",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 60,
+            "byte_limit": 384,
+            "enabled": true
+          },
+          {
+            "name": "edge_sid",
+            "label": "Session ID",
+            "description": "12-hex-char rotating session id from the edge scorer cookie. Empty when the inbound request had no valid cookie. Used as the key for admin session labels (good / bad / neutral).",
+            "vcl_log_expression": "req.http.x-edge-score:sid",
+            "collection_stage": "deliver",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 12,
+            "byte_limit": 256,
+            "enabled": true
+          },
+          {
+            "name": "edge_score_rtt_us",
+            "label": "Scorer Round-Trip (\u00b5s)",
+            "description": "Edge-observed round-trip latency for the scoring sub-fetch, in microseconds (a time.elapsed.usec diff in VCL). Includes network + Compute cold-start + Wasm exec. Fail-open / timeout rows show \u2248the backend timeout budget \u2014 this is the number to compare against connect/first_byte_timeout when tuning fail-open rate.",
+            "vcl_log_expression": "req.http.x-edge-score:rtt",
+            "collection_stage": "deliver",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 6,
+            "enabled": true
+          },
+          {
+            "name": "edge_score_exec_us",
+            "label": "Scorer Exec (\u00b5s)",
+            "description": "Scorer-reported Wasm execution time in microseconds (X-Edge-Score-Exec-Us response header). Successful (HTTP 200) scoring rows only; NULL on fail-open rows since the scorer never responded. Isolates compute cost from the round-trip's network + cold-start component.",
+            "vcl_log_expression": "req.http.x-edge-score:exec",
+            "collection_stage": "deliver",
+            "sql_type": "INTEGER",
+            "value_type": "numeric",
+            "bytes_estimate": 5,
+            "enabled": true
+          },
+          {
+            "name": "edge_matrix_version",
+            "label": "Matrix Version",
+            "description": "Transition-matrix version (YYYY-MM-DD-<suffix>) that scored this request, from the scorer's X-Edge-Matrix-Version response header. Lets a logged edge score be correlated to the matrix (and rollback) that produced it. Empty on cookie-missing requests (L2 is skipped so no matrix is loaded) and NULL on fail-open rows.",
+            "vcl_log_expression": "req.http.x-edge-score:matrix",
+            "collection_stage": "deliver",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 18,
+            "byte_limit": 128,
+            "enabled": true
+          }
+        ],
+        "field_limits": {
+          "cmcd_sid": 4,
+          "cmcd_cid": 4,
+          "cmcd_br": 4,
+          "cmcd_bl": 4,
+          "cmcd_bs": 4,
+          "cmcd_d": 4,
+          "cmcd_dl": 4,
+          "cmcd_mtp": 4,
+          "cmcd_ot": 4,
+          "cmcd_sf": 4,
+          "cmcd_st": 4,
+          "cmcd_su": 4,
+          "cmcd_tb": 4,
+          "cmcd_rtp": 4,
+          "edge_score": 4,
+          "edge_score_l1": 4,
+          "edge_score_l2": 4,
+          "edge_cookie_compliance": 4,
+          "edge_score_reason": 4,
+          "edge_sid": 4,
+          "edge_score_rtt_us": 4,
+          "edge_score_exec_us": 4,
+          "edge_matrix_version": 4
+        }
+      },
+      "max_bytes": 12288
+    }
+  ]
+}
