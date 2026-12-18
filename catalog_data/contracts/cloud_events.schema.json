@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fastly.com/fla/contracts/cloud-events.schema.json",
+  "title": "FLA Cloud readiness event detail",
+  "description": "CustomEvent.detail payloads published by the Cloud readiness telemetry hooks.",
+  "oneOf": [
+    { "$ref": "#/$defs/service" },
+    { "$ref": "#/$defs/loading" },
+    { "$ref": "#/$defs/query" },
+    { "$ref": "#/$defs/worker" }
+  ],
+  "$defs": {
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["serviceId"],
+      "properties": {
+        "serviceId": { "type": ["string", "null"] }
+      },
+      "examples": [{ "serviceId": "svc-example" }, { "serviceId": null }]
+    },
+    "loading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stage", "jobs", "progress"],
+      "properties": {
+        "stage": {
+          "type": ["string", "null"],
+          "enum": ["session", "range", "listing", "files", null]
+        },
+        "jobs": { "type": "integer", "minimum": 0 },
+        "progress": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": [
+            "phase",
+            "cached",
+            "toFetch",
+            "toDecode",
+            "done",
+            "downloadedBytes",
+            "cachedBytes"
+          ],
+          "properties": {
+            "phase": {
+              "type": ["string", "null"],
+              "enum": ["cache", "files", "aggregate", null]
+            },
+            "cached": { "type": ["integer", "null"], "minimum": 0 },
+            "toFetch": { "type": ["integer", "null"], "minimum": 0 },
+            "toDecode": { "type": ["integer", "null"], "minimum": 0 },
+            "done": { "type": ["integer", "null"], "minimum": 0 },
+            "downloadedBytes": { "type": ["integer", "null"], "minimum": 0 },
+            "cachedBytes": { "type": ["integer", "null"], "minimum": 0 },
+            "rangedFiles": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        }
+      },
+      "examples": [
+        { "stage": null, "jobs": 0, "progress": null },
+        {
+          "stage": "files",
+          "jobs": 1,
+          "progress": {
+            "phase": "files",
+            "cached": 1,
+            "toFetch": 2,
+            "toDecode": 2,
+            "done": 1,
+            "downloadedBytes": 1024,
+            "cachedBytes": 512
+          }
+        }
+      ]
+    },
+    "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "search",
+        "serviceId",
+        "section",
+        "id",
+        "state",
+        "totalRows"
+      ],
+      "properties": {
+        "route": { "type": "string" },
+        "search": { "type": "string" },
+        "serviceId": { "type": ["string", "null"] },
+        "section": { "type": "string" },
+        "id": { "type": "integer", "minimum": 1 },
+        "state": {
+          "enum": ["pending", "success", "error", "cancelled"]
+        },
+        "totalRows": { "type": ["integer", "null"], "minimum": 0 },
+        "status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+        "error": { "type": "string" },
+        "code": { "type": "string" }
+      },
+      "examples": [
+        {
+          "route": "/dashboard",
+          "search": "?range=24h",
+          "serviceId": "svc-example",
+          "section": "dashboard.bundle",
+          "id": 1,
+          "state": "pending",
+          "totalRows": null
+        },
+        {
+          "route": "/dashboard",
+          "search": "?range=24h",
+          "serviceId": "svc-example",
+          "section": "dashboard.bundle",
+          "id": 1,
+          "state": "error",
+          "totalRows": null,
+          "status": 413,
+          "error": "HTTP 413: query exceeds the browser scan budget",
+          "code": "source_coverage"
+        }
+      ]
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route",
+        "search",
+        "serviceId",
+        "filesListed",
+        "filesFetched",
+        "filesCached",
+        "cdnHits",
+        "rowsScanned",
+        "bytesScanned",
+        "clientElapsedMs",
+        "vcpuMs"
+      ],
+      "properties": {
+        "route": { "type": "string" },
+        "search": { "type": "string" },
+        "serviceId": { "type": ["string", "null"] },
+        "filesListed": { "type": ["number", "null"], "minimum": 0 },
+        "filesFetched": { "type": ["number", "null"], "minimum": 0 },
+        "filesCached": { "type": ["number", "null"], "minimum": 0 },
+        "cdnHits": { "type": ["number", "null"], "minimum": 0 },
+        "rowsScanned": { "type": ["number", "null"], "minimum": 0 },
+        "bytesScanned": { "type": ["number", "null"], "minimum": 0 },
+        "clientElapsedMs": { "type": ["number", "null"], "minimum": 0 },
+        "vcpuMs": { "type": ["number", "null"], "minimum": 0 }
+      },
+      "examples": [
+        {
+          "route": "/dashboard",
+          "search": "?range=24h",
+          "serviceId": "svc-example",
+          "filesListed": 1,
+          "filesFetched": 1,
+          "filesCached": 0,
+          "cdnHits": 1,
+          "rowsScanned": 42,
+          "bytesScanned": 2048,
+          "clientElapsedMs": 12.5,
+          "vcpuMs": 3.25
+        }
+      ]
+    }
+  }
+}

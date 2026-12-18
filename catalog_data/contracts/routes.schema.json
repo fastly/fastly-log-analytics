@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fastly.com/fla/contracts/routes.schema.json",
+  "title": "FLA route catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["static_export_extra_prune_paths", "vcl_extra_pass_prefixes", "routes"],
+  "properties": {
+    "static_export_extra_prune_paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "vcl_extra_pass_prefixes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/route" }
+    }
+  },
+  "$defs": {
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "friendly_name"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^/" },
+        "friendly_name": { "type": "string", "minLength": 1 },
+        "filter_page_label": { "type": "string", "minLength": 1 },
+        "readiness_scope_regex": { "type": "string", "minLength": 1 },
+        "readiness_section": { "type": "string", "minLength": 1 },
+        "sweep_filter": { "type": "string", "minLength": 1 },
+        "analyst_blocked_prefix": { "type": "string", "minLength": 1 },
+        "static_export_prune_path": { "type": "string", "minLength": 1 },
+        "vcl_mode": {
+          "enum": ["public_shell", "admin_shell", "pass_auth"]
+        },
+        "nav": { "$ref": "#/$defs/nav" },
+        "analyst_visible": { "type": "boolean" },
+        "analyst_cloud_visible": { "type": "boolean" },
+        "hide_filter_bar": { "type": "boolean" },
+        "compact_filter_bar": { "type": "boolean" },
+        "public_page": { "type": "boolean" },
+        "wizard_exempt_prefix": { "type": "boolean" },
+        "analytics_site_route": { "type": "boolean" },
+        "admin_page_root": { "type": "boolean" },
+        "cloud_unauthenticated_static": { "type": "boolean" },
+        "setup_page": { "type": "boolean" },
+        "legacy_auth_redirect": { "type": "boolean" },
+        "early_hints_duckdb": { "type": "boolean" },
+        "cloud_raw_scan_prewarm": { "type": "boolean" },
+        "cloud_rollup_prewarm": { "type": "boolean" },
+        "plotly_prewarm": { "type": "boolean" },
+        "map_prewarm": { "type": "boolean" },
+        "cloud_pruned_nav": { "type": "boolean" },
+        "cloud_pruned_admin": { "type": "boolean" },
+        "virtual_cloud_route": { "type": "boolean" },
+        "auth_route": { "type": "boolean" },
+        "vcl_ratelimit_pass": { "type": "boolean" },
+        "requires_query_params": { "type": "boolean" },
+        "cloud_readiness_wait": { "type": "boolean" }
+      }
+    },
+    "nav": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["group", "order", "name", "icon"],
+      "properties": {
+        "group": { "enum": ["service", "system"] },
+        "order": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string", "minLength": 1 },
+        "icon": { "type": "string", "minLength": 1 },
+        "requires_cmcd": { "type": "boolean" },
+        "requires_rum": { "type": "boolean" },
+        "cloud_only": { "type": "boolean" }
+      }
+    }
+  }
+}

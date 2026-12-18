@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fastly.com/fla/contracts/provision-reconcile-sse.schema.json",
+  "title": "FLA provision reconcile SSE frame",
+  "description": "JSON data frames emitted by POST /api/provision/reconcile.",
+  "oneOf": [
+    { "$ref": "#/$defs/status" },
+    { "$ref": "#/$defs/reconciliation_result" },
+    { "$ref": "#/$defs/done" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "message"],
+      "properties": {
+        "type": { "const": "status" },
+        "message": { "type": "string" }
+      },
+      "examples": [
+        {
+          "type": "status",
+          "message": "Fetching active configuration from Fastly..."
+        }
+      ]
+    },
+    "reconciliation_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "service_id",
+        "activated_version",
+        "changes_applied",
+        "duration_ms",
+        "error"
+      ],
+      "properties": {
+        "type": { "const": "reconciliation_result" },
+        "service_id": { "type": "string" },
+        "activated_version": { "type": ["integer", "null"], "minimum": 0 },
+        "changes_applied": { "type": ["object", "array"] },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "error": { "type": ["string", "null"] }
+      },
+      "examples": [
+        {
+          "type": "reconciliation_result",
+          "service_id": "svc-example",
+          "activated_version": 42,
+          "changes_applied": {},
+          "duration_ms": 1234,
+          "error": null
+        },
+        {
+          "type": "reconciliation_result",
+          "service_id": "svc-example",
+          "activated_version": null,
+          "changes_applied": [],
+          "duration_ms": 0,
+          "error": null
+        }
+      ]
+    },
+    "done": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "success"],
+      "properties": {
+        "type": { "const": "done" },
+        "success": { "type": "boolean" }
+      },
+      "examples": [{ "type": "done", "success": true }]
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "message": { "type": "string" }
+      },
+      "examples": [{ "type": "error", "message": "reconciliation failed" }]
+    }
+  }
+}
