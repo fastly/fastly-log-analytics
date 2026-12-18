@@ -11,11 +11,10 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
-import psycopg
 import pyarrow.parquet as pq
 import pytest
 from fastapi.testclient import TestClient
@@ -55,6 +54,8 @@ from tests.remote_access import conftest as oauth_fixtures
 pytestmark = pytest.mark.no_postgres
 
 _CLICKHOUSE_IMAGE = CLICKHOUSE_TEST_IMAGE
+_DISPOSABLE_SERVICE_PREFIX = "svc-disp-hs-"
+_DISPOSABLE_BUCKET_PREFIX = "fla-"
 _FIELD_NAME = "journey_marker"
 _RAW_IP = "198.51.100.42"
 
@@ -85,24 +86,10 @@ def _isolated_postgres_dsn() -> Iterator[str]:
         or os.environ.get("METADATA_DSN")
     )
     if external:
-        parsed = urlsplit(external)
-        maint_dsn = urlunsplit(parsed._replace(path="/postgres"))
-        db_name = f"fla_journey_{uuid4().hex[:8]}"
-        with psycopg.connect(maint_dsn, autocommit=True) as conn:
-            conn.execute(f'CREATE DATABASE "{db_name}"')
-        isolated = urlunsplit(parsed._replace(path=f"/{db_name}"))
-        try:
-            yield isolated
-        finally:
-            pg_meta.close_all_pg_connections()
-            pg_meta.reset_pg_pool_for_tests()
-            with psycopg.connect(maint_dsn, autocommit=True) as conn:
-                conn.execute(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
-                    (db_name,),
-                )
-                conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
-        return
+        raise RuntimeError(
+            "disposable journey refuses externally configured Postgres endpoints; "
+            "unset DISPOSABLE_POSTGRES_DSN, TEST_METADATA_DSN, and METADATA_DSN"
+        )
 
     with _colima_docker_env():
         with PostgresContainer("postgres:16-alpine", driver="psycopg") as postgres:
@@ -115,9 +102,10 @@ def _isolated_clickhouse_client() -> Iterator[ClickHouseClient]:
     db_name = f"fla_jch_{uuid4().hex[:8]}"
     container_name: str | None = None
     if external:
-        parsed = urlsplit(external)
-        base = f"{parsed.scheme}://{parsed.hostname}:{parsed.port or (8443 if parsed.scheme == 'https' else 8123)}/"
-        auth = (parsed.username or "admin", parsed.password or "") if (parsed.username or parsed.password) else None
+        raise RuntimeError(
+            "disposable journey refuses externally configured ClickHouse endpoints; "
+            "unset DISPOSABLE_CLICKHOUSE_HTTP_URL"
+        )
     else:
         import socket
 
@@ -189,6 +177,48 @@ def _isolated_clickhouse_client() -> Iterator[ClickHouseClient]:
         if container_name is not None:
             with _colima_docker_env():
                 subprocess.run(["docker", "rm", "-f", container_name], check=False, capture_output=True)
+
+
+class _DisposableFosClient:
+    def __init__(self, store: InMemoryObjectStore, buckets: set[str], bucket: str) -> None:
+        self._store = store
+        self._buckets = buckets
+        self._bucket = bucket
+
+    def head_bucket(self, *, Bucket: str) -> dict[str, Any]:
+        if Bucket not in self._buckets:
+            raise RuntimeError(f"unknown disposable bucket {Bucket!r}")
+        return {}
+
+    def list_multipart_uploads(self, *, Bucket: str) -> dict[str, Any]:
+        return {"Uploads": []}
+
+    def get_paginator(self, name: str, **_kwargs: Any) -> Any:
+        assert name == "list_objects_v2"
+        client = self
+
+        class _Paginator:
+            def paginate(self, *, Bucket: str, Prefix: str = "") -> Iterator[dict[str, Any]]:
+                assert Bucket == client._bucket
+                keys = client._store.list_keys(Prefix)
+                if keys:
+                    yield {"Contents": [{"Key": key} for key in keys]}
+
+        return _Paginator()
+
+    def delete_objects(self, *, Bucket: str, Delete: dict[str, Any]) -> dict[str, Any]:
+        assert Bucket == self._bucket
+        deleted = []
+        for item in Delete["Objects"]:
+            key = str(item["Key"])
+            self._store.delete(key)
+            deleted.append({"Key": key})
+        return {"Deleted": deleted}
+
+    def delete_bucket(self, *, Bucket: str) -> None:
+        assert Bucket == self._bucket
+        assert not self._store.list_keys(), f"disposable bucket {Bucket!r} still has objects"
+        self._buckets.remove(Bucket)
 
 
 def _cloud_custom_field(label: str, expression: str) -> dict[str, Any]:
@@ -474,8 +504,17 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
         svcconfig.invalidate_config_cache()
         tunnel.reset_for_tests()
 
-        sid = f"svc-disp-hs-{uuid4().hex[:8]}"
+        sid = f"{_DISPOSABLE_SERVICE_PREFIX}{uuid4().hex[:8]}"
+        other_sid = f"{_DISPOSABLE_SERVICE_PREFIX}{uuid4().hex[:8]}"
+        bucket = f"{_DISPOSABLE_BUCKET_PREFIX}{uuid4().hex[:24]}"
+        other_bucket = f"{_DISPOSABLE_BUCKET_PREFIX}{uuid4().hex[:24]}"
+        assert sid.startswith(_DISPOSABLE_SERVICE_PREFIX)
+        assert other_sid.startswith(_DISPOSABLE_SERVICE_PREFIX)
+        assert bucket.startswith(_DISPOSABLE_BUCKET_PREFIX)
+        assert other_bucket.startswith(_DISPOSABLE_BUCKET_PREFIX)
+        buckets = {bucket, other_bucket}
         objects = InMemoryObjectStore()
+        other_objects = InMemoryObjectStore()
         archive = ArchivePublication(objects)
         control = PostgresControlPlane(pool=pg_meta.get_pg_pool(), pool_timeout=30)
         control.create_schema()
@@ -486,6 +525,14 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             serving=ClickHousePublication(manifest_store, ClickHouseBatchAdapter(ch_client)),
             aggregates=ClickHousePublication(manifest_store, AggregateBatchAdapter(ch_client)),
             worker_id="worker-disp-journey",
+            deletion_grace_seconds=60,
+        )
+        other_controller = HighScaleIngestController(
+            control_plane=control,
+            archive=ArchivePublication(other_objects),
+            serving=ClickHousePublication(manifest_store, ClickHouseBatchAdapter(ch_client)),
+            aggregates=ClickHousePublication(manifest_store, AggregateBatchAdapter(ch_client)),
+            worker_id="worker-disp-journey-other",
             deletion_grace_seconds=60,
         )
 
@@ -516,7 +563,14 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
         monkeypatch.setattr("backend.utils.pop_utils.fetch_pop_locations", lambda _tok: [])
         monkeypatch.setattr("backend.provision._sync_crontab", lambda: None)
         monkeypatch.setattr("backend.provision.validate_log_format", lambda *_a, **_kw: [])
-        monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda _sid: {"name": sid, "bucket": "b"})
+        monkeypatch.setattr(
+            "backend.core.fos_client.get_source_for_service",
+            lambda service_id: (
+                {"name": sid, "bucket": bucket, "prefix": ""}
+                if service_id == sid
+                else {"name": other_sid, "bucket": other_bucket, "prefix": ""}
+            ),
+        )
         monkeypatch.setattr("backend.routers.services.core._committed_field_types", lambda *_a, **_kw: {})
         monkeypatch.setattr("backend.config.fetch_service_name", lambda *_a, **_kw: "HighScale Disposable")
         monkeypatch.setattr("backend.routers.provision._check_domain_available", lambda *_a, **_kw: (True, None))
@@ -535,6 +589,26 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             lambda *_a, **_kw: {"id": "cdn-disp-hs", "name": "Disp HS CDN", "version": 1},
         )
         monkeypatch.setattr("backend.provision.orchestrator.delete_fos_access_key", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            "backend.provision.orchestrator.delete_fos_tokens_for_service",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            "backend.provision.fos_setup._get_fos_s3_client",
+            lambda *_a, **kwargs: _DisposableFosClient(
+                objects if kwargs.get("bucket_name") == bucket else other_objects,
+                buckets,
+                str(kwargs["bucket_name"]),
+            ),
+        )
+        monkeypatch.setattr(
+            "backend.provision.orchestrator.remove_logging_endpoint",
+            lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            "backend.provision.orchestrator.delete_cdn_service",
+            lambda *_a, **_kw: None,
+        )
         monkeypatch.setattr(registry, "register", register_with_real_ch)
 
         try:
@@ -545,9 +619,9 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                     "token": "test-sentinel-fastly-token-disp-hs",
                     "service_id": sid,
                     "service_name": "HighScale Disposable",
-                    "fos_bucket_name": "fla-000000000000000000000001",
+                    "fos_bucket_name": bucket,
                     "fos_region": "us-east-1",
-                    "terraform_managed": True,
+                    "terraform_managed": False,
                     "log_fields": json.dumps({"groups": ["A", "C"], "custom_fields": []}),
                 },
             )
@@ -555,14 +629,19 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert '"type": "done"' in prov.text, prov.text
             control.initialize_owner(sid, owner="high_scale", source_cursor="initial")
 
-            def ingest_real_batch(idx: int, rows: list[dict[str, Any]]) -> None:
+            def ingest_real_batch(
+                idx: int,
+                rows: list[dict[str, Any]],
+                service_id: str = sid,
+                ingest_controller: HighScaleIngestController = controller,
+            ) -> None:
                 payload = gzip.compress(("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8"))
                 key = f"raw/request/2027/01/15/12/batch-{idx}.ndjson.gz"
                 desc = SourceObjectDescriptor(
                     key, f"sha256:{hashlib.sha256(payload).hexdigest()}", len(payload), f"v{idx}"
                 )
                 control.discover_source(
-                    sid,
+                    service_id,
                     "request",
                     desc.object_key,
                     desc.checksum,
@@ -572,10 +651,14 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                     expected_owner_epoch=1,
                 )
                 claimed = control.claim_sources_batch(
-                    sid, [desc.object_key], "worker-disp-journey", expected_owner="high_scale", expected_owner_epoch=1
+                    service_id,
+                    [desc.object_key],
+                    "worker-disp-journey",
+                    expected_owner="high_scale",
+                    expected_owner_epoch=1,
                 )
-                res = controller.ingest_batch(
-                    service_id=sid,
+                res = ingest_controller.ingest_batch(
+                    service_id=service_id,
                     domain="request",
                     sources_payloads=[(desc, payload)],
                     claim_tokens=[claimed[0].claim_token],
@@ -583,6 +666,26 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                     max_dead_letter_ratio=0.0,
                 )
                 assert res.quarantined_events == 0
+
+            control.initialize_owner(other_sid, owner="high_scale", source_cursor="initial")
+            other_objects.put("raw/request/other-service.ndjson.gz", b"other-service")
+            objects.put("raw/request/2027/01/15/12/batch-0.ndjson.gz", b"target-raw")
+            objects.put("errors/target-error.ndjson.gz", b"target-error")
+            ingest_real_batch(
+                99,
+                [
+                    {
+                        "timestamp": "2027-01-15T12:20:00Z",
+                        "client_ip": "203.0.113.99",
+                        "status": 201,
+                        "url": "/other",
+                        "pop": "IAD",
+                        "country": "US",
+                    }
+                ],
+                service_id=other_sid,
+                ingest_controller=other_controller,
+            )
 
             c_res = admin.post(
                 f"/api/services/{sid}/custom-fields",
@@ -752,6 +855,113 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 headers=remote_headers,
                 json={"start_time": "2027-01-15T12:00:00Z", "end_time": "2027-01-15T13:00:00Z", "limit": 20},
             ).status_code in (401, 403)
+
+            from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES
+
+            def postgres_service_counts(service_id: str) -> dict[str, int]:
+                tables = (
+                    "high_scale_source_objects",
+                    "high_scale_archive_manifests",
+                    "high_scale_publication_manifests",
+                    "high_scale_source_cursors",
+                    "high_scale_partition_cursors",
+                    "high_scale_ownership",
+                    "high_scale_batch_claims",
+                    "high_scale_settled_watermarks",
+                    "high_scale_migration_state",
+                )
+                with pg_meta.get_pg_pool().connection() as conn, conn.cursor() as cur:
+                    counts = {
+                        table: int(
+                            cur.execute(
+                                f"SELECT count(*) FROM {table} WHERE service_id = %s", (service_id,)
+                            ).fetchone()[0]
+                        )
+                        for table in tables
+                    }
+                    counts["high_scale_archive_manifest_sources"] = int(
+                        cur.execute(
+                            """
+                            SELECT count(*)
+                            FROM high_scale_archive_manifest_sources ms
+                            JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id
+                            WHERE am.service_id = %s
+                            """,
+                            (service_id,),
+                        ).fetchone()[0]
+                    )
+                    counts["high_scale_deletion_authorizations"] = int(
+                        cur.execute(
+                            """
+                            SELECT count(*)
+                            FROM high_scale_deletion_authorizations da
+                            JOIN high_scale_source_objects so ON so.object_id = da.object_id
+                            WHERE so.service_id = %s
+                            """,
+                            (service_id,),
+                        ).fetchone()[0]
+                    )
+                    return counts
+
+            def clickhouse_service_counts(service_id: str) -> dict[str, int]:
+                return {
+                    table: int(
+                        ch_client.execute(
+                            f"SELECT count() AS n FROM `{table}` WHERE service_id = {{sid:String}}",
+                            {"sid": service_id},
+                        )[0]["n"]
+                    )
+                    for table in CLICKHOUSE_HIGH_SCALE_TABLES
+                }
+
+            target_objects_before = objects.list_keys()
+            other_objects_before = other_objects.list_keys()
+            assert target_objects_before and other_objects_before
+            assert all(key.startswith(("raw/", "errors/", "archive/")) for key in target_objects_before)
+            assert postgres_service_counts(sid)["high_scale_source_objects"] > 0
+            assert postgres_service_counts(other_sid)["high_scale_source_objects"] > 0
+            assert clickhouse_service_counts(sid)["request_facts"] > 0
+            assert clickhouse_service_counts(other_sid)["request_facts"] > 0
+
+            reset = admin.post(
+                "/api/admin/reset-logs",
+                headers={"x-service-id": sid},
+                json={"confirm": sid, "delete_raw_logs": True, "preserve_usage_history": True},
+            )
+            assert reset.status_code == 200, reset.text
+            assert '"type": "done"' in reset.text, reset.text
+            assert objects.list_keys() == []
+            assert other_objects.list_keys() == other_objects_before
+            assert all(value == 0 for value in postgres_service_counts(sid).values())
+            assert all(value == 0 for value in clickhouse_service_counts(sid).values())
+            assert postgres_service_counts(other_sid)["high_scale_source_objects"] > 0
+            assert clickhouse_service_counts(other_sid)["request_facts"] > 0
+
+            teardown = admin.post(
+                "/api/provision/teardown",
+                json={
+                    "token": "test-sentinel-fastly-token-disp-hs",
+                    "service_id": sid,
+                    "remove_logging": True,
+                    "remove_rum": True,
+                    "remove_cdn": True,
+                    "remove_bucket": True,
+                    "remove_cloud_files": True,
+                    "remove_scoring": True,
+                    "remove_cache": True,
+                    "remove_fos_tokens": True,
+                },
+            )
+            assert teardown.status_code == 200, teardown.text
+            assert "Teardown complete." in teardown.text, teardown.text
+            assert svcconfig.load_config(sid) is None
+            assert bucket not in buckets
+            assert other_bucket in buckets
+            assert other_objects.list_keys() == other_objects_before
+            assert all(value == 0 for value in postgres_service_counts(sid).values())
+            assert all(value == 0 for value in clickhouse_service_counts(sid).values())
+            assert postgres_service_counts(other_sid)["high_scale_source_objects"] > 0
+            assert clickhouse_service_counts(other_sid)["request_facts"] > 0
         finally:
             registry._services.pop(sid, None) if hasattr(registry, "_services") else None  # type: ignore[attr-defined]
             if previous_service is not None:
@@ -760,6 +970,19 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             tunnel.reset_for_tests()
             pg_meta.close_all_pg_connections()
             pg_meta.reset_pg_pool_for_tests()
+
+
+def test_disposable_store_helpers_reject_external_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DISPOSABLE_POSTGRES_DSN", "postgresql://user:pass@live.example/db")
+    with pytest.raises(RuntimeError, match="refuses externally configured Postgres"):
+        with _isolated_postgres_dsn():
+            pass
+
+    monkeypatch.delenv("DISPOSABLE_POSTGRES_DSN")
+    monkeypatch.setenv("DISPOSABLE_CLICKHOUSE_HTTP_URL", "https://live.example:8443")
+    with pytest.raises(RuntimeError, match="refuses externally configured ClickHouse"):
+        with _isolated_clickhouse_client():
+            pass
 
 
 @pytest.mark.parametrize("edition", ["high_scale", "cloud"])
