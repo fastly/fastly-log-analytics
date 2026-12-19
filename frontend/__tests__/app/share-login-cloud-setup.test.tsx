@@ -9,6 +9,7 @@ import { ShareLoginForm } from '@/app/share-login/page'
 vi.mock('@/lib/cloud-engine/mode', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/cloud-engine/mode')>()),
   IS_CLOUD_MODE: true,
+  isCloudMode: () => true,
 }))
 
 vi.mock('next/navigation', async () => ({

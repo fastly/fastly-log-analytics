@@ -14,9 +14,8 @@ import { Suspense } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Eye, EyeOff, KeyRound, Loader2, AlertTriangle, Check } from 'lucide-react'
 import type { components } from '@/types/api.generated'
-import { analystFetch } from '@/hooks/useBootstrap'
+import { analystFetch, useCapabilities } from '@/hooks/useBootstrap'
 import { queryKeys } from '@/lib/apiQueryKeys'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { registerPasskey, signInWithPasskey } from '@/lib/cloud-engine/passkeys'
 
 z.config({ jitless: true })
@@ -86,6 +85,7 @@ export function ShareLoginForm() {
   const returnTarget = safeReturnTarget(searchParams.get('return') ?? searchParams.get('next'))
   const inviteToken = searchParams.get('token') ?? searchParams.get('invite')
   const oauthErrorCode = searchParams.get('oauth_error')
+  const isPasskeyMode = useCapabilities().auth_mode === 'passkey'
   const { register, handleSubmit, getValues, setValue } = useForm<LoginValues>({
     resolver: zodResolver(loginSchema),
     defaultValues: { email: '', passcode: '' },
@@ -108,7 +108,7 @@ export function ShareLoginForm() {
   // 'loading' → render contextual zero-CLS skeleton; 'failed' → fail OPEN to the passcode form.
   const authConfigQuery = useQuery<AuthConfig>({
     queryKey: queryKeys.shareAuthConfig(),
-    enabled: !IS_CLOUD_MODE,
+    enabled: !isPasskeyMode,
     retry: false,
     queryFn: async () => {
       const res = await analystFetch('/api/share/auth-config')
@@ -119,7 +119,7 @@ export function ShareLoginForm() {
   const config = authConfigQuery.data ?? null
   const claimQuery = useQuery<{ expired: boolean; data: ClaimResponse | null }>({
     queryKey: queryKeys.shareInviteClaim(inviteToken),
-    enabled: !IS_CLOUD_MODE && Boolean(inviteToken),
+    enabled: !isPasskeyMode && Boolean(inviteToken),
     // A second POST consumes an already-claimed token and replaces the verified invite with a 404.
     staleTime: 'static',
     retry: false,
@@ -137,9 +137,9 @@ export function ShareLoginForm() {
     },
   })
   const isInitialLoading =
-    !IS_CLOUD_MODE &&
+    !isPasskeyMode &&
     (authConfigQuery.isLoading || (Boolean(inviteToken) && claimQuery.isLoading))
-  const configState: 'loading' | 'loaded' | 'failed' = IS_CLOUD_MODE
+  const configState: 'loading' | 'loaded' | 'failed' = isPasskeyMode
     ? 'failed'
     : isInitialLoading
       ? 'loading'
@@ -163,14 +163,14 @@ export function ShareLoginForm() {
   const providers = config?.providers ?? []
   // Fail-open: on a config fetch failure, offer the passcode form (never on Cloud Compute, which uses passkeys only).
   const passcodeEnabled = configState === 'failed' ? true : (config?.passcode_enabled ?? true)
-  const showProviders = !IS_CLOUD_MODE && configState === 'loaded' && providers.length > 0
-  const showPasscode = !IS_CLOUD_MODE && (configState === 'failed' || (configState === 'loaded' && passcodeEnabled))
-  const showLockout = !IS_CLOUD_MODE && configState === 'loaded' && !passcodeEnabled && providers.length === 0
+  const showProviders = !isPasskeyMode && configState === 'loaded' && providers.length > 0
+  const showPasscode = !isPasskeyMode && (configState === 'failed' || (configState === 'loaded' && passcodeEnabled))
+  const showLockout = !isPasskeyMode && configState === 'loaded' && !passcodeEnabled && providers.length === 0
   const showDivider = showProviders && showPasscode
 
   const cloudSetupQuery = useQuery<{ complete?: boolean; accepted?: boolean }>({
     queryKey: queryKeys.cloudSetupStatus(),
-    enabled: IS_CLOUD_MODE && !inviteToken,
+    enabled: isPasskeyMode && !inviteToken,
     retry: false,
     queryFn: async () => {
       const res = await fetch('/api/setup', { credentials: 'include' })
@@ -189,8 +189,8 @@ export function ShareLoginForm() {
   // Auto-focus the email field once the passcode form is actually shown so
   // keyboard users land on the first input.
   React.useEffect(() => {
-    if (showPasscode && !IS_CLOUD_MODE) emailInputRef.current?.focus()
-  }, [showPasscode])
+    if (showPasscode && !isPasskeyMode) emailInputRef.current?.focus()
+  }, [showPasscode, isPasskeyMode])
 
   // Move focus to the error alert when one appears so SR users hear it
   // and keyboard users immediately know where they are.
@@ -332,7 +332,7 @@ export function ShareLoginForm() {
       data-testid="share-login-form-container"
       className="space-y-4 min-h-[240px] [contain-intrinsic-size:auto_240px] [content-visibility:auto]"
     >
-      {IS_CLOUD_MODE && (
+      {isPasskeyMode && (
         <div data-testid="cloud-passkey-auth" className="space-y-3">
           {inviteToken ? (
             <form onSubmit={handleCloudPasskeyRegister} className="space-y-3">
@@ -691,6 +691,7 @@ export function AcknowledgeFallback() {
 }
 
 export default function ShareLoginPage() {
+  const isPasskeyMode = useCapabilities().auth_mode === 'passkey'
   return (
     <div
       data-testid="share-login-page"
@@ -700,7 +701,7 @@ export default function ShareLoginPage() {
           this page would otherwise have zero headings. Sr-only <h1> gives
           screen-reader heading nav a landing spot without affecting the
           visual design. */}
-      <h1 className="sr-only">{IS_CLOUD_MODE ? 'Sign in' : 'Analyst sign-in'}</h1>
+      <h1 className="sr-only">{isPasskeyMode ? 'Sign in' : 'Analyst sign-in'}</h1>
       <Card
         data-testid="share-login-card"
         className="w-full max-w-md self-start min-h-[380px] [contain-intrinsic-size:auto_380px] [content-visibility:auto]"
@@ -708,10 +709,10 @@ export default function ShareLoginPage() {
         <CardHeader className="space-y-2">
           <CardTitle className="flex items-center gap-2 text-xl">
             <KeyRound className="h-5 w-5" />
-            {IS_CLOUD_MODE ? 'Sign in' : 'Analyst sign-in'}
+            {isPasskeyMode ? 'Sign in' : 'Analyst sign-in'}
           </CardTitle>
           <p className="text-sm text-muted-foreground">
-            {IS_CLOUD_MODE
+            {isPasskeyMode
               ? 'Authenticate with your registered passkey to access Fastly Log Analytics. Access is invite-only — new users need a one-time invitation link from an administrator.'
               : "Access to this dashboard is invite-only. Enter the email address the invite was sent to, and the passcode from the invitation message. If you don't have an invite, ask the dashboard owner to send you one."}
           </p>

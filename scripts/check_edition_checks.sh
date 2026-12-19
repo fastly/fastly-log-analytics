@@ -23,7 +23,7 @@ cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/lib/ratchet_common.sh"
 
 PATTERN='isCloudMode|IS_CLOUD_MODE|NEXT_PUBLIC_DEPLOYMENT_MODE'
-TOTAL_CEILING=169
+TOTAL_CEILING=110
 PATHSPECS=(
   'frontend/app/'
   'frontend/components/'
@@ -38,15 +38,8 @@ PATHSPECS=(
 )
 
 BASELINE='
-frontend/app/admin/_sections/AdminGlobalSettings.tsx 4
-frontend/app/admin/_sections/AdminOverviewCards.tsx 3
-frontend/app/admin/_sections/AdminServicesTable.tsx 2
 frontend/app/admin/clickhouse/_sections/ClickHouseAdminClient.tsx 2
 frontend/app/admin/queue/_sections/AdminQueueClient.tsx 2
-frontend/app/admin/share/CreateInviteDialog.tsx 4
-frontend/app/admin/share/InvitationsPanel.tsx 2
-frontend/app/admin/share/page.tsx 2
-frontend/app/admin/usage-log/_sections/LogAccountingPanel.tsx 3
 frontend/app/assets-shield/_sections/AssetsClient.tsx 2
 frontend/app/cache/CacheClient.tsx 7
 frontend/app/control-room/_sections/BotSourcesAndJobsPanels.tsx 2
@@ -58,24 +51,14 @@ frontend/app/dashboard/_sections/DashboardCore.tsx 2
 frontend/app/fastly-value/_sections/FastlyValueClient.tsx 3
 frontend/app/how-it-works/page.tsx 2
 frontend/app/insights/page.tsx 2
-frontend/app/logs/_sections/LogsClient.tsx 2
-frontend/app/logs/_sections/LogsCronConsole.tsx 2
-frontend/app/logs/_sections/LogsCronTab.tsx 2
-frontend/app/logs/_sections/LogsFileBrowser.tsx 4
 frontend/app/network/_sections/NetworkClient.tsx 2
 frontend/app/network/_sections/TransportSection.tsx 2
 frontend/app/origin/_sections/OriginClient.tsx 2
 frontend/app/performance/_sections/PerformanceClient.tsx 2
-frontend/app/query/_sections/QueryToolbarAndResults.tsx 2
 frontend/app/rum/_sections/RumClient.tsx 2
 frontend/app/rum/_sections/RumStatusSection.tsx 2
 frontend/app/security/_sections/BotsSection.tsx 2
 frontend/app/security/_sections/SecurityClient.tsx 2
-frontend/app/share-login/page.tsx 14
-frontend/app/usage/_sections/UsageClient.tsx 2
-frontend/app/usage/_sections/UsageStatCards.tsx 3
-frontend/components/AppLayout.tsx 2
-frontend/components/CommandPalette.tsx 2
 frontend/components/CronSettingsModal/CronSettingsSections.tsx 2
 frontend/components/LogSettingsModal/LogSettingsModal.tsx 2
 frontend/components/ProvisionWizard/attach.ts 2
@@ -87,8 +70,6 @@ frontend/components/ProvisionWizard/useWizardState.ts 4
 frontend/components/ProvisionWizard/wizardActions.ts 2
 frontend/components/ServerFooter.tsx 1
 frontend/components/ServiceTerraformDialog.tsx 2
-frontend/components/SyncStatusBadge/SyncStatusBadge.tsx 2
-frontend/components/SystemHealthCard.tsx 2
 frontend/components/TeardownDialog.tsx 2
 frontend/hooks/useAdminStream.ts 3
 frontend/hooks/useAnalystAndServiceHooks.ts 2

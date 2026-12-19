@@ -8,7 +8,13 @@ const state = vi.hoisted(() => ({ visible: false, loading: false }))
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 vi.mock('next-themes', () => ({ useTheme: () => ({ theme: 'light' }) }))
-vi.mock('@/hooks/useBootstrap', () => ({ useIsDataReady: () => true }))
+vi.mock('@/hooks/useBootstrap', async () => {
+  const { CLOUD_CAPABILITIES } = await import('@/lib/generated/capabilities.generated')
+  return {
+    useIsDataReady: () => true,
+    useCapabilities: () => CLOUD_CAPABILITIES,
+  }
+})
 vi.mock('@/lib/cloud-engine/mode', () => ({ IS_CLOUD_MODE: true, isCloudMode: () => true }))
 vi.mock('@/components/AnalyticsCard', () => ({
   useInViewOnce: () => state.visible,

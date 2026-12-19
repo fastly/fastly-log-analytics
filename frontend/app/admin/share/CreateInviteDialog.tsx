@@ -15,7 +15,6 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useCopyToClipboard } from "@/hooks/useSSE"
 import { client, extractApiError, unwrapClient } from "@/lib/api"
-import { IS_CLOUD_MODE } from "@/lib/cloud-engine/mode"
 import { cn, panelDialogContent, panelDialogHeaderSolid } from "@/lib/utils"
 import { useCapabilities } from "@/hooks/useBootstrap"
 import {
@@ -50,37 +49,44 @@ export function CreateInviteDialog(props: CreateInviteDialogProps) {
   return <CreateInviteDialogInner {...props} />
 }
 
-export const createInviteSchema = z.object({
-  name: z.string().trim().min(1),
-  email: z.string(),
-  passcode: z.string(),
-  duration: z.number(),
-  ipWhitelist: z.string(),
-  allowConcurrent: z.boolean(),
-  queryWindow: z.number(),
-  serviceIds: z.array(z.string()),
-  authMode: z.enum(['passcode', 'oauth']),
-  oauthProvider: z.string(),
-  role: z.enum(['admin', 'analyst', 'analyst_masked']),
-}).superRefine((values, context) => {
-  if (IS_CLOUD_MODE) return
-  if (!z.string().email().safeParse(values.email).success) {
-    context.addIssue({ code: 'custom', path: ['email'], message: 'Enter a valid email address' })
-  }
-  if (values.authMode === 'passcode' && !values.passcode.trim()) {
-    context.addIssue({ code: 'custom', path: ['passcode'], message: 'Enter a passcode' })
-  }
-  if (values.authMode === 'oauth' && !values.oauthProvider) {
-    context.addIssue({ code: 'custom', path: ['oauthProvider'], message: 'Select an identity provider' })
-  }
-  if (values.serviceIds.length === 0) {
-    context.addIssue({ code: 'custom', path: ['serviceIds'], message: 'Select a service' })
-  }
-})
+export function createInviteSchema(isPasskeyMode: boolean) {
+  return z.object({
+    name: z.string().trim().min(1),
+    email: z.string(),
+    passcode: z.string(),
+    duration: z.number(),
+    ipWhitelist: z.string(),
+    allowConcurrent: z.boolean(),
+    queryWindow: z.number(),
+    serviceIds: z.array(z.string()),
+    authMode: z.enum(['passcode', 'oauth']),
+    oauthProvider: z.string(),
+    role: z.enum(['admin', 'analyst', 'analyst_masked']),
+  }).superRefine((values, context) => {
+    if (isPasskeyMode) return
+    if (!z.string().email().safeParse(values.email).success) {
+      context.addIssue({ code: 'custom', path: ['email'], message: 'Enter a valid email address' })
+    }
+    if (values.authMode === 'passcode' && !values.passcode.trim()) {
+      context.addIssue({ code: 'custom', path: ['passcode'], message: 'Enter a passcode' })
+    }
+    if (values.authMode === 'oauth' && !values.oauthProvider) {
+      context.addIssue({ code: 'custom', path: ['oauthProvider'], message: 'Select an identity provider' })
+    }
+    if (values.serviceIds.length === 0) {
+      context.addIssue({ code: 'custom', path: ['serviceIds'], message: 'Select a service' })
+    }
+  })
+}
+
+type CreateInviteFormValues = z.infer<ReturnType<typeof createInviteSchema>>
 
 function CreateInviteDialogInner({ open, onOpenChange, services, onCreated }: CreateInviteDialogProps) {
-  const form = useForm<z.infer<typeof createInviteSchema>>({
-    resolver: zodResolver(createInviteSchema),
+  const capabilities = useCapabilities()
+  const isPasskeyMode = capabilities.auth_mode === 'passkey'
+  const schema = React.useMemo(() => createInviteSchema(isPasskeyMode), [isPasskeyMode])
+  const form = useForm<CreateInviteFormValues>({
+    resolver: zodResolver(schema),
     mode: 'onChange',
     defaultValues: {
       name: '', email: '', passcode: '', duration: 24, ipWhitelist: '',
@@ -93,10 +99,9 @@ function CreateInviteDialogInner({ open, onOpenChange, services, onCreated }: Cr
   const [error, setError] = React.useState('')
   const [createdCloudInviteUrl, setCreatedCloudInviteUrl] = React.useState<string | null>(null)
   const { copied: copiedCloudLink, copy: copyCloudLink } = useCopyToClipboard()
-  const watched = useWatch({ control: form.control }) as z.infer<typeof createInviteSchema>
+  const watched = useWatch({ control: form.control }) as CreateInviteFormValues
   const { name, authMode, oauthProvider, serviceIds } = watched
   const [providers, setProviders] = React.useState<Array<{ id: string; display_name: string; enabled: boolean }>>([])
-  const capabilities = useCapabilities()
   const roleOptions = React.useMemo(() => getProductRoleOptions(capabilities), [capabilities])
   const selectedRoleInvitable = roleOptions.some(
     (option) => option.value === watched.role && option.invitable,
@@ -127,7 +132,7 @@ function CreateInviteDialogInner({ open, onOpenChange, services, onCreated }: Cr
     setError('')
     setCreating(true)
     try {
-      if (IS_CLOUD_MODE) {
+      if (isPasskeyMode) {
         const res = await fetch('/api/admin/invites', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -185,7 +190,7 @@ function CreateInviteDialogInner({ open, onOpenChange, services, onCreated }: Cr
         <div className="flex-1 overflow-y-auto min-h-0 px-6 py-4 space-y-3">
           {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
 
-          {IS_CLOUD_MODE ? (
+          {isPasskeyMode ? (
             createdCloudInviteUrl ? (
               <div className="space-y-3" data-testid="cloud-invite-link-result">
                 <p className="text-xs text-muted-foreground">

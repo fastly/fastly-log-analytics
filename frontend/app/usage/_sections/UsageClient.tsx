@@ -7,14 +7,13 @@ import { useQuery } from '@tanstack/react-query'
 import { Activity as ActivityIcon } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { AnalyticsCard, useInViewOnce } from '@/components/AnalyticsCard'
-import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import type { EstimateRates } from '@/lib/cloud-engine/usage/estimate'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
 import { DAY_MS, estimateWindow, LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Skeleton, SkeletonGrid } from '@/components/ui/skeleton'
-import { useIsDataReady } from '@/hooks/useBootstrap'
+import { useCapabilities, useIsDataReady } from '@/hooks/useBootstrap'
 import type { ReportConfiguration } from '@/hooks/useDashboardCards'
 import { adminFetch, client, queryKeys, unwrapClient } from '@/lib/api'
 import type { ChartInterval } from '@/lib/utils'
@@ -146,6 +145,7 @@ export function UsagePageContent({
   const activeSvc = services.find((s) => s.id === activeServiceId)
   const isRumEnabled = activeSvc?.rum_enabled ?? false
   const isReady = useIsDataReady()
+  const cloudMode = useCapabilities().edition === 'cloud'
   const serviceHeaders = activeServiceId ? { 'x-service-id': activeServiceId } : undefined
   const activityBy = config.effectiveInterval.split(' ')[1] || 'hour'
   const estimatorRef = useRef<HTMLDivElement>(null)
@@ -368,7 +368,7 @@ export function UsagePageContent({
   const showCompute = Boolean(errorCompute || (compute && compute.source !== 'not_applicable'))
   // Edition decides the estimator: High-Scale now also reports Compute (its session scorer), Compute
   // rates and null Cloud-only storage keys, so none of those can signal Cloud.
-  const useCloudEstimator = Boolean(IS_CLOUD_MODE || isCloudMode() || cloudPrefill)
+  const useCloudEstimator = Boolean(cloudMode || cloudPrefill)
   // Keep this range stable across chart changes. Cloud already reads it in /prefill.
   const estimateRange = React.useMemo(() => estimatorVisible && activeServiceId ? estimateWindow() : null,
     [estimatorVisible, activeServiceId])
