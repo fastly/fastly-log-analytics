@@ -73,7 +73,8 @@ pub const VCPU_STOP_MS: u64 = 800;
 /// Workers stop starting GETs/PUTs this long before the coordinator stops waiting.
 const WORKER_MARGIN: Duration = Duration::from_secs(2);
 pub const MAX_SHARD_FAILURES: u32 = 3;
-pub const DEFAULT_FANOUT: usize = 8;
+pub const DEFAULT_FANOUT: usize = 4;
+pub const DEFAULT_RELAY: usize = 4;
 pub const MAX_FANOUT: usize = 8;
 const MANIFEST_LIMIT: usize = 64 * 1024;
 /// Calls after the dispatch: results save (re-read + CAS) or commit (fence read, delete queue and
@@ -171,14 +172,14 @@ pub fn segment_bytes(runtime: &impl Runtime) -> u64 {
         .clamp(MIN_SEGMENT_BYTES, worker::MAX_SEGMENT_BYTES)
 }
 
-/// Config `ingest_relay`, clamped to `0..=worker::MAX_RELAY_SHARDS`; off by default.
+/// Config `ingest_relay`, clamped to `0..=worker::MAX_RELAY_SHARDS`.
 pub fn relay_shards(runtime: &impl Runtime) -> usize {
     runtime
         .config("ingest_relay")
         .ok()
         .flatten()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+        .unwrap_or(DEFAULT_RELAY)
         .min(worker::MAX_RELAY_SHARDS)
 }
 

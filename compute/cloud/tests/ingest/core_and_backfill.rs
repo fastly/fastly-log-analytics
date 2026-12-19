@@ -1318,6 +1318,9 @@ fn floor_key_survives_every_watermark_writer() {
 #[test]
 fn tick_is_bounded_and_continues_next_tick() {
     let fake = Fake::new(BASE + 7200);
+    fake.config_overrides
+        .borrow_mut()
+        .insert("ingest_relay".into(), Some("0".into()));
     let capacity = ingest::coordinator::MAX_FANOUT * ingest::worker::SHARD_MAX_OBJECTS;
     let mut expected = Vec::new();
     for i in 0..capacity + 40 {

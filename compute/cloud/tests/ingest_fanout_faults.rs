@@ -462,6 +462,28 @@ impl Runtime for Fake {
                 out.push(Err(error));
                 continue;
             }
+            if path == ingest::worker::RELAY_PATH {
+                let request = fastly_log_analytics::http::Request {
+                    method: "POST".into(),
+                    path: path.clone(),
+                    headers: [("x-fla-worker-key".to_owned(), "wk".to_owned())].into(),
+                    body: body.to_string().into_bytes(),
+                };
+                let spent = self.calls.replace(0);
+                let vcpu = self.vcpu.replace(0);
+                let secrets = std::mem::take(&mut *self.secrets_read.borrow_mut());
+                let response = ingest::worker::handle_worker_relay(self, &request);
+                let used = self.calls.replace(spent);
+                self.vcpu.set(vcpu);
+                *self.secrets_read.borrow_mut() = secrets;
+                assert!(used <= BUDGET, "relay used {used} calls");
+                if response.status != 200 {
+                    out.push(Err(format!("worker_http_{}", response.status)));
+                } else {
+                    out.push(serde_json::from_slice(&response.body).map_err(|e| e.to_string()));
+                }
+                continue;
+            }
             if path != ingest::worker::PATH {
                 out.push(Ok(json!({"path": path, "echo": body})));
                 continue;
