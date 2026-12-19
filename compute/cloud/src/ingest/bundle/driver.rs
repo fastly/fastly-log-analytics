@@ -1,0 +1,2218 @@
+use super::{
+    keys::{
+        bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key, name_rows,
+        open_bundle_key, parse_name, partial_fp, NameKind, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY,
+        CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
+        FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
+        HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, OPEN_BATCH_SOURCES,
+        OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
+        STATE_KEY, TABLE, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+    },
+    merge::{Acc, Fold},
+    partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
+};
+use crate::ingest::{
+    cmcd_summary, hour_dir, raw_key_minute, raw_prefix, rum_summary, scope,
+    storage::{Object, Store, CDN_READ_LIMIT},
+    summary, WATERMARK_KEY,
+};
+use crate::shell::Runtime;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BundleReport {
+    /// Hour and day bundles written.
+    pub hours: u32,
+    pub days: u32,
+    /// Partials written by builds that will resume next execution.
+    pub partials: u32,
+    /// Sources (and partials) read and merged.
+    pub sources: u64,
+    pub rows: u64,
+    pub bytes_written: u64,
+    /// Replaced bundles and finished partials deleted.
+    pub deleted: u64,
+    /// Partials that could not be decoded, deleted so their build starts over.
+    pub discarded: u32,
+    /// Catalog blocks walked while building window inventories.
+    pub inventory_blocks: u32,
+    pub more_pending: bool,
+    /// `wall_time` or `vcpu` when a time limit ended the run early.
+    pub stopped: Option<&'static str>,
+    pub backend_calls: u32,
+    pub errors: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+pub(super) struct State {
+    /// First hour (start, seconds) the forward pass has not bundled yet.
+    pub(super) next_hour: Option<i64>,
+    /// Current hour bundle per hour, while its day may still be (re)built or revisited.
+    pub(super) hours: BTreeMap<i64, String>,
+    /// Current open-hour partial bundle per open hour.
+    #[serde(default)]
+    pub(super) open_bundles: BTreeMap<i64, String>,
+    /// Current day bundle per day, while it may be revisited.
+    pub(super) days: BTreeMap<i64, String>,
+    /// Days to (re)build once the forward pass is past them.
+    pub(super) dirty: BTreeSet<i64>,
+    /// Next hour of an unfinished revisit pass.
+    pub(super) revisit: Option<i64>,
+    pub(super) revisited_at: i64,
+    /// Replaced bundles and when they may be deleted.
+    pub(super) retire: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub(super) inventory: Option<crate::ingest::catalog::bundles::Inventory>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) open_inventories: BTreeMap<i64, crate::ingest::catalog::bundles::Inventory>,
+    #[serde(default)]
+    pub(super) publication: Option<crate::ingest::catalog::bundles::Coverage>,
+    #[serde(default)]
+    pub(super) catalog_hours: BTreeMap<i64, (crate::ingest::catalog::Reference, String)>,
+    /// Content-addressed catalog day index key last checked for late closed-hour windows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) catalog_days: BTreeMap<i64, String>,
+    /// When this dataset last led a [`bundle_datasets`] execution and had work.
+    #[serde(default)]
+    pub(super) led: i64,
+    /// The bundle file each listed catalog coverage names (both content-addressed, so a mapping
+    /// never goes stale).
+    #[serde(default)]
+    pub(super) files: BTreeMap<String, String>,
+    /// Hours and days last re-queued because the catalog lost their bundle, so one the catalog
+    /// keeps refusing is retried only every [`REVISIT_INTERVAL_S`].
+    #[serde(default)]
+    pub(super) requeued: BTreeMap<i64, i64>,
+    /// When [`Ctx::heal`] last checked every catalog bundle's file.
+    #[serde(default)]
+    pub(super) healed: i64,
+}
+
+pub(super) enum Step {
+    Done,
+    Pending,
+}
+
+pub(super) struct Ctx<'s, 'a, R: Runtime> {
+    pub(super) store: &'s Store<'a, R>,
+    pub(super) cdn_key: &'s str,
+    pub(super) reserve: u32,
+    pub(super) windows: String,
+    pub(super) bundles: String,
+    /// File-name prefix of the dataset's window sources (`summary=` or `window=`).
+    pub(super) marker: &'static str,
+    pub(super) now: i64,
+    /// Hours with a window folder, per day listed this execution.
+    pub(super) present: HashMap<i64, BTreeSet<i64>>,
+    pub(super) report: BundleReport,
+    pub(super) catalog: crate::ingest::catalog::Head,
+    pub(super) publication: Option<crate::ingest::catalog::bundles::Coverage>,
+    /// Every bundle file the catalog lists, once [`Ctx::heal`] has mapped them this execution.
+    pub(super) referenced: Option<BTreeSet<String>>,
+    /// The vCPU [`Ctx::stop`] last read.
+    pub(super) vcpu_seen: u64,
+}
+
+/// A partial's state and object count, `Err` when it cannot be read, `None` when out of calls.
+type Resume<A> = Option<Result<(A, usize), String>>;
+
+/// An open hour's build: its state, how many windows its current snapshot covers and the end
+/// (seconds) up to which its windows are settled.
+pub(super) struct Open<'s> {
+    pub(super) state: &'s mut State,
+    pub(super) covered: usize,
+    pub(super) settled: i64,
+}
+
+pub(super) struct Job<'j> {
+    pub(super) sources: Vec<String>,
+    pub(super) partials: Vec<String>,
+    pub(super) final_key: Option<&'j str>,
+    pub(super) folder: String,
+    pub(super) start: i64,
+    pub(super) unit: Unit,
+    pub(super) coverage: Option<crate::ingest::catalog::bundles::Coverage>,
+}
+
+impl<R: Runtime> Ctx<'_, '_, R> {
+    fn has_prior_work(&self) -> bool {
+        self.report.bytes_written > 0
+            || self.report.sources > 0
+            || self.report.hours + self.report.days + self.report.partials > 0
+            || self.report.deleted > 0
+            || self.report.inventory_blocks > 0
+    }
+
+    fn day_hour_head(
+        &self,
+        hour: i64,
+    ) -> Result<Option<Option<crate::ingest::catalog::Reference>>, String> {
+        let Some(key) = self.catalog.days.get(&(hour - hour.rem_euclid(DAY_S))) else {
+            return Ok(Some(None));
+        };
+        if !self.room(3) {
+            return Ok(None);
+        }
+        let day = crate::ingest::catalog::read_day(self.store, key)?;
+        Ok(Some(day.hours.get(&hour).cloned()))
+    }
+
+    /// `closed` asks for every window of a closed hour, so an open-hour snapshot is retaken.
+    pub(super) fn catalog_windows(
+        &mut self,
+        state: &mut State,
+        hour: i64,
+        closed: bool,
+    ) -> Result<Option<Vec<String>>, String> {
+        let inventory = if closed {
+            if state.inventory.as_ref().is_none_or(|inventory| {
+                inventory.hour != hour
+                    || inventory.reset_generation != self.catalog.reset_generation
+            }) {
+                state.inventory = state.open_inventories.remove(&hour).filter(|inventory| {
+                    inventory.reset_generation == self.catalog.reset_generation
+                });
+            }
+            let needs_init = state.inventory.is_none();
+            let needs_refresh = state
+                .inventory
+                .as_ref()
+                .is_some_and(|inventory| !inventory.closed);
+            if needs_init || needs_refresh {
+                let Some(head) = self.day_hour_head(hour)? else {
+                    return Ok(None);
+                };
+                if needs_init {
+                    state.inventory = Some(crate::ingest::catalog::bundles::Inventory::new(
+                        hour,
+                        self.catalog.reset_generation,
+                        self.catalog.generation,
+                        head,
+                        true,
+                    ));
+                } else if let Some(inventory) = state.inventory.as_mut() {
+                    inventory.refresh(self.catalog.generation, head, true);
+                }
+            }
+            state
+                .inventory
+                .as_mut()
+                .ok_or("catalog_preparation_invalid")?
+        } else {
+            let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
+                inventory.reset_generation != self.catalog.reset_generation
+            });
+            let needs_refresh = state.open_inventories.get(&hour).is_some_and(|inventory| {
+                inventory.current.is_none() && inventory.generation < self.catalog.generation
+            });
+            if needs_init || needs_refresh {
+                let Some(head) = self.day_hour_head(hour)? else {
+                    return Ok(None);
+                };
+                if needs_init {
+                    state.open_inventories.insert(
+                        hour,
+                        crate::ingest::catalog::bundles::Inventory::new(
+                            hour,
+                            self.catalog.reset_generation,
+                            self.catalog.generation,
+                            head,
+                            false,
+                        ),
+                    );
+                } else if let Some(inventory) = state.open_inventories.get_mut(&hour) {
+                    inventory.refresh(self.catalog.generation, head, false);
+                }
+            }
+            state
+                .open_inventories
+                .get_mut(&hour)
+                .ok_or("catalog_preparation_invalid")?
+        };
+        let (complete, read_count) = crate::ingest::catalog::bundles::collect_counting(
+            self.store,
+            inventory,
+            self.reserve + 2,
+        )?;
+        self.report.inventory_blocks += read_count;
+        if !complete {
+            return Ok(None);
+        }
+        Ok(Some(inventory.windows.iter().cloned().collect()))
+    }
+
+    fn room(&self, need: u32) -> bool {
+        self.store.runtime.admin_remaining_calls() >= self.reserve + need
+    }
+
+    fn stop(&mut self) -> bool {
+        let runtime = self.store.runtime;
+        self.vcpu_seen = runtime.vcpu_ms();
+        let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
+            Some("wall_time")
+        } else if self.vcpu_seen >= VCPU_STOP_MS {
+            Some("vcpu")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            self.report.stopped = reason;
+        }
+        reason.is_some()
+    }
+
+    fn write_stop(&self) -> bool {
+        let runtime = self.store.runtime;
+        runtime.admin_elapsed(self.store.started) >= WALL_STOP
+            || runtime.vcpu_ms() >= FINAL_WRITE_VCPU_STOP_MS
+    }
+
+    fn memory_stop(&self) -> bool {
+        let runtime = self.store.runtime;
+        runtime.heap_mib().is_some_and(|m| m >= HEAP_STOP_MIB)
+            || runtime
+                .linear_memory_high_water_bytes()
+                .is_some_and(|b| b >= LINEAR_MEMORY_STOP_BYTES)
+    }
+
+    fn final_memory_stop(&self) -> bool {
+        self.memory_stop()
+            || self
+                .store
+                .runtime
+                .linear_memory_high_water_bytes()
+                .is_some_and(|b| b >= FINAL_LINEAR_MEMORY_STOP_BYTES)
+    }
+
+    fn list_all(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> Result<Option<Vec<Object>>, String> {
+        let (mut out, mut token) = (Vec::new(), None::<String>);
+        loop {
+            if !self.room(1) {
+                return Ok(None);
+            }
+            let page = self
+                .store
+                .list(prefix, None, token.as_deref(), 1000, delimiter)?;
+            out.extend(page.objects);
+            out.extend(page.prefixes.into_iter().map(|key| Object {
+                key,
+                size: 0,
+                last_modified: None,
+            }));
+            match page.next_token {
+                Some(next) => token = Some(next),
+                None => return Ok(Some(out)),
+            }
+        }
+    }
+
+    /// Hours of `day` that have a window folder; `None` when out of calls.
+    pub(super) fn present(&mut self, day: i64) -> Result<Option<&BTreeSet<i64>>, String> {
+        if !self.present.contains_key(&day) {
+            if self.catalog.version == crate::ingest::catalog::VERSION {
+                if !self.room(3) {
+                    return Ok(None);
+                }
+                let hours = if let Some(key) = self.catalog.days.get(&day) {
+                    let index = crate::ingest::catalog::read_day(self.store, key)?;
+                    index.hours.keys().copied().collect()
+                } else {
+                    BTreeSet::new()
+                };
+                self.present.insert(day, hours);
+                return Ok(self.present.get(&day));
+            }
+            let day_rel = day_dir(day);
+            let prefix = format!("{}{day_rel}", self.windows);
+            let Some(listed) = self.list_all(&prefix, Some("/"))? else {
+                return Ok(None);
+            };
+            let hours: BTreeSet<i64> = listed
+                .iter()
+                .filter_map(|o| {
+                    o.key
+                        .strip_prefix(&prefix)?
+                        .strip_prefix("hour=")?
+                        .trim_end_matches('/')
+                        .parse::<i64>()
+                        .ok()
+                })
+                .filter(|h| (0..24).contains(h))
+                .map(|h| day + h * HOUR_S)
+                .collect();
+            let empty = hours.is_empty();
+            self.present.insert(day, hours);
+            if empty {
+                let month_rel = &day_rel[..day_rel.len() - "day=00/".len()];
+                let month_prefix = format!("{}{month_rel}", self.windows);
+                if let Some(month_listed) = self.list_all(&month_prefix, Some("/"))? {
+                    let present_days: BTreeSet<&str> = month_listed
+                        .iter()
+                        .filter_map(|o| o.key.strip_prefix(&self.windows))
+                        .collect();
+                    for offset in -31..=31 {
+                        let other = day + offset * DAY_S;
+                        let other_rel = day_dir(other);
+                        if other_rel.starts_with(month_rel)
+                            && !present_days.contains(other_rel.as_str())
+                        {
+                            self.present.entry(other).or_default();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.present.get(&day))
+    }
+
+    /// Folds what the job's best partial and its remaining sources allow this execution, then
+    /// writes the bundle or a partial to resume from. An open hour folds only its settled
+    /// windows into the partial and, once [`OPEN_BUNDLE_MIN`] more have settled, writes an
+    /// `open_bundle=` Parquet snapshot of the same prefix in the same turn.
+    pub(super) fn build<A: Fold>(
+        &mut self,
+        job: Job<'_>,
+        mut open: Option<Open<'_>>,
+    ) -> Result<Step, String> {
+        let mut sources = job.sources;
+        sources.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let layout = A::layout();
+        // Open-hour partials cover only the name-order prefix of settled windows, so the windows
+        // late runs still write never land inside one and force a rebuild from scratch.
+        let foldable = open.as_ref().map_or(sources.len(), |o| {
+            sources
+                .iter()
+                .take_while(|k| {
+                    crate::ingest::catalog::file_bounds(k).is_some_and(|(_, end)| end <= o.settled)
+                })
+                .count()
+        });
+        let mut candidates: Vec<(usize, String)> = job
+            .partials
+            .iter()
+            .filter_map(|key| {
+                let name = parse_name(key)?;
+                (name.kind == NameKind::Partial
+                    && name.count > 0
+                    && name.count <= names.len()
+                    && partial_fp(&layout, names[..name.count].iter().copied()) == name.fp)
+                    .then(|| (name.count, key.clone()))
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let covered = candidates.first().map_or(0, |(count, _)| *count);
+        // An open hour grows incrementally: the partial and the snapshot both cover the settled
+        // prefix, so each turn folds only the windows settled since, and a window still being
+        // written is never folded (readers fetch those as windows).
+        let open_from = open
+            .as_ref()
+            .filter(|_| job.final_key.is_none())
+            .map(|o| o.covered);
+        // While whole batches are waiting, spend the turn on folds rather than a snapshot
+        // per partial. Still refresh after three batches even if arrivals never slow down.
+        let snapshot_due = |done: usize| {
+            open_from.is_some_and(|published| {
+                let new = done.saturating_sub(published);
+                new >= OPEN_BUNDLE_MIN
+                    && (foldable.saturating_sub(done) < OPEN_BUNDLE_MIN || new >= 3 * MAX_SOURCES)
+            })
+        };
+        if let Some(open_covered) = open_from {
+            if foldable.max(covered).saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+                return Ok(Step::Done);
+            }
+            // The folds stop on their own when calls run out; the writes need only a few.
+            let need = if snapshot_due(covered) {
+                4
+            } else {
+                foldable.saturating_sub(covered).min(OPEN_BATCH_SOURCES) as u32 + 4
+            };
+            if !self.room(need) {
+                return Ok(Step::Pending);
+            }
+        }
+        let prior_work = self.has_prior_work();
+        let pre_fold_defer_on_memory = prior_work || self.memory_stop();
+        if job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_VCPU_STOP_MS {
+            if self.report.stopped.is_none() {
+                self.report.stopped = Some("vcpu");
+            }
+            self.report.more_pending = true;
+            return Ok(Step::Pending);
+        }
+        let mut acc = A::fresh(job.unit);
+        let mut done = 0;
+        let mut extra = 0;
+        let mut partials = job.partials;
+        for (count, key) in candidates {
+            let key = key.as_str();
+            if !self.room(3) {
+                return Ok(Step::Pending);
+            }
+            match self.read_partial::<A>(key, job.unit, prior_work)? {
+                Some(Ok((state, parts))) => {
+                    acc = state;
+                    done = count;
+                    extra = parts - 1;
+                    self.report.sources += 1;
+                    break;
+                }
+                // Bytes that do not decode never will: delete them now, or every execution
+                // would reread them until this build writes, and fold on without them.
+                Some(Err(error)) if error == "partial_unreadable" => {
+                    let parts = format!("{}-p", key.trim_end_matches(".parquet"));
+                    let (gone, kept): (Vec<String>, Vec<String>) = partials
+                        .into_iter()
+                        .partition(|p| p == key || p.starts_with(&parts));
+                    partials = kept;
+                    self.report.discarded += 1;
+                    if self.room(1) {
+                        match self.store.delete_objects(&gone) {
+                            Ok(result) => self.report.deleted += result.deleted.len() as u64,
+                            Err(error) => self.report.errors.push(error),
+                        }
+                    } else {
+                        partials.extend(gone);
+                    }
+                }
+                // A partial that cannot be read is skipped for the next one, or a fresh build,
+                // and deleted with the other stale partials once this build writes.
+                Some(Err(error)) => self
+                    .report
+                    .errors
+                    .push(format!("{error}:{}", file_name(key))),
+                None => return Ok(Step::Pending),
+            }
+        }
+        let resumed = done;
+        let tail =
+            if partials.is_empty() { 3 } else { 4 } + extra as u32 + u32::from(open_from.is_some());
+        let limit = if open_from.is_some() {
+            foldable
+        } else {
+            sources.len()
+        };
+        let mut fold_ms = 0;
+        let mut fold_from = None;
+        while done < limit {
+            if done - resumed >= MAX_SOURCES || self.stop() {
+                break;
+            }
+            if (done > resumed || ((resumed > 0 || prior_work) && pre_fold_defer_on_memory))
+                && self.memory_stop()
+            {
+                self.report.stopped = Some("heap");
+                break;
+            }
+            if let Some(from) = fold_from {
+                fold_ms = self.vcpu_seen.saturating_sub(from);
+            }
+            // Decoding a day partial can consume the headroom for even the first hour fold.
+            let fold_stop = if job.unit == Unit::Day {
+                DAY_VCPU_STOP_MS
+            } else if done + 1 < limit {
+                WRITE_VCPU_STOP_MS
+            } else {
+                FINAL_FOLD_VCPU_STOP_MS
+            };
+            if self.vcpu_seen + fold_ms >= fold_stop {
+                self.report.stopped = Some("vcpu");
+                break;
+            }
+            // A partial costs about two folds. Publish a deferred snapshot before folding
+            // newer arrivals, otherwise a sustained backlog can indefinitely delay it.
+            if snapshot_due(done)
+                && (done == resumed || self.vcpu_seen + 3 * fold_ms >= FINAL_WRITE_VCPU_STOP_MS)
+            {
+                break;
+            }
+            fold_from = Some(self.vcpu_seen);
+            if !self.room(tail) {
+                break;
+            }
+            let source = file_name(&sources[done]);
+            let Some(bytes) = self
+                .store
+                .get(self.cdn_key, &sources[done], CDN_READ_LIMIT)
+                .map_err(|e| format!("{e}:{source}"))?
+            else {
+                // Removed since the LIST (an abandoned plan): relist next execution.
+                self.report
+                    .errors
+                    .push(format!("summary_vanished:{source}"));
+                break;
+            };
+            acc.fold_source(bytes)
+                .map_err(|e| format!("{e}:{source}"))?;
+            acc.prune_state();
+            done += 1;
+            self.report.sources += 1;
+        }
+        let rows: u64 = sources[..done].iter().map(|k| name_rows(k)).sum();
+        let heap_defer = (done > resumed || prior_work) && self.final_memory_stop();
+        let wall_stop = self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP;
+        let day_write_stop =
+            job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_WRITE_VCPU_STOP_MS;
+        let defer_final = job.final_key.is_some()
+            && done == sources.len()
+            && (self.write_stop() || day_write_stop || heap_defer);
+        if defer_final && self.report.stopped.is_none() {
+            self.report.stopped = Some(if heap_defer {
+                "heap"
+            } else if wall_stop {
+                "wall_time"
+            } else {
+                "vcpu"
+            });
+        }
+        let open_due = snapshot_due(done);
+        let open_defer = (done > resumed || prior_work) && self.final_memory_stop();
+        let mut acc = Some(acc);
+        let mut wrote_partial = false;
+        let (key, mut objects, is_final) = match job
+            .final_key
+            .filter(|_| done == sources.len() && !defer_final)
+        {
+            Some(final_key) => {
+                let body = acc
+                    .take()
+                    .ok_or("bundle_acc_missing")?
+                    .finish(job.start, job.unit)?;
+                (Some(final_key.to_owned()), vec![body], true)
+            }
+            None if done > resumed => {
+                if prior_work && self.memory_stop() {
+                    drop(acc);
+                    if self.report.stopped.is_none() {
+                        self.report.stopped = Some("heap");
+                    }
+                    return Ok(Step::Pending);
+                }
+                let keep_for_open = open_due
+                    && !self.write_stop()
+                    && !open_defer
+                    && !self.memory_stop()
+                    && !self.final_memory_stop();
+                let objects = if keep_for_open {
+                    acc.as_ref()
+                        .ok_or("bundle_acc_missing")?
+                        .encode_packed_ref(PARTIAL_PART_LIMIT)?
+                } else {
+                    acc.take()
+                        .ok_or("bundle_acc_missing")?
+                        .encode_packed_owned(PARTIAL_PART_LIMIT)?
+                };
+                if !self.room(objects.len() as u32) {
+                    return Ok(Step::Pending);
+                }
+                let key = format!(
+                    "{}partial=c{done}-n{rows}-h{:016x}.parquet",
+                    job.folder,
+                    partial_fp(&layout, names[..done].iter().copied())
+                );
+                wrote_partial = true;
+                (Some(key), objects, false)
+            }
+            None if job.final_key.is_none() => (None, Vec::new(), false),
+            None => return Ok(Step::Pending),
+        };
+        if let Some(key) = key {
+            self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
+            // Continuation objects go first, so a head never names a part that was not written.
+            for (i, part) in objects.drain(1..).enumerate() {
+                self.store.put(&part_key(&key, i + 1), part)?;
+            }
+            let body = objects.pop().ok_or("bundle_body_missing")?;
+            if is_final {
+                if let Some(mut coverage) = job.coverage {
+                    let hash = compute_common::crypto::sha256_hex(&body);
+                    let relative = key
+                        .strip_prefix(&self.bundles)
+                        .ok_or("catalog_bundle_key_invalid")?;
+                    let canonical = format!("{}sha256={hash}/{relative}", self.bundles);
+                    let bytes = body.len() as u64;
+                    let md5 = self.store.put_verified(&canonical, body)?;
+                    coverage.file = crate::ingest::worker::Output {
+                        key: canonical,
+                        rows,
+                        bytes,
+                        md5,
+                        metadata: None,
+                    };
+                    self.publication = Some(coverage);
+                } else {
+                    self.store.put(&key, body)?;
+                }
+            } else {
+                self.store.put(&key, body)?;
+            }
+            let parts = format!("{}-p", key.trim_end_matches(".parquet"));
+            let stale: Vec<String> = partials
+                .into_iter()
+                .filter(|p| *p != key && !p.starts_with(&parts))
+                .collect();
+            if !stale.is_empty() && self.room(1) {
+                match self.store.delete_objects(&stale) {
+                    Ok(result) => self.report.deleted += result.deleted.len() as u64,
+                    Err(error) => self.report.errors.push(error),
+                }
+            }
+        }
+        if is_final {
+            self.report.rows += rows;
+            return Ok(Step::Done);
+        }
+        if wrote_partial {
+            self.report.partials += 1;
+        }
+        if let Some(Open { state, .. }) = open.as_mut() {
+            let open_memory_defer =
+                open_defer || ((done > resumed || prior_work) && self.final_memory_stop());
+            let write = open_due
+                && acc.is_some()
+                && !self.write_stop()
+                && !open_memory_defer
+                // The PUT, then the state write.
+                && self.room(2);
+            if open_due && !write && self.report.stopped.is_none() {
+                self.report.stopped = Some(if open_memory_defer {
+                    "heap"
+                } else if self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP {
+                    "wall_time"
+                } else if self.write_stop() {
+                    "vcpu"
+                } else {
+                    "call_budget"
+                });
+            }
+            if write {
+                let end_ms = sources[..done]
+                    .iter()
+                    .filter_map(|k| crate::ingest::catalog::file_bounds(k))
+                    .map(|(_, end)| end * 1000)
+                    .max()
+                    .unwrap_or(job.start * 1000);
+                let open_key = open_bundle_key(&self.bundles, job.start, end_ms, &sources[..done]);
+                let body = acc
+                    .take()
+                    .ok_or("bundle_acc_missing")?
+                    .finish(job.start, Unit::Hour)?;
+                self.report.bytes_written += body.len() as u64;
+                if self.catalog.version == crate::ingest::catalog::VERSION {
+                    let hash = compute_common::crypto::sha256_hex(&body);
+                    let relative = open_key
+                        .strip_prefix(&self.bundles)
+                        .ok_or("catalog_bundle_key_invalid")?;
+                    let canonical = format!("{}sha256={hash}/{relative}", self.bundles);
+                    let bytes = body.len() as u64;
+                    let md5 = self.store.put_verified(&canonical, body)?;
+                    let old = state.open_bundles.insert(job.start, canonical.clone());
+                    self.retire(state, old, Some(&canonical));
+                    self.publication = Some(crate::ingest::catalog::bundles::Coverage {
+                        file: crate::ingest::worker::Output {
+                            key: canonical,
+                            rows,
+                            bytes,
+                            md5,
+                            metadata: None,
+                        },
+                        start: job.start,
+                        end: job.start + HOUR_S,
+                        windows: sources[..done].iter().cloned().collect(),
+                        hours: BTreeMap::new(),
+                        built_generation: self.catalog.generation,
+                    });
+                } else {
+                    self.store.put(&open_key, body)?;
+                    let old = state.open_bundles.insert(job.start, open_key.clone());
+                    self.retire(state, old, Some(&open_key));
+                }
+            }
+            // The publication lands next execution; folds or a snapshot left over wait for it.
+            if self.publication.is_some() || done < foldable || (open_due && !write) {
+                Ok(Step::Pending)
+            } else {
+                Ok(Step::Done)
+            }
+        } else {
+            Ok(Step::Pending)
+        }
+    }
+
+    /// The state saved in the partial at `key` and how many objects hold it; `Some(Err)` when it
+    /// can never be read as stored, `None` when out of calls or deferred on memory pressure.
+    pub(super) fn read_partial<A: Fold>(
+        &mut self,
+        key: &str,
+        unit: Unit,
+        prior_work: bool,
+    ) -> Result<Resume<A>, String> {
+        let get = |key: &str| match self.store.get(self.cdn_key, key, CDN_READ_LIMIT) {
+            Ok(Some(bytes)) => Ok(Ok(bytes)),
+            Ok(None) => Ok(Err("partial_vanished".to_owned())),
+            Err(error) if unreadable(&error) => Ok(Err(error)),
+            Err(error) => Err(error),
+        };
+        let head = match get(key)? {
+            Ok(head) => head,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let parts = packed_parts(&head).unwrap_or(1);
+        let objects = if head.starts_with(PARTIAL_MAGIC) {
+            if prior_work && self.memory_stop() {
+                drop(head);
+                if self.report.stopped.is_none() {
+                    self.report.stopped = Some("heap");
+                }
+                return Ok(None);
+            }
+            return Ok(Some(A::decode(&head, unit).map(|acc| (acc, 1))));
+        } else if packed_parts(&head).is_some() {
+            let mut objects = vec![head];
+            for i in 1..parts {
+                if !self.room(3) {
+                    return Ok(None);
+                }
+                match get(&part_key(key, i))? {
+                    Ok(part) => objects.push(part),
+                    Err(error) => return Ok(Some(Err(error))),
+                }
+            }
+            if prior_work && self.memory_stop() {
+                drop(objects);
+                if self.report.stopped.is_none() {
+                    self.report.stopped = Some("heap");
+                }
+                return Ok(None);
+            }
+            objects
+        } else {
+            return Ok(Some(Err("partial_unreadable".into())));
+        };
+        Ok(Some(
+            A::decode_packed(objects, unit).map(|acc| (acc, parts)),
+        ))
+    }
+
+    fn retire(&self, state: &mut State, old: Option<String>, new: Option<&str>) {
+        if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
+            // A catalog bundle may still be listed until its replacement's publication lands;
+            // the catalog retires it in that same commit and deletes it after its grace.
+            if self.cataloged(&old) {
+                return;
+            }
+            state.retire.insert(old, self.now + RETIRE_GRACE_S);
+        }
+    }
+
+    /// A content-addressed bundle that catalog commits list and retire.
+    fn cataloged(&self, key: &str) -> bool {
+        self.catalog.version == crate::ingest::catalog::VERSION
+            && key
+                .strip_prefix(&self.bundles)
+                .is_some_and(|relative| relative.starts_with("sha256="))
+    }
+
+    /// Drops catalog bundles whose file is gone in one catalog commit, at most every
+    /// [`HEAL_INTERVAL_S`], and maps every listed bundle to its file for
+    /// [`Ctx::delete_retired`]. [`Ctx::requeue_lost`] then rebuilds what the catalog lost.
+    /// Runs after the execution's bundling, so it only spends what bundling left over.
+    fn heal(&mut self, state: &mut State) -> Result<(), String> {
+        if self.now - state.healed >= HEAL_INTERVAL_S && self.drop_missing(state)? {
+            state.healed = self.now;
+        }
+        Ok(())
+    }
+
+    /// The missing-file half of [`Ctx::heal`]; `false` when out of budget before it finished.
+    fn drop_missing(&mut self, state: &mut State) -> Result<bool, String> {
+        let head = &self.catalog;
+        let listed: Vec<crate::ingest::catalog::Reference> =
+            [&head.open_bundles, &head.hour_bundles, &head.day_bundles]
+                .into_iter()
+                .flat_map(|map| map.values().cloned())
+                .collect();
+        state
+            .files
+            .retain(|coverage, _| listed.iter().any(|r| &r.key == coverage));
+        for reference in &listed {
+            if state.files.contains_key(&reference.key) {
+                continue;
+            }
+            if !self.room(3) || !crate::ingest::catalog::bundles::admitted(self.store) {
+                return Ok(false);
+            }
+            let file = match crate::ingest::catalog::bundles::load(self.store, reference) {
+                Ok(coverage) => coverage.file.key,
+                // No coverage, no file: an empty name is never listed.
+                Err(error) if error == "catalog_object_not_visible" => String::new(),
+                // Publication reports an unproven reference; healing leaves it to that.
+                Err(_) => return Ok(true),
+            };
+            state.files.insert(reference.key.clone(), file);
+        }
+        let Some(objects) = self.list_all(&self.bundles, None)? else {
+            return Ok(false);
+        };
+        let present: BTreeSet<String> = objects.into_iter().map(|o| o.key).collect();
+        let missing: Vec<(crate::ingest::catalog::Reference, String)> = listed
+            .iter()
+            .map(|r| (r.clone(), state.files[&r.key].clone()))
+            .filter(|(_, file)| !present.contains(file))
+            .collect();
+        self.referenced = Some(state.files.values().cloned().collect());
+        if !missing.is_empty() {
+            let Some(head) = crate::ingest::catalog::bundles::drop_missing(
+                self.store,
+                &missing,
+                self.reserve + 1,
+            )?
+            else {
+                return Ok(false);
+            };
+            for (reference, file) in &missing {
+                state.files.remove(&reference.key);
+                state.open_bundles.retain(|_, key| key != file);
+                self.store.runtime.admin_event(serde_json::json!({
+                    "event": "catalog.bundle_missing_dropped",
+                    "file": file,
+                }));
+            }
+            self.catalog = head;
+        }
+        Ok(true)
+    }
+
+    /// Re-queues the bundled hours and days of `[from, next)` the catalog lists no bundle for (a
+    /// publication superseded, rejected or lost to a crash, or a bundle dropped as missing).
+    fn requeue_lost(&self, state: &mut State, from: i64, next: i64) {
+        let cutoff = match i64::from(self.store.service.log_retention_days) {
+            0 => i64::MIN,
+            days => (self.now - days * DAY_S).div_euclid(HOUR_S) * HOUR_S,
+        };
+        let due = |state: &State, start: i64| {
+            start >= from
+                && start >= cutoff
+                && state
+                    .requeued
+                    .get(&start)
+                    .is_none_or(|at| self.now - at >= REVISIT_INTERVAL_S)
+        };
+        let lost_hours: Vec<i64> = state
+            .hours
+            .keys()
+            .copied()
+            .filter(|hour| *hour < next && !self.catalog.hour_bundles.contains_key(hour))
+            .filter(|hour| due(state, *hour))
+            .collect();
+        for hour in lost_hours {
+            state.hours.remove(&hour);
+            state.catalog_hours.remove(&hour);
+            state.dirty.insert(hour.div_euclid(DAY_S) * DAY_S);
+            state.requeued.insert(hour, self.now);
+        }
+        let lost_days: Vec<i64> = state
+            .days
+            .keys()
+            .copied()
+            .filter(|day| !self.catalog.day_bundles.contains_key(day) && due(state, *day))
+            .collect();
+        for day in lost_days {
+            state.days.remove(&day);
+            state.dirty.insert(day);
+            state.requeued.insert(day, self.now);
+        }
+        state
+            .requeued
+            .retain(|_, at| self.now - *at < REVISIT_INTERVAL_S);
+    }
+
+    /// Brings hour `hour`'s bundle up to date with its windows.
+    fn hour<A: Fold>(&mut self, state: &mut State, hour: i64) -> Result<Step, String> {
+        let day = hour.div_euclid(DAY_S) * DAY_S;
+        let had = state.hours.get(&hour).cloned();
+        let present = match self.present(day)? {
+            Some(hours) => hours.contains(&hour),
+            None => return Ok(Step::Pending),
+        };
+        if !present && had.is_none() {
+            return Ok(Step::Done);
+        }
+        let folder = format!("{}{}", self.windows, hour_dir(hour));
+        let listing_prefix = if self.catalog.version == crate::ingest::catalog::VERSION {
+            format!("{folder}partial=")
+        } else {
+            folder.clone()
+        };
+        let Some(listed) = self.list_all(&listing_prefix, None)? else {
+            return Ok(Step::Pending);
+        };
+        let (mut windows, mut partials) = (Vec::new(), Vec::new());
+        for o in listed {
+            let name = file_name(&o.key);
+            if name.starts_with(self.marker) {
+                windows.push(o.key);
+            } else if name.starts_with("partial=") {
+                partials.push(o.key);
+            }
+        }
+        if self.catalog.version == crate::ingest::catalog::VERSION {
+            let Some(committed) = self.catalog_windows(state, hour, true)? else {
+                return Ok(Step::Pending);
+            };
+            windows = committed;
+        }
+        if windows.is_empty() {
+            if had.is_some() {
+                self.retire(state, had, None);
+                state.hours.remove(&hour);
+                state.dirty.insert(day);
+            }
+            state.inventory = None;
+            state.open_inventories.remove(&hour);
+            return Ok(Step::Done);
+        }
+        let key = hour_bundle_key(&self.bundles, hour, &windows);
+        if had.as_deref() == Some(key.as_str()) {
+            state.inventory = None;
+            state.open_inventories.remove(&hour);
+            return Ok(Step::Done);
+        }
+        let coverage = (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
+            crate::ingest::catalog::bundles::Coverage {
+                file: Default::default(),
+                start: hour,
+                end: hour + HOUR_S,
+                windows: windows.iter().cloned().collect(),
+                hours: BTreeMap::new(),
+                built_generation: self.catalog.generation,
+            }
+        });
+        let step = self.build::<A>(
+            Job {
+                sources: windows,
+                partials,
+                final_key: Some(&key),
+                folder,
+                start: hour,
+                unit: Unit::Hour,
+                coverage,
+            },
+            None,
+        )?;
+        if let Step::Done = step {
+            self.retire(state, had, Some(&key));
+            let prev_open = state.open_bundles.remove(&hour);
+            self.retire(state, prev_open, Some(&key));
+            state.hours.insert(hour, key);
+            state.dirty.insert(day);
+            self.report.hours += 1;
+            if self.publication.is_some() {
+                return Ok(Step::Pending);
+            }
+            state.inventory = None;
+            state.open_inventories.remove(&hour);
+        }
+        Ok(step)
+    }
+
+    /// Pre-folds full batches of an open hour's windows into a resumable `partial=` without
+    /// writing `hour_bundle=`, so closing the hour only has the final tail left to fold.
+    fn open_hour<A: Fold>(
+        &mut self,
+        state: &mut State,
+        hour: i64,
+        settled: i64,
+    ) -> Result<Step, String> {
+        let day = hour.div_euclid(DAY_S) * DAY_S;
+        if let Some(hours) = self.present.get(&day) {
+            if !hours.contains(&hour) {
+                return Ok(Step::Done);
+            }
+        }
+        let folder = format!("{}{}", self.windows, hour_dir(hour));
+        let listing_prefix = if self.catalog.version == crate::ingest::catalog::VERSION {
+            format!("{folder}partial=")
+        } else {
+            folder.clone()
+        };
+        let Some(listed) = self.list_all(&listing_prefix, None)? else {
+            return Ok(Step::Pending);
+        };
+        let (mut windows, mut partials) = (Vec::new(), Vec::new());
+        for o in listed {
+            let name = file_name(&o.key);
+            if name.starts_with(self.marker) {
+                windows.push(o.key);
+            } else if name.starts_with("partial=") {
+                partials.push(o.key);
+            }
+        }
+        if self.catalog.version == crate::ingest::catalog::VERSION {
+            let Some(committed) = self.catalog_windows(state, hour, false)? else {
+                return Ok(Step::Pending);
+            };
+            windows = committed;
+        }
+        // Progress, not proof: a late window sorting inside the snapshot's coverage must not
+        // send the snapshot back to zero, since readers check its exact coverage themselves.
+        let open_covered = state
+            .open_bundles
+            .get(&hour)
+            .and_then(|key| parse_name(key))
+            .filter(|name| name.kind == NameKind::Open && name.count <= windows.len())
+            .map_or(0, |name| name.count);
+        let step = self.build::<A>(
+            Job {
+                sources: windows,
+                partials,
+                final_key: None,
+                folder,
+                start: hour,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state,
+                covered: open_covered,
+                settled,
+            }),
+        )?;
+        Ok(step)
+    }
+
+    /// Brings day `day`'s bundle up to date with its hour bundles.
+    fn day<A: Fold>(&mut self, state: &mut State, day: i64) -> Result<Step, String> {
+        let mut sources: Vec<String> = state
+            .hours
+            .range(day..day + DAY_S)
+            .map(|(_, key)| key.clone())
+            .collect();
+        let mut committed_hours = BTreeMap::new();
+        if self.catalog.version == crate::ingest::catalog::VERSION {
+            sources.clear();
+            for (hour, reference) in self.catalog.hour_bundles.range(day..day + DAY_S) {
+                if state
+                    .catalog_hours
+                    .get(hour)
+                    .is_none_or(|(saved, _)| saved != reference)
+                {
+                    if !self.room(3) || !crate::ingest::catalog::bundles::admitted(self.store) {
+                        return Ok(Step::Pending);
+                    }
+                    let coverage = crate::ingest::catalog::bundles::load(self.store, reference)?;
+                    state
+                        .catalog_hours
+                        .insert(*hour, (reference.clone(), coverage.file.key));
+                }
+                sources.push(state.catalog_hours[hour].1.clone());
+                committed_hours.insert(*hour, reference.clone());
+            }
+        }
+        let had = state.days.get(&day).cloned();
+        if sources.is_empty() {
+            self.retire(state, had, None);
+            state.days.remove(&day);
+            return Ok(Step::Done);
+        }
+        let key = day_bundle_key(&self.bundles, day, &sources);
+        if had.as_deref() == Some(key.as_str()) {
+            return Ok(Step::Done);
+        }
+        let folder = format!("{}{}", self.bundles, day_dir(day));
+        let Some(listed) = self.list_all(&folder, None)? else {
+            return Ok(Step::Pending);
+        };
+        let partials = listed
+            .into_iter()
+            .map(|o| o.key)
+            .filter(|k| file_name(k).starts_with("partial="))
+            .collect();
+        let step = self.build::<A>(
+            Job {
+                sources,
+                partials,
+                final_key: Some(&key),
+                folder,
+                start: day,
+                unit: Unit::Day,
+                coverage: (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
+                    crate::ingest::catalog::bundles::Coverage {
+                        file: Default::default(),
+                        start: day,
+                        end: day + DAY_S,
+                        windows: BTreeSet::new(),
+                        hours: committed_hours,
+                        built_generation: self.catalog.generation,
+                    }
+                }),
+            },
+            None,
+        )?;
+        if let Step::Done = step {
+            self.retire(state, had, Some(&key));
+            state.days.insert(day, key);
+            self.report.days += 1;
+            if self.publication.is_some() {
+                return Ok(Step::Pending);
+            }
+        }
+        Ok(step)
+    }
+
+    /// Deletes replaced bundles whose grace has passed.
+    fn delete_retired(&mut self, state: &mut State) {
+        let mut due: Vec<String> = state
+            .retire
+            .iter()
+            .filter(|(key, at)| **at <= self.now && key.starts_with(&self.bundles))
+            .map(|(key, _)| key.clone())
+            .collect();
+        // A catalog bundle goes only once this execution proved the catalog no longer lists it;
+        // one the catalog retired itself is the catalog's to delete after its grace.
+        let catalog = &self.catalog;
+        let referenced = self.referenced.as_ref();
+        due.retain(|key| {
+            if !self.cataloged(key) {
+                return true;
+            }
+            if catalog.bundle_retired.contains_key(key)
+                || referenced.is_some_and(|r| r.contains(key))
+            {
+                state.retire.remove(key);
+            }
+            referenced.is_some_and(|r| !r.contains(key))
+                && !catalog.bundle_retired.contains_key(key)
+        });
+        if due.is_empty() {
+            return;
+        }
+        // The delete, then the state write that records it.
+        if !self.room(2) {
+            self.report.more_pending = true;
+            return;
+        }
+        match self.store.delete_objects(&due) {
+            Ok(result) => {
+                self.report.deleted += result.deleted.len() as u64;
+                for key in result.deleted {
+                    state.retire.remove(&key);
+                }
+            }
+            Err(error) => self.report.errors.push(error),
+        }
+    }
+}
+
+/// Bundles closed hours (forward from the last one done), then closed days, then every
+/// `REVISIT_INTERVAL_S` re-lists the last `REVISIT_S` of bundled hours and rebuilds any with late
+/// or removed windows (and their days), and finally deletes replaced bundles past their grace.
+/// `reserve` calls stay free for the caller; it must be at least 1, which the state write uses.
+pub fn summary_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+) -> Result<BundleReport, String> {
+    let mut watermark = None;
+    request_bundle(store, cdn_key, reserve, None, false, &mut watermark, None)
+}
+
+fn request_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    record: Option<Option<crate::admin::Record>>,
+    lead: bool,
+    watermark: &mut Option<Option<crate::admin::Record>>,
+    idle_out: Option<&mut Option<(Option<String>, State)>>,
+) -> Result<BundleReport, String> {
+    let scope = scope(store.service);
+    run::<R, Acc>(
+        store,
+        cdn_key,
+        reserve,
+        record,
+        lead,
+        watermark,
+        Spec {
+            windows: summary::summary_prefix(&scope, TABLE),
+            bundles: bundle_prefix(&scope, TABLE),
+            marker: "summary=",
+            state_key: STATE_KEY,
+            catalog: true,
+            caller: "cron:summary_bundle",
+            idle_out,
+        },
+    )
+}
+
+/// [`summary_bundle`] for the CMCD window summaries ([`cmcd_summary`]): hour, open-hour and day
+/// bundles under `summary_bundle/cmcd_summary/`, built from the `window=` files of
+/// `{table}/cmcd_summary/` by the same schedule, limits and name-based coverage proofs. CMCD
+/// files are outside the catalog, so readers prove coverage from LIST alone.
+pub fn cmcd_summary_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+) -> Result<BundleReport, String> {
+    let mut watermark = None;
+    cmcd_bundle(store, cdn_key, reserve, None, false, &mut watermark, None)
+}
+
+fn cmcd_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    record: Option<Option<crate::admin::Record>>,
+    lead: bool,
+    watermark: &mut Option<Option<crate::admin::Record>>,
+    idle_out: Option<&mut Option<(Option<String>, State)>>,
+) -> Result<BundleReport, String> {
+    // Its windows are listed from the bucket rather than a reset catalog head, so a bundle written
+    // before Delete Data cleanup finishes could fold pre-reset windows and outlive the reset.
+    if store.service.data_reset.is_some() {
+        return Ok(BundleReport::default());
+    }
+    let scope = scope(store.service);
+    run::<R, cmcd_summary::BundleAcc>(
+        store,
+        cdn_key,
+        reserve,
+        record,
+        lead,
+        watermark,
+        Spec {
+            windows: cmcd_summary::cmcd_summary_prefix(&scope, TABLE),
+            bundles: bundle_prefix(&scope, CMCD_TABLE),
+            marker: "window=",
+            state_key: CMCD_STATE_KEY,
+            catalog: false,
+            caller: "cron:summary_bundle",
+            idle_out,
+        },
+    )
+}
+
+/// [`summary_bundle`] for the RUM window summaries ([`rum_summary`]): hour, open-hour and day
+/// bundles under `summary_bundle/rum/`, built from the `summary=` files of `processed/rum/summary/`
+/// by the same schedule, limits and name-based coverage proofs. RUM files are outside the catalog,
+/// so readers prove coverage from LIST alone.
+pub fn rum_summary_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+) -> Result<BundleReport, String> {
+    let mut watermark = None;
+    rum_bundle(store, cdn_key, reserve, None, false, &mut watermark, None)
+}
+
+fn rum_bundle<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    record: Option<Option<crate::admin::Record>>,
+    lead: bool,
+    watermark: &mut Option<Option<crate::admin::Record>>,
+    idle_out: Option<&mut Option<(Option<String>, State)>>,
+) -> Result<BundleReport, String> {
+    if store.service.data_reset.is_some() {
+        return Ok(BundleReport::default());
+    }
+    let scope = scope(store.service);
+    run::<R, rum_summary::BundleAcc>(
+        store,
+        cdn_key,
+        reserve,
+        record,
+        lead,
+        watermark,
+        Spec {
+            windows: rum_summary::prefix(&scope),
+            bundles: bundle_prefix(&scope, RUM_TABLE),
+            marker: "summary=",
+            state_key: RUM_STATE_KEY,
+            catalog: false,
+            caller: "cron:summary_bundle",
+            idle_out,
+        },
+    )
+}
+
+/// One execution's request, CMCD and RUM bundling, each `Err` on failure and `None` when it did
+/// not get a turn.
+#[derive(Debug, Default)]
+pub struct DatasetReports {
+    pub request: Option<Result<BundleReport, String>>,
+    pub cmcd: Option<Result<BundleReport, String>>,
+    pub rum: Option<Result<BundleReport, String>>,
+    pub cmcd_first: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct WorkerBundleReport {
+    pub hours: u32,
+    pub days: u32,
+    pub partials: u32,
+    pub sources: u64,
+    pub rows: u64,
+    pub bytes_written: u64,
+    pub deleted: u64,
+    pub discarded: u32,
+    #[serde(default)]
+    pub inventory_blocks: u32,
+    pub more_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    pub backend_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+impl From<BundleReport> for WorkerBundleReport {
+    fn from(r: BundleReport) -> Self {
+        Self {
+            hours: r.hours,
+            days: r.days,
+            partials: r.partials,
+            sources: r.sources,
+            rows: r.rows,
+            bytes_written: r.bytes_written,
+            deleted: r.deleted,
+            discarded: r.discarded,
+            inventory_blocks: r.inventory_blocks,
+            more_pending: r.more_pending,
+            stopped: r.stopped.map(str::to_owned),
+            backend_calls: r.backend_calls,
+            errors: r.errors,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct WorkerDatasetReports {
+    pub request: Option<Result<WorkerBundleReport, String>>,
+    pub cmcd: Option<Result<WorkerBundleReport, String>>,
+    pub rum: Option<Result<WorkerBundleReport, String>>,
+    pub cmcd_first: bool,
+}
+
+impl From<DatasetReports> for WorkerDatasetReports {
+    fn from(r: DatasetReports) -> Self {
+        Self {
+            request: r.request.map(|res| res.map(WorkerBundleReport::from)),
+            cmcd: r.cmcd.map(|res| res.map(WorkerBundleReport::from)),
+            rum: r.rum.map(|res| res.map(WorkerBundleReport::from)),
+            cmcd_first: r.cmcd_first,
+        }
+    }
+}
+
+pub(in crate::ingest) fn handle_authorized_worker<R: Runtime>(
+    runtime: &R,
+    request: &crate::http::Request,
+    started: std::time::Instant,
+) -> crate::http::Response {
+    let calls_at_start = runtime.admin_remaining_calls();
+    let response = |mut value: serde_json::Value| {
+        value["calls"] = calls_at_start
+            .saturating_sub(runtime.admin_remaining_calls())
+            .into();
+        value["duration_ms"] = (started.elapsed().as_millis() as u64).into();
+        value["heap_mib"] = runtime.heap_mib().into();
+        if let Some(usage) = runtime.usage_agg() {
+            value["usage"] = usage
+                .drain_rows(&crate::auth::settings::UsageLogging::default())
+                .into();
+        }
+        let metrics = crate::telemetry::execution::ExecutionMetrics::snapshot(runtime, started);
+        value["vcpu_ms"] = metrics.vcpu_ms.into();
+        value["execution_metrics"] = serde_json::json!(metrics);
+        crate::http::Response::json(200, &value)
+    };
+    let body: serde_json::Value = match request.json() {
+        Ok(body) => body,
+        Err(_) => return crate::http::Response::new(400, "Invalid request").private(),
+    };
+    let service: crate::admin::Service = match Deserialize::deserialize(&body["service"]) {
+        Ok(service) => service,
+        Err(_) => return crate::http::Response::new(400, "Invalid service").private(),
+    };
+    if !crate::ingest::retention::safe_scope(&crate::ingest::scope(&service))
+        || !crate::admin::valid_bucket(&service.fos_bucket)
+        || !crate::catalog::is_valid_fos_region(service.fos_region.as_str())
+    {
+        return crate::http::Response::new(400, "Invalid service").private();
+    }
+    let Some((access_key, secret_key)) = crate::admin::fos_credentials(runtime, &service) else {
+        return response(serde_json::json!({"status":"error","error":"credentials_unavailable"}));
+    };
+    let cdn_key = match runtime.secret("cdn_key") {
+        Ok(Some(key)) if !key.is_empty() => key,
+        _ => return response(serde_json::json!({"status":"error","error":"cdn_key_unavailable"})),
+    };
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("worker:summary_bundle");
+    }
+    let pass_started = body["wall_ms"].as_u64().map_or(started, |ms| {
+        let wall = std::time::Duration::from_millis(ms).min(WALL_STOP);
+        started.checked_sub(WALL_STOP - wall).unwrap_or(started)
+    });
+    let store = Store {
+        runtime,
+        service: &service,
+        access_key,
+        secret_key,
+        started: pass_started,
+        vcpu_start: 0,
+    };
+    match bundle_datasets(&store, &cdn_key, WORKER_CALL_RESERVE, 6) {
+        Ok(reports) => response(serde_json::json!({
+            "status": "ok",
+            "reports": WorkerDatasetReports::from(reports),
+        })),
+        Err(error) => response(serde_json::json!({"status":"error","error":error})),
+    }
+}
+
+fn report_active(report: &Result<BundleReport, String>) -> bool {
+    report
+        .as_ref()
+        .is_ok_and(|r| r.more_pending || r.hours + r.days + r.partials > 0 || r.deleted > 0)
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn state_sha256(state: &State) -> Result<[u8; 32], String> {
+    let mut hasher = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut hasher, state).map_err(|_| "bundle_state_encode".to_string())?;
+    Ok(hasher.0.finalize().into())
+}
+
+fn bump_led<R: Runtime>(
+    runtime: &R,
+    key: &str,
+    gen_id: Option<&str>,
+    mut state: State,
+    now: i64,
+) -> Result<(), String> {
+    let Some(gen_id) = gen_id else {
+        return Ok(());
+    };
+    if state.led == now {
+        return Ok(());
+    }
+    state.led = now;
+    let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
+    let _ = runtime.admin_cas(key, Some(gen_id), &value)?;
+    Ok(())
+}
+
+/// Bundles all datasets in one execution. The one that led less recently goes first with the
+/// whole vCPU and call allowance; the others follow only while the prior stopped short of the
+/// limits and `min_calls` remain. A backlog in any dataset therefore alternates with the others
+/// instead of holding them back until it clears.
+pub fn bundle_datasets<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    min_calls: u32,
+) -> Result<DatasetReports, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Request,
+        Cmcd,
+        Rum,
+    }
+    let runtime = store.runtime;
+    // Without an ingest watermark there are no closed or settled windows to bundle (and catalog
+    // publication requires an active watermark), so skip state reads on fresh/idle installs.
+    let initial_watermark = runtime.admin_get(WATERMARK_KEY)?;
+    if initial_watermark.is_none() {
+        return Ok(DatasetReports::default());
+    }
+    let mut watermark: Option<Option<crate::admin::Record>> = Some(initial_watermark);
+    let mut request_record = Some(runtime.admin_get(STATE_KEY)?);
+    // A reset service skips non-catalog bundling (see `cmcd_bundle` / `rum_bundle`), and
+    // disabled optional datasets are never read.
+    let reset = store.service.data_reset.is_some();
+    let cmcd_enabled = !reset && store.service.cmcd_active();
+    let rum_enabled = !reset && store.service.rum.enabled;
+    let mut cmcd_record = if cmcd_enabled {
+        Some(runtime.admin_get(CMCD_STATE_KEY)?)
+    } else {
+        None
+    };
+    let mut rum_record = if rum_enabled {
+        Some(runtime.admin_get(RUM_STATE_KEY)?)
+    } else {
+        None
+    };
+    let led = |record: Option<&crate::admin::Record>| {
+        record.and_then(|r| r.value["led"].as_i64()).unwrap_or(0)
+    };
+    let mut order: Vec<(i64, usize, Kind)> = vec![(
+        led(request_record.as_ref().and_then(|r| r.as_ref())),
+        0,
+        Kind::Request,
+    )];
+    if cmcd_enabled {
+        order.push((
+            led(cmcd_record.as_ref().and_then(|r| r.as_ref())),
+            1,
+            Kind::Cmcd,
+        ));
+    }
+    if rum_enabled {
+        order.push((
+            led(rum_record.as_ref().and_then(|r| r.as_ref())),
+            2,
+            Kind::Rum,
+        ));
+    }
+    order.sort_by_key(|&(ts, idx, _)| (ts, idx));
+    let cmcd_first = order.first().is_some_and(|&(_, _, k)| k == Kind::Cmcd);
+    let mut out = DatasetReports {
+        cmcd_first,
+        ..DatasetReports::default()
+    };
+    let memory_exceeded = || {
+        runtime.heap_mib().is_some_and(|m| m >= HEAP_STOP_MIB)
+            || runtime
+                .linear_memory_high_water_bytes()
+                .is_some_and(|b| b >= FINAL_LINEAR_MEMORY_STOP_BYTES)
+    };
+    let follows = |prev: &Result<BundleReport, String>| {
+        prev.as_ref().map_or(true, |r| r.stopped.is_none())
+            && runtime.admin_remaining_calls() >= reserve + min_calls
+            && runtime.vcpu_ms() < VCPU_STOP_MS / 2
+            && !memory_exceeded()
+    };
+    let mut led_taken = false;
+    let mut stopped_with_unvisited = false;
+    let mut idle_before_active: Vec<(&'static str, Option<String>, State)> = Vec::new();
+    let now_s = runtime.now() as i64;
+    let has_pending_state = |kind: Kind,
+                             req: &Option<Option<crate::admin::Record>>,
+                             cmcd: &Option<Option<crate::admin::Record>>,
+                             rum: &Option<Option<crate::admin::Record>>|
+     -> bool {
+        let rec = match kind {
+            Kind::Request => req.as_ref().and_then(|r| r.as_ref()),
+            Kind::Cmcd => cmcd.as_ref().and_then(|r| r.as_ref()),
+            Kind::Rum => rum.as_ref().and_then(|r| r.as_ref()),
+        };
+        let Some(rec) = rec else {
+            return false;
+        };
+        let v = &rec.value;
+        v.get("inventory")
+            .and_then(|x| x.get("current"))
+            .is_some_and(|x| !x.is_null())
+            || v.get("open_inventories")
+                .and_then(|x| x.as_object())
+                .is_some_and(|m| {
+                    m.values()
+                        .any(|inv| inv.get("current").is_some_and(|c| !c.is_null()))
+                })
+            || v.get("publication").is_some_and(|x| !x.is_null())
+            || v.get("revisit").is_some_and(|x| !x.is_null())
+            || v.get("retire")
+                .and_then(|x| x.as_object())
+                .is_some_and(|m| m.values().any(|at| at.as_i64().is_some_and(|t| t <= now_s)))
+            || v.get("next_hour")
+                .and_then(|x| x.as_i64())
+                .is_some_and(|h| h + HOUR_S + CLOSE_SLACK_S <= now_s)
+            || {
+                let nh = v.get("next_hour").and_then(|x| x.as_i64()).unwrap_or(0);
+                v.get("dirty")
+                    .and_then(|x| x.as_array())
+                    .is_some_and(|days| {
+                        days.iter()
+                            .filter_map(|d| d.as_i64())
+                            .any(|d| d + DAY_S <= nh)
+                    })
+            }
+    };
+    for (idx, &(_, _, kind)) in order.iter().enumerate() {
+        let lead = !led_taken;
+        let mut idle_state: Option<(Option<String>, State)> = None;
+        let (state_key, mut report) = match kind {
+            Kind::Request => {
+                let rec = request_record.take();
+                let rep = request_bundle(
+                    store,
+                    cdn_key,
+                    reserve,
+                    rec,
+                    lead,
+                    &mut watermark,
+                    Some(&mut idle_state),
+                );
+                (STATE_KEY, rep)
+            }
+            Kind::Cmcd => {
+                let rec = cmcd_record.take();
+                let rep = cmcd_bundle(
+                    store,
+                    cdn_key,
+                    reserve,
+                    rec,
+                    lead,
+                    &mut watermark,
+                    Some(&mut idle_state),
+                );
+                (CMCD_STATE_KEY, rep)
+            }
+            Kind::Rum => {
+                let rec = rum_record.take();
+                let rep = rum_bundle(
+                    store,
+                    cdn_key,
+                    reserve,
+                    rec,
+                    lead,
+                    &mut watermark,
+                    Some(&mut idle_state),
+                );
+                (RUM_STATE_KEY, rep)
+            }
+        };
+        let active = report_active(&report);
+        if active {
+            led_taken = true;
+        } else if !led_taken && report.is_ok() {
+            if let Some((gen_id, state)) = idle_state {
+                idle_before_active.push((state_key, gen_id, state));
+            }
+        }
+        let mut keep_going = follows(&report);
+        if idx + 1 < order.len() && !keep_going {
+            let mem = memory_exceeded();
+            let unvisited_work = order[idx + 1..].iter().any(|&(_, _, next_kind)| {
+                has_pending_state(next_kind, &request_record, &cmcd_record, &rum_record)
+            });
+            if mem || unvisited_work {
+                let stop_reason = if mem {
+                    "heap"
+                } else if runtime.vcpu_ms() >= VCPU_STOP_MS / 2 {
+                    "vcpu"
+                } else {
+                    "call_budget"
+                };
+                if let Ok(ref mut r) = report {
+                    r.more_pending = true;
+                    r.stopped.get_or_insert(stop_reason);
+                }
+                if unvisited_work {
+                    stopped_with_unvisited = true;
+                }
+            }
+            keep_going = false;
+        }
+        match kind {
+            Kind::Request => out.request = Some(report),
+            Kind::Cmcd => out.cmcd = Some(report),
+            Kind::Rum => out.rum = Some(report),
+        }
+        if !keep_going {
+            break;
+        }
+    }
+    // An idle dataset that led before an active or unvisited one rotates behind it so it does not
+    // lead every subsequent execution and starve the remaining datasets of calls.
+    if led_taken || stopped_with_unvisited {
+        let now = runtime.now() as i64;
+        for (state_key, gen_id, state) in idle_before_active {
+            if runtime.admin_remaining_calls() <= reserve {
+                break;
+            }
+            let _ = bump_led(runtime, state_key, gen_id.as_deref(), state, now);
+        }
+    }
+    Ok(out)
+}
+
+/// One dataset's bundling: where its windows and bundles live, how window files are named, its
+/// state key, and whether its windows are committed through the catalog.
+pub(super) struct Spec<'a> {
+    pub(super) windows: String,
+    pub(super) bundles: String,
+    pub(super) marker: &'static str,
+    pub(super) state_key: &'static str,
+    pub(super) catalog: bool,
+    pub(super) caller: &'static str,
+    pub(super) idle_out: Option<&'a mut Option<(Option<String>, State)>>,
+}
+
+/// `record` is the dataset's state when the caller already read it; a `lead` run that had work
+/// stamps `led`, so the other dataset leads next.
+pub(super) fn run<R: Runtime, A: Fold>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    record: Option<Option<crate::admin::Record>>,
+    lead: bool,
+    watermark_cache: &mut Option<Option<crate::admin::Record>>,
+    spec: Spec<'_>,
+) -> Result<BundleReport, String> {
+    let idle_out = spec.idle_out;
+    let runtime = store.runtime;
+    let started_with = runtime.admin_remaining_calls();
+    let state_key = spec.state_key;
+    let mut ctx = Ctx {
+        store,
+        cdn_key,
+        reserve,
+        windows: spec.windows,
+        bundles: spec.bundles,
+        marker: spec.marker,
+        now: runtime.now() as i64,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: crate::ingest::catalog::Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    if ctx.stop() || !ctx.room(2) {
+        ctx.report.more_pending = true;
+        return Ok(ctx.report);
+    }
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller(spec.caller);
+    }
+    let record = match record {
+        Some(record) => record,
+        None => runtime.admin_get(state_key)?,
+    };
+    let record_gen = record.as_ref().map(|r| r.generation.clone());
+    let mut state: State = record
+        .and_then(|r| serde_json::from_value(r.value).ok())
+        .unwrap_or_default();
+    let orig_digest = state_sha256(&state)?;
+    let now = ctx.now;
+    // A bundle built last execution is published first, then the run goes on with the watermark
+    // read after that commit. Publishing is idempotent, so a run that ends before saving the
+    // state publishes the same coverage again next time.
+    let mut published_catalog: Option<crate::ingest::catalog::Head> = None;
+    if let Some(publication) = state.publication.clone() {
+        let publication = &publication;
+        let is_open_pub =
+            parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
+        let clear_closed_inventory = |state: &mut State| {
+            if !is_open_pub {
+                state.inventory = None;
+                if publication.end - publication.start == HOUR_S {
+                    state.open_inventories.remove(&publication.start);
+                }
+            }
+        };
+        match crate::ingest::catalog::bundles::publish(store, publication, reserve + 1) {
+            Ok(crate::ingest::catalog::bundles::PublishOutcome::Published(committed)) => {
+                published_catalog = Some(committed);
+                if publication.end - publication.start == DAY_S {
+                    ctx.report.days += 1;
+                } else {
+                    ctx.report.hours += 1;
+                }
+                state.publication = None;
+                clear_closed_inventory(&mut state);
+            }
+            Ok(crate::ingest::catalog::bundles::PublishOutcome::Superseded {
+                head: committed,
+                reason,
+            }) => {
+                published_catalog = Some(committed);
+                runtime.admin_event(serde_json::json!({
+                    "event": "catalog.bundle_publication_superseded",
+                    "reason": reason,
+                    "start": publication.start,
+                    "publication_file": publication.file.key,
+                }));
+                // Never listed, so it goes once the catalog is proven not to list it either.
+                state
+                    .retire
+                    .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                state.publication = None;
+                clear_closed_inventory(&mut state);
+            }
+            Ok(crate::ingest::catalog::bundles::PublishOutcome::Deferred) => {
+                ctx.report.more_pending = true;
+                return Ok(ctx.report);
+            }
+            Err(error) if error == "catalog_bundle_not_active" => {
+                ctx.report.errors.push(error);
+                state
+                    .retire
+                    .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                state.publication = None;
+                clear_closed_inventory(&mut state);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !ctx.room(2) {
+        // Out of calls right after publishing: save that and resume next execution.
+        if state_sha256(&state)? != orig_digest {
+            let _ = runtime.admin_cas(
+                state_key,
+                record_gen.as_deref(),
+                &serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?,
+            )?;
+        }
+        ctx.report.more_pending = true;
+        ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+        return Ok(ctx.report);
+    }
+    let watermark = if published_catalog.is_some() || watermark_cache.is_none() {
+        let fresh = runtime.admin_get(WATERMARK_KEY)?;
+        *watermark_cache = Some(fresh.clone());
+        fresh
+    } else {
+        watermark_cache.clone().flatten()
+    };
+    let fetched_catalog = if spec.catalog {
+        crate::ingest::catalog::head(
+            watermark
+                .as_ref()
+                .map(|r| &r.value)
+                .unwrap_or(&serde_json::Value::Null),
+        )?
+    } else {
+        crate::ingest::catalog::Head::default()
+    };
+    // Fastly KV reads immediately after `bundles::publish` can still serve the pre-commit
+    // watermark; keep the just-committed catalog head so any bundle built in this execution
+    // carries the new generation instead of failing `catalog_bundle_not_active` on the next tick.
+    let stale_watermark = published_catalog
+        .as_ref()
+        .is_some_and(|published| fetched_catalog.generation < published.generation);
+    ctx.catalog = if stale_watermark {
+        published_catalog.take().unwrap_or(fetched_catalog)
+    } else {
+        fetched_catalog
+    };
+    if spec.catalog && !stale_watermark {
+        ctx.report.deleted +=
+            crate::ingest::catalog::bundles::cleanup(store, watermark.as_ref(), reserve + 1)?;
+    }
+    let swept_at = watermark
+        .as_ref()
+        .filter(|r| r.value["sweep"]["after"].as_str() == Some(""))
+        .and_then(|r| r.value["sweep"]["at"].as_i64())
+        .unwrap_or(0);
+    let listed_to = watermark
+        .as_ref()
+        .and_then(|r| r.value["key"].as_str())
+        .and_then(|key| raw_key_minute(key, &raw_prefix(store.service)))
+        .map(|minute| (minute + 60).max(swept_at).min(now));
+    let closed = listed_to.map(|to| to - i64::from(store.service.log_period) - CLOSE_SLACK_S);
+    // Raw objects not yet listed only reach windows ending after this.
+    let settled = listed_to.map(|to| to - crate::ingest::settle_s(store.service.log_period) as i64);
+    let today = now.div_euclid(DAY_S) * DAY_S;
+    let retention = i64::from(store.service.log_retention_days);
+    let lookback = if retention == 0 {
+        LOOKBACK_DAYS
+    } else {
+        retention.min(LOOKBACK_DAYS)
+    };
+    let floor = today - lookback * DAY_S;
+    if state.next_hour.is_none() {
+        state.revisited_at = now;
+    }
+    let mut next = state.next_hour.unwrap_or(floor).max(floor);
+    state.next_hour = Some(next);
+    let healing = spec.catalog && ctx.catalog.version == crate::ingest::catalog::VERSION;
+    if healing {
+        ctx.requeue_lost(&mut state, (next - REVISIT_S).max(floor), next);
+    }
+
+    let stop_or_memory = |ctx: &mut Ctx<'_, '_, R>| -> bool {
+        if ctx.report.stopped.is_some() {
+            return true;
+        }
+        if ctx.report.bytes_written > 0 {
+            if ctx.stop() {
+                return true;
+            }
+            if ctx.memory_stop() {
+                ctx.report.stopped = Some("heap");
+                return true;
+            }
+        }
+        false
+    };
+    let result = (|| -> Result<(), String> {
+        let ctx = &mut ctx;
+        let state = &mut state;
+        let mut held = false;
+        if let Some(closed) = closed {
+            while next + HOUR_S <= closed {
+                if stop_or_memory(ctx) {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                match ctx.hour::<A>(state, next) {
+                    Ok(Step::Done) => {}
+                    Ok(Step::Pending) => {
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    // The cursor cannot pass an hour it could not bundle, but bundled hours and
+                    // their days still get revisited and built.
+                    Err(error) => {
+                        ctx.report.errors.push(error);
+                        ctx.report.more_pending = true;
+                        held = true;
+                        break;
+                    }
+                }
+                next += HOUR_S;
+                state.next_hour = Some(next);
+                if next.rem_euclid(DAY_S) == 0 {
+                    state.dirty.insert(next - DAY_S);
+                }
+            }
+        }
+        let revisit_from = (next - REVISIT_S).max(floor);
+        let lost_hours: Vec<i64> = state
+            .requeued
+            .keys()
+            .copied()
+            .filter(|hour| *hour >= revisit_from && *hour < next && !state.hours.contains_key(hour))
+            .collect();
+        for hour in lost_hours {
+            if stop_or_memory(ctx) {
+                ctx.report.more_pending = true;
+                return Ok(());
+            }
+            match ctx.hour::<A>(state, hour) {
+                Ok(Step::Done) => {}
+                Ok(Step::Pending) => {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    ctx.report.errors.push(error);
+                    ctx.report.more_pending = true;
+                }
+            }
+        }
+        if let (Some(settled), false) = (settled, held) {
+            let mut open = next;
+            while open <= now {
+                if ctx.report.stopped.is_some() || ctx.report.bytes_written > 0 || ctx.memory_stop()
+                {
+                    if ctx.memory_stop() && ctx.report.stopped.is_none() {
+                        ctx.report.stopped = Some("heap");
+                    }
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                match ctx.open_hour::<A>(state, open, settled) {
+                    Ok(Step::Done) => {}
+                    Ok(Step::Pending) => {
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        ctx.report.errors.push(error);
+                        ctx.report.more_pending = true;
+                    }
+                }
+                open += HOUR_S;
+            }
+        }
+        if spec.catalog && ctx.catalog.version == crate::ingest::catalog::VERSION {
+            let changed_days: Vec<(i64, String)> = ctx
+                .catalog
+                .days
+                .iter()
+                .rev()
+                .filter(|(&day, day_key)| {
+                    day + DAY_S > revisit_from
+                        && day < next
+                        && state.catalog_days.get(&day).map(String::as_str)
+                            != Some(day_key.as_str())
+                })
+                .map(|(&day, day_key)| (day, day_key.clone()))
+                .collect();
+            for (day, day_key) in changed_days {
+                if stop_or_memory(ctx) || !ctx.room(3) {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                let index = crate::ingest::catalog::read_day(ctx.store, &day_key)?;
+                ctx.present
+                    .entry(day)
+                    .or_insert_with(|| index.hours.keys().copied().collect());
+                let mut day_complete = true;
+                for hour in index
+                    .hours
+                    .keys()
+                    .copied()
+                    .filter(|&hour| hour >= revisit_from && hour < next)
+                {
+                    let Some(&committed) = index.summary_counts.get(&hour) else {
+                        continue;
+                    };
+                    let bundled = state
+                        .hours
+                        .get(&hour)
+                        .and_then(|k| parse_name(k))
+                        .map(|n| n.count as u64)
+                        .unwrap_or(0);
+                    if committed == bundled {
+                        continue;
+                    }
+                    if stop_or_memory(ctx) {
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    match ctx.hour::<A>(state, hour) {
+                        Ok(Step::Done) => {}
+                        Ok(Step::Pending) => {
+                            ctx.report.more_pending = true;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            ctx.report.errors.push(error);
+                            ctx.report.more_pending = true;
+                            day_complete = false;
+                        }
+                    }
+                }
+                if day_complete {
+                    state.catalog_days.insert(day, day_key);
+                }
+            }
+        }
+        if state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S {
+            let mut hour = state.revisit.unwrap_or(revisit_from).max(revisit_from);
+            while hour < next {
+                if stop_or_memory(ctx) {
+                    state.revisit = Some(hour);
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                match ctx.hour::<A>(state, hour) {
+                    Ok(Step::Done) => {}
+                    Ok(Step::Pending) => {
+                        state.revisit = Some(hour);
+                        ctx.report.more_pending = true;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        ctx.report.errors.push(error);
+                        ctx.report.more_pending = true;
+                    }
+                }
+                hour += HOUR_S;
+            }
+            state.revisit = None;
+            state.revisited_at = now;
+        }
+        for day in state.dirty.iter().copied().rev().collect::<Vec<_>>() {
+            if day + DAY_S > next {
+                continue;
+            }
+            if stop_or_memory(ctx) {
+                ctx.report.more_pending = true;
+                return Ok(());
+            }
+            match ctx.day::<A>(state, day) {
+                Ok(Step::Done) => {
+                    state.dirty.remove(&day);
+                }
+                Ok(Step::Pending) => {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                // The day stays dirty for the next execution; later days go on.
+                Err(error) => {
+                    ctx.report.errors.push(error);
+                    ctx.report.more_pending = true;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        ctx.report.errors.push(error);
+        ctx.report.more_pending = true;
+    }
+    if let Some(publication) = ctx.publication.take() {
+        state.publication = Some(publication);
+    }
+    if healing && ctx.report.stopped.is_none() {
+        if let Err(error) = ctx.heal(&mut state) {
+            ctx.report.errors.push(error);
+        }
+    }
+    if ctx.report.stopped != Some("wall_time") {
+        ctx.delete_retired(&mut state);
+    }
+    let keep_from = (next - REVISIT_S).max(floor).div_euclid(DAY_S) * DAY_S - DAY_S;
+    let dirty = state.dirty.clone();
+    state
+        .hours
+        .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
+    state
+        .open_bundles
+        .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
+    state
+        .open_inventories
+        .retain(|h, _| *h >= next && *h <= now + HOUR_S);
+    state
+        .days
+        .retain(|d, _| *d >= keep_from || dirty.contains(d));
+    state
+        .catalog_days
+        .retain(|d, _| *d >= keep_from || dirty.contains(d));
+    state
+        .catalog_hours
+        .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
+    let report = &ctx.report;
+    let changed = state_sha256(&state)? != orig_digest;
+    if lead
+        && (changed
+            || report.more_pending
+            || report.hours + report.days + report.partials > 0
+            || report.deleted > 0)
+    {
+        state.led = now;
+    }
+    let mut wrote_state = false;
+    if state_sha256(&state)? != orig_digest {
+        let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
+        if !runtime.admin_cas(state_key, record_gen.as_deref(), &value)? {
+            ctx.report.more_pending = true;
+        }
+        wrote_state = true;
+    }
+    if !wrote_state {
+        if let Some(slot) = idle_out {
+            *slot = Some((record_gen, state));
+        }
+    }
+    ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+    Ok(ctx.report)
+}

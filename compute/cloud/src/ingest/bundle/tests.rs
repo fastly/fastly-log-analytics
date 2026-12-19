@@ -1,0 +1,4606 @@
+use super::driver::*;
+use super::keys::*;
+use super::merge::{Op::Merge, *};
+use super::partial_io::*;
+use crate::ingest::convert;
+use crate::ingest::request_plan::request_catalog_plan_id;
+use crate::ingest::{
+    convert::FastMap,
+    hist::Hist,
+    request_plan::current_request_catalog_plan_id,
+    storage::{Store, CDN_READ_LIMIT},
+    summary::{self, Hll, Out, C, V},
+};
+use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, file::metadata::KeyValue};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn window(offset: i64, custom: bool) -> Vec<u8> {
+    let base = 1_800_000_000 + offset;
+    let mut plain = Vec::new();
+    for i in 0..3 {
+        plain.extend_from_slice(
+            serde_json::json!({"timestamp": time::OffsetDateTime::from_unix_timestamp(base + i).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap(), "tenant": "acme"})
+                .to_string()
+                .as_bytes(),
+        );
+        plain.push(b'\n');
+    }
+    let gz = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+    let schema = convert::RequestSchema::new(if custom {
+        vec![convert::CustomColumn {
+            name: "tenant".into(),
+            kind: convert::Kind::Utf8,
+            slot_only: false,
+            legacy_slot: None,
+        }]
+    } else {
+        Vec::new()
+    });
+    let rows = convert::convert_object_capped(&gz, 300, base, u64::MAX, &schema).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    summary::write_summary(&[&batch], base).unwrap()
+}
+
+fn tenant_total(bytes: Vec<u8>) -> Option<i64> {
+    let mut acc = Acc::default();
+    acc.fold(bytes, 1).unwrap();
+    acc.fields
+        .get("tenant")
+        .filter(|f| acc.covered("tenant", f))
+        .map(|f| f.total)
+}
+
+fn shield_window(offset: i64, legs: &[(bool, &str, &str, i64)], sampled: bool) -> Vec<u8> {
+    let start = 1_800_000_000 + offset;
+    let mut bits = [0_u8; 32];
+    bits[31] = 128;
+    for field in crate::catalog::data()["fields"].as_array().unwrap() {
+        if matches!(
+            field["id"].as_str(),
+            Some("edge" | "pop" | "rid" | "prid" | "ottfb" | "sample_prob")
+        ) {
+            let slot = field["wire_slot"].as_u64().unwrap() as usize;
+            bits[slot / 8] |= 1 << (slot % 8);
+        }
+    }
+    let mut input = Vec::new();
+    for &(edge, pop, id, us) in legs {
+        let row = serde_json::json!({
+            "timestamp": time::OffsetDateTime::from_unix_timestamp(start).unwrap().format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "edge": edge, "pop": pop, "ottfb": us, "rid": if edge { id } else { "child" },
+            "prid": if edge { "" } else { id }, "sample_prob": if sampled { 0.5 } else { 1.0 },
+            "_fla_source_fields_v1": format!("{}:", hex::encode(bits)),
+        });
+        serde_json::to_writer(&mut input, &row).unwrap();
+        input.push(b'\n');
+    }
+    let compressed = zstd::stream::encode_all(input.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 60, start).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    summary::write_summary(&[&batch], start).unwrap()
+}
+
+#[test]
+fn shield_routes_join_separate_pop_shards_through_partial_hour_and_day() {
+    let start = 1_800_000_000;
+    let edge = shield_window(0, &[(true, "CHI", "a", 120_000)], false);
+    let shield = shield_window(
+        60,
+        &[(false, "IAD", "a", 95_000), (false, "IAD", "a", 85_000)],
+        false,
+    );
+    let local = shield_window(
+        300,
+        &[(true, "CHI", "b", 130_000), (false, "IAD", "b", 90_000)],
+        false,
+    );
+    let mut acc = Acc::default();
+    acc.fold(edge.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(shield.clone(), 1).unwrap();
+    resumed.fold(local.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&resumed.encode_partial(), Unit::Hour).unwrap();
+    resumed.prune();
+    let hour = resumed.finish(start, Unit::Hour).unwrap();
+    assert_eq!(
+        hour,
+        merge(&[&edge, &shield, &local], start, Unit::Hour).unwrap()
+    );
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+    for file in [hour, day] {
+        let mut decoded = Acc::new(Unit::Day);
+        decoded.fold(file, 1).unwrap();
+        let routes = &decoded.groups[group_index("shield_routes").unwrap()];
+        let cells = &routes["route"].values[r#"["CHI","IAD"]"#][&0];
+        assert_eq!(int(&cells[0]), 3);
+        let h = match &cells[1] {
+            Cell::H(h) => h.as_ref().clone(),
+            Cell::PackedHist(bytes) => Hist::from_bytes(bytes).unwrap(),
+            _ => panic!("missing overhead distribution"),
+        };
+        assert_eq!((h.count(), h.min, h.max), (3, 25_000, 40_000));
+        assert!(routes.contains_key("!complete_v2"));
+    }
+}
+
+#[test]
+fn shield_routes_never_certify_unresolved_sampled_or_legacy_inputs() {
+    let start = 1_800_000_000;
+    let edge = shield_window(0, &[(true, "CHI", "a", 120_000)], false);
+    let shield = shield_window(0, &[(false, "IAD", "a", 95_000)], false);
+    let good = merge(&[&shield, &edge], start, Unit::Hour).unwrap();
+    let certified = |file| {
+        let mut decoded = Acc::new(Unit::Day);
+        decoded.fold(file, 1).unwrap();
+        decoded.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v2")
+    };
+    assert!(certified(good.clone()));
+    for bad in [
+        shield_window(60, &[(false, "IAD", "unmatched", 1)], false),
+        shield_window(60, &[(false, "IAD", "a", 1)], true),
+        window(60, false),
+    ] {
+        let hour = merge(&[&shield, &edge, &bad], start, Unit::Hour).unwrap();
+        assert!(!certified(hour.clone()));
+        assert!(!certified(
+            merge(&[&good, &hour], start, Unit::Day).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn shield_routes_reject_duplicate_edges_after_eviction_and_negative_overhead() {
+    let start = 1_800_000_000;
+    let first = shield_window(
+        0,
+        &[(true, "CHI", "a", 120_000), (false, "IAD", "a", 95_000)],
+        false,
+    );
+    let later = shield_window(300, &[(true, "SEA", "later", 100_000)], false);
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(first, 1).unwrap();
+    acc.fold(later, 1).unwrap();
+    let partial = acc.encode_partial();
+    let mut proofs = Vec::new();
+    for legs in [
+        vec![(true, "LAX", "a", 100_000)],
+        vec![(true, "LAX", "later", 10_000), (false, "IAD", "later", 1)],
+        vec![(true, "LAX", "later", 10_000)],
+        vec![(true, "LAX", "b", 1), (false, "IAD", "b", 10_000)],
+        vec![(true, "LAX", "b", 10_000), (false, "IAD", "b", 1)],
+    ] {
+        let mut resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
+        resumed.fold(shield_window(600, &legs, false), 1).unwrap();
+        let hour = resumed.finish(start, Unit::Hour).unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(hour, 1).unwrap();
+        let routes = &result.groups[group_index("shield_routes").unwrap()];
+        proofs.push((
+            routes.contains_key("!complete_v1"),
+            routes.contains_key("!complete_v2"),
+        ));
+    }
+    assert_eq!(
+        proofs,
+        [
+            (false, false),
+            (false, false),
+            (false, true),
+            (false, false),
+            (false, true)
+        ]
+    );
+}
+
+#[test]
+fn shield_partial_supports_a_full_hour_at_100_rps_within_retry_limit() {
+    let mut join = ShieldJoin::default();
+    let mut routes = GroupAcc::default();
+    let mut legs = Vec::new();
+    for minute in 0..60_i64 {
+        legs.clear();
+        for i in 0..6_000_i64 {
+            let edge = i != 5_999;
+            let id = minute * 6_000 + i.min(5_998);
+            legs.extend_from_slice(&Sha256::digest(id.to_le_bytes())[..16]);
+            legs.extend_from_slice(if edge { b"CHI" } else { b"IAD" });
+            legs.push(u8::from(edge));
+            legs.extend_from_slice(&u32::from(edge).to_le_bytes());
+        }
+        join.push(minute * 60_000, &legs, &mut routes)
+            .unwrap_or_else(|| panic!("lost join at minute {minute}"));
+    }
+    // Measure the guard alongside pruned, high-cardinality summary groups.
+    let mut acc = Acc::new(Unit::Hour);
+    for i in 0..12 {
+        acc.fold(live_window(i * 300, 400), 1).unwrap();
+        acc.prune();
+    }
+    acc.shield_join = Some(join);
+    let group = group_index("shield_routes").unwrap();
+    acc.groups[group].insert("!pending".into(), routes);
+    let packed = acc.encode_packed_ref(CDN_READ_LIMIT).unwrap();
+    let size: usize = packed.iter().map(Vec::len).sum();
+    assert!(
+        size < super::super::storage::RETRYABLE_PAYLOAD_LIMIT,
+        "{size}"
+    );
+    let mut resumed = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
+    let mut routes = resumed.groups[group].remove("!pending").unwrap();
+    resumed
+        .shield_join
+        .as_mut()
+        .unwrap()
+        .settle(i64::MAX, &mut routes)
+        .unwrap();
+    assert_eq!(routes.total, 60);
+}
+
+#[test]
+fn resumed_shield_edge_index_overflow_only_drops_proof() {
+    let mut acc = Acc::new(Unit::Hour);
+    let mut legs = Vec::new();
+    let digest = Sha256::digest(b"b");
+    for n in 1..=64_u8 {
+        let mut leg = [0; summary::SHIELD_LEG_BYTES];
+        leg[..16].copy_from_slice(&digest[..16]);
+        leg[2] ^= n;
+        leg[19] = 1;
+        legs.extend_from_slice(&leg);
+    }
+    acc.shield_join
+        .as_mut()
+        .unwrap()
+        .push(0, &legs, &mut GroupAcc::default())
+        .unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed
+        .fold(shield_window(60, &[(true, "SEA", "b", 1)], false), 1)
+        .unwrap();
+    assert!(resumed.shield_join.is_none());
+    let hour = resumed.finish(1_800_000_000, Unit::Hour).unwrap();
+    let mut result = Acc::new(Unit::Day);
+    result.fold(hour, 1).unwrap();
+    assert_eq!(result.fields["pop"].total, 1);
+    assert!(!result.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v2"));
+}
+
+#[test]
+fn resumed_partials_keep_custom_field_coverage() {
+    for (sources, want) in [
+        ([true, true, true], Some(9)),
+        ([true, true, false], None),
+        ([false, true, true], None),
+        ([true, false, true], None),
+    ] {
+        let windows: Vec<Vec<u8>> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, custom)| window(i as i64 * 300, *custom))
+            .collect();
+        let mut first = Acc::default();
+        for w in &windows[..2] {
+            first.fold(w.clone(), 1).unwrap();
+        }
+        let partial = first.write(1_800_000_000, None, "hour").unwrap();
+        let mut resumed = Acc::default();
+        resumed.fold(partial, 2).unwrap();
+        resumed.fold(windows[2].clone(), 1).unwrap();
+        let fin = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
+        let one_shot = merge(&refs, 1_800_000_000, Unit::Hour).unwrap();
+        assert_eq!(tenant_total(fin.clone()), want, "{sources:?}");
+        assert_eq!(fin, one_shot, "{sources:?}");
+    }
+}
+
+/// A window summary over rows with the v3 columns; ASNs past `SERIES_ASN_K` force cuts.
+fn rich_window(offset: i64) -> Vec<u8> {
+    let base = 1_800_000_000 + offset;
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let mut plain = Vec::new();
+    for i in 0..400_i64 {
+        let ts = time::OffsetDateTime::from_unix_timestamp(base + i % 300).unwrap();
+        let row = serde_json::json!({
+            "timestamp": ts.format(fmt).unwrap(),
+            "status": ([200, 503, 404][(i % 3) as usize]),
+            "cache": (["HIT", "MISS"][(i % 2) as usize]),
+            "ttfb": 0.001 * (i % 40) as f64,
+            "elapsed": 1_000 + i * 37,
+            "ottfb": 500 + i,
+            "tcp_rtt": 2_000 + i % 90,
+            "ploss": 0.01,
+            "asn": i % 150 + offset,
+            "proto": (["HTTP/2", "HTTP/3"][(i % 2) as usize]),
+            "country": (["US", "DE"][(i % 2) as usize]),
+            // 60 cities per window, 240 over an hour's four: past `SERIES_CITY_K`.
+            "city": format!("c{}", i % 60 + offset / 5),
+            "lat": 1.5,
+            "lon": -2.5,
+            "waf_sig": (["VERIFIED-BOT.googlebot", "x"][(i % 2) as usize]),
+            "req_header_bytes": 100 * (i % 50),
+            "url": (["/a.js", "/b.css", "/c"][(i % 3) as usize]),
+            "rid": format!("r{offset}-{i}"),
+        });
+        plain.extend_from_slice(row.to_string().as_bytes());
+        plain.push(b'\n');
+    }
+    let zst = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&zst, 300, base).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    summary::write_summary(&[&batch], base).unwrap()
+}
+
+fn flp_summary(bytes: &[u8]) -> Option<String> {
+    footer_value(bytes, "flp_summary")
+}
+
+fn footer_value(bytes: &[u8], key: &str) -> Option<String> {
+    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+        .unwrap()
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()?
+        .iter()
+        .find(|kv| kv.key == key)?
+        .value
+        .clone()
+}
+
+#[test]
+fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
+    let line = concat!(
+        "{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":null}\n",
+        "{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n",
+    );
+    let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let source = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    let mix_group = group_index("ins_asn").unwrap();
+    let source_group = group_index("ins_source").unwrap();
+    let marker = "!c_type_mix:exact_v1";
+
+    let mut first = Acc::new(Unit::Hour);
+    first.fold(source.clone(), 1).unwrap();
+    let mix = &first.groups[mix_group]["c_type_mix"];
+    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 1);
+    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 1);
+    assert!(first.groups[source_group].contains_key(marker));
+    assert!(!first.groups[source_group].contains_key("!sampling:unsampled_v2"));
+
+    let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(source, 1).unwrap();
+    let hour = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let mut day = Acc::new(Unit::Day);
+    day.fold(hour, 1).unwrap();
+    let mix = &day.groups[mix_group]["c_type_mix"];
+    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 2);
+    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 2);
+    assert!(day.groups[source_group].contains_key(marker));
+    let bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+    let mut result = Acc::new(Unit::Day);
+    result.fold(bundle, 1).unwrap();
+    assert!(result.groups[source_group].contains_key(marker));
+}
+
+#[test]
+fn connection_mix_proof_is_lost_when_a_legacy_source_is_resumed() {
+    let line =
+        b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n";
+    let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let corrected = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    let group = group_index("ins_source").unwrap();
+    let marker = "!c_type_mix:exact_v1";
+    let mut legacy_acc = Acc::new(Unit::Hour);
+    legacy_acc.fold(corrected.clone(), 1).unwrap();
+    assert!(legacy_acc.groups[group].remove(marker).is_some());
+    let legacy = legacy_acc
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let mut first = Acc::new(Unit::Hour);
+    first.fold(corrected, 1).unwrap();
+    let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(legacy, 1).unwrap();
+    let hour = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let mut day = Acc::new(Unit::Day);
+    day.fold(hour, 1).unwrap();
+    assert!(!day.groups[group].contains_key(marker));
+}
+
+#[test]
+fn connection_mix_proof_rejects_non_string_speed_column() {
+    let line =
+        b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"\"}\n";
+    let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let schema = batch.schema();
+    let index = schema.index_of("c_speed").unwrap();
+    let mut fields = schema.fields().to_vec();
+    fields[index] = std::sync::Arc::new(arrow_schema::Field::new(
+        "c_speed",
+        arrow_schema::DataType::Int64,
+        true,
+    ));
+    let mut columns = batch.columns().to_vec();
+    columns[index] = std::sync::Arc::new(arrow_array::Int64Array::from(vec![Some(1)]));
+    let bad = arrow_array::RecordBatch::try_new(
+        std::sync::Arc::new(arrow_schema::Schema::new(fields)),
+        columns,
+    )
+    .unwrap();
+    let source = summary::write_summary(&[&bad], 1_800_000_000).unwrap();
+    let mut result = Acc::new(Unit::Hour);
+    result.fold(source, 1).unwrap();
+    assert!(!result.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1"));
+}
+
+#[test]
+fn connection_mix_truncation_survives_partial_and_day_bundle() {
+    let mut lines = String::new();
+    for i in 0..=summary::DIM_K {
+        lines.push_str(&format!(
+            "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"c_type\":\"cellular\",\"c_speed\":\"speed-{i}\"}}\n"
+        ));
+    }
+    let compressed = zstd::stream::encode_all(lines.as_bytes(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let source = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    let group = group_index("ins_asn").unwrap();
+    let mut first = Acc::new(Unit::Hour);
+    first.fold(source.clone(), 1).unwrap();
+    assert!(first.groups[group]["c_type_mix"].truncated);
+    let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(source, 1).unwrap();
+    let hour = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let mut day = Acc::new(Unit::Day);
+    day.fold(hour, 1).unwrap();
+    assert!(day.groups[group]["c_type_mix"].truncated);
+    let day_bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+    let mut result = Acc::new(Unit::Day);
+    result.fold(day_bundle, 1).unwrap();
+    assert!(result.groups[group]["c_type_mix"].truncated);
+}
+
+#[test]
+fn historical_source_claims_need_proof_through_partial_hour_and_day() {
+    let start = 1_800_000_000;
+    let group = group_index("ins_source").unwrap();
+    let independent = "!c_type_mix:exact_v1";
+    // Older v3 writers emitted identical claims for captured nulls and oversized bitmaps.
+    let mut old = Out::new();
+    old.push(&[
+        (C::Bundle, V::S("overview")),
+        (C::Bucket, V::I(start * 1000)),
+        (C::Requests, V::I(1)),
+    ]);
+    for field in ["method", independent] {
+        old.push(&[
+            (C::Bundle, V::S("dim_totals")),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S("ins_source")),
+            (C::Requests, V::I(0)),
+        ]);
+    }
+    let legacy = convert::write_with_metadata(
+        summary::schema(),
+        &[&old.finish().unwrap()],
+        vec![KeyValue::new("flp_summary".into(), "3".to_owned())],
+    )
+    .unwrap();
+    let make = |bytes| {
+        let row = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:00Z",
+            "method": null,
+            "_fla_source_fields_v1": format!("{}:", "ff".repeat(bytes)),
+        });
+        let input = zstd::stream::encode_all(row.to_string().as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&input, 60, start).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], start).unwrap()
+    };
+    let fresh = make(32);
+    let invalid = make(33);
+    let captured = |bytes| {
+        let mut acc = Acc::new(Unit::Day);
+        acc.fold(bytes, 1).unwrap();
+        assert!(acc.groups[group].contains_key(independent));
+        acc.groups[group].contains_key("method")
+    };
+    assert!(captured(fresh.clone()));
+    assert!(!captured(invalid.clone()));
+    assert!(captured(legacy.clone()));
+    assert!(!captured(merge(&[&legacy], start, Unit::Hour).unwrap()));
+    assert!(!captured(merge(&[&legacy], start, Unit::Day).unwrap()));
+
+    for (source, expected) in [(legacy, false), (invalid, false), (fresh.clone(), true)] {
+        let mut partial = Acc::new(Unit::Hour);
+        partial.fold(source, 1).unwrap();
+        let mut resumed = Acc::decode_partial(&partial.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(fresh.clone(), 1).unwrap();
+        let hour = resumed.write(start, Some(Unit::Hour), "hour").unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        assert_eq!(captured(hour), expected);
+        assert_eq!(captured(day), expected);
+    }
+}
+
+#[test]
+fn unsampled_v2_summaries_preserve_field_claims_without_explicit_capture_proof() {
+    let start = 1_800_000_000;
+    let group = group_index("ins_source").unwrap();
+    let line = format!(
+        "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"method\":\"GET\",\"_fla_source_fields_v1\":\"{}80:\"}}\n",
+        "00".repeat(31),
+    );
+    let input = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+    let rows = convert::convert_object(&input, 60, start).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let certified = summary::write_summary(&[&batch], start).unwrap();
+
+    let mut pre_capture_acc = Acc::new(Unit::Hour);
+    pre_capture_acc.fold(certified, 1).unwrap();
+    pre_capture_acc.groups[group].remove(summary::SOURCE_CAPTURE_PROOF);
+    pre_capture_acc.group_acc(group, "method").sources = 1;
+    let pre_capture = pre_capture_acc
+        .write(start, Some(Unit::Hour), "hour")
+        .unwrap();
+
+    let hour = merge(&[&pre_capture], start, Unit::Hour).unwrap();
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+    for bundled in [hour, day] {
+        let mut acc = Acc::new(Unit::Day);
+        acc.fold(bundled, 1).unwrap();
+        assert!(acc.groups[group].contains_key("!sampling:unsampled_v2"));
+        assert!(acc.groups[group].contains_key("method"));
+    }
+}
+
+#[test]
+fn sampling_coverage_survives_partial_resume_and_intersects_legacy_sources() {
+    let line = format!(
+        "{{\"timestamp\":\"2027-01-15T08:00:00Z\",\"status\":200,\"_fla_source_fields_v1\":\"{}80:\"}}\n",
+        "00".repeat(31),
+    );
+    let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let certified = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    let marker = "!sampling:unsampled_v2";
+    let status_marker = "!status:positive_v1";
+    let group = group_index("ins_source").unwrap();
+    let mut legacy_acc = Acc::new(Unit::Hour);
+    legacy_acc.fold(certified.clone(), 1).unwrap();
+    legacy_acc.groups[group].remove(marker);
+    legacy_acc.groups[group].remove(status_marker);
+    let legacy = legacy_acc
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let line = b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"sample_prob\":0.005}\n";
+    let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let sampled = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    for (other, expected) in [(&certified, true), (&legacy, false), (&sampled, false)] {
+        let mut first = Acc::new(Unit::Hour);
+        first.fold(certified.clone(), 1).unwrap();
+        let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(other.clone(), 1).unwrap();
+        let output = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(output, 1).unwrap();
+        assert_eq!(result.groups[group].contains_key(marker), expected);
+        assert_eq!(result.groups[group].contains_key(status_marker), expected);
+    }
+}
+
+#[test]
+fn waterfall_validity_survives_partial_resume_with_legacy_source() {
+    let legacy = include_bytes!(
+        "../../../tests/fixtures/summaries/legacy-summary-before-cache-state-v2.parquet"
+    );
+    let line = b"{\"timestamp\":\"2027-01-15T08:00:00Z\",\"cache\":\"MISS\",\"ttfb\":0.075,\"elapsed\":100000,\"ottfb\":0,\"ottlb\":60000}\n";
+    let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let corrected = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+    let mut partial = Acc::new(Unit::Hour);
+    partial.fold(legacy.to_vec(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&partial.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(corrected.clone(), 1).unwrap();
+    let hour = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    let expected = merge(&[legacy.as_slice(), &corrected], 1_800_000_000, Unit::Hour).unwrap();
+    assert_eq!(hour, expected);
+}
+
+#[test]
+fn status_and_waterfall_coverage_survive_partial_resume_together() {
+    let make_window = |status: serde_json::Value, timing: bool| {
+        let line = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:00Z",
+            "status": status,
+            "cache": "MISS",
+            "ttfb": 0.075,
+            "elapsed": 100000,
+            "ottfb": timing.then_some(0),
+            "ottlb": timing.then_some(60000),
+        })
+        .to_string();
+        let compressed = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], 1_800_000_000).unwrap()
+    };
+    let fresh = make_window(serde_json::json!(200), true);
+    let incomplete = make_window(serde_json::Value::Null, false);
+    let legacy = include_bytes!(
+        "../../../tests/fixtures/summaries/legacy-summary-before-cache-state-v2.parquet"
+    );
+    let group = group_index("ins_source").unwrap();
+    let index = |column: C| {
+        OV_COLS
+            .iter()
+            .position(|(candidate, _)| *candidate as usize == column as usize)
+            .unwrap()
+    };
+    for (other, has_status, valid_count, expected_count) in [
+        (fresh.as_slice(), true, 2, Some(2)),
+        (incomplete.as_slice(), false, 1, Some(2)),
+        (legacy.as_slice(), false, 1, None),
+    ] {
+        let mut first = Acc::new(Unit::Hour);
+        first.fold(fresh.clone(), 1).unwrap();
+        let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+        resumed.fold(other.to_vec(), 1).unwrap();
+        let hour = resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap();
+        assert_eq!(
+            hour,
+            merge(&[&fresh, other], 1_800_000_000, Unit::Hour).unwrap()
+        );
+        let mut day = Acc::new(Unit::Day);
+        day.fold(hour, 1).unwrap();
+        let day = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+        let mut result = Acc::new(Unit::Day);
+        result.fold(day, 1).unwrap();
+        assert_eq!(
+            result.groups[group].contains_key("!status:positive_v1"),
+            has_status
+        );
+        let count = |column| {
+            result
+                .overview
+                .values()
+                .map(|(cells, _, _)| int(&cells[index(column)]))
+                .sum::<i64>()
+        };
+        let total = count(C::WaterfallCount);
+        if let Some(expected) = expected_count {
+            assert_eq!(total, expected);
+        } else {
+            assert!(total > valid_count);
+        }
+        assert_eq!(count(C::WaterfallFirstByteCount), valid_count);
+        assert_eq!(count(C::WaterfallLastByteCount), valid_count);
+    }
+}
+
+#[test]
+fn binary_partials_resume_v3_state_to_the_same_bytes() {
+    let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
+    let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
+    for unit in [Unit::Hour, Unit::Day] {
+        let mut first = Acc::new(unit);
+        for w in &windows[..2] {
+            first.fold(w.clone(), 1).unwrap();
+            first.prune();
+        }
+        let partial = first.encode_partial();
+        let mut resumed = Acc::decode_partial(&partial, unit).unwrap();
+        assert_eq!(resumed.encode_partial().len(), partial.len());
+        for w in &windows[2..] {
+            resumed.fold(w.clone(), 1).unwrap();
+            resumed.prune();
+        }
+        let fin = resumed
+            .write(1_800_000_000, Some(unit), unit.label())
+            .unwrap();
+        assert_eq!(fin, merge(&refs, 1_800_000_000, unit).unwrap());
+        assert_eq!(flp_summary(&fin).as_deref(), Some("3"));
+    }
+    let mut acc = Acc::new(Unit::Hour);
+    for w in &windows {
+        acc.fold(w.clone(), 1).unwrap();
+        acc.prune();
+    }
+    let asn = &acc.groups[1]["asn"];
+    assert_eq!(asn.values.len(), summary::SERIES_ASN_K);
+    assert!(asn.truncated);
+    assert_eq!(asn.total, 1600);
+    assert_eq!(acc.sample.len(), summary::SAMPLE_K);
+    assert!(acc
+        .sample
+        .windows(2)
+        .all(|w| (w[0].0, w[0].1) <= (w[1].0, w[1].1)));
+    assert!(Acc::decode_partial(&acc.encode_partial()[..40], Unit::Hour).is_err());
+}
+
+#[test]
+fn packed_partials_split_into_objects_under_the_limit_and_resume_to_the_same_bytes() {
+    let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
+    let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
+    let mut first = Acc::new(Unit::Day);
+    for w in &windows[..2] {
+        first.fold(w.clone(), 1).unwrap();
+        first.prune();
+    }
+    let raw = first.encode_partial();
+    let objects = pack_partial(&raw, 4096).unwrap();
+    assert!(objects.len() > 2, "{} objects", objects.len());
+    assert!(objects.iter().all(|o| o.len() <= 4096));
+    assert!(objects.iter().map(Vec::len).sum::<usize>() < raw.len());
+    assert_eq!(packed_parts(&objects[0]), Some(objects.len()));
+    assert_eq!(packed_parts(&raw), None);
+    assert_eq!(unpack_partial(&objects).unwrap(), raw);
+    assert!(unpack_partial(&objects[..objects.len() - 1]).is_err());
+
+    let mut resumed = Acc::decode_partial(&unpack_partial(&objects).unwrap(), Unit::Day).unwrap();
+    for w in &windows[2..] {
+        resumed.fold(w.clone(), 1).unwrap();
+        resumed.prune();
+    }
+    let fin = resumed
+        .write(1_800_000_000, Some(Unit::Day), Unit::Day.label())
+        .unwrap();
+    assert_eq!(fin, merge(&refs, 1_800_000_000, Unit::Day).unwrap());
+
+    let head = "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab.parquet";
+    let part = part_key(head, 1);
+    assert_eq!(
+        part,
+        "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-p1.parquet"
+    );
+    assert_eq!(parse_name(&part), None);
+}
+
+#[test]
+fn counting_zstd_writer_and_chunked_vec_reader_roundtrip_multi_chunk() {
+    let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
+    let mut acc = Acc::new(Unit::Day);
+    for w in &windows {
+        acc.fold(w.clone(), 1).unwrap();
+        acc.prune();
+    }
+    let expected = acc.encode_partial();
+    let small_limit = PACKED_HEAD + 64;
+    let objects = acc.encode_packed_ref(small_limit).unwrap();
+    assert!(
+        objects.len() >= 3,
+        "expected >=3 chunks, got {}",
+        objects.len()
+    );
+    assert!(objects.iter().all(|o| o.len() <= small_limit));
+    assert_eq!(packed_parts(&objects[0]), Some(objects.len()));
+    assert_eq!(unpack_partial(&objects).unwrap(), expected);
+
+    let decoded = Acc::decode_packed_partial(objects, Unit::Day).unwrap();
+    assert_eq!(
+        decoded
+            .write(1_800_000_000, Some(Unit::Day), Unit::Day.label())
+            .unwrap(),
+        acc.write(1_800_000_000, Some(Unit::Day), Unit::Day.label())
+            .unwrap()
+    );
+}
+
+#[test]
+fn binary_partials_keep_gated_field_coverage() {
+    let windows: Vec<Vec<u8>> = (0..2).map(|i| rich_window(i * 300)).collect();
+    let has = |bytes: Vec<u8>| {
+        let mut acc = Acc::default();
+        acc.fold(bytes, 1).unwrap();
+        let series = GROUPS.iter().position(|x| x.name == "series5").unwrap();
+        ["transport", "origin", "urls", "quality", "city"].map(|g| match g {
+            "city" => acc.groups[series].contains_key("city"),
+            _ => {
+                let at = GROUPS.iter().position(|x| x.name == g).unwrap();
+                !acc.groups[at].is_empty()
+            }
+        })
+    };
+    let mut first = Acc::default();
+    first.fold(windows[0].clone(), 1).unwrap();
+    // A source from before the transport, origin, urls, quality and city rows.
+    first.sources += 1;
+    let mut resumed = Acc::decode_partial(&first.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(windows[1].clone(), 1).unwrap();
+    let fin = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    assert_eq!(has(fin), [false; 5]);
+    let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
+    assert_eq!(
+        has(merge(&refs, 1_800_000_000, Unit::Hour).unwrap()),
+        [true; 5]
+    );
+}
+
+#[test]
+fn hours_keep_the_candidate_margin_and_days_write_the_planned_k() {
+    use arrow_array::{Array, BooleanArray, StringArray};
+    // `series5` values of `want` and whether the bundle flags that group field as cut.
+    let read = |bundle: &[u8], want: &str| {
+        let mut asns = BTreeSet::new();
+        let mut flagged = None;
+        for batch in ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle.to_vec()))
+            .unwrap()
+            .build()
+            .unwrap()
+        {
+            let batch = batch.unwrap();
+            let col = |name: &str| batch.column_by_name(name).unwrap().clone();
+            let (kind, field, value, cut) =
+                (col("bundle"), col("field"), col("value"), col("truncated"));
+            let kind = kind.as_any().downcast_ref::<StringArray>().unwrap();
+            let field = field.as_any().downcast_ref::<StringArray>().unwrap();
+            let value = value.as_any().downcast_ref::<StringArray>().unwrap();
+            let cut = cut.as_any().downcast_ref::<BooleanArray>().unwrap();
+            for i in 0..batch.num_rows() {
+                if field.is_null(i) || field.value(i) != want {
+                    continue;
+                }
+                match kind.value(i) {
+                    "series5" => {
+                        asns.insert(value.value(i).to_owned());
+                    }
+                    "dim_totals" if value.value(i) == "series5" => flagged = Some(cut.value(i)),
+                    _ => {}
+                }
+            }
+        }
+        (asns.len(), flagged)
+    };
+    let windows: Vec<Vec<u8>> = (0..4).map(|i| rich_window(i * 300)).collect();
+    let refs: Vec<&[u8]> = windows.iter().map(Vec::as_slice).collect();
+    // A day folds hour bundles, so an hour must keep the 4x margin for the day's ranking.
+    let hour = merge(&refs, 1_800_000_000, Unit::Hour).unwrap();
+    assert_eq!(read(&hour, "asn"), (summary::SERIES_ASN_K, Some(true)));
+    assert_eq!(read(&hour, "city"), (summary::SERIES_CITY_K, Some(true)));
+    let day = merge(&[&hour], 1_800_000_000, Unit::Day).unwrap();
+    assert_eq!(read(&day, "asn"), (SERIES_ASN_TOP_K, Some(true)));
+    assert_eq!(read(&day, "city"), (SERIES_CITY_TOP_K, Some(true)));
+}
+
+/// Every resumed execution decodes the partial first and encodes it last, on top of the
+/// folds: print that cost with an hour's worth of state (ASN dims past `DIM_K`).
+#[test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+fn partial_round_trip_cost() {
+    let mut acc = Acc::new(Unit::Hour);
+    for i in 0..60 {
+        acc.fold(rich_window(i * 60), 1).unwrap();
+        acc.prune();
+    }
+    assert_eq!(acc.groups[0]["asn"].values.len(), summary::DIM_K);
+    let t = std::time::Instant::now();
+    let partial = acc.encode_partial();
+    let encode = t.elapsed();
+    let t = std::time::Instant::now();
+    let back = Acc::decode_partial(&partial, Unit::Hour).unwrap();
+    let decode = t.elapsed();
+    assert_eq!(back.encode_partial().len(), partial.len());
+    println!(
+        "partial {} B: encode {:.1} ms, decode {:.1} ms",
+        partial.len(),
+        encode.as_secs_f64() * 1000.0,
+        decode.as_secs_f64() * 1000.0
+    );
+}
+
+/// A window summary shaped like a live one (~200 KB): `rows` rows over one minute with
+/// high-cardinality IPs, URLs, UAs, ASNs and cities and a spread of statuses.
+fn live_window(offset: i64, rows: i64) -> Vec<u8> {
+    let base = 1_800_000_000 + offset;
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ offset as u64;
+    let mut next = |n: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let statuses = [
+        200, 200, 200, 200, 206, 304, 301, 302, 404, 403, 500, 503, 429,
+    ];
+    let mut plain = Vec::new();
+    for i in 0..rows {
+        let ts = time::OffsetDateTime::from_unix_timestamp(base + i % 60).unwrap();
+        let row = serde_json::json!({
+            "timestamp": ts.format(fmt).unwrap(),
+            "ip": format!("10.{}.{}.{}", next(4), next(16), next(64)),
+            "status": statuses[next(statuses.len() as u64) as usize],
+            "cache": (["HIT", "MISS", "PASS"][next(3) as usize]),
+            "ttfb": 0.001 * next(400) as f64,
+            "elapsed": 1_000 + next(90_000),
+            "resp_bytes": next(2_000_000),
+            "host": format!("h{}.example", next(6)),
+            "url": format!("/p/{}/{}", next(40), next(60)),
+            "method": (["GET", "GET", "POST", "HEAD"][next(4) as usize]),
+            "proto": (["HTTP/2", "HTTP/3", "HTTP/1.1"][next(3) as usize]),
+            "ua": format!("Mozilla/5.0 agent{}", next(150)),
+            "referer": format!("https://r{}.example/", next(80)),
+            "pop": format!("P{:02}", next(60)),
+            "country": format!("C{}", next(40)),
+            "city": format!("city{}", next(300)),
+            "lat": 1.5,
+            "lon": -2.5,
+            "asn": 1000 + next(400),
+            "tcp_rtt": 2_000 + next(90_000),
+            "ottfb": 500 + next(5_000),
+            "ost": statuses[next(statuses.len() as u64) as usize],
+            "backend": format!("b{}", next(4)),
+            "ja4": format!("t13d{}", next(120)),
+            "waf_sig": (["VERIFIED-BOT.googlebot", "x", ""][next(3) as usize]),
+            "req_header_bytes": 100 * next(50),
+            "content_type": (["text/html", "image/png", "application/json"][next(3) as usize]),
+            "rid": format!("r{offset}-{i}"),
+        });
+        plain.extend_from_slice(row.to_string().as_bytes());
+        plain.push(b'\n');
+    }
+    let zst = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&zst, 300, base).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    summary::write_summary(&[&batch], base).unwrap()
+}
+
+/// Folding and pruning live-shaped windows past every cut (IPs, URLs, sessions, small-K
+/// dims) keeps writing the same bundle bytes, directly and through a partial round trip, so
+/// a cheaper fold or prune changes no result.
+#[test]
+fn a_pruned_hour_writes_the_same_bundle() {
+    let mut acc = Acc::new(Unit::Hour);
+    for i in 0..24 {
+        acc.fold(live_window(i * 24, 400), 1).unwrap();
+        acc.prune();
+    }
+    assert!(acc.sessions.len() == summary::SESSION_K && acc.fields["url"].truncated);
+    assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1"));
+    assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!probe_url:errors_v1"));
+    let partial = acc.encode_partial();
+    let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
+    let source_group = group_index("ins_source").unwrap();
+    let mut day = Acc::new(Unit::Day);
+    day.fold(bundle.clone(), 1).unwrap();
+    assert!(day.groups[source_group].contains_key("!c_type_mix:exact_v1"));
+    assert!(day.groups[source_group].contains_key("!probe_url:errors_v1"));
+    let day_bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
+    let mut compacted = Acc::new(Unit::Day);
+    compacted.fold(day_bundle, 1).unwrap();
+    assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
+    assert!(compacted.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert_eq!(
+        hex::encode(Sha256::digest(&bundle)),
+        "23d78169e3a418035c3271cec465e53950b750131ee56d085072065762b0d0a9"
+    );
+    let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
+    assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert_eq!(
+        resumed
+            .write(1_800_000_000, Some(Unit::Hour), "hour")
+            .unwrap(),
+        bundle
+    );
+}
+
+/// The CPU of one open-hour bundling turn on a live-sized hour: resume the partial, fold the
+/// new windows, then encode the partial or write the `open_bundle=` snapshot.
+#[test]
+#[ignore = "measurement; run with --release --ignored --nocapture"]
+fn open_hour_turn_cost() {
+    let windows: Vec<Vec<u8>> = (0..150).map(|i| live_window(i * 24, 1000)).collect();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut acc = Acc::new(Unit::Hour);
+    let t = std::time::Instant::now();
+    for w in &windows[..142] {
+        acc.fold(w.clone(), 1).unwrap();
+        acc.prune();
+    }
+    let fold_each = ms(t) / 142.0;
+    let t = std::time::Instant::now();
+    let partial = acc.encode_partial();
+    let encode = ms(t);
+    let t = std::time::Instant::now();
+    let packed = pack_partial(&partial, CDN_READ_LIMIT).unwrap();
+    let pack = ms(t);
+    let t = std::time::Instant::now();
+    let unpacked = unpack_partial(&packed).unwrap();
+    let unpack = ms(t);
+    let t = std::time::Instant::now();
+    let mut acc = Acc::decode_partial(&unpacked, Unit::Hour).unwrap();
+    let decode = ms(t);
+    let t = std::time::Instant::now();
+    for w in &windows[142..] {
+        acc.fold(w.clone(), 1).unwrap();
+        acc.prune();
+    }
+    let tail = ms(t);
+    let t = std::time::Instant::now();
+    let snapshot = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
+    let finish = ms(t);
+    println!(
+        "window {} B, partial {} B ({} packed), snapshot {} B: fold {fold_each:.1} \
+         ms/window, decode {decode:.1} ms (+{unpack:.1} unpack), encode {encode:.1} ms \
+         (+{pack:.1} pack), 8-window tail {tail:.1} ms, finish {finish:.1} ms",
+        windows[0].len(),
+        partial.len(),
+        packed.iter().map(Vec::len).sum::<usize>(),
+        snapshot.len(),
+    );
+}
+
+#[test]
+fn a_source_of_another_version_marks_the_bundle_mixed() {
+    let v3 = rich_window(0);
+    let batch = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(v3.clone()))
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let v2 = convert::write_with_metadata(
+        summary::schema(),
+        &[&batch],
+        vec![KeyValue::new("flp_summary".into(), "2".to_owned())],
+    )
+    .unwrap();
+    let start = 1_800_000_000;
+    let clean = merge(&[&v3, &v3], start, Unit::Hour).unwrap();
+    assert_eq!(flp_summary(&clean).as_deref(), Some("3"));
+    let mixed = merge(&[&v3, &v2], start, Unit::Hour).unwrap();
+    assert_eq!(flp_summary(&mixed).as_deref(), Some("mixed"));
+    let day = merge(&[&clean, &mixed], start, Unit::Day).unwrap();
+    assert_eq!(flp_summary(&day).as_deref(), Some("mixed"));
+
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(v2, 1).unwrap();
+    let resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    assert!(resumed.foreign);
+    let partial = acc.write(start, None, "hour").unwrap();
+    assert_eq!(flp_summary(&partial).as_deref(), Some("mixed"));
+}
+
+#[test]
+fn names_round_trip_and_fingerprints_follow_the_sorted_sources() {
+    let windows = vec![
+        "p/year=2027/month=01/day=15/hour=08/summary=1800000060-1800000120-p1s0-n3.parquet"
+            .to_owned(),
+        "p/year=2027/month=01/day=15/hour=08/summary=1800000000-1800000060-p1s0-n2.parquet"
+            .to_owned(),
+    ];
+    let key = hour_bundle_key("h/", 1_800_000_000, &windows);
+    let name = parse_name(&key).unwrap();
+    assert_eq!(
+        (name.kind, name.unit, name.count, name.rows),
+        (NameKind::Hour, 8, 2, 5)
+    );
+    let mut reversed = windows.clone();
+    reversed.reverse();
+    assert_eq!(hour_bundle_key("h/", 1_800_000_000, &reversed), key);
+    let day = day_bundle_key("d/", 1_799_971_200, std::slice::from_ref(&key));
+    assert!(day.starts_with("d/year=2027/month=01/day=15/day_bundle=c1-n5-h"));
+    let name = parse_name(&day).unwrap();
+    assert_eq!((name.kind, name.unit, name.count), (NameKind::Day, 15, 1));
+    assert_eq!(
+        parse_name("x/partial=c1-n5-h00000000000000ff.parquet")
+            .unwrap()
+            .fp,
+        255
+    );
+    assert!(parse_name("x/summary=1-2-p1s0-n1.parquet").is_none());
+}
+
+use std::alloc::{GlobalAlloc, Layout, System};
+
+thread_local! {
+    static ALLOC_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[test]
+fn dense_day_partial_resume_preserves_worker_headroom() {
+    use super::super::hist::Bucket;
+    let start = 1_799_971_200;
+    let mut day = Acc::new(Unit::Day);
+    day.sources = 23;
+    let series = group_index("series5").unwrap();
+    let group = day.group_acc(series, "asn");
+    group.sources = 23;
+    let rows = group.values.entry("64500".into()).or_default();
+    for i in 0..23 {
+        let mut cells = vec![Cell::Null; SERIES_COLS.len()];
+        cells[0] = Cell::I(2800);
+        for (cell, (_, op)) in cells.iter_mut().zip(SERIES_COLS) {
+            if matches!(op, Merge) {
+                *cell = Cell::H(Box::new(Hist {
+                    min: 730,
+                    max: 180_000,
+                    buckets: (100..380).map(|slot| Bucket::new(slot, 10)).collect(),
+                    ..Hist::default()
+                }));
+            }
+        }
+        rows.insert((start + i * HOUR_S) * 1000, cells);
+    }
+    let packed = day.encode_packed_ref(CDN_READ_LIMIT).unwrap();
+    let resumed = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
+    let bytes: usize = resumed.groups[series]["asn"].values["64500"]
+        .values()
+        .flatten()
+        .map(|cell| match cell {
+            Cell::H(h) => h.buckets.capacity() * size_of::<Bucket>(),
+            Cell::PackedHist(bytes) => bytes.len(),
+            _ => 0,
+        })
+        .sum();
+    // Leave room for the other groups, the next hour and the compressed checkpoint.
+    assert!(bytes * (summary::SERIES_ASN_K + summary::SERIES_CITY_K) < 40 * 1024 * 1024);
+    assert_eq!(
+        resumed.write(start, Some(Unit::Day), "day").unwrap(),
+        day.write(start, Some(Unit::Day), "day").unwrap()
+    );
+}
+
+struct CappedAlloc;
+
+// SAFETY: Delegates directly to `std::alloc::System` with unmodified `layout`/`ptr`
+// arguments when within the thread-local test cap, or returns `null_mut()` per the
+// `GlobalAlloc` contract when a single allocation exceeds the Wasm memory ceiling.
+unsafe impl GlobalAlloc for CappedAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if ALLOC_CAP.with(|cap| layout.size() > cap.get()) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` preconditions (`layout.size() > 0`).
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if ALLOC_CAP.with(|cap| layout.size() > cap.get()) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` preconditions.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if ALLOC_CAP.with(|cap| new_size > cap.get()) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOC: CappedAlloc = CappedAlloc;
+
+struct CapGuard;
+impl Drop for CapGuard {
+    fn drop(&mut self) {
+        ALLOC_CAP.with(|cap| cap.set(usize::MAX));
+    }
+}
+
+#[test]
+fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_valid_roundtrip() {
+    ALLOC_CAP.with(|cap| cap.set(64 * 1024 * 1024));
+    let _guard = CapGuard;
+
+    let mut invalid_empty_sources = PARTIAL_MAGIC.to_vec();
+    invalid_empty_sources.extend_from_slice(&1u64.to_le_bytes());
+    invalid_empty_sources.extend_from_slice(&2u64.to_le_bytes());
+    assert_eq!(
+        Acc::decode_partial(&invalid_empty_sources, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable")
+    );
+
+    for count in [0x4000_0000u32, u32::MAX] {
+        let mut raw_cells = PARTIAL_MAGIC.to_vec();
+        raw_cells.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw_cells.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw_cells.extend_from_slice(&1u32.to_le_bytes()); // ov_len = 1
+        raw_cells.extend_from_slice(&0i64.to_le_bytes()); // hour = 0
+        raw_cells.extend_from_slice(&count.to_le_bytes()); // cells len
+        assert_eq!(
+            Acc::decode_partial(&raw_cells, Unit::Hour).err().as_deref(),
+            Some("partial_unreadable")
+        );
+
+        let mut raw_val = PARTIAL_MAGIC.to_vec();
+        raw_val.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw_val.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw_val.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
+        raw_val.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
+        raw_val.extend_from_slice(&1u32.to_le_bytes()); // fld_len = 1
+        raw_val.extend_from_slice(&1u32.to_le_bytes()); // field str len = 1
+        raw_val.push(b'f');
+        raw_val.extend_from_slice(&1i64.to_le_bytes()); // total
+        raw_val.push(0); // truncated
+        raw_val.extend_from_slice(&1u64.to_le_bytes()); // f_sources
+        raw_val.extend_from_slice(&count.to_le_bytes()); // val_len
+        assert_eq!(
+            Acc::decode_partial(&raw_val, Unit::Hour).err().as_deref(),
+            Some("partial_unreadable")
+        );
+
+        let mut raw_ses = PARTIAL_MAGIC.to_vec();
+        raw_ses.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw_ses.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw_ses.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
+        raw_ses.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
+        raw_ses.extend_from_slice(&0u32.to_le_bytes()); // fld_len = 0
+        raw_ses.extend_from_slice(&count.to_le_bytes()); // ses_len
+        assert_eq!(
+            Acc::decode_partial(&raw_ses, Unit::Hour).err().as_deref(),
+            Some("partial_unreadable")
+        );
+
+        let mut raw_grp = PARTIAL_MAGIC.to_vec();
+        raw_grp.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw_grp.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw_grp.extend_from_slice(&0u32.to_le_bytes()); // ov_len = 0
+        raw_grp.extend_from_slice(&0u32.to_le_bytes()); // min_len = 0
+        raw_grp.extend_from_slice(&0u32.to_le_bytes()); // fld_len = 0
+        raw_grp.extend_from_slice(&0u32.to_le_bytes()); // ses_len = 0
+        raw_grp.extend_from_slice(&1u32.to_le_bytes()); // groups[0] f_len = 1
+        raw_grp.extend_from_slice(&1u32.to_le_bytes()); // field str len = 1
+        raw_grp.push(b'g');
+        raw_grp.extend_from_slice(&1i64.to_le_bytes()); // total
+        raw_grp.push(0); // truncated
+        raw_grp.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw_grp.extend_from_slice(&count.to_le_bytes()); // v_len
+        assert_eq!(
+            Acc::decode_partial(&raw_grp, Unit::Hour).err().as_deref(),
+            Some("partial_unreadable")
+        );
+    }
+
+    // Valid empty & populated partial round-trips remain intact
+    let empty_acc = Acc::new(Unit::Hour);
+    let empty_encoded = empty_acc.encode_partial();
+    let empty_decoded = Acc::decode_partial(&empty_encoded, Unit::Hour).unwrap();
+    assert_eq!(empty_decoded.encode_partial(), empty_encoded);
+
+    let mut populated = Acc::new(Unit::Hour);
+    populated.fold(rich_window(0), 1).unwrap();
+    let pop_encoded = populated.encode_partial();
+    let pop_decoded = Acc::decode_partial(&pop_encoded, Unit::Hour).unwrap();
+    assert_eq!(pop_decoded.encode_partial().len(), pop_encoded.len());
+}
+
+#[test]
+fn ttl_bucket_survives_high_cardinality_across_window_hour_and_day_bundles() {
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let make_window = |hour_offset: i64, start_ttl: i64| -> Vec<u8> {
+        let base = 1_800_000_000 + hour_offset * HOUR_S;
+        let mut plain = Vec::new();
+        // 360 distinct TTLs per window (720 across 2 windows > DAY_TOP_K = 500):
+        // 60 in "< 60s", 100 in "1m - 1h", 100 in "1h - 1d", 100 in "> 1d", plus 5 nulls.
+        let mut ttls: Vec<Option<f64>> = Vec::new();
+        for j in 0..60 {
+            ttls.push(Some((j as f64) + (hour_offset as f64) * 0.5));
+        }
+        for j in 0..100 {
+            ttls.push(Some(60.0 + (start_ttl + j) as f64));
+        }
+        for j in 0..100 {
+            ttls.push(Some(3600.0 + (start_ttl + j) as f64));
+        }
+        for j in 0..100 {
+            ttls.push(Some(86400.0 + (start_ttl + j) as f64));
+        }
+        for _ in 0..5 {
+            ttls.push(None);
+        }
+        for (i, ttl) in ttls.into_iter().enumerate() {
+            let ts = time::OffsetDateTime::from_unix_timestamp(base + (i as i64) % 300).unwrap();
+            let mut obj = serde_json::json!({
+                "timestamp": ts.format(fmt).unwrap(),
+                "status": 200,
+                "cache": "HIT",
+                "url": "/ttl-test",
+            });
+            if let Some(v) = ttl {
+                obj["ttl"] = serde_json::json!(v);
+            }
+            plain.extend_from_slice(obj.to_string().as_bytes());
+            plain.push(b'\n');
+        }
+        let zst = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&zst, 300, base).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], base).unwrap()
+    };
+
+    let w0 = make_window(0, 0);
+    let w1 = make_window(1, 200);
+
+    let mut h0 = Acc::new(Unit::Hour);
+    h0.fold(w0, 1).unwrap();
+    let h0_bytes = h0.finish(1_800_000_000, Unit::Hour).unwrap();
+
+    let mut h1 = Acc::new(Unit::Hour);
+    h1.fold(w1, 1).unwrap();
+    let h1_bytes = h1.finish(1_800_000_000 + HOUR_S, Unit::Hour).unwrap();
+
+    let mut day = Acc::new(Unit::Day);
+    day.fold(h0_bytes, 1).unwrap();
+    day.fold(h1_bytes, 1).unwrap();
+    let day_bytes = day.finish(1_800_000_000, Unit::Day).unwrap();
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(day_bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut buckets: HashMap<String, i64> = HashMap::new();
+    let mut ttl_bucket_total: Option<(i64, bool)> = None;
+    let mut all_fields_ttl_truncated = false;
+    for batch in reader {
+        let batch = batch.unwrap();
+        let bundle = batch
+            .column_by_name("bundle")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let field = batch
+            .column_by_name("field")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let value = batch
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let requests = batch
+            .column_by_name("requests")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let truncated = batch
+            .column_by_name("truncated")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            match (bundle.value(i), field.value(i)) {
+                ("urls", "ttl_bucket") => {
+                    *buckets.entry(value.value(i).to_owned()).or_default() += requests.value(i);
+                }
+                ("dim_totals", "ttl_bucket") if value.value(i) == "urls" => {
+                    ttl_bucket_total = Some((requests.value(i), truncated.value(i)));
+                }
+                ("field_totals", "ttl") => {
+                    all_fields_ttl_truncated = truncated.value(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        all_fields_ttl_truncated,
+        "all_fields/ttl should be top-K truncated past DAY_TOP_K"
+    );
+    assert_eq!(ttl_bucket_total, Some((720, false)));
+    assert_eq!(buckets.get("< 60s"), Some(&120));
+    assert_eq!(buckets.get("1m - 1h"), Some(&200));
+    assert_eq!(buckets.get("1h - 1d"), Some(&200));
+    assert_eq!(buckets.get("> 1d"), Some(&200));
+    assert_eq!(buckets.len(), 4);
+}
+
+#[test]
+fn bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::{Day, Head, Reference, VERSION},
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        remaining: Cell<u32>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/');
+            match self.objects.borrow().get(key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let hour = 1_800_000_000i64;
+    let day = hour - hour.rem_euclid(DAY_S);
+    let day_key = "processed/_catalog/day-schema-bundle.json".to_owned();
+    let catalog = Head {
+        version: VERSION,
+        generation: 5,
+        days: BTreeMap::from([(day, day_key.clone())]),
+        ..Default::default()
+    };
+
+    let cases: Vec<(&str, Day, Option<&str>)> = vec![
+        (
+            "foreign_service_id",
+            Day {
+                version: VERSION,
+                service_id: Some("foreign-svc".into()),
+                ..Default::default()
+            },
+            Some("catalog_manifest_invalid"),
+        ),
+        (
+            "unsupported_version",
+            Day {
+                version: VERSION + 1,
+                service_id: Some(svc.service_id.clone()),
+                ..Default::default()
+            },
+            Some("catalog_version_unsupported"),
+        ),
+        (
+            "legacy_service_id_none",
+            Day {
+                version: VERSION,
+                service_id: None,
+                hours: BTreeMap::from([(
+                    hour + HOUR_S,
+                    Reference {
+                        key: "processed/_catalog/blk-other-hour.json".into(),
+                        generation: 5,
+                    },
+                )]),
+                ..Default::default()
+            },
+            None,
+        ),
+    ];
+
+    for (label, day_obj, expected_err) in cases {
+        let rt = MockRt {
+            objects: RefCell::new(BTreeMap::from([(
+                day_key.clone(),
+                serde_json::to_vec(&day_obj).unwrap(),
+            )])),
+            remaining: Cell::new(32),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_003_600,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: catalog.clone(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+
+        let mut state = State::default();
+        let cw_res = ctx.catalog_windows(&mut state, hour, true);
+        assert_eq!(
+            cw_res.err().as_deref(),
+            expected_err,
+            "({label}): Ctx::catalog_windows Day validation mismatch"
+        );
+
+        let present_res = ctx.present(day);
+        match expected_err {
+            Some(expected) => assert_eq!(
+                present_res.err().as_deref(),
+                Some(expected),
+                "({label}): Ctx::present Day validation mismatch"
+            ),
+            None => {
+                let hours = present_res
+                    .expect("Ctx::present must accept legacy v2 Day with service_id: None")
+                    .expect("Ctx::present must have budget");
+                assert!(hours.contains(&(hour + HOUR_S)));
+            }
+        }
+    }
+}
+
+#[test]
+fn hour_and_day_bundles_retain_slow_urls_across_partial_and_prune() {
+    let mut acc = Acc::new(Unit::Hour);
+    let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
+    let insert_url = |acc: &mut Acc, url: &str, ttfb_us: Option<i64>, elapsed_us: i64| {
+        let mut lat = Hist::default();
+        if let Some(t) = ttfb_us {
+            lat.add(t);
+        }
+        let mut elapsed = Hist::default();
+        elapsed.add(elapsed_us);
+        let group_acc = acc.group_acc(urls_idx, "url");
+        group_acc.total += 1;
+        group_acc.values.insert(
+            url.to_owned(),
+            BTreeMap::from([(
+                0,
+                vec![
+                    Cell::I(1),
+                    Cell::I(1),
+                    Cell::F(elapsed_us as f64),
+                    Cell::I(1),
+                    if lat.is_empty() {
+                        Cell::Null
+                    } else {
+                        Cell::H(Box::new(lat))
+                    },
+                    Cell::H(Box::new(elapsed)),
+                ],
+            )]),
+        );
+    };
+    for i in 0..(summary::URL_K + 600) {
+        insert_url(&mut acc, &format!("/a_fast_{i:05}"), None, 1_000);
+    }
+    insert_url(&mut acc, "/z_slow_elapsed", None, 10_111_570);
+    insert_url(&mut acc, "/z_slow_ttfb", Some(7_500_000), 2_000);
+
+    acc.prune();
+    let encoded = acc.encode_partial();
+    let mut resumed = Acc::decode_partial(&encoded, Unit::Hour).unwrap();
+    resumed.prune();
+
+    let kept_urls = &resumed.groups[urls_idx]["url"];
+    assert!(kept_urls.values.contains_key("/z_slow_elapsed"));
+    assert!(kept_urls.values.contains_key("/z_slow_ttfb"));
+
+    let ranked_day = kept_urls.ranked_urls(DAY_URL_K, 5);
+    let day_names: std::collections::HashSet<&str> =
+        ranked_day.iter().map(|(u, _)| u.as_str()).collect();
+    assert!(day_names.contains("/z_slow_elapsed"));
+    assert!(day_names.contains("/z_slow_ttfb"));
+}
+
+#[test]
+fn write_summary_and_bundle_prune_retains_single_hit_multi_hour_slow_urls() {
+    let base = 1_800_000_000;
+    let ts = time::OffsetDateTime::from_unix_timestamp(base + 1)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut plain = Vec::new();
+    // More than SLOW_URL_RESERVE (256) fast URLs meeting `requests > 5` inside one window
+    for i in 0..300 {
+        let line = format!(
+            "{{\"timestamp\":\"{ts}\",\"url\":\"/b_fast_hi_{i:04}\",\"elapsed\":2000,\"ttfb\":0.01}}\n"
+        );
+        for _ in 0..7 {
+            plain.extend_from_slice(line.as_bytes());
+        }
+    }
+    for i in 0..summary::URL_K {
+        let line = format!("{{\"timestamp\":\"{ts}\",\"url\":\"/a_fast_{i:05}\",\"elapsed\":1000,\"ttfb\":0.01}}\n");
+        plain.extend_from_slice(line.as_bytes());
+        plain.extend_from_slice(line.as_bytes());
+    }
+    // Only 1 request in this hour/window, like /messagebroker/http (14 reqs over 24h)
+    plain.extend_from_slice(
+        format!("{{\"timestamp\":\"{ts}\",\"url\":\"/messagebroker/http\",\"elapsed\":10303000,\"ttfb\":0.01}}\n")
+            .as_bytes(),
+    );
+    let gz = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+    let schema = convert::RequestSchema::new(Vec::new());
+    let rows = convert::convert_object_capped(&gz, 300, base, u64::MAX, &schema).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    let win_bytes = summary::write_summary(&[&batch], base).unwrap();
+
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(win_bytes, 1).unwrap();
+    acc.prune();
+    let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
+    let kept = &acc.groups[urls_idx]["url"];
+    assert!(
+        kept.values.contains_key("/messagebroker/http"),
+        "1-hit slow URL within busy window must survive window & hour pruning"
+    );
+    let ranked_day = kept.ranked_urls(DAY_URL_K, 5);
+    assert!(
+        ranked_day
+            .iter()
+            .any(|(u, _)| u.as_str() == "/messagebroker/http"),
+        "1-hit slow URL must survive DAY_URL_K pruning too"
+    );
+}
+
+#[test]
+fn streaming_write_emits_valid_layout_metadata_and_packs_owned_partials() {
+    let win = rich_window(0);
+    let start = 1_800_000_000;
+    for unit in [Some(Unit::Hour), None] {
+        let mut acc = Acc::new(Unit::Hour);
+        acc.fold(win.clone(), 1).unwrap();
+        acc.prune();
+        let raw = acc.encode_partial();
+        let packed = pack_partial_owned(raw.clone(), 4096).unwrap();
+        assert_eq!(unpack_partial(&packed).unwrap(), raw);
+        let bytes = acc.write(start, unit, "hour").unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
+        let meta = reader
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap();
+        let layout = meta
+            .iter()
+            .find(|kv| kv.key == "flp_summary_layout")
+            .and_then(|kv| kv.value.as_deref())
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(layout).unwrap();
+        let rg = parsed["rg"].as_array().unwrap();
+        assert_eq!(rg.len(), reader.metadata().num_row_groups());
+        if unit == Some(Unit::Hour) {
+            let urls_rg = rg
+                .iter()
+                .find(|entry| entry.as_array().unwrap().iter().any(|g| g == "urls"))
+                .expect("urls row group present");
+            assert_eq!(
+                urls_rg.as_array().unwrap(),
+                &vec![serde_json::json!("urls")]
+            );
+            let proxy_rg = rg
+                .iter()
+                .find(|entry| entry.as_array().unwrap().iter().any(|g| g == "proxy"))
+                .expect("proxy row group present");
+            assert!(!proxy_rg.as_array().unwrap().iter().any(|g| g == "sample"));
+        }
+    }
+}
+
+#[test]
+fn streaming_partial_roundtrips_and_matches_legacy_pack() {
+    let win = rich_window(0);
+    let start = 1_800_000_000;
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(win, 1).unwrap();
+    acc.prune();
+
+    let expected_sha = hex::encode(Sha256::digest(
+        Acc::decode_partial(&acc.encode_partial(), Unit::Hour)
+            .unwrap()
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap(),
+    ));
+
+    let packed_ref = acc.encode_packed_ref(4096).unwrap();
+    assert!(packed_ref.len() > 1);
+    let legacy_packed = pack_partial(&acc.encode_partial(), 4096).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            Acc::decode_packed_partial(packed_ref.clone(), Unit::Hour)
+                .unwrap()
+                .write(start, Some(Unit::Hour), "hour")
+                .unwrap()
+        )),
+        expected_sha
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            Acc::decode_packed_partial(legacy_packed, Unit::Hour)
+                .unwrap()
+                .write(start, Some(Unit::Hour), "hour")
+                .unwrap()
+        )),
+        expected_sha
+    );
+
+    let packed_owned = acc.encode_packed_owned(4096).unwrap();
+    assert_eq!(packed_owned, packed_ref);
+
+    let mut truncated = packed_ref.clone();
+    truncated.last_mut().unwrap().truncate(1);
+    assert_eq!(
+        Acc::decode_packed_partial(truncated, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable")
+    );
+
+    let mut with_trailing = packed_ref;
+    with_trailing
+        .last_mut()
+        .unwrap()
+        .extend_from_slice(b"corrupt-trailing-frame");
+    assert_eq!(
+        Acc::decode_packed_partial(with_trailing, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable")
+    );
+}
+
+#[test]
+fn streaming_partial_avoids_large_contiguous_raw_buffer_under_alloc_cap() {
+    let mut acc = Acc::new(Unit::Hour);
+    let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
+    let entry = acc.group_acc(urls_idx, "url");
+    for i in 0..25_000 {
+        entry.values.insert(
+            format!("/synthetic/path/with/some/length/item/{i:05}"),
+            BTreeMap::from([(0, vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)])]),
+        );
+    }
+    acc.sources = 1;
+    let raw_len = acc.encode_partial().len();
+    assert!(raw_len > 2 * 1024 * 1024);
+
+    ALLOC_CAP.with(|cap| cap.set(raw_len - 1));
+    let _guard = CapGuard;
+
+    let packed = acc.encode_packed_owned(256 * 1024).unwrap();
+    let decoded = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
+    assert_eq!(decoded.groups[urls_idx]["url"].values.len(), 25_000);
+}
+
+#[test]
+fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
+    let start = 1_800_000_000i64;
+    let mut acc = Acc::new(Unit::Hour);
+    acc.sources = 1;
+    acc.fields.insert(
+        "url".into(),
+        FieldAcc {
+            total: 70_000,
+            truncated: false,
+            values: Default::default(),
+            sources: 1,
+        },
+    );
+    let mut status_slices = FastMap::default();
+    for s_idx in 0..145usize {
+        let mut field_values = FastMap::default();
+        for u_idx in 0..500usize {
+            field_values.insert(format!("/path/{u_idx:03}"), (500 - u_idx) as i64);
+        }
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "url".into(),
+            SliceField {
+                total: 500,
+                truncated: false,
+                values: field_values,
+            },
+        );
+        status_slices.insert(
+            format!("{:03}", 200 + s_idx),
+            SliceAcc {
+                requests: 500,
+                ips: Hll::default(),
+                minutes: BTreeMap::new(),
+                fields,
+            },
+        );
+    }
+    acc.pivots.insert(
+        "status".into(),
+        PivotAcc {
+            total: 72_500,
+            truncated: false,
+            values: status_slices,
+            sources: 1,
+        },
+    );
+
+    let bytes = acc.write(start, Some(Unit::Hour), "hour").unwrap();
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes.clone())).unwrap();
+    let meta = reader.metadata();
+    let kv = meta.file_metadata().key_value_metadata().unwrap();
+    let layout_str = kv
+        .iter()
+        .find(|kv| kv.key == "flp_summary_layout")
+        .and_then(|kv| kv.value.as_deref())
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(layout_str).unwrap();
+    let rgs = parsed["rg"].as_array().unwrap();
+    assert_eq!(
+        rgs.len(),
+        meta.num_row_groups(),
+        "flp_summary_layout row-group count must equal actual Parquet row groups"
+    );
+    assert!(
+        meta.num_row_groups() >= 5,
+        "expected large slice_fields section to split across multiple bounded row groups, got {}",
+        meta.num_row_groups()
+    );
+    for rg_idx in 0..meta.num_row_groups() {
+        assert!(
+            meta.row_group(rg_idx).num_rows() <= MAX_SUMMARY_RG_ROWS as i64,
+            "row group {rg_idx} exceeded {MAX_SUMMARY_RG_ROWS} rows: {}",
+            meta.row_group(rg_idx).num_rows()
+        );
+    }
+
+    let mut folded = Acc::new(Unit::Day);
+    folded.fold(bytes, 1).unwrap();
+    assert_eq!(folded.pivots["status"].values.len(), 145);
+    assert_eq!(folded.pivots["status"].total, 72_500);
+}
+
+#[test]
+fn counting_zstd_writer_single_and_multi_part_match_unpack() {
+    let mut payload = PARTIAL_MAGIC.to_vec();
+    payload.reserve(64 * 1024);
+    for i in 0..2048u32 {
+        payload.extend_from_slice(format!("row-{i:04}-payload-data;").as_bytes());
+    }
+
+    let mut single_writer = CountingZstdWriter::new(1_000_000).unwrap();
+    single_writer.put(&payload).unwrap();
+    let single_objs = single_writer.finish_split().unwrap();
+    assert_eq!(single_objs.len(), 1);
+    assert_eq!(unpack_partial(&single_objs).unwrap(), payload);
+
+    let mut multi_writer = CountingZstdWriter::new(128).unwrap();
+    multi_writer.put(&payload).unwrap();
+    let multi_objs = multi_writer.finish_split().unwrap();
+    assert!(multi_objs.len() > 1);
+    assert!(multi_objs.iter().all(|o| o.len() <= 128));
+    assert_eq!(unpack_partial(&multi_objs).unwrap(), payload);
+}
+
+#[test]
+fn group_index_matches_groups_and_packed_partial_roundtrips() {
+    for (idx, g) in GROUPS.iter().enumerate() {
+        assert_eq!(group_index(g.name), Some(idx));
+    }
+    assert_eq!(group_index("nonexistent"), None);
+
+    let start = 1_800_000_000;
+    let win = rich_window(0);
+    let expected = merge(&[&win], start, Unit::Hour).unwrap();
+
+    let make_acc = || {
+        let mut acc = Acc::new(Unit::Hour);
+        acc.fold(win.clone(), 1).unwrap();
+        acc.prune();
+        acc
+    };
+
+    let single = make_acc().encode_packed_owned(1_000_000).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        Acc::decode_packed_partial(single.clone(), Unit::Hour)
+            .unwrap()
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap(),
+        expected
+    );
+
+    let multi = make_acc().encode_packed_owned(128).unwrap();
+    assert!(multi.len() > 1);
+    assert!(multi.iter().all(|obj| obj.len() <= 128));
+    assert_eq!(
+        Acc::decode_packed_partial(multi, Unit::Hour)
+            .unwrap()
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap(),
+        expected
+    );
+
+    let mut bad_len = single.clone();
+    bad_len[0][PACKED_MAGIC.len() + 4..PACKED_HEAD].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        Acc::decode_packed_partial(bad_len, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable")
+    );
+
+    let mut trailing = single;
+    trailing[0].extend_from_slice(b"trailing");
+    assert_eq!(
+        Acc::decode_packed_partial(trailing, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable")
+    );
+}
+
+fn window_catalog_provenance(bytes: &[u8]) -> Option<String> {
+    footer_value(bytes, "flp_request_catalog_plan")
+}
+
+#[test]
+fn window_catalog_provenance_does_not_claim_capture_or_custom_plan_coverage() {
+    let captured = window(0, true);
+    let uncaptured = window(0, false);
+    let plan = window_catalog_provenance(&captured)
+        .expect("request window lost its emitting catalog-plan provenance");
+    assert_eq!(plan, current_request_catalog_plan_id());
+    assert_eq!(
+        window_catalog_provenance(&uncaptured).as_deref(),
+        Some(plan.as_str())
+    );
+    assert_eq!(tenant_total(captured), Some(3));
+    assert_eq!(tenant_total(uncaptured), None);
+}
+
+#[test]
+fn window_catalog_provenance_preserves_genuine_zero_and_unknown_capture() {
+    let slot = crate::catalog::data()["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["id"] == "method")
+        .unwrap()["wire_slot"]
+        .as_u64()
+        .unwrap() as usize;
+    let mut bits = vec![0; slot / 8 + 1];
+    bits[slot / 8] |= 1 << (slot % 8);
+    let marker = format!("{}:", hex::encode(bits));
+    let mut plans = Vec::new();
+    for captured in [true, false] {
+        let mut input = serde_json::json!({"timestamp": "2027-01-15T08:00:00Z"});
+        if captured {
+            input["method"] = serde_json::Value::Null;
+            input["_fla_source_fields_v1"] = serde_json::Value::String(marker.clone());
+        }
+        let line = serde_json::to_vec(&input).unwrap();
+        let compressed = zstd::stream::encode_all(line.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        let window = summary::write_summary(&[&batch], 1_800_000_000).unwrap();
+        plans.push(window_catalog_provenance(&window).unwrap());
+        let mut acc = Acc::new(Unit::Hour);
+        acc.fold(window, 1).unwrap();
+        assert_eq!(acc.fields["method"].total, 0);
+        assert_eq!(
+            acc.groups[group_index("ins_source").unwrap()].contains_key("method"),
+            captured
+        );
+    }
+    assert_eq!(plans[0], plans[1]);
+}
+
+#[test]
+fn window_catalog_provenance_is_not_promoted_through_legacy_or_resumed_bundles() {
+    let current = window(0, true);
+    assert!(window_catalog_provenance(&current).is_some());
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(current.clone())).unwrap();
+    let metadata = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .filter(|kv| kv.key != "flp_request_catalog_plan")
+        .cloned()
+        .collect();
+    let batches: Vec<_> = reader.build().unwrap().map(Result::unwrap).collect();
+    assert_eq!(batches.len(), 1);
+    let legacy = convert::encode_record_batch(summary::schema(), &batches[0], metadata).unwrap();
+    assert_eq!(window_catalog_provenance(&legacy), None);
+
+    for inputs in [
+        vec![current.as_slice()],
+        vec![current.as_slice(), legacy.as_slice()],
+    ] {
+        let hour = merge(&inputs, 1_800_000_000, Unit::Hour).unwrap();
+        assert_eq!(window_catalog_provenance(&hour), None);
+        assert_eq!(tenant_total(hour.clone()), Some(3 * inputs.len() as i64));
+        let day = merge(&[&hour], 1_800_000_000, Unit::Day).unwrap();
+        assert_eq!(window_catalog_provenance(&day), None);
+        assert_eq!(tenant_total(day), Some(3 * inputs.len() as i64));
+    }
+
+    let mut partial = Acc::new(Unit::Hour);
+    partial.fold(current, 1).unwrap();
+    let mut resumed = Acc::decode_partial(&partial.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(legacy, 1).unwrap();
+    let hour = resumed
+        .write(1_800_000_000, Some(Unit::Hour), "hour")
+        .unwrap();
+    assert_eq!(window_catalog_provenance(&hour), None);
+    assert_eq!(tenant_total(hour), Some(6));
+}
+
+#[test]
+fn categorical_counts_require_totals_from_every_source_even_after_resume() {
+    let start = 1_800_000_000;
+    let mut old = Acc::new(Unit::Hour);
+    old.fold(window(0, false), 1).unwrap();
+    old.fields.remove("method").unwrap();
+    old.fields.remove("status").unwrap();
+    let legacy = old.write(start, Some(Unit::Hour), "hour").unwrap();
+    let mut partial = Acc::new(Unit::Day);
+    partial.fold(legacy, 1).unwrap();
+    let mut resumed = Acc::decode_partial(&partial.encode_partial(), Unit::Day).unwrap();
+    resumed.fold(window(3600, false), 1).unwrap();
+    let day = resumed.write(start, Some(Unit::Day), "day").unwrap();
+    let mut output = Acc::default();
+    output.fold(day, 1).unwrap();
+    assert!(!output.fields.contains_key("method"));
+    assert!(!output.fields.contains_key("status"));
+    assert_eq!(output.fields["resp_header_content_encoding"].total, 0);
+}
+
+#[test]
+fn catalog_plan_binds_recipe_semantics_even_with_identical_fields() {
+    let mut catalog = crate::catalog::data().clone();
+    catalog["categorical_rollups"]["method"]["nulls"] = "count".into();
+    assert_ne!(
+        request_catalog_plan_id(
+            convert::schema_hash(),
+            summary::fields(),
+            summary::ip_sketch_fields(),
+            &catalog,
+        ),
+        current_request_catalog_plan_id()
+    );
+}
+
+#[test]
+fn catalog_plan_changes_invalidate_durable_partial_identity() {
+    let schema = super::super::convert::schema_hash();
+    let catalog = crate::catalog::data();
+    let fields = summary::fields();
+    let ips = summary::ip_sketch_fields();
+    let current = current_request_catalog_plan_id();
+    let mut fewer_fields = fields.to_vec();
+    fewer_fields.pop();
+    let mut reversed_fields = fields.to_vec();
+    reversed_fields.reverse();
+    let mut fewer_ips = ips.to_vec();
+    fewer_ips.pop();
+    let mut changed_enum = catalog.clone();
+    changed_enum["enum_encodings"]["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
+    let changed = [
+        request_catalog_plan_id(schema, &fewer_fields, ips, catalog),
+        request_catalog_plan_id(schema, &reversed_fields, ips, catalog),
+        request_catalog_plan_id(schema, fields, &fewer_ips, catalog),
+        request_catalog_plan_id("other-schema", fields, ips, catalog),
+        request_catalog_plan_id(schema, fields, ips, &changed_enum),
+    ];
+    let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+    for plan in changed {
+        assert_ne!(plan, current);
+        let other_layout = Acc::layout().replace(current, &plan);
+        assert_ne!(partial_fp(&other_layout, names), partial_fingerprint(names));
+    }
+}
+
+#[test]
+fn url_error_counts_invalidate_partial_state_without_that_column() {
+    let layout = Acc::layout();
+    let (prefix, url) = layout.split_once("|ins_url:").unwrap();
+    let (cols, rest) = url.split_once('|').unwrap();
+    let previous = format!("{prefix}|ins_url:{}|{rest}", cols.replace(",errors", ""));
+    let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+    assert_ne!(partial_fp(&previous, names), partial_fingerprint(names));
+}
+
+#[test]
+fn catalog_plan_tracks_effective_virtual_csv_sources() {
+    let schema = super::super::convert::schema_hash();
+    let fields = summary::fields();
+    let ips = summary::ip_sketch_fields();
+    let mut catalog = crate::catalog::data().clone();
+    catalog["virtual_csv_columns"]["waf_sig_ind"] = serde_json::json!("edge_score_reason");
+    assert_eq!(
+        summary::effective_virtual_csv_columns(&catalog)["waf_sig_ind"],
+        "edge_score_reason"
+    );
+    assert_ne!(
+        request_catalog_plan_id(schema, fields, ips, &catalog),
+        current_request_catalog_plan_id(),
+        "a virtual categorical counter must not resume a different source column"
+    );
+    catalog["virtual_csv_columns"] = serde_json::Value::Null;
+    assert_eq!(
+        request_catalog_plan_id(schema, fields, ips, &catalog),
+        current_request_catalog_plan_id(),
+        "explicit built-in mappings and their fallback have identical semantics"
+    );
+    catalog["virtual_csv_columns"] = serde_json::json!({"waf_sig_ind": false});
+    assert_eq!(
+        summary::effective_virtual_csv_columns(&catalog)["waf_sig_ind"],
+        "waf_sig"
+    );
+    assert_eq!(
+        request_catalog_plan_id(schema, fields, ips, &catalog),
+        current_request_catalog_plan_id(),
+        "non-string mappings use the same production fallback"
+    );
+}
+
+#[test]
+fn catalog_plan_tracks_effective_legacy_enum_tables() {
+    let mut catalog = crate::catalog::data().clone();
+    catalog["enum_encodings"] = serde_json::Value::Null;
+    catalog["enum_field_tables"] = serde_json::Value::Null;
+    let identity = |catalog: &serde_json::Value| {
+        request_catalog_plan_id(
+            super::super::convert::schema_hash(),
+            summary::fields(),
+            summary::ip_sketch_fields(),
+            catalog,
+        )
+    };
+    let before = identity(&catalog);
+    assert_eq!(
+        super::super::convert::effective_enum_decode_maps(&catalog)["c_speed"]["B"],
+        "broadband"
+    );
+    assert_eq!(
+        before,
+        current_request_catalog_plan_id(),
+        "explicit and legacy fallback tables decode the same values"
+    );
+    catalog["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
+    assert_eq!(
+        super::super::convert::effective_enum_decode_maps(&catalog)["c_speed"]["Z"],
+        "broadband"
+    );
+    assert_ne!(
+        identity(&catalog),
+        before,
+        "the production decoder also supports legacy top-level enum tables"
+    );
+}
+
+#[test]
+fn catalog_plan_tracks_marker_slots_outside_the_logged_wire_layout() {
+    let mut catalog = crate::catalog::data().clone();
+    let field = catalog["fields"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|field| field["id"] == "waf_sig_ind")
+        .unwrap();
+    assert!(crate::catalog::logged_vcl(field).is_none());
+    field["wire_slot"] = serde_json::json!(254);
+    assert_ne!(
+        request_catalog_plan_id(
+            super::super::convert::schema_hash(),
+            summary::fields(),
+            summary::ip_sketch_fields(),
+            &catalog,
+        ),
+        current_request_catalog_plan_id(),
+        "capture-marker interpretation is not limited to logged wire columns"
+    );
+}
+
+#[test]
+fn catalog_plan_identity_ignores_presentation_metadata() {
+    let mut catalog = crate::catalog::data().clone();
+    catalog["fields"][0]["label"] = serde_json::json!("A different display label");
+    catalog["fields"][0]["description"] = serde_json::json!("Different help text");
+    catalog["CONN_SPEED_ENCODE"]["broadband"] = serde_json::json!("Z");
+    assert_eq!(
+        request_catalog_plan_id(
+            super::super::convert::schema_hash(),
+            summary::fields(),
+            summary::ip_sketch_fields(),
+            &catalog,
+        ),
+        current_request_catalog_plan_id()
+    );
+}
+
+#[test]
+fn legacy_field_ip_source_counts_do_not_match_the_current_partial_fingerprint() {
+    let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+    let legacy_layout =
+        Acc::layout().replacen(&format!("request:v{PARTIAL_VERSION}"), "request:v4", 1);
+    assert_ne!(
+        partial_fp(&legacy_layout, names),
+        partial_fingerprint(names)
+    );
+}
+
+#[test]
+fn field_ip_coverage_survives_sketch_caps_and_partial_resume() {
+    let start = 1_800_000_000;
+    let window = |offset: usize, n: usize| {
+        let plain: String = (offset..offset + n)
+            .map(|i| {
+                format!(
+                    "{{\"timestamp\":\"2027-01-15T08:00:01Z\",\"ip\":\"192.0.2.1\",\"tls_ciphers_sha\":\"{i:064x}\"}}\n"
+                )
+            })
+            .collect();
+        let compressed = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let rows = convert::convert_object(&compressed, 300, start).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], start).unwrap()
+    };
+    let coverage = |bytes: Vec<u8>| {
+        let mut found = None;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let cols = Cols::new(&batch);
+            for i in 0..batch.num_rows() {
+                if cols.s(C::Bundle, i) == Some("field_ip_totals")
+                    && cols.s(C::FieldName, i) == Some("tls_ciphers_sha")
+                {
+                    found = match cols.0[C::Truncated as usize] {
+                        TypedCol::Bool(a) if a.is_valid(i) => Some(a.value(i)),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        found
+    };
+    assert_eq!(coverage(window(0, summary::IP_TOP_K + 1)), Some(true));
+    let first = window(0, 300);
+    assert_eq!(coverage(first.clone()), Some(false));
+    let mut hour = Acc::new(Unit::Hour);
+    hour.fold(first, 1).unwrap();
+    hour.prune();
+    hour.fold(window(300, 300), 1).unwrap();
+    hour.prune();
+    let packed = hour.encode_packed_owned(1_000_000).unwrap();
+    let resumed = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
+    let hour = resumed.write(start, Some(Unit::Hour), "hour").unwrap();
+    assert_ne!(coverage(hour.clone()), Some(false));
+    let mut day = Acc::new(Unit::Day);
+    day.fold(hour, 1).unwrap();
+    let day = day.write(start, Some(Unit::Day), "day").unwrap();
+    assert_ne!(coverage(day), Some(false));
+}
+
+#[test]
+fn ins_ip_win_and_field_ip_totals_roundtrip_partial_and_gate_older_sources() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "ip": "1.1.1.1",
+            "url": "/login",
+            "status": 401,
+            "ja4": "fp1",
+            "ja3": "j1",
+            "tls_ciphers_sha": "c1"
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "ip": "2.2.2.2",
+            "url": "/missing",
+            "status": 404,
+            "ja4": "fp1",
+            "ja3": "j1",
+            "tls_ciphers_sha": "c1"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    // Simulate a legacy v3 summary that lacks ins_ip/ip_win and field_ip_totals.
+    let legacy_win = {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_win.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut filtered_batches = Vec::new();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f_col = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let field = f_col.value(i);
+                    let drop_row = bundle == "field_ip_totals"
+                        || (bundle == "ins_ip" && field == "ip_win")
+                        || (bundle == "dim_totals" && field == "ip_win")
+                        || (bundle == "all_fields_ip" && matches!(field, "ja4" | "ja3"));
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    // 1. Clean packed-partial round-trip preserves ip_win & field_ip_totals.
+    let mut clean_acc = Acc::new(Unit::Hour);
+    clean_acc.fold(new_win.clone(), 1).unwrap();
+    clean_acc.prune();
+    let packed = clean_acc.encode_packed_owned(1_000_000).unwrap();
+    let clean_bundle = Acc::decode_packed_partial(packed, Unit::Hour)
+        .unwrap()
+        .write(start, Some(Unit::Hour), "hour")
+        .unwrap();
+    let has_row = |bytes: &[u8], want_bundle: &str, want_field: &str| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|rb| {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..rb.num_rows()).any(|i| b.value(i) == want_bundle && f.value(i) == want_field)
+        })
+    };
+    assert!(has_row(&clean_bundle, "ins_ip", "ip_win"));
+    assert!(has_row(&clean_bundle, "field_ip_totals", "ja4"));
+    assert!(has_row(&clean_bundle, "all_fields_ip", "ja4"));
+
+    // 2. Mixing with a legacy v3 summary gates ip_win and ja4/ja3 IP sketches out,
+    // while retaining ins_ip/ip and tls_ciphers_sha.
+    let mixed_bundle = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert!(has_row(&mixed_bundle, "ins_ip", "ip"));
+    assert!(!has_row(&mixed_bundle, "ins_ip", "ip_win"));
+    assert!(!has_row(&mixed_bundle, "field_ip_totals", "ja4"));
+    assert!(!has_row(&mixed_bundle, "all_fields_ip", "ja4"));
+    assert!(has_row(&mixed_bundle, "all_fields_ip", "tls_ciphers_sha"));
+}
+
+#[test]
+fn partial_raw_max_is_64_mib_and_unpack_rejects_larger() {
+    assert_eq!(PARTIAL_RAW_MAX, 64 << 20);
+    let mut head = Vec::new();
+    head.extend_from_slice(PACKED_MAGIC);
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.extend_from_slice(&((64u64 << 20) + 1).to_le_bytes());
+    assert_eq!(unpack_partial(&[head]).unwrap_err(), "partial_unreadable");
+}
+
+#[test]
+fn crawler_ua_roundtrips_and_gates_legacy_sources() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "ua": "GPTBot/1.0",
+            "resp_bytes": 4096
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "ua": "Mozilla/5.0 Chrome/120.0",
+            "resp_bytes": 1024
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    let legacy_win = {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_win.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut filtered_batches = Vec::new();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v_col = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let drop_row = bundle == "crawler_ua"
+                        || (bundle == "dim_totals"
+                            && !v_col.is_null(i)
+                            && v_col.value(i) == "crawler_ua");
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    let mut clean_acc = Acc::new(Unit::Hour);
+    clean_acc.fold(new_win.clone(), 1).unwrap();
+    clean_acc.fold(new_win.clone(), 1).unwrap();
+    clean_acc.prune();
+    let packed = clean_acc.encode_packed_owned(1_000_000).unwrap();
+    let clean_bundle = Acc::decode_packed_partial(packed, Unit::Hour)
+        .unwrap()
+        .write(start, Some(Unit::Hour), "hour")
+        .unwrap();
+
+    let read_crawler_ua = |bytes: &[u8]| -> (Option<i64>, Option<(i64, i64)>) {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut dim_total = None;
+        let mut gpt_row = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let reqs = rb
+                .column_by_name("requests")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let rbytes = rb
+                .column_by_name("resp_bytes_sum")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                    dim_total = Some(reqs.value(i));
+                } else if b.value(i) == "crawler_ua"
+                    && f.value(i) == "ua"
+                    && v.value(i) == "GPTBot/1.0"
+                {
+                    gpt_row = Some((reqs.value(i), rbytes.value(i)));
+                }
+            }
+        }
+        (dim_total, gpt_row)
+    };
+
+    assert_eq!(read_crawler_ua(&clean_bundle), (Some(2), Some((2, 8192))));
+
+    let mixed_bundle = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert_eq!(read_crawler_ua(&mixed_bundle), (None, None));
+}
+
+#[test]
+fn stale_browser_exact_marker_roundtrips_and_gates_legacy_sources() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "ip": "1.1.1.1",
+            "ua": "Mozilla/5.0 Chrome/01.0"
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "ip": "2.2.2.2",
+            "ua": "Mozilla/5.0 Chrome/1.0"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    let legacy_win = {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(new_win.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut filtered_batches = Vec::new();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f_col = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let field = f_col.value(i);
+                    let drop_row = bundle == "dim_totals" && field == "!stale_browser:exact_v1";
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    let has_exact = |bytes: &[u8]| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|rb| {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..rb.num_rows()).any(|i| {
+                b.value(i) == "dim_totals"
+                    && f.value(i) == "!stale_browser:exact_v1"
+                    && v.value(i) == "ins_source"
+            })
+        })
+    };
+
+    let clean = merge(&[new_win.as_slice()], start, Unit::Hour).unwrap();
+    assert!(has_exact(&clean));
+
+    let mixed = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert!(!has_exact(&mixed));
+}
+
+#[test]
+fn ins_lat_server_region_folds_and_drops_on_mixed_legacy_v3() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "pop": "ORD",
+            "server_region": "US-Central",
+            "elapsed": 250_000
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "pop": "ORD",
+            "server_region": "US-Central",
+            "elapsed": 350_000
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    let legacy_win = {
+        let mut filtered_batches = Vec::new();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&new_win))
+                .unwrap()
+                .build()
+                .unwrap();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f_col = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v_col = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let field = f_col.value(i);
+                    let value = v_col.value(i);
+                    let drop_row = (bundle == "ins_lat" && field == "server_region")
+                        || (bundle == "dim_totals"
+                            && field == "server_region"
+                            && value == "ins_lat");
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    let has_region = |bytes: &[u8], field: &str| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|rb| {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..rb.num_rows()).any(|i| {
+                (b.value(i) == "ins_lat" && f.value(i) == field)
+                    || (b.value(i) == "dim_totals"
+                        && f.value(i) == field
+                        && v.value(i) == "ins_lat")
+            })
+        })
+    };
+
+    let clean = merge(&[new_win.as_slice(), new_win.as_slice()], start, Unit::Hour).unwrap();
+    assert!(has_region(&clean, "server_region"));
+    assert!(has_region(&clean, "pop"));
+
+    let mixed = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert!(!has_region(&mixed, "server_region"));
+    assert!(has_region(&mixed, "pop"));
+}
+
+#[test]
+fn ins_lat_ottfb_and_timeout_split_fold_and_drop_on_mixed_legacy_v3() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "pop": "ORD",
+            "elapsed": 250_000,
+            "ottfb": 120_000,
+            "oconnect_ms": 20
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "pop": "ORD",
+            "elapsed": 350_000,
+            "ottfb": 200_000,
+            "oconnect_ms": 30
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    let legacy_win = {
+        let mut filtered_batches = Vec::new();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&new_win))
+                .unwrap()
+                .build()
+                .unwrap();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f_col = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v_col = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let field = f_col.value(i);
+                    let value = v_col.value(i);
+                    let drop_row = (bundle == "ins_lat"
+                        && matches!(field, "ottfb" | "timeout_split"))
+                        || (bundle == "dim_totals"
+                            && matches!(field, "ottfb" | "timeout_split")
+                            && value == "ins_lat");
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    let has_field = |bytes: &[u8], field: &str| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|rb| {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..rb.num_rows()).any(|i| {
+                (b.value(i) == "ins_lat" && f.value(i) == field)
+                    || (b.value(i) == "dim_totals"
+                        && f.value(i) == field
+                        && v.value(i) == "ins_lat")
+            })
+        })
+    };
+
+    let clean = merge(&[new_win.as_slice(), new_win.as_slice()], start, Unit::Hour).unwrap();
+    assert!(has_field(&clean, "ottfb"));
+    assert!(has_field(&clean, "timeout_split"));
+    assert!(has_field(&clean, "pop"));
+
+    let mixed = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert!(!has_field(&mixed, "ottfb"));
+    assert!(!has_field(&mixed, "timeout_split"));
+    assert!(has_field(&mixed, "pop"));
+}
+
+#[test]
+fn ins_asn_health_folds_and_drops_on_mixed_legacy_v3() {
+    let start = 1_800_000_000;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let plain = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "asn": 15169,
+            "p_type": "hosting",
+            "ploss": 0.1,
+            "rtt_var": 40,
+            "retrans": 3
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "asn": 15169,
+            "p_type": "hosting",
+            "ploss": 0.2,
+            "rtt_var": 60,
+            "retrans": 1
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let new_win = summary::write_summary(&[&batch], start).unwrap();
+
+    let legacy_win = {
+        let mut filtered_batches = Vec::new();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&new_win))
+                .unwrap()
+                .build()
+                .unwrap();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b_col = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f_col = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v_col = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let mut cols_vec = rb.columns().to_vec();
+            let new_bundles: StringArray = (0..rb.num_rows())
+                .map(|i| {
+                    let bundle = b_col.value(i);
+                    let field = f_col.value(i);
+                    let value = v_col.value(i);
+                    let drop_row = (bundle == "ins_asn" && field == "health")
+                        || (bundle == "dim_totals" && field == "health" && value == "ins_asn");
+                    Some(if drop_row { "legacy_ignored" } else { bundle })
+                })
+                .collect();
+            let b_idx = rb.schema().index_of("bundle").unwrap();
+            cols_vec[b_idx] = std::sync::Arc::new(new_bundles);
+            filtered_batches.push(RecordBatch::try_new(rb.schema(), cols_vec).unwrap());
+        }
+        let refs: Vec<&RecordBatch> = filtered_batches.iter().collect();
+        convert::write_with_metadata(
+            summary::schema(),
+            &refs,
+            vec![KeyValue::new(
+                "flp_summary".into(),
+                summary::SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    };
+
+    let has_asn_field = |bytes: &[u8], field: &str| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|rb| {
+            let rb = rb.unwrap();
+            let b = rb
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let f = rb
+                .column_by_name("field")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let v = rb
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..rb.num_rows()).any(|i| {
+                (b.value(i) == "ins_asn" && f.value(i) == field)
+                    || (b.value(i) == "dim_totals"
+                        && f.value(i) == field
+                        && v.value(i) == "ins_asn")
+            })
+        })
+    };
+
+    let clean = merge(&[new_win.as_slice(), new_win.as_slice()], start, Unit::Hour).unwrap();
+    assert!(has_asn_field(&clean, "health"));
+    assert!(has_asn_field(&clean, "asn"));
+
+    let mixed = merge(
+        &[new_win.as_slice(), legacy_win.as_slice()],
+        start,
+        Unit::Hour,
+    )
+    .unwrap();
+    assert!(!has_asn_field(&mixed, "health"));
+    assert!(has_asn_field(&mixed, "asn"));
+}
+
+#[test]
+fn resumed_partial_defers_before_folding_on_memory_stop() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::Head,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    assert_eq!(HEAP_STOP_MIB, 56);
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        fetched: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+        heap_mib: Cell<Option<u32>>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            self.fetched.borrow_mut().push(key.clone());
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            self.fetched.borrow_mut().push(key.clone());
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            self.heap_mib.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let w0 = window(0, false);
+    let w1 = window(300, false);
+    let folder = "processed/summary_bundles/hour=1800000000/";
+    let s0 = format!("{folder}summary=w0-n3.parquet");
+    let s1 = format!("{folder}summary=w1-n3.parquet");
+    let final_key = format!("{folder}hour_bundle=c2-n6.parquet");
+
+    let mut acc = Acc::fresh(Unit::Hour);
+    acc.fold_source(w0.clone()).unwrap();
+    let mut partial_objs = acc.encode_packed_owned(CDN_READ_LIMIT).unwrap();
+    assert_eq!(partial_objs.len(), 1);
+    let fp = partial_fp(&Acc::layout(), ["summary=w0-n3.parquet"]);
+    let partial_key = format!("{folder}partial=c1-n3-h{fp:016x}.parquet");
+
+    let rt = MockRt {
+        objects: RefCell::new(BTreeMap::from([
+            (partial_key.clone(), partial_objs.pop().unwrap()),
+            (s0.clone(), w0),
+            (s1.clone(), w1),
+        ])),
+        fetched: RefCell::new(Vec::new()),
+        remaining: Cell::new(32),
+        heap_mib: Cell::new(Some(HEAP_STOP_MIB)),
+    };
+    let store = Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let job = Job {
+        sources: vec![s0, s1.clone()],
+        partials: vec![partial_key.clone()],
+        final_key: Some(&final_key),
+        folder: folder.to_owned(),
+        start: 1_800_000_000,
+        unit: Unit::Hour,
+        coverage: None,
+    };
+
+    let step = ctx.build::<Acc>(job, None).unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(ctx.report.stopped, Some("heap"));
+    assert_eq!(ctx.report.partials, 0);
+    assert_eq!(rt.fetched.borrow().as_slice(), &[partial_key]);
+    assert!(!rt.fetched.borrow().contains(&s1));
+}
+
+#[test]
+fn read_partial_memory_stop_makes_progress_without_livelock() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::Head,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        remaining: Cell<u32>,
+        heap_mib: Cell<Option<u32>>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" => Ok(FosResponse {
+                    status: 200,
+                    body: b"<DeleteResult/>".to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                _ => match self.objects.borrow().get(&key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                },
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            if key.contains("partial=") {
+                self.heap_mib.set(Some(HEAP_STOP_MIB));
+            }
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            self.heap_mib.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let w0 = window(0, false);
+    let w1 = window(300, false);
+    let w2 = window(600, false);
+    let expected = merge(
+        &[w0.as_slice(), w1.as_slice(), w2.as_slice()],
+        1_800_000_000,
+        Unit::Hour,
+    )
+    .unwrap();
+    let folder = "processed/summary_bundles/hour=1800000000/";
+    let s0 = format!("{folder}summary=w0-n3.parquet");
+    let s1 = format!("{folder}summary=w1-n3.parquet");
+    let s2 = format!("{folder}summary=w2-n3.parquet");
+    let final_key = format!("{folder}hour_bundle=c3-n9.parquet");
+
+    let mut acc = Acc::fresh(Unit::Hour);
+    acc.fold_source(w0.clone()).unwrap();
+    let mut partial_objs = acc.encode_packed_owned(CDN_READ_LIMIT).unwrap();
+    assert_eq!(partial_objs.len(), 1);
+    let fp = partial_fp(&Acc::layout(), ["summary=w0-n3.parquet"]);
+    let partial_key = format!("{folder}partial=c1-n3-h{fp:016x}.parquet");
+
+    let rt = MockRt {
+        objects: RefCell::new(BTreeMap::from([
+            (partial_key, partial_objs.pop().unwrap()),
+            (s0.clone(), w0),
+            (s1.clone(), w1),
+            (s2.clone(), w2),
+        ])),
+        remaining: Cell::new(64),
+        heap_mib: Cell::new(Some(40)),
+    };
+
+    let run_turn = |rt: &MockRt| {
+        rt.heap_mib.set(Some(40));
+        let store = Store {
+            runtime: rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_003_600,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let partials: Vec<String> = rt
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial="))
+            .cloned()
+            .collect();
+        let job = Job {
+            sources: vec![s0.clone(), s1.clone(), s2.clone()],
+            partials,
+            final_key: Some(&final_key),
+            folder: folder.to_owned(),
+            start: 1_800_000_000,
+            unit: Unit::Hour,
+            coverage: None,
+        };
+        let step = ctx.build::<Acc>(job, None).unwrap();
+        (step, ctx.report)
+    };
+
+    // Turn 1: `read_partial` itself pushes heap to `HEAP_STOP_MIB`, yet it folds `s1` and
+    // writes a c2 partial instead of livelocking.
+    let (step1, rep1) = run_turn(&rt);
+    assert!(matches!(step1, Step::Pending));
+    assert_eq!(rep1.stopped, Some("heap"));
+    assert_eq!(rep1.partials, 1);
+    assert!(rt
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("partial=c2-n6-h")));
+
+    // Turn 2: resumes c2 partial (pushing heap to `HEAP_STOP_MIB`), folds `s2`, and defers
+    // final write via c3 partial.
+    let (step2, rep2) = run_turn(&rt);
+    assert!(matches!(step2, Step::Pending));
+    assert_eq!(rep2.stopped, Some("heap"));
+    assert_eq!(rep2.partials, 1);
+    assert!(rt
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("partial=c3-n9-h")));
+
+    // Turn 3: resumes c3 partial with no remaining sources to fold and writes `final_key`.
+    let (step3, rep3) = run_turn(&rt);
+    assert!(matches!(step3, Step::Done));
+    assert_eq!(rep3.stopped, None);
+    assert_eq!(rt.objects.borrow().get(&final_key), Some(&expected));
+}
+
+#[test]
+fn summary_bundle_memory_guards_prevent_oom_without_livelock() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::Head,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        remaining: Cell<u32>,
+        linear_high_water: Cell<Option<u64>>,
+        set_linear_on_put_partial: Cell<Option<u64>>,
+        set_linear_on_cdn_get: Cell<Option<u64>>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    if key.contains("partial=") {
+                        if let Some(bytes) = self.set_linear_on_put_partial.get() {
+                            self.linear_high_water.set(Some(bytes));
+                        }
+                    }
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" => Ok(FosResponse {
+                    status: 200,
+                    body: b"<DeleteResult/>".to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                _ => match self.objects.borrow().get(&key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                },
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            if !key.contains("partial=") {
+                if let Some(bytes) = self.set_linear_on_cdn_get.get() {
+                    self.linear_high_water.set(Some(bytes));
+                }
+            }
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+            self.linear_high_water.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let folder = "processed/summary_bundles/hour=1800000000/";
+    fn make_ctx<'a, 'b>(store: &'a Store<'b, MockRt>) -> Ctx<'a, 'b, MockRt> {
+        Ctx {
+            store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_003_600,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        }
+    }
+
+    // 1. Resumed full partial with prior work in the same execution defers `acc.finish` on
+    //    `FINAL_LINEAR_MEMORY_STOP_BYTES`, while a fresh execution without prior work finishes.
+    let w0 = window(0, false);
+    let w1 = window(300, false);
+    let s0 = format!("{folder}summary=w0-n3.parquet");
+    let s1 = format!("{folder}summary=w1-n3.parquet");
+    let final_key = format!("{folder}hour_bundle=c2-n6.parquet");
+    let mut acc = Acc::fresh(Unit::Hour);
+    acc.fold_source(w0.clone()).unwrap();
+    acc.fold_source(w1.clone()).unwrap();
+    let mut partial_objs = acc.encode_packed_owned(CDN_READ_LIMIT).unwrap();
+    let fp = partial_fp(
+        &Acc::layout(),
+        ["summary=w0-n3.parquet", "summary=w1-n3.parquet"],
+    );
+    let partial_key = format!("{folder}partial=c2-n6-h{fp:016x}.parquet");
+
+    let rt1 = MockRt {
+        objects: RefCell::new(BTreeMap::from([
+            (partial_key.clone(), partial_objs.pop().unwrap()),
+            (s0.clone(), w0.clone()),
+            (s1.clone(), w1.clone()),
+        ])),
+        remaining: Cell::new(32),
+        linear_high_water: Cell::new(Some(FINAL_LINEAR_MEMORY_STOP_BYTES)),
+        set_linear_on_put_partial: Cell::new(None),
+        set_linear_on_cdn_get: Cell::new(None),
+    };
+    let store1 = Store {
+        runtime: &rt1,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx1 = make_ctx(&store1);
+    ctx1.report.sources = 1;
+    let step = ctx1
+        .build::<Acc>(
+            Job {
+                sources: vec![s0.clone(), s1.clone()],
+                partials: vec![partial_key.clone()],
+                final_key: Some(&final_key),
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(ctx1.report.stopped, Some("heap"));
+    assert!(!rt1.objects.borrow().contains_key(&final_key));
+
+    let mut ctx1_fresh = make_ctx(&store1);
+    let step_fresh = ctx1_fresh
+        .build::<Acc>(
+            Job {
+                sources: vec![s0.clone(), s1.clone()],
+                partials: vec![partial_key],
+                final_key: Some(&final_key),
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step_fresh, Step::Done));
+    assert!(rt1.objects.borrow().contains_key(&final_key));
+
+    // 2. Prior work + `memory_stop()` triggered during folding drops `acc` and defers
+    //    without encoding a partial on top of an already-high heap.
+    let rt2 = MockRt {
+        objects: RefCell::new(BTreeMap::from([(s0.clone(), w0), (s1.clone(), w1)])),
+        remaining: Cell::new(32),
+        linear_high_water: Cell::new(None),
+        set_linear_on_put_partial: Cell::new(None),
+        set_linear_on_cdn_get: Cell::new(Some(LINEAR_MEMORY_STOP_BYTES)),
+    };
+    let store2 = Store {
+        runtime: &rt2,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx2 = make_ctx(&store2);
+    ctx2.report.bytes_written = 1024;
+    let step2 = ctx2
+        .build::<Acc>(
+            Job {
+                sources: vec![s0, s1],
+                partials: Vec::new(),
+                final_key: Some(&final_key),
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step2, Step::Pending));
+    assert_eq!(ctx2.report.stopped, Some("heap"));
+    assert_eq!(ctx2.report.partials, 0);
+    assert!(!rt2.objects.borrow().keys().any(|k| k.contains("partial=")));
+
+    // 3. `open_due` re-checks `final_memory_stop()` after `encode_packed_ref` and partial PUT
+    //    so it does not call `acc.finish` on top of high linear memory.
+    let mut open_sources = Vec::new();
+    let mut open_objects = BTreeMap::new();
+    for i in 0..OPEN_BUNDLE_MIN {
+        let offset = (i as i64) * 60;
+        let start = 1_800_000_000 + offset;
+        let key = format!("{folder}summary={start}-{}-s{i}-n3.parquet", start + 60);
+        open_objects.insert(key.clone(), window(offset, false));
+        open_sources.push(key);
+    }
+    let rt3 = MockRt {
+        objects: RefCell::new(open_objects),
+        remaining: Cell::new(64),
+        linear_high_water: Cell::new(None),
+        set_linear_on_put_partial: Cell::new(Some(FINAL_LINEAR_MEMORY_STOP_BYTES)),
+        set_linear_on_cdn_get: Cell::new(None),
+    };
+    let store3 = Store {
+        runtime: &rt3,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx3 = make_ctx(&store3);
+    let mut state = State::default();
+    let step3 = ctx3
+        .build::<Acc>(
+            Job {
+                sources: open_sources,
+                partials: Vec::new(),
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state: &mut state,
+                covered: 0,
+                settled: 1_800_003_600,
+            }),
+        )
+        .unwrap();
+    assert!(matches!(step3, Step::Pending));
+    assert_eq!(ctx3.report.stopped, Some("heap"));
+    assert_eq!(ctx3.report.partials, 1);
+    assert!(!rt3
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("open_bundle=")));
+}
+
+#[test]
+fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_before_decode() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::Head,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
+
+    static ENCODE_REF_CALLED: AtomicBool = AtomicBool::new(false);
+    static ENCODE_OWNED_CALLED: AtomicBool = AtomicBool::new(false);
+    static DECODE_PACKED_CALLED: AtomicBool = AtomicBool::new(false);
+
+    struct TrackFold(Acc);
+    impl Fold for TrackFold {
+        fn fresh(unit: Unit) -> Self {
+            Self(Acc::fresh(unit))
+        }
+        fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+            self.0.fold_source(bytes)
+        }
+        fn prune_state(&mut self) {
+            self.0.prune_state()
+        }
+        fn encode(&self) -> Result<Vec<u8>, String> {
+            self.0.encode()
+        }
+        fn decode(raw: &[u8], unit: Unit) -> Result<Self, String> {
+            Acc::decode(raw, unit).map(Self)
+        }
+        fn encode_packed_ref(&self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+            ENCODE_REF_CALLED.store(true, Ordering::SeqCst);
+            self.0.encode_packed_ref(limit)
+        }
+        fn encode_packed_owned(self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+            ENCODE_OWNED_CALLED.store(true, Ordering::SeqCst);
+            self.0.encode_packed_owned(limit)
+        }
+        fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+            DECODE_PACKED_CALLED.store(true, Ordering::SeqCst);
+            Acc::decode_packed(objects, unit).map(Self)
+        }
+        fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
+            self.0.finish(start, unit)
+        }
+        fn layout() -> String {
+            Acc::layout()
+        }
+    }
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        remaining: Cell<u32>,
+        heap_mib: Cell<Option<u32>>,
+        trigger_heap_on_source_n: Cell<Option<usize>>,
+        source_gets: Cell<usize>,
+        trigger_heap_on_partial_get: Cell<bool>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" => Ok(FosResponse {
+                    status: 200,
+                    body: b"<DeleteResult/>".to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                _ => match self.objects.borrow().get(&key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                },
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            if key.contains("partial=") {
+                if self.trigger_heap_on_partial_get.get() {
+                    self.heap_mib.set(Some(HEAP_STOP_MIB));
+                }
+            } else {
+                let n = self.source_gets.get() + 1;
+                self.source_gets.set(n);
+                if self.trigger_heap_on_source_n.get() == Some(n) {
+                    self.heap_mib.set(Some(HEAP_STOP_MIB));
+                }
+            }
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            self.heap_mib.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let folder = "processed/summary_bundles/hour=1800000000/";
+    let mut open_sources = Vec::new();
+    let mut open_objects = BTreeMap::new();
+    for i in 0..OPEN_BUNDLE_MIN {
+        let offset = (i as i64) * 60;
+        let start = 1_800_000_000 + offset;
+        let key = format!("{folder}summary={start}-{}-s{i}-n3.parquet", start + 60);
+        open_objects.insert(key.clone(), window(offset, false));
+        open_sources.push(key);
+    }
+
+    // 1. `!prior_work` + `open_due` + `memory_stop()` on the last fold forces `keep_for_open = false`
+    //    so `encode_packed_owned` runs instead of holding `acc` live via `encode_packed_ref`.
+    ENCODE_REF_CALLED.store(false, Ordering::SeqCst);
+    ENCODE_OWNED_CALLED.store(false, Ordering::SeqCst);
+    DECODE_PACKED_CALLED.store(false, Ordering::SeqCst);
+    let rt1 = MockRt {
+        objects: RefCell::new(open_objects.clone()),
+        remaining: Cell::new(64),
+        heap_mib: Cell::new(Some(40)),
+        trigger_heap_on_source_n: Cell::new(Some(OPEN_BUNDLE_MIN)),
+        source_gets: Cell::new(0),
+        trigger_heap_on_partial_get: Cell::new(false),
+    };
+    let store1 = Store {
+        runtime: &rt1,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx1 = Ctx {
+        store: &store1,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let mut state = State::default();
+    let step1 = ctx1
+        .build::<TrackFold>(
+            Job {
+                sources: open_sources.clone(),
+                partials: Vec::new(),
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state: &mut state,
+                covered: 0,
+                settled: 1_800_003_600,
+            }),
+        )
+        .unwrap();
+    assert!(matches!(step1, Step::Pending));
+    assert_eq!(ctx1.report.stopped, Some("heap"));
+    assert_eq!(ctx1.report.partials, 1);
+    assert!(ENCODE_OWNED_CALLED.load(Ordering::SeqCst));
+    assert!(!ENCODE_REF_CALLED.load(Ordering::SeqCst));
+    assert!(!rt1
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("open_bundle=")));
+
+    // 2. `prior_work` + `memory_stop()` triggered during `read_partial` defers before
+    //    `A::decode_packed` so the partial is not decoded on top of high memory.
+    DECODE_PACKED_CALLED.store(false, Ordering::SeqCst);
+    let partial_key = rt1
+        .objects
+        .borrow()
+        .keys()
+        .find(|k| k.contains("partial="))
+        .cloned()
+        .unwrap();
+    let rt2 = MockRt {
+        objects: RefCell::new(rt1.objects.borrow().clone()),
+        remaining: Cell::new(64),
+        heap_mib: Cell::new(Some(40)),
+        trigger_heap_on_source_n: Cell::new(None),
+        source_gets: Cell::new(0),
+        trigger_heap_on_partial_get: Cell::new(true),
+    };
+    let store2 = Store {
+        runtime: &rt2,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx2 = Ctx {
+        store: &store2,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    ctx2.report.sources = 1;
+    let step2 = ctx2
+        .build::<TrackFold>(
+            Job {
+                sources: open_sources.clone(),
+                partials: vec![partial_key.clone()],
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step2, Step::Pending));
+    assert_eq!(ctx2.report.stopped, Some("heap"));
+    assert!(!DECODE_PACKED_CALLED.load(Ordering::SeqCst));
+
+    // 3. `inventory_blocks > 0` counts as `prior_work` so multi-block catalog inventory walks
+    //    also defer on `memory_stop()` before decoding a partial on top of high memory.
+    DECODE_PACKED_CALLED.store(false, Ordering::SeqCst);
+    let rt3 = MockRt {
+        objects: RefCell::new(rt1.objects.borrow().clone()),
+        remaining: Cell::new(64),
+        heap_mib: Cell::new(Some(40)),
+        trigger_heap_on_source_n: Cell::new(None),
+        source_gets: Cell::new(0),
+        trigger_heap_on_partial_get: Cell::new(true),
+    };
+    let store3 = Store {
+        runtime: &rt3,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx3 = Ctx {
+        store: &store3,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        report: BundleReport {
+            inventory_blocks: 1,
+            ..BundleReport::default()
+        },
+        catalog: Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let step3 = ctx3
+        .build::<TrackFold>(
+            Job {
+                sources: open_sources,
+                partials: vec![partial_key],
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step3, Step::Pending));
+    assert_eq!(ctx3.report.stopped, Some("heap"));
+    assert!(!DECODE_PACKED_CALLED.load(Ordering::SeqCst));
+}
+
+#[test]
+fn acc_fold_projects_non_null_columns_per_row_group_with_exact_parity() {
+    let start = 1_800_000_000i64;
+    let mut src = Acc::new(Unit::Hour);
+    src.fold(rich_window(0), 1).unwrap();
+    src.prune();
+    let hour_bundle = src.write(start, Some(Unit::Hour), "hour").unwrap();
+
+    let meta =
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&hour_bundle))
+            .unwrap()
+            .metadata()
+            .clone();
+    assert!(meta.num_row_groups() > 1, "expected multiple row groups");
+    let saw_all_null_col = (0..meta.num_row_groups()).any(|rg| {
+        let rg_meta = meta.row_group(rg);
+        let rows = rg_meta.num_rows();
+        rows > 0
+            && (0..rg_meta.num_columns()).any(|col| {
+                rg_meta
+                    .column(col)
+                    .statistics()
+                    .and_then(|s| s.null_count_opt())
+                    .is_some_and(|nc| (nc as i64) >= rows)
+            })
+    });
+    assert!(
+        saw_all_null_col,
+        "expected sparse row groups with all-null columns"
+    );
+
+    let mut projected = Acc::new(Unit::Day);
+    projected.fold(hour_bundle.clone(), 1).unwrap();
+
+    // Compare against unprojected read across all columns of the same file.
+    let unprojected_builder =
+        ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(&hour_bundle))
+            .unwrap();
+    let reader = unprojected_builder.with_batch_size(1024).build().unwrap();
+    let mut unprojected = Acc::new(Unit::Day);
+    let mut seen = BTreeSet::new();
+    let mut seen_field_ips = BTreeMap::new();
+    let mut seen_groups = BTreeSet::new();
+    let mut seen_pivots = BTreeSet::new();
+    let mut saw_overview = false;
+    let mut empty_overview = true;
+    for batch in reader {
+        let batch = batch.unwrap();
+        let cols = Cols::new(&batch);
+        for i in 0..batch.num_rows() {
+            let Some(bundle) = cols.s(C::Bundle, i) else {
+                continue;
+            };
+            match bundle {
+                "overview" => {
+                    saw_overview = true;
+                    empty_overview &= cols.i(C::Requests, i) == Some(0);
+                }
+                "field_totals" => {
+                    seen.insert(cols.s(C::FieldName, i).unwrap_or_default().to_owned());
+                }
+                "field_ip_totals" => {
+                    let f = cols.s(C::FieldName, i).unwrap_or_default();
+                    let complete = matches!(
+                        cols.0[C::Truncated as usize],
+                        TypedCol::Bool(a) if a.is_valid(i) && !a.value(i)
+                    );
+                    seen_field_ips
+                        .entry(f.to_owned())
+                        .and_modify(|held| *held &= complete)
+                        .or_insert(complete);
+                }
+                "pivot_totals" => {
+                    if let Some(p) = cols.s(C::Pivot, i) {
+                        seen_pivots.insert(p.to_owned());
+                    }
+                }
+                "dim_totals" => {
+                    let g = cols.s(C::Value, i).unwrap_or_default();
+                    if let Some(g) = group_index(g).filter(|&idx| unprojected.holds(&GROUPS[idx])) {
+                        seen_groups
+                            .insert((g, cols.s(C::FieldName, i).unwrap_or_default().to_owned()));
+                    }
+                }
+                _ => {}
+            }
+            unprojected.fold_row(&cols, i, bundle);
+        }
+    }
+    for field in seen {
+        unprojected.fields.entry(field).or_default().sources += 1;
+    }
+    for (field, complete) in seen_field_ips {
+        let entry = unprojected.field_ip_sources.entry(field).or_insert(0);
+        if complete {
+            *entry += 1;
+        }
+    }
+    for (g, field) in seen_groups {
+        unprojected.group_acc(g, &field).sources += 1;
+    }
+    for pivot in seen_pivots {
+        unprojected.pivots.entry(pivot).or_default().sources += 1;
+    }
+    unprojected.sources += 1;
+    if saw_overview && empty_overview {
+        unprojected.empty_sources += 1;
+    }
+
+    assert_eq!(projected.sources, unprojected.sources);
+    assert_eq!(projected.empty_sources, unprojected.empty_sources);
+    assert_eq!(projected.fields.len(), unprojected.fields.len());
+    assert_eq!(
+        projected.write(start, Some(Unit::Day), "day").unwrap(),
+        unprojected.write(start, Some(Unit::Day), "day").unwrap(),
+    );
+}
+
+#[test]
+fn day_partial_keeps_nontimed_histograms_packed_and_matches_direct_day_bundle() {
+    let base = 1_800_000_000;
+    let h0 = merge(&[&rich_window(base)], base, Unit::Hour).unwrap();
+    let h1 = merge(&[&rich_window(base + HOUR_S)], base + HOUR_S, Unit::Hour).unwrap();
+
+    let mut day = Acc::new(Unit::Day);
+    day.fold(h0.clone(), 1).unwrap();
+    day.prune();
+    let packed = day.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+
+    let mut resumed = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
+    let dims_idx = group_index("dims").unwrap();
+    assert!(resumed.groups[dims_idx]
+        .values()
+        .flat_map(|g| g.values.values())
+        .flat_map(|rows| rows.values())
+        .flatten()
+        .any(|cell| matches!(cell, Cell::PackedHist(_))));
+
+    resumed.fold(h1.clone(), 1).unwrap();
+    resumed.prune();
+    assert!(resumed.groups[dims_idx]
+        .values()
+        .flat_map(|g| g.values.values())
+        .flat_map(|rows| rows.values())
+        .flatten()
+        .any(|cell| matches!(cell, Cell::PackedHist(_))));
+
+    let day_start = base - base.rem_euclid(DAY_S);
+    assert_eq!(
+        resumed.write(day_start, Some(Unit::Day), "day").unwrap(),
+        merge(&[&h0, &h1], day_start, Unit::Day).unwrap()
+    );
+}
+
+#[test]
+fn url_metrics_reads_packed_and_unpacked_histograms_identically() {
+    let mut ttfb = Hist::default();
+    ttfb.add(7_500_000);
+    let mut elapsed = Hist::default();
+    elapsed.add(10_111_570);
+    let ttfb_bytes = ttfb.to_bytes().unwrap().into_boxed_slice();
+    let elapsed_bytes = elapsed.to_bytes().unwrap().into_boxed_slice();
+
+    let unpacked = BTreeMap::from([(
+        0,
+        vec![
+            Cell::I(12),
+            Cell::I(12),
+            Cell::F(240_000.0),
+            Cell::I(12),
+            Cell::H(Box::new(ttfb)),
+            Cell::H(Box::new(elapsed)),
+        ],
+    )]);
+    let packed = BTreeMap::from([(
+        0,
+        vec![
+            Cell::I(12),
+            Cell::I(12),
+            Cell::F(240_000.0),
+            Cell::I(12),
+            Cell::PackedHist(ttfb_bytes),
+            Cell::PackedHist(elapsed_bytes),
+        ],
+    )]);
+    assert_eq!(
+        GroupAcc::url_metrics(&packed),
+        GroupAcc::url_metrics(&unpacked)
+    );
+    assert_eq!(
+        GroupAcc::url_metrics(&packed),
+        (12, 10_111_570, 20_000, 7_500_000)
+    );
+}
+
+#[test]
+fn chunked_sink_caps_chunk_len_and_capacity_at_limit() {
+    use std::io::Write;
+    let limit = 4096;
+    let mut sink = ChunkedSink::new(limit).unwrap();
+    let payload = vec![0x5a_u8; limit * 3 + 123];
+    sink.write_all(&payload).unwrap();
+    let objects = sink.finish(payload.len()).unwrap();
+    assert_eq!(objects.len(), 4);
+    for (idx, chunk) in objects.iter().enumerate() {
+        assert!(chunk.len() <= limit, "chunk {idx} len {}", chunk.len());
+        assert!(
+            chunk.capacity() <= limit,
+            "chunk {idx} capacity {}",
+            chunk.capacity()
+        );
+    }
+    assert_eq!(objects[0].len(), limit);
+    assert_eq!(objects[1].len(), limit);
+    assert_eq!(objects[2].len(), limit);
+    assert_eq!(objects[3].len(), 123 + PACKED_HEAD);
+}

@@ -1,0 +1,383 @@
+use super::merge::{Acc, Fold};
+use crate::ingest::storage::Object;
+use std::{cmp::Ordering, collections::BTreeMap};
+
+/// Values kept per field in an hour bundle (fla `TOP_K`).
+pub const HOUR_TOP_K: usize = 500;
+/// Values kept per field in a day bundle (fla `DAY_BUNDLE_TOP_K`).
+pub const DAY_TOP_K: usize = 500;
+/// URLs written in a day bundle for `urls/url` (/performance and /origin Slowest URLs).
+pub const DAY_URL_K: usize = 1000;
+/// ASNs a day bundle writes per `series5` bucket set: the 30 a page shows by default.
+pub const SERIES_ASN_TOP_K: usize = 30;
+/// Cities a day bundle writes in `series5` (the /network map).
+pub const SERIES_CITY_TOP_K: usize = 50;
+/// Sources folded per execution, which bounds heap and time per build step.
+pub const MAX_SOURCES: usize = 16;
+/// Backend calls kept in reserve by `admin::logs::bundle_stage` so each Compute execution
+/// stays <= 22 of Compute's 32-call limit (stopping work at <= 20 calls, plus state CAS and
+/// stage tail) and bounds per-execution fold vCPU well under 1,000 ms while still leaving
+/// enough headroom for `bundle_stage` to run after earlier stages in a shared tick.
+pub const STAGE_CALL_RESERVE: u32 = 11;
+/// Backend calls kept in reserve by a chained `summary_bundle` worker execution (which starts
+/// with its own fresh 32-call budget and no sibling maintenance stages).
+pub const WORKER_CALL_RESERVE: u32 = 6;
+/// Folds an open-hour turn reserves backend calls for before it starts; it folds on while
+/// calls and vCPU allow.
+pub(super) const OPEN_BATCH_SOURCES: usize = 8;
+/// Minimum new closed windows in an open hour before writing an `open_bundle=` Parquet snapshot.
+pub(super) const OPEN_BUNDLE_MIN: usize = 6;
+/// An hour is closed once ingest has listed raw objects this long past its end plus the log
+/// period, so its windows are all written (late ones are caught by the revisit).
+pub const CLOSE_SLACK_S: i64 = 600;
+/// A fresh state starts this many days back (or the request retention, if shorter).
+pub const LOOKBACK_DAYS: i64 = 7;
+/// Bundled hours this far behind the forward cursor are re-listed for late windows ...
+pub const REVISIT_S: i64 = 48 * 3600;
+/// ... this often.
+pub const REVISIT_INTERVAL_S: i64 = 6 * 3600;
+/// A replaced bundle is deleted this long after its replacement is written, so a reader that
+/// listed it can still read it.
+pub const RETIRE_GRACE_S: i64 = 600;
+/// Catalog bundles are checked for a missing file at most this often (one listing).
+pub const HEAL_INTERVAL_S: i64 = 300;
+pub const STATE_KEY: &str = "summary:bundle_state";
+/// The CMCD bundler's state.
+pub const CMCD_STATE_KEY: &str = "summary:cmcd_bundle_state";
+/// The RUM bundler's state.
+pub const RUM_STATE_KEY: &str = "summary:rum_bundle_state";
+pub(super) const TABLE: &str = "request";
+pub(super) const CMCD_TABLE: &str = "cmcd_summary";
+pub(super) const RUM_TABLE: &str = "rum";
+pub(super) const HOUR_S: i64 = 3600;
+pub(super) const DAY_S: i64 = 86_400;
+/// Stop starting work this far into the execution; the Compute limit is 60 s.
+pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
+/// Stop folding once this much vCPU is spent; leaves wide headroom for parquet/zstd write under 1,000 ms.
+pub const VCPU_STOP_MS: u64 = 500;
+/// Upper bound for predicted fold cost before writing a partial.
+pub const WRITE_VCPU_STOP_MS: u64 = 530;
+/// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.
+pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 435;
+/// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
+pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 600;
+/// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
+/// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 1,000ms.
+pub const DAY_VCPU_STOP_MS: u64 = 350;
+pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
+/// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
+pub(super) const HEAP_STOP_MIB: u32 = 56;
+/// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 80 * 1024 * 1024;
+/// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
+pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The fingerprint a `partial=` name carries: its windows, state layout and catalog plan, so a
+/// partial written by a build with another plan is never a candidate. Its decode reads
+/// fields by position and can misread such a partial, or fail on it every execution.
+pub(super) fn partial_fp<'a>(layout: &str, names: impl IntoIterator<Item = &'a str>) -> u64 {
+    compute_common::crypto::fnv1a64(
+        layout.bytes().chain(*b"\n").chain(
+            names
+                .into_iter()
+                .flat_map(|name| name.bytes().chain(*b"\n")),
+        ),
+    )
+}
+
+/// [`partial_fp`] of a request summary partial.
+pub fn partial_fingerprint<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    partial_fp(&Acc::layout(), names)
+}
+
+/// `{scope}processed/summary_bundle/{table}/`, holding hour and day bundles.
+pub fn bundle_prefix(scope: &str, table: &str) -> String {
+    format!("{scope}processed/summary_bundle/{table}/")
+}
+
+/// FNV-1a 64 over each file name followed by `\n`, in the order given (callers sort).
+pub fn fingerprint<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    compute_common::crypto::fnv1a64(
+        names
+            .into_iter()
+            .flat_map(|name| name.bytes().chain(*b"\n")),
+    )
+}
+
+pub(super) fn file_name(key: &str) -> &str {
+    crate::ingest::file_name(key)
+}
+
+/// `year=Y/month=M/day=D/` of `ts`.
+pub fn day_dir(ts: i64) -> String {
+    crate::ingest::day_dir(ts)
+}
+
+/// Rows from a source name's `-n{rows}` suffix; 0 when absent.
+pub(super) fn name_rows(key: &str) -> u64 {
+    crate::ingest::parse_name_rows(key).unwrap_or(0)
+}
+
+pub(super) fn names(keys: &[String]) -> Vec<&str> {
+    let mut names: Vec<&str> = keys.iter().map(|k| file_name(k)).collect();
+    names.sort_unstable();
+    names
+}
+
+fn covering(names: &[&str], rows: u64) -> String {
+    format!(
+        "c{}-n{rows}-h{:016x}.parquet",
+        names.len(),
+        fingerprint(names.iter().copied())
+    )
+}
+
+/// The hour bundle covering the window summaries `windows` of the hour at `hour_start`.
+pub fn hour_bundle_key(hour_prefix: &str, hour_start: i64, windows: &[String]) -> String {
+    let rows = windows.iter().map(|k| name_rows(k)).sum();
+    format!(
+        "{hour_prefix}{}hour_bundle={:02}-{}",
+        day_dir(hour_start),
+        hour_start.rem_euclid(DAY_S) / HOUR_S,
+        covering(&names(windows), rows)
+    )
+}
+
+/// The open-hour partial bundle covering `windows` up to `end_ms` (milliseconds).
+pub fn open_bundle_key(
+    hour_prefix: &str,
+    hour_start: i64,
+    end_ms: i64,
+    windows: &[String],
+) -> String {
+    let rows = windows.iter().map(|k| name_rows(k)).sum();
+    format!(
+        "{hour_prefix}{}open_bundle={:02}-{end_ms}-{}",
+        day_dir(hour_start),
+        hour_start.rem_euclid(DAY_S) / HOUR_S,
+        covering(&names(windows), rows)
+    )
+}
+
+/// The day bundle covering the hour bundles `hours` of the day at `day_start`.
+pub fn day_bundle_key(day_prefix: &str, day_start: i64, hours: &[String]) -> String {
+    let rows = hours.iter().map(|k| name_rows(k)).sum();
+    format!(
+        "{day_prefix}{}day_bundle={}",
+        day_dir(day_start),
+        covering(&names(hours), rows)
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameKind {
+    Hour,
+    Open,
+    Day,
+    Partial,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleName {
+    pub kind: NameKind,
+    /// The hour (`HH`) of an hour/open bundle, the day of month of a day bundle, 0 for a partial.
+    pub unit: u32,
+    /// End timestamp in milliseconds for `NameKind::Open`.
+    pub end_ms: Option<i64>,
+    pub count: usize,
+    pub rows: u64,
+    pub fp: u64,
+}
+
+/// Parses an hour bundle, open bundle, day bundle or partial key.
+pub fn parse_name(key: &str) -> Option<BundleName> {
+    let name = file_name(key).strip_suffix(".parquet")?;
+    let (kind, unit, end_ms, rest) = if let Some(rest) = name.strip_prefix("hour_bundle=") {
+        let (hh, rest) = rest.split_once('-')?;
+        (NameKind::Hour, hh.parse().ok()?, None, rest)
+    } else if let Some(rest) = name.strip_prefix("open_bundle=") {
+        let (hh, rest) = rest.split_once('-')?;
+        let (end_ms_str, rest) = rest.split_once('-')?;
+        let end_ms: i64 = end_ms_str.parse().ok()?;
+        (NameKind::Open, hh.parse().ok()?, Some(end_ms), rest)
+    } else if let Some(rest) = name.strip_prefix("day_bundle=") {
+        let day = key.rsplit('/').nth(1)?.strip_prefix("day=")?.parse().ok()?;
+        (NameKind::Day, day, None, rest)
+    } else {
+        (NameKind::Partial, 0, None, name.strip_prefix("partial=")?)
+    };
+    let mut parts = rest.split('-');
+    let count = parts.next()?.strip_prefix('c')?.parse().ok()?;
+    let rows = parts.next()?.strip_prefix('n')?.parse().ok()?;
+    let fp = u64::from_str_radix(parts.next()?.strip_prefix('h')?, 16).ok()?;
+    if parts.next().is_some() || (matches!(kind, NameKind::Hour | NameKind::Open) && unit > 23) {
+        return None;
+    }
+    Some(BundleName {
+        kind,
+        unit,
+        end_ms,
+        count,
+        rows,
+        fp,
+    })
+}
+
+/// What a reader reads for one closed hour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HourView {
+    /// The hour bundle that covers the listed windows it was built from.
+    pub bundle: Option<String>,
+    /// Window summaries to read as well: every window without a valid bundle, else the late
+    /// windows written after it.
+    pub windows: Vec<String>,
+}
+
+fn newest_first(a: &Object, b: &Object) -> Ordering {
+    b.last_modified
+        .cmp(&a.last_modified)
+        .then_with(|| b.key.cmp(&a.key))
+}
+
+/// Resolves hour `hour` from a LIST of its window folder (`windows`) and a LIST of its day's
+/// `summary_bundle` folder (`bundles`). A bundle is valid when the windows listed no later than
+/// its `LastModified` are exactly its sources (`c` and `fp`); later windows are read on top. With
+/// no valid bundle every window is read.
+pub fn hour_view(hour: u32, windows: &[Object], bundles: &[Object]) -> HourView {
+    hour_view_marked("summary=", hour, windows, bundles)
+}
+
+/// [`hour_view`] over window files whose names start with `marker` (`window=` for CMCD).
+pub fn hour_view_marked(
+    marker: &str,
+    hour: u32,
+    windows: &[Object],
+    bundles: &[Object],
+) -> HourView {
+    let windows: Vec<&Object> = windows
+        .iter()
+        .filter(|o| file_name(&o.key).starts_with(marker))
+        .collect();
+    let mut candidates: Vec<&Object> = bundles
+        .iter()
+        .filter(|o| parse_name(&o.key).is_some_and(|n| n.kind == NameKind::Hour && n.unit == hour))
+        .collect();
+    candidates.sort_by(|a, b| newest_first(a, b));
+    for bundle in candidates {
+        let name = parse_name(&bundle.key).expect("filtered");
+        let (covered, late): (Vec<&Object>, Vec<&Object>) =
+            windows
+                .iter()
+                .partition(|w| match (&w.last_modified, &bundle.last_modified) {
+                    (Some(w), Some(b)) => w <= b,
+                    _ => true,
+                });
+        let mut covered: Vec<&str> = covered.iter().map(|o| file_name(&o.key)).collect();
+        covered.sort_unstable();
+        if covered.len() == name.count && fingerprint(covered.iter().copied()) == name.fp {
+            return HourView {
+                bundle: Some(bundle.key.clone()),
+                windows: late.iter().map(|o| o.key.clone()).collect(),
+            };
+        }
+    }
+    HourView {
+        bundle: None,
+        windows: windows.iter().map(|o| o.key.clone()).collect(),
+    }
+}
+
+/// Resolves an hour without a valid hour bundle from its `open_bundle=` snapshots: an open
+/// bundle covers the name-order prefix of the hour's windows it was built from, so it is valid
+/// when the first `c` listed window names match its fingerprint; the windows after that prefix
+/// are read on top. The valid snapshot covering the most windows wins.
+pub fn open_view_marked(
+    marker: &str,
+    hour: u32,
+    windows: &[Object],
+    bundles: &[Object],
+) -> Option<HourView> {
+    let mut names: Vec<&str> = windows
+        .iter()
+        .map(|o| file_name(&o.key))
+        .filter(|n| n.starts_with(marker))
+        .collect();
+    names.sort_unstable();
+    let mut candidates: Vec<(usize, &Object)> = bundles
+        .iter()
+        .filter_map(|o| {
+            parse_name(&o.key)
+                .filter(|n| n.kind == NameKind::Open && n.unit == hour && n.count <= names.len())
+                .filter(|n| fingerprint(names[..n.count].iter().copied()) == n.fp)
+                .map(|n| (n.count, o))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(a.1, b.1)));
+    let (count, bundle) = candidates.into_iter().next()?;
+    let rest = &names[count..];
+    Some(HourView {
+        bundle: Some(bundle.key.clone()),
+        windows: windows
+            .iter()
+            .filter(|o| rest.binary_search(&file_name(&o.key)).is_ok())
+            .map(|o| o.key.clone())
+            .collect(),
+    })
+}
+
+/// The current hour bundle per hour of a `summary_bundle` day folder listing: the newest by
+/// `LastModified` (a replaced bundle lingers for [`RETIRE_GRACE_S`]).
+pub fn current_hours(listing: &[Object]) -> BTreeMap<u32, Object> {
+    let mut out: BTreeMap<u32, Object> = BTreeMap::new();
+    for o in listing {
+        let Some(name) = parse_name(&o.key).filter(|n| n.kind == NameKind::Hour) else {
+            continue;
+        };
+        match out.get(&name.unit) {
+            Some(cur) if newest_first(o, cur) != Ordering::Less => {}
+            _ => {
+                out.insert(name.unit, o.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The day bundle that covers exactly the current hour bundles of its day, if any, from a LIST
+/// of the day's `summary_bundle` folder.
+pub fn day_view(listing: &[Object]) -> Option<String> {
+    let current = current_hours(listing);
+    let mut names: Vec<&str> = current.values().map(|o| file_name(&o.key)).collect();
+    names.sort_unstable();
+    let fp = fingerprint(names.iter().copied());
+    let mut days: Vec<&Object> = listing
+        .iter()
+        .filter(|o| parse_name(&o.key).is_some_and(|n| n.kind == NameKind::Day))
+        .collect();
+    days.sort_by(|a, b| newest_first(a, b));
+    days.into_iter()
+        .find(|o| parse_name(&o.key).is_some_and(|n| n.count == names.len() && n.fp == fp))
+        .map(|o| o.key.clone())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Hour,
+    Day,
+}
+
+impl Unit {
+    pub(super) fn top_k(self) -> usize {
+        match self {
+            Unit::Hour => HOUR_TOP_K,
+            Unit::Day => DAY_TOP_K,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Unit::Hour => "hour",
+            Unit::Day => "day",
+        }
+    }
+}

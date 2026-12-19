@@ -1,0 +1,75 @@
+//! Hour and day summary bundles: the `summary_bundle` maintenance stage merges a
+//! closed hour's per-window summaries ([`super::summary`]) into one hour bundle, then a closed
+//! day's hour bundles into one day bundle, like fla v3's `hour_bundled`/`day_bundled` rollups.
+//! The open hour gets a rolling `open_bundle=` snapshot whose catalog coverage lists its exact
+//! windows; the browser merges it with the windows it does not cover.
+//!
+//! Layout, under `{scope}processed/`:
+//! - windows: `summary/{table}/year=Y/month=M/day=D/hour=HH/summary={a}-{b}-{plan}s{shard}-n{rows}.parquet`
+//! - hour: `summary_bundle/{table}/year=Y/month=M/day=D/hour_bundle=HH-c{n}-n{rows}-h{fp}.parquet`
+//! - day: `summary_bundle/{table}/year=Y/month=M/day=D/day_bundle=c{n}-n{rows}-h{fp}.parquet`
+//! - resumable partials (never read by readers): `partial=c{k}-n{rows}-h{fp}.parquet` in the
+//!   hour's window folder (hour builds) or the day's `summary_bundle` folder (day builds). The
+//!   state is zstd-compressed and split so no object passes `CDN_READ_LIMIT`: the head holds the
+//!   first slice, `partial=c{k}-n{rows}-h{fp}-p{i}.parquet` the rest. A partial's `fp` also
+//!   covers the fold's state layout ([`keys::partial_fp`]), so one from another layout is never
+//!   resumed; it goes with the other stale partials at the next write. One whose bytes do not
+//!   decode is deleted at once; one that cannot be read is reported and skipped.
+//!
+//! A day's hour and day bundles share one folder, so one LIST resolves a closed day and one
+//! retention dataset covers both.
+//!
+//! `c` counts the sources, `n` sums their `-n` rows, and `fp` is [`fingerprint`] over the sorted
+//! source file names, so a name says exactly which sources it covers and the same sources always
+//! give the same key and bytes. Hour sources are window summaries; day sources are hour bundles.
+//!
+//! Merge: sums add, min/max keep min/max, HLL sketches max-merge, `sessions` merge by
+//! `(ip, ja4)`, `time_series` sums per minute and `overview` keeps one row per hour. Sources fold
+//! one at a time in name order and the state is cut after each fold to `summary::TOP_K` values per
+//! field (sketches for the top `summary::IP_TOP_K`, only for `summary::IP_SKETCH_FIELDS`; older
+//! sources' other sketches are dropped), `SESSION_K` sessions and `DIM_K` values per
+//! dim, so a build resumed from a partial gives the same bytes as one that never stopped. The
+//! bundle keeps the top [`HOUR_TOP_K`]/[`DAY_TOP_K`] values per field by `(count desc, value
+//! asc)`; `field_totals.truncated` marks any field that lost values.
+//!
+//! v3 groups (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`, `origin`,
+//! `urls`, `quality`, `ins_url`, `ins_ip`, `ins_lat`, `ins_asn`, `shield_routes`,
+//! `filtered_rollups`) sum per value, histograms add bucket-wise,
+//! and `series5`/`bins` buckets floor to 5 minutes (hour) or an hour (day). `series1` (/origin's
+//! per-minute series) keeps minutes in an hour bundle and is left out of a day bundle. Folding keeps 4x
+//! candidates (`DIM_K`, `summary::SERIES_ASN_K`, `summary::SERIES_CITY_K`) by summed requests.
+//! An hour bundle writes all of them, because day bundles fold hour bundles; a day bundle writes
+//! its top [`DAY_TOP_K`] ([`SERIES_ASN_TOP_K`] for `series5` ASNs, [`SERIES_CITY_TOP_K`] for
+//! `series5` cities). `dim_totals.truncated` marks a group field that
+//! lost values, whose counts are then lower bounds. Groups added after version 3 shipped
+//! (including /security, /fastly-value, /insights, /shielding, `asset_urls`, and
+//! `filtered_rollups`) are written only when every source
+//! carried their `dim_totals` presence mark, so a bundle over older windows lacks them and readers
+//! fall back to raw, as with `_ref_stem`. `sample` keeps the
+//! `summary::SAMPLE_K` rows with the smallest `sample_key`. A source of another summary version
+//! makes the bundle `mixed`, which readers treat as unknown.
+
+mod driver;
+mod keys;
+mod merge;
+mod partial_io;
+#[cfg(test)]
+mod tests;
+
+pub(super) use driver::handle_authorized_worker;
+pub use driver::{
+    bundle_datasets, cmcd_summary_bundle, rum_summary_bundle, summary_bundle, BundleReport,
+    DatasetReports, WorkerBundleReport, WorkerDatasetReports,
+};
+pub use keys::{
+    bundle_prefix, current_hours, day_bundle_key, day_dir, day_view, fingerprint, hour_bundle_key,
+    hour_view, hour_view_marked, open_bundle_key, open_view_marked, parse_name,
+    partial_fingerprint, BundleName, HourView, NameKind, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY,
+    DAY_TOP_K, DAY_URL_K, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
+    HEAL_INTERVAL_S, HOUR_TOP_K, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES,
+    RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, SERIES_ASN_TOP_K,
+    SERIES_CITY_TOP_K, STAGE_CALL_RESERVE, STATE_KEY, VCPU_STOP_MS, WORKER_CALL_RESERVE,
+    WRITE_VCPU_STOP_MS,
+};
+pub use merge::merge;
+pub(super) use merge::{EDGE_SEGMENTS, EDGE_SEGMENT_CAP, MAX_EDGE_PREFIXES, SHIELD_ROUTE_PROOF};

@@ -1,0 +1,2580 @@
+use super::{
+    keys::{Unit, DAY_TOP_K, DAY_URL_K, HOUR_S, SERIES_ASN_TOP_K, SERIES_CITY_TOP_K},
+    partial_io::{pack_partial_owned, unpack_partial, PARTIAL_MAGIC, PARTIAL_VERSION},
+};
+use crate::ingest::{
+    cmcd_summary,
+    convert::FastMap,
+    hist::Hist,
+    request_plan::current_request_catalog_plan_id,
+    rum_summary,
+    summary::{self, Hll, Out, Ty, C, COLS, DIMS, V},
+};
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
+};
+use parquet::{
+    arrow::{
+        arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder},
+        ProjectionMask,
+    },
+    file::metadata::KeyValue,
+};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap},
+};
+
+/// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
+/// 111-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
+pub(super) const MAX_SUMMARY_RG_ROWS: usize = 4_096;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Cell {
+    Null,
+    I(i64),
+    F(f64),
+    S(String),
+    /// A non-empty latency histogram.
+    H(Box<Hist>),
+    /// Prior time buckets rarely overlap the next fold. Keep their validated bytes compact.
+    PackedHist(Box<[u8]>),
+    /// An HLL++ distinct-item sketch.
+    Sketch(Box<Hll>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Op {
+    Sum,
+    Min,
+    Max,
+    /// Histograms add bucket by bucket.
+    Merge,
+    /// HLL++ sketches union register-by-register.
+    MergeHll,
+}
+
+use Op::{Max, Merge, MergeHll, Min, Sum};
+
+const TS_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Status4xx, Sum),
+    (C::Status5xx, Sum),
+    (C::Hits, Sum),
+    (C::MissRequests, Sum),
+    (C::CacheTotal, Sum),
+    (C::RespBytesSum, Sum),
+    (C::TtfbSum, Sum),
+    (C::TtfbCount, Sum),
+];
+
+pub(super) const OV_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::HitRequests, Sum),
+    (C::MissRequests, Sum),
+    (C::PassRequests, Sum),
+    (C::SynthRequests, Sum),
+    (C::OriginRequests, Sum),
+    (C::BandwidthSaved, Sum),
+    (C::TotalBandwidth, Sum),
+    (C::ShieldHits, Sum),
+    (C::ShieldTotal, Sum),
+    (C::ThreatsBlocked, Sum),
+    (C::HitElapsedSum, Sum),
+    (C::HitElapsedCount, Sum),
+    (C::MissElapsedSum, Sum),
+    (C::MissElapsedCount, Sum),
+    (C::HitTtfbSum, Sum),
+    (C::HitTtfbCount, Sum),
+    (C::MissTtfbSum, Sum),
+    (C::MissTtfbCount, Sum),
+    (C::WaterfallCount, Sum),
+    (C::EdgeProcessingSum, Sum),
+    (C::OriginWaitSum, Sum),
+    (C::OriginDownloadSum, Sum),
+    (C::ClientDownloadSum, Sum),
+    (C::TtfbHist, Merge),
+    (C::ElapsedHist, Merge),
+    (C::RttHist, Merge),
+    (C::OttfbHist, Merge),
+    (C::OttlbHist, Merge),
+    (C::WaterfallFirstByteCount, Sum),
+    (C::WaterfallLastByteCount, Sum),
+];
+
+const SESSION_COLS: &[(C, Op)] = &[
+    (C::FirstTs, Min),
+    (C::LastTs, Max),
+    (C::ReqCount, Sum),
+    (C::Country, Min),
+    (C::Asn, Min),
+    (C::Reqs4xx, Sum),
+    (C::Reqs5xx, Sum),
+    (C::TotalBytes, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::EdgeCount, Sum),
+    (C::ShieldCount, Sum),
+    (C::UaMin, Min),
+    (C::EdgeSidMax, Max),
+    (C::CmcdCount, Sum),
+];
+/// Index of `req_count` in `SESSION_COLS`.
+const SESSION_REQS: usize = 2;
+
+const DIM_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Errors, Sum),
+    (C::CacheHits, Sum),
+    (C::MissRequests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::LatUsSum, Sum),
+    (C::LatUsCount, Sum),
+    (C::Ost5xxCount, Sum),
+    (C::OstTotalCount, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::Status5xx, Sum),
+    (C::CwndSum, Sum),
+    (C::CwndCount, Sum),
+    (C::RttvarSum, Sum),
+    (C::RttvarCount, Sum),
+    (C::RetransCount, Sum),
+    (C::LatSum, Sum),
+    (C::LonSum, Sum),
+    (C::GeoCount, Sum),
+    (C::Label, Min),
+    (C::TtfbHist, Merge),
+    (C::RttHist, Merge),
+    (C::OttfbHist, Merge),
+    (C::OttlbHist, Merge),
+];
+
+pub(super) const SERIES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Status5xx, Sum),
+    (C::RespBytesSum, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::LatSum, Sum),
+    (C::LonSum, Sum),
+    (C::GeoCount, Sum),
+    (C::Label, Min),
+    (C::TtfbHist, Merge),
+    (C::ElapsedHist, Merge),
+    (C::RttHist, Merge),
+    (C::OttfbHist, Merge),
+    (C::OttlbHist, Merge),
+];
+
+const BIN_COLS: &[(C, Op)] = &[(C::Requests, Sum)];
+
+const TRANSPORT_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::Count, Sum),
+    (C::RespBytesSum, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::DeliveryRateSum, Sum),
+    (C::DeliveryRateCount, Sum),
+    (C::RetransCount, Sum),
+    (C::RttHist, Merge),
+];
+
+const ORIGIN_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::MissRequests, Sum),
+    (C::PassRequests, Sum),
+    (C::Ost5xxCount, Sum),
+    (C::OstTotalCount, Sum),
+    (C::TtfbHist, Merge),
+    (C::OttlbHist, Merge),
+    (C::OverheadHist, Merge),
+    (C::ObytesHist, Merge),
+];
+
+const URL_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::ElapsedSum, Sum),
+    (C::ElapsedCount, Sum),
+    (C::TtfbHist, Merge),
+    (C::ElapsedHist, Merge),
+];
+
+const QUALITY_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::RttvarSum, Sum),
+    (C::RttvarCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::ThroughputSum, Sum),
+    (C::ThroughputCount, Sum),
+];
+
+const ASSET_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::TtfbSum, Sum),
+    (C::OriginWaitSum, Sum),
+    (C::OriginRequests, Sum),
+];
+const ASSET_URL_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::StatusMin, Min),
+    (C::TtlSum, Sum),
+];
+
+const HEADER_IP_COLS: &[(C, Op)] = &[(C::ValueMax, Max)];
+
+const BOT_UA_COLS: &[(C, Op)] = &[(C::RespBytesSum, Sum), (C::Requests, Sum), (C::Count, Sum)];
+
+const CRAWLER_UA_COLS: &[(C, Op)] = &[(C::Requests, Sum), (C::RespBytesSum, Sum)];
+
+const TLS_FP_COLS: &[(C, Op)] = &[(C::Requests, Sum), (C::Count, Sum)];
+
+const VALUE_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::Count, Sum),
+    (C::ElapsedSum, Sum),
+    (C::ElapsedCount, Sum),
+    (C::IoInSum, Sum),
+    (C::IoOutSum, Sum),
+    (C::RatioSum, Sum),
+    (C::RatioCount, Sum),
+];
+
+/// One row per sample key (`value`); `requests` is always 1, so ranking keeps the smallest keys.
+/// Floats have no `Min`, so they keep the first source's value, like the strings' `Min` keeps
+/// one of equal rows.
+const PROXY_COLS: &[(C, Op)] = &[
+    (C::Requests, Min),
+    (C::Ip, Min),
+    (C::Asn, Min),
+    (C::RttMin, Min),
+    (C::TcpRtt, Min),
+    (C::LatSum, Min),
+    (C::LonSum, Min),
+    (C::Pop, Min),
+    (C::Country, Min),
+    (C::Label, Min),
+];
+
+const SAMPLE_COLS: &[(C, Op)] = &[
+    (C::Value, Min),
+    (C::TtfbSum, Sum),
+    (C::ElapsedUs, Sum),
+    (C::OttfbUs, Sum),
+    (C::RttSum, Sum),
+];
+
+/// `ins_url` (`url` field): `Status5xx` is `status >= 500`; `HitRequests`/`MissRequests`/
+/// `PassRequests` count the classified cache outcome of the raw `cache` column.
+const INS_URL_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Errors, Sum),
+    (C::Status5xx, Sum),
+    (C::HitRequests, Sum),
+    (C::MissRequests, Sum),
+    (C::PassRequests, Sum),
+    (C::Count, Sum),
+];
+
+/// `ins_ip` (`ip` baseline, `ip_win` window-side auth/404/request counts + HLL path sketches,
+/// plus `stale_browser`, `ip_ls`, `ip_odc`, `ip_ca`, `ip_sh`, `rfd_ja4`, `rfd_ja3`).
+const INS_IP_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::Errors, Sum),
+    (C::Count, Sum),
+    (C::AuthAttempts, Sum),
+    (C::IpTotalReqs, Sum),
+    (C::ElapsedSum, Sum),
+    (C::AuthPathSketch, MergeHll),
+    (C::NotFoundPathSketch, MergeHll),
+    (C::ElapsedHist, Merge),
+];
+
+/// `ins_lat` (`city`, `pop`, `metro_dr`, and `asn_metro` fields): /insights latency and delivery baselines (`ElapsedHist` in µs).
+const INS_LAT_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::ElapsedCount, Sum),
+    (C::ElapsedHist, Merge),
+];
+
+/// `ins_asn` (`asn`, `health`, and `c_type_mix` fields): ASN hosting share, network health, and content-type mix baselines for /insights.
+const INS_ASN_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::Count, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::RttvarSum, Sum),
+    (C::RttvarCount, Sum),
+    (C::RetransSum, Sum),
+    (C::RetransCount, Sum),
+];
+
+/// `shield_routes` (`route` field): edge `rid` to shield `prid`;
+/// `OverheadHist` holds `(edge_ottfb_us - shield_ottfb_us)` and `Errors` counts negative deltas.
+const SHIELD_ROUTES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::OverheadHist, Merge),
+    (C::Errors, Sum),
+];
+
+const FILTERED_ROLLUPS_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Count, Sum),
+    (C::Errors, Sum),
+    (C::Status5xx, Sum),
+    (C::CacheHits, Sum),
+    (C::HitRequests, Sum),
+    (C::MissRequests, Sum),
+    (C::PassRequests, Sum),
+    (C::ErrorRequests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::LatUsSum, Sum),
+    (C::LatUsCount, Sum),
+    (C::Ost5xxCount, Sum),
+    (C::OstTotalCount, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::CwndSum, Sum),
+    (C::CwndCount, Sum),
+    (C::RttvarSum, Sum),
+    (C::RttvarCount, Sum),
+    (C::RetransCount, Sum),
+    (C::ElapsedSum, Sum),
+    (C::ElapsedCount, Sum),
+    (C::DeliveryRateSum, Sum),
+    (C::DeliveryRateCount, Sum),
+    (C::TtfbHist, Merge),
+    (C::ElapsedHist, Merge),
+    (C::RttHist, Merge),
+    (C::OttfbHist, Merge),
+    (C::OttlbHist, Merge),
+];
+
+/// A bundle of `(field, value)` rows that sum per value (and, when `timed`, per bucket), cut to
+/// the values with the most requests (`cols[0]`) and counted in `dim_totals`.
+pub(super) struct Group {
+    pub(super) name: &'static str,
+    pub(super) cols: &'static [(C, Op)],
+    pub(super) timed: bool,
+    /// Field write order; others follow by name.
+    pub(super) fields: &'static [&'static str],
+    /// Fields newer than some version-3 summaries: written only when every source has them
+    /// (a `dim_totals` row), so a mix with older sources reads as absent, not as a partial sum.
+    pub(super) gated: &'static [&'static str],
+}
+
+/// The group of per-minute /origin rows: kept at minutes in hour bundles and dropped from day
+/// bundles, which no sub-five-minute series reads.
+const MINUTE_GROUP: &str = "series1";
+
+const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::TtfbHist, Merge),
+    (C::OttlbHist, Merge),
+];
+
+pub(super) const GROUPS: [Group; 23] = [
+    Group {
+        name: "dims",
+        cols: DIM_COLS,
+        timed: false,
+        fields: DIMS,
+        gated: &[],
+    },
+    Group {
+        name: "series5",
+        cols: SERIES_COLS,
+        timed: true,
+        fields: &[
+            "overall",
+            "proto",
+            "asn",
+            "city",
+            summary::METRO_CITY,
+            "origin",
+        ],
+        gated: &["origin", "city", summary::METRO_CITY],
+    },
+    Group {
+        name: MINUTE_GROUP,
+        cols: ORIGIN_SERIES_COLS,
+        timed: true,
+        fields: &["origin"],
+        gated: &["origin"],
+    },
+    Group {
+        name: "bins",
+        cols: BIN_COLS,
+        timed: true,
+        fields: &["req_header_size", "verified_bot"],
+        gated: &[],
+    },
+    Group {
+        name: "assets",
+        cols: ASSET_COLS,
+        timed: false,
+        fields: &["asset"],
+        gated: &[],
+    },
+    Group {
+        name: "transport",
+        cols: TRANSPORT_COLS,
+        timed: false,
+        fields: &["overall", "proto", "connection"],
+        gated: &["overall", "proto", "connection"],
+    },
+    Group {
+        name: "origin",
+        cols: ORIGIN_COLS,
+        timed: false,
+        fields: &["overall", "edge", "pop"],
+        gated: &["overall", "edge", "pop"],
+    },
+    Group {
+        name: "urls",
+        cols: URL_COLS,
+        timed: false,
+        fields: &["url", "asn", "ttl_bucket"],
+        gated: &["url", "asn", "ttl_bucket"],
+    },
+    Group {
+        name: "quality",
+        cols: QUALITY_COLS,
+        timed: false,
+        fields: &["overall", "asn", "region"],
+        gated: &["overall", "asn", "region"],
+    },
+    Group {
+        name: "header_ip",
+        cols: HEADER_IP_COLS,
+        timed: false,
+        fields: &["ip"],
+        gated: &["ip"],
+    },
+    Group {
+        name: "crawler_ua",
+        cols: CRAWLER_UA_COLS,
+        timed: false,
+        fields: &["ua"],
+        gated: &["ua"],
+    },
+    Group {
+        name: "bot_ua",
+        cols: BOT_UA_COLS,
+        timed: false,
+        fields: &["ua"],
+        gated: &["ua"],
+    },
+    Group {
+        name: "tls_fp",
+        cols: TLS_FP_COLS,
+        timed: false,
+        fields: &["fp", "fp_country"],
+        gated: &["fp", "fp_country"],
+    },
+    Group {
+        name: "value",
+        cols: VALUE_COLS,
+        timed: true,
+        fields: &summary::VALUE_FIELDS,
+        gated: &summary::VALUE_FIELDS,
+    },
+    Group {
+        name: "proxy",
+        cols: PROXY_COLS,
+        timed: false,
+        fields: &["sample"],
+        gated: &["sample"],
+    },
+    Group {
+        name: "ins_url",
+        cols: INS_URL_COLS,
+        timed: false,
+        fields: &["url", "pcr"],
+        gated: &["url", "pcr"],
+    },
+    Group {
+        name: "ins_ip",
+        cols: INS_IP_COLS,
+        timed: false,
+        fields: &[
+            "ip",
+            "ip_win",
+            "stale_browser",
+            "ip_odc",
+            "ip_sh",
+            "rfd_ja4",
+            "rfd_ja3",
+            "ip_ls",
+            "ip_ca",
+            "ip_rsa",
+            "fp_cov",
+        ],
+        gated: &[
+            "ip",
+            "ip_win",
+            "stale_browser",
+            "ip_odc",
+            "ip_sh",
+            "rfd_ja4",
+            "rfd_ja3",
+            "ip_ls",
+            "ip_ca",
+            "ip_rsa",
+            "fp_cov",
+        ],
+    },
+    Group {
+        name: "asset_urls",
+        cols: ASSET_URL_COLS,
+        timed: false,
+        fields: &["large", "low_ttl"],
+        gated: &["large", "low_ttl"],
+    },
+    Group {
+        name: "ins_lat",
+        cols: INS_LAT_COLS,
+        timed: false,
+        fields: &[
+            "city",
+            "pop",
+            "server_region",
+            "ottfb",
+            "timeout_split",
+            "metro_dr",
+            "asn_metro",
+        ],
+        gated: &[
+            "city",
+            "pop",
+            "server_region",
+            "ottfb",
+            "timeout_split",
+            "metro_dr",
+            "asn_metro",
+        ],
+    },
+    Group {
+        name: "ins_asn",
+        cols: INS_ASN_COLS,
+        timed: false,
+        fields: &["asn", "health", "c_type_mix"],
+        gated: &["asn", "health", "c_type_mix"],
+    },
+    Group {
+        name: "shield_routes",
+        cols: SHIELD_ROUTES_COLS,
+        timed: false,
+        fields: &["route", SHIELD_ROUTE_PROOF],
+        gated: &["route", SHIELD_ROUTE_PROOF],
+    },
+    Group {
+        name: "filtered_rollups",
+        cols: FILTERED_ROLLUPS_COLS,
+        timed: false,
+        fields: &summary::FILTERED_ROLLUP_FIELDS,
+        gated: &summary::FILTERED_ROLLUP_FIELDS,
+    },
+    Group {
+        name: "ins_source",
+        cols: &[],
+        timed: false,
+        fields: &[],
+        gated: &[],
+    },
+];
+
+#[inline]
+pub(super) fn group_index(name: &str) -> Option<usize> {
+    match name {
+        "dims" => Some(0),
+        "series5" => Some(1),
+        MINUTE_GROUP => Some(2),
+        "bins" => Some(3),
+        "assets" => Some(4),
+        "transport" => Some(5),
+        "origin" => Some(6),
+        "urls" => Some(7),
+        "quality" => Some(8),
+        "header_ip" => Some(9),
+        "crawler_ua" => Some(10),
+        "bot_ua" => Some(11),
+        "tls_fp" => Some(12),
+        "value" => Some(13),
+        "proxy" => Some(14),
+        "ins_url" => Some(15),
+        "ins_ip" => Some(16),
+        "asset_urls" => Some(17),
+        "ins_lat" => Some(18),
+        "ins_asn" => Some(19),
+        "shield_routes" => Some(20),
+        "filtered_rollups" => Some(21),
+        "ins_source" => Some(22),
+        _ => None,
+    }
+}
+
+impl Group {
+    /// Candidate values kept per field while folding: 4x what a final bundle writes.
+    fn keep(&self, field: &str) -> usize {
+        match (self.name, field) {
+            ("series5", "asn") => summary::SERIES_ASN_K,
+            ("series5", "city" | summary::METRO_CITY) => summary::SERIES_CITY_K,
+            ("urls", "url") => summary::URL_K,
+            ("header_ip", _) => summary::HEADER_IP_K,
+            ("tls_fp", _) => summary::TLS_FP_K,
+            ("value", field) => summary::value_keep(field),
+            ("asset_urls", _) => summary::ASSET_URL_K,
+            ("proxy", _) => summary::SAMPLE_K,
+            ("ins_url", _) => summary::INS_URL_K,
+            ("ins_ip", _) => summary::INS_IP_K,
+            ("ins_lat", "city") => summary::SERIES_CITY_K,
+            ("ins_asn", _) => summary::INS_ASN_K,
+            ("shield_routes", _) => summary::SHIELD_ROUTE_K,
+            ("filtered_rollups", field) => summary::filtered_rollup_cap(field),
+            _ => summary::DIM_K,
+        }
+    }
+
+    /// Values a final bundle writes per field: an hour keeps the folding candidates, since day
+    /// bundles fold hour bundles; a day writes the planned K.
+    fn written(&self, field: &str, unit: Unit) -> usize {
+        match unit {
+            Unit::Hour => self.keep(field),
+            Unit::Day if self.name == "series5" && field == "asn" => SERIES_ASN_TOP_K,
+            Unit::Day
+                if self.name == "series5" && matches!(field, "city" | summary::METRO_CITY) =>
+            {
+                SERIES_CITY_TOP_K
+            }
+            Unit::Day if self.name == "urls" && (field == "url" || field == "asn") => DAY_URL_K,
+            Unit::Day if self.name == "proxy" => summary::SAMPLE_K,
+            Unit::Day if self.name == "ins_lat" => self.keep(field),
+            Unit::Day => self.keep(field).min(DAY_TOP_K),
+        }
+    }
+}
+
+pub(super) fn merge_cell(into: &mut Cell, from: Cell, op: Op) {
+    match (into, from, op) {
+        (_, Cell::Null, _) => {}
+        (into @ Cell::Null, from, _) => *into = from,
+        (Cell::I(a), Cell::I(b), Sum) => *a = a.saturating_add(b),
+        (Cell::F(a), Cell::F(b), Sum) => *a += b,
+        (Cell::I(a), Cell::I(b), Min) => *a = (*a).min(b),
+        (Cell::I(a), Cell::I(b), Max) => *a = (*a).max(b),
+        (Cell::S(a), Cell::S(b), Min) if b < *a => *a = b,
+        (Cell::S(a), Cell::S(b), Max) if b > *a => *a = b,
+        (Cell::H(a), Cell::H(b), Merge) => a.merge(&b),
+        (cell @ Cell::PackedHist(_), Cell::PackedHist(other), Merge) => {
+            if let Cell::PackedHist(bytes) = cell {
+                if let Some(mut hist) = Hist::from_bytes(bytes) {
+                    hist.merge_bytes(&other);
+                    match hist.to_bytes() {
+                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
+                        None => *cell = Cell::Null,
+                    }
+                }
+            }
+        }
+        (cell @ Cell::PackedHist(_), Cell::H(b), Merge) => {
+            if let Cell::PackedHist(bytes) = cell {
+                if let Some(mut hist) = Hist::from_bytes(bytes) {
+                    hist.merge(&b);
+                    match hist.to_bytes() {
+                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
+                        None => *cell = Cell::Null,
+                    }
+                }
+            }
+        }
+        (Cell::H(a), Cell::PackedHist(other), Merge) => {
+            a.merge_bytes(&other);
+        }
+        (Cell::Sketch(a), Cell::Sketch(b), MergeHll) => a.merge(&b),
+        _ => {}
+    }
+}
+
+pub(super) fn int(cell: &Cell) -> i64 {
+    match cell {
+        Cell::I(i) => *i,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TypedCol<'a> {
+    None,
+    Utf8(&'a StringArray),
+    I64(&'a Int64Array),
+    Ts(&'a TimestampMillisecondArray),
+    F64(&'a Float64Array),
+    Bool(&'a BooleanArray),
+    Bin(&'a BinaryArray),
+}
+
+/// A source's columns, pre-downcast once per `RecordBatch` by `C` index.
+pub(super) struct Cols<'a>(pub(super) [TypedCol<'a>; COLS.len()]);
+
+impl<'a> Cols<'a> {
+    pub(super) fn new(batch: &'a RecordBatch) -> Self {
+        let mut cols = [TypedCol::None; COLS.len()];
+        for (idx, (name, _)) in COLS.iter().enumerate() {
+            let Some(arr) = batch.column_by_name(name) else {
+                continue;
+            };
+            let any = arr.as_any();
+            cols[idx] = if let Some(a) = any.downcast_ref::<StringArray>() {
+                TypedCol::Utf8(a)
+            } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+                TypedCol::I64(a)
+            } else if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
+                TypedCol::Ts(a)
+            } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+                TypedCol::F64(a)
+            } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+                TypedCol::Bool(a)
+            } else if let Some(a) = any.downcast_ref::<BinaryArray>() {
+                TypedCol::Bin(a)
+            } else {
+                TypedCol::None
+            };
+        }
+        Self(cols)
+    }
+
+    #[inline]
+    pub(super) fn s(&self, c: C, i: usize) -> Option<&'a str> {
+        match self.0[c as usize] {
+            TypedCol::Utf8(a) if a.is_valid(i) => Some(a.value(i)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn i(&self, c: C, i: usize) -> Option<i64> {
+        match self.0[c as usize] {
+            TypedCol::I64(a) if a.is_valid(i) => Some(a.value(i)),
+            TypedCol::Ts(a) if a.is_valid(i) => Some(a.value(i)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn f(&self, c: C, i: usize) -> Option<f64> {
+        match self.0[c as usize] {
+            TypedCol::F64(a) if a.is_valid(i) => Some(a.value(i)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn b(&self, c: C, i: usize) -> bool {
+        match self.0[c as usize] {
+            TypedCol::Bool(a) if a.is_valid(i) => a.value(i),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn bin(&self, c: C, i: usize) -> Option<&'a [u8]> {
+        match self.0[c as usize] {
+            TypedCol::Bin(a) if a.is_valid(i) => Some(a.value(i)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn cell(&self, c: C, op: Op, i: usize) -> Cell {
+        match (COLS[c as usize].1, op) {
+            (Ty::Utf8, _) => self.s(c, i).map_or(Cell::Null, |s| Cell::S(s.to_owned())),
+            (Ty::I64 | Ty::Ts, _) => self.i(c, i).map_or(Cell::Null, Cell::I),
+            (Ty::F64, _) => self.f(c, i).map_or(Cell::Null, Cell::F),
+            (Ty::Bin, MergeHll) => self
+                .bin(c, i)
+                .and_then(Hll::from_bytes)
+                .map_or(Cell::Null, |h| Cell::Sketch(Box::new(h))),
+            (Ty::Bin, _) => match self.bin(c, i) {
+                Some(blob) if Hist::can_forward(blob) => Cell::PackedHist(blob.into()),
+                _ => self.hist(c, i).map_or(Cell::Null, |h| Cell::H(Box::new(h))),
+            },
+            (Ty::Bool, _) => Cell::Null,
+        }
+    }
+
+    /// A histogram cell; an empty or unreadable one is null.
+    fn hist(&self, c: C, i: usize) -> Option<Hist> {
+        self.bin(c, i)
+            .and_then(Hist::from_bytes)
+            .filter(|h| !h.is_empty())
+    }
+
+    fn cells(&self, cols: &[(C, Op)], i: usize) -> Vec<Cell> {
+        cols.iter().map(|(c, op)| self.cell(*c, *op, i)).collect()
+    }
+
+    fn merge_into(&self, into: &mut [Cell], cols: &[(C, Op)], i: usize, repack_merged: bool) {
+        for (cell, (c, op)) in into.iter_mut().zip(cols) {
+            match COLS[*c as usize].1 {
+                Ty::I64 | Ty::Ts => {
+                    if let Some(b) = self.i(*c, i) {
+                        merge_cell(cell, Cell::I(b), *op);
+                    }
+                }
+                Ty::F64 => {
+                    if let Some(b) = self.f(*c, i) {
+                        merge_cell(cell, Cell::F(b), *op);
+                    }
+                }
+                Ty::Utf8 => {
+                    if let Some(b) = self.s(*c, i) {
+                        match (cell, *op) {
+                            (cell @ Cell::Null, _) => *cell = Cell::S(b.to_owned()),
+                            (Cell::S(a), Min) if b < a.as_str() => {
+                                a.clear();
+                                a.push_str(b);
+                            }
+                            (Cell::S(a), Max) if b > a.as_str() => {
+                                a.clear();
+                                a.push_str(b);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ty::Bin => match (&mut *cell, *op) {
+                    (Cell::PackedHist(bytes), Merge) => {
+                        let Some(blob) = self.bin(*c, i) else {
+                            continue;
+                        };
+                        if let Some(mut hist) = Hist::from_bytes(bytes) {
+                            hist.merge_bytes(blob);
+                            *cell = if repack_merged {
+                                hist.to_bytes()
+                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()))
+                            } else {
+                                Cell::H(Box::new(hist))
+                            };
+                        }
+                    }
+                    (Cell::H(a), Merge) => {
+                        if let Some(blob) = self.bin(*c, i) {
+                            a.merge_bytes(blob);
+                            if repack_merged {
+                                *cell = a
+                                    .to_bytes()
+                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()));
+                            }
+                        }
+                    }
+                    (Cell::H(a), _) => {
+                        if let Some(blob) = self.bin(*c, i) {
+                            a.merge_bytes(blob);
+                        }
+                    }
+                    (Cell::Sketch(a), MergeHll) => {
+                        if let Some(blob) = self.bin(*c, i) {
+                            a.merge_bytes(blob);
+                        }
+                    }
+                    (cell, MergeHll) => {
+                        if let Some(h) = self.bin(*c, i).and_then(Hll::from_bytes) {
+                            *cell = Cell::Sketch(Box::new(h));
+                        }
+                    }
+                    (cell, _) => match self.bin(*c, i) {
+                        Some(blob) if Hist::can_forward(blob) => {
+                            *cell = Cell::PackedHist(blob.into());
+                        }
+                        _ => {
+                            if let Some(h) = self.hist(*c, i) {
+                                *cell = Cell::H(Box::new(h));
+                            }
+                        }
+                    },
+                },
+                Ty::Bool => {}
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FieldVal {
+    pub(super) count: i64,
+    pub(super) ip_rows: i64,
+    pub(super) sketch: Option<Box<Hll>>,
+    pub(super) capped: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FieldAcc {
+    pub(super) total: i64,
+    pub(super) truncated: bool,
+    pub(super) values: HashMap<String, FieldVal>,
+    /// Folded sources (weighted like `Acc::sources`) that summarized this field.
+    pub(super) sources: u64,
+}
+
+pub(super) type SessionKey = (String, Option<String>);
+
+/// One field of a [`Group`]: per value, per bucket (0 when untimed), the summed cells.
+#[derive(Default)]
+pub(super) struct GroupAcc {
+    /// Requests of every value, including cut ones.
+    pub(super) total: i64,
+    pub(super) truncated: bool,
+    pub(super) values: HashMap<String, BTreeMap<i64, Vec<Cell>>>,
+    /// Folded sources (weighted like `Acc::sources`) with this field's `dim_totals` row.
+    pub(super) sources: u64,
+}
+
+impl GroupAcc {
+    pub(super) fn requests(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
+        rows.values().map(|c| int(&c[0])).sum()
+    }
+
+    fn ip_win_score(rows: &BTreeMap<i64, Vec<Cell>>) -> (i64, i64) {
+        let mut suspicious = 0i64;
+        let mut total = 0i64;
+        for c in rows.values() {
+            suspicious = suspicious.saturating_add(int(c.first().unwrap_or(&Cell::Null)));
+            total = total.saturating_add(int(c.get(4).unwrap_or(&Cell::Null)));
+        }
+        (suspicious, total)
+    }
+
+    fn ip_rsa_score(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
+        rows.values()
+            .map(|c| match c.get(5) {
+                Some(Cell::F(v)) if v.is_finite() => *v as i64,
+                Some(Cell::I(v)) => *v,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// `(requests, elapsed_max_us, elapsed_avg_us, ttfb_max_us)` for a `urls/url` entry (`URL_COLS`).
+    pub(super) fn url_metrics(rows: &BTreeMap<i64, Vec<Cell>>) -> (i64, i64, i64, i64) {
+        let mut reqs: i64 = 0;
+        let mut elapsed_sum = 0.0f64;
+        let mut elapsed_cnt: i64 = 0;
+        let mut elapsed_max: i64 = 0;
+        let mut ttfb_max: i64 = 0;
+        let cell_max = |cell: Option<&Cell>| match cell {
+            Some(Cell::H(h)) if !h.is_empty() => Some(h.max),
+            Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes),
+            _ => None,
+        };
+        for c in rows.values() {
+            reqs = reqs.saturating_add(int(c.first().unwrap_or(&Cell::Null)));
+            if let Some(Cell::F(s)) = c.get(2) {
+                elapsed_sum += *s;
+            }
+            if let Some(Cell::I(cnt)) = c.get(3) {
+                elapsed_cnt = elapsed_cnt.saturating_add(*cnt);
+            }
+            if let Some(max) = cell_max(c.get(4)) {
+                ttfb_max = ttfb_max.max(max);
+            }
+            if let Some(max) = cell_max(c.get(5)) {
+                elapsed_max = elapsed_max.max(max);
+            }
+        }
+        let elapsed_avg = if elapsed_cnt > 0 {
+            (elapsed_sum / elapsed_cnt as f64) as i64
+        } else {
+            0
+        };
+        (reqs, elapsed_max, elapsed_avg, ttfb_max)
+    }
+
+    fn url_selection_flags(
+        entries: &[(&String, &BTreeMap<i64, Vec<Cell>>)],
+        cut: usize,
+        min_requests: i64,
+    ) -> Vec<bool> {
+        let n = entries.len();
+        if n <= cut {
+            return vec![true; n];
+        }
+        let metrics: Vec<(i64, i64, i64, i64)> = entries
+            .iter()
+            .map(|(_, rows)| Self::url_metrics(rows))
+            .collect();
+        let mut selected = vec![false; n];
+        let mut order: Vec<usize> = (0..n).collect();
+        let reserve = summary::SLOW_URL_RESERVE.min(cut);
+        let eligible_reserve = reserve / 2;
+        let unconditional_reserve = reserve - eligible_reserve;
+        for cmp_kind in 0..3 {
+            for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)]
+            {
+                let cmp = |&i: &usize, &j: &usize| -> Ordering {
+                    let a = metrics[i];
+                    let b = metrics[j];
+                    let a_elig = if eligible_only {
+                        a.0 > min_requests
+                    } else if cmp_kind < 2 {
+                        a.1 > 0
+                    } else {
+                        a.3 > 0
+                    };
+                    let b_elig = if eligible_only {
+                        b.0 > min_requests
+                    } else if cmp_kind < 2 {
+                        b.1 > 0
+                    } else {
+                        b.3 > 0
+                    };
+                    let ord = match cmp_kind {
+                        0 => b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)),
+                        1 => b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)),
+                        _ => b.3.cmp(&a.3).then_with(|| b.1.cmp(&a.1)),
+                    };
+                    b_elig
+                        .cmp(&a_elig)
+                        .then(ord)
+                        .then_with(|| b.0.cmp(&a.0))
+                        .then_with(|| entries[i].0.cmp(entries[j].0))
+                };
+                if limit > 0 && limit < order.len() {
+                    order.select_nth_unstable_by(limit - 1, cmp);
+                }
+                for &idx in order.iter().take(limit) {
+                    selected[idx] = true;
+                }
+            }
+        }
+        let quota = cut.saturating_sub(selected.iter().filter(|&&s| s).count());
+        if quota > 0 {
+            let mut rest: Vec<usize> = (0..n).filter(|&i| !selected[i]).collect();
+            let cmp = |&i: &usize, &j: &usize| {
+                let a = metrics[i];
+                let b = metrics[j];
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| entries[i].0.cmp(entries[j].0))
+            };
+            if quota < rest.len() {
+                rest.select_nth_unstable_by(quota - 1, cmp);
+            }
+            for &idx in rest.iter().take(quota) {
+                selected[idx] = true;
+            }
+        }
+        selected
+    }
+
+    fn retain_urls(&mut self, keep: usize, min_requests: i64) -> bool {
+        if self.values.len() <= keep {
+            return false;
+        }
+        if keep == 0 {
+            self.values.clear();
+            return true;
+        }
+        let entries: Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> = self.values.iter().collect();
+        let selected = Self::url_selection_flags(&entries, keep, min_requests);
+        let drop_keys: std::collections::HashSet<String> = entries
+            .into_iter()
+            .zip(selected)
+            .filter(|&((_, _), keep_flag)| !keep_flag)
+            .map(|((k, _), _)| k.clone())
+            .collect();
+        self.values.retain(|k, _| !drop_keys.contains(k));
+        true
+    }
+
+    pub(super) fn ranked_urls(
+        &self,
+        cut: usize,
+        min_requests: i64,
+    ) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
+        let entries: Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> = self.values.iter().collect();
+        let selected = Self::url_selection_flags(&entries, cut, min_requests);
+        let mut kept: Vec<_> = entries
+            .into_iter()
+            .zip(selected)
+            .filter(|&(_, keep_flag)| keep_flag)
+            .map(|(entry, _)| (Self::requests(entry.1), entry.0, entry.1))
+            .collect();
+        kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        kept.into_iter().map(|(_, v, rows)| (v, rows)).collect()
+    }
+
+    /// Values by `score desc, value asc`.
+    fn ranked_by<R: Ord>(
+        &self,
+        score: impl Fn(&BTreeMap<i64, Vec<Cell>>) -> R,
+    ) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
+        let mut ranked: Vec<_> = self
+            .values
+            .iter()
+            .map(|(v, rows)| (score(rows), v, rows))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked.into_iter().map(|(_, v, rows)| (v, rows)).collect()
+    }
+
+    /// Values by `(requests desc, value asc)`.
+    fn ranked(&self) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
+        self.ranked_by(Self::requests)
+    }
+}
+
+/// `(sample_key, timestamp ms, cells)`.
+pub(super) type SampleRow = (i64, i64, Vec<Cell>);
+
+/// A `slice_totals` field of one slice and its `slice_fields` counts.
+#[derive(Default)]
+pub(super) struct SliceField {
+    pub(super) total: i64,
+    pub(super) truncated: bool,
+    pub(super) values: FastMap<String, i64>,
+}
+
+/// The dashboard rollups of the rows with one pivot value (see [`summary::PIVOT_FIELDS`]).
+#[derive(Default)]
+pub(super) struct SliceAcc {
+    pub(super) requests: i64,
+    pub(super) ips: Hll,
+    pub(super) minutes: BTreeMap<i64, Vec<Cell>>,
+    pub(super) fields: BTreeMap<String, SliceField>,
+}
+
+/// One pivot field's slices.
+#[derive(Default)]
+pub(super) struct PivotAcc {
+    /// Rows with a non-null value, cut values included.
+    pub(super) total: i64,
+    pub(super) truncated: bool,
+    pub(super) values: FastMap<String, SliceAcc>,
+    /// Folded sources (weighted like `Acc::sources`) with this pivot's `pivot_totals` row.
+    pub(super) sources: u64,
+}
+
+/// Slice groups, written together in one row group that the unfiltered dashboard skips.
+const SLICE_GROUPS: &[&str] = &[
+    "pivot_totals",
+    "slice_overview",
+    "slice_ts",
+    "slice_totals",
+    "slice_fields",
+];
+
+pub(in crate::ingest) const SHIELD_ROUTE_PROOF: &str = "!complete_v2";
+pub(in crate::ingest) const EDGE_SEGMENTS: usize = 1 << 14;
+pub(in crate::ingest) const EDGE_SEGMENT_CAP: usize = 64;
+pub(in crate::ingest) const MAX_EDGE_PREFIXES: usize = (2 << 20) / 5;
+
+// An evicted edge can still invalidate a later match, and vice versa. Store
+// 14 bits in the segment index and 38 bits plus two flags in five bytes.
+// Collisions can only withhold proof; the join itself uses all 128 ID bits.
+#[derive(Default)]
+pub(super) struct EdgeIndex {
+    pub(super) segments: Vec<Vec<[u8; 5]>>,
+    pub(super) count: usize,
+}
+
+impl EdgeIndex {
+    fn observe(&mut self, leg: &[u8], matched: bool) -> Option<()> {
+        const MATCHED: u8 = 0x80;
+        const DUPLICATE: u8 = 0x40;
+        if self.segments.is_empty() {
+            self.segments.resize_with(EDGE_SEGMENTS, Vec::new);
+        }
+        let segment = usize::from(u16::from_le_bytes([leg[0], leg[1]])) % EDGE_SEGMENTS;
+        let entries = &mut self.segments[segment];
+        let mut key: [u8; 5] = leg[2..7].try_into().ok()?;
+        key[4] &= !(MATCHED | DUPLICATE);
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|v| v[..4] == key[..4] && v[4] & !(MATCHED | DUPLICATE) == key[4])
+        {
+            entry[4] |= if matched { MATCHED } else { DUPLICATE };
+            return (entry[4] & (MATCHED | DUPLICATE) != (MATCHED | DUPLICATE)).then_some(());
+        }
+        if matched || entries.len() >= EDGE_SEGMENT_CAP || self.count >= MAX_EDGE_PREFIXES {
+            return None;
+        }
+        entries.push(key);
+        self.count += 1;
+        Some(())
+    }
+}
+
+// The source list is ordered by window, not POP. Keep a bounded neighborhood
+// across partials, settling each shield once after adjacent files have arrived.
+#[derive(Default)]
+pub(super) struct ShieldJoin {
+    pub(super) windows: BTreeMap<i64, Vec<u8>>,
+    pub(super) settled_before: i64,
+    pub(super) edges: EdgeIndex,
+}
+
+impl ShieldJoin {
+    pub(super) fn push(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
+        const NEIGHBOR_MS: i64 = 60_000;
+        if bucket < self.settled_before
+            || legs.is_empty()
+            || !legs.len().is_multiple_of(summary::SHIELD_LEG_BYTES)
+        {
+            return None;
+        }
+        let cutoff = bucket.saturating_sub(NEIGHBOR_MS);
+        if self
+            .windows
+            .range(self.settled_before..cutoff.max(self.settled_before))
+            .next()
+            .is_some()
+        {
+            self.settle(cutoff, routes)?;
+            self.windows
+                .retain(|&ts, _| ts >= cutoff.saturating_sub(NEIGHBOR_MS));
+        }
+        let size: usize = self.windows.values().map(Vec::len).sum();
+        if size + legs.len() > summary::SHIELD_JOIN_LIMIT {
+            return None;
+        }
+        for leg in legs.chunks_exact(summary::SHIELD_LEG_BYTES) {
+            if leg[19] == 1 {
+                self.edges.observe(leg, false)?;
+            }
+        }
+        self.windows
+            .entry(bucket)
+            .or_default()
+            .extend_from_slice(legs);
+        Some(())
+    }
+
+    pub(super) fn settle(&mut self, cutoff: i64, routes: &mut GroupAcc) -> Option<()> {
+        let mut edges = FastMap::default();
+        for leg in self
+            .windows
+            .values()
+            .flat_map(|b| b.chunks_exact(summary::SHIELD_LEG_BYTES))
+        {
+            match leg[19] {
+                0 => {}
+                1 => {
+                    edges.insert(&leg[..16], leg);
+                }
+                _ => return None,
+            }
+        }
+        let latency = |leg: &[u8]| u32::from_le_bytes(leg[20..24].try_into().expect("fixed leg"));
+        for bytes in self
+            .windows
+            .range(self.settled_before..cutoff)
+            .map(|(_, b)| b)
+        {
+            for shield in bytes
+                .chunks_exact(summary::SHIELD_LEG_BYTES)
+                .filter(|leg| leg[19] == 0)
+            {
+                let edge = *edges.get(&shield[..16])?;
+                self.edges.observe(edge, true)?;
+                let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
+                let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
+                let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
+                let cells = routes
+                    .values
+                    .entry(key)
+                    .or_default()
+                    .entry(0)
+                    .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
+                let [Cell::I(count), hist, Cell::I(_)] = cells.as_mut_slice() else {
+                    return None;
+                };
+                *count += 1;
+                routes.total += 1;
+                let (e, s) = (latency(edge), latency(shield));
+                if e != u32::MAX && s != u32::MAX {
+                    // Negative values collapse into the same histogram slot as zero.
+                    let delta = e.checked_sub(s)?;
+                    match hist {
+                        Cell::Null => *hist = Cell::H(Box::default()),
+                        Cell::PackedHist(bytes) => {
+                            let decoded = Hist::from_bytes(bytes)?;
+                            *hist = Cell::H(Box::new(decoded));
+                        }
+                        Cell::H(_) => {}
+                        _ => return None,
+                    }
+                    let Cell::H(h) = hist else { return None };
+                    h.add(i64::from(delta));
+                }
+                if routes.values.len() > summary::SHIELD_ROUTE_K {
+                    return None;
+                }
+            }
+        }
+        self.settled_before = cutoff;
+        Some(())
+    }
+}
+
+/// The merge state of a bundle under construction.
+pub(super) struct Acc {
+    pub(super) shield_join: Option<ShieldJoin>,
+    /// Per hour bucket (ms): sums, IP sketch, `sample_capped` of any source.
+    pub(super) overview: BTreeMap<i64, (Vec<Cell>, Hll, bool)>,
+    pub(super) minutes: BTreeMap<i64, Vec<Cell>>,
+    pub(super) fields: BTreeMap<String, FieldAcc>,
+    /// Sources with explicit uncut IP coverage. Pruning resets the count so later folds cannot
+    /// certify sketches that have already lost contributions.
+    pub(super) field_ip_sources: BTreeMap<String, u64>,
+    pub(super) sessions: HashMap<SessionKey, Vec<Cell>>,
+    /// Per [`GROUPS`] entry, per field.
+    pub(super) groups: [BTreeMap<String, GroupAcc>; GROUPS.len()],
+    /// The lowest [`summary::SAMPLE_K`] sample rows, by `(key, timestamp)`.
+    pub(super) sample: Vec<SampleRow>,
+    /// Per [`summary::PIVOT_FIELDS`] entry.
+    pub(super) pivots: BTreeMap<String, PivotAcc>,
+    /// A source of another summary version was folded in: the bundle is written as `mixed`,
+    /// which readers skip.
+    pub(super) foreign: bool,
+    /// Bucket width (ms) of timed group rows: five minutes in an hour bundle, an hour in a day
+    /// bundle.
+    pub(super) step: i64,
+    /// Window summaries folded in, counting a resumed partial as the sources it covers.
+    pub(super) sources: u64,
+    /// Sources that prove they contain no requests, and therefore require no field coverage.
+    pub(super) empty_sources: u64,
+}
+
+impl Default for Acc {
+    fn default() -> Self {
+        Self::new(Unit::Hour)
+    }
+}
+
+/// Keeps the `k` entries of `map` with the highest `count`, ties to the lowest key, in place:
+/// it finds the k-th entry and retains everything ordered at or before it, so nothing is
+/// moved or rehashed. True if any were cut.
+fn retain_top_by<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher, R: Ord>(
+    map: &mut HashMap<K, V, S>,
+    k: usize,
+    score: impl Fn(&V) -> R,
+) -> bool {
+    if map.len() <= k {
+        return false;
+    }
+    if k == 0 {
+        map.clear();
+        return true;
+    }
+    let mut ranked: Vec<(R, &K)> = map.iter().map(|(key, v)| (score(v), key)).collect();
+    let (_, &mut (_, threshold_key), _) =
+        ranked.select_nth_unstable_by(k - 1, |a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let key = threshold_key.clone();
+    let keep = score(map.get(&key).expect("threshold key present"));
+    drop(ranked);
+    map.retain(|k, v| {
+        let c = score(v);
+        c > keep || (c == keep && *k <= key)
+    });
+    true
+}
+
+fn retain_top<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    map: &mut HashMap<K, V, S>,
+    k: usize,
+    count: impl Fn(&V) -> i64,
+) -> bool {
+    retain_top_by(map, k, count)
+}
+
+impl Acc {
+    pub(super) fn new(unit: Unit) -> Self {
+        Self {
+            shield_join: matches!(unit, Unit::Hour).then(ShieldJoin::default),
+            overview: BTreeMap::new(),
+            minutes: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            field_ip_sources: BTreeMap::new(),
+            sessions: HashMap::new(),
+            groups: Default::default(),
+            sample: Vec::new(),
+            pivots: BTreeMap::new(),
+            foreign: false,
+            step: match unit {
+                Unit::Hour => summary::SERIES_STEP_MS,
+                Unit::Day => HOUR_S * 1000,
+            },
+            sources: 0,
+            empty_sources: 0,
+        }
+    }
+
+    pub(super) fn group_acc(&mut self, group: usize, field: &str) -> &mut GroupAcc {
+        let fields = &mut self.groups[group];
+        if !fields.contains_key(field) {
+            fields.insert(field.to_owned(), GroupAcc::default());
+        }
+        fields.get_mut(field).expect("inserted")
+    }
+
+    /// Folds one source that stands for `weight` window summaries (a resumed partial covers
+    /// several; a day bundle's hour bundle counts as one).
+    pub(super) fn fold(&mut self, bytes: Vec<u8>, weight: u64) -> Result<(), String> {
+        let pq_bytes = bytes::Bytes::from(bytes);
+        let metadata = ArrowReaderMetadata::load(&pq_bytes, Default::default())
+            .map_err(|_| "summary_unreadable".to_string())?;
+        let version = metadata
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kv| kv.iter().find(|kv| kv.key == "flp_summary"))
+            .and_then(|kv| kv.value.as_deref());
+        self.foreign |= version != Some(summary::SUMMARY_VERSION);
+        let pq_schema = metadata.parquet_schema();
+        let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
+        let mut seen = BTreeSet::new();
+        let mut seen_field_ips = BTreeMap::new();
+        let mut seen_groups = BTreeSet::new();
+        let mut seen_pivots = BTreeSet::new();
+        let mut saw_overview = false;
+        let mut empty_overview = true;
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            let rg_meta = metadata.metadata().row_group(rg_idx);
+            let num_rows = rg_meta.num_rows();
+            if num_rows <= 0 {
+                continue;
+            }
+            let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                pq_bytes.clone(),
+                metadata.clone(),
+            )
+            .with_row_groups(vec![rg_idx])
+            .with_batch_size(1024);
+            if flat_schema && rg_meta.num_columns() == pq_schema.num_columns() {
+                let root_indices: Vec<usize> = (0..pq_schema.num_columns())
+                    .filter(|&col_idx| {
+                        rg_meta
+                            .column(col_idx)
+                            .statistics()
+                            .and_then(|s| s.null_count_opt())
+                            .is_none_or(|nc| (nc as i64) < num_rows)
+                    })
+                    .collect();
+                if root_indices.is_empty() {
+                    continue;
+                }
+                builder = builder.with_projection(ProjectionMask::roots(pq_schema, root_indices));
+            }
+            let reader = builder
+                .build()
+                .map_err(|_| "summary_unreadable".to_string())?;
+            for batch in reader {
+                let batch = batch.map_err(|_| "summary_unreadable".to_string())?;
+                let cols = Cols::new(&batch);
+                for i in 0..batch.num_rows() {
+                    let Some(bundle) = cols.s(C::Bundle, i) else {
+                        continue;
+                    };
+                    match bundle {
+                        "overview" => {
+                            self.shield_join = self.shield_join.take().and_then(|mut join| {
+                                let index = crate::ingest::arrow::col::<BinaryArray>(
+                                    &batch,
+                                    summary::SHIELD_JOIN,
+                                );
+                                let data = crate::ingest::arrow::cell(index, i)?;
+                                if saw_overview
+                                    || cols.i(C::Requests, i)?
+                                        != (data.len() / summary::SHIELD_LEG_BYTES) as i64
+                                {
+                                    return None;
+                                }
+                                let g = group_index("shield_routes")?;
+                                join.push(
+                                    cols.i(C::Bucket, i)?,
+                                    data,
+                                    self.group_acc(g, "!pending"),
+                                )?;
+                                Some(join)
+                            });
+                            saw_overview = true;
+                            empty_overview &= cols.i(C::Requests, i) == Some(0);
+                        }
+                        "field_totals" => {
+                            let f = cols.s(C::FieldName, i).unwrap_or_default();
+                            if !seen.contains(f) {
+                                seen.insert(f.to_owned());
+                            }
+                        }
+                        "field_ip_totals" => {
+                            let f = cols.s(C::FieldName, i).unwrap_or_default();
+                            let complete = matches!(
+                                cols.0[C::Truncated as usize],
+                                TypedCol::Bool(a) if a.is_valid(i) && !a.value(i)
+                            );
+                            seen_field_ips
+                                .entry(f.to_owned())
+                                .and_modify(|held| *held &= complete)
+                                .or_insert(complete);
+                        }
+                        "pivot_totals" => {
+                            if let Some(p) = cols.s(C::Pivot, i) {
+                                if !seen_pivots.contains(p) {
+                                    seen_pivots.insert(p.to_owned());
+                                }
+                            }
+                        }
+                        "dim_totals" => {
+                            let g = cols.s(C::Value, i).unwrap_or_default();
+                            if let Some(g) = group_index(g).filter(|&idx| self.holds(&GROUPS[idx]))
+                            {
+                                seen_groups.insert((
+                                    g,
+                                    cols.s(C::FieldName, i).unwrap_or_default().to_owned(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.fold_row(&cols, i, bundle);
+                }
+            }
+        }
+        for field in seen {
+            let acc = self.fields.entry(field).or_default();
+            acc.sources = acc.sources.saturating_add(weight);
+        }
+        for (field, complete) in seen_field_ips {
+            let entry = self.field_ip_sources.entry(field).or_insert(0);
+            if complete {
+                *entry = entry.saturating_add(weight);
+            }
+        }
+        for (g, field) in seen_groups {
+            let acc = self.group_acc(g, &field);
+            acc.sources = acc.sources.saturating_add(weight);
+        }
+        for pivot in seen_pivots {
+            let acc = self.pivots.entry(pivot).or_default();
+            acc.sources = acc.sources.saturating_add(weight);
+        }
+        self.sources = self.sources.saturating_add(weight);
+        if !saw_overview {
+            self.shield_join = None;
+        }
+        if saw_overview && empty_overview {
+            self.empty_sources = self.empty_sources.saturating_add(weight);
+        }
+        Ok(())
+    }
+
+    /// A gated field (see [`Group::gated`]) that some source lacks is left out.
+    /// False for [`MINUTE_GROUP`] in a day bundle.
+    pub(super) fn holds(&self, group: &Group) -> bool {
+        group.name != MINUTE_GROUP || self.step == summary::SERIES_STEP_MS
+    }
+
+    pub(super) fn covered(&self, field: &str, acc: &FieldAcc) -> bool {
+        // A captured field can predate its counter. Require an explicit total, including zero.
+        acc.sources >= self.sources
+            && (!summary::declared_rollup(field) || summary::fields().contains(&field))
+    }
+
+    fn slice_acc(&mut self, cols: &Cols<'_>, i: usize) -> Option<&mut SliceAcc> {
+        let pivot = cols.s(C::Pivot, i)?;
+        let value = cols.s(C::PivotValue, i)?;
+        if !self.pivots.contains_key(pivot) {
+            self.pivots.insert(pivot.to_owned(), PivotAcc::default());
+        }
+        let acc = self.pivots.get_mut(pivot).expect("inserted");
+        if !acc.values.contains_key(value) {
+            acc.values.insert(value.to_owned(), SliceAcc::default());
+        }
+        acc.values.get_mut(value)
+    }
+
+    fn field_acc(&mut self, field: &str) -> &mut FieldAcc {
+        if !self.fields.contains_key(field) {
+            self.fields.insert(field.to_owned(), FieldAcc::default());
+        }
+        self.fields.get_mut(field).expect("inserted")
+    }
+
+    pub(super) fn fold_row(&mut self, cols: &Cols<'_>, i: usize, bundle: &str) {
+        let repack_merged = self.step == HOUR_S * 1000;
+        let f_str = cols.s(C::FieldName, i).unwrap_or_default();
+        let v_str = cols.s(C::Value, i).unwrap_or_default();
+        match bundle {
+            "overview" => {
+                let hour = cols
+                    .i(C::Bucket, i)
+                    .unwrap_or_default()
+                    .div_euclid(HOUR_S * 1000)
+                    * HOUR_S
+                    * 1000;
+                let entry = self
+                    .overview
+                    .entry(hour)
+                    .or_insert_with(|| (vec![Cell::Null; OV_COLS.len()], Hll::default(), false));
+                cols.merge_into(&mut entry.0, OV_COLS, i, repack_merged);
+                if let Some(blob) = cols.bin(C::IpSketch, i) {
+                    entry.1.merge_bytes(blob);
+                }
+                entry.2 |= cols.b(C::SampleCapped, i);
+            }
+            "time_series" => {
+                let minute = cols.i(C::Bucket, i).unwrap_or_default();
+                let entry = self
+                    .minutes
+                    .entry(minute)
+                    .or_insert_with(|| vec![Cell::Null; TS_COLS.len()]);
+                cols.merge_into(entry, TS_COLS, i, repack_merged);
+            }
+            "field_totals" => {
+                let acc = self.field_acc(f_str);
+                acc.total = acc
+                    .total
+                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.truncated |= cols.b(C::Truncated, i);
+            }
+            "all_fields" => {
+                let acc = self.field_acc(f_str);
+                let count = cols.i(C::Count, i).unwrap_or_default();
+                if let Some(v) = acc.values.get_mut(v_str) {
+                    v.count = v.count.saturating_add(count);
+                } else {
+                    acc.values.insert(
+                        v_str.to_owned(),
+                        FieldVal {
+                            count,
+                            ..FieldVal::default()
+                        },
+                    );
+                }
+            }
+            "all_fields_ip" => {
+                if !summary::ip_sketch_fields().contains(&f_str) {
+                    return;
+                }
+                let acc = self.field_acc(f_str);
+                let v = if let Some(v) = acc.values.get_mut(v_str) {
+                    v
+                } else {
+                    acc.values.entry(v_str.to_owned()).or_default()
+                };
+                v.ip_rows = v
+                    .ip_rows
+                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                let sketch = v.sketch.get_or_insert_with(Box::default);
+                if let Some(blob) = cols.bin(C::IpSketch, i) {
+                    sketch.merge_bytes(blob);
+                }
+                v.capped |= cols.b(C::SampleCapped, i);
+            }
+            "sessions" => {
+                let Some(ip) = cols.s(C::Ip, i) else { return };
+                let key = (ip.to_owned(), cols.s(C::Ja4, i).map(str::to_owned));
+                match self.sessions.get_mut(&key) {
+                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged),
+                    None => {
+                        self.sessions.insert(key, cols.cells(SESSION_COLS, i));
+                    }
+                }
+            }
+            "dim_totals" => {
+                let Some(g) = group_index(v_str).filter(|&idx| self.holds(&GROUPS[idx])) else {
+                    return;
+                };
+                let acc = self.group_acc(g, f_str);
+                acc.total = acc
+                    .total
+                    .saturating_add(cols.i(C::Requests, i).unwrap_or_default());
+                acc.truncated |= cols.b(C::Truncated, i);
+            }
+            "pivot_totals" => {
+                let Some(pivot) = cols.s(C::Pivot, i) else {
+                    return;
+                };
+                if !self.pivots.contains_key(pivot) {
+                    self.pivots.insert(pivot.to_owned(), PivotAcc::default());
+                }
+                let acc = self.pivots.get_mut(pivot).expect("inserted");
+                acc.total = acc
+                    .total
+                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.truncated |= cols.b(C::Truncated, i);
+            }
+            "slice_overview" => {
+                let Some(slice) = self.slice_acc(cols, i) else {
+                    return;
+                };
+                slice.requests = slice
+                    .requests
+                    .saturating_add(cols.i(C::Requests, i).unwrap_or_default());
+                if let Some(blob) = cols.bin(C::IpSketch, i) {
+                    slice.ips.merge_bytes(blob);
+                }
+            }
+            "slice_ts" => {
+                let minute = cols.i(C::Bucket, i).unwrap_or_default();
+                let Some(slice) = self.slice_acc(cols, i) else {
+                    return;
+                };
+                match slice.minutes.get_mut(&minute) {
+                    Some(cells) => cols.merge_into(cells, TS_COLS, i, repack_merged),
+                    None => {
+                        slice.minutes.insert(minute, cols.cells(TS_COLS, i));
+                    }
+                }
+            }
+            "slice_totals" => {
+                let Some(slice) = self.slice_acc(cols, i) else {
+                    return;
+                };
+                if !slice.fields.contains_key(f_str) {
+                    slice.fields.insert(f_str.to_owned(), SliceField::default());
+                }
+                let acc = slice.fields.get_mut(f_str).expect("inserted");
+                acc.total = acc
+                    .total
+                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.truncated |= cols.b(C::Truncated, i);
+            }
+            "slice_fields" => {
+                let Some(slice) = self.slice_acc(cols, i) else {
+                    return;
+                };
+                if !slice.fields.contains_key(f_str) {
+                    slice.fields.insert(f_str.to_owned(), SliceField::default());
+                }
+                let acc = slice.fields.get_mut(f_str).expect("inserted");
+                let count = cols.i(C::Count, i).unwrap_or_default();
+                match acc.values.get_mut(v_str) {
+                    Some(n) => *n = n.saturating_add(count),
+                    None => {
+                        acc.values.insert(v_str.to_owned(), count);
+                    }
+                }
+            }
+            "sample" => {
+                self.sample.push((
+                    cols.i(C::SampleKey, i).unwrap_or_default(),
+                    cols.i(C::Bucket, i).unwrap_or_default(),
+                    cols.cells(SAMPLE_COLS, i),
+                ));
+            }
+            name => {
+                let Some(g) = group_index(name).filter(|&idx| self.holds(&GROUPS[idx])) else {
+                    return;
+                };
+                let group = &GROUPS[g];
+                let bucket = if group.timed {
+                    let step = if group.name == MINUTE_GROUP {
+                        summary::MINUTE_MS
+                    } else {
+                        self.step
+                    };
+                    cols.i(C::Bucket, i).unwrap_or_default().div_euclid(step) * step
+                } else {
+                    0
+                };
+                let acc = self.group_acc(g, f_str);
+                let rows = match acc.values.get_mut(v_str) {
+                    Some(rows) => rows,
+                    None => acc.values.entry(v_str.to_owned()).or_default(),
+                };
+                match rows.get_mut(&bucket) {
+                    Some(cells) => cols.merge_into(cells, group.cols, i, repack_merged),
+                    None => {
+                        rows.insert(bucket, cols.cells(group.cols, i));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cut applied after every fold, so the state depends only on the sources and their
+    /// order, never on where an execution stopped.
+    pub(super) fn prune(&mut self) {
+        for (field, acc) in &mut self.fields {
+            if retain_top(&mut acc.values, summary::TOP_K, |v| v.count) {
+                acc.truncated = true;
+                if let Some(sources) = self.field_ip_sources.get_mut(field) {
+                    *sources = 0;
+                }
+            }
+            if acc.values.len() > summary::IP_TOP_K {
+                let mut sketched: Vec<(&String, &mut FieldVal)> = acc
+                    .values
+                    .iter_mut()
+                    .filter(|(_, v)| v.sketch.is_some())
+                    .collect();
+                if sketched.len() > summary::IP_TOP_K {
+                    if let Some(sources) = self.field_ip_sources.get_mut(field) {
+                        *sources = 0;
+                    }
+                    sketched.select_nth_unstable_by(summary::IP_TOP_K - 1, |a, b| {
+                        b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0))
+                    });
+                    for (_, v) in &mut sketched[summary::IP_TOP_K..] {
+                        v.ip_rows = 0;
+                        v.sketch = None;
+                        v.capped = false;
+                    }
+                }
+            }
+        }
+        retain_top(&mut self.sessions, summary::SESSION_K, |v| {
+            int(&v[SESSION_REQS])
+        });
+        for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
+            for (field, acc) in fields.iter_mut() {
+                let cut = group.keep(field);
+                let cut_any = if group.name == "urls" && field == "url" {
+                    acc.retain_urls(cut, 5)
+                } else if group.name == "urls" && field == "asn" {
+                    acc.retain_urls(cut, 10)
+                } else if group.name == "ins_ip" && field == "ip_win" {
+                    retain_top_by(&mut acc.values, cut, GroupAcc::ip_win_score)
+                } else if group.name == "ins_ip" && field == "ip_rsa" {
+                    retain_top_by(&mut acc.values, cut, GroupAcc::ip_rsa_score)
+                } else {
+                    retain_top(&mut acc.values, cut, GroupAcc::requests)
+                };
+                if cut_any {
+                    acc.truncated = true;
+                }
+            }
+        }
+        if self.sample.len() > summary::SAMPLE_K {
+            self.sample.sort_by_key(|r| (r.0, r.1));
+            self.sample.truncate(summary::SAMPLE_K);
+        }
+        for pivot in self.pivots.values_mut() {
+            if retain_top(&mut pivot.values, summary::PIVOT_K, |s| s.requests) {
+                pivot.truncated = true;
+            }
+            for slice in pivot.values.values_mut() {
+                for acc in slice.fields.values_mut() {
+                    if retain_top(&mut acc.values, summary::TOP_K, |n| *n) {
+                        acc.truncated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A final bundle of `unit` or a partial (`None`: the whole state, flags as folded).
+    /// Consumes `self` and streams each row group into Parquet so prior sections drop from the
+    /// heap before subsequent Arrow arrays or ZSTD compression buffers are allocated.
+    pub(super) fn write(
+        mut self,
+        start: i64,
+        unit: Option<Unit>,
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        const FIELD_GROUPS: &[&str] = &[
+            "field_totals",
+            "field_ip_totals",
+            "all_fields",
+            "all_fields_ip",
+        ];
+        const PROXY_GROUPS: &[&str] = &[
+            "quality",
+            "header_ip",
+            "crawler_ua",
+            "bot_ua",
+            "tls_fp",
+            "value",
+            "proxy",
+        ];
+        const TAIL_GROUPS: &[&str] = &[
+            "ins_url",
+            "ins_ip",
+            "asset_urls",
+            "ins_lat",
+            "ins_asn",
+            "shield_routes",
+            "filtered_rollups",
+            "ins_source",
+            "sample",
+        ];
+        let bucket = start * 1000;
+        let fin = unit.is_some();
+        let top_k = unit.map(Unit::top_k);
+        let sources = self.sources;
+        let foreign = self.foreign;
+        let routes = &mut self.groups[group_index("shield_routes").expect("shield group")];
+        routes.remove("!complete_v1");
+        let mut joined = routes.remove("!pending").unwrap_or_default();
+        if let Some(mut join) = self.shield_join.take() {
+            if sources > 0
+                && !foreign
+                && !joined.truncated
+                && join.settle(i64::MAX, &mut joined).is_some()
+            {
+                joined.sources = sources;
+                routes.insert("route".into(), joined);
+                routes.insert(
+                    SHIELD_ROUTE_PROOF.into(),
+                    GroupAcc {
+                        sources,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        if !routes.get("route").is_some_and(|r| {
+            r.sources == sources && !r.truncated && r.values.len() <= summary::SHIELD_ROUTE_K
+        }) {
+            routes.remove(SHIELD_ROUTE_PROOF);
+        }
+        let mut writer = crate::ingest::convert::SummaryBatchWriter::try_new(
+            summary::schema(),
+            vec![
+                KeyValue::new(
+                    "flp_summary".into(),
+                    if foreign {
+                        "mixed".to_owned()
+                    } else {
+                        summary::SUMMARY_VERSION.to_string()
+                    },
+                ),
+                KeyValue::new(
+                    "flp_bundle".into(),
+                    if fin {
+                        label.to_owned()
+                    } else {
+                        format!("{label}_partial")
+                    },
+                ),
+            ],
+        )?;
+        let mut out = Out::new();
+        let mut layout_rg: Vec<&'static [&'static str]> = Vec::new();
+        let flush_group = |out: &mut Out,
+                           groups: &'static [&'static str],
+                           writer: &mut crate::ingest::convert::SummaryBatchWriter,
+                           layout_rg: &mut Vec<&'static [&'static str]>|
+         -> Result<(), String> {
+            if !out.is_empty() {
+                let batch = std::mem::replace(out, Out::new()).finish()?;
+                writer.write_row_group(&batch)?;
+                layout_rg.push(groups);
+            }
+            Ok(())
+        };
+        let flush_if_full = |out: &mut Out,
+                             groups: &'static [&'static str],
+                             writer: &mut crate::ingest::convert::SummaryBatchWriter,
+                             layout_rg: &mut Vec<&'static [&'static str]>|
+         -> Result<(), String> {
+            if out.len() >= MAX_SUMMARY_RG_ROWS {
+                flush_group(out, groups, writer, layout_rg)?;
+            }
+            Ok(())
+        };
+        let row = |out: &mut Out, head: &[(C, V<'_>)], cols: &[(C, Op)], cells: &[Cell]| {
+            if cells.len() <= 32 && head.len() + cols.len() <= 40 {
+                const NONE_BLOB: Option<Vec<u8>> = None;
+                let mut blobs = [NONE_BLOB; 32];
+                for (slot, cell) in blobs.iter_mut().zip(cells) {
+                    match cell {
+                        Cell::H(h) => *slot = h.to_bytes(),
+                        Cell::Sketch(s) => *slot = Some(s.to_bytes()),
+                        _ => {}
+                    }
+                }
+                let mut values = [(C::Bundle, V::Null); 40];
+                let mut n = head.len();
+                values[..n].copy_from_slice(head);
+                for (((c, _), cell), blob) in cols.iter().zip(cells).zip(&blobs) {
+                    values[n] = (
+                        *c,
+                        match cell {
+                            Cell::Null => V::Null,
+                            Cell::I(i) => V::I(*i),
+                            Cell::F(f) => V::F(*f),
+                            Cell::S(s) => V::S(s),
+                            Cell::PackedHist(bytes) => V::Bin(bytes),
+                            Cell::H(_) | Cell::Sketch(_) => blob.as_deref().map_or(V::Null, V::Bin),
+                        },
+                    );
+                    n += 1;
+                }
+                out.push(&values[..n]);
+                return;
+            }
+            let blobs: Vec<Option<Vec<u8>>> = cells
+                .iter()
+                .map(|cell| match cell {
+                    Cell::H(h) => h.to_bytes(),
+                    Cell::Sketch(s) => Some(s.to_bytes()),
+                    _ => None,
+                })
+                .collect();
+            let mut values: Vec<(C, V<'_>)> = Vec::with_capacity(head.len() + cols.len());
+            values.extend_from_slice(head);
+            values.extend(
+                cols.iter()
+                    .zip(cells)
+                    .zip(&blobs)
+                    .map(|(((c, _), cell), blob)| {
+                        (
+                            *c,
+                            match cell {
+                                Cell::Null => V::Null,
+                                Cell::I(i) => V::I(*i),
+                                Cell::F(f) => V::F(*f),
+                                Cell::S(s) => V::S(s),
+                                Cell::PackedHist(bytes) => V::Bin(bytes),
+                                Cell::H(_) | Cell::Sketch(_) => {
+                                    blob.as_deref().map_or(V::Null, V::Bin)
+                                }
+                            },
+                        )
+                    }),
+            );
+            out.push(&values);
+        };
+        for (hour, (cells, hll, capped)) in std::mem::take(&mut self.overview) {
+            let observed = fin.then(|| hll.count());
+            let blob = hll.to_bytes();
+            row(
+                &mut out,
+                &[
+                    (C::Bundle, V::S("overview")),
+                    (C::Bucket, V::I(hour)),
+                    (C::IpSketch, V::Bin(&blob)),
+                    (
+                        C::IpCountObserved,
+                        observed.map_or(V::Null, |o| V::I(o as i64)),
+                    ),
+                    (
+                        C::SampleCapped,
+                        V::B(capped || observed.is_some_and(|o| o >= summary::IP_SAMPLE_CAP)),
+                    ),
+                ],
+                OV_COLS,
+                &cells,
+            );
+            flush_if_full(
+                &mut out,
+                &["overview", "time_series"],
+                &mut writer,
+                &mut layout_rg,
+            )?;
+        }
+        for (minute, cells) in std::mem::take(&mut self.minutes) {
+            row(
+                &mut out,
+                &[(C::Bundle, V::S("time_series")), (C::Bucket, V::I(minute))],
+                TS_COLS,
+                &cells,
+            );
+            flush_if_full(
+                &mut out,
+                &["overview", "time_series"],
+                &mut writer,
+                &mut layout_rg,
+            )?;
+        }
+        flush_group(
+            &mut out,
+            &["overview", "time_series"],
+            &mut writer,
+            &mut layout_rg,
+        )?;
+        let ordered = |names: Vec<String>, known: &[&str]| -> Vec<String> {
+            let mut out: Vec<String> = known
+                .iter()
+                .filter(|k| names.iter().any(|n| n == *k))
+                .map(|k| (*k).to_owned())
+                .collect();
+            let mut rest: Vec<String> = names
+                .into_iter()
+                .filter(|n| !known.contains(&n.as_str()))
+                .collect();
+            rest.sort_unstable();
+            out.extend(rest);
+            out
+        };
+        let summary_fields = summary::fields();
+        let ip_sketch_fields = summary::ip_sketch_fields();
+        let mut fields_map = std::mem::take(&mut self.fields);
+        let covered_fields: BTreeSet<String> = fields_map
+            .iter()
+            .filter(|(field, acc)| self.covered(field, acc))
+            .map(|(field, _)| field.clone())
+            .collect();
+        let field_keys: Vec<String> = fields_map.keys().cloned().collect();
+        let field_ip_sources = std::mem::take(&mut self.field_ip_sources);
+        for field in ordered(field_keys, summary_fields) {
+            let Some(acc) = fields_map.remove(&field) else {
+                continue;
+            };
+            if !covered_fields.contains(&field) {
+                continue;
+            }
+            let mut ranked: Vec<(String, FieldVal)> = acc.values.into_iter().collect();
+            ranked.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+            let cut = top_k.unwrap_or(ranked.len());
+            let truncated = acc.truncated || ranked.len() > cut;
+            ranked.truncate(cut);
+            out.push(&[
+                (C::Bundle, V::S("field_totals")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(&field)),
+                (C::Count, V::I(acc.total)),
+                (C::Truncated, V::B(truncated)),
+            ]);
+            flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+            for (value, v) in &ranked {
+                out.push(&[
+                    (C::Bundle, V::S("all_fields")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::FieldName, V::S(&field)),
+                    (C::Value, V::S(value)),
+                    (C::Count, V::I(v.count)),
+                ]);
+                flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+            }
+            let field_sources = acc.sources;
+            let ip_covered = field_ip_sources
+                .get(&field)
+                .is_some_and(|&s| s >= field_sources && field_sources > 0);
+            let emit_ip_sketches = ip_sketch_fields.contains(&field.as_str())
+                && (matches!(field.as_str(), "tls_ciphers_sha" | summary::REF_STEM) || ip_covered);
+            if !emit_ip_sketches {
+                continue;
+            }
+            let sketched = if fin { summary::IP_TOP_K } else { ranked.len() };
+            if ip_covered {
+                let ip_total: i64 = ranked.iter().take(sketched).map(|(_, v)| v.ip_rows).sum();
+                out.push(&[
+                    (C::Bundle, V::S("field_ip_totals")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::FieldName, V::S(&field)),
+                    (C::Count, V::I(ip_total)),
+                    (C::Truncated, V::B(truncated || ranked.len() > sketched)),
+                ]);
+                flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+            }
+            for (value, v) in ranked.iter().take(sketched) {
+                let Some(hll) = &v.sketch else { continue };
+                let observed = fin.then(|| hll.count());
+                out.push(&[
+                    (C::Bundle, V::S("all_fields_ip")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::FieldName, V::S(&field)),
+                    (C::Value, V::S(value)),
+                    (C::Count, V::I(v.ip_rows)),
+                    (C::IpSketch, V::Bin(&hll.to_bytes())),
+                    (
+                        C::IpCountObserved,
+                        observed.map_or(V::Null, |o| V::I(o as i64)),
+                    ),
+                    (
+                        C::SampleCapped,
+                        V::B(v.capped || observed.is_some_and(|o| o >= summary::IP_SAMPLE_CAP)),
+                    ),
+                ]);
+                flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+            }
+        }
+        drop(fields_map);
+        flush_group(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+        for (pivot, acc) in std::mem::take(&mut self.pivots) {
+            if acc.sources < sources {
+                continue;
+            }
+            out.push(&[
+                (C::Bundle, V::S("pivot_totals")),
+                (C::Bucket, V::I(bucket)),
+                (C::Pivot, V::S(&pivot)),
+                (C::Count, V::I(acc.total)),
+                (C::Truncated, V::B(acc.truncated)),
+            ]);
+            flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+            let mut values: Vec<(String, SliceAcc)> = acc.values.into_iter().collect();
+            values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (value, slice) in values {
+                let head = [(C::Pivot, V::S(&pivot)), (C::PivotValue, V::S(&value))];
+                let blob = slice.ips.to_bytes();
+                out.push(&[
+                    (C::Bundle, V::S("slice_overview")),
+                    (C::Bucket, V::I(bucket)),
+                    head[0],
+                    head[1],
+                    (C::Requests, V::I(slice.requests)),
+                    (C::IpSketch, V::Bin(&blob)),
+                ]);
+                flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+                for (minute, cells) in slice.minutes {
+                    row(
+                        &mut out,
+                        &[
+                            (C::Bundle, V::S("slice_ts")),
+                            (C::Bucket, V::I(minute)),
+                            head[0],
+                            head[1],
+                        ],
+                        TS_COLS,
+                        &cells,
+                    );
+                    flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+                }
+                for (field, f) in slice.fields {
+                    if !covered_fields.contains(&field) {
+                        continue;
+                    }
+                    let mut ranked: Vec<(String, i64)> = f.values.into_iter().collect();
+                    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let cut = top_k.unwrap_or(ranked.len());
+                    let truncated = f.truncated || ranked.len() > cut;
+                    ranked.truncate(cut);
+                    out.push(&[
+                        (C::Bundle, V::S("slice_totals")),
+                        (C::Bucket, V::I(bucket)),
+                        head[0],
+                        head[1],
+                        (C::FieldName, V::S(&field)),
+                        (C::Count, V::I(f.total)),
+                        (C::Truncated, V::B(truncated)),
+                    ]);
+                    flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+                    for (v, n) in ranked {
+                        out.push(&[
+                            (C::Bundle, V::S("slice_fields")),
+                            (C::Bucket, V::I(bucket)),
+                            head[0],
+                            head[1],
+                            (C::FieldName, V::S(&field)),
+                            (C::Value, V::S(&v)),
+                            (C::Count, V::I(n)),
+                        ]);
+                        flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+                    }
+                }
+            }
+        }
+        drop(covered_fields);
+        flush_group(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
+        let mut sessions: Vec<(SessionKey, Vec<Cell>)> =
+            std::mem::take(&mut self.sessions).into_iter().collect();
+        sessions.sort_unstable_by(|a, b| {
+            int(&b.1[SESSION_REQS])
+                .cmp(&int(&a.1[SESSION_REQS]))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        sessions.truncate(summary::SESSION_K);
+        for ((ip, ja4), cells) in sessions {
+            row(
+                &mut out,
+                &[
+                    (C::Bundle, V::S("sessions")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::Ip, V::S(&ip)),
+                    (C::Ja4, ja4.as_deref().map_or(V::Null, V::S)),
+                ],
+                SESSION_COLS,
+                &cells,
+            );
+            flush_if_full(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
+        }
+        flush_group(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
+        let mut groups_arr = std::mem::take(&mut self.groups);
+        for (group, fields_slot) in GROUPS.iter().zip(groups_arr.iter_mut()) {
+            let section_groups: &'static [&'static str] = match group.name {
+                "dims" => &["dims"],
+                "series5" => &["series5"],
+                MINUTE_GROUP => &[MINUTE_GROUP],
+                "bins" | "assets" | "transport" | "origin" => {
+                    &["bins", "assets", "transport", "origin"]
+                }
+                "urls" => &["urls"],
+                "quality" | "header_ip" | "crawler_ua" | "bot_ua" | "tls_fp" | "value"
+                | "proxy" => PROXY_GROUPS,
+                _ => TAIL_GROUPS,
+            };
+            let mut fields = std::mem::take(fields_slot);
+            let required_sources = if group.name == "ins_source" {
+                sources.saturating_sub(self.empty_sources)
+            } else {
+                sources
+            };
+            // Old v3 summaries and partials lost the original bitmap length. Only
+            // field claims depend on that validation, not the independent `!` proofs.
+            // `!sampling:unsampled_v2` also verifies a 32-byte bounded bitmap on every source.
+            let has_bounded_capture = fields
+                .get(summary::SOURCE_CAPTURE_PROOF)
+                .is_some_and(|proof| proof.sources >= required_sources)
+                || fields
+                    .get("!sampling:unsampled_v2")
+                    .is_some_and(|proof| proof.sources >= sources);
+            if group.name == "ins_source" && !has_bounded_capture {
+                fields.retain(|field, _| field.starts_with('!'));
+            }
+            let field_keys: Vec<String> = fields.keys().cloned().collect();
+            for field in ordered(field_keys, group.fields) {
+                let Some(acc) = fields.remove(&field) else {
+                    continue;
+                };
+                if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
+                    && acc.sources < required_sources
+                {
+                    continue;
+                }
+                let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
+                let mut ranked = if group.name == "urls" && field == "url" {
+                    acc.ranked_urls(cut, 5)
+                } else if group.name == "urls" && field == "asn" {
+                    acc.ranked_urls(cut, 10)
+                } else if group.name == "ins_ip" && field == "ip_win" {
+                    acc.ranked_by(GroupAcc::ip_win_score)
+                } else if group.name == "ins_ip" && field == "ip_rsa" {
+                    acc.ranked_by(GroupAcc::ip_rsa_score)
+                } else {
+                    acc.ranked()
+                };
+                let truncated = acc.truncated || ranked.len() > cut;
+                ranked.truncate(cut);
+                out.push(&[
+                    (C::Bundle, V::S("dim_totals")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::FieldName, V::S(&field)),
+                    (C::Value, V::S(group.name)),
+                    (C::Requests, V::I(acc.total)),
+                    (C::Truncated, V::B(truncated)),
+                ]);
+                flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                for (value, rows) in ranked {
+                    for (b, cells) in rows {
+                        row(
+                            &mut out,
+                            &[
+                                (C::Bundle, V::S(group.name)),
+                                (C::Bucket, V::I(if group.timed { *b } else { bucket })),
+                                (C::FieldName, V::S(&field)),
+                                (C::Value, V::S(value)),
+                            ],
+                            group.cols,
+                            cells,
+                        );
+                        flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                    }
+                }
+            }
+            drop(fields);
+            match group.name {
+                "dims" => flush_group(&mut out, &["dims"], &mut writer, &mut layout_rg)?,
+                "series5" => flush_group(&mut out, &["series5"], &mut writer, &mut layout_rg)?,
+                MINUTE_GROUP => {
+                    flush_group(&mut out, &[MINUTE_GROUP], &mut writer, &mut layout_rg)?
+                }
+                "origin" => flush_group(
+                    &mut out,
+                    &["bins", "assets", "transport", "origin"],
+                    &mut writer,
+                    &mut layout_rg,
+                )?,
+                "urls" => flush_group(&mut out, &["urls"], &mut writer, &mut layout_rg)?,
+                "proxy" => flush_group(&mut out, PROXY_GROUPS, &mut writer, &mut layout_rg)?,
+                _ => {}
+            }
+        }
+        drop(groups_arr);
+        let mut sample = std::mem::take(&mut self.sample);
+        sample.sort_by_key(|r| (r.0, r.1));
+        for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
+            row(
+                &mut out,
+                &[
+                    (C::Bundle, V::S("sample")),
+                    (C::Bucket, V::I(ts)),
+                    (C::SampleKey, V::I(key)),
+                ],
+                SAMPLE_COLS,
+                &cells,
+            );
+            flush_if_full(&mut out, TAIL_GROUPS, &mut writer, &mut layout_rg)?;
+        }
+        flush_group(&mut out, TAIL_GROUPS, &mut writer, &mut layout_rg)?;
+        let layout_json = serde_json::json!({ "v": 1, "rg": layout_rg }).to_string();
+        writer.append_metadata(KeyValue::new("flp_summary_layout".into(), layout_json));
+        writer.finish()
+    }
+}
+
+/// Merges `sources` (window summaries for an hour, hour bundles for a day), in the order given,
+/// into the bundle starting at `start` (seconds). The stage folds sources in file-name order.
+pub fn merge(sources: &[&[u8]], start: i64, unit: Unit) -> Result<Vec<u8>, String> {
+    let mut acc = Acc::new(unit);
+    for source in sources {
+        acc.fold(source.to_vec(), 1)?;
+        acc.prune();
+    }
+    acc.write(start, Some(unit), unit.label())
+}
+
+/// What a bundle build folds sources into: request summaries ([`Acc`]), CMCD summaries
+/// ([`cmcd_summary::BundleAcc`]), or RUM summaries ([`rum_summary::BundleAcc`]). Folding a source
+/// then pruning must give the same state whether or not the build was resumed from a partial.
+pub(super) trait Fold: Sized {
+    fn fresh(unit: Unit) -> Self;
+    fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    fn prune_state(&mut self);
+    /// A raw partial, starting with [`PARTIAL_MAGIC`].
+    fn encode(&self) -> Result<Vec<u8>, String>;
+    fn decode(raw: &[u8], unit: Unit) -> Result<Self, String>;
+    fn encode_packed_ref(&self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+        pack_partial_owned(self.encode()?, limit)
+    }
+    fn encode_packed_owned(self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+        self.encode_packed_ref(limit)
+    }
+    fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+        Self::decode(&unpack_partial(&objects)?, unit)
+    }
+    fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String>;
+    /// What a partial's bytes mean; it names the partial (see [`partial_fp`]).
+    fn layout() -> String;
+}
+
+impl Fold for Acc {
+    fn fresh(unit: Unit) -> Self {
+        Acc::new(unit)
+    }
+    fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.fold(bytes, 1)
+    }
+    fn prune_state(&mut self) {
+        self.prune()
+    }
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        Ok(self.encode_partial())
+    }
+    fn decode(raw: &[u8], unit: Unit) -> Result<Self, String> {
+        Acc::decode_partial(raw, unit)
+    }
+    fn encode_packed_ref(&self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+        Acc::encode_packed_ref(self, limit)
+    }
+    fn encode_packed_owned(self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+        Acc::encode_packed_owned(self, limit)
+    }
+    fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+        Acc::decode_packed_partial(objects, unit)
+    }
+    fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
+        self.write(start, Some(unit), unit.label())
+    }
+    fn layout() -> String {
+        let mut layout = format!("request:v{PARTIAL_VERSION}");
+        layout.push_str("|catalog_plan:");
+        layout.push_str(current_request_catalog_plan_id());
+        for group in &GROUPS {
+            layout.push_str(&format!("|{}:{}", group.name, u8::from(group.timed)));
+            for (c, _) in group.cols {
+                layout.push(',');
+                layout.push_str(summary::COLS[*c as usize].0);
+            }
+        }
+        layout
+    }
+}
+
+/// A CMCD partial is [`PARTIAL_MAGIC`] then the bundle Parquet of its state, which folds back
+/// to the same state.
+impl Fold for cmcd_summary::BundleAcc {
+    fn fresh(_: Unit) -> Self {
+        Self::default()
+    }
+    fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.fold(bytes)
+    }
+    fn prune_state(&mut self) {
+        self.prune()
+    }
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut raw = PARTIAL_MAGIC.to_vec();
+        raw.extend(self.write()?);
+        Ok(raw)
+    }
+    fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+        let body = raw
+            .strip_prefix(PARTIAL_MAGIC.as_slice())
+            .ok_or("partial_unreadable")?;
+        let mut acc = Self::default();
+        acc.fold(body.to_vec())?;
+        Ok(acc)
+    }
+    fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+        self.write()
+    }
+    /// The partial is bundle Parquet that folds by column name.
+    fn layout() -> String {
+        "cmcd:v1".into()
+    }
+}
+
+/// A RUM partial is [`PARTIAL_MAGIC`] then the bundle Parquet of its state, which folds back
+/// to the same state.
+impl Fold for rum_summary::BundleAcc {
+    fn fresh(_: Unit) -> Self {
+        Self::default()
+    }
+    fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.fold(bytes)
+    }
+    fn prune_state(&mut self) {
+        self.prune()
+    }
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut raw = PARTIAL_MAGIC.to_vec();
+        raw.extend(self.write()?);
+        Ok(raw)
+    }
+    fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+        let body = raw
+            .strip_prefix(PARTIAL_MAGIC.as_slice())
+            .ok_or("partial_unreadable")?;
+        let mut acc = Self::default();
+        acc.fold(body.to_vec())?;
+        Ok(acc)
+    }
+    fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+        self.write()
+    }
+    /// The partial is bundle Parquet that folds by column name.
+    fn layout() -> String {
+        "rum:v1".into()
+    }
+}
