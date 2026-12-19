@@ -261,15 +261,18 @@ def test_virtual_csv_source_must_have_a_cloud_string_column(monkeypatch: pytest.
 def test_virtual_csv_source_rejects_mismatched_compute_and_query_types(
     monkeypatch: pytest.MonkeyPatch, sql_type: str, override: str
 ) -> None:
-    source = catalog._f(
-        "extension_count",
-        "A",
-        "Extension count",
-        "Synthetic input.",
-        '"extension_count":1',
-        sql_type,
-        1,
-        query_type=override,
+    source = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_count",
+                label="Extension count",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType(sql_type),
+                description="Synthetic input.",
+                query_type=override,
+            ),
+            capture=catalog.Capture(vcl='"extension_count":1', wire_slot=77, typical_bytes=1),
+        )
     )
     field = catalog._v("extension_signals", "Extension signals", "CSV source.", csv_source_field="extension_count")
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, source, field]))
@@ -316,14 +319,18 @@ def test_invalid_virtual_csv_source_rejects_catalog_import(monkeypatch: pytest.M
 @pytest.mark.parametrize("name", ["extension_route", "extension_agent"])
 def test_categorical_declaration_reaches_existing_summary_plan(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     slot = max(entry["wire_slot"] for entry in catalog.LOG_FIELD_CATALOG if entry.get("wire_slot") is not None) + 1
-    field = catalog._f(
-        name,
-        "A",
-        name,
-        "Synthetic category.",
-        f'"{name}":"x"',
-        wire_slot=slot,
-        categorical_rollup="categorical_count_v1",
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code=name,
+                label=name,
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic category.",
+            ),
+            capture=catalog.Capture(vcl=f'"{name}":"x"', wire_slot=slot),
+            cloud=catalog.Cloud(categorical_rollup="categorical_count_v1"),
+        )
     )
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     fields = catalog.get_cloud_summary_fields()
@@ -355,7 +362,18 @@ def test_categorical_declaration_reaches_existing_summary_plan(monkeypatch: pyte
 def test_categorical_declaration_rejects_unimplementable_semantics(
     monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
 ) -> None:
-    field = catalog._f("extension_route", "A", "Route", "Synthetic category.", '"extension_route":"x"', wire_slot=77)
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_route",
+                label="Route",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic category.",
+            ),
+            capture=catalog.Capture(vcl='"extension_route":"x"', wire_slot=77),
+        )
+    )
     field.update({"categorical_rollup": "categorical_count_v1", **change})
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     with pytest.raises(ValueError, match="extension_route.*categorical"):
@@ -376,18 +394,19 @@ def test_synthetic_catalog_field_reaches_generated_contracts(monkeypatch: pytest
             self.value = value
 
     slot = max(entry["wire_slot"] for entry in catalog.LOG_FIELD_CATALOG if entry.get("wire_slot") is not None) + 1
-    field = catalog._f(
-        "extension_probe",
-        "A",
-        "Extension Probe",
-        "Synthetic field.",
-        '"extension_probe":"x"',
-        "VARCHAR",
-        16,
-        wire_slot=slot,
-        cloud_summary=True,
-        dashboard_category="request",
-        cloud_card_category="request",
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_probe",
+                label="Extension Probe",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic field.",
+            ),
+            capture=catalog.Capture(vcl='"extension_probe":"x"', wire_slot=slot, typical_bytes=16),
+            cloud=catalog.Cloud(summary=True, card_category="request"),
+            presentation=catalog.Presentation(dashboard_category="request"),
+        )
     )
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     schema = MemoryFile(generator.SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -431,14 +450,18 @@ def test_generator_rejects_unknown_card_category(
     from scripts import generate_catalog_artifacts as generator
 
     slot = max(entry["wire_slot"] for entry in catalog.LOG_FIELD_CATALOG if entry.get("wire_slot") is not None) + 1
-    field = catalog._f(
-        "extension_probe",
-        "A",
-        "Extension Probe",
-        "Synthetic field.",
-        '"extension_probe":"x"',
-        wire_slot=slot,
-        cloud_summary=True,
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_probe",
+                label="Extension Probe",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic field.",
+            ),
+            capture=catalog.Capture(vcl='"extension_probe":"x"', wire_slot=slot),
+            cloud=catalog.Cloud(summary=True),
+        )
     )
     field[category_key] = category
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
@@ -452,14 +475,18 @@ def test_generator_rejects_unknown_card_category(
 def test_cloud_only_card_reaches_ui_with_generated_edition_restriction(monkeypatch: pytest.MonkeyPatch) -> None:
     from scripts import generate_catalog_artifacts as generator
 
-    field = catalog._f(
-        "extension_cloud_card",
-        "A",
-        "Cloud Card",
-        "Synthetic logged field.",
-        '"extension_cloud_card":"x"',
-        cloud_card_category="request",
-        dashboard_cloud_only=True,
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_cloud_card",
+                label="Cloud Card",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic logged field.",
+            ),
+            capture=catalog.Capture(vcl='"extension_cloud_card":"x"', wire_slot=77),
+            cloud=catalog.Cloud(card_category="request", dashboard_cloud_only=True),
+        )
     )
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     rendered = generator._render_ts()
@@ -476,23 +503,28 @@ def test_cloud_only_card_reaches_ui_with_generated_edition_restriction(monkeypat
 
 @pytest.mark.parametrize("value", [0, "", None])
 def test_cloud_only_card_rejects_nonboolean_falsy_declarations(value: Any) -> None:
-    with pytest.raises(ValueError, match="extension_cloud_card.*dashboard_cloud_only.*boolean"):
-        catalog._f("extension_cloud_card", "A", "Card", "Synthetic field.", '"x":"y"', dashboard_cloud_only=value)
+    with pytest.raises(ValueError, match="dashboard_cloud_only must be a boolean"):
+        catalog.Cloud(card_category="request", dashboard_cloud_only=value)
 
 
 @pytest.mark.parametrize(("vcl", "category"), [('"x":"y"', None), (None, "request")])
 def test_cloud_only_card_requires_logged_cloud_card(
     monkeypatch: pytest.MonkeyPatch, vcl: str | None, category: str | None
 ) -> None:
-    field = catalog._f(
-        "extension_cloud_card",
-        "A",
-        "Card",
-        "Synthetic field.",
-        vcl,
-        cloud_card_category=category,
-        dashboard_cloud_only=True,
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_cloud_card",
+                label="Card",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic field.",
+            ),
+            capture=catalog.Capture(vcl=vcl, wire_slot=77 if vcl is not None else None),
+            cloud=catalog.Cloud(card_category=category),
+        )
     )
+    field["dashboard_cloud_only"] = True
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     with pytest.raises(ValueError, match="extension_cloud_card.*requires a logged Cloud card"):
         catalog.get_ui_card_categories()
@@ -509,15 +541,21 @@ def test_cloud_only_card_requires_logged_cloud_card(
     ],
 )
 def test_cloud_only_card_rejects_non_loggable_fields(monkeypatch: pytest.MonkeyPatch, group: str, vcl: str) -> None:
-    field = catalog._f(
-        "extension_cloud_card",
-        group,
-        "Card",
-        "Synthetic field.",
-        vcl,
-        cloud_card_category="request",
-        dashboard_cloud_only=True,
+    field = catalog._to_catalog_entry(
+        catalog.LogField(
+            semantic=catalog.Semantic(
+                code="extension_cloud_card",
+                label="Card",
+                group=catalog.Group.A,
+                storage_kind=catalog.SqlType.VARCHAR,
+                description="Synthetic field.",
+            ),
+            capture=catalog.Capture(vcl=vcl, wire_slot=77),
+            cloud=catalog.Cloud(card_category="request"),
+        )
     )
+    field["group"] = group
+    field["dashboard_cloud_only"] = True
     monkeypatch.setattr(catalog, "LOG_FIELD_CATALOG", catalog._CatalogList([*catalog.LOG_FIELD_CATALOG, field]))
     with pytest.raises(ValueError, match="extension_cloud_card.*requires a logged Cloud card"):
         catalog.get_ui_card_categories()

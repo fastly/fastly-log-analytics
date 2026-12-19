@@ -7,7 +7,7 @@
 
 A v3 install has three schema surfaces:
 
-- **Built-in log fields**, defined with `_f(...)` entries in `LOG_FIELD_CATALOG` ([`backend/core/catalog.py`](../../backend/core/catalog.py)). Each logged field carries a VCL expression, types and a stable `wire_slot`.
+- **Built-in log fields**, defined with `LogField(...)` entries in `LOG_FIELD_CATALOG` ([`backend/core/catalog.py`](../../backend/core/catalog.py)). Each logged field carries a VCL expression, types and a stable `wire_slot`.
 - **Custom log fields**, per service in the service config (`log_fields.custom_fields`), checked by `validate_custom_field` in the same module and stored in ClickHouse's `custom_fields Map(String, String)` column, so adding one needs no DDL.
 - **Storage schemas**: ClickHouse DDL in [`backend/high_scale/sql/`](../../backend/high_scale/sql/) and PostgreSQL DDL in [`backend/core/metadata/pg_schema.py`](../../backend/core/metadata/pg_schema.py) and `backend/high_scale/postgres_control/`. Both are created at startup. Every install is a fresh install, so these schemas support fresh installs only: a change edits the `CREATE` statements, with no `ALTER` or migration path.
 
@@ -19,7 +19,7 @@ Log-field changes are **additive-only by default**. Field-slot stability is load
 
 ### 2.1 Adding a built-in log field
 
-1. Add an `_f(...)` entry to `LOG_FIELD_CATALOG` with a **new** `wire_slot`. Never reuse or reorder an existing slot. See [CONTRIBUTING.md](../../CONTRIBUTING.md#adding-log-fields-and-insights) for the related catalog files.
+1. Add a `LogField(...)` entry to `LOG_FIELD_CATALOG` with a **new** `wire_slot`. Never reuse or reorder an existing slot. See [CONTRIBUTING.md](../../CONTRIBUTING.md#adding-log-fields-and-insights) for the related catalog files.
 2. Add the storage and query support each edition needs (a ClickHouse column in the `CREATE` statement if the field needs one, and the Cloud summary or query support).
 3. Run [`tests/core/test_field_registry.py`](../../tests/core/test_field_registry.py); `test_wire_order_matches_legacy_emission_order` and `test_registry_invariants_and_parity` are the gates. If the scorer reads the field, update `compute/scorer/` and its fixtures in the same PR.
 

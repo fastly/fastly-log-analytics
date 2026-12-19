@@ -30,6 +30,7 @@ import { SkeletonGrid } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { densifyBarSeries, buildTrafficData, getIntervalSeconds, _resetUrlHydrationFlag, hydrateFilterStoreFromUrl } from '@/lib/utils'
 import { useServiceStore, useFilterStore } from '@/stores/filterStore'
+import { useFilterUrlWriteback } from '@/hooks/useDashboardCards'
 import { server } from '@/__tests__/helpers/msw/handlers'
 import {
   createTestQueryClient, makeQueryWrapper, renderWithQuery, getOk, postOk,
@@ -1112,7 +1113,11 @@ describe('Query Explorer page', () => {
     window.history.replaceState({}, '', `/query?filters=${encodeURIComponent(JSON.stringify(inbound))}`)
     _resetUrlHydrationFlag()
     hydrateFilterStoreFromUrl()
-    renderWithNuqs(<QueryPage />)
+    function QueryPageWithUrlWriteback() {
+      useFilterUrlWriteback()
+      return <QueryPage />
+    }
+    renderWithNuqs(<QueryPageWithUrlWriteback />)
     await waitFor(() => {
       expect(JSON.parse(new URLSearchParams(window.location.search).get('filters')!)).toMatchObject({ status: { values: ['200'], mode: 'include' } })
     })
