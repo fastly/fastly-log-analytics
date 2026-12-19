@@ -1798,6 +1798,7 @@ type SectionDispatchContext = {
   url: URL;
   searchParams: URLSearchParams;
   method: string;
+  entryMetaEpoch: number;
   read?: DuckDBReadContext;
   chunkPlan?: ChunkedScanPlan;
 };
@@ -1807,6 +1808,12 @@ type SectionRollup = {
   eligible: (path: string, params: Record<string, unknown>) => boolean;
   loadsServiceFlags?: boolean;
   validateKnownFilterFields?: boolean;
+  enrichParams?: (ctx: {
+    request: Request;
+    url: URL;
+    params: Record<string, unknown>;
+    body: Record<string, unknown>;
+  }) => void;
   scanColumns?: (path: string, params: Record<string, unknown>) => string[] | null;
   dispatch?: (ctx: SectionDispatchContext) => Promise<Response | null>;
   /** Starts side reads alongside the summaries and returns how to finish their answer. */
@@ -1907,6 +1914,89 @@ async function parseRequestParams(
   return out;
 }
 
+function enrichSecurityParams({
+  request,
+  url,
+  params,
+  body,
+}: {
+  request: Request;
+  url: URL;
+  params: Record<string, unknown>;
+  body: Record<string, unknown>;
+}): void {
+  params.mask_ips =
+    securityMaskIps(request, url, body) ||
+    resolveRequestMaskIpsAndRole(request, body).maskIps;
+}
+
+function securityAnalyticsScanColumns(
+  _path: string,
+  params: Record<string, unknown>,
+): string[] | null {
+  return securityScanColumns(
+    params.filters,
+    Array.isArray(params.sections)
+      ? params.sections.filter((s): s is string => typeof s === "string")
+      : undefined,
+    params.custom_filters,
+  );
+}
+
+function withSecurityMaskIpsHeader(request: Request): Request {
+  if (
+    !controlRoomPrivacy(request).maskIps ||
+    request.headers.get("x-mask-ips") === "1"
+  ) {
+    return request;
+  }
+  const headers = new Headers(request.headers);
+  headers.set("x-mask-ips", "1");
+  return new Request(request, { headers });
+}
+
+async function dispatchSecurity({
+  request,
+  pathname,
+  url,
+  searchParams,
+  entryMetaEpoch,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  const secRequest = withSecurityMaskIpsHeader(request);
+  if (pathname === "/api/security/threat-intel") {
+    return chunkPlan
+      ? handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+      : handleSecurityRequest(secRequest, pathname, url, read);
+  }
+  const secParams = await readRequestParams(secRequest);
+  assertAdapterEpoch(secRequest, entryMetaEpoch);
+  const secTokenWindow = resolveRangeTokenWindow(secParams.range_token, secParams.anchor);
+  let end = secTokenWindow?.end ?? String(secParams.end_time ?? secParams.end ?? "");
+  if (!end) {
+    const extentsRes = await fetchCloudMetadata("/api/log-extents", secRequest.signal).catch(() => null);
+    assertAdapterEpoch(secRequest, entryMetaEpoch);
+    const extents = extentsRes?.ok
+      ? ((await extentsRes.json().catch(() => null)) as { latest_log_at?: string | null } | null)
+      : null;
+    end = extents?.latest_log_at ?? new Date().toISOString();
+  }
+  const { start } = secTokenWindow ?? queryRange({ ...secParams, end }, 24);
+  const secServiceId = bodyQueryOrHeaderServiceId(secRequest, secParams, searchParams);
+  const finishNgwaf = securityNgwafBotsDecorator(start, end, {
+    ...secParams,
+    ...(secServiceId ? { service_id: secServiceId } : {}),
+  });
+  const rawRes = chunkPlan
+    ? await handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+    : await handleSecurityRequest(secRequest, pathname, url, read);
+  if (!rawRes || !rawRes.ok) return rawRes;
+  const payload = (await rawRes.json()) as Record<string, unknown>;
+  const decorated = (await finishNgwaf(payload)) as Record<string, unknown>;
+  return jsonResponse(decorated, request);
+}
+
 async function dispatchPerformance({
   request,
   pathname,
@@ -2005,9 +2095,29 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     scanColumns: (_path, params) => performanceScanColumns(params.filters, params.custom_filters),
     dispatch: dispatchPerformance,
   },
-  "/api/security/aggregates": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
-  "/api/security/bundle": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
-  "/api/security/threat-intel": { label: "/security", eligible: securityRollupEligible },
+  "/api/security/aggregates": {
+    label: "/security",
+    eligible: securityRollupEligible,
+    enrichParams: enrichSecurityParams,
+    scanColumns: securityAnalyticsScanColumns,
+    decorate: securityNgwafBotsDecorator,
+    dispatch: dispatchSecurity,
+  },
+  "/api/security/bundle": {
+    label: "/security",
+    eligible: securityRollupEligible,
+    enrichParams: enrichSecurityParams,
+    scanColumns: securityAnalyticsScanColumns,
+    decorate: securityNgwafBotsDecorator,
+    dispatch: dispatchSecurity,
+  },
+  "/api/security/threat-intel": {
+    label: "/security",
+    eligible: securityRollupEligible,
+    enrichParams: enrichSecurityParams,
+    scanColumns: (_path, params) => threatIntelScanColumns(params.filters, params.custom_filters),
+    dispatch: dispatchSecurity,
+  },
   "/api/assets/aggregates": { label: "/assets", eligible: assetsRollupEligible },
   "/api/cmcd/aggregates": { label: "/cmcd", eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams) },
   "/api/rum/analytics": { label: "/rum", eligible: (_path, params) => rumRollupEligible(params as RumQueryParams) },
@@ -2179,9 +2289,7 @@ async function cloudSectionRollup(
   const params = await readRequestParams(request);
   assertAdapterEpoch(request, entryMetaEpoch);
   const body = request.method === "POST" ? params : {};
-  if (route.label === "/security") {
-    params.mask_ips = securityMaskIps(request, url, body) || resolveRequestMaskIpsAndRole(request, body).maskIps;
-  }
+  route.enrichParams?.({ request, url, params, body });
   const truthyFlag = (v: unknown) => v === "1" || v === "true" || v === true || v === 1;
   const deferResources = path === "/api/rum/analytics" && truthyFlag(params.defer_resources);
   const resourcesOnly = path === "/api/rum/analytics" && truthyFlag(params.resources_only);
@@ -2915,17 +3023,8 @@ async function prepareCloudScan(
         )
     : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by, params.custom_filters)
     : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
-    : /^\/api\/security\/(?:aggregates|bundle|proxies\/export)$/.test(url.pathname)
-      ? securityScanColumns(
-          params.filters,
-          url.pathname === "/api/security/proxies/export"
-            ? ["proxies"]
-            : Array.isArray(params.sections)
-              ? params.sections.filter((s): s is string => typeof s === "string")
-              : undefined,
-          params.custom_filters,
-        )
-    : url.pathname === "/api/security/threat-intel" ? threatIntelScanColumns(params.filters, params.custom_filters)
+    : url.pathname === "/api/security/proxies/export"
+      ? securityScanColumns(params.filters, ["proxies"], params.custom_filters)
     : url.pathname === "/api/cmcd/aggregates"
       ? cmcdScanColumns(params.filters, params.sections, params.custom_filters)
     : rumRequestLog ? [
@@ -5608,6 +5707,7 @@ async function dispatchCloudRequest(
       url,
       searchParams,
       method,
+      entryMetaEpoch,
       read,
       chunkPlan: chunkedScans.get(request),
     });
@@ -5615,49 +5715,11 @@ async function dispatchCloudRequest(
 
   // Compute serves /api/security/ngwaf-bots at the edge.
   if (pathname.startsWith("/api/security/") && pathname !== "/api/security/ngwaf-bots") {
-    const secRequest =
-      controlRoomPrivacy(request).maskIps &&
-      request.headers.get("x-mask-ips") !== "1"
-        ? (() => {
-            const headers = new Headers(request.headers);
-            headers.set("x-mask-ips", "1");
-            return new Request(request, { headers });
-          })()
-        : request;
-    const wantsNgwafOverlay =
-      pathname === "/api/security/aggregates" ||
-      pathname === "/api/security/bundle";
+    const secRequest = withSecurityMaskIpsHeader(request);
     const chunkPlan = chunkedScans.get(request);
-    if (!wantsNgwafOverlay) {
-      return chunkPlan
-        ? handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
-        : handleSecurityRequest(secRequest, pathname, url, read);
-    }
-    const secParams = await readRequestParams(secRequest);
-    assertAdapterEpoch(secRequest, entryMetaEpoch);
-    const secTokenWindow = resolveRangeTokenWindow(secParams.range_token, secParams.anchor);
-    let end = secTokenWindow?.end ?? String(secParams.end_time ?? secParams.end ?? "");
-    if (!end) {
-      const extentsRes = await fetchCloudMetadata("/api/log-extents", secRequest.signal).catch(() => null);
-      assertAdapterEpoch(secRequest, entryMetaEpoch);
-      const extents = extentsRes?.ok
-        ? ((await extentsRes.json().catch(() => null)) as { latest_log_at?: string | null } | null)
-        : null;
-      end = extents?.latest_log_at ?? new Date().toISOString();
-    }
-    const { start } = secTokenWindow ?? queryRange({ ...secParams, end }, 24);
-    const secServiceId = bodyQueryOrHeaderServiceId(secRequest, secParams, searchParams);
-    const finishNgwaf = securityNgwafBotsDecorator(start, end, {
-      ...secParams,
-      ...(secServiceId ? { service_id: secServiceId } : {}),
-    });
-    const rawRes = chunkPlan
-      ? await handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
-      : await handleSecurityRequest(secRequest, pathname, url, read);
-    if (!rawRes || !rawRes.ok) return rawRes;
-    const payload = (await rawRes.json()) as Record<string, unknown>;
-    const decorated = (await finishNgwaf(payload)) as Record<string, unknown>;
-    return jsonResponse(decorated, request);
+    return chunkPlan
+      ? handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+      : handleSecurityRequest(secRequest, pathname, url, read);
   }
 
   if (
