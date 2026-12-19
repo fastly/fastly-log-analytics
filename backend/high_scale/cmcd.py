@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from backend.core.clickhouse.client import MATERIALIZED_CMCD_COLS
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     is_live_clickhouse_client,
@@ -113,6 +114,33 @@ _EVENT_COL_EXPRS: dict[str, str] = {
     "bs": "if(cmcd['bs'] = '', NULL, cmcd['bs'] IN ('true', '1', 'True', 'TRUE')) AS bs",
     "su": "if(cmcd['su'] = '', NULL, cmcd['su'] IN ('true', '1', 'True', 'TRUE')) AS su",
 }
+_MAT_EVENT_COL_EXPRS: dict[str, str] = {
+    "ts": "event_timestamp AS ts",
+    "sid": "_cmcd_sid AS sid",
+    "sid_missing": "_cmcd_sid = '' AS sid_missing",
+    "sid_h": "_cmcd_sid_h AS sid_h",
+    "cid": "_cmcd_cid AS cid",
+    "ot": "_cmcd_ot AS ot",
+    "sf": "_cmcd_sf AS sf",
+    "st": "_cmcd_st AS st",
+    "country": "country",
+    "bl": "_cmcd_bl AS bl",
+    "br": "_cmcd_br AS br",
+    "mtp": "_cmcd_mtp AS mtp",
+    "tb": "_cmcd_tb AS tb",
+    "bs": "_cmcd_bs AS bs",
+    "su": "_cmcd_su AS su",
+}
+
+
+def _use_materialized_cmcd_cols(client: Any, from_table: str) -> bool:
+    if from_table != "cmcd_projection_facts":
+        return False
+    probe = getattr(client, "ready_materialized_cmcd_cols", None)
+    if not callable(probe):
+        return False
+    ready = probe()
+    return isinstance(ready, frozenset) and ready >= MATERIALIZED_CMCD_COLS
 
 
 _is_live_clickhouse_client = is_live_clickhouse_client
@@ -150,8 +178,10 @@ def _events_sql(
     asn_expr: str,
     prewhere_clause: str,
     where: str,
+    use_mat: bool = False,
 ) -> str:
-    proj = ",\n           ".join(asn_expr if col == "asn" else _EVENT_COL_EXPRS[col] for col in cols)
+    exprs = _MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS
+    proj = ",\n           ".join(asn_expr if col == "asn" else exprs[col] for col in cols)
     return f"\n    SELECT {proj}\n    FROM {from_table}{prewhere_clause}\n    WHERE {where}\n"
 
 
@@ -273,10 +303,21 @@ def _cmcd_scope(
         "event_timestamp < {end:DateTime64(3)}",
         *prewhere_filters,
     ]
-    cmcd_clause = "(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))"
+    use_mat = _use_materialized_cmcd_cols(service.client, from_table)
+    cmcd_clause = (
+        "_cmcd_has_event = 1"
+        if use_mat
+        else "(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))"
+    )
     # Always include SID-less events in the probe; their presence invalidates session-hash sampling.
     sample_clause = (
-        f"(cmcd['sid'] = '' OR cityHash64(cmcd['sid']) % {int(sample_stride)} = 0)" if sample_stride > 1 else ""
+        (
+            f"(_cmcd_sid = '' OR _cmcd_sid_h % {int(sample_stride)} = 0)"
+            if use_mat
+            else f"(cmcd['sid'] = '' OR cityHash64(cmcd['sid']) % {int(sample_stride)} = 0)"
+        )
+        if sample_stride > 1
+        else ""
     )
     if use_request_facts:
         prewhere = " AND ".join(prewhere_parts)
@@ -430,8 +471,21 @@ def _cmcd_aggregates_compute(
     from_table, asn_expr, prewhere, where, params = _cmcd_scope(
         service, req, start, end, live_ch=live_ch, sample_stride=sample_stride
     )
+    use_mat = _use_materialized_cmcd_cols(service.client, from_table)
+    col_exprs = _MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS
     prewhere_clause = f"\n    PREWHERE {prewhere}" if prewhere else ""
-    events = _EVENTS_BASE.format(from_table=from_table, asn_expr=asn_expr, prewhere_clause=prewhere_clause, where=where)
+    events = (
+        _events_sql(
+            ("ts", "sid", "cid", "ot", "sf", "st", "country", "asn", "bl", "br", "mtp", "tb", "bs", "su"),
+            from_table=from_table,
+            asn_expr=asn_expr,
+            prewhere_clause=prewhere_clause,
+            where=where,
+            use_mat=True,
+        )
+        if use_mat
+        else _EVENTS_BASE.format(from_table=from_table, asn_expr=asn_expr, prewhere_clause=prewhere_clause, where=where)
+    )
     execute = service.client.execute
 
     def wanted(name: str) -> bool:
@@ -519,6 +573,7 @@ def _cmcd_aggregates_compute(
                 asn_expr=asn_expr,
                 prewhere_clause=prewhere_clause,
                 where=where,
+                use_mat=use_mat,
             )
             if live_ch
             else events
@@ -536,7 +591,14 @@ def _cmcd_aggregates_compute(
         )
 
     def _ev(*cols: str) -> str:
-        return _events_sql(cols, from_table=from_table, asn_expr=asn_expr, prewhere_clause=prewhere_clause, where=where)
+        return _events_sql(
+            cols,
+            from_table=from_table,
+            asn_expr=asn_expr,
+            prewhere_clause=prewhere_clause,
+            where=where,
+            use_mat=use_mat,
+        )
 
     need_peak_query = want_overview and not req_ts["sessions_ts"]
     need_duration_query = want_overview and not want_duration_dist
@@ -576,10 +638,10 @@ def _cmcd_aggregates_compute(
         if fold_probe_into_ts:
             ts_proj = [
                 "toUnixTimestamp(toStartOfInterval(event_timestamp, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts",
-                _EVENT_COL_EXPRS["sid_missing"],
+                col_exprs["sid_missing"],
             ]
             if req_ts["sessions_ts"] or want_overview:
-                ts_proj.append("cityHash64(cmcd['sid']) AS sid_h")
+                ts_proj.append(col_exprs["sid_h"])
             need_ot_ts = (
                 want_overview
                 or req_ts["buffer_health_ts"]
@@ -592,7 +654,7 @@ def _cmcd_aggregates_compute(
                 or req_ladder
             )
             if need_ot_ts:
-                ts_proj.append(_EVENT_COL_EXPRS["ot"])
+                ts_proj.append(col_exprs["ot"])
             need_bl_ts = (
                 want_overview
                 or req_ts["buffer_health_ts"]
@@ -603,22 +665,24 @@ def _cmcd_aggregates_compute(
                 or req_ladder
             )
             if need_bl_ts:
-                ts_proj.append(_EVENT_COL_EXPRS["bl"])
+                ts_proj.append(col_exprs["bl"])
             need_bs_ts = need_bl_ts
             if need_bs_ts:
-                ts_proj.append(_EVENT_COL_EXPRS["bs"])
+                ts_proj.append(col_exprs["bs"])
             need_br_ts = want_overview or req_ts["bitrate_ts"] or req_ladder
             if need_br_ts:
-                ts_proj.append(_EVENT_COL_EXPRS["br"])
+                ts_proj.append(col_exprs["br"])
             if req_ts["bitrate_ts"]:
-                ts_proj.append(_EVENT_COL_EXPRS["tb"])
+                ts_proj.append(col_exprs["tb"])
             need_mtp_ts = want_overview or req_ts["throughput_ts"]
             if need_mtp_ts:
-                ts_proj.append(_EVENT_COL_EXPRS["mtp"])
+                ts_proj.append(col_exprs["mtp"])
             if req_ts["startup_ts"]:
-                ts_proj.append(_EVENT_COL_EXPRS["su"])
+                ts_proj.append(col_exprs["su"])
             if req_content:
-                ts_proj.append("toUInt8(cmcd['cid'] != '') AS has_cid_f")
+                ts_proj.append(
+                    "toUInt8(_cmcd_cid != '') AS has_cid_f" if use_mat else "toUInt8(cmcd['cid'] != '') AS has_cid_f"
+                )
             if req_country:
                 ts_proj.append("toUInt8(country != '') AS has_country_f")
             if req_asn:
@@ -627,9 +691,13 @@ def _cmcd_aggregates_compute(
                 )
                 ts_proj.append(f"toUInt8({asn_flag_expr} IS NOT NULL) AS has_asn_f")
             if req_sf:
-                ts_proj.append("toUInt8(cmcd['sf'] != '') AS has_sf_f")
+                ts_proj.append(
+                    "toUInt8(_cmcd_sf != '') AS has_sf_f" if use_mat else "toUInt8(cmcd['sf'] != '') AS has_sf_f"
+                )
             if req_st:
-                ts_proj.append("toUInt8(cmcd['st'] != '') AS has_st_f")
+                ts_proj.append(
+                    "toUInt8(_cmcd_st != '') AS has_st_f" if use_mat else "toUInt8(cmcd['st'] != '') AS has_st_f"
+                )
             ts_sub = f"\n    SELECT {', '.join(ts_proj)}\n    FROM {from_table}{prewhere_clause}\n    WHERE {where}\n"
 
             def _run_timeseries() -> dict[str, Any]:
