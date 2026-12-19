@@ -99,6 +99,9 @@ def _rum_sample_stride(span_s: float) -> int:
     return 1
 
 
+_RUM_EXACT_MAX_ROWS = 250_000
+
+
 def _rum_pk_sample_clauses(
     stride: int,
     *,
@@ -113,18 +116,23 @@ def _rum_pk_sample_clauses(
     rum_windows: list[tuple[int, int]] = []
     req_raw: list[tuple[int, int]] = []
     day_cur = s_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_index = 0
     while day_cur < e_utc:
         seg_start = max(s_utc, day_cur)
         seg_end = min(e_utc, day_cur + timedelta(days=1))
         seg_s = (seg_end - seg_start).total_seconds()
         if seg_s > 0:
             win_s = min(int(seg_s), max(60, round(seg_s / stride)))
-            w_start = int(seg_start.timestamp())
+            slack = max(0, int(seg_s) - win_s)
+            # Rotate across UTC days so large-window sampling covers the diurnal cycle.
+            offset_s = ((day_index * win_s) % (slack + 1)) if slack > 0 else 0
+            w_start = int(seg_start.timestamp()) + offset_s
             w_end = w_start + win_s
             if w_end > w_start:
                 rum_windows.append((w_start, w_end))
                 req_raw.append((w_start - req_margin_s, w_end + req_margin_s))
         day_cur += timedelta(days=1)
+        day_index += 1
     if not rum_windows:
         return "1", "1"
     req_merged: list[tuple[int, int]] = []
@@ -339,6 +347,20 @@ def _rum_analytics_compute(
                 *extra,
             ]
         )
+
+    if rum_stride > 1:
+        probe_sql = (
+            "/* rum_analytics_sample_probe */ SELECT "
+            f"(SELECT count() FROM rum_vitals_facts PREWHERE {prewhere_scope('rum_vitals', _PAGE_VITALS)}) + "
+            f"(SELECT count() FROM rum_error_facts PREWHERE {prewhere_scope('rum_errors')}) AS total_rows"
+        )
+        probe_rows = service.client.execute(probe_sql, params)
+        if probe_rows and int(probe_rows[0].get("total_rows") or 0) <= _RUM_EXACT_MAX_ROWS:
+            rum_stride = 1
+            rum_pk_clause = "1"
+            req_pk_clause = "1"
+            row_weight_expr = _ROW_WEIGHT
+            q_exact = "quantileExactInclusive"
 
     pre_flt = list(prewhere_filters) if prewhere_filters is not None else []
     rem_flt = list(where_filters) if where_filters is not None else list(filter_clauses)
