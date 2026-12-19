@@ -13,6 +13,7 @@ import sys
 import tarfile
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 import provision
@@ -791,7 +792,7 @@ class SyntheticBootstrapAPI:
     """Deliberately synthetic write responses; no recorded-API claim."""
 
     def __init__(self) -> None:
-        self.calls = []
+        self.calls: list[tuple[str, str, Any, bool]] = []
 
     def request(self, method, path, payload=None, *, form=False):
         self.calls.append((method, path, payload, form))
@@ -986,7 +987,7 @@ class SyntheticFrontAPI:
     def __init__(self, *, valid: bool = True, name: str = "team-a-front"):
         self.valid = valid
         self.name = name
-        self.calls = []
+        self.calls: list[tuple[str, str, Any, bool]] = []
 
     def request(self, method, path, payload=None, *, form=False):
         self.calls.append((method, path, payload, form))
@@ -1066,7 +1067,7 @@ def test_front_update_keeps_an_existing_flush_clock(inventory_path) -> None:
             return [{"name": "fla_clock"}, {"name": "fla_flush_clock"}]
         return original(method, path, payload, form=form)
 
-    api.request = request
+    api.request = request  # type: ignore[method-assign]
     provision.prepare_front(api, inventory_path, rate_limiting=False)
     assert not any(method == "POST" and path.endswith(("/healthcheck", "/backend")) for method, path, *_ in api.calls)
 
@@ -1200,8 +1201,8 @@ class SyntheticDeployAPI(SyntheticFrontAPI):
         super().__init__()
         self.fail_worker = fail_worker
         self.drop_activations = drop_activations
-        self.active = set()
-        self.uploads = []
+        self.active: set[str] = set()
+        self.uploads: list[tuple[str, int, str]] = []
 
     def request(self, method, path, payload=None, *, form=False):
         if path in {"/service/compute-id", "/service/worker-id"}:
@@ -1446,7 +1447,7 @@ def test_deploy_stops_when_activation_never_takes(package, inventory_path, monke
 def test_first_deploy_issues_and_announces_the_only_initial_setup_code(package, inventory_path) -> None:
     _deploy_inventory(inventory_path)
     api = SyntheticDeployAPI()
-    announced = []
+    announced: list[str] = []
     provision.deploy(api, inventory_path, package, "team-a", announce=announced.append)
     writes = [
         (index, payload)
@@ -1757,7 +1758,7 @@ class SyntheticRecoverAPI:
         backends: dict[tuple[str, int], list[dict]] | None = None,
         config_items: list[dict] | None = None,
     ) -> None:
-        self.calls: list[tuple[str, str, object, bool]] = []
+        self.calls: list[tuple[str, str, Any, bool]] = []
         self.services = list(services or [])
         self.stores = stores or {}
         self.versions = {k: list(v) for k, v in (versions or {}).items()}
@@ -2605,6 +2606,7 @@ def test_bootstrap_retries_409_domain_collision_and_persists_winner(
 
     def colliding_request(method: str, path: str, payload: object = None, *, form: bool = False) -> object:
         if method == "POST" and path.endswith("/version/1/domain"):
+            assert isinstance(payload, dict)
             name = payload["name"]
             if name.endswith(".edgecompute.app") and len(domain_attempts) < 2:
                 domain_attempts.append(name)
