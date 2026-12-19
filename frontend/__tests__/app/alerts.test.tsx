@@ -890,6 +890,7 @@ describe('Alerts & Insights Pages', () => {
       renderWithQuery(<InsightsClient />, { queryClient })
       await waitFor(() => expect(screen.getByText('Anomaly Detection')).toBeInTheDocument())
       expect(screen.queryByRole('button', { name: /re-scan/i })).not.toBeInTheDocument()
+      expect(screen.getByTestId('insights-rescan-slot')).toHaveClass('w-[102px]')
     })
 
     test('displays clean pass state when a category has no anomalies', async () => {

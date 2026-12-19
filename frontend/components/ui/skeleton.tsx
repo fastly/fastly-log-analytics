@@ -32,25 +32,35 @@ function SkeletonGrid({ count, height = '120px', className }: SkeletonGridProps)
 interface PageSkeletonHeaderProps {
   title?: string
   description?: string
+  showIcon?: boolean
   children?: React.ReactNode
 }
 
-function SkeletonHeader({ title, description, children }: PageSkeletonHeaderProps) {
+function SkeletonHeader({ title, description, showIcon, children }: PageSkeletonHeaderProps) {
   return (
     <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
-      <div className="space-y-1">
-        <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
-        {description && <p className="text-sm text-muted-foreground max-w-2xl">{description}</p>}
+      <div className={cn(showIcon && 'flex items-start gap-4')}>
+        {showIcon && <Skeleton className="mt-1 h-10 w-10 rounded-lg shrink-0" />}
+        <div className="space-y-1">
+          <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
+          {description && <p className="text-sm text-muted-foreground max-w-2xl">{description}</p>}
+        </div>
       </div>
       {children && <div className="flex items-center gap-2 shrink-0">{children}</div>}
     </div>
   )
 }
 
-export function DashboardSkeleton({ title, description }: PageSkeletonHeaderProps = {}) {
+export function DashboardSkeleton({ title, description, showIcon, children }: PageSkeletonHeaderProps = {}) {
   return (
     <div className="space-y-4" data-testid="skeleton">
-      {title ? <SkeletonHeader title={title} description={description} /> : <Skeleton className="h-7 w-48" />}
+      {title ? (
+        <SkeletonHeader title={title} description={description} showIcon={showIcon}>
+          {children}
+        </SkeletonHeader>
+      ) : (
+        <Skeleton className="h-7 w-48" />
+      )}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <SkeletonGrid count={4} height="5rem" className="rounded-md" />
       </div>

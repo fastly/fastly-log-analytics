@@ -341,21 +341,25 @@ export function InsightsHeaderControls({
         </Select>
       </div>
 
-      {!isRemoteAnalyst && (
-        <div className="flex flex-col gap-1 ml-2 justify-end">
+      {/* Reserve the Re-scan slot while bootstrap resolves role so the header never widens and wraps (CLS). */}
+      <div
+        data-testid="insights-rescan-slot"
+        className="flex flex-col gap-1 ml-2 justify-end w-[102px] shrink-0"
+      >
+        {!isRemoteAnalyst && (
           <Button
             variant="outline"
             size="sm"
             onClick={onRescan}
             disabled={isRescanning || !activeServiceId}
-            className="h-9 gap-1.5 px-3 text-xs font-medium"
+            className="h-9 w-full gap-1.5 px-3 text-xs font-medium whitespace-nowrap"
             title="Force re-evaluation of all anomaly detectors against recent logs"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', isRescanning && 'animate-spin')} />
             <span>{isRescanning ? 'Scanning…' : 'Re-scan'}</span>
           </Button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   )
 }
