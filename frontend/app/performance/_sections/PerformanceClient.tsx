@@ -17,7 +17,7 @@ import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCa
 import { approxMark, boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { cacheOutcome } from '@/lib/cloud-engine/cache-state'
 import { comparePerfRankingRows } from '@/lib/cloud-engine/performance'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import { CHART_COLORS, type RangeWire } from '@/lib/utils'
 import type { components, FiltersPayload, PlotlyTrace } from '@/types/api'
@@ -106,6 +106,7 @@ function PerformanceBody({
   setAsnVisibility,
   onAsnVisChange,
 }: PerformanceBodyProps) {
+  const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
   const [sortBy, setSortBy] = useQueryState('sort_by', parseAsStringLiteral(PERF_SORT_BY).withDefault('p50'))
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const postPerformance = (
@@ -208,7 +209,7 @@ function PerformanceBody({
 
   return (
     <>
-      <RollupDataThroughSlot reserve={isCloudMode() && !hasFilterValues(filterPayload)} meta={rollup} className="mb-4" />
+      <RollupDataThroughSlot reserve={analyticsRollupFirst && !hasFilterValues(filterPayload)} meta={rollup} className="mb-4" />
       <div className="mb-6">
         <AnalyticsCard
           title="End-to-End Latency Waterfall (Average)"

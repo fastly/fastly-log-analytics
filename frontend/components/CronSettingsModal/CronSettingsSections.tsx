@@ -8,7 +8,7 @@ import { RetentionSelect } from '@/components/ui/confirm-dialog'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { SNAPSHOT_INTERVAL_SELECT_OPTIONS } from '@/lib/serviceDefaults'
 
 export const SYNC_INTERVAL_OPTIONS = [
@@ -87,6 +87,7 @@ export function LogSyncSection({
   syncFreqLabel, rumRetention, setRumRetention,
   rumEnabled, rumSyncEnabled, setRumSyncEnabled, rumLogPeriod, setRumLogPeriod, rumDeleteAfter, setRumDeleteAfter, serviceId,
 }: LogSyncSectionProps) {
+  const { min_log_period_seconds: minLogPeriodSeconds } = useCapabilities()
   const rumPeriodInt = parseInt(rumLogPeriod)
   const derivedRumSecs = rumPeriodInt >= 60 ? Math.max(5, Math.floor(rumPeriodInt / 2)) : Math.max(5, rumPeriodInt)
 
@@ -210,7 +211,7 @@ export function LogSyncSection({
                     <Select value={rumLogPeriod} onValueChange={v => v && setRumLogPeriod(v)}>
                       <SelectTrigger id="rum-log-period" className="h-7 text-[11px]"><SelectValue /></SelectTrigger>
                       <SelectContent>
-                        {!isCloudMode() && <SelectItem value="10" className="text-[11px]">10 seconds (Ultra-Fast / High-Load)</SelectItem>}
+                        {minLogPeriodSeconds <= 10 && <SelectItem value="10" className="text-[11px]">10 seconds (Ultra-Fast / High-Load)</SelectItem>}
                         <SelectItem value="60" className="text-[11px]">1 minute (Fastest)</SelectItem>
                         <SelectItem value="300" className="text-[11px]">5 minutes (Recommended)</SelectItem>
                         <SelectItem value="600" className="text-[11px]">10 minutes</SelectItem>

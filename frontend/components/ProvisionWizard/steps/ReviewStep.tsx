@@ -30,7 +30,7 @@ import {
 import { RAW_LOG_COMPRESSION_RATIO } from '@/components/CostCalculator/costCalculatorModel'
 import { NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 import type { WizardState } from '../types'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { FeatureSummaryBadge, StatusCheckIcon } from '../WizardChrome'
 
 export function ExecuteStep({ s }: { s: WizardState }) {
@@ -92,11 +92,13 @@ export function ExecuteStep({ s }: { s: WizardState }) {
     }
   }, [catalog, config.log_fields, enabledGroups])
   // Cloud ingests on its own edge clock; cron sync, CDN prefix and shield are self-hosted settings.
-  const cloud = isCloudMode()
-  const syncEnabled = cloud || config.enable_cron_sync
-  const automationChecks = cloud
-    ? [{ label: "Auto-delete Raw Logs", enabled: config.delete_after }]
-    : [
+  const {
+    cdn_proxy_provisioning: hasCdnProxy,
+    inprocess_ingest_scheduler: hasInprocessScheduler,
+  } = useCapabilities()
+  const syncEnabled = !hasInprocessScheduler || config.enable_cron_sync
+  const automationChecks = hasInprocessScheduler
+    ? [
         {
           label: `Sync every ${config.log_period >= 120 ? Math.floor(config.log_period / 120) + "m" : Math.floor(config.log_period / 2) + "s"}`,
           enabled: config.enable_cron_sync,
@@ -106,6 +108,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
           enabled: config.delete_after && config.enable_cron_sync,
         },
       ]
+    : [{ label: "Auto-delete Raw Logs", enabled: config.delete_after }]
 
   return (
     <div className="flex-1 overflow-y-auto min-h-0 flex flex-col p-8 items-center text-left">
@@ -117,9 +120,9 @@ export function ExecuteStep({ s }: { s: WizardState }) {
               <p className="text-sm text-muted-foreground leading-relaxed">
                 {config.terraform_managed
                   ? "Provisioning Fastly Object Storage and RUM assets (skipping VCL service mutations)..."
-                  : cloud
-                    ? "Setting up Fastly Object Storage and logging endpoints..."
-                    : "Setting up Fastly Object Storage, logging endpoints, and CDN proxy..."}
+                  : hasCdnProxy
+                    ? "Setting up Fastly Object Storage, logging endpoints, and CDN proxy..."
+                    : "Setting up Fastly Object Storage and logging endpoints..."}
               </p>
             </div>
             <SSEProgressView
@@ -185,7 +188,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
                   )}
                 </ReviewContent>
               </ReviewCard>
-              {!cloud && (
+              {hasCdnProxy && (
                 <ReviewCard>
                   <ReviewHeader icon={Globe}>CDN Edge Proxy</ReviewHeader>
                   <ReviewContent>
@@ -221,7 +224,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
                       value={<StatusCheckIcon enabled={enabled} />}
                     />
                   ))}
-                  {!cloud && (
+                  {hasInprocessScheduler && (
                     <ReviewItem
                       variant="between"
                       label="Cloud Snapshot Interval"

@@ -4352,6 +4352,16 @@ export interface components {
             sqlite_debug_profiler: boolean;
             fos_multi_service_restore: boolean;
             heartbeat_required: boolean;
+            browser_parquet_cache: boolean;
+            realtime_error_sse: boolean;
+            quarantine_line_evidence: boolean;
+            /** @enum {string} */
+            query_engine: "duckdb_wasm";
+            inprocess_ingest_scheduler: boolean;
+            cdn_proxy_provisioning: boolean;
+            native_service_reconcile: boolean;
+            min_log_period_seconds: number;
+            analytics_rollup_first: boolean;
         };
         /** @description Empty lists with ngwaf_configured false when the active service has no NGWAF workspace. */
         NgwafBotsResponse: {

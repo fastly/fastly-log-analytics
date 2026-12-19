@@ -18,8 +18,7 @@ import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { IngestQuarantineHelp } from '@/app/admin/_sections/AdminHelp'
 import { adminFetch, adminJson, queryKeys } from '@/lib/api'
 import { useServiceStore } from '@/stores/filterStore'
-import { useMounted } from '@/hooks/useBootstrap'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
+import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import {
   formatBytesTiered,
   formatLocalDateTime,
@@ -42,6 +41,7 @@ function QuarantineItemRow({
   onDownload: () => void
   onPurge: () => void
 }) {
+  const { quarantine_line_evidence: lineEvidence } = useCapabilities()
   return (
     <div className="rounded-md border p-3 flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0 space-y-1">
@@ -58,9 +58,9 @@ function QuarantineItemRow({
           {item.byte_offset !== null && ` · byte ${item.byte_offset}`} · {formatLocalDateTime(item.quarantined_at)}
         </p>
         <p className="break-words text-sm">{item.error_text}</p>
-        {!IS_CLOUD_MODE && <p className="break-all font-mono text-[11px] text-muted-foreground">SHA-256: {item.sha256}</p>}
+        {lineEvidence && <p className="break-all font-mono text-[11px] text-muted-foreground">SHA-256: {item.sha256}</p>}
       </div>
-      {!IS_CLOUD_MODE && <div className="flex shrink-0 gap-2">
+      {lineEvidence && <div className="flex shrink-0 gap-2">
         <Button variant="outline" size="sm" onClick={onDownload} disabled={working}>
           {working ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Download className="h-3 w-3 mr-1" />}
           {working ? 'Working…' : 'Download'}
@@ -75,6 +75,7 @@ function QuarantineItemRow({
 }
 
 export function QuarantineSection() {
+  const { quarantine_line_evidence: lineEvidence } = useCapabilities()
   const mounted = useMounted()
   const storeServiceId = useServiceStore((s) => s.activeServiceId)
   const activeServiceId = mounted ? storeServiceId : null
@@ -209,7 +210,7 @@ export function QuarantineSection() {
         </div>
       </CardHeader>
       <CardContent className="space-y-3 pt-0">
-        {IS_CLOUD_MODE && <p className="text-xs text-muted-foreground">Cloud records quarantine containers. Per-line hashes, evidence downloads and individual line removal are unavailable; Purge all uses the native container purge.</p>}
+        {!lineEvidence && <p className="text-xs text-muted-foreground">Cloud records quarantine containers. Per-line hashes, evidence downloads and individual line removal are unavailable; Purge all uses the native container purge.</p>}
         {summaryQuery.isPending ? (
           <p className="text-sm text-muted-foreground">Loading quarantine summary…</p>
         ) : (

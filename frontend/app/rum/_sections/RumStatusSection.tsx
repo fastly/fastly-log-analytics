@@ -26,10 +26,9 @@ import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useIsAnalyst } from '@/hooks/useBootstrap'
+import { useCapabilities, useIsAnalyst } from '@/hooks/useBootstrap'
 import { useRumStatus } from '@/hooks/useDashboardCards'
 import { adminFetch, adminJsonResult, client, unwrapClient, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { formatLocalDateTime, cn } from '@/lib/utils'
 import { useServiceStore } from '@/stores/filterStore'
 import type { WithRequired, components } from '@/types/api'
@@ -105,6 +104,7 @@ export function RumFaroVersionCard({ serviceId }: RumFaroVersionCardProps) {
 }
 
 export function RumStatusPanel() {
+  const { native_service_reconcile: nativeServiceReconcile } = useCapabilities()
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
   let nuqsServiceId: string | null = null
@@ -224,7 +224,7 @@ export function RumStatusPanel() {
 
   return (
     <div className="space-y-4" data-testid="admin-rum-panel">
-      {isCloudMode() && (
+      {nativeServiceReconcile && (
         <p role="status" className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
           Cloud RUM changes use native service reconcile jobs. Enable, disable, settings and SDK upgrades
           are reported as successful only after the job completes. Disabling RUM preserves retained data.

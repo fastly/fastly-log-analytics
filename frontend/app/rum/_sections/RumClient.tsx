@@ -8,12 +8,11 @@ import { CardErrorState, useInViewOnce } from '@/components/AnalyticsCard'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { useIsAnalyst, useMounted } from '@/hooks/useBootstrap'
+import { useCapabilities, useIsAnalyst, useMounted } from '@/hooks/useBootstrap'
 import { useRumStatus } from '@/hooks/useDashboardCards'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useReportPageState'
 import { useTimezone } from '@/hooks/useSSE'
 import { adminJsonResult, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { arrayOrEmpty, recordOrNull, resolveRangeWire, type RangeWireArgs } from '@/lib/utils'
 import type { FiltersPayload } from '@/types/api'
 import {
@@ -136,7 +135,7 @@ export function RumClient({
   // Zustand serves its initial (default 24h) range while hydrating, so fetching before mount runs the
   // heavy RUM queries for a window the URL-selected range immediately replaces (Trap #46).
   const mounted = useMounted()
-  const cloudMode = isCloudMode()
+  const { analytics_rollup_first: cloudMode } = useCapabilities()
   const queriesEnabled = mounted && !!serviceId && status?.enabled !== false
   const [resourcesNode, setResourcesNode] = useState<HTMLDivElement | null>(null)
   const resourcesRef = useMemo(() => ({ current: resourcesNode }), [resourcesNode])

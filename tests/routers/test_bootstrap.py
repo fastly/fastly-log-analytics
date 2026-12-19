@@ -2219,6 +2219,15 @@ def test_bootstrap_exposes_high_scale_capabilities_across_modes(client, tmp_path
         "sqlite_debug_profiler": True,
         "fos_multi_service_restore": True,
         "heartbeat_required": True,
+        "browser_parquet_cache": False,
+        "realtime_error_sse": True,
+        "quarantine_line_evidence": True,
+        "query_engine": "clickhouse",
+        "inprocess_ingest_scheduler": True,
+        "cdn_proxy_provisioning": True,
+        "native_service_reconcile": False,
+        "min_log_period_seconds": 1,
+        "analytics_rollup_first": False,
         "invitable_roles": ["analyst", "analyst_masked"],
     }
     resp = _get(client)
@@ -2254,6 +2263,15 @@ def test_bootstrap_capabilities_model_and_stub_no_postgres():
         "sqlite_debug_profiler": True,
         "fos_multi_service_restore": True,
         "heartbeat_required": True,
+        "browser_parquet_cache": False,
+        "realtime_error_sse": True,
+        "quarantine_line_evidence": True,
+        "query_engine": "clickhouse",
+        "inprocess_ingest_scheduler": True,
+        "cdn_proxy_provisioning": True,
+        "native_service_reconcile": False,
+        "min_log_period_seconds": 1,
+        "analytics_rollup_first": False,
         "invitable_roles": ["analyst", "analyst_masked"],
     }
     caps = BootstrapCapabilities(**expected_caps)

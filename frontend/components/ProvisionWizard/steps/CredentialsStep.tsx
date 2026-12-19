@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { WizardState } from '../types'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { ATTACH_ENDPOINT_NAME, attachUnavailableMessage } from '../attach'
 
 function errorCode(e: unknown): string | undefined {
@@ -26,7 +26,7 @@ function errorCode(e: unknown): string | undefined {
 }
 
 export function ModeStep({ s }: { s: WizardState }) {
-  const cloud = isCloudMode()
+  const { cdn_proxy_provisioning: hasCdnProxy } = useCapabilities()
   const modeCards = [
     {
       mode: "provision" as const,
@@ -37,9 +37,9 @@ export function ModeStep({ s }: { s: WizardState }) {
       iconColor: "text-primary",
       hoverBorder: "hover:border-primary",
       title: "Configure Fastly Service Automatically",
-      description: cloud
-        ? "Provision an opaque Fastly Object Storage bucket, keys, and RUM assets, and configure your Fastly VCL service via API."
-        : "Provision an opaque Fastly Object Storage bucket, CDN proxy, keys, and RUM assets, and configure your Fastly VCL service via API.",
+      description: hasCdnProxy
+        ? "Provision an opaque Fastly Object Storage bucket, CDN proxy, keys, and RUM assets, and configure your Fastly VCL service via API."
+        : "Provision an opaque Fastly Object Storage bucket, keys, and RUM assets, and configure your Fastly VCL service via API.",
     },
     {
       mode: "terraform" as const,
@@ -50,9 +50,9 @@ export function ModeStep({ s }: { s: WizardState }) {
       iconColor: "text-amber-500",
       hoverBorder: "hover:border-amber-500",
       title: "My Fastly Service is Managed by Terraform",
-      description: cloud
-        ? "Provision your opaque Object Storage bucket, keys, and RUM assets automatically without modifying your VCL service, and export the exact Terraform resources to apply."
-        : "Provision your opaque Object Storage bucket, CDN proxy, keys, and RUM assets automatically without modifying your VCL service, and export the exact Terraform resources to apply.",
+      description: hasCdnProxy
+        ? "Provision your opaque Object Storage bucket, CDN proxy, keys, and RUM assets automatically without modifying your VCL service, and export the exact Terraform resources to apply."
+        : "Provision your opaque Object Storage bucket, keys, and RUM assets automatically without modifying your VCL service, and export the exact Terraform resources to apply.",
     },
   ]
 
@@ -106,20 +106,20 @@ export function ModeStep({ s }: { s: WizardState }) {
 }
 
 export function TokenStep({ s }: { s: WizardState }) {
-  const cloud = isCloudMode()
+  const { cdn_proxy_provisioning: hasCdnProxy } = useCapabilities()
   return (
     <div className="flex-1 flex flex-col items-center justify-center p-8 space-y-6 text-center">
       <div className="space-y-2 max-w-md">
         <h3 className="text-xl font-semibold tracking-tight">Enter Fastly API Token</h3>
-        {cloud ? (
+        {hasCdnProxy ? (
           <p className="text-sm text-muted-foreground leading-relaxed">
             We need an <code>engineer</code> token with access to all services, or a <code>superuser</code> token,
-            to configure logging on your service and set up Fastly Object Storage.
+            to create and configure your services.
           </p>
         ) : (
           <p className="text-sm text-muted-foreground leading-relaxed">
             We need an <code>engineer</code> token with access to all services, or a <code>superuser</code> token,
-            to create and configure your services.
+            to configure logging on your service and set up Fastly Object Storage.
           </p>
         )}
         <div className="pt-2">

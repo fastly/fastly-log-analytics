@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { useServiceStore } from '@/stores/filterStore'
 import { formatDate, buildServiceHref, CHART_COLORS } from '@/lib/utils'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { sparseCount, statusCount } from './useControlRoomStream'
 import {
   type MetricsData,
@@ -75,8 +75,9 @@ function RecentErrorsCard({
   timezone: string
 }) {
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
-  const scanUnavailable = IS_CLOUD_MODE && (budgetExceeded || !connected)
-  const badgeVariant = scanUnavailable ? 'warning' : IS_CLOUD_MODE
+  const { realtime_error_sse: realtimeErrorSse } = useCapabilities()
+  const scanUnavailable = !realtimeErrorSse && (budgetExceeded || !connected)
+  const badgeVariant = scanUnavailable ? 'warning' : !realtimeErrorSse
     ? piiRestricted
       ? 'secondary'
       : latestLogAt
@@ -87,7 +88,7 @@ function RecentErrorsCard({
     : connected
       ? 'success'
       : 'destructive'
-  const badgeText = scanUnavailable ? 'Scan unavailable' : IS_CLOUD_MODE
+  const badgeText = scanUnavailable ? 'Scan unavailable' : !realtimeErrorSse
     ? piiRestricted
       ? 'PII-restricted'
       : latestLogAt
@@ -98,7 +99,7 @@ function RecentErrorsCard({
     : connected
       ? 'Listening'
       : 'Disconnected'
-  const emptyMessage = IS_CLOUD_MODE
+  const emptyMessage = !realtimeErrorSse
     ? piiRestricted
       ? 'Raw error log details are hidden for the analyst-no-pii role.'
       : latestLogAt
@@ -110,17 +111,17 @@ function RecentErrorsCard({
   return (
     <Card className="contain-intrinsic-size-[320px]">
       <CardHeader className="flex flex-row items-center justify-between gap-3">
-        <CardTitle>{IS_CLOUD_MODE ? 'Recent ingested errors' : 'Live errors'}</CardTitle>
+        <CardTitle>{realtimeErrorSse ? 'Live errors' : 'Recent ingested errors'}</CardTitle>
         <div className="flex items-center gap-2">
           <Badge variant={badgeVariant}>{badgeText}</Badge>
           <CardHelpButton
-            title={IS_CLOUD_MODE ? 'About Recent Ingested Errors' : 'About Live Errors'}
-            ariaLabel={IS_CLOUD_MODE ? 'About Recent ingested errors' : 'About Live errors'}
+            title={realtimeErrorSse ? 'About Live Errors' : 'About Recent Ingested Errors'}
+            ariaLabel={realtimeErrorSse ? 'About Live errors' : 'About Recent ingested errors'}
           >
             <p className="text-sm text-muted-foreground">
-              {IS_CLOUD_MODE
-                ? 'Recent 4xx and 5xx HTTP responses queried via DuckDB-WASM from the newest ingested Parquet window (~60s catalog updates). Click Status, Path, PoP, or Client IP values to pivot into filtered Dashboard logs.'
-                : 'Real-time stream of recent 4xx and 5xx HTTP responses from Fastly edge logs. Click Status, Path, PoP, or Client IP values to pivot into filtered Dashboard logs.'}
+              {realtimeErrorSse
+                ? 'Real-time stream of recent 4xx and 5xx HTTP responses from Fastly edge logs. Click Status, Path, PoP, or Client IP values to pivot into filtered Dashboard logs.'
+                : 'Recent 4xx and 5xx HTTP responses queried via DuckDB-WASM from the newest ingested Parquet window (~60s catalog updates). Click Status, Path, PoP, or Client IP values to pivot into filtered Dashboard logs.'}
             </p>
           </CardHelpButton>
         </div>

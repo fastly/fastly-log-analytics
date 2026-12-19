@@ -22,6 +22,15 @@ fn capability_json(profile: CapabilityProfile) -> Value {
         "sqlite_debug_profiler": profile.sqlite_debug_profiler,
         "fos_multi_service_restore": profile.fos_multi_service_restore,
         "heartbeat_required": profile.heartbeat_required,
+        "browser_parquet_cache": profile.browser_parquet_cache,
+        "realtime_error_sse": profile.realtime_error_sse,
+        "quarantine_line_evidence": profile.quarantine_line_evidence,
+        "query_engine": profile.query_engine,
+        "inprocess_ingest_scheduler": profile.inprocess_ingest_scheduler,
+        "cdn_proxy_provisioning": profile.cdn_proxy_provisioning,
+        "native_service_reconcile": profile.native_service_reconcile,
+        "min_log_period_seconds": profile.min_log_period_seconds,
+        "analytics_rollup_first": profile.analytics_rollup_first,
         "invitable_roles": profile.invitable_roles,
     })
 }
@@ -3490,6 +3499,15 @@ mod tests {
                     "sqlite_debug_profiler": false,
                     "fos_multi_service_restore": false,
                     "heartbeat_required": false,
+                    "browser_parquet_cache": true,
+                    "realtime_error_sse": false,
+                    "quarantine_line_evidence": false,
+                    "query_engine": "duckdb_wasm",
+                    "inprocess_ingest_scheduler": false,
+                    "cdn_proxy_provisioning": false,
+                    "native_service_reconcile": true,
+                    "min_log_period_seconds": 60,
+                    "analytics_rollup_first": true,
                     "invitable_roles": ["admin", "analyst", "analyst_masked"]
                 })
             );
@@ -3537,6 +3555,15 @@ mod tests {
                 "sqlite_debug_profiler": false,
                 "fos_multi_service_restore": false,
                 "heartbeat_required": false,
+                "browser_parquet_cache": true,
+                "realtime_error_sse": false,
+                "quarantine_line_evidence": false,
+                "query_engine": "duckdb_wasm",
+                "inprocess_ingest_scheduler": false,
+                "cdn_proxy_provisioning": false,
+                "native_service_reconcile": true,
+                "min_log_period_seconds": 60,
+                "analytics_rollup_first": true,
                 "invitable_roles": ["admin", "analyst", "analyst_masked"]
             })
         );

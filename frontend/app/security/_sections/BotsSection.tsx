@@ -4,7 +4,7 @@ import React from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { QueryClientContext } from '@tanstack/react-query'
 import type { ColumnVisibilityState } from '@tanstack/react-table'
-import { useActiveLogFields, useBootstrap, useNgwafCapability } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useBootstrap, useCapabilities, useNgwafCapability } from '@/hooks/useBootstrap'
 import { areVirtualFieldRequirementsMet } from '@/hooks/useDashboardCardDefinitions'
 import { queryKeys } from '@/lib/api'
 import {
@@ -19,7 +19,6 @@ import { PlotlyChart } from '@/components/PlotlyChart'
 import { Bot, Fingerprint, Scale } from 'lucide-react'
 import type { PlotlyLayout } from '@/types/api'
 import { approxMark, boundMark, type NetworkRollupMeta } from '@/components/network/rollupLabels'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   BOT_COLUMN_IDS,
   BOT_EFFICIENCY_COLUMN_IDS,
@@ -108,6 +107,7 @@ export function BotsSection({
   summary,
   hasActiveFilters = false,
 }: BotsSectionProps) {
+  const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
   const { ready: activeFieldsReady, isFieldActive, serviceId } = useActiveLogFields()
   const activeOptInSet = React.useMemo(
     () => (activeOptInSections ? new Set(activeOptInSections) : null),
@@ -159,7 +159,7 @@ export function BotsSection({
 
   return (
     <>
-      {ngwafConfigured !== false && !(isCloudMode() && hasActiveFilters) && (
+      {ngwafConfigured !== false && !(analyticsRollupFirst && hasActiveFilters) && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
           <AnalyticsCard
             title="Verified Bots (NGWAF)"
