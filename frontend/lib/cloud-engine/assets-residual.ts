@@ -23,6 +23,7 @@ const KEYS = new Set<string>([
   ...rangeSources(ASSET_SOURCES).keys(),
   "overview",
   "assets/asset",
+  "assets/asset_status",
   "all_fields/cache",
   "all_fields/cache_status",
 ]);
@@ -30,6 +31,7 @@ const KEYS = new Set<string>([
 const COLUMNS = [
   "_fla_source_fields_v1",
   "timestamp",
+  "status",
   "url",
   "path",
   "cache_status",
@@ -102,13 +104,14 @@ function encodingCompressed(encoding: string | null): number {
  * minutes stay on the summary path instead of falling back to raw DuckDB.
  */
 export const ASSETS_RESIDUAL: RollupResidual = {
-  id: `assets-residual-v${ASSET_KEY_VERSION}`,
+  id: `assets-residual-v${ASSET_KEY_VERSION}-status`,
   columns: COLUMNS,
   maxBytes: 64 * 1024 * 1024,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     const coverage = rangeSources(ASSET_SOURCES);
     const assets = new Map<string, RollupAsset>();
+    const assetsByStatus = new Map<string, RollupAsset>();
     const fields = new Map<string, Map<string, number>>();
     const overview: RollupOverview = {
       requests: 0,
@@ -132,6 +135,7 @@ export const ASSETS_RESIDUAL: RollupResidual = {
         const { rows, columns } = await readColumns(file, COLUMNS.filter((name) => kinds.get(name)));
         const empty: ArrayLike<unknown> = { length: rows };
         const ts = columns.get("timestamp") ?? empty;
+        const statusCol = columns.get("status") ?? empty;
         const markers = columns.get("_fla_source_fields_v1") ?? empty;
         const urlCol = columns.get("url") ?? empty;
         const pathCol = columns.get("path") ?? empty;
@@ -166,18 +170,24 @@ export const ASSETS_RESIDUAL: RollupResidual = {
           const cacheEff = strOrNull(cacheStatusCol[i], true) ?? strOrNull(cacheCol[i], true) ?? "UNKNOWN";
           const enc = strOrNull(encCol[i], true) ?? strOrNull(respEncCol[i], true);
 
-          const key = JSON.stringify([
-            urlAssetType(path),
-            asciiUpper(cacheEff),
-            encodingNorm(enc),
-            encodingCompressed(enc),
-            Number(endsWithAny(path, COMPRESSIBLE_EXTS)),
-            ASSET_KEY_VERSION,
-          ]);
+          const assetType = urlAssetType(path);
+          const upperCache = asciiUpper(cacheEff);
+          const encNorm = encodingNorm(enc);
+          const isComp = encodingCompressed(enc);
+          const isCmpr = Number(endsWithAny(path, COMPRESSIBLE_EXTS));
+          const key = JSON.stringify([assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
           let agg = assets.get(key);
           if (!agg) {
             agg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
             assets.set(key, agg);
+          }
+          const rawStatus = toFiniteNumber(statusCol[i]);
+          const statusKey = rawStatus !== null ? Math.trunc(rawStatus) : null;
+          const sKey = JSON.stringify([statusKey, assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
+          let sAgg = assetsByStatus.get(sKey);
+          if (!sAgg) {
+            sAgg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
+            assetsByStatus.set(sKey, sAgg);
           }
 
           const body = toFiniteNumber(bodySizeCol[i]) ?? toFiniteNumber(respBytesCol[i]) ?? 0;
@@ -203,6 +213,11 @@ export const ASSETS_RESIDUAL: RollupResidual = {
           agg.ttfbSum += ttfbMs;
           agg.originWaitSum += originMs;
           if (originMs > 0) agg.originRequests += 1;
+          sAgg.requests += 1;
+          sAgg.respBytes += Math.trunc(body);
+          sAgg.ttfbSum += ttfbMs;
+          sAgg.originWaitSum += originMs;
+          if (originMs > 0) sAgg.originRequests += 1;
         }
       },
       finish(): Rollup {
@@ -213,9 +228,10 @@ export const ASSETS_RESIDUAL: RollupResidual = {
           fields,
           truncated: new Set(),
           groups: new Map(),
-          present: new Set(["assets/asset", ...coverage.keys()]),
+          present: new Set(["assets/asset", "assets/asset_status", ...coverage.keys()]),
           overview,
           assets,
+          assetsByStatus,
         };
       },
     };

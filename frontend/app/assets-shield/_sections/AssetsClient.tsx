@@ -12,7 +12,7 @@ import { GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import {
   ASSETS_RAW_SECTIONS,
   ASSETS_ROLLUP_SECTIONS,
-  assetsRollupCacheFilter,
+  assetsRollupFilter,
   type AssetsSection,
 } from '@/lib/cloud-engine/rollup-sections'
 import { cn, type RangeWire, type RangeWireArgs } from '@/lib/utils'
@@ -93,7 +93,7 @@ export function AssetsReportContent({
   // Cloud answers the summary cards and breakdowns from summaries when unfiltered or filtered on cache
   // status alone; read them apart so they paint without waiting on the URL-level raw scan.
   const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
-  const rollupFirst = analyticsRollupFirst && assetsRollupCacheFilter(filterPayload) !== false
+  const rollupFirst = analyticsRollupFirst && assetsRollupFilter(filterPayload) !== false
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const postAssets = (sections: readonly AssetsSection[] | undefined, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) => {
     const body: components['schemas']['AssetsRequest'] = {

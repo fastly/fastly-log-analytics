@@ -998,9 +998,10 @@ fn a_pruned_hour_writes_the_same_bundle() {
     compacted.fold(day_bundle, 1).unwrap();
     assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
     assert!(compacted.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         hex::encode(Sha256::digest(&bundle)),
-        "23d78169e3a418035c3271cec465e53950b750131ee56d085072065762b0d0a9"
+        "951d7e8ecc753f95cb2ac69a6c6374d83b8d89140f12f074a4a312a021f01bde"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));

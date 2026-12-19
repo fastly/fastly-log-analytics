@@ -377,6 +377,53 @@ describe("assetsFromRollup", () => {
     const rawKeys = new Set(dash.files("raw").map((f) => f.key));
     expect(summaryOnlyDashboardSource.log.files.filter((key) => rawKeys.has(key))).toEqual([]);
   });
+
+  it("answers exact status include filters from assets/asset_status and rejects mixed/truncated/exclude", async () => {
+    const net = FIXTURES.origin;
+    const windows = net.files("window");
+    const statusMap = new Map([
+      [JSON.stringify([200, "JavaScript/CSS", "HIT", "br", 1, 1, 2]), { requests: 10, respBytes: 2000, ttfbSum: 100, originWaitSum: 0, originRequests: 0 }],
+      [JSON.stringify([404, "API/Dynamic", "MISS", "uncompressed", 0, 0, 2]), { requests: 3, respBytes: 300, ttfbSum: 60, originWaitSum: 30, originRequests: 3 }],
+      [JSON.stringify([null, "API/Dynamic", "UNKNOWN", "uncompressed", 0, 0, 2]), { requests: 2, respBytes: 100, ttfbSum: 10, originWaitSum: 0, originRequests: 0 }],
+    ]);
+    const baseResult: RollupResult = {
+      rollup: {
+        dims: new Map(),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map(),
+        truncated: new Set(),
+        groups: new Map(),
+        present: new Set(["assets/asset", "assets/asset_status", "ins_source/ttl", "ins_source/resp_header_content_encoding"]),
+        overview: { requests: 15, totalBandwidth: 2400, threatsBlocked: 0, hitElapsedSum: 0, hitElapsedCount: 0, missElapsedSum: 0, missElapsedCount: 0, cacheV2Requests: 0 },
+        assets: new Map(),
+        assetsByStatus: statusMap,
+      },
+      dataFromMs: T0,
+      dataThroughMs: T1,
+    };
+    const status200 = body({ filters: { status: { mode: "include", values: ["200"] } } });
+    expect(assetsRollupEligible("/api/assets/aggregates", status200)).toBe(true);
+    const out = assetsAggregatesFromRollup(baseResult, status200)!;
+    expect(out.summary?.total_requests).toBe(10);
+    expect(out.summary?.total_bytes).toBe(2000);
+    expect(out.summary?.overall_hit_ratio_pct).toBe(100);
+    expect(out.asset_type_breakdown).toEqual([expect.objectContaining({ asset_type: "JavaScript/CSS", requests: 10 })]);
+
+    expect(assetsAggregatesFromRollup({ ...baseResult, rollup: { ...baseResult.rollup, truncated: new Set(["assets/asset_status"]) } }, status200)).toBeNull();
+    expect(assetsAggregatesFromRollup({ ...baseResult, rollup: { ...baseResult.rollup, present: new Set(["assets/asset", "ins_source/ttl", "ins_source/resp_header_content_encoding"]) } }, status200)).toBeNull();
+    expect(assetsRollupEligible("/api/assets/aggregates", body({ filters: { status: { mode: "exclude", values: ["200"] } } }))).toBe(false);
+    expect(assetsRollupEligible("/api/assets/aggregates", body({ filters: { status: { mode: "include", values: ["2*"] } } }))).toBe(false);
+    expect(assetsRollupEligible("/api/assets/aggregates", body({ filters: { status: { mode: "include", values: ["200"] }, cache: { mode: "include", values: ["HIT"] } } }))).toBe(false);
+
+    // Older summaries lacking assets/asset_status fall back to ASSETS_RESIDUAL / raw instead of undercounting.
+    const rawFiles = net.files("raw");
+    const legacySource = fixtureSource([fixturePage(rawFiles)], net.buffers, { json: [], files: [] }, [fixturePage(windows)]);
+    const served = await assetsFromRollup("/api/assets/aggregates", status200, legacySource);
+    if (served !== null) {
+      expect(legacySource.log.files.some((key) => rawFiles.some((f) => f.key === key))).toBe(true);
+    }
+  });
 });
 
 describe("queryAssetsAggregates sections", () => {

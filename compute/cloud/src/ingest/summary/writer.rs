@@ -446,6 +446,9 @@ fn write_v3<'a>(
     let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     // `[asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     let mut assets: FastMap<(&str, Cow<str>, &str, bool, bool), Asset> = FastMap::default();
+    // `[status, asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
+    type AssetStatusKey<'k> = (Option<i64>, &'k str, Cow<'k, str>, &'k str, bool, bool);
+    let mut assets_by_status: FastMap<AssetStatusKey<'_>, Asset> = FastMap::default();
     // Max-heap of the smallest sample keys: (key, ts, batch, row).
     let mut sample: std::collections::BinaryHeap<SampleAt> =
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
@@ -617,21 +620,31 @@ fn write_v3<'a>(
             let url = c.url.get(i, false);
             let path = asset_path(url.unwrap_or(""));
             let encoding = c.encoding.get(i, true);
+            let asset_type = url_asset_type(path);
+            let cache_key = ascii_case(c.cache.get(i, true).unwrap_or("UNKNOWN"), true);
+            let enc_norm = encoding_norm(encoding);
+            let is_comp = encoding_compressed(encoding);
+            let is_cmpr = url_compressible(path);
+            let body_bytes = c.body.get(i).map_or(0, |v| v as i64);
+            let ttfb_ms = c.ttfb_ms.get(i).unwrap_or(0.0);
+            let origin = c.origin_ms.get(i).unwrap_or(0.0);
+            let origin_req = i64::from(origin > 0.0);
             let a = assets
-                .entry((
-                    url_asset_type(path),
-                    ascii_case(c.cache.get(i, true).unwrap_or("UNKNOWN"), true),
-                    encoding_norm(encoding),
-                    encoding_compressed(encoding),
-                    url_compressible(path),
-                ))
+                .entry((asset_type, cache_key.clone(), enc_norm, is_comp, is_cmpr))
                 .or_default();
             a.requests += 1;
-            a.bytes += c.body.get(i).map_or(0, |v| v as i64);
-            a.ttfb_ms += c.ttfb_ms.get(i).unwrap_or(0.0);
-            let origin = c.origin_ms.get(i).unwrap_or(0.0);
+            a.bytes += body_bytes;
+            a.ttfb_ms += ttfb_ms;
             a.origin_ms += origin;
-            a.origin_requests += i64::from(origin > 0.0);
+            a.origin_requests += origin_req;
+            let s = assets_by_status
+                .entry((status, asset_type, cache_key, enc_norm, is_comp, is_cmpr))
+                .or_default();
+            s.requests += 1;
+            s.bytes += body_bytes;
+            s.ttfb_ms += ttfb_ms;
+            s.origin_ms += origin;
+            s.origin_requests += origin_req;
 
             let ottlb = cell(r.ottlb, i);
             let origin_lat = if ottfb.is_none() && n.cache.no_origin() {
@@ -920,6 +933,49 @@ fn write_v3<'a>(
     }
     drop(kept);
     drop(assets);
+
+    let status_total: i64 = assets_by_status.values().map(|a| a.requests).sum();
+    let status_truncated = assets_by_status.len() > DIM_K;
+    let status_kept = top_keys(
+        assets_by_status.iter().map(|(k, a)| {
+            let value = serde_json::to_string(&(
+                k.0,
+                k.1,
+                k.2.as_ref(),
+                k.3,
+                u8::from(k.4),
+                u8::from(k.5),
+                ASSET_RULE_VERSION,
+            ))
+            .expect("strings serialize");
+            (k, a.requests, value)
+        }),
+        DIM_K,
+    );
+    push_total(
+        out,
+        bucket,
+        "assets",
+        "asset_status",
+        status_total,
+        status_truncated,
+    );
+    for (key, value) in &status_kept {
+        let a = &assets_by_status[*key];
+        out.push(&[
+            (C::Bundle, V::S("assets")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("asset_status")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(a.requests)),
+            (C::RespBytesSum, V::I(a.bytes)),
+            (C::TtfbSum, V::F(a.ttfb_ms)),
+            (C::OriginWaitSum, V::F(a.origin_ms)),
+            (C::OriginRequests, V::I(a.origin_requests)),
+        ]);
+    }
+    drop(status_kept);
+    drop(assets_by_status);
 
     push_total(
         out,

@@ -30,6 +30,7 @@ pub const INS_ASN_K: usize = 500;
 pub const ASSET_URL_K: usize = 500;
 pub const SHIELD_ROUTE_K: usize = 500;
 pub(in crate::ingest) const ASSET_RULE_VERSION: u8 = 2;
+pub const ASSET_STATUS_DAY_K: usize = 1000;
 pub(in crate::ingest) const METRO_CITY: &str = "metro_city";
 /// ASNs kept in `series5` per window and hour bundle: 4x the 30 a day bundle writes.
 pub const SERIES_ASN_K: usize = 120;
