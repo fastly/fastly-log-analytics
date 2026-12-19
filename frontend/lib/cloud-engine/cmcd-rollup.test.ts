@@ -1,0 +1,968 @@
+// @vitest-environment node
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetAsnNamesForTest, setAsnNamesForTest } from "./asn-names";
+import { emptyCmcdAggregates } from "./cmcd";
+import {
+  clearCmcdRollupCache,
+  cmcdFromRollup,
+  cmcdRollupEligible,
+  getCmcdResidualSections,
+  isCmcdPartial,
+  MAX_CMCD_ROLLUP_FILES,
+  MAX_CMCD_WINDOW_BYTES,
+  type CmcdRollupSource,
+} from "./cmcd-rollup";
+import { MissingCloudFileError } from "./dashboard/file-errors";
+import { Histogram } from "./dashboard/histogram";
+import { Hll } from "./dashboard/hll";
+import { clearManifestCache, type ManifestFile } from "./dashboard/manifest";
+
+const T0 = 1_800_000_000_000;
+const MIN_5 = 300_000;
+const HOUR = 3_600_000;
+const CATALOG_HASH = "a".repeat(64);
+const CATALOGED_RAW_KEY = `processed/request/catalog1/${CATALOG_HASH}/part-0.parquet`;
+
+function hllBytes(items: string[]): Uint8Array {
+  const h = new Hll();
+  for (const item of items) h.add(item);
+  return h.toBytes();
+}
+
+function histBytes(valuesMs: number[]): Uint8Array | null {
+  const h = new Histogram();
+  for (const ms of valuesMs) h.add(Math.round(ms * 1000));
+  return h.toBytes();
+}
+
+function makeSummaryBuffer(rows: Array<Record<string, unknown>>): ArrayBuffer {
+  const str = (k: string) => rows.map((r) => (r[k] as string | undefined) ?? null);
+  const i64 = (k: string) => rows.map((r) => (r[k] == null ? null : BigInt(r[k] as number)));
+  const f64 = (k: string) => rows.map((r) => (r[k] as number | undefined) ?? null);
+  const bool = (k: string) => rows.map((r) => (r[k] as boolean | undefined) ?? null);
+  const bin = (k: string) => rows.map((r) => (r[k] as Uint8Array | undefined) ?? null);
+  return parquetWriteBuffer({
+    codec: "SNAPPY",
+    columnData: [
+      { name: "kind", type: "STRING", data: str("kind") },
+      { name: "bucket", type: "INT64", data: i64("bucket") },
+      { name: "key", type: "STRING", data: str("key") },
+      { name: "label", type: "STRING", data: str("label") },
+      { name: "truncated", type: "BOOLEAN", data: bool("truncated") },
+      { name: "reqs", type: "INT64", data: i64("reqs") },
+      { name: "sid_hll", type: "BYTE_ARRAY", data: bin("sid_hll") },
+      { name: "rebuffer_events", type: "INT64", data: i64("rebuffer_events") },
+      { name: "rebuffer_sid_hll", type: "BYTE_ARRAY", data: bin("rebuffer_sid_hll") },
+      { name: "has_bs", type: "INT64", data: i64("has_bs") },
+      { name: "has_su", type: "INT64", data: i64("has_su") },
+      { name: "has_ot", type: "INT64", data: i64("has_ot") },
+      { name: "has_bl", type: "INT64", data: i64("has_bl") },
+      { name: "has_br", type: "INT64", data: i64("has_br") },
+      { name: "has_mtp", type: "INT64", data: i64("has_mtp") },
+      { name: "has_cid", type: "INT64", data: i64("has_cid") },
+      { name: "br_sum", type: "DOUBLE", data: f64("br_sum") },
+      { name: "br_n", type: "INT64", data: i64("br_n") },
+      { name: "tb_sum", type: "DOUBLE", data: f64("tb_sum") },
+      { name: "tb_n", type: "INT64", data: i64("tb_n") },
+      { name: "bl_sum", type: "DOUBLE", data: f64("bl_sum") },
+      { name: "bl_n", type: "INT64", data: i64("bl_n") },
+      { name: "mtp_sum", type: "DOUBLE", data: f64("mtp_sum") },
+      { name: "mtp_n", type: "INT64", data: i64("mtp_n") },
+      { name: "v_br_sum", type: "DOUBLE", data: f64("v_br_sum") },
+      { name: "v_br_n", type: "INT64", data: i64("v_br_n") },
+      { name: "v_tb_sum", type: "DOUBLE", data: f64("v_tb_sum") },
+      { name: "v_tb_n", type: "INT64", data: i64("v_tb_n") },
+      { name: "v_bl_sum", type: "DOUBLE", data: f64("v_bl_sum") },
+      { name: "v_bl_n", type: "INT64", data: i64("v_bl_n") },
+      { name: "util_sum", type: "DOUBLE", data: f64("util_sum") },
+      { name: "util_n", type: "INT64", data: i64("util_n") },
+      { name: "util_all_sum", type: "DOUBLE", data: f64("util_all_sum") },
+      { name: "util_all_n", type: "INT64", data: i64("util_all_n") },
+      { name: "startup_requests", type: "INT64", data: i64("startup_requests") },
+      { name: "su_bl_sum", type: "DOUBLE", data: f64("su_bl_sum") },
+      { name: "su_bl_n", type: "INT64", data: i64("su_bl_n") },
+      { name: "su_ttfb_sum", type: "DOUBLE", data: f64("su_ttfb_sum") },
+      { name: "su_ttfb_n", type: "INT64", data: i64("su_ttfb_n") },
+      { name: "v_bl_hist", type: "BYTE_ARRAY", data: bin("v_bl_hist") },
+      { name: "bl_hist", type: "BYTE_ARRAY", data: bin("bl_hist") },
+      { name: "v_mtp_hist", type: "BYTE_ARRAY", data: bin("v_mtp_hist") },
+      { name: "mtp_hist", type: "BYTE_ARRAY", data: bin("mtp_hist") },
+      { name: "min_ts", type: "INT64", data: i64("min_ts") },
+      { name: "max_ts", type: "INT64", data: i64("max_ts") },
+      { name: "first_ts", type: "INT64", data: i64("first_ts") },
+      { name: "last_ts", type: "INT64", data: i64("last_ts") },
+    ],
+  });
+}
+
+function makeFile(
+  key: string,
+  startMs = T0,
+  endMs = T0 + MIN_5,
+  overrides: Partial<ManifestFile> = {},
+): ManifestFile {
+  return {
+    key,
+    start: new Date(startMs).toISOString(),
+    end: new Date(endMs).toISOString(),
+    size: 1024,
+    rows: 1,
+    ...overrides,
+  };
+}
+
+function rangeParams(startMs = T0, endMs = T0 + MIN_5, extra: Record<string, unknown> = {}) {
+  return {
+    start_time: new Date(startMs).toISOString(),
+    end_time: new Date(endMs).toISOString(),
+    ...extra,
+  };
+}
+
+function simpleBucketRow(bucketMs: number, reqs = 1, extra: Record<string, unknown> = {}) {
+  return {
+    kind: "bucket",
+    bucket: bucketMs,
+    reqs,
+    sid_hll: hllBytes(["s1"]),
+    ...extra,
+  };
+}
+
+function fileResponse(bytes: ArrayBuffer) {
+  return { bytes, cached: false };
+}
+
+function staticSource(
+  files: ManifestFile[],
+  buffers: Record<string, ArrayBuffer>,
+  opts: { scope?: string; fetchedKeys?: string[]; listedUrls?: string[] } = {},
+): CmcdRollupSource {
+  const fetchJson = Object.assign(
+    async (url: string) => {
+      opts.listedUrls?.push(url);
+      return { files, next_cursor: null, complete: true };
+    },
+    opts.scope ? { manifestCacheScope: () => opts.scope! } : {},
+  );
+  return {
+    fetchJson,
+    async fetchFile(key: string) {
+      opts.fetchedKeys?.push(key);
+      const bytes = buffers[key];
+      if (!bytes) throw new MissingCloudFileError(key);
+      return fileResponse(bytes);
+    },
+  };
+}
+
+beforeEach(() => {
+  clearCmcdRollupCache();
+  clearManifestCache();
+  resetAsnNamesForTest();
+});
+
+afterEach(() => {
+  clearCmcdRollupCache();
+  clearManifestCache();
+  resetAsnNamesForTest();
+  vi.restoreAllMocks();
+});
+
+describe("cmcdRollupEligible", () => {
+  it("accepts default and >= 300s buckets with empty filters and non-residual sections", () => {
+    expect(cmcdRollupEligible({})).toBe(true);
+    expect(cmcdRollupEligible({ bucket_seconds: 300 })).toBe(true);
+    expect(cmcdRollupEligible({ bucket_seconds: 900 })).toBe(true);
+    expect(cmcdRollupEligible({ filters: { country: { mode: "include", values: [] } } })).toBe(true);
+    expect(cmcdRollupEligible({ filters: { filter_mode: "and" } as never })).toBe(true);
+    expect(cmcdRollupEligible({ sections: ["overview", "sessions_ts", "top_content"] })).toBe(true);
+    expect(cmcdRollupEligible({ sections: [] })).toBe(true);
+  });
+
+  it("rejects active filters, custom_filters, residual sections, and buckets below 300s", () => {
+    expect(cmcdRollupEligible({ filters: { country: { mode: "include", values: ["US"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ custom_filters: { response_1: { mode: "include", values: ["vip"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ sections: ["bitrate_ladder"] })).toBe(false);
+    expect(cmcdRollupEligible({ sections: ["overview", "stream_type_dist"] })).toBe(false);
+    expect(cmcdRollupEligible({ bucket_seconds: 299 })).toBe(false);
+    expect(cmcdRollupEligible({ bucket_seconds: 0 })).toBe(false);
+    expect(cmcdRollupEligible({ bucket_seconds: -60 })).toBe(false);
+    expect(cmcdRollupEligible({ bucket_seconds: Number.NaN })).toBe(false);
+  });
+});
+
+describe("cmcdFromRollup guards and listing", () => {
+  it("returns null for ineligible params and invalid or empty time ranges", async () => {
+    const fetchJson = vi.fn();
+    const fetchFile = vi.fn();
+    const source = { fetchJson, fetchFile };
+
+    expect(await cmcdFromRollup(rangeParams(T0, T0 + MIN_5, { bucket_seconds: 60 }), source)).toBeNull();
+    expect(await cmcdFromRollup({ start_time: "not-a-date", end_time: new Date(T0).toISOString() }, source)).toBeNull();
+    expect(await cmcdFromRollup(rangeParams(T0, T0), source)).toBeNull();
+    expect(await cmcdFromRollup(rangeParams(T0 + MIN_5, T0), source)).toBeNull();
+    expect(fetchJson).not.toHaveBeenCalled();
+    expect(fetchFile).not.toHaveBeenCalled();
+  });
+
+  it("requests view=summary first and skips rows === 0 files", async () => {
+    const goodKey = "processed/request/cmcd_summary/window=good.parquet";
+    const zeroKey = "processed/request/cmcd_summary/window=zero.parquet";
+    const listedUrls: string[] = [];
+    const fetchedKeys: string[] = [];
+    const files = [
+      makeFile(zeroKey, T0, T0 + MIN_5, { rows: 0, size: MAX_CMCD_WINDOW_BYTES + 1 }),
+      makeFile(goodKey, T0, T0 + MIN_5, { rows: 2 }),
+    ];
+    const buffers = {
+      [goodKey]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+        simpleBucketRow(T0, 2),
+      ]),
+    };
+
+    const res = await cmcdFromRollup(rangeParams(), staticSource(files, buffers, { listedUrls, fetchedKeys }));
+    expect(res?.summary.total_requests).toBe(2);
+    expect(fetchedKeys).toEqual([goodKey]);
+    expect(listedUrls).toHaveLength(1);
+    const url = new URL(listedUrls[0], "http://x");
+    expect(url.searchParams.get("dataset")).toBe("cmcd_summary");
+    expect(url.searchParams.get("view")).toBe("summary");
+  });
+
+  it("falls back to unbundled per-window listing when view=summary fails with a non-abort error", async () => {
+    const winKey = "processed/request/cmcd_summary/window=fallback.parquet";
+    const listedUrls: string[] = [];
+    const buffer = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 3 },
+      simpleBucketRow(T0, 3),
+    ]);
+    const source: CmcdRollupSource = {
+      async fetchJson(url) {
+        listedUrls.push(url);
+        if (new URL(url, "http://x").searchParams.get("view") === "summary") {
+          throw new Error("unsupported view");
+        }
+        return { files: [makeFile(winKey)], next_cursor: null, complete: true };
+      },
+      async fetchFile() {
+        return fileResponse(buffer);
+      },
+    };
+
+    const res = await cmcdFromRollup(rangeParams(), source);
+    expect(res?.summary.total_requests).toBe(3);
+    expect(listedUrls.map((u) => new URL(u, "http://x").searchParams.get("view"))).toEqual(["summary", null]);
+  });
+
+  it("rethrows instead of falling back when aborted during view=summary listing", async () => {
+    const controller = new AbortController();
+    const listedUrls: string[] = [];
+    const source: CmcdRollupSource = {
+      async fetchJson(url) {
+        listedUrls.push(url);
+        controller.abort(new DOMException("cancelled", "AbortError"));
+        throw new DOMException("cancelled", "AbortError");
+      },
+      async fetchFile() {
+        throw new Error("should not fetch file");
+      },
+    };
+
+    await expect(cmcdFromRollup(rangeParams(), source, controller.signal)).rejects.toThrow("cancelled");
+    expect(listedUrls).toHaveLength(1);
+  });
+
+  it("lets hour and day bundles bypass both file-count and byte caps while unbundled windows enforce them", async () => {
+    const sampleBuf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    const hourKey = "processed/summary_bundle/cmcd_summary/hour_bundle=0.parquet";
+    const dayKey = "processed/summary_bundle/cmcd_summary/day_bundle=0.parquet";
+    const bundleFiles: ManifestFile[] = [
+      makeFile(hourKey, T0, T0 + HOUR, { kind: "hour", size: MAX_CMCD_WINDOW_BYTES + 1 }),
+      makeFile(dayKey, T0, T0 + HOUR, { kind: "day", size: MAX_CMCD_WINDOW_BYTES + 1 }),
+      ...Array.from({ length: MAX_CMCD_ROLLUP_FILES }, (_, i) =>
+        makeFile(`processed/request/cmcd_summary/w=${i}.parquet`, T0, T0 + MIN_5, { kind: "window", size: 1 }),
+      ),
+    ];
+    const fetchFile = vi.fn(async () => fileResponse(sampleBuf));
+    const okBundles = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), {
+      async fetchJson() {
+        return { files: bundleFiles, next_cursor: null, complete: true };
+      },
+      fetchFile,
+    });
+    expect(okBundles?.summary.total_requests).toBe(MAX_CMCD_ROLLUP_FILES + 2);
+
+    const tooManyWindows = Array.from({ length: MAX_CMCD_ROLLUP_FILES + 1 }, (_, i) =>
+      makeFile(`processed/request/cmcd_summary/w=${i}.parquet`, T0, T0 + MIN_5, { kind: "window", size: 1 }),
+    );
+    const fetchFileNever = vi.fn();
+    expect(await cmcdFromRollup(rangeParams(), {
+      async fetchJson() {
+        return { files: tooManyWindows, next_cursor: null, complete: true };
+      },
+      fetchFile: fetchFileNever,
+    })).toBeNull();
+
+    const exactBytes = [
+      makeFile("processed/request/cmcd_summary/a.parquet", T0, T0 + MIN_5, { kind: "window", size: MAX_CMCD_WINDOW_BYTES }),
+    ];
+    expect((await cmcdFromRollup(rangeParams(), {
+      async fetchJson() {
+        return { files: exactBytes, next_cursor: null, complete: true };
+      },
+      fetchFile: async () => fileResponse(sampleBuf),
+    }))?.summary.total_requests).toBe(1);
+
+    const overBytes = [
+      makeFile("processed/request/cmcd_summary/a.parquet", T0, T0 + MIN_5, { kind: "window", size: MAX_CMCD_WINDOW_BYTES }),
+      makeFile("processed/request/cmcd_summary/b.parquet", T0, T0 + MIN_5, { kind: "window", size: 1 }),
+    ];
+    expect(await cmcdFromRollup(rangeParams(), {
+      async fetchJson() {
+        return { files: overBytes, next_cursor: null, complete: true };
+      },
+      fetchFile: fetchFileNever,
+    })).toBeNull();
+    expect(fetchFileNever).not.toHaveBeenCalled();
+  });
+
+  it("paginates up to 64 pages, deduplicates keys, and returns null past page 64 or without a cursor", async () => {
+    const dupKey = "processed/request/cmcd_summary/w=dup.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+
+    const cursors64: Array<string | null> = [];
+    const ok64 = await cmcdFromRollup(rangeParams(), {
+      async fetchJson(url) {
+        const cursor = new URL(url, "http://x").searchParams.get("cursor");
+        cursors64.push(cursor);
+        const idx = cursor ? Number(cursor) : 0;
+        return {
+          files: idx === 0 || idx === 63 ? [makeFile(dupKey)] : [],
+          next_cursor: idx < 63 ? String(idx + 1) : null,
+          complete: idx === 63,
+        };
+      },
+      async fetchFile() {
+        return fileResponse(buf);
+      },
+    });
+    expect(cursors64).toHaveLength(64);
+    expect(ok64?.summary.total_requests).toBe(1);
+
+    let pages65 = 0;
+    const fetchFileNever = vi.fn();
+    const tooManyPages = await cmcdFromRollup(rangeParams(), {
+      async fetchJson(url) {
+        pages65 += 1;
+        const idx = Number(new URL(url, "http://x").searchParams.get("cursor") ?? "0");
+        return { files: [], next_cursor: String(idx + 1), complete: false };
+      },
+      fetchFile: fetchFileNever,
+    });
+    expect(tooManyPages).toBeNull();
+    expect(pages65).toBe(64);
+
+    expect(await cmcdFromRollup(rangeParams(), {
+      async fetchJson() {
+        return { files: [makeFile(dupKey)], next_cursor: null, complete: false };
+      },
+      fetchFile: fetchFileNever,
+    })).toBeNull();
+    expect(fetchFileNever).not.toHaveBeenCalled();
+  });
+});
+
+describe("cmcdFromRollup empty listing handling", () => {
+  it("returns emptyCmcdAggregates(available) only when raw manifest is complete and fully cataloged", async () => {
+    const makeEmptySource = (rawFiles: ManifestFile[]) => ({
+      async fetchJson(url: string) {
+        const dataset = new URL(url, "http://x").searchParams.get("dataset");
+        return {
+          files: dataset === "cmcd_summary" ? [] : rawFiles,
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile() {
+        throw new Error("should not fetch any file");
+      },
+    });
+
+    expect(await cmcdFromRollup(rangeParams(), makeEmptySource([]))).toEqual(emptyCmcdAggregates(true));
+    expect(await cmcdFromRollup(rangeParams(T0, T0 + MIN_5, { available: false }), makeEmptySource([makeFile(CATALOGED_RAW_KEY)])))
+      .toEqual(emptyCmcdAggregates(false));
+    expect(await cmcdFromRollup(rangeParams(), makeEmptySource([makeFile("processed/request/window=legacy.parquet")])))
+      .toBeNull();
+  });
+
+  it("propagates manifest page-limit error when the raw manifest exceeds MAX_PAGES", async () => {
+    await expect(cmcdFromRollup(rangeParams(), {
+      async fetchJson(url) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("dataset") === "cmcd_summary") {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        const next = Number(params.get("cursor") ?? "0") + 1;
+        return { files: [], next_cursor: String(next), complete: false };
+      },
+      async fetchFile() {
+        throw new Error("should not fetch any file");
+      },
+    })).rejects.toThrow("File manifest exceeded the page limit");
+  });
+});
+
+describe("cmcdFromRollup MissingCloudFileError recovery", () => {
+  const winBuf = (reqs: number) =>
+    makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs },
+      simpleBucketRow(T0, reqs),
+    ]);
+
+  it("rethrows MissingCloudFileError for non-bundle window files without relisting", async () => {
+    const winKey = "processed/request/cmcd_summary/window=gone.parquet";
+    const listedUrls: string[] = [];
+    const source: CmcdRollupSource = {
+      async fetchJson(url) {
+        listedUrls.push(url);
+        return { files: [makeFile(winKey, T0, T0 + MIN_5, { kind: "window" })], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        throw new MissingCloudFileError(key);
+      },
+    };
+
+    await expect(cmcdFromRollup(rangeParams(), source)).rejects.toThrow(MissingCloudFileError);
+    expect(listedUrls).toHaveLength(1);
+  });
+
+  it("relists view=summary for a successor snapshot when an hour bundle disappears", async () => {
+    const oldBundle = "processed/summary_bundle/cmcd_summary/open_bundle=1.parquet";
+    const newBundle = "processed/summary_bundle/cmcd_summary/open_bundle=2.parquet";
+    const buf = winBuf(7);
+    let summaryCalls = 0;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const source: CmcdRollupSource = {
+      async fetchJson() {
+        summaryCalls += 1;
+        const key = summaryCalls === 1 ? oldBundle : newBundle;
+        return { files: [makeFile(key, T0, T0 + HOUR, { kind: "hour" })], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        if (key === oldBundle) throw new MissingCloudFileError(key);
+        return fileResponse(buf);
+      },
+    };
+
+    const res = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+    expect(res?.summary.total_requests).toBe(7);
+    expect(summaryCalls).toBe(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("falls back to unbundled windows when relisted summary still names the missing day bundle or its successor is also missing", async () => {
+    const dayKey = "processed/summary_bundle/cmcd_summary/day_bundle=1.parquet";
+    const succKey = "processed/summary_bundle/cmcd_summary/day_bundle=2.parquet";
+    const winKey = "processed/request/cmcd_summary/window=recovered.parquet";
+    const buf = winBuf(9);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    let staleCalls = 0;
+    const staleRes = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), {
+      async fetchJson(url) {
+        if (new URL(url, "http://x").searchParams.get("view") === "summary") {
+          staleCalls += 1;
+          return { files: [makeFile(dayKey, T0, T0 + HOUR, { kind: "day" })], next_cursor: null, complete: true };
+        }
+        return { files: [makeFile(winKey, T0, T0 + MIN_5, { kind: "window" })], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        if (key === dayKey) throw new MissingCloudFileError(key);
+        return fileResponse(buf);
+      },
+    });
+    expect(staleCalls).toBe(2);
+    expect(staleRes?.summary.total_requests).toBe(9);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    let succCalls = 0;
+    const succRes = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), {
+      async fetchJson(url) {
+        if (new URL(url, "http://x").searchParams.get("view") === "summary") {
+          succCalls += 1;
+          const key = succCalls === 1 ? dayKey : succKey;
+          return { files: [makeFile(key, T0, T0 + HOUR, { kind: "day" })], next_cursor: null, complete: true };
+        }
+        return { files: [makeFile(winKey, T0, T0 + MIN_5, { kind: "window" })], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        if (key === dayKey || key === succKey) throw new MissingCloudFileError(key);
+        return fileResponse(buf);
+      },
+    });
+    expect(succCalls).toBe(2);
+    expect(succRes?.summary.total_requests).toBe(9);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns null when fallback unbundled listing after a missing bundle is empty", async () => {
+    const hourKey = "processed/summary_bundle/cmcd_summary/hour_bundle=empty.parquet";
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const res = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), {
+      async fetchJson(url) {
+        if (new URL(url, "http://x").searchParams.get("view") === "summary") {
+          return { files: [makeFile(hourKey, T0, T0 + HOUR, { kind: "hour" })], next_cursor: null, complete: true };
+        }
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        throw new MissingCloudFileError(key);
+      },
+    });
+    expect(res).toBeNull();
+  });
+
+  it("rethrows on abort during MissingCloudFileError handling", async () => {
+    const controller = new AbortController();
+    const hourKey = "processed/summary_bundle/cmcd_summary/hour_bundle=abort.parquet";
+    const listedUrls: string[] = [];
+    const source: CmcdRollupSource = {
+      async fetchJson(url) {
+        listedUrls.push(url);
+        return { files: [makeFile(hourKey, T0, T0 + HOUR, { kind: "hour" })], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        controller.abort(new DOMException("aborted", "AbortError"));
+        throw new MissingCloudFileError(key);
+      },
+    };
+
+    await expect(cmcdFromRollup(rangeParams(T0, T0 + HOUR), source, controller.signal)).rejects.toThrow(MissingCloudFileError);
+    expect(listedUrls).toHaveLength(1);
+  });
+});
+
+describe("cmcdFromRollup decoding cache and LRU eviction", () => {
+  it("isolates cache entries by manifestCacheScope, fetchFile identity, etag/size, rows, and clearCmcdRollupCache", async () => {
+    const key = "processed/request/cmcd_summary/window=cache.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    const fetchedKeys: string[] = [];
+
+    const scopeA = staticSource([makeFile(key, T0, T0 + MIN_5, { etag: '"e1"', rows: 1 })], { [key]: buf }, { scope: "tenant-a", fetchedKeys });
+    await cmcdFromRollup(rangeParams(), scopeA);
+    await cmcdFromRollup(rangeParams(), scopeA);
+    expect(fetchedKeys).toHaveLength(1);
+
+    const scopeB = staticSource([makeFile(key, T0, T0 + MIN_5, { etag: '"e1"', rows: 1 })], { [key]: buf }, { scope: "tenant-b", fetchedKeys });
+    await cmcdFromRollup(rangeParams(), scopeB);
+    expect(fetchedKeys).toHaveLength(2);
+
+    const scopeAEtag2 = staticSource([makeFile(key, T0, T0 + MIN_5, { etag: '"e2"', rows: 1 })], { [key]: buf }, { scope: "tenant-a", fetchedKeys });
+    await cmcdFromRollup(rangeParams(), scopeAEtag2);
+    expect(fetchedKeys).toHaveLength(3);
+
+    const scopeARows2 = staticSource([makeFile(key, T0, T0 + MIN_5, { etag: '"e2"', rows: 2 })], { [key]: buf }, { scope: "tenant-a", fetchedKeys });
+    await cmcdFromRollup(rangeParams(), scopeARows2);
+    expect(fetchedKeys).toHaveLength(4);
+
+    const scopeASize2 = staticSource([makeFile(key, T0, T0 + MIN_5, { size: 2048, rows: 1 })], { [key]: buf }, { scope: "tenant-a", fetchedKeys });
+    await cmcdFromRollup(rangeParams(), scopeASize2);
+    await cmcdFromRollup(rangeParams(), staticSource([makeFile(key, T0, T0 + MIN_5, { size: 2049, rows: 1 })], { [key]: buf }, { scope: "tenant-a", fetchedKeys }));
+    expect(fetchedKeys).toHaveLength(6);
+
+    const unscoped1 = staticSource([makeFile(key)], { [key]: buf }, { fetchedKeys });
+    const unscoped2 = staticSource([makeFile(key)], { [key]: buf }, { fetchedKeys });
+    await cmcdFromRollup(rangeParams(), unscoped1);
+    await cmcdFromRollup(rangeParams(), unscoped1);
+    await cmcdFromRollup(rangeParams(), unscoped2);
+    expect(fetchedKeys).toHaveLength(8);
+
+    clearCmcdRollupCache();
+    await cmcdFromRollup(rangeParams(), unscoped1);
+    expect(fetchedKeys).toHaveLength(9);
+  });
+
+  it("evicts the least-recently-used file once decoded cache exceeds 256 entries", async () => {
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    const keys = Array.from({ length: 257 }, (_, i) => `processed/request/cmcd_summary/lru=${i}.parquet`);
+    const buffers = Object.fromEntries(keys.map((k) => [k, buf]));
+    const fetchedKeys: string[] = [];
+    const fetchOne = async (key: string) => {
+      const source: CmcdRollupSource = {
+        fetchJson: Object.assign(async () => ({ files: [makeFile(key)], next_cursor: null, complete: true }), {
+          manifestCacheScope: () => "lru-scope",
+        }),
+        async fetchFile(k) {
+          fetchedKeys.push(k);
+          return fileResponse(buffers[k]);
+        },
+      };
+      await cmcdFromRollup(rangeParams(), source);
+    };
+
+    for (let i = 0; i < 256; i++) {
+      await fetchOne(keys[i]);
+    }
+    expect(fetchedKeys).toHaveLength(256);
+
+    await fetchOne(keys[0]);
+    expect(fetchedKeys).toHaveLength(256);
+
+    await fetchOne(keys[256]);
+    expect(fetchedKeys).toHaveLength(257);
+
+    fetchedKeys.length = 0;
+    await fetchOne(keys[0]);
+    expect(fetchedKeys).toEqual([]);
+
+    await fetchOne(keys[1]);
+    expect(fetchedKeys).toEqual([keys[1]]);
+  });
+});
+
+describe("cmcdFromRollup merge, clipping, and shaping", () => {
+  it("clips buckets and sessions to [fromMs, toMs), ignores truncated totals rows, and merges spanning sessions", async () => {
+    const k1 = "processed/request/cmcd_summary/clip-1.parquet";
+    const k2 = "processed/request/cmcd_summary/clip-2.parquet";
+    const buffers = {
+      [k1]: makeSummaryBuffer([
+        { kind: "totals", key: "content", reqs: 999, truncated: true },
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+        simpleBucketRow(T0 - MIN_5, 50),
+        simpleBucketRow(T0, 2, { sid_hll: hllBytes(["s1", "span"]), has_bs: 2, has_bl: 2, has_br: 2, has_mtp: 2, has_su: 2, has_ot: 2, has_cid: 2 }),
+        simpleBucketRow(T0 + 2 * MIN_5, 60),
+        { kind: "session", key: "too-early", reqs: 1, first_ts: T0 - 5000, last_ts: T0 - 1 },
+        { kind: "session", key: "edge-in", reqs: 1, first_ts: T0 - 5000, last_ts: T0 },
+        { kind: "session", key: "too-late", reqs: 1, first_ts: T0 + 2 * MIN_5, last_ts: T0 + 2 * MIN_5 + 1000 },
+        { kind: "session", key: "span", reqs: 1, first_ts: T0 + 1000, last_ts: T0 + 11_000 },
+      ]),
+      [k2]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        simpleBucketRow(T0 + MIN_5, 1, { sid_hll: hllBytes(["span"]) }),
+        { kind: "session", key: "span", reqs: 2, first_ts: T0 + 10_000, last_ts: T0 + 121_000 },
+      ]),
+    };
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + 2 * MIN_5),
+      staticSource([makeFile(k1, T0, T0 + MIN_5), makeFile(k2, T0 + MIN_5, T0 + 2 * MIN_5)], buffers),
+    );
+    expect(res?.summary.total_requests).toBe(3);
+    expect(res?.summary.active_sessions).toBe(2);
+    expect(res?.sessions_ts.map((r) => [r.bucket, r.new_sessions])).toEqual([
+      [new Date(T0).toISOString(), 1],
+      [new Date(T0 + MIN_5).toISOString(), 0],
+    ]);
+    expect(res?.session_duration_dist).toEqual([
+      { bucket: "<30s", duration_bucket: "<30s", session_count: 1, sessions: 1, pct: 50 },
+      { bucket: "2–5m", duration_bucket: "2–5m", session_count: 1, sessions: 1, pct: 50 },
+    ]);
+    expect(res?.overview.avg_session_duration).toBe(63);
+    expect(res?.summary.avg_session_duration).toBe(62.5);
+  });
+
+  it("returns emptyCmcdAggregates(available) when all bucket rows fall outside the query window", async () => {
+    const key = "processed/request/cmcd_summary/all-clipped.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0 - MIN_5, 10),
+    ]);
+    const res = await cmcdFromRollup(rangeParams(T0, T0 + MIN_5, { available: false }), staticSource([makeFile(key)], { [key]: buf }));
+    expect(res).toEqual(emptyCmcdAggregates(false));
+  });
+
+  it("sets sessionsKnown false and sorts by requests when any file lacks cmcd_sid dim_totals", async () => {
+    const k1 = "processed/request/cmcd_summary/dim-1.parquet";
+    const k2 = "processed/request/cmcd_summary/dim-2.parquet";
+    const buffers = {
+      [k1]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 5 },
+        simpleBucketRow(T0, 5, { sid_hll: hllBytes(["s1", "s2"]), has_bs: 5, has_cid: 5, has_bl: 5, has_br: 5 }),
+        { kind: "content", key: "few-reqs-many-sids", reqs: 2, sid_hll: hllBytes(["a", "b", "c"]) },
+        { kind: "content", key: "many-reqs-one-sid", reqs: 10, sid_hll: hllBytes(["x"]) },
+        { kind: "country", key: "US", reqs: 5, sid_hll: hllBytes(["s1"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]) },
+        { kind: "asn", key: "15169", label: "Google", reqs: 5, sid_hll: hllBytes(["s1"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]) },
+        { kind: "sf", key: "d", reqs: 8, sid_hll: hllBytes(["x"]) },
+        { kind: "sf", key: "h", reqs: 2, sid_hll: hllBytes(["a", "b", "c"]) },
+        { kind: "session", key: "s1", reqs: 1, first_ts: T0, last_ts: T0 + 10_000 },
+      ]),
+      [k2]: makeSummaryBuffer([
+        simpleBucketRow(T0, 1, { sid_hll: hllBytes(["s3"]) }),
+      ]),
+    };
+
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5),
+      staticSource([makeFile(k1), makeFile(k2)], buffers),
+    );
+    expect(res?.overview).toMatchObject({
+      active_sessions: null,
+      peak_viewers: null,
+      avg_session_duration: null,
+      rebuffer_rate: null,
+    });
+    expect(res?.summary).toMatchObject({
+      active_sessions: null,
+      peak_viewers: null,
+      avg_session_duration: null,
+    });
+    expect(res?.sessions_ts).toEqual([]);
+    expect(res?.session_duration_dist).toEqual([]);
+    expect(res?.rebuffer_by_country).toEqual([]);
+    expect(res?.rebuffer_by_asn).toEqual([]);
+    expect(res?.top_content.map((c) => [c.content_id, c.sessions, c.rebuffer_rate])).toEqual([
+      ["many-reqs-one-sid", null, null],
+      ["few-reqs-many-sids", null, null],
+    ]);
+    expect(res?.streaming_format_dist.map((s) => [s.format, s.session_count])).toEqual([
+      ["d", null],
+      ["h", null],
+    ]);
+  });
+
+  it("uses video-only metrics when has_ot > 0 and falls back to all-object metrics when has_ot === 0", async () => {
+    const withOtKey = "processed/request/cmcd_summary/ot-on.parquet";
+    const noOtKey = "processed/request/cmcd_summary/ot-off.parquet";
+    const rowBase = {
+      has_bl: 2, has_br: 2, has_mtp: 2, has_cid: 2, has_bs: 2,
+      br_sum: 2000, br_n: 2, tb_sum: 4000, tb_n: 2, bl_sum: 1000, bl_n: 2, mtp_sum: 6000, mtp_n: 2,
+      v_br_sum: 5000, v_br_n: 1, v_tb_sum: 10000, v_tb_n: 1, v_bl_sum: 4000, v_bl_n: 1,
+      util_sum: 50, util_n: 1, util_all_sum: 25, util_all_n: 1,
+      v_bl_hist: histBytes([4000]), bl_hist: histBytes([1000]),
+      v_mtp_hist: histBytes([9000]), mtp_hist: histBytes([3000]),
+    };
+    const build = (hasOt: number) =>
+      makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+        simpleBucketRow(T0, 2, { ...rowBase, has_ot: hasOt }),
+        { kind: "content", key: "c1", reqs: 2, sid_hll: hllBytes(["s1"]), br_sum: 2000, br_n: 2, v_br_sum: 5000, v_br_n: 1, bl_sum: 1000, bl_n: 2, v_bl_sum: 4000, v_bl_n: 1 },
+        { kind: "country", key: "US", reqs: 2, sid_hll: hllBytes(["s1"]), v_mtp_hist: histBytes([9000]), mtp_hist: histBytes([3000]) },
+        { kind: "asn", key: "64500", label: "Example", reqs: 2, sid_hll: hllBytes(["s1"]), br_sum: 2000, br_n: 2, v_br_sum: 5000, v_br_n: 1, bl_sum: 1000, bl_n: 2, v_bl_sum: 4000, v_bl_n: 1, mtp_sum: 6000, mtp_n: 2 },
+      ]);
+
+    const withOt = await cmcdFromRollup(rangeParams(), staticSource([makeFile(withOtKey)], { [withOtKey]: build(1) }));
+    expect(withOt?.overview).toMatchObject({ avg_bitrate: 5000, avg_buffer_length: 4000, median_throughput: 9000 });
+    expect(withOt?.bitrate_ts[0]).toMatchObject({ avg_bitrate: 5000, avg_top_bitrate: 10000, utilization_ratio: 50 });
+    expect(withOt?.buffer_health_ts[0]).toMatchObject({ p50_buffer: 4000, avg_buffer_ms: 500 });
+    expect(withOt?.throughput_ts[0]).toMatchObject({ p50: 9000, avg_throughput_kbps: 3000 });
+    expect(withOt?.top_content[0]).toMatchObject({ avg_bitrate: 5000, avg_buffer_length: 4000 });
+    expect(withOt?.rebuffer_by_country[0]).toMatchObject({ median_throughput: 9000 });
+    expect(withOt?.rebuffer_by_asn[0]).toMatchObject({ avg_bitrate: 5000, avg_buffer_length: 4000 });
+
+    const noOt = await cmcdFromRollup(rangeParams(), staticSource([makeFile(noOtKey)], { [noOtKey]: build(0) }));
+    expect(noOt?.overview).toMatchObject({ avg_bitrate: 1000, avg_buffer_length: 500, median_throughput: 3000 });
+    expect(noOt?.bitrate_ts[0]).toMatchObject({ avg_bitrate: 1000, avg_top_bitrate: 2000, utilization_ratio: 25 });
+    expect(noOt?.buffer_health_ts[0]).toMatchObject({ p50_buffer: 1000 });
+    expect(noOt?.throughput_ts[0]).toMatchObject({ p50: 3000 });
+    expect(noOt?.top_content[0]).toMatchObject({ avg_bitrate: 1000, avg_buffer_length: 500 });
+    expect(noOt?.rebuffer_by_country[0]).toMatchObject({ median_throughput: 3000 });
+    expect(noOt?.rebuffer_by_asn[0]).toMatchObject({ avg_bitrate: 1000, avg_buffer_length: 500 });
+  });
+
+  it("derives hasBsEffective from has_bs || has_bl and gates optional sections", async () => {
+    const build = (hasBs: number, hasBl: number) =>
+      makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+        simpleBucketRow(T0, 2, {
+          sid_hll: hllBytes(["s1", "s2"]),
+          rebuffer_events: 1,
+          rebuffer_sid_hll: hllBytes(["s1"]),
+          has_bs: hasBs,
+          has_bl: hasBl,
+          has_su: 0,
+          has_cid: 0,
+        }),
+        { kind: "content", key: "c1", reqs: 2, sid_hll: hllBytes(["s1", "s2"]), rebuffer_sid_hll: hllBytes(["s1"]) },
+        { kind: "country", key: "US", reqs: 2, sid_hll: hllBytes(["s1", "s2"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]) },
+        { kind: "asn", key: "13335", label: "Cloudflare", reqs: 2, sid_hll: hllBytes(["s1", "s2"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]) },
+      ]);
+
+    const key = "processed/request/cmcd_summary/bs.parquet";
+    const blOnly = await cmcdFromRollup(rangeParams(), staticSource([makeFile(key)], { [key]: build(0, 2) }));
+    expect(blOnly?.overview.rebuffer_rate).toBe(50);
+    expect(blOnly?.sessions_ts[0].rebuffer_session_pct).toBe(50);
+    expect(blOnly?.buffer_health_ts[0].starvation_rate).toBe(50);
+    expect(blOnly?.rebuffer_by_country).toHaveLength(1);
+    expect(blOnly?.rebuffer_by_asn).toHaveLength(1);
+    expect(blOnly?.startup_ts).toEqual([]);
+    expect(blOnly?.top_content).toEqual([]);
+
+    const bsOnly = await cmcdFromRollup(rangeParams(), staticSource([makeFile(key)], { [key]: build(2, 0) }));
+    expect(bsOnly?.overview.rebuffer_rate).toBe(50);
+    expect(bsOnly?.buffer_health_ts).toEqual([]);
+    expect(bsOnly?.rebuffer_by_country).toHaveLength(1);
+
+    const neither = await cmcdFromRollup(rangeParams(), staticSource([makeFile(key)], { [key]: build(0, 0) }));
+    expect(neither?.overview.rebuffer_rate).toBeNull();
+    expect(neither?.sessions_ts[0].rebuffer_session_pct).toBeNull();
+    expect(neither?.buffer_health_ts).toEqual([]);
+    expect(neither?.rebuffer_by_country).toEqual([]);
+    expect(neither?.rebuffer_by_asn).toEqual([]);
+  });
+
+  it("rebuckets 300s rows into wider buckets and clamps bucket_seconds to 14400s", async () => {
+    const key = "processed/request/cmcd_summary/rebucket.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 3 },
+      simpleBucketRow(T0, 1, { sid_hll: hllBytes(["s1"]), rebuffer_events: 0, has_bl: 1, has_br: 1, has_mtp: 1, bl_sum: 1000, bl_n: 1, br_sum: 2000, br_n: 1, mtp_sum: 4000, mtp_n: 1 }),
+      simpleBucketRow(T0 + MIN_5, 2, { sid_hll: hllBytes(["s1", "s2"]), rebuffer_events: 1, has_bl: 2, has_br: 2, has_mtp: 2, bl_sum: 5000, bl_n: 2, br_sum: 4000, br_n: 2, mtp_sum: 8000, mtp_n: 2 }),
+      { kind: "session", key: "s1", reqs: 2, first_ts: T0 + 1000, last_ts: T0 + MIN_5 + 1000 },
+      { kind: "session", key: "s2", reqs: 1, first_ts: T0 + MIN_5 + 2000, last_ts: T0 + MIN_5 + 3000 },
+    ]);
+
+    const res600 = await cmcdFromRollup(
+      rangeParams(T0, T0 + 2 * MIN_5, { bucket_seconds: 600 }),
+      staticSource([makeFile(key)], { [key]: buf }),
+    );
+    expect(res600?.sessions_ts).toHaveLength(1);
+    expect(res600?.sessions_ts[0]).toMatchObject({
+      bucket: new Date(T0).toISOString(),
+      concurrent_sessions: 2,
+      new_sessions: 2,
+      rebuffer_events: 1,
+      rebuffer_rate: 33.33,
+    });
+    expect(res600?.bitrate_ts[0]).toMatchObject({ avg_bitrate: 2000 });
+    expect(res600?.buffer_health_ts[0]).toMatchObject({ avg_buffer_ms: 2000 });
+
+    const resClamped = await cmcdFromRollup(
+      rangeParams(T0, T0 + 28_800_000, { bucket_seconds: 99_999 }),
+      staticSource([makeFile(key)], { [key]: buf }),
+    );
+    expect(resClamped?.sessions_ts).toHaveLength(2);
+    const stepMs = Date.parse(String(resClamped!.sessions_ts[1].bucket)) - Date.parse(String(resClamped!.sessions_ts[0].bucket));
+    expect(stepMs).toBe(14_400_000);
+  });
+
+  it("shapes and sorts top_content, rebuffer_by_country, rebuffer_by_asn, object_type_dist, and streaming_format_dist", async () => {
+    setAsnNamesForTest([[64512, "Catalog Org"]]);
+    const k1 = "processed/request/cmcd_summary/shape-1.parquet";
+    const k2 = "processed/request/cmcd_summary/shape-2.parquet";
+    const buffers = {
+      [k1]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 10 },
+        simpleBucketRow(T0, 10, { sid_hll: hllBytes(["s1", "s2"]), has_bs: 10, has_cid: 10 }),
+        { kind: "content", key: "c-low", reqs: 1, sid_hll: hllBytes(["s1"]) },
+        { kind: "content", key: "c-top", reqs: 5, sid_hll: hllBytes(["s1", "s2"]), rebuffer_sid_hll: hllBytes(["s1"]) },
+        { kind: "content", key: "c-mid", reqs: 4, sid_hll: hllBytes(["s1", "s2"]) },
+        { kind: "country", key: "ZERO", reqs: 1 },
+        { kind: "country", key: "US", reqs: 6, sid_hll: hllBytes(["s1", "s2"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]), mtp_hist: histBytes([5000]) },
+        { kind: "country", key: "CA", reqs: 4, sid_hll: hllBytes(["s1"]), mtp_hist: histBytes([7000]) },
+        { kind: "asn", key: "64512", label: "AS64512", reqs: 4, sid_hll: hllBytes(["s1"]) },
+        { kind: "asn", key: "15169", label: "Zeta Net", reqs: 6, sid_hll: hllBytes(["s1", "s2"]), rebuffer_events: 1, rebuffer_sid_hll: hllBytes(["s1"]), mtp_sum: 9000, mtp_n: 3 },
+        { kind: "asn", key: "99999", reqs: 1 },
+        { kind: "ot", key: "a", reqs: 3 },
+        { kind: "ot", key: "v", reqs: 7 },
+        { kind: "sf", key: "d", reqs: 3, sid_hll: hllBytes(["s1"]) },
+        { kind: "sf", key: "h", reqs: 7, sid_hll: hllBytes(["s1", "s2"]) },
+      ]),
+      [k2]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "asn", key: "15169", label: "Alpha Net", reqs: 1, sid_hll: hllBytes(["s1"]) },
+      ]),
+    };
+
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { top_n: 2 }),
+      staticSource([makeFile(k1), makeFile(k2)], buffers),
+    );
+    expect(res?.top_content.map((c) => c.content_id)).toEqual(["c-mid", "c-top"]);
+    expect(res?.rebuffer_by_country.map((c) => [c.country, c.sessions, c.median_throughput])).toEqual([
+      ["US", 2, 5000],
+      ["CA", 1, 7000],
+    ]);
+    expect(res?.rebuffer_by_asn).toEqual([
+      expect.objectContaining({ asn: 15169, as_name: "Alpha Net", label: "Alpha Net (15169)", sessions: 2, rebuffer_rate: 50, avg_throughput_kbps: 3000 }),
+      expect.objectContaining({ asn: 64512, as_name: "Catalog Org (64512)", label: "Catalog Org (64512)", sessions: 1 }),
+    ]);
+    expect(res?.object_type_dist).toEqual([
+      { object_type: "v", request_count: 7, requests: 7, pct: 70 },
+      { object_type: "a", request_count: 3, requests: 3, pct: 30 },
+    ]);
+    expect(res?.streaming_format_dist).toEqual([
+      { format: "h", streaming_format: "h", session_count: 2, requests: 7, pct: 70 },
+      { format: "d", streaming_format: "d", session_count: 1, requests: 3, pct: 30 },
+    ]);
+  });
+
+  it("computes partial_sections from explicit dim_totals markers, falls back heuristically when missing, and clears when sections are specified", async () => {
+    const k1 = "processed/request/cmcd_summary/part-1.parquet";
+    const k2 = "processed/request/cmcd_summary/part-2.parquet";
+
+    const explicitZero = await cmcdFromRollup(
+      rangeParams(),
+      staticSource([makeFile(k1)], {
+        [k1]: makeSummaryBuffer([
+          { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+          { kind: "dim_totals", key: "bitrate_ladder", reqs: 0 },
+          { kind: "dim_totals", key: "stream_type_dist", reqs: 0 },
+          simpleBucketRow(T0, 1, { has_br: 1 }),
+          { kind: "sf", key: "h", reqs: 1, sid_hll: hllBytes(["s1"]) },
+        ]),
+      }),
+    );
+    expect(explicitZero).toMatchObject({ partial_sections: [] });
+    expect(isCmcdPartial(explicitZero)).toBe(false);
+
+    const explicitPositive = await cmcdFromRollup(
+      rangeParams(),
+      staticSource([makeFile(k1)], {
+        [k1]: makeSummaryBuffer([
+          { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+          { kind: "dim_totals", key: "bitrate_ladder", reqs: 1 },
+          { kind: "dim_totals", key: "stream_type_dist", reqs: 2 },
+          simpleBucketRow(T0, 1),
+        ]),
+      }),
+    );
+    expect(explicitPositive).toMatchObject({ partial_sections: ["bitrate_ladder", "stream_type_dist"] });
+    expect(isCmcdPartial(explicitPositive)).toBe(true);
+    expect(getCmcdResidualSections(explicitPositive)).toEqual(["bitrate_ladder", "stream_type_dist"]);
+    expect(getCmcdResidualSections({ partial_sections: ["bitrate_ladder", "not_a_section", 42] })).toEqual(["bitrate_ladder"]);
+
+    const mixedFallback = await cmcdFromRollup(
+      rangeParams(),
+      staticSource([makeFile(k1), makeFile(k2)], {
+        [k1]: makeSummaryBuffer([
+          { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+          { kind: "dim_totals", key: "bitrate_ladder", reqs: 0 },
+          { kind: "dim_totals", key: "stream_type_dist", reqs: 0 },
+          simpleBucketRow(T0, 1, { has_br: 1 }),
+        ]),
+        [k2]: makeSummaryBuffer([
+          { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+          { kind: "sf", key: "h", reqs: 1, sid_hll: hllBytes(["s1"]) },
+        ]),
+      }),
+    );
+    expect(mixedFallback).toMatchObject({ partial_sections: ["bitrate_ladder", "stream_type_dist"] });
+
+    const scopedSections = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { sections: ["overview"] }),
+      staticSource([makeFile(k1)], {
+        [k1]: makeSummaryBuffer([
+          { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+          { kind: "dim_totals", key: "bitrate_ladder", reqs: 1 },
+          { kind: "dim_totals", key: "stream_type_dist", reqs: 1 },
+          simpleBucketRow(T0, 1, { has_br: 1 }),
+          { kind: "sf", key: "h", reqs: 1, sid_hll: hllBytes(["s1"]) },
+        ]),
+      }),
+    );
+    expect(scopedSections).toMatchObject({ partial_sections: [] });
+  });
+});
