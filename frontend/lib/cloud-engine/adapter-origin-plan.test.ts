@@ -8,7 +8,12 @@ import {
 } from "./assets";
 import { assetsFromRollup } from "./assets-rollup";
 import { streamCloudRange } from "./chunk-runner";
-import { CMCD_REQUIRED_ANY_COLUMNS, CMCD_SCAN_COLUMNS } from "./cmcd";
+import {
+  CMCD_REQUIRED_ANY_COLUMNS,
+  CMCD_SCAN_COLUMNS,
+  handleCmcdRequest,
+  queryCmcdAggregatesChunked,
+} from "./cmcd";
 import { cmcdFromRollup } from "./cmcd-rollup";
 import { bumpStoreMetaEpoch } from "./dashboard/file-store";
 import { getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
@@ -118,6 +123,15 @@ vi.mock("./assets-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./assets-rollup")>(),
   assetsFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./cmcd", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./cmcd")>();
+  return {
+    ...actual,
+    handleCmcdRequest: vi.fn(actual.handleCmcdRequest),
+    queryCmcdAggregatesChunked: vi.fn(actual.queryCmcdAggregatesChunked),
+  };
+});
 
 vi.mock("./cmcd-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./cmcd-rollup")>(),
@@ -260,6 +274,8 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     vi.mocked(assetsScanColumns).mockClear();
     vi.mocked(handleAssetsRequest).mockClear();
     vi.mocked(queryAssetsAggregatesChunked).mockClear();
+    vi.mocked(handleCmcdRequest).mockClear();
+    vi.mocked(queryCmcdAggregatesChunked).mockClear();
     vi.mocked(handleOriginRequest).mockClear();
     vi.mocked(handleOriginRequestChunked).mockClear();
     vi.mocked(handlePerformanceRequest).mockClear();
@@ -1003,6 +1019,93 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     expect(streamCloudRange).toHaveBeenCalledTimes(1);
     expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
       columns: [...ASSETS_SCAN_COLUMNS],
+    });
+  });
+
+  it("enriches /api/cmcd/aggregates rollup hit with cmcd_available and skips manifest prefetch", async () => {
+    vi.mocked(cmcdFromRollup).mockResolvedValueOnce({ served: "cmcd-rollup" } as never);
+    const res = await post("/api/cmcd/aggregates", { ...RANGE, sections: ["summary"] }, "svc-1");
+    expect(res?.status).toBe(200);
+    expect(await res!.json()).toEqual({ served: "cmcd-rollup" });
+    expect(fetchPaths).toEqual(["/api/services"]);
+    expect(fetchPaths).not.toContain("/api/files");
+    expect(cmcdFromRollup).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(cmcdFromRollup).mock.calls[0][0]).toMatchObject({
+      ...RANGE,
+      service_id: "svc-1",
+      sections: ["summary"],
+      available: true,
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+    expect(handleCmcdRequest).not.toHaveBeenCalled();
+    expect(queryCmcdAggregatesChunked).not.toHaveBeenCalled();
+  });
+
+  it("respects explicit available overrides and dispatches /api/cmcd/aggregates unchunked and chunked through SECTION_ROLLUPS", async () => {
+    const body = { ...RANGE, sections: ["summary"] };
+
+    const defaultRes = await post("/api/cmcd/aggregates", body, "svc-1");
+    expect(defaultRes?.status).toBe(200);
+    expect(handleCmcdRequest).toHaveBeenCalledTimes(1);
+    expect(queryCmcdAggregatesChunked).not.toHaveBeenCalled();
+    expect(vi.mocked(handleCmcdRequest).mock.calls[0][0]).toBe("/api/cmcd/aggregates");
+    expect(vi.mocked(handleCmcdRequest).mock.calls[0][1]).toMatchObject({
+      ...body,
+      service_id: "svc-1",
+      available: true,
+    });
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: [...CMCD_SCAN_COLUMNS],
+      requireAnyColumns: [...CMCD_REQUIRED_ANY_COLUMNS],
+    });
+
+    vi.mocked(handleCmcdRequest).mockClear();
+    const overrideFalse = await post("/api/cmcd/aggregates", { ...body, available: false }, "svc-1");
+    expect(overrideFalse?.status).toBe(200);
+    expect(vi.mocked(handleCmcdRequest).mock.calls[0][1]).toMatchObject({
+      service_id: "svc-1",
+      available: false,
+    });
+
+    resetCloudMetadataCache();
+    servicesPayload = {
+      services: [
+        {
+          service_id: "svc-1",
+          edge_only: true,
+          active_log_field_ids: ["ottfb", "ost", "edge"],
+          cmcd: { enabled: false },
+        },
+      ],
+    };
+    vi.mocked(handleCmcdRequest).mockClear();
+    const overrideTrue = await post("/api/cmcd/aggregates", { ...body, available: true }, "svc-1");
+    expect(overrideTrue?.status).toBe(200);
+    expect(vi.mocked(handleCmcdRequest).mock.calls[0][1]).toMatchObject({
+      service_id: "svc-1",
+      available: true,
+    });
+
+    vi.mocked(handleCmcdRequest).mockClear();
+    vi.mocked(queryCmcdAggregatesChunked).mockClear();
+    vi.mocked(streamCloudRange).mockClear();
+    const MiB = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+      new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+    );
+    const chunked = await post("/api/cmcd/aggregates", body, "svc-1");
+    expect(chunked?.status).toBe(200);
+    expect(handleCmcdRequest).not.toHaveBeenCalled();
+    expect(queryCmcdAggregatesChunked).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(queryCmcdAggregatesChunked).mock.calls[0][0]).toMatchObject({
+      ...body,
+      service_id: "svc-1",
+      available: false,
+    });
+    expect(streamCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: [...CMCD_SCAN_COLUMNS],
+      requireAnyColumns: [...CMCD_REQUIRED_ANY_COLUMNS],
     });
   });
 });
