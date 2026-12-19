@@ -4135,7 +4135,12 @@ describe("adapter.ts domain route dispatching", () => {
     const summaryAssets = await options("/api/assets/aggregates", { filters: {}, sections: ["summary"] });
     const tables = await options("/api/assets/aggregates", { filters: {}, sections: ["large_uncompressed_assets", "low_ttl_assets"] });
     expect(summaryAssets?.columns?.toSorted()).toEqual([...ASSETS_SCAN_COLUMNS].toSorted());
-    expect(tables?.columns?.toSorted()).toEqual([...ASSETS_SCAN_COLUMNS].toSorted());
+    const assetsLatencyCols = new Set([
+      "ttfb_ms", "ttfb", "time_to_first_byte_ns", "time_elapsed_usec", "elapsed", "origin_Whole_ms", "origin_time_ms",
+    ]);
+    expect(tables?.columns?.toSorted()).toEqual(
+      ASSETS_SCAN_COLUMNS.filter((col) => !assetsLatencyCols.has(col)).toSorted(),
+    );
     expect(await options("/api/performance/aggregates", { filters, sort_by: "p99" }))
       .toEqual({ columns: [...PERFORMANCE_SCAN_COLUMNS, "host"], filters: [{ field: "host", mode: "include", values: ["example.com"] }] });
     expect(await options("/api/performance", {})).toEqual({ columns: [...PERFORMANCE_SCAN_COLUMNS] });
