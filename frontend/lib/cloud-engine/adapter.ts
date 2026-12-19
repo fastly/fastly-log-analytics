@@ -95,24 +95,21 @@ import {
   isPiiSchemaColumn,
   isSessionPiiColumn,
   planCloudQueryScan,
-  redactQueryRowsForPii,
   type CloudQueryScanPlan,
   type QueryRequest,
 } from "./query";
+import {
+  attachRumScans,
+  copyRumRequestEdgesScan,
+  dispatchRumRequest,
+  enrichRumRollupResourceTimings,
+  type RumAdapterDeps,
+} from "./rum-adapter";
 import { UnsupportedRumFilterError, type RumQueryParams } from "./rum";
 import { rumRollupEligible } from "./rum-rollup";
 import {
-  EdgeSidRestrictedError,
-  cloudRumAnalytics,
-  cloudRumAnalyticsChunked,
-  cloudRumLiveEvents,
-  cloudRumLiveEventsChunked,
-  cloudRumRequestLog,
-  cloudRumRequestLogChunked,
   cloudRumUsage,
   cloudRumUsageChunked,
-  cloudRumWaterfall,
-  queryRumResourceTimingsChunked,
   redactRumAnalytics,
   rumWaterfallColumns,
 } from "./rum-wire";
@@ -122,7 +119,6 @@ import { compilePipeToDuckDBSql } from "../pipe-compiler";
 import { buildZipBytes } from "../zip";
 import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
 import { parseEpochMs } from "./engine-utils";
-import { serviceScopeSql } from "./query-params";
 import { parquetColumns, sampleStats } from "./schema";
 import { isNativeCloudRoute } from "./native-routes";
 import { valueStatsDecorator } from "./value-stats";
@@ -1793,152 +1789,13 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   },
 };
 
-const RUM_REQUEST_EDGE_COLUMNS = ["timestamp", "ts_ms", "service_id", "rid", "elapsed", "asn"] as const;
-
-function assertEpochSignal(signal: AbortSignal, entryMetaEpoch: number): void {
-  signal.throwIfAborted();
-  if (entryMetaEpoch !== currentStoreMetaEpoch()) {
-    throw abortError();
-  }
-}
-
-async function loadRumRequestEdges(
-  fromMs: number,
-  toMs: number,
-  rids: readonly string[],
-  serviceId: string | undefined,
-  signal: AbortSignal,
-  entryMetaEpoch: number,
-): Promise<Map<string, { edgeMs: number | null; asn: number | null }>> {
-  const result = new Map<string, { edgeMs: number | null; asn: number | null }>();
-  if (!rids.length || !(toMs > fromMs)) return result;
-  assertEpochSignal(signal, entryMetaEpoch);
-
-  const uniqueRids = [...new Set(rids.map((r) => String(r).trim()).filter(Boolean))];
-  if (!uniqueRids.length) return result;
-  const clauses = [
-    serviceId && serviceId !== "default"
-      ? serviceScopeSql(serviceId)
-      : "1=1",
-    "rid IS NOT NULL",
-    "rid != ''",
-    `ts_ms >= ${Math.floor(fromMs)}`,
-    `ts_ms < ${Math.ceil(toMs)}`,
-  ];
-  if (uniqueRids.length <= 5000) {
-    clauses.push(`rid IN (${uniqueRids.map(duckSqlString).join(", ")})`);
-  }
-
-  const acc = new Map<string, { edgeSum: number; edgeCnt: number; asn: number | null }>();
-  await streamCloudRange(
-    new Date(fromMs).toISOString(),
-    new Date(toMs).toISOString(),
-    signal,
-    ["request"],
-    {
-      serviceId,
-      projection: {
-        columns: [...RUM_REQUEST_EDGE_COLUMNS],
-        requireAnyColumns: ["rid"],
-      },
-    },
-    async (loaded) => {
-      loaded.assertCurrent();
-      assertEpochSignal(signal, entryMetaEpoch);
-      const rows = await loaded.executeSql<{
-        rid: string;
-        edge_ms: number | null;
-        edge_cnt: number | null;
-        req_asn: number | null;
-      }>(
-        `SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE) / 1000.0) AS edge_ms, COUNT(TRY_CAST(elapsed AS DOUBLE)) AS edge_cnt, ANY_VALUE(asn) AS req_asn
-         FROM requests
-         WHERE ${clauses.join(" AND ")}
-         GROUP BY rid`,
-        [],
-        signal,
-      );
-      for (const row of rows) {
-        const rid = typeof row.rid === "string" ? row.rid : "";
-        if (!rid) continue;
-        const cur = acc.get(rid) ?? { edgeSum: 0, edgeCnt: 0, asn: null };
-        const cnt = row.edge_cnt != null ? Number(row.edge_cnt) : (row.edge_ms != null ? 1 : 0);
-        const avg = row.edge_ms != null ? Number(row.edge_ms) : NaN;
-        if (cnt > 0 && Number.isFinite(avg)) {
-          cur.edgeSum += avg * cnt;
-          cur.edgeCnt += cnt;
-        }
-        const rawAsn = row.req_asn != null ? Number(row.req_asn) : NaN;
-        if (cur.asn === null && Number.isFinite(rawAsn) && rawAsn > 0) {
-          cur.asn = Math.trunc(rawAsn);
-        }
-        acc.set(rid, cur);
-      }
-    },
-  );
-  for (const [rid, entry] of acc) {
-    result.set(rid, {
-      edgeMs: entry.edgeCnt > 0 ? entry.edgeSum / entry.edgeCnt : null,
-      asn: entry.asn,
-    });
-  }
-  return result;
-}
-
-async function enrichRumRollupResourceTimings(
-  start: string,
-  end: string,
-  params: Record<string, unknown>,
-  serviceId: string | undefined,
-  signal: AbortSignal,
-  entryMetaEpoch: number,
-  prefetchedManifest?: { dataset: string; from: string; to: string; manifest: Manifest },
-) {
-  const previous = analyticalQueue;
-  let releaseQueue!: () => void;
-  analyticalQueue = new Promise<void>((resolve) => { releaseQueue = resolve; });
-  const loading = beginCloudLoading("files");
-  let success = false;
-  try {
-    await previous;
-    assertEpochSignal(signal, entryMetaEpoch);
-    const timings = await queryRumResourceTimingsChunked(
-      {
-        ...(params as RumQueryParams),
-        start_time: start,
-        end_time: end,
-        ...(serviceId ? { service_id: serviceId } : {}),
-        signal,
-        loadRequestEdges: (fromMs, toMs, rids) =>
-          loadRumRequestEdges(fromMs, toMs, rids, serviceId, signal, entryMetaEpoch),
-      },
-      async (onChunk) => {
-        await streamCloudRange(
-          start,
-          end,
-          signal,
-          ["rum"],
-          {
-            serviceId,
-            rumTables: ["vitals"],
-            ...(prefetchedManifest ? { prefetchedManifest } : {}),
-          },
-          async (rumRead) => {
-            rumRead.assertCurrent();
-            assertEpochSignal(signal, entryMetaEpoch);
-            await onChunk(rumRead);
-          },
-        );
-      },
-    );
-    assertEpochSignal(signal, entryMetaEpoch);
-    success = true;
-    return timings;
-  } finally {
-    loading.finish(success);
-    releaseQueue();
-  }
-}
+const rumAdapterDeps: RumAdapterDeps = {
+  decodeUriStrict,
+  jsonResponse,
+  parseRequestParams,
+  resolveRequestMaskIpsAndRole,
+  withAnalyticalQueue,
+};
 
 async function cloudSectionRollup(
   request: Request,
@@ -2025,6 +1882,7 @@ async function cloudSectionRollup(
           serviceId,
           request.signal,
           entryMetaEpoch,
+          rumAdapterDeps,
           rawPrefetched,
         );
         const maskRum = resolveRequestMaskIpsAndRole(request, params).maskIps;
@@ -2087,6 +1945,7 @@ async function cloudSectionRollup(
           serviceId,
           request.signal,
           entryMetaEpoch,
+          rumAdapterDeps,
           rawPrefetched,
         );
         if (timings) {
@@ -2150,11 +2009,6 @@ const sessionScans = new WeakMap<
   { loadedFromMs: number; loadRange: SessionsRangeLoader; streamRange: SessionsRangeStreamer; fullStart: string; fullEnd: string }
 >();
 const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
-const rumRequestEdgesScans = new WeakMap<Request, NonNullable<RumQueryParams["loadRequestEdges"]>>();
-const rumLiveEventsScans = new WeakMap<
-  Request,
-  { windowFrom: number | null; fullStart: string; fullEnd: string; widen: () => Promise<{ read: DuckDBReadContext; windowFrom: number | null }> }
->();
 
 type ChunkedScanPlan = {
   from: string;
@@ -2812,28 +2666,19 @@ async function prepareCloudScan(
   try {
     generation.assertCurrent();
     assertAdapterEpoch(request, entryMetaEpoch);
-    let rumStep = 0;
-    const attachRumScans = (prepared: Request) => {
-      if (url.pathname.endsWith("/rum/analytics")) {
-        rumRequestEdgesScans.set(prepared, (fromMs, toMs, rids) =>
-          loadRumRequestEdges(fromMs, toMs, rids, decodedServiceId, request.signal, entryMetaEpoch));
-      }
-      if (rumLiveEvents && firstRumLiveWindow !== null && !chunkPlan) {
-        rumLiveEventsScans.set(prepared, {
-          windowFrom: Date.parse(firstRumLiveWindow),
-          fullStart: scanStart,
-          fullEnd: scanEnd,
-          widen: async () => {
-            const nextFrom = queryWindow(++rumStep);
-            assertAdapterEpoch(request, entryMetaEpoch);
-            return {
-              read: await loadRange(false, nextFrom ?? scanStart),
-              windowFrom: nextFrom === null ? null : Date.parse(nextFrom),
-            };
-          },
-        });
-      }
-    };
+    const attachScans = (prepared: Request) =>
+      attachRumScans(prepared, {
+        pathname: url.pathname,
+        decodedServiceId,
+        signal: request.signal,
+        entryMetaEpoch,
+        firstRumLiveWindow,
+        hasChunkPlan: Boolean(chunkPlan),
+        scanStart,
+        scanEnd,
+        queryWindow,
+        loadRange,
+      });
     if (request.method === "POST") {
       const prepared = bindCloudReadContext(new Request(request, { body: JSON.stringify({ ...params,
         start_time: tokenWindow ? start : (params.start_time ?? start),
@@ -2844,7 +2689,7 @@ async function prepareCloudScan(
       if (insightBaseline) insightBaselines.set(prepared, insightBaseline);
       if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
-      attachRumScans(prepared);
+      attachScans(prepared);
       if (url.pathname === "/api/sessions") {
         sessionScans.set(prepared, {
           loadedFromMs: sessionsFrom,
@@ -2903,7 +2748,7 @@ async function prepareCloudScan(
     const prepared = bindCloudReadContext(new Request(url, request), read);
     if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
     else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
-    attachRumScans(prepared);
+    attachScans(prepared);
     if (/^\/api\/services\/[^/]+\/scoring\/(?:analytics|top-flagged)$/.test(url.pathname)) {
       scoringScans.set(prepared, async (fromMs, toMs, columns) => {
         assertAdapterEpoch(request, entryMetaEpoch);
@@ -3618,7 +3463,7 @@ async function handleCloudRequestInner(
               bindCloudReadContext(retryReq, emptyRead);
               if (sessionScans.has(prepared)) sessionScans.set(retryReq, sessionScans.get(prepared)!);
               if (scoringScans.has(prepared)) scoringScans.set(retryReq, scoringScans.get(prepared)!);
-              if (rumRequestEdgesScans.has(prepared)) rumRequestEdgesScans.set(retryReq, rumRequestEdgesScans.get(prepared)!);
+              copyRumRequestEdgesScan(prepared, retryReq);
               const baseOptions = (activePlan ?? oomPlan).options ?? {};
               const retryChunkPlan: ChunkedScanPlan = {
                 ...(activePlan ?? oomPlan),
@@ -5423,98 +5268,24 @@ async function dispatchCloudRequest(
     /^\/api\/services\/([^/]+)\/rum\/(analytics|live-events|request-log|waterfall)$/,
   );
   if (rumServiceMatch) {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps } = resolveMaskIpsAndRole(params);
-    const serviceId = decodeUriStrict(rumServiceMatch[1]);
-    const rumParams = {
-      ...params,
-      service_id: serviceId,
-      maskIps,
-      signal: request.signal,
-      engine: read,
-    } as RumQueryParams & { req_id?: string; timestamp?: string };
     const chunkPlan = chunkedScans.get(request);
-    try {
-      if (pathname.endsWith("/request-log")) {
-        const res = chunkPlan
-          ? await cloudRumRequestLogChunked(
-              rumParams,
-              (onChunk, shouldStop) => runChunkedPlan(chunkPlan, request.signal, onChunk, { shouldStop }),
-            )
-          : await cloudRumRequestLog(rumParams);
-        if (res.found && res.request && maskIps) {
-          res.request = redactQueryRowsForPii([res.request], true)[0];
-        }
-        return jsonResponse(res, request);
-      }
-      if (pathname.endsWith("/waterfall")) {
-        try {
-          const res = await cloudRumWaterfall({ ...rumParams, maskIps });
-          return jsonResponse(res, request);
-        } catch (err) {
-          if (err instanceof EdgeSidRestrictedError) {
-            return jsonResponse({ detail: { error: "edge_sid_restricted", message: err.message } }, request, undefined, 403);
-          }
-          throw err;
-        }
-      }
-      let data: unknown;
-      if (pathname.endsWith("/analytics")) {
-        data = chunkPlan
-          ? await cloudRumAnalyticsChunked(
-              { ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) },
-              (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-            )
-          : await cloudRumAnalytics({ ...rumParams, maskIps, loadRequestEdges: rumRequestEdgesScans.get(request) });
-      } else if (chunkPlan) {
-        data = await cloudRumLiveEventsChunked(
-          { ...rumParams, maskIps },
-          (onChunk, shouldStop) => runChunkedPlan(chunkPlan, request.signal, onChunk, { newestFirst: true, shouldStop }),
-        );
-      } else {
-        let events = await cloudRumLiveEvents({ ...rumParams, maskIps });
-        const liveScan = rumLiveEventsScans.get(request);
-        const targetLimit = Math.min(200, Math.max(1, Number(rumParams.limit ?? 50)));
-        let currentWindowFrom = liveScan?.windowFrom ?? null;
-        while (liveScan && currentWindowFrom !== null && events.length < targetLimit) {
-          let widened: { read: DuckDBReadContext; windowFrom: number | null };
-          try {
-            widened = await liveScan.widen();
-          } catch (widenError) {
-            if (!(widenError instanceof CloudBudgetError)) throw widenError;
-            const remainingEvents = await cloudRumLiveEventsChunked(
-              { ...rumParams, limit: Math.max(1, targetLimit - events.length), maskIps },
-              (onChunk, shouldStop) => streamCloudRange(
-                liveScan.fullStart,
-                new Date(currentWindowFrom!).toISOString(),
-                request.signal,
-                ["rum"],
-                { serviceId },
-                async (chunkRead) => onChunk(chunkRead),
-                { newestFirst: true, shouldStop },
-              ).then(() => undefined),
-            );
-            events = [...events, ...remainingEvents]
-              .sort((a, b) => b.time.localeCompare(a.time))
-              .slice(0, targetLimit);
-            break;
-          }
-          try {
-            events = await cloudRumLiveEvents({ ...rumParams, engine: widened.read, maskIps });
-            currentWindowFrom = widened.windowFrom;
-          } finally {
-            widened.read.release?.();
-          }
-        }
-        data = events;
-      }
-      return jsonResponse(data, request);
-    } catch (error) {
-      if (!(error instanceof UnsupportedRumFilterError)) throw error;
-      return jsonResponse({
-        detail: { error: "rum_filters_unsupported", message: error.message },
-      }, request, undefined, 400);
-    }
+    return dispatchRumRequest(
+      {
+        request,
+        pathname,
+        searchParams,
+        method,
+        serviceIdRaw: rumServiceMatch[1],
+        read,
+        ...(chunkPlan
+          ? {
+              runChunked: (onChunk, extra) =>
+                runChunkedPlan(chunkPlan, request.signal, onChunk, extra),
+            }
+          : {}),
+      },
+      rumAdapterDeps,
+    );
   }
 
   if (pathname.startsWith("/api/cmcd/")) {
