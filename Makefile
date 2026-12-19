@@ -1,4 +1,4 @@
-.PHONY: help test test-ci test-db fast-ci release-confidence-tests release-confidence-offline lint lint-frontend format typecheck typecheck-expanded ci install install-hooks dev clean gen-types gen-cloud-types openapi-types verify-deps secret-scan security-scan-bandit deps-check knip osv outdated perf perf-ci security-regression verify ratchet scorer-package scorer-test scorer-audit compute-test compute-lint compute-audit cloud-sync-catalog cloud-sync-check generated-check cloud-test cloud-lint cloud-audit cloud-soak cloud-build cloud-deploy admin-reset trim-target test-frontend-ci openapi-drift e2e e2e-all deploy-validate stray-file-gate stack-restart stack-up stack-down stack-ps stack-logs stack-health otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard
+.PHONY: help test test-ci test-db fast-ci release-confidence-tests release-confidence-offline lint lint-frontend format typecheck typecheck-expanded ci install install-hooks dev clean gen-types gen-cloud-types openapi-types verify-deps secret-scan security-scan-bandit deps-check knip osv outdated perf perf-ci security-regression verify ratchet scorer-package scorer-test scorer-audit compute-test compute-lint compute-audit cloud-sync-catalog cloud-sync-check generated-check cloud-test cloud-lint cloud-audit cloud-soak cloud-build cloud-deploy admin-reset trim-target test-frontend-ci openapi-drift e2e e2e-all deploy-validate stray-file-gate stack-restart stack-up stack-down stack-ps stack-logs stack-health otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard edition-checks-guard
 
 # Prevent a VIRTUAL_ENV from another project leaking into uv commands
 unexport VIRTUAL_ENV
@@ -109,7 +109,7 @@ cloud-sync-catalog:
 	uv run python scripts/generate_catalog_artifacts.py
 
 cloud-sync-check:
-	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts frontend/lib/generated/capabilities.generated.ts compute/cloud/src/capabilities_generated.rs frontend/lib/generated/routes.generated.ts frontend/static-export-policy.json compute/cloud/src/routes_generated.rs frontend/lib/cloud-engine/security-breakdowns.ts
+	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts frontend/lib/generated/capabilities.generated.ts compute/cloud/src/capabilities_generated.rs frontend/lib/generated/routes.generated.ts frontend/static-export-policy.json compute/cloud/src/routes_generated.rs
 
 generated-check:
 	$(MAKE) openapi-drift
@@ -409,7 +409,7 @@ e2e-all:
 # CPU core exhaustion and memory swap thrashing.
 ci:
 	$(MAKE) gen-types
-	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard security-regression generated-check deploy-validate stray-file-gate
+	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard edition-checks-guard security-regression generated-check deploy-validate stray-file-gate
 	# One serial invocation runs the shared test-e2e-security prerequisite only once.
 	$(MAKE) -j1 test-ci test-frontend-ci cloud-ci
 	$(MAKE) perf-ci
@@ -450,6 +450,11 @@ retry-guard:
 # analytical query builders (use backend/core/metric_expressions.py).
 coalesce-guard:
 	bash scripts/check_no_inline_metric_coalesce.sh
+
+# Ban new direct isCloudMode/IS_CLOUD_MODE/NEXT_PUBLIC_DEPLOYMENT_MODE checks
+# outside the transport boundary (use useCapabilities() from @/hooks/useBootstrap).
+edition-checks-guard:
+	bash scripts/check_edition_checks.sh
 
 # The local stack is BOTH compose files; omitting the observability one drops
 # Grafana/Prometheus/Tempo and their exporters.

@@ -391,6 +391,13 @@ jobs:
         # down). Also runnable locally via `make coalesce-guard`.
         run: bash scripts/check_no_inline_metric_coalesce.sh
 
+      - name: Edition-check guard (no new direct isCloudMode outside transport boundary)
+        # Direct isCloudMode/IS_CLOUD_MODE/NEXT_PUBLIC_DEPLOYMENT_MODE checks are
+        # allowed only in frontend/lib/api.ts, frontend/lib/cloud-engine/**, and
+        # frontend/hooks/useBootstrap.ts. Baseline ratchet (counts only go down).
+        # Also runnable locally via `make edition-checks-guard`.
+        run: bash scripts/check_edition_checks.sh
+
       - name: Deploy config validation (compose + helm chart)
         # Keep local and CI deployment-surface validation identical.
         env:
