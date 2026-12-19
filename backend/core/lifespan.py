@@ -393,7 +393,12 @@ def _enforce_proxy_headers_configured() -> None:
 
 
 def _post_provision_high_scale(svc_id: str, src: dict[str, Any], state: dict[str, Any]) -> None:
-    from backend.high_scale.ingest_controller import HighScaleServiceRegistration
+    from backend.high_scale.ingest_controller import (
+        HighScaleServiceRegistration,
+    )
+    from backend.high_scale.ingest_controller import (
+        get_high_scale_service_registry as resolve_high_scale_service_registry,
+    )
 
     ch_client = None
     try:
@@ -405,7 +410,7 @@ def _post_provision_high_scale(svc_id: str, src: dict[str, Any], state: dict[str
     except Exception:
         logger.debug("[provision] high-scale ClickHouse schema sync skipped/failed", exc_info=True)
     try:
-        get_high_scale_service_registry().register(
+        resolve_high_scale_service_registry().register(
             HighScaleServiceRegistration(
                 service_id=svc_id,
                 source_bucket=src.get("bucket") or state.get("fos_bucket_name") or "",
