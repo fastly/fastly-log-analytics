@@ -5002,6 +5002,27 @@ export interface components {
             fos_multi_service_restore: boolean;
             /** Heartbeat Required */
             heartbeat_required: boolean;
+            /** Browser Parquet Cache */
+            browser_parquet_cache: boolean;
+            /** Realtime Error Sse */
+            realtime_error_sse: boolean;
+            /** Quarantine Line Evidence */
+            quarantine_line_evidence: boolean;
+            /**
+             * Query Engine
+             * @enum {string}
+             */
+            query_engine: "clickhouse" | "duckdb_wasm";
+            /** Inprocess Ingest Scheduler */
+            inprocess_ingest_scheduler: boolean;
+            /** Cdn Proxy Provisioning */
+            cdn_proxy_provisioning: boolean;
+            /** Native Service Reconcile */
+            native_service_reconcile: boolean;
+            /** Min Log Period Seconds */
+            min_log_period_seconds: number;
+            /** Analytics Rollup First */
+            analytics_rollup_first: boolean;
             /** Invitable Roles */
             invitable_roles: components["schemas"]["ProductRole"][];
         };

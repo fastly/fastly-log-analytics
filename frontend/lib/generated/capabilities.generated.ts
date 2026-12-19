@@ -12,6 +12,15 @@ export interface GeneratedBootstrapCapabilities {
   sqlite_debug_profiler: boolean;
   fos_multi_service_restore: boolean;
   heartbeat_required: boolean;
+  browser_parquet_cache: boolean;
+  realtime_error_sse: boolean;
+  quarantine_line_evidence: boolean;
+  query_engine: 'clickhouse' | 'duckdb_wasm';
+  inprocess_ingest_scheduler: boolean;
+  cdn_proxy_provisioning: boolean;
+  native_service_reconcile: boolean;
+  min_log_period_seconds: number;
+  analytics_rollup_first: boolean;
   invitable_roles: ProductRole[];
 }
 
@@ -25,6 +34,15 @@ export const HIGH_SCALE_CAPABILITIES: GeneratedBootstrapCapabilities = {
   "sqlite_debug_profiler": true,
   "fos_multi_service_restore": true,
   "heartbeat_required": true,
+  "browser_parquet_cache": false,
+  "realtime_error_sse": true,
+  "quarantine_line_evidence": true,
+  "query_engine": "clickhouse",
+  "inprocess_ingest_scheduler": true,
+  "cdn_proxy_provisioning": true,
+  "native_service_reconcile": false,
+  "min_log_period_seconds": 1,
+  "analytics_rollup_first": false,
   "invitable_roles": [
     "analyst",
     "analyst_masked"
@@ -41,6 +59,15 @@ export const CLOUD_CAPABILITIES: GeneratedBootstrapCapabilities = {
   "sqlite_debug_profiler": false,
   "fos_multi_service_restore": false,
   "heartbeat_required": false,
+  "browser_parquet_cache": true,
+  "realtime_error_sse": false,
+  "quarantine_line_evidence": false,
+  "query_engine": "duckdb_wasm",
+  "inprocess_ingest_scheduler": false,
+  "cdn_proxy_provisioning": false,
+  "native_service_reconcile": true,
+  "min_log_period_seconds": 60,
+  "analytics_rollup_first": true,
   "invitable_roles": [
     "admin",
     "analyst",

@@ -357,6 +357,15 @@ def _load_capabilities() -> dict[str, dict[str, Any]]:
         "sqlite_debug_profiler",
         "fos_multi_service_restore",
         "heartbeat_required",
+        "browser_parquet_cache",
+        "realtime_error_sse",
+        "quarantine_line_evidence",
+        "query_engine",
+        "inprocess_ingest_scheduler",
+        "cdn_proxy_provisioning",
+        "native_service_reconcile",
+        "min_log_period_seconds",
+        "analytics_rollup_first",
         "invitable_roles",
     }
     if set(data) != {"high_scale", "cloud"}:
@@ -364,6 +373,11 @@ def _load_capabilities() -> dict[str, dict[str, Any]]:
     for edition, profile in data.items():
         if set(profile) != required or profile["edition"] != edition:
             raise ValueError(f"invalid capability profile: {edition}")
+        if profile["query_engine"] not in {"clickhouse", "duckdb_wasm"}:
+            raise ValueError(f"invalid query_engine profile: {edition}")
+        min_period = profile["min_log_period_seconds"]
+        if isinstance(min_period, bool) or not isinstance(min_period, int) or min_period <= 0:
+            raise ValueError(f"invalid min_log_period_seconds profile: {edition}")
         if not isinstance(profile["invitable_roles"], list) or not all(
             isinstance(role, str) for role in profile["invitable_roles"]
         ):
@@ -387,6 +401,15 @@ def _render_capabilities_ts(data: dict[str, dict[str, Any]]) -> str:
         "  sqlite_debug_profiler: boolean;",
         "  fos_multi_service_restore: boolean;",
         "  heartbeat_required: boolean;",
+        "  browser_parquet_cache: boolean;",
+        "  realtime_error_sse: boolean;",
+        "  quarantine_line_evidence: boolean;",
+        "  query_engine: 'clickhouse' | 'duckdb_wasm';",
+        "  inprocess_ingest_scheduler: boolean;",
+        "  cdn_proxy_provisioning: boolean;",
+        "  native_service_reconcile: boolean;",
+        "  min_log_period_seconds: number;",
+        "  analytics_rollup_first: boolean;",
         "  invitable_roles: ProductRole[];",
         "}",
         "",
@@ -416,6 +439,15 @@ def _render_capabilities_rust(data: dict[str, dict[str, Any]]) -> str:
         "    pub sqlite_debug_profiler: bool,",
         "    pub fos_multi_service_restore: bool,",
         "    pub heartbeat_required: bool,",
+        "    pub browser_parquet_cache: bool,",
+        "    pub realtime_error_sse: bool,",
+        "    pub quarantine_line_evidence: bool,",
+        "    pub query_engine: &'static str,",
+        "    pub inprocess_ingest_scheduler: bool,",
+        "    pub cdn_proxy_provisioning: bool,",
+        "    pub native_service_reconcile: bool,",
+        "    pub min_log_period_seconds: u32,",
+        "    pub analytics_rollup_first: bool,",
         "    pub invitable_roles: &'static [&'static str],",
         "}",
         "",
@@ -438,8 +470,20 @@ def _render_capabilities_rust(data: dict[str, dict[str, Any]]) -> str:
             "sqlite_debug_profiler",
             "fos_multi_service_restore",
             "heartbeat_required",
+            "browser_parquet_cache",
+            "realtime_error_sse",
+            "quarantine_line_evidence",
         ):
             lines.append(f"    {field}: {str(profile[field]).lower()},")
+        lines.append(f'    query_engine: "{profile["query_engine"]}",')
+        for field in (
+            "inprocess_ingest_scheduler",
+            "cdn_proxy_provisioning",
+            "native_service_reconcile",
+        ):
+            lines.append(f"    {field}: {str(profile[field]).lower()},")
+        lines.append(f"    min_log_period_seconds: {profile['min_log_period_seconds']},")
+        lines.append(f"    analytics_rollup_first: {str(profile['analytics_rollup_first']).lower()},")
         roles = ", ".join(f'"{role}"' for role in profile["invitable_roles"])
         lines.extend([f"    invitable_roles: &[{roles}],", "};", ""])
     return "\n".join(lines)

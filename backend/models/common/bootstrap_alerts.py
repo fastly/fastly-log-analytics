@@ -209,6 +209,15 @@ class BootstrapCapabilities(BaseModel):
     sqlite_debug_profiler: bool
     fos_multi_service_restore: bool
     heartbeat_required: bool
+    browser_parquet_cache: bool
+    realtime_error_sse: bool
+    quarantine_line_evidence: bool
+    query_engine: Literal["clickhouse", "duckdb_wasm"]
+    inprocess_ingest_scheduler: bool
+    cdn_proxy_provisioning: bool
+    native_service_reconcile: bool
+    min_log_period_seconds: int = Field(gt=0)
+    analytics_rollup_first: bool
     invitable_roles: list[ProductRole]
 
 

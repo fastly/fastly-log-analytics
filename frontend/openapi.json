@@ -40680,6 +40680,47 @@
             "type": "boolean",
             "title": "Heartbeat Required"
           },
+          "browser_parquet_cache": {
+            "type": "boolean",
+            "title": "Browser Parquet Cache"
+          },
+          "realtime_error_sse": {
+            "type": "boolean",
+            "title": "Realtime Error Sse"
+          },
+          "quarantine_line_evidence": {
+            "type": "boolean",
+            "title": "Quarantine Line Evidence"
+          },
+          "query_engine": {
+            "type": "string",
+            "enum": [
+              "clickhouse",
+              "duckdb_wasm"
+            ],
+            "title": "Query Engine"
+          },
+          "inprocess_ingest_scheduler": {
+            "type": "boolean",
+            "title": "Inprocess Ingest Scheduler"
+          },
+          "cdn_proxy_provisioning": {
+            "type": "boolean",
+            "title": "Cdn Proxy Provisioning"
+          },
+          "native_service_reconcile": {
+            "type": "boolean",
+            "title": "Native Service Reconcile"
+          },
+          "min_log_period_seconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Min Log Period Seconds"
+          },
+          "analytics_rollup_first": {
+            "type": "boolean",
+            "title": "Analytics Rollup First"
+          },
           "invitable_roles": {
             "items": {
               "$ref": "#/components/schemas/ProductRole"
@@ -40699,6 +40740,15 @@
           "sqlite_debug_profiler",
           "fos_multi_service_restore",
           "heartbeat_required",
+          "browser_parquet_cache",
+          "realtime_error_sse",
+          "quarantine_line_evidence",
+          "query_engine",
+          "inprocess_ingest_scheduler",
+          "cdn_proxy_provisioning",
+          "native_service_reconcile",
+          "min_log_period_seconds",
+          "analytics_rollup_first",
           "invitable_roles"
         ],
         "title": "BootstrapCapabilities"

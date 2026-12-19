@@ -9287,7 +9287,16 @@
           "ngwaf_workspaces",
           "sqlite_debug_profiler",
           "fos_multi_service_restore",
-          "heartbeat_required"
+          "heartbeat_required",
+          "browser_parquet_cache",
+          "realtime_error_sse",
+          "quarantine_line_evidence",
+          "query_engine",
+          "inprocess_ingest_scheduler",
+          "cdn_proxy_provisioning",
+          "native_service_reconcile",
+          "min_log_period_seconds",
+          "analytics_rollup_first"
         ],
         "additionalProperties": false,
         "properties": {
@@ -9322,6 +9331,37 @@
             "type": "boolean"
           },
           "heartbeat_required": {
+            "type": "boolean"
+          },
+          "browser_parquet_cache": {
+            "type": "boolean"
+          },
+          "realtime_error_sse": {
+            "type": "boolean"
+          },
+          "quarantine_line_evidence": {
+            "type": "boolean"
+          },
+          "query_engine": {
+            "type": "string",
+            "enum": [
+              "duckdb_wasm"
+            ]
+          },
+          "inprocess_ingest_scheduler": {
+            "type": "boolean"
+          },
+          "cdn_proxy_provisioning": {
+            "type": "boolean"
+          },
+          "native_service_reconcile": {
+            "type": "boolean"
+          },
+          "min_log_period_seconds": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "analytics_rollup_first": {
             "type": "boolean"
           }
         }
