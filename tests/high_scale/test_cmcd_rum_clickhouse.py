@@ -157,6 +157,57 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
     assert all("cityHash64(cmcd['sid']) % 4 = 0" in sql for sql, _, _ in client.calls)
 
 
+def test_cmcd_uses_materialized_cols_on_projection_table_only_when_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.clickhouse.client import MATERIALIZED_CMCD_COLS
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+
+    class _MatReadyClient(_FakeRealCHClient):
+        def __init__(self, handler: Any, ready: frozenset[str]) -> None:
+            super().__init__(handler)
+            self._ready = ready
+
+        def ready_materialized_cmcd_cols(self) -> frozenset[str]:
+            return self._ready
+
+    def _empty(_sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    ready_client = _MatReadyClient(_empty, MATERIALIZED_CMCD_COLS)
+    hs_cmcd.cmcd_aggregates(
+        _service(ready_client, "svc-mat-ready"),
+        CmcdRequest(bucket_seconds=3600, top_n=10),
+        start_24h.isoformat(),
+        end.isoformat(),
+        None,
+        False,
+    )
+    assert ready_client.calls
+    for sql, _, _ in ready_client.calls:
+        assert "cmcd['" not in sql
+        assert "mapContains(cmcd" not in sql
+        assert "_cmcd_has_event = 1" in sql
+        assert "_cmcd_sid_h" in sql
+
+    hs_cmcd._memo.cache.clear()
+    rf_client = _MatReadyClient(_empty, MATERIALIZED_CMCD_COLS)
+    hs_cmcd.cmcd_aggregates(
+        _service(rf_client, "svc-mat-rf"),
+        CmcdRequest(bucket_seconds=3600, top_n=10, filters={"status": {"mode": "include", "values": ["200"]}}),
+        start_24h.isoformat(),
+        end.isoformat(),
+        None,
+        False,
+    )
+    assert rf_client.calls
+    for sql, _, _ in rf_client.calls:
+        assert "FROM request_facts" in sql
+        assert "_cmcd_" not in sql
+        assert "cmcd['sid']" in sql
+
+
 def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

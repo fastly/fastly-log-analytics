@@ -174,7 +174,14 @@ def test_clickhouse_schema_separates_domains_and_fences_visibility() -> None:
     for col in ("error_line", "error_col"):
         assert f"\n    {col} UInt32,\n" in _create_body(rum_sql, "rum_error_facts")
     cmcd_body = _create_body(cmcd_sql, "cmcd_projection_facts")
-    for expected in ("request_event_id UUID,", "country LowCardinality(String),", "asn Nullable(UInt32)"):
+    for expected in (
+        "request_event_id UUID,",
+        "country LowCardinality(String),",
+        "asn Nullable(UInt32),",
+        "_cmcd_sid String MATERIALIZED cmcd['sid'],",
+        "_cmcd_sid_h UInt64 MATERIALIZED cityHash64(cmcd['sid']),",
+        "_cmcd_has_event UInt8 MATERIALIZED toUInt8(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))",
+    ):
         assert f"\n    {expected}\n" in cmcd_body
     assert "ALTER TABLE" not in rum_sql + cmcd_sql
     assert (

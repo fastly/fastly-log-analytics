@@ -120,6 +120,23 @@ _SYSTEM_MATERIALIZED_CF_SPECS: Mapping[str, str] = {
 }
 _SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
 _MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
+MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
+    {
+        "_cmcd_sid",
+        "_cmcd_sid_h",
+        "_cmcd_cid",
+        "_cmcd_ot",
+        "_cmcd_sf",
+        "_cmcd_st",
+        "_cmcd_bl",
+        "_cmcd_br",
+        "_cmcd_mtp",
+        "_cmcd_tb",
+        "_cmcd_bs",
+        "_cmcd_su",
+        "_cmcd_has_event",
+    }
+)
 _CF_LITERAL_RE = re.compile(r"custom_fields\['([a-zA-Z0-9_]+)'\]")
 _REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
 _CF_PARAM_RE = re.compile(r"custom_fields\[\{([a-zA-Z0-9_]+):String\}\]")
@@ -238,6 +255,9 @@ class ClickHouseClient:
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
+        self._cmcd_materialized_cache: tuple[float, frozenset[str]] | None = None
+        self._cmcd_materialized_refreshing: bool = False
+        self._cmcd_materialized_flight: threading.Event | None = None
         self._pub_fence_lock = threading.Lock()
         self._http = httpx.Client(
             base_url=httpx.URL(
@@ -578,6 +598,100 @@ class ClickHouseClient:
 
     def _has_materialized_cf_columns(self) -> bool:
         return self._ready_materialized_cf_keys() >= _MATERIALIZED_CF_KEYS
+
+    def _refresh_materialized_cmcd_cols_bg(self) -> None:
+        try:
+            ready_cols = self._probe_materialized_cmcd_cols()
+            with self._pub_fence_lock:
+                self._cmcd_materialized_cache = (time.monotonic(), ready_cols)
+        finally:
+            with self._pub_fence_lock:
+                self._cmcd_materialized_refreshing = False
+
+    def ready_materialized_cmcd_cols(self) -> frozenset[str]:
+        if isinstance(self._http._transport, httpx.MockTransport):
+            return MATERIALIZED_CMCD_COLS if getattr(self, "_enable_cmcd_mat_in_tests", False) else frozenset()
+        if os.getenv("PYTEST_CURRENT_TEST") and not getattr(self, "_enable_cmcd_mat_in_tests", False):
+            return frozenset()
+        lock = getattr(self, "_pub_fence_lock", None)
+        if lock is None:
+            return frozenset()
+        with lock:
+            now = time.monotonic()
+            if self._cmcd_materialized_cache is not None:
+                cached_at, cached_val = self._cmcd_materialized_cache
+                ttl = 600.0 if cached_val >= MATERIALIZED_CMCD_COLS else 60.0
+                if (now - cached_at) >= ttl and not self._cmcd_materialized_refreshing:
+                    self._cmcd_materialized_refreshing = True
+                    threading.Thread(
+                        target=self._refresh_materialized_cmcd_cols_bg,
+                        name="ch-cmcd-mat-swr",
+                        daemon=True,
+                    ).start()
+                return cached_val
+            flight = self._cmcd_materialized_flight
+            leader = flight is None
+            if flight is None:
+                flight = self._cmcd_materialized_flight = threading.Event()
+        if not leader:
+            flight.wait()
+            with lock:
+                cached = self._cmcd_materialized_cache
+            return cached[1] if cached is not None else frozenset()
+        ready_cols: frozenset[str] = frozenset()
+        try:
+            ready_cols = self._probe_materialized_cmcd_cols()
+        finally:
+            with lock:
+                self._cmcd_materialized_cache = (time.monotonic(), ready_cols)
+                self._cmcd_materialized_flight = None
+            flight.set()
+        return ready_cols
+
+    def _probe_materialized_cmcd_cols(self) -> frozenset[str]:
+        try:
+            col_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT name, default_kind FROM system.columns "
+                            "WHERE database = currentDatabase() AND table = 'cmcd_projection_facts' "
+                            "AND name LIKE '_cmcd_%'"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            present_cols = {
+                str(r["name"])
+                for r in col_rows
+                if isinstance(r, Mapping)
+                and str(r.get("name") or "").startswith("_cmcd_")
+                and r.get("default_kind") == "MATERIALIZED"
+            }
+            mut_rows = (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT command FROM system.mutations "
+                            "WHERE database = currentDatabase() AND table = 'cmcd_projection_facts' "
+                            "AND is_done = 0 AND command LIKE '%MATERIALIZE COLUMN%'"
+                        ),
+                    },
+                    settings=None,
+                )
+                or []
+            )
+            mutating_cols: set[str] = set()
+            for mr in mut_rows:
+                cmd = str(mr.get("command") or "") if isinstance(mr, Mapping) else ""
+                mutating_cols.update(re.findall(r"\b_cmcd_[A-Za-z0-9_]+\b", cmd))
+            return frozenset((present_cols - mutating_cols) & MATERIALIZED_CMCD_COLS)
+        except Exception:
+            return frozenset()
 
     @staticmethod
     def _pending_delta_subquery(snapshot: PendingBatchSnapshot, service_cond: str, domain_cond: str) -> str:

@@ -2419,3 +2419,37 @@ def test_empty_stale_verdict_is_reprobed_when_the_batch_gets_a_newer_publication
         assert all(f"'{bid}'" not in probes[1] for bid in stale_bids if bid != retried)
     finally:
         c.close()
+
+
+@pytest.mark.no_postgres
+def test_probe_materialized_cmcd_cols_excludes_missing_non_materialized_and_mutating(settings, monkeypatch) -> None:
+    cols = sorted(ch.MATERIALIZED_CMCD_COLS)
+    state: dict[str, object] = {
+        "cols": [{"name": name, "default_kind": "MATERIALIZED"} for name in cols],
+        "muts": [],
+    }
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        if "FROM system.columns" in sql:
+            return state["cols"]
+        if "FROM system.mutations" in sql:
+            return state["muts"]
+        raise AssertionError(f"unexpected probe query: {sql}")
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        assert c._probe_materialized_cmcd_cols() == ch.MATERIALIZED_CMCD_COLS
+
+        state["cols"] = [
+            {"name": name, "default_kind": "DEFAULT" if name == "_cmcd_sid" else "MATERIALIZED"} for name in cols[1:]
+        ]
+        state["muts"] = [{"command": "MATERIALIZE COLUMN `_cmcd_ot`"}]
+        got = c._probe_materialized_cmcd_cols()
+        assert "_cmcd_sid" not in got
+        assert cols[0] not in got
+        assert "_cmcd_ot" not in got
+        assert "_cmcd_has_event" in got
+    finally:
+        c.close()

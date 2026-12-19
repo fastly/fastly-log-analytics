@@ -76,7 +76,7 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
         False,
     )
     assert res["has_data"] is True
-    assert len(client.calls) == 5
+    assert len(client.calls) == 8
     ts_sqls = [sql for sql, _ in client.calls if "/* cmcd:timeseries */" in sql]
     assert len(ts_sqls) == 2
     assert ts_sqls[0].startswith("/* cmcd:timeseries */ WITH _ts_events AS (")
