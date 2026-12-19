@@ -1792,9 +1792,23 @@ async function cloudNetworkShielding(
   }
 }
 
+type SectionDispatchContext = {
+  request: Request;
+  pathname: string;
+  url: URL;
+  searchParams: URLSearchParams;
+  method: string;
+  read?: DuckDBReadContext;
+  chunkPlan?: ChunkedScanPlan;
+};
+
 type SectionRollup = {
   label: string;
   eligible: (path: string, params: Record<string, unknown>) => boolean;
+  loadsServiceFlags?: boolean;
+  validateKnownFilterFields?: boolean;
+  scanColumns?: (path: string, params: Record<string, unknown>) => string[] | null;
+  dispatch?: (ctx: SectionDispatchContext) => Promise<Response | null>;
   /** Starts side reads alongside the summaries and returns how to finish their answer. */
   decorate?: (
     start: string,
@@ -1868,8 +1882,58 @@ function securityNgwafBotsDecorator(
   };
 }
 
+async function dispatchOriginAggregates({
+  request,
+  pathname,
+  url,
+  searchParams,
+  method,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  const params = await (async () => {
+    if (method !== "POST") return {} as Record<string, unknown>;
+    return (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
+  })();
+  const originServiceId = bodyQueryOrHeaderServiceId(request, params, searchParams);
+  const originFlags = await loadServiceRollupFlags(originServiceId, request.signal);
+  if (originServiceId || typeof originFlags.edge_only === "boolean") {
+    const enrichedUrl = new URL(request.url);
+    if (originServiceId) enrichedUrl.searchParams.set("service_id", originServiceId);
+    const bodyWithSvc =
+      method === "POST"
+        ? JSON.stringify({
+            ...params,
+            ...(originServiceId ? { service_id: originServiceId } : {}),
+            ...(typeof originFlags.edge_only === "boolean" && typeof params.edge_only !== "boolean"
+              ? { edge_only: originFlags.edge_only }
+              : {}),
+          })
+        : undefined;
+    const reqWithSvc = new Request(enrichedUrl, {
+      method: request.method,
+      headers: request.headers,
+      signal: request.signal,
+      ...(bodyWithSvc !== undefined ? { body: bodyWithSvc } : {}),
+    });
+    return chunkPlan
+      ? handleOriginRequestChunked(reqWithSvc, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, enrichedUrl)
+      : handleOriginRequest(reqWithSvc, pathname, enrichedUrl, read);
+  }
+  return chunkPlan
+    ? handleOriginRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+    : handleOriginRequest(request, pathname, url, read);
+}
+
 const SECTION_ROLLUPS: Record<string, SectionRollup> = {
-  "/api/origin/aggregates": { label: "/origin", eligible: originRollupEligible },
+  "/api/origin/aggregates": {
+    label: "/origin",
+    eligible: originRollupEligible,
+    loadsServiceFlags: true,
+    validateKnownFilterFields: true,
+    scanColumns: originScanColumns,
+    dispatch: dispatchOriginAggregates,
+  },
   "/api/performance": { label: "/performance", eligible: performanceRollupEligible },
   "/api/performance/aggregates": { label: "/performance", eligible: performanceRollupEligible },
   "/api/security/aggregates": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
@@ -2061,7 +2125,7 @@ async function cloudSectionRollup(
   const serviceId = pathServiceId ?? bodyOrHeaderServiceId(request, params, decodeUriStrict);
   const serviceFlags =
     path === "/api/assets/aggregates" ||
-    path === "/api/origin/aggregates" ||
+    route.loadsServiceFlags ||
     path === "/api/cmcd/aggregates"
       ? await loadServiceRollupFlags(serviceId, request.signal)
       : {};
@@ -2719,7 +2783,10 @@ async function prepareCloudScan(
       type: customFieldType(field.sql_type),
     }));
   }
-  if (url.pathname === "/api/origin/aggregates" || url.pathname === "/api/assets/aggregates" ||
+  const sectionRoute = Object.hasOwn(SECTION_ROLLUPS, url.pathname)
+    ? SECTION_ROLLUPS[url.pathname]
+    : undefined;
+  if (sectionRoute?.validateKnownFilterFields || url.pathname === "/api/assets/aggregates" ||
       (catalogLoad && DASHBOARD_PATH.test(url.pathname))) {
     const predicates = filtersPayloadToPredicates(
       params.filters as Parameters<typeof filtersPayloadToPredicates>[0],
@@ -2754,14 +2821,13 @@ async function prepareCloudScan(
   const filters = insights
     ? filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined) : [];
   const network = /^\/api\/network(?:\/bundle|-health|-quality)$/.test(url.pathname);
-  const originScan = url.pathname.startsWith("/api/origin/");
   const scoringRoute = url.pathname.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
   const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
     : isCacheCollapse ? [...CACHE_COLLAPSE_COLUMNS]
     : isDashboard ? dashboardChartScanColumns(params.chart_metric ?? params.metric, params.filters, params.custom_filters)
     : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps, params.dimensions)
     : network ? networkScanColumns(url.pathname, params)
-    : originScan ? originScanColumns(url.pathname, params)
+    : sectionRoute?.scanColumns ? sectionRoute.scanColumns(url.pathname, params)
     : url.pathname === "/api/value/summary" ? valueScanColumns(params)
     : url.pathname === "/api/assets/aggregates"
       ? assetsScanColumns(
@@ -5459,40 +5525,19 @@ async function dispatchCloudRequest(
   if (pathname === "/api/admin/metadata-retention" && method === "PATCH") {
     return unsupportedCloudEndpoint(request);
   }
-  if (pathname === "/api/origin/aggregates") {
-    const params = await (async () => {
-      if (method !== "POST") return {} as Record<string, unknown>;
-      return (await request.clone().json().catch(() => ({}))) as Record<string, unknown>;
-    })();
-    const originServiceId = bodyQueryOrHeaderServiceId(request, params, searchParams);
-    const originFlags = await loadServiceRollupFlags(originServiceId, request.signal);
-    const chunkPlan = chunkedScans.get(request);
-    if (originServiceId || typeof originFlags.edge_only === "boolean") {
-      const enrichedUrl = new URL(request.url);
-      if (originServiceId) enrichedUrl.searchParams.set("service_id", originServiceId);
-      const bodyWithSvc =
-        method === "POST"
-          ? JSON.stringify({
-              ...params,
-              ...(originServiceId ? { service_id: originServiceId } : {}),
-              ...(typeof originFlags.edge_only === "boolean" && typeof params.edge_only !== "boolean"
-                ? { edge_only: originFlags.edge_only }
-                : {}),
-            })
-          : undefined;
-      const reqWithSvc = new Request(enrichedUrl, {
-        method: request.method,
-        headers: request.headers,
-        signal: request.signal,
-        ...(bodyWithSvc !== undefined ? { body: bodyWithSvc } : {}),
-      });
-      return chunkPlan
-        ? handleOriginRequestChunked(reqWithSvc, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, enrichedUrl)
-        : handleOriginRequest(reqWithSvc, pathname, enrichedUrl, read);
-    }
-    return chunkPlan
-      ? handleOriginRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
-      : handleOriginRequest(request, pathname, url, read);
+  const sectionDispatch = Object.hasOwn(SECTION_ROLLUPS, pathname)
+    ? SECTION_ROLLUPS[pathname].dispatch
+    : undefined;
+  if (sectionDispatch) {
+    return sectionDispatch({
+      request,
+      pathname,
+      url,
+      searchParams,
+      method,
+      read,
+      chunkPlan: chunkedScans.get(request),
+    });
   }
 
   if (
