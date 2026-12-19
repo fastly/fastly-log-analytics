@@ -345,10 +345,24 @@ export function RouteSkeleton({ variant }: { variant: RouteSkeletonVariant }) {
     case 'admin-session-scoring':
       return (
         <div className="space-y-6" data-testid="admin-session-scoring-loading">
-          <SkeletonHeader
-            title="Session Scoring"
-            description="Real-time edge scoring of every request via the scorer Compute service. Toggle scoring on/off, watch the score distribution, and label sessions to evaluate matrix quality (ROC-AUC)."
-          />
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
+            <div className="flex items-start gap-4">
+              <Skeleton className="mt-1 h-10 w-10 rounded-lg shrink-0" />
+              <div className="space-y-1">
+                <h1 className="text-2xl font-bold tracking-tight">Session Scoring</h1>
+                <p className="text-sm text-muted-foreground max-w-2xl">
+                  Real-time edge scoring of every request via the scorer Compute service. Toggle scoring on/off, watch the score distribution, and label sessions to evaluate matrix quality (ROC-AUC).
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Skeleton className="h-8 w-[120px] rounded-md" />
+              <Skeleton className="h-8 w-28 rounded-md" />
+              <Skeleton className="h-8 w-24 rounded-md" />
+              <Skeleton className="h-8 w-20 rounded-md" />
+              <Skeleton className="h-8 w-28 rounded-md" />
+            </div>
+          </div>
           <div className="space-y-6" data-testid="admin-session-scoring-fallback">
             <div className="min-h-[236px]" data-testid="admin-session-scoring-status-reservation">
               <Skeleton className="h-[236px] w-full rounded-xl" />
