@@ -2278,7 +2278,9 @@ def test_scoring_matrix_store_names_and_write_only_parity():
     from backend.provision.session_scoring import stores, wasm_deploy
 
     root = Path(__file__).resolve().parents[2]
-    scoring_rs = (root / "compute" / "cloud" / "src" / "admin" / "scoring.rs").read_text()
+    scoring_rs = "\n".join(
+        p.read_text() for p in sorted((root / "compute" / "cloud" / "src" / "admin" / "scoring").glob("*.rs"))
+    )
 
     assert stores.KEYS_STORE_NAME_TEMPLATE == "scoring_keys_{sid}"
     assert stores.CONFIG_STORE_NAME_TEMPLATE == "scoring_config_{sid}"
