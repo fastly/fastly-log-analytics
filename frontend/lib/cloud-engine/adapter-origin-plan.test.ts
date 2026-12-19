@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleCloudAnalyticalRequest, resetCloudMetadataCache } from "./adapter";
-import { ASSETS_SCAN_COLUMNS } from "./assets";
+import {
+  ASSETS_SCAN_COLUMNS,
+  assetsScanColumns,
+  handleAssetsRequest,
+  queryAssetsAggregatesChunked,
+} from "./assets";
 import { assetsFromRollup } from "./assets-rollup";
 import { streamCloudRange } from "./chunk-runner";
 import { CMCD_REQUIRED_ANY_COLUMNS, CMCD_SCAN_COLUMNS } from "./cmcd";
@@ -98,6 +103,16 @@ vi.mock("./security-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./security-rollup")>(),
   securityFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./assets", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./assets")>();
+  return {
+    ...actual,
+    assetsScanColumns: vi.fn(actual.assetsScanColumns),
+    handleAssetsRequest: vi.fn(actual.handleAssetsRequest),
+    queryAssetsAggregatesChunked: vi.fn(actual.queryAssetsAggregatesChunked),
+  };
+});
 
 vi.mock("./assets-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./assets-rollup")>(),
@@ -242,6 +257,9 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     vi.spyOn(engine, "getPresentColumns").mockResolvedValue(new Set(DEFAULT_COLUMNS));
     vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => createFakeRead());
     vi.mocked(streamCloudRange).mockClear();
+    vi.mocked(assetsScanColumns).mockClear();
+    vi.mocked(handleAssetsRequest).mockClear();
+    vi.mocked(queryAssetsAggregatesChunked).mockClear();
     vi.mocked(handleOriginRequest).mockClear();
     vi.mocked(handleOriginRequestChunked).mockClear();
     vi.mocked(handlePerformanceRequest).mockClear();
@@ -881,6 +899,110 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     expect(vi.mocked(handleSecurityRequest).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
     expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
       columns: securityScanColumns(undefined, ["proxies"], undefined),
+    });
+  });
+
+  it("loads service flags for /api/assets/aggregates rollup hit without raw scans", async () => {
+    vi.mocked(assetsFromRollup).mockResolvedValueOnce({ served: "assets-rollup" } as never);
+    const res = await post("/api/assets/aggregates", { ...RANGE, sections: ["summary"] }, "svc-1");
+    expect(res?.status).toBe(200);
+    expect(await res!.json()).toEqual({ served: "assets-rollup" });
+    expect(fetchPaths).toEqual(["/api/services"]);
+    expect(assetsFromRollup).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(assetsFromRollup).mock.calls[0][1]).toMatchObject({
+      ...RANGE,
+      service_id: "svc-1",
+      sections: ["summary"],
+      edge_only: true,
+      active_log_field_ids: ["ottfb", "ost", "edge"],
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+    expect(handleAssetsRequest).not.toHaveBeenCalled();
+    expect(queryAssetsAggregatesChunked).not.toHaveBeenCalled();
+  });
+
+  it("validates array filters against catalog custom fields while passing engine custom fields to assetsScanColumns", async () => {
+    const engine = getDuckDBEngine();
+    vi.spyOn(engine, "getCustomColumnTypes").mockReturnValue(
+      new Map([["engine_only_col", "VARCHAR"]]),
+    );
+
+    const catalogRes = await post(
+      "/api/assets/aggregates",
+      {
+        ...RANGE,
+        sections: ["summary"],
+        filters: [{ column: "custom_tier", operator: "=", value: "gold" }],
+      },
+      "svc-1",
+    );
+    expect(catalogRes?.status).toBe(200);
+    expect(vi.mocked(assetsScanColumns)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(assetsScanColumns).mock.calls[0][3]).toEqual(
+      new Set(["custom_tier", "engine_only_col"]),
+    );
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection?.columns).toContain("custom_tier");
+
+    vi.mocked(ensureCloudRange).mockClear();
+    vi.mocked(handleAssetsRequest).mockClear();
+    const engineOnlyRes = await post(
+      "/api/assets/aggregates",
+      {
+        ...RANGE,
+        sections: ["summary"],
+        filters: [{ column: "engine_only_col", operator: "=", value: "x" }],
+      },
+      "svc-1",
+    );
+    expect(engineOnlyRes?.status).toBe(400);
+    expect(await engineOnlyRes!.json()).toMatchObject({
+      detail: { error: "unknown_filter_field" },
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+    expect(handleAssetsRequest).not.toHaveBeenCalled();
+    expect(
+      assetsScanColumns(
+        [{ column: "engine_only_col", operator: "=", value: "x" }],
+        ["summary"],
+        undefined,
+        new Set(["custom_tier", "engine_only_col"]),
+      ),
+    ).toContain("engine_only_col");
+  });
+
+  it("dispatches /api/assets/aggregates unchunked and chunked through SECTION_ROLLUPS", async () => {
+    const body = { ...RANGE, sections: ["summary"] };
+    const unchunked = await post("/api/assets/aggregates", body, "svc-1");
+    expect(unchunked?.status).toBe(200);
+    expect(handleAssetsRequest).toHaveBeenCalledTimes(1);
+    expect(queryAssetsAggregatesChunked).not.toHaveBeenCalled();
+    expect(vi.mocked(handleAssetsRequest).mock.calls[0][0]).toBe("/api/assets/aggregates");
+    expect(vi.mocked(handleAssetsRequest).mock.calls[0][1]).toMatchObject({
+      ...body,
+      service_id: "svc-1",
+    });
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: [...ASSETS_SCAN_COLUMNS],
+    });
+
+    vi.mocked(handleAssetsRequest).mockClear();
+    vi.mocked(queryAssetsAggregatesChunked).mockClear();
+    vi.mocked(streamCloudRange).mockClear();
+    const MiB = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+      new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+    );
+    const chunked = await post("/api/assets/aggregates", body, "svc-1");
+    expect(chunked?.status).toBe(200);
+    expect(handleAssetsRequest).not.toHaveBeenCalled();
+    expect(queryAssetsAggregatesChunked).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(queryAssetsAggregatesChunked).mock.calls[0][0]).toMatchObject({
+      ...body,
+      service_id: "svc-1",
+    });
+    expect(streamCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: [...ASSETS_SCAN_COLUMNS],
     });
   });
 });
