@@ -225,7 +225,7 @@ describe("origin golden-corpus parity (Cloud origin.ts and origin-rollup.ts)", (
     }
   });
 
-  it("matches exact counts, error rate, status breakdown, and elevation via origin-rollup.ts (ORIGIN_RESIDUAL)", async () => {
+  it("matches exact counts, error rate, status breakdown, and elevated POP flags via origin-rollup.ts (ORIGIN_RESIDUAL)", async () => {
     const exp = corpus.expected_exact;
     const rollupSections = ALL_SECTIONS.filter((s) => s !== "ip_health");
     const rollupRes = await runRollupOrigin(corpus.rows, { ...baseBody, sections: rollupSections });
