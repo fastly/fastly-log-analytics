@@ -7,7 +7,7 @@ Round-robin maintenance stage on `fla-worker` (`/_internal/stage`, `MAINT_STAGES
 ## How it works
 
 - **Trigger & catch-up (`schedule.rs`, `admin/logs.rs`):** Dispatched on its maintenance turn (`MAINT_INTERVAL_S = 120` s, or `next_check_at = now + 300` s when all maintenance stages return idle). Whenever `summary_bundle` returns `bundle_pending: true` (ignoring disabled `cmcd`/`rum` datasets and future-dated `retire` grace entries whose timestamp is still `> now`), the clock sets `MAINT_CATCHUP_S = 2` s so closed hours and open-hour snapshots catch up rapidly; runs up to `MAX_BUNDLE_WORKER_PASSES = 6` passes per worker execution.
-- **Covered datasets (`ingest/bundle.rs`):**
+- **Covered datasets (`ingest/bundle/`):**
   1. `request`: folds request window summaries (overview, fields, `dims`, `series5`, `series1`, `bins`, `assets`, `transport`, `origin`, `urls`, `quality`, `ins_ip`/`ip_win`, `shield_routes`).
   2. `cmcd_summary`: folds CMCD video streaming summaries (`cmcd_summary::merge_windows`: sums, HLL sketches, histograms, sessions by ID); served via `GET /api/files?dataset=cmcd_summary&view=summary`.
   3. `rum`: folds RUM summary files (`rum_summary_bundle`, honoring `settle_s`) for fast unfiltered `/rum` loading.
@@ -16,5 +16,5 @@ Round-robin maintenance stage on `fla-worker` (`/_internal/stage`, `MAINT_STAGES
 
 ## Tests & Code
 
-- Tests: `compute/cloud/tests/ingest/catalog_and_retention.rs`, `compute/cloud/src/ingest/bundle.rs` unit tests.
-- Code: `compute/cloud/src/ingest/bundle.rs`, `compute/cloud/src/admin/logs.rs`, `compute/cloud/src/admin/schedule.rs`.
+- Tests: `compute/cloud/tests/ingest/catalog_and_retention.rs`, `compute/cloud/src/ingest/bundle/tests.rs`.
+- Code: `compute/cloud/src/ingest/bundle/`, `compute/cloud/src/admin/logs.rs`, `compute/cloud/src/admin/schedule.rs`.

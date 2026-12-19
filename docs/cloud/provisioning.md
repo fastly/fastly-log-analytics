@@ -16,7 +16,7 @@ Cloud still creates its own bucket-scoped Object Storage key: ingest, the RUM as
 
 Newly provisioned system-generated resources default to independent 96-bit CSPRNG opaque labels (`fla-<24 lowercase hex chars>`) rather than install-name or `service_id`-derived names:
 
-- **FOS buckets** (`compute/cloud/src/admin/fos.rs`, rotating on `200`/`403`/`409` bucket probe/create collisions up to `MAX_BUCKET_COLLISION_ATTEMPTS = 5`), **session scorer `.edgecompute.app` domains** (`compute/cloud/src/admin/scoring.rs`), and **internal Compute (`fla`) & Worker (`fla-worker`) `.edgecompute.app` domains** (plus default `.global.ssl.fastly.net` front domains when no custom public host is supplied, `compute/cloud/infra/provision.py`).
+- **FOS buckets** (`compute/cloud/src/admin/fos.rs`, rotating on `200`/`403`/`409` bucket probe/create collisions up to `MAX_BUCKET_COLLISION_ATTEMPTS = 5`), **session scorer `.edgecompute.app` domains** (`compute/cloud/src/admin/scoring/config.rs`), and **internal Compute (`fla`) & Worker (`fla-worker`) `.edgecompute.app` domains** (plus default `.global.ssl.fastly.net` front domains when no custom public host is supplied, `compute/cloud/infra/provision.py`).
 - Generated names are persisted to local inventory / KV before remote Fastly or FOS creation and retried up to 5 times on `409` (or bucket collision) responses.
 - Existing legacy installs keep their persisted bucket and domain names unchanged across deploys and reconciles, and explicit operator-supplied public front domains are preserved as given.
 
