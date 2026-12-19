@@ -48,7 +48,8 @@ def test_get_patterns_orders_by_count_desc_and_sets_capped():
     from datetime import UTC, datetime
     from unittest.mock import MagicMock
 
-    from backend.repositories.patterns import PatternsRequest, get_patterns
+    from backend.high_scale.patterns import get_patterns
+    from backend.repositories.patterns import PatternsRequest
 
     client = MagicMock()
     client.execute.return_value = [

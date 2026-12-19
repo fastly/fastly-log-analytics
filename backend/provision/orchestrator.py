@@ -192,9 +192,9 @@ from backend.utils.terraform_gen import (  # noqa: E402
 
 def _sync_crontab():
     try:
-        from backend.cron.scheduler import get_scheduler
+        from backend.core.hooks import reload_scheduler
 
-        get_scheduler().reload()
+        reload_scheduler()
     except Exception:
         pass
 
@@ -735,43 +735,12 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         try:
             from backend.core import metadata as metadata_db
             from backend.core.fos_client import get_source_for_service
-            from backend.high_scale.ingest_controller import (
-                HighScaleServiceRegistration,
-                get_high_scale_service_registry,
-            )
+            from backend.core.hooks import run_post_provision_hook
 
             svc_id = state["logging_service_id"]
             src = get_source_for_service(svc_id)
             if src:
-                ch_client = None
-                try:
-                    from backend.core.clickhouse import get_clickhouse_client
-                    from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
-
-                    ch_client = get_clickhouse_client()
-                    if ch_client is not None:
-                        install_clickhouse_schema(ch_client)
-                except Exception:
-                    logger.debug("[provision] high-scale ClickHouse schema sync skipped/failed", exc_info=True)
-                try:
-                    get_high_scale_service_registry().register(
-                        HighScaleServiceRegistration(
-                            service_id=svc_id,
-                            source_bucket=src.get("bucket") or state.get("fos_bucket_name") or "",
-                            source_prefix=src.get("prefix") or "",
-                            delete_raw_after_commit=bool(state.get("delete_after", True)),
-                        )
-                    )
-                except Exception:
-                    logger.warning("[provision] high-scale registry registration skipped/failed", exc_info=True)
-                if ch_client is not None:
-                    try:
-                        from backend.high_scale.postgres_control import console_access
-
-                        with console_access.provisioning_client(ch_client) as admin:
-                            console_access.provision_configured_services(admin, (svc_id,))
-                    except Exception:
-                        logger.debug("[provision] high-scale console provisioning skipped/failed", exc_info=True)
+                run_post_provision_hook(svc_id, src, state)
                 initial_lf = state.get("log_fields", {})
                 if initial_lf:
                     details = {

@@ -10,6 +10,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -18,6 +19,7 @@ from backend.core import clickhouse as clickhouse_client
 from backend.core import clickhouse as clickhouse_observer
 from backend.core import fos_client as _fos
 from backend.core import request_telemetry
+from backend.core.hooks import register_post_provision_hook
 from backend.high_scale import postgres_control as console_access
 from backend.high_scale.ingest_controller import (
     get_high_scale_service_registry,
@@ -390,6 +392,40 @@ def _enforce_proxy_headers_configured() -> None:
     logging.warning("[fastapi] %s", msg)
 
 
+def _post_provision_high_scale(svc_id: str, src: dict[str, Any], state: dict[str, Any]) -> None:
+    from backend.high_scale.ingest_controller import HighScaleServiceRegistration
+
+    ch_client = None
+    try:
+        from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
+
+        ch_client = clickhouse_client.get_clickhouse_client()
+        if ch_client is not None:
+            install_clickhouse_schema(ch_client)
+    except Exception:
+        logger.debug("[provision] high-scale ClickHouse schema sync skipped/failed", exc_info=True)
+    try:
+        get_high_scale_service_registry().register(
+            HighScaleServiceRegistration(
+                service_id=svc_id,
+                source_bucket=src.get("bucket") or state.get("fos_bucket_name") or "",
+                source_prefix=src.get("prefix") or "",
+                delete_raw_after_commit=bool(state.get("delete_after", True)),
+            )
+        )
+    except Exception:
+        logger.warning("[provision] high-scale registry registration skipped/failed", exc_info=True)
+    if ch_client is not None:
+        try:
+            with console_access.provisioning_client(ch_client) as admin:
+                console_access.provision_configured_services(admin, (svc_id,))
+        except Exception:
+            logger.debug("[provision] high-scale console provisioning skipped/failed", exc_info=True)
+
+
+register_post_provision_hook(_post_provision_high_scale)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Own ClickHouse cleanup even if a later startup/shutdown step raises."""
@@ -422,6 +458,7 @@ async def _application_lifespan(app: FastAPI):
     _sync_status_publisher.bind_loop(_running_loop)
     _cron_runs_publisher.bind_loop(_running_loop)
     _rt_publisher.bind_loop(_running_loop)
+    register_post_provision_hook(_post_provision_high_scale)
 
     # uvicorn has finished its own logging setup by now (it runs before
     # lifespan); re-point its loggers at the structlog root handler so access

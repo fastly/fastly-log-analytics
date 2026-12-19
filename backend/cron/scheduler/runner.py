@@ -481,6 +481,11 @@ def get_scheduler() -> Scheduler:
     return _scheduler
 
 
+from backend.core.hooks import register_scheduler_reloader  # noqa: E402
+
+register_scheduler_reloader(lambda: get_scheduler().reload())
+
+
 TASK_MAP = {
     "log_discovery": "log_discovery",
     "full_sync": "full_sync",

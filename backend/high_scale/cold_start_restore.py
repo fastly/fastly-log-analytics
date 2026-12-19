@@ -36,6 +36,7 @@ from backend.core.clickhouse import ClickHouseClient, get_clickhouse_client
 from backend.core.fastly.client import region_endpoint
 from backend.core.fos_client import build_direct_fos_s3_client as _build_direct_fos_s3_client
 from backend.core.fos_client import clear_fos_client, validate_cdn_url
+from backend.core.fos_keys import ensure_fos_access_key
 from backend.core.metadata import get_con
 from backend.core.metadata.pg_schema import ensure_pg_schema
 from backend.core.metadata.state_sync import read_dr_state
@@ -57,7 +58,6 @@ from backend.high_scale.postgres_control import (
     _source_object_id,
 )
 from backend.high_scale.recovery import RecoveryReport, rebuild_serving_state_from_fos
-from backend.provision.fos_setup import ensure_fos_access_key
 from backend.utils.bounded_cache import CacheRegistry
 from backend.utils.webhook_url import validate_webhook_url_syntax
 
