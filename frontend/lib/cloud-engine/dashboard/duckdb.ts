@@ -23,6 +23,12 @@ import {
   GENERATED_CLOUD_REQUEST_DUCKDB_TYPES,
   GENERATED_VIRTUAL_CSV_COLUMNS,
 } from "../../generated/catalogMeta.generated";
+import {
+  RUM_ERRORS_COLUMNS,
+  RUM_VITALS_COLUMNS,
+} from "@/lib/generated/rumSchema.generated";
+
+export { RUM_ERRORS_COLUMNS, RUM_VITALS_COLUMNS };
 
 const MEMORY_LIMIT = "256MB";
 const MINUTE_MS = 60_000;
@@ -946,77 +952,6 @@ export function arrowTableToRows<T = Record<string, unknown>>(
   }
   return rows;
 }
-
-export const RUM_VITALS_COLUMNS: Readonly<Record<string, DuckDBColumnType>> = {
-  event_id: "VARCHAR",
-  request_event_id: "VARCHAR",
-  req_id: "VARCHAR",
-  resource_url: "VARCHAR",
-  client_id: "VARCHAR",
-  metric_name: "VARCHAR",
-  metric_value: "DOUBLE",
-  rating: "VARCHAR",
-  url: "VARCHAR",
-  page_url: "VARCHAR",
-  path: "VARCHAR",
-  browser_name: "VARCHAR",
-  browser_version: "VARCHAR",
-  os_name: "VARCHAR",
-  os_version: "VARCHAR",
-  device_type: "VARCHAR",
-  connection_type: "VARCHAR",
-  country: "VARCHAR",
-  region: "VARCHAR",
-  city: "VARCHAR",
-  pop: "VARCHAR",
-  tls: "VARCHAR",
-  ttfb: "DOUBLE",
-  asn: "BIGINT",
-  as_name: "VARCHAR",
-  session_id: "VARCHAR",
-  nav_type: "VARCHAR",
-  element: "VARCHAR",
-  attribution: "VARCHAR",
-  service_id: "VARCHAR",
-  sample_rate: "DOUBLE",
-  trace_id: "VARCHAR",
-  edge_sid: "VARCHAR",
-};
-
-export const RUM_ERRORS_COLUMNS: Readonly<Record<string, DuckDBColumnType>> = {
-  event_id: "VARCHAR",
-  request_event_id: "VARCHAR",
-  req_id: "VARCHAR",
-  resource_url: "VARCHAR",
-  client_id: "VARCHAR",
-  message: "VARCHAR",
-  error_message: "VARCHAR",
-  error_type: "VARCHAR",
-  filename: "VARCHAR",
-  source: "VARCHAR",
-  lineno: "BIGINT",
-  colno: "BIGINT",
-  stack: "VARCHAR",
-  url: "VARCHAR",
-  page_url: "VARCHAR",
-  path: "VARCHAR",
-  browser_name: "VARCHAR",
-  os_name: "VARCHAR",
-  os_version: "VARCHAR",
-  device_type: "VARCHAR",
-  country: "VARCHAR",
-  region: "VARCHAR",
-  city: "VARCHAR",
-  pop: "VARCHAR",
-  tls: "VARCHAR",
-  ttfb: "DOUBLE",
-  asn: "BIGINT",
-  session_id: "VARCHAR",
-  service_id: "VARCHAR",
-  sample_rate: "DOUBLE",
-  trace_id: "VARCHAR",
-  edge_sid: "VARCHAR",
-};
 
 async function readSourceCoverage(
   backend: DuckDBBackend,

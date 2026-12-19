@@ -29,7 +29,7 @@ def _sql_columns(table_name: str) -> list[dict[str, str]]:
 
 
 def _duckdb_columns(const_name: str) -> dict[str, str]:
-    source = (ROOT / "frontend/lib/cloud-engine/dashboard/duckdb.ts").read_text()
+    source = (ROOT / "frontend/lib/generated/rumSchema.generated.ts").read_text()
     match = re.search(rf"export const {const_name}:[^=]*= \{{(.*?)\n\}};", source, re.S)
     assert match
     return dict(re.findall(r'^\s*([A-Za-z0-9_]+): "([A-Z]+)"', match.group(1), re.M))
