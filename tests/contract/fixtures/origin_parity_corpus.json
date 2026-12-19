@@ -1,0 +1,185 @@
+{
+  "description": "Deterministic golden raw-log corpus for /api/origin/aggregates cross-edition parity (High-Scale chdb facts+projection vs Cloud origin.ts+origin-rollup.ts).",
+  "service_id": "svc-origin-parity",
+  "start_time": "2027-01-15T08:00:00Z",
+  "end_time": "2027-01-15T08:10:00Z",
+  "facts_end_time": "2027-01-15T08:10:00.001Z",
+  "bucket_minutes": 5,
+  "slow_urls_min_requests": 10,
+  "captured_fields": [
+    "timestamp",
+    "ts_ms",
+    "url",
+    "cache",
+    "status",
+    "ost",
+    "ottfb",
+    "ottlb",
+    "elapsed",
+    "ttfb",
+    "oconnect_ms",
+    "obytes",
+    "oip",
+    "pop",
+    "edge",
+    "sample_prob",
+    "sample_rate"
+  ],
+  "rows": [
+    {"timestamp": "2027-01-15T08:00:00Z", "ts_ms": 1800000000000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 200000.0, "ottlb": 260000.0, "elapsed": 300000, "ttfb": 0.28, "oconnect_ms": 10, "obytes": 4096, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 0.5, "sample_rate": 0.5},
+    {"timestamp": "2027-01-15T08:00:05Z", "ts_ms": 1800000005000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 205000.0, "ottlb": 265000.0, "elapsed": 305000, "ttfb": 0.285, "oconnect_ms": 10, "obytes": 4196, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:00:10Z", "ts_ms": 1800000010000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 210000.0, "ottlb": 270000.0, "elapsed": 310000, "ttfb": 0.29, "oconnect_ms": 10, "obytes": 4296, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 0.5, "sample_rate": 0.5},
+    {"timestamp": "2027-01-15T08:00:15Z", "ts_ms": 1800000015000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 215000.0, "ottlb": 275000.0, "elapsed": 315000, "ttfb": 0.295, "oconnect_ms": 10, "obytes": 4396, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:00:20Z", "ts_ms": 1800000020000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 220000.0, "ottlb": 280000.0, "elapsed": 320000, "ttfb": 0.3, "oconnect_ms": 10, "obytes": 4496, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 0.5, "sample_rate": 0.5},
+    {"timestamp": "2027-01-15T08:00:25Z", "ts_ms": 1800000025000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 225000.0, "ottlb": 285000.0, "elapsed": 325000, "ttfb": 0.305, "oconnect_ms": 10, "obytes": 4596, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:00:30Z", "ts_ms": 1800000030000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 230000.0, "ottlb": 290000.0, "elapsed": 330000, "ttfb": 0.31, "oconnect_ms": 10, "obytes": 4696, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 0.5, "sample_rate": 0.5},
+    {"timestamp": "2027-01-15T08:00:35Z", "ts_ms": 1800000035000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 235000.0, "ottlb": 295000.0, "elapsed": 335000, "ttfb": 0.315, "oconnect_ms": 10, "obytes": 4796, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:00:40Z", "ts_ms": 1800000040000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 240000.0, "ottlb": 300000.0, "elapsed": 340000, "ttfb": 0.32, "oconnect_ms": 10, "obytes": 4896, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 0.5, "sample_rate": 0.5},
+    {"timestamp": "2027-01-15T08:00:45Z", "ts_ms": 1800000045000, "url": "/api/slow", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 245000.0, "ottlb": 305000.0, "elapsed": 345000, "ttfb": 0.325, "oconnect_ms": 10, "obytes": 4996, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:01:00Z", "ts_ms": 1800000060000, "url": "/cached", "cache": "HIT", "status": 200, "ost": null, "ottfb": null, "ottlb": null, "elapsed": null, "ttfb": 0.002, "oconnect_ms": null, "obytes": null, "oip": null, "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:01:05Z", "ts_ms": 1800000065000, "url": "/stale", "cache": "HIT-STALE", "status": 200, "ost": null, "ottfb": null, "ottlb": null, "elapsed": null, "ttfb": 0.003, "oconnect_ms": null, "obytes": null, "oip": null, "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:01:10Z", "ts_ms": 1800000070000, "url": "/rum-beacon", "cache": "HIT-SYNTH", "status": 204, "ost": null, "ottfb": null, "ottlb": null, "elapsed": null, "ttfb": 0.001, "oconnect_ms": null, "obytes": null, "oip": null, "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:01:15Z", "ts_ms": 1800000075000, "url": "/api/rare", "cache": "MISS", "status": 204, "ost": 204, "ottfb": 15000.0, "ottlb": 18000.0, "elapsed": 22000, "ttfb": 0.02, "oconnect_ms": 5, "obytes": 0, "oip": "203.0.113.99", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:00Z", "ts_ms": 1800000300000, "url": "/api/spiky", "cache": "MISS-CLUSTER", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:05Z", "ts_ms": 1800000305000, "url": "/api/spiky", "cache": "PASS", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:10Z", "ts_ms": 1800000310000, "url": "/api/spiky", "cache": "PASS", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:15Z", "ts_ms": 1800000315000, "url": "/api/spiky", "cache": "HITPASS", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:20Z", "ts_ms": 1800000320000, "url": "/api/spiky", "cache": "UPGRADE", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:25Z", "ts_ms": 1800000325000, "url": "/api/spiky", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:30Z", "ts_ms": 1800000330000, "url": "/api/spiky", "cache": "MISS", "status": 500, "ost": 601, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:35Z", "ts_ms": 1800000335000, "url": "/api/spiky", "cache": "MISS", "status": 404, "ost": 404, "ottfb": 40000.0, "ottlb": 60000.0, "elapsed": 90000, "ttfb": 0.08, "oconnect_ms": 15, "obytes": 1024, "oip": "203.0.113.20", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:40Z", "ts_ms": 1800000340000, "url": "/api/spiky", "cache": "MISS", "status": 503, "ost": 503, "ottfb": 900000.0, "ottlb": 920000.0, "elapsed": 950000, "ttfb": 0.94, "oconnect_ms": 15, "obytes": 512, "oip": "203.0.113.20", "pop": "SYD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:05:45Z", "ts_ms": 1800000345000, "url": "/api/spiky", "cache": "MISS", "status": 502, "ost": 502, "ottfb": 1000000.0, "ottlb": 1020000.0, "elapsed": 1050000, "ttfb": 1.04, "oconnect_ms": 15, "obytes": 512, "oip": "203.0.113.20", "pop": "SYD", "edge": false, "sample_prob": 0.25, "sample_rate": 0.25},
+    {"timestamp": "2027-01-15T08:06:00Z", "ts_ms": 1800000360000, "url": "/api/rare", "cache": "HIT-REFRESH", "status": 304, "ost": 304, "ottfb": null, "ottlb": null, "elapsed": 35000, "ttfb": 0.03, "oconnect_ms": null, "obytes": 0, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:06:10Z", "ts_ms": 1800000370000, "url": "/api/rare", "cache": "MISS", "status": 200, "ost": 200, "ottfb": null, "ottlb": null, "elapsed": 50000, "ttfb": 0.045, "oconnect_ms": null, "obytes": 2048, "oip": "203.0.113.10", "pop": "SJC", "edge": false, "sample_prob": 1.0, "sample_rate": 1.0},
+    {"timestamp": "2027-01-15T08:06:20Z", "ts_ms": 1800000380000, "url": "/api/rare", "cache": "HIT", "status": 500, "ost": 500, "ottfb": null, "ottlb": null, "elapsed": null, "ttfb": 0.004, "oconnect_ms": null, "obytes": null, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0}
+  ],
+  "discrepancy_probes": {
+    "oip_dash_rows": [
+      {"timestamp": "2027-01-15T08:00:00Z", "ts_ms": 1800000000000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:01Z", "ts_ms": 1800000001000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:02Z", "ts_ms": 1800000002000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:03Z", "ts_ms": 1800000003000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:04Z", "ts_ms": 1800000004000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:05Z", "ts_ms": 1800000005000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:06Z", "ts_ms": 1800000006000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:07Z", "ts_ms": 1800000007000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:08Z", "ts_ms": 1800000008000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:09Z", "ts_ms": 1800000009000, "url": "/dash", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "-", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0}
+    ],
+    "negative_obytes_rows": [
+      {"timestamp": "2027-01-15T08:00:00Z", "ts_ms": 1800000000000, "url": "/neg", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": -1, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:01Z", "ts_ms": 1800000001000, "url": "/neg", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": -1, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:02Z", "ts_ms": 1800000002000, "url": "/neg", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": -1, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:03Z", "ts_ms": 1800000003000, "url": "/neg", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:04Z", "ts_ms": 1800000004000, "url": "/neg", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0}
+    ],
+    "null_edge_rows": [
+      {"timestamp": "2027-01-15T08:00:00Z", "ts_ms": 1800000000000, "url": "/no-edge", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 60000.0, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "203.0.113.10", "pop": "IAD", "edge": null, "sample_prob": 1.0, "sample_rate": 1.0}
+    ],
+    "ttlb_miss_count_rows": [
+      {"timestamp": "2027-01-15T08:00:00Z", "ts_ms": 1800000000000, "url": "/no-ttlb", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": null, "elapsed": 70000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0},
+      {"timestamp": "2027-01-15T08:00:01Z", "ts_ms": 1800000001000, "url": "/with-ttlb", "cache": "MISS", "status": 200, "ost": 200, "ottfb": 50000.0, "ottlb": 70000.0, "elapsed": 90000, "ttfb": 0.06, "oconnect_ms": 5, "obytes": 100, "oip": "203.0.113.10", "pop": "IAD", "edge": true, "sample_prob": 1.0, "sample_rate": 1.0}
+    ]
+  },
+  "expected_exact": {
+    "summary": {
+      "has_data": true,
+      "total_misses": 18,
+      "total_passes": 4,
+      "origin_error_rate": 0.08695652173913043,
+      "origin_error_rate_rounded_4": 0.087
+    },
+    "timeseries_ttfb_5m": [
+      {"bucket_ms": 1800000000000, "miss_count": 11},
+      {"bucket_ms": 1800000300000, "miss_count": 7}
+    ],
+    "slow_urls_counts_and_order": [
+      ["/api/slow", 10],
+      ["/api/spiky", 10]
+    ],
+    "status_codes": {
+      "200": {"count": 17, "pct_rounded_2": 70.83},
+      "204": {"count": 1, "pct_rounded_2": 4.17},
+      "304": {"count": 1, "pct_rounded_2": 4.17},
+      "404": {"count": 1, "pct_rounded_2": 4.17},
+      "500": {"count": 1, "pct_rounded_2": 4.17},
+      "502": {"count": 1, "pct_rounded_2": 4.17},
+      "503": {"count": 1, "pct_rounded_2": 4.17},
+      "-1": {"count": 1, "pct_rounded_2": 4.17}
+    },
+    "path_breakdown": {
+      "shielding_detected": true,
+      "requests_by_edge": {"true": 16, "false": 7}
+    },
+    "pop_latency": {
+      "SYD": {"requests": 2, "elevated": true},
+      "IAD": {"requests": 11, "elevated": false},
+      "SJC": {"requests": 10, "elevated": false}
+    },
+    "ip_health": {
+      "203.0.113.20": {"requests": 10, "error_pct": 20.0},
+      "203.0.113.10": {"requests": 13, "error_pct": 7.7}
+    }
+  },
+  "expected_percentiles": {
+    "high_scale_facts": {
+      "note": "ClickHouse quantilesExact uses discrete nearest-rank sorted[floor(n * q)].",
+      "summary": {
+        "ottfb_p50_ms": 200.0,
+        "ottfb_p75_ms": 230.0,
+        "ottfb_p95_ms": 900.0,
+        "ottfb_p99_ms": 1000.0,
+        "ottlb_p50_ms": 265.0,
+        "ottlb_p95_ms": 920.0,
+        "cdn_overhead_p50_ms": 30.0,
+        "obytes_p50": 1024.0
+      },
+      "timeseries_ttfb_5m_p95_ms": [245.0, 1000.0],
+      "path_breakdown": {
+        "true": {"p50_ms": 215.0, "p95_ms": 900.0},
+        "false": {"p50_ms": 40.0, "p95_ms": 1000.0}
+      },
+      "pop_latency": {
+        "SYD": {"p50_ms": 1000.0, "p95_ms": 1000.0},
+        "IAD": {"p50_ms": 220.0, "p95_ms": 245.0},
+        "SJC": {"p50_ms": 40.0, "p95_ms": 45.0}
+      },
+      "ip_health": {
+        "203.0.113.20": {"p50_ms": 40.0, "p95_ms": 1000.0},
+        "203.0.113.10": {"p50_ms": 220.0, "p95_ms": 245.0}
+      }
+    },
+    "cloud_quantile_cont": {
+      "note": "DuckDB QUANTILE_CONT/MEDIAN uses linear interpolation at (n - 1) * q.",
+      "summary": {
+        "ottfb_p50_ms": 200.0,
+        "ottfb_p75_ms": 227.5,
+        "ottfb_p95_ms": 834.5,
+        "ottfb_p99_ms": 978.0,
+        "ottlb_p50_ms": 265.0,
+        "ottlb_p95_ms": 920.0,
+        "cdn_overhead_p50_ms": 30.0,
+        "obytes_p50": 1024.0
+      },
+      "timeseries_ttfb_5m_p95_ms": [242.5, 945.0],
+      "slow_urls": {
+        "/api/slow": {"p50_ms": 222.5, "p95_ms": 242.75, "p99_ms": 244.55},
+        "/api/spiky": {"p50_ms": 40.0, "p95_ms": 955.0, "p99_ms": 991.0}
+      },
+      "path_breakdown": {
+        "true": {"p50_ms": 212.5, "p95_ms": 408.75},
+        "false": {"p50_ms": 40.0, "p95_ms": 713.5}
+      },
+      "pop_latency": {
+        "SYD": {"p50_ms": 950.0, "p95_ms": 995.0},
+        "IAD": {"p50_ms": 220.0, "p95_ms": 242.5},
+        "SJC": {"p50_ms": 40.0, "p95_ms": 42.75}
+      },
+      "ip_health": {
+        "203.0.113.20": {"p50_ms": 40.0, "p95_ms": 955.0},
+        "203.0.113.10": {"p50_ms": 217.5, "p95_ms": 242.25}
+      }
+    }
+  }
+}
