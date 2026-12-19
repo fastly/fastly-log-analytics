@@ -166,9 +166,8 @@ format-check:
 typecheck:
 	uv run mypy backend/
 
-# Advisory transitive ratchet: cloud-infra-test blocks on scripts/, compute/cloud/infra/,
-# and compute/cloud/tools/ with --follow-imports=silent; without that flag, transitive
-# backend/ and tests/ imports still carry a pre-existing baseline.
+# Blocking expanded mypy check covering scripts/, compute/cloud/infra/, and compute/cloud/tools/
+# (including transitive imports).
 typecheck-expanded:
 	uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
@@ -411,7 +410,7 @@ e2e-all:
 # CPU core exhaustion and memory swap thrashing.
 ci:
 	$(MAKE) gen-types
-	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard edition-checks-guard security-regression generated-check deploy-validate stray-file-gate
+	@$(MAKE) -j4 typecheck-frontend lint-frontend lint format-check typecheck typecheck-expanded import-contracts deps-check security-scan-bandit vcl-test scorer-test scorer-audit verify-deps secret-scan osv otel-guard urllib-guard dateparse-guard retry-guard coalesce-guard edition-checks-guard security-regression generated-check deploy-validate stray-file-gate
 	# One serial invocation runs the shared test-e2e-security prerequisite only once.
 	$(MAKE) -j1 test-ci test-frontend-ci cloud-ci
 	$(MAKE) perf-ci

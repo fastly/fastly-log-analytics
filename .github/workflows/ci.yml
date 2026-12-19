@@ -84,12 +84,7 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy backend/
 
-      - name: Type check expanded ratchet (advisory)
-        # scripts/, compute/cloud/infra/, and compute/cloud/tools/ are gated
-        # blocking below with --follow-imports=silent. Keep the transitive
-        # diagnostics visible until the remaining backend/ and tests/ baseline
-        # errors are repaired.
-        continue-on-error: true
+      - name: Type check expanded (mypy)
         run: uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
       - name: Architectural contracts (import-linter)
@@ -104,9 +99,6 @@ jobs:
 
       - name: Cloud infra import boundary guard
         run: uv run python scripts/check_cloud_infra_imports.py
-
-      - name: Type check scripts and cloud tools/infra (mypy)
-        run: uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent scripts/ compute/cloud/infra/ compute/cloud/tools/
 
       - name: Dependency hygiene (deptry)
         run: uv run deptry backend/ scripts/ compute/cloud/infra/ compute/cloud/tools/

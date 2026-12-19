@@ -495,8 +495,8 @@ class BaseResponse(BaseModel):
 
         from backend.utils.telemetry import get_queries, get_sqlite_queries, get_tracked_calls
 
-        dq = data.pop("debug_queries", None) or get_queries()
+        dq: list[Any] = data.pop("debug_queries", None) or get_queries()
         ds = data.pop("debug_postgres", None) or data.pop("debug_sqlite", None) or list(get_sqlite_queries())
-        dc = data.pop("debug_calls", None) or get_tracked_calls()
+        dc: list[Any] = data.pop("debug_calls", None) or get_tracked_calls()
 
         return cls(**data, debug_queries=dq, debug_calls=dc, debug_sqlite=ds, debug_postgres=ds)
