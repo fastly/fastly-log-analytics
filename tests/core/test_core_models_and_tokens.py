@@ -1164,6 +1164,8 @@ def test_full_catalog_with_tls_cipher_cmcd_and_scoring_fits_fastly_format():
         {"groups": list("ABCDEFGHIJKLM"), "field_overrides": {"tls_cipher": True}, "custom_fields": fields}
     )
     assert len(fmt.encode()) <= 12_288
+    # Fastly rejects a string literal as a condition operand even though Falco accepts it.
+    assert '&& ("" +' not in fmt
     for name in ["tls_cipher", *(field["name"] for field in fields)]:
         assert f'"{name}":' in fmt
 
