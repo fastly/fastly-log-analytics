@@ -318,7 +318,11 @@ function bounded(value: string | null, fallback: number, max: number, min = 1): 
   return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
 }
 
-type ScoringLabel = { sid?: string; edge_sid?: string; label: string };
+type ScoringLabel = { sid?: string; edge_sid?: string; label: string } & Record<string, unknown>;
+
+export type ScoringLabelsFetchResult =
+  | { ok: true; status: number; labels: ScoringLabel[] }
+  | { ok: false; status: number | null; body: string; contentType: string; labels: ScoringLabel[]; error?: unknown };
 
 function labelSid(label: ScoringLabel): string {
   return label.sid ?? label.edge_sid ?? "";
@@ -342,7 +346,7 @@ type ScoringLabelsCacheEntry = {
   metaEpoch: number;
   opsEpoch: number;
   identity: string | null;
-  value: Promise<{ ok: boolean; labels: ScoringLabel[] }>;
+  value: Promise<ScoringLabelsFetchResult>;
 };
 let scoringLabelsGlobalEpoch = 0;
 const scoringLabelsServiceEpoch = new Map<string, number>();
@@ -374,8 +378,12 @@ async function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Pro
   }
 }
 
-async function fetchScoringLabels(serviceId: string, signal?: AbortSignal): Promise<ScoringLabel[]> {
-  if (!serviceId) return [];
+export async function fetchScoringLabelsPayload(
+  serviceId: string,
+  signal?: AbortSignal,
+  url?: string,
+): Promise<ScoringLabelsFetchResult> {
+  if (!serviceId) return { ok: true, status: 200, labels: [] };
   if (signal?.aborted) throw signal.reason ?? abortError();
   const now = Date.now();
   const globalEpoch = scoringLabelsGlobalEpoch;
@@ -395,14 +403,28 @@ async function fetchScoringLabels(serviceId: string, signal?: AbortSignal): Prom
   if (!isFresh) {
     // Do not tie the shared fetch to any single caller's signal so aborting one
     // panel cannot cancel concurrent scoring reads sharing the same request.
-    const value = (async (): Promise<{ ok: boolean; labels: ScoringLabel[] }> => {
+    const targetUrl = url ?? `/api/services/${encodeURIComponent(serviceId)}/scoring/labels`;
+    const value = (async (): Promise<ScoringLabelsFetchResult> => {
       try {
-        const resp = await fetch(`/api/services/${encodeURIComponent(serviceId)}/scoring/labels`);
-        if (!resp.ok) return { ok: false, labels: [] };
+        const resp = await fetch(targetUrl, { credentials: "include" });
+        if (!resp.ok) {
+          const body = await resp.text();
+          return {
+            ok: false,
+            status: resp.status,
+            body,
+            contentType: resp.headers.get("content-type") ?? "application/json",
+            labels: [],
+          };
+        }
         const data = (await resp.json()) as { labels?: ScoringLabel[] };
-        return { ok: true, labels: Array.isArray(data.labels) ? data.labels : [] };
-      } catch {
-        return { ok: false, labels: [] };
+        return {
+          ok: true,
+          status: resp.status,
+          labels: Array.isArray(data.labels) ? data.labels : [],
+        };
+      } catch (error) {
+        return { ok: false, status: null, body: "", contentType: "application/json", labels: [], error };
       }
     })();
     const created: ScoringLabelsCacheEntry = {
@@ -428,8 +450,12 @@ async function fetchScoringLabels(serviceId: string, signal?: AbortSignal): Prom
     });
     entry = created;
   }
-  const result = await raceWithSignal(entry!.value, signal);
-  return result.labels.slice();
+  return raceWithSignal(entry!.value, signal);
+}
+
+async function fetchScoringLabels(serviceId: string, signal?: AbortSignal): Promise<ScoringLabel[]> {
+  const result = await fetchScoringLabelsPayload(serviceId, signal);
+  return result.ok ? result.labels.slice() : [];
 }
 
 function trapezoidArea(points: Array<[number, number]>): number {

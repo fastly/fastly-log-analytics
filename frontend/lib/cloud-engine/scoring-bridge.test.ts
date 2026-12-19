@@ -454,4 +454,56 @@ describe("cloudScoringControlBridge", () => {
     invalidateScoringLabelsCache();
     resetCloudMetadataCache();
   });
+
+  it("shares the scoring labels cache between GET /labels and scoring preflight reads and preserves HTTP error status", async () => {
+    invalidateScoringLabelsCache();
+    resetCloudMetadataCache();
+    seedCloudMetadata("/api/services", JSON.stringify({
+      services: [{ service_id: "svc-1", active_log_field_ids: ["edge_score"] }],
+    }));
+    let labelGets = 0;
+    let failGet = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/scoring/labels")) {
+          labelGets += 1;
+          if (failGet) {
+            return Response.json({ error: "forbidden" }, { status: 403 });
+          }
+          return Response.json({
+            labels: [{ id: "l1", edge_sid: "sid-1", label: "good", created_by: "alice", notes: "ok" }],
+          });
+        }
+        return Response.json({}, { status: 404 });
+      }),
+    );
+
+    const listRes = await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels"),
+    );
+    expect(listRes?.status).toBe(200);
+    expect(await listRes?.json()).toEqual({
+      labels: [{ id: "l1", service_id: "svc-1", sid: "sid-1", label: "good", flagged_by: "alice", notes: "ok" }],
+      counts: { good: 1, bad: 0, neutral: 0 },
+    });
+
+    const evalRes = await cloudScoringPreflight(
+      new Request("http://localhost/api/services/svc-1/scoring/evaluation"),
+    );
+    expect(evalRes?.status).toBe(200);
+    expect(await evalRes?.json()).toMatchObject({ n_good: 1, n_bad: 0 });
+    expect(labelGets).toBe(1);
+
+    invalidateScoringLabelsCache("svc-1");
+    failGet = true;
+    const errRes = await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels"),
+    );
+    expect(errRes?.status).toBe(403);
+    expect(await errRes?.json()).toEqual({ error: "forbidden" });
+    invalidateScoringLabelsCache();
+    resetCloudMetadataCache();
+  });
 });
