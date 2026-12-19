@@ -112,10 +112,9 @@ import { isNativeCloudRoute } from "./native-routes";
 import { valueStatsDecorator } from "./value-stats";
 import { cloudServiceStatus } from "./service-bridges";
 import {
-  cloudControlRoomCorrelate,
-  cloudControlRoomRecentErrors,
-  cloudRealtimeSeed,
-} from "./control-room";
+  dispatchControlRoomRequest,
+  type ControlRoomAdapterDeps,
+} from "./control-room-adapter";
 import {
   fetchCloudMetadata,
   invalidateCloudConfigMetadata,
@@ -1556,6 +1555,11 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     scanColumns: (_path, params) => valueScanColumns(params),
     dispatch: dispatchValueSummary,
   },
+};
+
+const controlRoomAdapterDeps: ControlRoomAdapterDeps = {
+  decodeUriStrict,
+  controlRoomPrivacy,
 };
 
 const rumAdapterDeps: RumAdapterDeps = {
@@ -3234,30 +3238,11 @@ async function dispatchCloudRequest(
     return jsonResponse({ ok: true }, request);
   }
 
-  const controlRoomSeedMatch = pathname.match(/^\/api\/services\/([^/]+)\/realtime-seed$/);
-  if (controlRoomSeedMatch && method === "GET") {
-    return cloudRealtimeSeed(request, decodeUriStrict(controlRoomSeedMatch[1]));
-  }
-  const controlRoomErrorsMatch = pathname.match(
-    /^\/api\/services\/([^/]+)\/control-room\/recent-errors$/,
+  const controlRoomResponse = await dispatchControlRoomRequest(
+    { request, pathname, method },
+    controlRoomAdapterDeps,
   );
-  if (controlRoomErrorsMatch && method === "GET") {
-    return cloudControlRoomRecentErrors(
-      request,
-      decodeUriStrict(controlRoomErrorsMatch[1]),
-      controlRoomPrivacy(request),
-    );
-  }
-  const controlRoomCorrelateMatch = pathname.match(
-    /^\/api\/services\/([^/]+)\/control-room\/correlate$/,
-  );
-  if (controlRoomCorrelateMatch && method === "POST") {
-    return cloudControlRoomCorrelate(
-      request,
-      decodeUriStrict(controlRoomCorrelateMatch[1]),
-      controlRoomPrivacy(request),
-    );
-  }
+  if (controlRoomResponse) return controlRoomResponse;
 
   if (pathname === "/api/admin/debug-settings" && method === "GET") {
     const res = await fetch("/api/auth/session", {

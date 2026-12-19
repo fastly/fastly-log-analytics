@@ -230,6 +230,65 @@ describe("Cloud Control Room handlers", () => {
     expect(await res?.json()).toMatchObject({ dimension: "waf_sig", top: [] });
   });
 
+  it("enforces controlRoomPrivacy fallback on recent-errors and correlate through the adapter", async () => {
+    const { useSessionRoleStore } = await import("@/stores/filterStore");
+    const prevRole = useSessionRoleStore.getState().role;
+    seedCloudMetadata("/api/log-extents", JSON.stringify({ latest_log_at: "2026-12-01T00:10:00.000Z" }));
+    try {
+      const errHeaderRes = await handleCloudAnalyticalRequest(
+        new Request("http://localhost/api/services/svc-1/control-room/recent-errors", {
+          headers: { "x-session-role": "analyst_masked" },
+        }),
+      );
+      expect(errHeaderRes?.status).toBe(200);
+      expect(await errHeaderRes?.json()).toEqual({
+        errors: [],
+        window_seconds: 0,
+        latest_log_at: null,
+        lag_seconds: null,
+        pii_restricted: true,
+      });
+
+      const corrMaskHeaderRes = await handleCloudAnalyticalRequest(
+        new Request("http://localhost/api/services/svc-1/control-room/correlate", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-mask-ips": "1" },
+          body: JSON.stringify({ dimension: "client_ip", window_minutes: 60, limit: 5 }),
+        }),
+      );
+      expect(corrMaskHeaderRes?.status).toBe(403);
+      expect((await corrMaskHeaderRes?.json()).detail.error).toBe("pii_policy_violation");
+
+      const corrNoPiiHeaderRes = await handleCloudAnalyticalRequest(
+        new Request("http://localhost/api/services/svc-1/control-room/correlate", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-session-role": "analyst-no-pii" },
+          body: JSON.stringify({ dimension: "waf_sig", window_minutes: 60, limit: 5 }),
+        }),
+      );
+      expect(corrNoPiiHeaderRes?.status).toBe(200);
+      expect(await corrNoPiiHeaderRes?.json()).toMatchObject({
+        dimension: "waf_sig",
+        top: [],
+        pii_restricted: true,
+      });
+
+      useSessionRoleStore.setState({ role: "analyst_masked" });
+      const corrStoreRes = await handleCloudAnalyticalRequest(
+        new Request("http://localhost/api/services/svc-1/control-room/correlate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ dimension: "client_ip", window_minutes: 60, limit: 5 }),
+        }),
+      );
+      expect(corrStoreRes?.status).toBe(403);
+      expect((await corrStoreRes?.json()).detail.error).toBe("pii_policy_violation");
+      expect(ensureCloudRange).not.toHaveBeenCalled();
+    } finally {
+      useSessionRoleStore.setState({ role: prevRole });
+    }
+  });
+
   it("notifies subscribeCatalogCommit listeners on commit/resync but not ready", () => {
     const events: Array<string | undefined> = [];
     const unsubscribe = subscribeCatalogCommit((ev) => events.push(ev?.type));
