@@ -1611,6 +1611,81 @@ describe("adapter.ts domain route dispatching", () => {
         messages: [queryBudgetMsg],
       });
     });
+
+    it("compiles and dispatches POST /api/query/pipe without chunked fallback on budget error", async () => {
+      const sqlSeen: string[] = [];
+      const datasetsSeen: string[][] = [];
+      vi.mocked(ensureCloudRange).mockReset().mockImplementationOnce(async (_from, _to, _signal, datasets) => {
+        datasetsSeen.push([...(datasets ?? [])]);
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          executeSql: async (sql: string) => {
+            sqlSeen.push(sql);
+            return Array.from({ length: 5 }, () => ({ status: 503 }));
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pipe: "where status >= 500 | limit 5", max_rows: 100 }),
+        }));
+        expect(res?.status).toBe(200);
+        expect(datasetsSeen).toEqual([["request"]]);
+        expect(sqlSeen.some((sql) => sql.includes("status >= 500"))).toBe(true);
+        expect((await res!.json()).row_count).toBe(5);
+
+        vi.mocked(ensureCloudRange).mockReset().mockRejectedValue(
+          new CloudBudgetError("over", { unit: "bytes", needed: 200 * MiB, limit: 64 * MiB }),
+        );
+        const overRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pipe: "where status >= 500 | limit 5", max_rows: 100 }),
+        }));
+        expect(overRes?.status).toBe(413);
+        expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      }
+    });
+
+    it.each(["client_vitals", "client_errors"] as const)(
+      "routes dataset %s to rum with no projection and no chunked fallback on budget error",
+      async (dataset) => {
+        const calls: { datasets: string[]; columns: readonly string[] | undefined }[] = [];
+        vi.mocked(ensureCloudRange).mockReset().mockImplementationOnce(async (_from, _to, _signal, datasets, options) => {
+          calls.push({ datasets: [...(datasets ?? [])], columns: options?.projection?.columns });
+          return fakeRead(5);
+        });
+        try {
+          const okRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sql: `SELECT * FROM ${dataset} LIMIT 5`, dataset, max_rows: 100 }),
+          }));
+          expect(okRes?.status).toBe(200);
+          expect(calls).toEqual([{ datasets: ["rum"], columns: undefined }]);
+          expect((await okRes!.json()).row_count).toBe(5);
+
+          vi.mocked(ensureCloudRange).mockReset().mockRejectedValue(
+            new CloudBudgetError("over", { unit: "bytes", needed: 200 * MiB, limit: 64 * MiB }),
+          );
+          const overRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pipe: "limit 5", dataset, max_rows: 100 }),
+          }));
+          expect(overRes?.status).toBe(413);
+          expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+          expect((await overRes!.json()).detail.message).toContain("every column");
+        } finally {
+          vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+        }
+      },
+    );
   });
 
   describe("/api/sessions range loading", () => {
@@ -6141,6 +6216,110 @@ describe("adapter.ts domain route dispatching", () => {
     expect(opsRepeat?.status).toBe(200);
     expect(buildSpy).toHaveBeenCalledTimes(2);
     buildSpy.mockRestore();
+  });
+
+  it("dispatches GET /api/usage/rum-breakdown unchunked and falls back to cloudRumUsageChunked over budget", async () => {
+    const from = "2026-11-10T00:00:00.000Z";
+    const to = "2026-11-11T00:00:00.000Z";
+    const qs = `start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`;
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue({
+      ...fixtureUsageInput.settings,
+      class_a_rate_per_1k: 0.005,
+    });
+
+    const unchunkedDatasets: string[][] = [];
+    const unchunkedSql: string[] = [];
+    vi.mocked(ensureCloudRange).mockImplementationOnce(async (_from, _to, _signal, datasets) => {
+      unchunkedDatasets.push([...(datasets ?? [])]);
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          unchunkedSql.push(sql);
+          return [{ date: "2026-11-10", beacons: 1200 }];
+        },
+      } as unknown as DuckDBReadContext;
+    });
+
+    const unchunkedRes = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/rum-breakdown?${qs}`),
+    );
+    expect(unchunkedRes?.status).toBe(200);
+    expect(unchunkedDatasets).toEqual([["rum"]]);
+    expect(unchunkedSql[0]).toContain("COUNT(DISTINCT beacon_id)");
+    expect(await unchunkedRes?.json()).toMatchObject({
+      data: [
+        {
+          date: "2026-11-10",
+          beacon_count: 1200,
+          estimated_class_a_ops: 1200,
+          estimated_cost_usd: 0.006,
+        },
+      ],
+      total_beacons: 1200,
+      total_estimated_class_a: 1200,
+      total_estimated_cost_usd: 0.006,
+      class_a_rate_per_1k: 0.005,
+      average_beacons_per_day: 1200,
+    });
+
+    const MiB = 1024 * 1024;
+    const chunkSql: string[] = [];
+    let chunkIdx = 0;
+    const chunkRows = [
+      [
+        { date: "2026-11-10", beacon_id: "b-1" },
+        { date: "2026-11-10", beacon_id: "b-2" },
+      ],
+      [
+        { date: "2026-11-10", beacon_id: "b-2" },
+        { date: "2026-11-10", beacon_id: "b-3" },
+      ],
+    ];
+    vi.mocked(ensureCloudRange).mockImplementation(async (winFrom, winTo) => {
+      if ((Date.parse(String(winTo)) - Date.parse(String(winFrom))) / 3_600_000 > 6) {
+        throw new CloudBudgetError("over", { unit: "bytes", needed: 129 * MiB, limit: 64 * MiB });
+      }
+      const rows = chunkRows[chunkIdx++] ?? [];
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          chunkSql.push(sql);
+          return rows;
+        },
+      } as unknown as DuckDBReadContext;
+    });
+
+    try {
+      const chunkedRes = await handleCloudAnalyticalRequest(
+        new Request(`http://localhost/api/usage/rum-breakdown?${qs}`),
+      );
+      expect(chunkedRes?.status).toBe(200);
+      expect(chunkSql.length).toBeGreaterThanOrEqual(4);
+      expect(chunkSql[0]).toContain("SELECT DISTINCT strftime(epoch_ms(ts_ms), '%Y-%m-%d') AS date, beacon_id FROM events");
+      expect(await chunkedRes?.json()).toMatchObject({
+        data: [
+          {
+            date: "2026-11-10",
+            beacon_count: 3,
+            estimated_class_a_ops: 3,
+            estimated_cost_usd: 0.000015,
+          },
+        ],
+        total_beacons: 3,
+        total_estimated_class_a: 3,
+        total_estimated_cost_usd: 0.000015,
+        class_a_rate_per_1k: 0.005,
+        average_beacons_per_day: 3,
+      });
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
   });
 
   it("writes terraform export ZIP bytes in insertion order with a zero DOS date", async () => {
