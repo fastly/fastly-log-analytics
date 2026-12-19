@@ -7062,4 +7062,52 @@ describe("adapter.ts domain route dispatching", () => {
       vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
     }
   });
+
+  it("degrades primary /api/insights to scan_budget instead of leaking duckdb_memory on OOM in range load or query", async () => {
+    const oom = "Out of Memory Error: could not allocate block of size 256.0 KiB (243.9 MiB/244.1 MiB used)";
+    vi.mocked(insightsFromRollup).mockResolvedValue(null);
+    vi.mocked(insightsBaselineFromRollup).mockResolvedValue(null);
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["timestamp", "url", "status"]));
+    try {
+      vi.mocked(ensureCloudRange).mockRejectedValueOnce(new Error(oom));
+      const loadOomRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify({ window_size_hrs: 4, baseline_hours: 1, filters: {}, end_time: "2026-12-19T21:00:50Z" }),
+      }));
+      expect(loadOomRes?.status).toBe(200);
+      const loadBody = await loadOomRes!.json() as {
+        insights: { id: string; not_evaluated?: { reason: string } }[];
+        unevaluated_detectors: { id: string; reason: string }[];
+      };
+      expect(loadBody.insights.length).toBeGreaterThan(0);
+      expect(loadBody.insights.every((c) => c.not_evaluated?.reason === "scan_budget")).toBe(true);
+      expect(loadBody.unevaluated_detectors.length).toBe(loadBody.insights.length);
+
+      vi.mocked(ensureCloudRange).mockResolvedValueOnce({
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set(["timestamp", "ts_ms", "url", "status"]),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async () => { throw new Error(oom); },
+      } as unknown as DuckDBReadContext);
+      const queryOomRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        body: JSON.stringify({ window_size_hrs: 4, baseline_hours: 1, filters: {}, end_time: "2026-12-19T21:00:50Z" }),
+      }));
+      expect(queryOomRes?.status).toBe(200);
+      const queryBody = await queryOomRes!.json() as {
+        insights: { id: string; not_evaluated?: { reason: string } }[];
+        unevaluated_detectors: { id: string; reason: string }[];
+      };
+      expect(queryBody.insights.length).toBeGreaterThan(0);
+      expect(queryBody.insights.every((c) => c.not_evaluated?.reason === "scan_budget")).toBe(true);
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+      vi.mocked(insightsFromRollup).mockReset().mockResolvedValue(null);
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+    }
+  });
 });
