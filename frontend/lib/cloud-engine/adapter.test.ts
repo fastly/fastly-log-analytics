@@ -6740,4 +6740,157 @@ describe("adapter.ts domain route dispatching", () => {
       useSessionRoleStore.getState().setRole(prevRole);
     }
   });
+
+  it("retries scoring top-flagged through queryCloudScoringChunked on DuckDB OOM while preserving scoringScans via copyScoringScan", async () => {
+    const prevRole = useSessionRoleStore.getState().role;
+    useSessionRoleStore.getState().setRole("admin");
+    const from = "2026-11-10T00:00:00.000Z";
+    const to = "2026-11-11T00:00:00.000Z";
+    const pass1Sql: string[] = [];
+    const enrichCalls: Array<{ columns: readonly string[] | undefined; maxBytes: number | undefined }> = [];
+    const chunkMaxBytes: Array<number | undefined> = [];
+    let unchunkedThrown = false;
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
+    vi.mocked(ensureCloudRange).mockImplementation(async (_winFrom, _winTo, _signal, _datasets, opts) => {
+      const cols = opts?.projection?.columns;
+      if (cols?.includes("ua")) {
+        enrichCalls.push({ columns: cols, maxBytes: opts?.projection?.maxBytes });
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "edge_sid", "edge_score", "ip", "ua", "url", "status", "country"]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async () => [{
+            timestamp: from,
+            ts_ms: Date.parse(from),
+            edge_sid: "sid-oom-1",
+            edge_score: 96,
+            ip: "203.0.113.9",
+            ua: "bot/1.0",
+            url: "/login",
+            status: 403,
+            country: "US",
+          }],
+        } as unknown as DuckDBReadContext;
+      }
+      if (!unchunkedThrown) {
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "edge_score", "edge_sid", "edge_score_reason"]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async () => {
+            unchunkedThrown = true;
+            throw new Error("Out of Memory Error: could not allocate block of size 262144");
+          },
+        } as unknown as DuckDBReadContext;
+      }
+      chunkMaxBytes.push(opts?.maxBytes);
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set(["ts_ms", "edge_score", "edge_sid", "edge_score_reason"]),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          pass1Sql.push(sql);
+          return [{
+            timestamp: from,
+            ts_ms: Date.parse(from),
+            edge_sid: "sid-oom-1",
+            edge_score: 96,
+            edge_score_l1: 2,
+            edge_score_l2: 88,
+            edge_cookie_compliance: "missing",
+            edge_score_reason: "cookie-missing",
+          }];
+        },
+      } as unknown as DuckDBReadContext;
+    });
+    try {
+      const res = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/scoring/top-flagged?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`,
+      ));
+      expect(res?.status).toBe(200);
+      const body = await res!.json() as { rows: Array<Record<string, unknown>> };
+      expect(unchunkedThrown).toBe(true);
+      expect(chunkMaxBytes.length).toBeGreaterThanOrEqual(1);
+      expect(chunkMaxBytes.every((cap) => cap === 16 * 1024 * 1024)).toBe(true);
+      expect(pass1Sql.length).toBeGreaterThanOrEqual(1);
+      expect(pass1Sql[0]).not.toMatch(/\b(ua|ip|url|status|country)\b/);
+      expect(enrichCalls.length).toBeGreaterThanOrEqual(1);
+      expect(enrichCalls[0].columns).toEqual(expect.arrayContaining(["ua", "ip", "url"]));
+      expect(body.rows[0]).toMatchObject({ edge_sid: "sid-oom-1", ua: "bot/1.0", ip: "203.0.113.9" });
+    } finally {
+      useSessionRoleStore.getState().setRole(prevRole);
+      vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set<string>());
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
+  it("forwards controlRoomPrivacy masking to both cloudScoringRead and queryCloudScoringChunked", async () => {
+    const prevRole = useSessionRoleStore.getState().role;
+    useSessionRoleStore.getState().setRole("admin");
+    const from = "2026-11-10T00:00:00.000Z";
+    const to = "2026-11-11T00:00:00.000Z";
+    const MiB = 1024 * 1024;
+    vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
+    try {
+      const blockedEvents = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/scoring/sessions/sid-1/events?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`,
+        { headers: { "x-session-role": "analyst_masked" } },
+      ));
+      expect(blockedEvents?.status).toBe(403);
+      expect(await blockedEvents!.json()).toMatchObject({
+        detail: { error: "pii_policy_violation" },
+      });
+
+      let emittedChunkRow = false;
+      vi.mocked(ensureCloudRange).mockImplementation(async (winFrom, winTo) => {
+        if ((Date.parse(String(winTo)) - Date.parse(String(winFrom))) / 3_600_000 > 6) {
+          throw new CloudBudgetError("over", { unit: "bytes", needed: 129 * MiB, limit: 64 * MiB });
+        }
+        const rows = emittedChunkRow
+          ? []
+          : (() => {
+              emittedChunkRow = true;
+              return [{
+                timestamp: from,
+                ts_ms: Date.parse(from),
+                edge_sid: "sid-secret-1",
+                edge_score: 94,
+                edge_score_l1: 1,
+                edge_score_l2: 80,
+                edge_cookie_compliance: "ok",
+                edge_score_reason: "client 203.0.113.42 flagged",
+                ip: "203.0.113.42",
+                ua: "bot/2.0",
+                url: "/checkout",
+                status: 403,
+                country: "US",
+              }];
+            })();
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          getPresentColumns: async () => new Set(["ts_ms", "edge_score", "edge_sid", "edge_score_reason", "ip", "ua", "url", "status", "country"]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async () => rows,
+        } as unknown as DuckDBReadContext;
+      });
+      const maskedRes = await handleCloudAnalyticalRequest(new Request(
+        `http://localhost/api/services/svc-1/scoring/top-flagged?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`,
+        { headers: { "x-session-role": "analyst_masked" } },
+      ));
+      expect(maskedRes?.status).toBe(200);
+      const maskedBody = await maskedRes!.json() as { rows: Array<Record<string, unknown>> };
+      expect(maskedBody.rows).toHaveLength(1);
+      expect(maskedBody.rows[0].edge_sid).toBe("[redacted]");
+      expect(maskedBody.rows[0].ip).not.toBe("203.0.113.42");
+      expect(String(maskedBody.rows[0].edge_score_reason)).not.toContain("203.0.113.42");
+    } finally {
+      useSessionRoleStore.getState().setRole(prevRole);
+      vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set<string>());
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
 });
