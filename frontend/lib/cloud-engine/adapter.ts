@@ -12,7 +12,6 @@ import type { components as CloudComponents } from "./cloud-api.generated";
 import { SCOPED_BOOTSTRAP_HEADER } from "./bootstrap-scope";
 import { isCloudConfigMutation } from "./mode";
 import {
-  GENERATED_INSIGHT_SUMMARY_CONTRACT,
   GENERATED_VIRTUAL_CSV_COLUMNS,
   GENERATED_VIRTUAL_FIELD_IDS,
 } from "../generated/catalogMeta.generated";
@@ -37,18 +36,24 @@ import {
   tryDashboardFilteredRollupFastPath,
   type DashboardAdapterDeps,
 } from "./dashboard-adapter";
+import { CACHE_COLLAPSE_COLUMNS, insightScanColumns } from "./insight-scans";
 import {
-  build_insights_envelope,
-  CURRENT_WINDOW_INSIGHT_DETECTORS,
-  fingerprintInputForInsight,
-  handleInsightAvailability,
-  INSIGHT_DEFINITIONS,
-  type CacheCollapseDetailRequest,
-  type InsightCard,
-  type InsightsRequest,
-} from "./insights";
-import { CACHE_COLLAPSE_COLUMNS, insightFollowUpChunks, insightScanColumns, insightsOverBudget, queryCloudInsights, queryCloudCacheCollapse } from "./insight-scans";
-import { insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
+  cloudInsightAvailability,
+  cloudInsightsRollup,
+  dispatchInsightsRequest,
+  dispatchInsightsWithFallback,
+  FOLLOWUP_MAX_FILES,
+  FOLLOWUP_PROJECTION_BYTES,
+  handleInsightsWorkOom,
+  isBoundedInsightsRequest,
+  isWindowOnlyInsightsDetectors,
+  PREFETCH_PROJECTION_BYTES,
+  prepareInsightsWorkScan,
+  recordInsightBaseline,
+  shouldWidenInsightsFollowUp,
+  type FollowUpBudget,
+  type InsightsAdapterDeps,
+} from "./insights-adapter";
 import {
   CLOUD_SCORING_SCAN_ROUTES,
   cloudScoringPreflight,
@@ -98,7 +103,6 @@ import {
   redactRumAnalytics,
   rumWaterfallColumns,
 } from "./rum-wire";
-import { handlePatternsRequest } from "./drain";
 import { compilePipeToDuckDBSql } from "../pipe-compiler";
 import { buildZipBytes } from "../zip";
 import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
@@ -127,11 +131,10 @@ import { cloudTeardown } from "./teardown";
 import { cloudProvisionExecute } from "./provision";
 import { cloudLogAccounting, cloudQuarantine } from "./admin-reads";
 import { cloudAdminWire, resetCronWireCache } from "./admin-wire";
-import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { beginCloudLoading, type LoadingStage } from "./loading-progress";
 import {
   bindCloudReadContext, CloudBudgetError, cloudFileSource, cloudReadContext, ensureCloudRange,
-  formatBudgetAmount, type CloudBudgetDetail,
+  formatBudgetAmount,
 } from "./range-loader";
 import {
   bodyOrHeaderServiceId,
@@ -147,7 +150,7 @@ import {
 import { sseResponse, type SseEmit } from "./sse-response";
 import { sleepWithAbort } from "./fetch-retry";
 import { captureCloudQueryContext, measureCloudQuery, publishCloudWorkerTelemetry, type CloudQueryContext } from "./readiness";
-import { duckSqlString, FIELD_DUCKDB_TYPES, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
+import { FIELD_DUCKDB_TYPES, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
 import type { RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import type { components } from "@/types/api.generated";
@@ -971,14 +974,8 @@ async function withAnalyticalQueue<T>(work: () => Promise<T>): Promise<T> {
     release();
   }
 }
-/** Needed-column bytes a speculative Insights prefetch may load. */
-const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
-const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
 const OOM_CHUNK_MAX_BYTES = 16 * 1024 * 1024;
 const OOM_CHUNK_MIN_BYTES = 8 * 1024 * 1024;
-const FOLLOWUP_MAX_FILES = 256;
-/** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */
-type FollowUpBudget = { remaining: number; measured: number };
 
 function isReadOnlyCloudPost(path: string): boolean {
   return (
@@ -1011,28 +1008,6 @@ function isLocalScan(path: string, method: string): boolean {
   if (path === "/api/insight-availability") return method === "GET";
   return /^\/api\/(?:origin\/aggregates|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
     /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events)$/.test(path);
-}
-
-/**
- * An Insights scan covers the window plus the baseline the page selected, read
- * from summaries when they can answer it. A range over the browser budget is
- * reported, never compared against a shorter baseline.
- */
-async function prepareInsightsScan(
-  request: Request,
-  entryMetaEpoch: number = currentStoreMetaEpoch(),
-  followUpBudget?: FollowUpBudget,
-  preloadedBaseline?: RollupResult | null,
-): Promise<Request> {
-  assertAdapterEpoch(request, entryMetaEpoch);
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights") {
-    return prepareCloudScan(request, undefined, entryMetaEpoch);
-  }
-  const baseline = preloadedBaseline !== undefined
-    ? preloadedBaseline
-    : await cloudInsightsBaseline(request, entryMetaEpoch);
-  assertAdapterEpoch(request, entryMetaEpoch);
-  return prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch, followUpBudget);
 }
 
 async function loadServiceRollupFlags(
@@ -1782,8 +1757,6 @@ async function cloudSectionRollup(
   }
 }
 
-const insightBaselines = new WeakMap<Request, RollupResult>();
-
 const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
 
@@ -1860,6 +1833,40 @@ const dashboardAdapterDeps: DashboardAdapterDeps = {
   runChunkedPlan,
 };
 
+const insightsAdapterDeps: InsightsAdapterDeps = {
+  assertAdapterEpoch,
+  decodeUriStrict,
+  decodeUriOrRaw,
+  isAdapterAbortError,
+  isInvalidUriEncodingError: (error) => error instanceof InvalidUriEncodingError,
+  jsonResponse,
+  loadServiceRollupFlags,
+  withLoading,
+  rollupAnswer,
+  prepareCloudScan,
+  dispatchInsightsRead: (prepared, _origin, read) =>
+    dispatchInsightsRequest(
+      {
+        request: prepared,
+        pathname: new URL(prepared.url, "http://localhost").pathname,
+        searchParams: new URL(prepared.url, "http://localhost").searchParams,
+        method: (prepared.method || "GET").toUpperCase(),
+        read,
+        executeSql: (sql, params = [], signal) =>
+          read.executeSql<Record<string, unknown>>(sql, params, signal),
+        getPresentColumns: (keys, signal) => {
+          signal?.throwIfAborted();
+          return read.getPresentColumns(keys);
+        },
+      },
+      insightsAdapterDeps,
+    ),
+  parseRequestParams,
+  resolveRequestMaskIpsAndRole,
+  chunkedScans,
+  runChunkedPlan,
+};
+
 function queryBudgetError(error: CloudBudgetError, columns: readonly string[] | null): CloudBudgetError {
   const { detail } = error;
   if (!detail) return error;
@@ -1867,184 +1874,6 @@ function queryBudgetError(error: CloudBudgetError, columns: readonly string[] | 
     : `${formatBudgetAmount(detail.unit, detail.needed)} of log data (${columns ? `columns: ${columns.join(", ")}` : "every column"})`;
   return new CloudBudgetError(`Cloud query over this time range needs ${reads} but the browser scan budget is ${
     formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range${detail.unit === "bytes" ? " or select fewer columns" : ""}`, detail);
-}
-
-/**
- * Windows (service and end) whose /insights answer came from summaries, so no
- * raw pass loaded them with every insight column for a follow-up to reuse.
- */
-const insightsSummaryWindows: string[] = [];
-const insightsWindowKey = (serviceId: unknown, end: unknown) =>
-  `${currentStoreMetaEpoch()}|${serviceId == null ? "" : decodeUriOrRaw(String(serviceId))}|${Date.parse(String(end))}`;
-
-/**
- * Serves an unfiltered /api/insights read (without explicit `detectors`) from
- * v3 summaries for both window and baseline, deferring only IP detectors to
- * the raw follow-up. Null (or a summary failure) falls back to the raw path.
- */
-async function cloudInsightsRollup(
-  request: Request,
-  entryMetaEpoch: number,
-): Promise<Response | null> {
-  assertAdapterEpoch(request, entryMetaEpoch);
-  const body = await request.clone().json() as Record<string, unknown>;
-  assertAdapterEpoch(request, entryMetaEpoch);
-  if (Array.isArray(body.detectors)) return null;
-  const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
-  if (filters.length) return null;
-  let end = String(body.end_time ?? body.end ?? body.clamp_end ?? "");
-  let earliestLogAt: string | null =
-    typeof body.earliest_log_at === "string" && body.earliest_log_at
-      ? body.earliest_log_at
-      : null;
-  const hasEarliestBound = Object.hasOwn(body, "earliest_log_at");
-  const serviceId = bodyOrHeaderServiceId(request, body, decodeUriStrict);
-  prewarmRollupWorker();
-  const activeFieldsPromise = cloudActiveLogFieldIds(serviceId, request.signal);
-  activeFieldsPromise.catch(() => {});
-  const serviceFlagsPromise = loadServiceRollupFlags(serviceId, request.signal);
-  serviceFlagsPromise.catch(() => {});
-  if (!end || !hasEarliestBound) {
-    const extentsRes = await withLoading("range", () =>
-      fetchCloudMetadata("/api/log-extents", request.signal),
-    ).catch((error: unknown) => {
-      if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error)) {
-        throw error;
-      }
-      return null;
-    });
-    assertAdapterEpoch(request, entryMetaEpoch);
-    if (extentsRes?.ok) {
-      const extents = (await extentsRes.json().catch(() => null)) as {
-        earliest_log_at?: string | null;
-        latest_log_at?: string | null;
-      } | null;
-      assertAdapterEpoch(request, entryMetaEpoch);
-      if (!hasEarliestBound) earliestLogAt = extents?.earliest_log_at ?? null;
-      if (!end) end = extents?.latest_log_at ?? new Date().toISOString();
-    } else if (!end) {
-      return null;
-    }
-  }
-  const maskIps = Boolean(body.mask_ips) || request.headers.get("x-mask-ips") === "1" ||
-    productRoleMasksPii(useSessionRoleStore.getState().role);
-  try {
-    const [enabledLogFields, serviceFlags] = await Promise.all([
-      activeFieldsPromise.then((fields) => [...fields]),
-      serviceFlagsPromise,
-    ]);
-    assertAdapterEpoch(request, entryMetaEpoch);
-    const answer = await rollupAnswer("/api/insights/rollup", {
-      ...body,
-      clamp_end: end,
-      ...(earliestLogAt ? { earliest_log_at: earliestLogAt } : {}),
-      ...(serviceId ? { service_id: serviceId } : {}),
-      mask_ips: maskIps,
-      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
-      enabled_log_fields: enabledLogFields,
-    }, serviceId, request.signal);
-    assertAdapterEpoch(request, entryMetaEpoch);
-    if (!answer) return null;
-    const windowEnd = (answer as { window_end?: string }).window_end;
-    if (windowEnd) {
-      insightsSummaryWindows.push(insightsWindowKey(serviceId, windowEnd));
-      if (insightsSummaryWindows.length > 8) insightsSummaryWindows.shift();
-    }
-    return jsonResponse(answer, request);
-  } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
-      throw error;
-    }
-    console.warn("fla: /insights summaries failed; reading raw Parquet", error);
-    return null;
-  }
-}
-
-function needsRawFingerprintBaseline(detectors: readonly string[] | null | undefined): boolean {
-  return Boolean(detectors?.some((id) => INSIGHT_DEFINITIONS.some((definition) =>
-    definition.id === id && fingerprintInputForInsight(definition, "ja4") !== null
-    && !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id))));
-}
-
-function boundedInsightsRequest(request: Request, detectors: readonly string[] | null | undefined): boolean {
-  return request.headers.get("x-fla-insights-followup") === "1"
-    || request.headers.get("x-fla-insights-window-only") === "1"
-    || needsRawFingerprintBaseline(detectors);
-}
-
-/**
- * Merges the v3 summaries for an /insights baseline over the range the raw
- * scan would use, so only the window needs raw Parquet. A detector follow-up
- * uses it only when the summaries keep every requested detector's baseline
- * (the IP detectors' `ins_ip`), since their window still needs raw rows. Null
- * (or a summary failure) leaves the baseline to the raw scan.
- */
-async function loadInsightsBaselineRollup(
-  request: Request,
-  body: Record<string, unknown>,
-  entryMetaEpoch: number,
-): Promise<RollupResult | null> {
-  const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
-  if (filters.length) return null;
-  let end = String(body.end_time ?? body.end ?? body.clamp_end ?? "");
-  if (!end) {
-    const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
-    assertAdapterEpoch(request, entryMetaEpoch);
-    if (!response.ok) return null;
-    end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
-    assertAdapterEpoch(request, entryMetaEpoch);
-  }
-  const serviceId = bodyOrHeaderServiceId(request, body, decodeUriStrict);
-  try {
-    const baseline = await rollupAnswer("/api/insights", { ...body, clamp_end: end }, serviceId,
-      request.signal) as RollupResult | null;
-    assertAdapterEpoch(request, entryMetaEpoch);
-    return baseline;
-  } catch (error) {
-    if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(error) || error instanceof InvalidUriEncodingError || isCatalogHeadBehindError(error)) {
-      throw error;
-    }
-    console.warn("fla: /insights baseline summaries failed; reading raw Parquet", error);
-    return null;
-  }
-}
-
-async function cloudInsightsBaseline(
-  request: Request,
-  entryMetaEpoch: number,
-): Promise<RollupResult | null> {
-  assertAdapterEpoch(request, entryMetaEpoch);
-  const body = await request.clone().json() as Record<string, unknown>;
-  assertAdapterEpoch(request, entryMetaEpoch);
-  const detectors = Array.isArray(body.detectors) ? body.detectors as string[] : null;
-  if (needsRawFingerprintBaseline(detectors)) return null;
-  if (detectors && detectors.length > 0 &&
-    detectors.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery")) {
-    return null;
-  }
-  const baseline = await loadInsightsBaselineRollup(request, body, entryMetaEpoch);
-  if (baseline && detectors) {
-    const deferred = insightsDeferredDetectors(baseline.rollup);
-    const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
-    if (detectors.some((id) => deferred.has(id) || schemaUnevaluated.has(id))) return null;
-  }
-  return baseline;
-}
-
-/** Insights availability from the service's log field settings; no raw file is read. */
-async function cloudInsightAvailability(request: Request, entryMetaEpoch: number): Promise<Response> {
-  const params = await readRequestParams(request);
-  assertAdapterEpoch(request, entryMetaEpoch);
-  const decodedServiceId = bodyOrHeaderServiceId(request, params, decodeUriStrict);
-  const [enabled, serviceFlags] = await Promise.all([
-    cloudActiveLogFieldIds(decodedServiceId, request.signal),
-    loadServiceRollupFlags(decodedServiceId, request.signal),
-  ]);
-  assertAdapterEpoch(request, entryMetaEpoch);
-  return jsonResponse(
-    handleInsightAvailability(decodedServiceId, enabled, { edgeOnly: serviceFlags.edge_only }),
-    request,
-  );
 }
 
 function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilterPredicate[] {
@@ -2191,7 +2020,7 @@ async function prepareCloudScan(
   const detectorsList = Array.isArray(params.detectors) ? params.detectors.map(String) : undefined;
   const strictWindowOnly = url.pathname === "/api/insights" && (
     request.headers.get("x-fla-insights-window-only") === "1" ||
-    Boolean(detectorsList?.length && detectorsList.every((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery"))
+    isWindowOnlyInsightsDetectors(detectorsList)
   );
   const defaultWindowHours =
     typeof params.range_token === "string" && Object.hasOwn(FIXED_RANGE_TOKEN_MS, params.range_token)
@@ -2338,7 +2167,7 @@ async function prepareCloudScan(
   const sessionsFrom = url.pathname === "/api/sessions"
     ? sessionsLoadFrom(params, Date.parse(scanStart), Date.parse(end)) : Date.parse(scanStart);
   const followUp = Boolean(detectors) && url.pathname === "/api/insights";
-  const widenFollowUp = allowWider && followUp && !insightsSummaryWindows.includes(insightsWindowKey(decodedServiceId, end));
+  const widenFollowUp = shouldWidenInsightsFollowUp(decodedServiceId, end, followUp, allowWider, decodeUriOrRaw);
   const scoringRequireAny = scoringRoute ? scoringRequiredAnyColumns(scoringRoute) : [];
   const rumLiveEvents = url.pathname.endsWith("/rum/live-events");
   const firstRumLiveWindow = rumLiveEvents && !params.since ? queryWindow(0) : null;
@@ -2347,7 +2176,7 @@ async function prepareCloudScan(
     (sessionsFrom > Date.parse(scanStart) ? new Date(sessionsFrom).toISOString() : scanStart);
   const isBoundedFollowUp = insights && (
     Boolean(followUpBudget) ||
-    boundedInsightsRequest(request, detectorsList)
+    isBoundedInsightsRequest(request, detectorsList)
   );
   const buildEnsureOptions = (wider: boolean): EnsureCloudRangeOptions => ({
     serviceId: decodedServiceId, customFields,
@@ -2431,7 +2260,7 @@ async function prepareCloudScan(
         ...(decodedServiceId ? { service_id: decodedServiceId } : {}),
         ...(url.pathname.startsWith("/api/insights") ? { clamp_end: end } : {}),
       }) }), read);
-      if (insightBaseline) insightBaselines.set(prepared, insightBaseline);
+      if (insightBaseline) recordInsightBaseline(prepared, insightBaseline);
       if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
       attachScans(prepared);
@@ -2938,10 +2767,10 @@ async function handleCloudRequestInner(
       }
     }
     if (localScan && path === "/api/insight-availability") {
-      return cloudInsightAvailability(request, entryMetaEpoch);
+      return cloudInsightAvailability(request, entryMetaEpoch, insightsAdapterDeps);
     }
     if (localScan && path === "/api/insights" && request.method === "POST") {
-      const answer = await cloudInsightsRollup(request, entryMetaEpoch);
+      const answer = await cloudInsightsRollup(request, entryMetaEpoch, insightsAdapterDeps);
       if (answer) return answer;
     }
     if (localScan && /\/scoring\//.test(path)) {
@@ -2960,46 +2789,19 @@ async function handleCloudRequestInner(
       try {
         await previous;
         assertAdapterEpoch(request, entryMetaEpoch);
-        const insightParams = path === "/api/insights" ? await readRequestParams(request) : null;
-        const insightDetectors = Array.isArray(insightParams?.detectors) ? insightParams.detectors.map(String) : undefined;
-        const insightBudget: FollowUpBudget | undefined = path === "/api/insights"
-          && boundedInsightsRequest(request, insightDetectors)
-          ? { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 0 } : undefined;
-        const prelimInsights = insightBudget && insightDetectors ? insightFollowUpChunks(insightDetectors) : null;
-        const hasAlwaysRawBaseline = Boolean(
-          insightDetectors?.some((id) =>
-            needsRawFingerprintBaseline([id]) ||
-            Boolean(
-              GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.raw_only &&
-              !GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.window_only,
-            ),
-          ),
+        const insightsPrepared = await prepareInsightsWorkScan(
+          request,
+          path,
+          origin,
+          entryMetaEpoch,
+          insightsAdapterDeps,
         );
-        const shouldPreSplitInsights = Boolean(
-          insightBudget &&
-          prelimInsights &&
-          hasAlwaysRawBaseline &&
-          prelimInsights.length > 1 &&
-          prelimInsights.some((c) => c.windowOnly || c.summaryCovered),
-        );
-        let prepared: Request;
-        try {
-          if (shouldPreSplitInsights) {
-            throw new CloudBudgetError("Follow-up split by detector group", {
-              unit: "bytes",
-              needed: FOLLOWUP_PROJECTION_BYTES + 1,
-              limit: FOLLOWUP_PROJECTION_BYTES,
-            });
-          }
-          prepared = await prepareInsightsScan(request, entryMetaEpoch, insightBudget);
-        } catch (error) {
-          const skipped = error instanceof CloudBudgetError
-            ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch, insightBudget)
-            : null;
-          if (!skipped) throw error;
+        if ("response" in insightsPrepared) {
           success = true;
-          return skipped;
+          return insightsPrepared.response;
         }
+        const { insightBudget } = insightsPrepared;
+        let prepared = insightsPrepared.prepared;
         assertAdapterEpoch(request, entryMetaEpoch);
         read = cloudReadContext(prepared);
         let activePlan: ChunkedScanPlan | undefined = chunkedScans.get(prepared);
@@ -3029,7 +2831,7 @@ async function handleCloudRequestInner(
             });
           }
           if (path === "/api/insights") {
-            return dispatchInsightsWithFallback(targetReq, origin, activeRead, entryMetaEpoch, insightBudget);
+            return dispatchInsightsWithFallback(targetReq, origin, activeRead, entryMetaEpoch, insightsAdapterDeps, insightBudget);
           }
           return dispatchCloudRequest(targetReq, origin, activeRead, entryMetaEpoch);
         };
@@ -3048,17 +2850,13 @@ async function handleCloudRequestInner(
             break;
           } catch (execError) {
             if (path === "/api/insights" && isDuckDbOomError(execError)) {
-              if (insightBudget) insightBudget.measured = 0;
-              const oomBudgetErr = new CloudBudgetError(
-                execError instanceof Error ? execError.message : "Out of Memory Error",
-                { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
-              );
-              const skipped = await insightsFollowUpOverBudget(
+              const skipped = await handleInsightsWorkOom(
                 request,
-                oomBudgetErr,
+                execError,
                 origin,
                 entryMetaEpoch,
                 insightBudget,
+                insightsAdapterDeps,
               );
               if (!skipped) throw execError;
               success = true;
@@ -3170,384 +2968,6 @@ async function handleCloudRequestInner(
       ? null : unsupportedCloudEndpoint(request);
   };
   return stage ? withLoading(stage, work) : work();
-}
-
-async function dispatchInsightsWithFallback(
-  prepared: Request,
-  origin: CloudQueryContext | undefined,
-  initialRead: DuckDBReadContext,
-  entryMetaEpoch: number,
-  budget?: FollowUpBudget,
-): Promise<Response | null> {
-  let read: DuckDBReadContext | undefined = initialRead;
-  try {
-    const response = await dispatchCloudRequest(prepared, origin, read, entryMetaEpoch);
-    read.assertCurrent();
-    assertAdapterEpoch(prepared, entryMetaEpoch);
-    if (!response?.ok || !insightBaselines.has(prepared)) return response;
-    const body = await prepared.clone().json() as Parameters<typeof insightsOverBudget>[0];
-    if (!body.detectors?.includes("low_and_slow")) return response;
-    type FallbackEnvelope = {
-      insights: InsightCard[];
-      deferred_detectors?: string[];
-      unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
-      unsupported_detectors?: Array<{ id: string } & Record<string, unknown>>;
-      unavailable_detectors?: Array<{ id: string } & Record<string, unknown>>;
-      estimates?: { approximate?: string[]; deferred?: string[]; lower_bound?: string[] };
-      sampling?: { weighted: boolean; min_sample_prob: number };
-      _approx?: boolean;
-      _approx_note?: string;
-    };
-    const data = await response.clone().json() as FallbackEnvelope;
-    if (!data.insights.some((card) => card.id === "low_and_slow" && card.placeholder)) return response;
-
-    if (budget) {
-      budget.remaining -= budget.measured;
-      budget.measured = 0;
-    }
-    read.release?.();
-    read = undefined;
-    const headers = new Headers(prepared.headers);
-    headers.delete("x-fla-insights-window-only");
-    const rawRequest = new Request(prepared.url, {
-      method: prepared.method,
-      headers,
-      signal: prepared.signal,
-      body: JSON.stringify({ ...body, detectors: ["low_and_slow"] }),
-    });
-    const merge = (replacement: FallbackEnvelope) => {
-      const card = replacement.insights.find((item) => item.id === "low_and_slow");
-      if (!card) throw new Error("Low-and-slow retry returned no detector result");
-      const mergeIds = (original: string[] | undefined, updated: string[] | undefined) =>
-        [...(original ?? []).filter((id) => id !== "low_and_slow"),
-          ...(updated?.includes("low_and_slow") ? ["low_and_slow"] : [])];
-      const mergeEntries = (
-        original: Array<{ id: string } & Record<string, unknown>> | undefined,
-        updated: Array<{ id: string } & Record<string, unknown>> | undefined,
-      ) => [...(original ?? []).filter((item) => item.id !== "low_and_slow"),
-        ...(updated ?? []).filter((item) => item.id === "low_and_slow")];
-      const estimates = data.estimates || replacement.estimates ? {
-        approximate: mergeIds(data.estimates?.approximate, replacement.estimates?.approximate),
-        deferred: mergeIds(data.estimates?.deferred, replacement.estimates?.deferred),
-        lower_bound: mergeIds(data.estimates?.lower_bound, replacement.estimates?.lower_bound),
-      } : undefined;
-      const notes = [...new Set([data._approx_note, replacement._approx_note].filter((note): note is string => Boolean(note)))];
-      return jsonResponse({
-        ...data,
-        insights: data.insights.map((item) => item.id === "low_and_slow" ? card : item),
-        deferred_detectors: mergeIds(data.deferred_detectors, replacement.deferred_detectors),
-        unevaluated_detectors: mergeEntries(data.unevaluated_detectors, replacement.unevaluated_detectors),
-        unsupported_detectors: mergeEntries(data.unsupported_detectors, replacement.unsupported_detectors),
-        unavailable_detectors: mergeEntries(data.unavailable_detectors, replacement.unavailable_detectors),
-        ...(estimates ? { estimates } : {}),
-        ...(replacement.sampling ? { sampling: data.sampling ? {
-          weighted: data.sampling.weighted || replacement.sampling.weighted,
-          min_sample_prob: Math.min(data.sampling.min_sample_prob, replacement.sampling.min_sample_prob),
-        } : replacement.sampling } : {}),
-        ...(replacement._approx ? { _approx: true } : {}),
-        ...(notes.length ? { _approx_note: notes.join(" ") } : {}),
-      }, prepared);
-    };
-    try {
-      const rawPrepared = await prepareCloudScan(rawRequest, undefined, entryMetaEpoch, budget, false);
-      read = cloudReadContext(rawPrepared);
-      const rawResponse = await dispatchCloudRequest(rawPrepared, origin, read, entryMetaEpoch);
-      read.assertCurrent();
-      assertAdapterEpoch(rawPrepared, entryMetaEpoch);
-      if (!rawResponse?.ok) return rawResponse;
-      return merge(await rawResponse.json() as FallbackEnvelope);
-    } catch (error) {
-      const budgetError = error instanceof CloudBudgetError
-        ? error
-        : isDuckDbOomError(error)
-          ? new CloudBudgetError(
-              error instanceof Error ? error.message : "Out of Memory Error",
-              { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
-            )
-          : null;
-      if (!budgetError || !budgetError.detail) throw error;
-      const detail = budget && budgetError.detail.unit === "bytes"
-        ? {
-          unit: "bytes" as const,
-          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
-          limit: FOLLOWUP_PROJECTION_BYTES,
-        }
-        : budgetError.detail;
-      const skipped = insightsOverBudget({ ...body, detectors: ["low_and_slow"] }, detail);
-      return merge(skipped);
-    }
-  } finally {
-    read?.release?.();
-  }
-}
-
-/**
- * A detector follow-up is one section of an /insights page already rendered
- * from summaries: when its raw scan stays over budget after the baseline
- * ladder, it is retried as one smaller follow-up per coalesced scan. The scans
- * share the budget of the one follow-up they replace, so the split never reads
- * more than that follow-up could have; the detectors of scans that no longer
- * fit come back marked not evaluated instead of failing.
- */
-async function insightsFollowUpOverBudget(
-  request: Request,
-  error: CloudBudgetError,
-  origin?: CloudQueryContext,
-  entryMetaEpoch: number = currentStoreMetaEpoch(),
-  followUpBudget?: FollowUpBudget,
-): Promise<Response | null> {
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
-  const body = await request.clone().json() as Record<string, unknown>;
-  if (!Array.isArray(body.detectors) || body.detectors.length === 0) return null;
-  type OverBudgetBody = Parameters<typeof insightsOverBudget>[0];
-  type FollowUpEnvelope = {
-    window_start: string;
-    window_end: string;
-    baseline_start: string;
-    baseline_end: string;
-    window_hours: number;
-    baseline_hours: number;
-    window_total_requests?: number;
-    insights: InsightCard[];
-    unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
-    unsupported_detectors?: Array<{ id: string; reason: string }>;
-    unavailable_detectors?: unknown[];
-  };
-  const insServiceId = bodyOrHeaderServiceId(request, body, decodeUriStrict);
-  const hasEnd = Boolean(body.end_time ?? body.end ?? body.clamp_end);
-  const hasEarliest = Object.hasOwn(body, "earliest_log_at");
-  const hasEdgeOnly = typeof body.edge_only === "boolean";
-  const [extentsRes, insightFlags] = await Promise.all([
-    !hasEnd || !hasEarliest
-      ? withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal)).catch((err: unknown) => {
-          if (request.signal.aborted || entryMetaEpoch !== currentStoreMetaEpoch() || isAdapterAbortError(err)) {
-            throw err;
-          }
-          return null;
-        })
-      : Promise.resolve(null),
-    !hasEdgeOnly
-      ? loadServiceRollupFlags(insServiceId, request.signal)
-      : Promise.resolve(null),
-  ]);
-  assertAdapterEpoch(request, entryMetaEpoch);
-  const sharedBody: Record<string, unknown> = { ...body };
-  if (extentsRes?.ok) {
-    const extents = (await extentsRes.json().catch(() => null)) as {
-      earliest_log_at?: string | null;
-      latest_log_at?: string | null;
-    } | null;
-    assertAdapterEpoch(request, entryMetaEpoch);
-    if (!hasEnd && extents?.latest_log_at) sharedBody.clamp_end = extents.latest_log_at;
-    if (!hasEarliest) sharedBody.earliest_log_at = extents?.earliest_log_at ?? null;
-  }
-  if (!hasEdgeOnly && typeof insightFlags?.edge_only === "boolean") {
-    sharedBody.edge_only = insightFlags.edge_only;
-  }
-  const detectorIds = body.detectors.map(String);
-  const preliminaryChunks = insightFollowUpChunks(detectorIds);
-  const hasBaselineEligible = preliminaryChunks.some((chunk) => !chunk.windowOnly && chunk.summaryCovered);
-  const baselineResult = hasBaselineEligible
-    ? await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch)
-    : null;
-  const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
-  const baselineSchemaUnevaluated = baselineResult
-    ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)
-    : null;
-  const chunks = baselineResult
-    ? insightFollowUpChunks(detectorIds, {
-        deferred: baselineDeferred ?? undefined,
-        schemaUnevaluated: baselineSchemaUnevaluated ?? undefined,
-        hasBaseline: true,
-      })
-    : insightFollowUpChunks(detectorIds, { hasBaseline: false });
-  type FollowUpQueueEntry = {
-    ids: string[];
-    windowOnly: boolean;
-    fallbackChunks?: FollowUpQueueEntry[];
-  };
-  const windowChunks: FollowUpQueueEntry[] = chunks.filter((c) => c.windowOnly);
-  const summaryChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && c.summaryCovered);
-  const rawChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && !c.summaryCovered);
-  const colInfoFor = (ids: readonly string[]) => {
-    const cols = insightScanColumns([], ids);
-    return { key: cols.join(","), count: cols.length, set: new Set(cols) };
-  };
-  const splitRawByColumns = (chunk: { ids: string[] }): FollowUpQueueEntry[] => {
-    if (chunk.ids.length <= 1) return [{ ids: chunk.ids, windowOnly: false }];
-    const byCols = new Map<string, { ids: string[]; count: number }>();
-    for (const id of chunk.ids) {
-      const { key, count } = colInfoFor([id]);
-      const group = byCols.get(key);
-      if (group) group.ids.push(id);
-      else byCols.set(key, { ids: [id], count });
-    }
-    return [...byCols.values()]
-      .sort((a, b) => a.count - b.count)
-      .map(({ ids }) => ({ ids, windowOnly: false }));
-  };
-  const queue: FollowUpQueueEntry[] = [];
-  if (chunks.length > 1) {
-    if (windowChunks.length > 1 && (summaryChunks.length > 0 || rawChunks.length > 0)) {
-      queue.push({ ids: windowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: windowChunks });
-    } else {
-      queue.push(...windowChunks);
-    }
-    if (summaryChunks.length > 1) {
-      queue.push({ ids: summaryChunks.flatMap((c) => c.ids), windowOnly: false, fallbackChunks: summaryChunks });
-    } else {
-      queue.push(...summaryChunks);
-    }
-    for (const raw of rawChunks) {
-      const sub = splitRawByColumns(raw);
-      queue.push(sub.length > 1 ? { ids: raw.ids, windowOnly: false, fallbackChunks: sub } : raw);
-    }
-  } else if (chunks.length === 1 && !chunks[0].windowOnly && !chunks[0].summaryCovered) {
-    const sub = splitRawByColumns(chunks[0]);
-    if (sub.length > 1) queue.push(...sub);
-  }
-  const evaluated: FollowUpEnvelope[] = [];
-  const skipped: ReturnType<typeof insightsOverBudget>[] = [];
-  const failedColSets: Array<{ windowOnly: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
-  const initialUsedBaseline = baselineResult !== null
-    && !needsRawFingerprintBaseline(detectorIds)
-    && !detectorIds.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id));
-  let failedFullRangeFilesDetail: CloudBudgetDetail | null =
-    !initialUsedBaseline && error.detail.unit === "files" ? error.detail : null;
-  const budget: FollowUpBudget | undefined = boundedInsightsRequest(request, detectorIds)
-    ? { remaining: (followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES) - (followUpBudget?.measured ?? 0), measured: 0 }
-    : undefined;
-  while (queue.length > 0) {
-    const chunk = queue.shift()!;
-    let detail = error.detail;
-    let read: DuckDBReadContext | undefined;
-    if (budget && budget.remaining <= 0) {
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
-      continue;
-    }
-    const chunkBaseline: RollupResult | null =
-      chunk.windowOnly || !baselineResult || needsRawFingerprintBaseline(chunk.ids) ||
-      chunk.ids.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id))
-        ? null
-        : baselineResult;
-    if (!chunk.windowOnly && chunkBaseline === null && failedFullRangeFilesDetail) {
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
-      continue;
-    }
-    const chunkCols = colInfoFor(chunk.ids).set;
-    const supersetFailure = failedColSets.find(
-      (f) => (!chunk.windowOnly || f.windowOnly) && [...f.cols].every((col) => chunkCols.has(col)),
-    );
-    if (supersetFailure) {
-      if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1 && supersetFailure.detail.unit !== "files") {
-        queue.unshift(...chunk.fallbackChunks);
-        continue;
-      }
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
-      continue;
-    }
-    let chargeBudget = true;
-    try {
-      const headers = new Headers(request.headers);
-      if (chunk.windowOnly) headers.set("x-fla-insights-window-only", "1");
-      if (budget) budget.measured = 0;
-      const prepared = await prepareInsightsScan(new Request(request.url, {
-        method: request.method,
-        headers,
-        signal: request.signal,
-        body: JSON.stringify({ ...sharedBody, detectors: chunk.ids }),
-      }), entryMetaEpoch, budget, chunkBaseline);
-      assertAdapterEpoch(prepared, entryMetaEpoch);
-      read = cloudReadContext(prepared);
-      const initialRead = read;
-      read = undefined;
-      const response = await dispatchInsightsWithFallback(prepared, origin, initialRead, entryMetaEpoch, budget);
-      assertAdapterEpoch(prepared, entryMetaEpoch);
-      if (response?.ok) {
-        evaluated.push((await response.json()) as FollowUpEnvelope);
-        continue;
-      }
-    } catch (chunkError) {
-      const budgetError = chunkError instanceof CloudBudgetError
-        ? chunkError
-        : isDuckDbOomError(chunkError)
-          ? new CloudBudgetError(
-              chunkError instanceof Error ? chunkError.message : "Out of Memory Error",
-              { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
-            )
-          : null;
-      if (!budgetError) throw chunkError;
-      if (!chunk.windowOnly && chunkBaseline === null && budgetError.detail?.unit === "files") {
-        failedFullRangeFilesDetail = budgetError.detail;
-      }
-      if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1) {
-        if (!chunk.windowOnly && budgetError.detail?.unit === "files" && chunkBaseline === null) {
-          chargeBudget = false;
-          for (const sub of chunk.fallbackChunks) {
-            skipped.push(insightsOverBudget({ ...sharedBody, detectors: sub.ids } as OverBudgetBody, budgetError.detail));
-          }
-          continue;
-        }
-        chargeBudget = false;
-        if (chunkError instanceof CloudBudgetError && chunkError.detail) {
-          failedColSets.push({ windowOnly: chunk.windowOnly, cols: chunkCols, detail: chunkError.detail });
-        }
-        queue.unshift(...chunk.fallbackChunks);
-        continue;
-      }
-      // What this scan needs on top of the scans already read, against the whole follow-up budget.
-      detail = budget && budgetError.detail?.unit === "bytes"
-        ? {
-          unit: "bytes",
-          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
-          limit: FOLLOWUP_PROJECTION_BYTES,
-        }
-        : budgetError.detail ?? detail;
-      if (chunkError instanceof CloudBudgetError && detail) {
-        failedColSets.push({ windowOnly: chunk.windowOnly, cols: chunkCols, detail });
-      }
-    } finally {
-      read?.release?.();
-      if (budget && chargeBudget) budget.remaining -= budget.measured;
-    }
-    skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
-  }
-  if (evaluated.length === 0 && skipped.length === 0) {
-    console.warn(`fla: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
-    return jsonResponse(insightsOverBudget(sharedBody as OverBudgetBody, error.detail), request);
-  }
-  // Every scan covers the same selected window and baseline, so any envelope frames the answer.
-  const frame = evaluated[0] ?? skipped[0];
-  const envelopes = evaluated;
-  const byId = new Map<string, InsightCard>();
-  for (const card of [...envelopes, ...skipped].flatMap((envelope) => envelope.insights)) byId.set(card.id, card);
-  const unsupported = envelopes.flatMap((envelope) => envelope.unsupported_detectors ?? []);
-  const unavailable = envelopes.flatMap((envelope) => envelope.unavailable_detectors ?? []);
-  const unevaluated = new Map([...envelopes, ...skipped].flatMap((envelope) =>
-    (envelope.unevaluated_detectors ?? []).map((detector) => [detector.id, detector] as const)));
-  const unevaluatedIds = skipped.flatMap((envelope) => envelope.insights.map((card) => card.id));
-  if (unevaluatedIds.length) {
-    console.warn(`fla: /insights ${unevaluatedIds.join(", ")} not evaluated (evaluated ${
-      envelopes.flatMap((envelope) => envelope.insights.map((card) => card.id)).join(", ")}): ${error.message}`);
-  }
-  return jsonResponse({
-    ...build_insights_envelope(
-      INSIGHT_DEFINITIONS.map((d) => byId.get(d.id)).filter((c): c is InsightCard => Boolean(c)),
-      frame.window_start,
-      frame.window_end,
-      frame.baseline_start,
-      frame.baseline_end,
-      frame.window_hours,
-      frame.baseline_hours,
-      frame.window_total_requests ?? 0,
-    ),
-    unevaluated_detectors: INSIGHT_DEFINITIONS.flatMap(({ id }) => {
-      const detector = unevaluated.get(id);
-      return detector ? [detector] : [];
-    }),
-    ...(unsupported.length ? { unsupported_detectors: unsupported } : {}),
-    ...(unavailable.length ? { unavailable_detectors: unavailable } : {}),
-  }, request);
 }
 
 async function dispatchCloudUsageRequest(
@@ -4382,154 +3802,18 @@ async function dispatchCloudRequest(
     }
   }
 
-  if (pathname === "/api/insights" && (method === "POST" || method === "GET")) {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps } = resolveMaskIpsAndRole(params);
-    const insightServiceId =
-      typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
-    const hasEarliest = Object.hasOwn(params, "earliest_log_at");
-    let earliestLogAtMs: number | null = null;
-    const [extentsRes, insightFlags] = await Promise.all([
-      hasEarliest
-        ? Promise.resolve(null)
-        : fetchCloudMetadata("/api/log-extents", request.signal).catch(() => null),
-      typeof params.edge_only === "boolean"
-        ? Promise.resolve({ edge_only: params.edge_only })
-        : loadServiceRollupFlags(insightServiceId, request.signal),
-    ]);
-    if (hasEarliest) {
-      const parsed = typeof params.earliest_log_at === "string" ? Date.parse(params.earliest_log_at) : Number.NaN;
-      if (Number.isFinite(parsed)) earliestLogAtMs = parsed;
-    } else if (extentsRes?.ok) {
-      const extents = (await extentsRes.json().catch(() => null)) as { earliest_log_at?: string | null } | null;
-      const parsed = extents?.earliest_log_at ? Date.parse(extents.earliest_log_at) : Number.NaN;
-      if (Number.isFinite(parsed)) earliestLogAtMs = parsed;
-    }
-    const data = await queryCloudInsights(params as unknown as InsightsRequest, {
-      signal: request.signal,
-      maskIps,
-      edgeOnly: insightFlags.edge_only,
-      filters: filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined),
-      engine: read,
-      baseline: insightBaselines.get(request),
-      earliestLogAtMs,
-      windowOnly: request.headers.get("x-fla-insights-window-only") === "1",
-    });
-    return jsonResponse(data, request);
-  }
-
-  if (pathname === "/api/insights/cache-collapse-detail" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps } = resolveMaskIpsAndRole(params);
-    const data = await queryCloudCacheCollapse(
-      params as unknown as CacheCollapseDetailRequest,
-      { maskIps, signal: request.signal, engine: read },
-    );
-    return jsonResponse(data, request);
-  }
-
-  if (pathname === "/api/insights/patterns" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps } = resolveMaskIpsAndRole(params);
-    const serviceId =
-      typeof params.service_id === "string" && params.service_id
-        ? params.service_id
-        : url.searchParams.get("service_id");
-    const windowHrs = Number(params.window_size_hrs ?? params.windowSizeHrs ?? 1) || 1;
-    const baselineHrs = Number(params.baseline_hours ?? params.baselineHours ?? 24) || 24;
-    const endIso = String(params.end_time ?? params.clamp_end ?? params.clampEnd ?? new Date().toISOString());
-    const windowEndMs = Number.isFinite(Date.parse(endIso)) ? Date.parse(endIso) : Date.now();
-    const windowStartMs = windowEndMs - windowHrs * 3_600_000;
-    const baselineStartMs = windowStartMs - baselineHrs * 3_600_000;
-    const chunkPlan = chunkedScans.get(request);
-
-    let normalizedRows: Array<{
-      url: string;
-      w_count: number;
-      b_count: number;
-      sample_timestamps: number[];
-      sample_req_ids: string[];
-    }>;
-    if (chunkPlan) {
-      const byUrl = new Map<string, { w: number; b: number; ts: number[]; rids: string[] }>();
-      await runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
-        const presentCols = await chunkRead.getPresentColumns();
-        const svcClause =
-          serviceId && presentCols.has("service_id")
-            ? ` AND service_id = ${duckSqlString(serviceId)}`
-            : "";
-        const rows = await chunkRead.executeSql<Record<string, unknown>>(
-          `SELECT
-            url,
-            COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
-            COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
-            list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
-            list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
-          FROM requests
-          WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
-          GROUP BY url`,
-          [],
-          request.signal,
-        );
-        for (const r of rows) {
-          const u = String(r.url ?? "");
-          const cur = byUrl.get(u) ?? { w: 0, b: 0, ts: [], rids: [] };
-          cur.w += Number(r.w_count ?? 0);
-          cur.b += Number(r.b_count ?? 0);
-          if (cur.ts.length < 20 && Array.isArray(r.sample_timestamps)) {
-            for (const t of r.sample_timestamps) if (cur.ts.length < 20) cur.ts.push(Number(t));
-          }
-          if (cur.rids.length < 20 && Array.isArray(r.sample_req_ids)) {
-            for (const id of r.sample_req_ids) if (cur.rids.length < 20) cur.rids.push(String(id));
-          }
-          byUrl.set(u, cur);
-        }
-      });
-      normalizedRows = [...byUrl.entries()]
-        .sort((a, b) => (b[1].w + b[1].b) - (a[1].w + a[1].b))
-        .slice(0, 50000)
-        .map(([u, v]) => ({ url: u, w_count: v.w, b_count: v.b, sample_timestamps: v.ts, sample_req_ids: v.rids }));
-    } else {
-      const presentCols = await getPresentColumns();
-      const svcClause =
-        serviceId && presentCols.has("service_id")
-          ? ` AND service_id = ${duckSqlString(serviceId)}`
-          : "";
-      const rows = await executeSql(
-        `SELECT
-          url,
-          COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})::BIGINT AS w_count,
-          COUNT(*) FILTER (WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.floor(windowStartMs)})::BIGINT AS b_count,
-          list(ts_ms) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_timestamps,
-          list(rid) FILTER (WHERE ts_ms >= ${Math.floor(windowStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)})[1:20] AS sample_req_ids
-        FROM requests
-        WHERE ts_ms >= ${Math.floor(baselineStartMs)} AND ts_ms < ${Math.ceil(windowEndMs)} AND url IS NOT NULL${svcClause}
-        GROUP BY url
-        ORDER BY COUNT(*) DESC
-        LIMIT 50000`,
-        [],
-        request.signal,
-      );
-      normalizedRows = rows.map((r) => ({
-        url: String(r.url ?? ""),
-        w_count: Number(r.w_count ?? 0),
-        b_count: Number(r.b_count ?? 0),
-        sample_timestamps: Array.isArray(r.sample_timestamps) ? r.sample_timestamps.map(Number) : [],
-        sample_req_ids: Array.isArray(r.sample_req_ids) ? r.sample_req_ids.map(String) : [],
-      }));
-    }
-    const data = handlePatternsRequest(
-      { windowSizeHrs: windowHrs, baselineHours: baselineHrs },
-      normalizedRows,
-      maskIps,
-      windowStartMs,
-      windowEndMs,
-      normalizedRows.length >= 50000,
-    );
-    return jsonResponse(data, request);
-  }
-
-  return null;
+  return dispatchInsightsRequest(
+    {
+      request,
+      pathname,
+      searchParams,
+      method,
+      read,
+      executeSql,
+      getPresentColumns,
+    },
+    insightsAdapterDeps,
+  );
 }
 
 const TRANSIENT_JOB_ERRORS = new Set([
