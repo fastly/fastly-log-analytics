@@ -1,0 +1,2768 @@
+//! Summary Parquet writers and classification/normalization helpers.
+
+use super::accumulators::{
+    asset_type, contains_ci, count_key, ends_with_ci, lat, leg, min_opt, rank, sketch_ids, top,
+    top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol, FilterSlices,
+    FilteredAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg,
+    InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num,
+    Origin, OriginRow, OriginSeries, Overview, Quality, RowSlots, Rows, Series, Session,
+    ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+};
+use super::schema::{
+    fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, value_keep, Out,
+    ASSET_RULE_VERSION, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
+    FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP,
+    IP_TOP_K, METRO_CITY, MINUTE_MS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K,
+    SERIES_STEP_MS, SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K,
+    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+};
+use crate::ingest::arrow::{cell, col};
+use crate::ingest::cache_state::{self, Outcome};
+use crate::ingest::convert::{self, FastMap};
+use crate::ingest::hist::Hist;
+use crate::ingest::hll::{hash as hll_hash, Hll};
+use crate::ingest::request_plan;
+use arrow_array::{builder::BinaryBuilder, Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::file::metadata::KeyValue;
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// `security.ts` `buildReqHeaderBucketCaseSql`.
+fn header_bin(bytes: f64) -> &'static str {
+    match bytes {
+        b if b <= 256.0 => "0-256B",
+        b if b <= 1024.0 => "256B-1KB",
+        b if b <= 4096.0 => "1KB-4KB",
+        b if b <= 8192.0 => "4KB-8KB",
+        b if b <= 32768.0 => "8KB-32KB",
+        _ => ">32KB",
+    }
+}
+
+/// `assets.ts` classifies the path only, not extensions in a query or fragment.
+pub(super) fn asset_path(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+pub(super) fn url_asset_type(path: &str) -> &'static str {
+    let ends = |exts: &[&str]| exts.iter().any(|ext| ends_with_ci(path, ext));
+    if ends(&[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"]) {
+        "Images"
+    } else if ends(&[
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".zip", ".tar",
+        ".gz", ".tgz", ".rar", ".7z",
+    ]) {
+        "Documents"
+    } else if ends(&[".js", ".mjs", ".css"]) {
+        "JavaScript/CSS"
+    } else if ends(&[".woff", ".woff2", ".ttf", ".otf", ".eot"]) {
+        "Fonts"
+    } else if ends(&[".m3u8", ".ts", ".mp4", ".m4s", ".webm"]) {
+        "Video"
+    } else {
+        "API/Dynamic"
+    }
+}
+
+pub(super) fn url_compressible(path: &str) -> bool {
+    [".js", ".mjs", ".css", ".svg", ".html", ".json"]
+        .iter()
+        .any(|ext| ends_with_ci(path, ext))
+}
+
+pub(super) fn encoding_norm(encoding: Option<&str>) -> &str {
+    match encoding.unwrap_or("") {
+        "" => "uncompressed",
+        e if contains_ci(e, "br") => "br",
+        e if contains_ci(e, "gzip") => "gzip",
+        e if contains_ci(e, "zstd") => "zstd",
+        e => e,
+    }
+}
+
+pub(super) fn encoding_compressed(encoding: Option<&str>) -> bool {
+    let e = encoding.unwrap_or("");
+    ["gzip", "br", "deflate", "zstd"]
+        .iter()
+        .any(|c| e.eq_ignore_ascii_case(c))
+}
+
+/// Verified bots as /security counts them: each comma-delimited `VERIFIED-BOT.*`
+/// tag, matched case-insensitively and named without its prefix.
+pub(super) fn verified_bots(sig: &str) -> Vec<&str> {
+    const PREFIX: &str = "VERIFIED-BOT.";
+    sig.split(',')
+        .map(str::trim)
+        .filter_map(|tag| {
+            let (prefix, name) = tag.split_at_checked(PREFIX.len())?;
+            (prefix.eq_ignore_ascii_case(PREFIX) && !name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+/// `s` lowercased like DuckDB's `lower`, borrowed when it already is.
+fn lower(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        ascii_case(s, false)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+/// /security bot efficiency's user agents that never count as human referrals.
+const NOT_HUMAN: [&str; 9] = [
+    "bot",
+    "crawler",
+    "spider",
+    "slurp",
+    "archiver",
+    "scraper",
+    "externalagent",
+    "extended",
+    "headless",
+];
+
+fn is_crawler_ua(ua: &str) -> bool {
+    const TOKENS: [&str; 19] = [
+        "bot",
+        "crawler",
+        "spider",
+        "slurp",
+        "archiver",
+        "scraper",
+        "externalagent",
+        "extended",
+        "other",
+        "preview",
+        "headless",
+        "go-http-client",
+        "curl",
+        "wget",
+        "scrapy",
+        "aiohttp",
+        "httpx",
+        "okhttp",
+        "axios",
+    ];
+    if TOKENS.iter().any(|t| contains_ci(ua, t)) {
+        return true;
+    }
+    let ua_l = lower(ua);
+    let mut rest = ua_l.as_bytes();
+    while let Some(pos) = rest.windows(7).position(|w| w == b"python-") {
+        if rest.get(pos + 7).is_some_and(|&c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+        }) {
+            return true;
+        }
+        rest = &rest[pos + 7..];
+    }
+    false
+}
+
+/// `regexp_extract(ua_l, '([a-z0-9]+)-(?:user|externalfetcher)', 1)`: the first run of
+/// `[a-z0-9]` followed by `-user` or `-externalfetcher`, else ''.
+fn agent_stem(ua_l: &str) -> &str {
+    let b = ua_l.as_bytes();
+    let word = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut i = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        if b[i..].starts_with(b"-user") || b[i..].starts_with(b"-externalfetcher") {
+            return &ua_l[start..i];
+        }
+    }
+    ""
+}
+
+/// `regexp_extract(ref_l, 'https?://(?:www\.)?([^/.:;\s]+)', 1)` (RE2, leftmost first): the host's
+/// first label after the first `http://` or `https://` that has one, `www.` skipped when a label
+/// follows it, else ''.
+fn referer_stem(ref_l: &str) -> &str {
+    let b = ref_l.as_bytes();
+    let label = |from: usize| {
+        let end = b[from..]
+            .iter()
+            .position(|c| {
+                matches!(
+                    c,
+                    b'/' | b'.' | b':' | b';' | b' ' | b'\t' | b'\n' | 0x0c | b'\r'
+                )
+            })
+            .map_or(b.len(), |n| from + n);
+        &ref_l[from..end]
+    };
+    for p in 0..b.len() {
+        let after = if b[p..].starts_with(b"https://") {
+            p + 8
+        } else if b[p..].starts_with(b"http://") {
+            p + 7
+        } else {
+            continue;
+        };
+        if b[after..].starts_with(b"www.") {
+            let stem = label(after + 4);
+            if !stem.is_empty() {
+                return stem;
+            }
+        }
+        let stem = label(after);
+        if !stem.is_empty() {
+            return stem;
+        }
+    }
+    ""
+}
+
+/// /security bot efficiency's referral stem of one row (`buildSecurityBotEfficiencySql`
+/// `ref_extracted`), or `None` when the row is left out: no IP, no referral (a referer other than
+/// '' and '-', or an agent naming `-user` or `-externalfetcher`), a non-human agent, or no stem.
+pub fn ref_stem(ip: Option<&str>, ua: Option<&str>, referer: Option<&str>) -> Option<String> {
+    if ip.unwrap_or("").is_empty() {
+        return None;
+    }
+    let ua_l = lower(ua.unwrap_or(""));
+    let referer = referer.unwrap_or("");
+    let fetcher = ua_l.contains("-user") || ua_l.contains("-externalfetcher");
+    if (!fetcher && matches!(referer, "" | "-")) || NOT_HUMAN.iter().any(|w| ua_l.contains(w)) {
+        return None;
+    }
+    let stem = Some(agent_stem(&ua_l))
+        .filter(|s| fetcher && !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| referer_stem(&lower(referer)).to_owned());
+    (!stem.is_empty()).then_some(stem)
+}
+
+fn ref_stems(r: &Rows) -> Vec<(usize, String)> {
+    let referer = &r.net.referer;
+    r.live()
+        .filter_map(|i| {
+            let stem = ref_stem(cell(r.ip, i), cell(r.ua, i), referer.get(i, false))?;
+            Some((i, stem))
+        })
+        .collect()
+}
+
+/// /fastly-value's cache class of `COALESCE(NULLIF(cache_status, ''), cache, '')` by classified
+/// outcome: `HIT`, `MISS`, `PASS`, `SYNTH` (synthetic) or `ERROR`, '' when empty, else `OTHER`.
+fn cache_class(cache: &str) -> &'static str {
+    if cache_state::trim(cache).is_empty() {
+        return "";
+    }
+    match cache_state::classify(Some(cache)).outcome {
+        Outcome::Hit => "HIT",
+        Outcome::Miss => "MISS",
+        Outcome::Pass => "PASS",
+        Outcome::Synthetic => "SYNTH",
+        Outcome::Error => "ERROR",
+        Outcome::Other => "OTHER",
+    }
+}
+
+/// The sample order: FNV-1a 64 of the request id (or of the row's timestamp, URL, IP and
+/// position), halved to fit an `i64`.
+pub(super) fn sample_key(
+    req_id: Option<&str>,
+    ts: i64,
+    url: Option<&str>,
+    ip: Option<&str>,
+    at: usize,
+) -> i64 {
+    let h = match req_id {
+        Some(id) => compute_common::crypto::fnv1a64(id.bytes()),
+        None => compute_common::crypto::fnv1a64(
+            format!("{ts}|{}|{}|{at}", url.unwrap_or(""), ip.unwrap_or("")).into_bytes(),
+        ),
+    };
+    (h >> 1) as i64
+}
+
+/// The `keep` keys of `totals` with the most requests, ties by rendered value ascending.
+fn top_keys<K: Copy>(
+    totals: impl Iterator<Item = (K, i64, String)>,
+    keep: usize,
+) -> Vec<(K, String)> {
+    let mut ranked: Vec<(K, i64, String)> = totals.collect();
+    rank(
+        &mut ranked,
+        |a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)),
+        keep,
+    );
+    ranked.into_iter().map(|(k, _, s)| (k, s)).collect()
+}
+
+/// The service's custom card fields: batch columns outside the catalog, minus system-managed
+/// CMCD, RUM, edge, load-test (`lt_`) and request-id columns, which never get a dashboard card
+/// (fla v3).
+fn custom_fields(batches: &[&RecordBatch]) -> Vec<String> {
+    let catalog: Vec<&str> = convert::columns().iter().map(|c| c.id).collect();
+    let mut names: Vec<String> = Vec::new();
+    for b in batches {
+        for f in b.schema().fields() {
+            let name = f.name().as_str();
+            if !catalog.contains(&name)
+                && !fields().contains(&name)
+                && !crate::catalog::is_cloud_system_column(name)
+                && !name.starts_with('_')
+                && !names.iter().any(|n| n == name)
+            {
+                names.push(f.name().clone());
+            }
+        }
+    }
+    names.sort_unstable();
+    names
+}
+
+/// `s` in ASCII upper (or lower) case, borrowed when it already is.
+fn ascii_case(s: &str, upper: bool) -> Cow<'_, str> {
+    let wrong = |b: &u8| {
+        if upper {
+            b.is_ascii_lowercase()
+        } else {
+            b.is_ascii_uppercase()
+        }
+    };
+    if !s.bytes().any(|b| wrong(&b)) {
+        Cow::Borrowed(s)
+    } else if upper {
+        Cow::Owned(s.to_ascii_uppercase())
+    } else {
+        Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
+/// One `dim_totals` row: every request a field of `group` counted, and whether rows were cut.
+fn push_total(out: &mut Out, bucket: i64, group: &str, field: &str, total: i64, truncated: bool) {
+    out.push(&[
+        (C::Bundle, V::S("dim_totals")),
+        (C::Bucket, V::I(bucket)),
+        (C::FieldName, V::S(field)),
+        (C::Value, V::S(group)),
+        (C::Requests, V::I(total)),
+        (C::Truncated, V::B(truncated)),
+    ]);
+}
+
+/// `(bucket, value, row)` triples of one field.
+type TimedRows<'a, T> = Vec<(i64, Cow<'a, str>, T)>;
+
+/// Timed rows of one field kept to its `keep` values with the most requests over the window.
+fn top_timed<'a, T>(
+    rows: FastMap<(i64, Cow<'a, str>), T>,
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+) -> (TimedRows<'a, T>, i64, bool) {
+    let mut totals: FastMap<Cow<'a, str>, i64> = FastMap::default();
+    for ((_, v), t) in &rows {
+        *totals.entry(v.clone()).or_default() += requests(t);
+    }
+    let total = totals.values().sum();
+    let truncated = totals.len() > keep;
+    let kept = top_keys(
+        totals.into_iter().map(|(v, n)| ((), n, v.into_owned())),
+        keep,
+    );
+    let order: FastMap<&str, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(at, (_, v))| (v.as_str(), at))
+        .collect();
+    let mut out: Vec<(usize, i64, Cow<'a, str>, T)> = rows
+        .into_iter()
+        .filter_map(|((b, v), t)| Some((*order.get(v.as_ref())?, b, v, t)))
+        .collect();
+    out.sort_unstable_by_key(|r| (r.0, r.1));
+    (
+        out.into_iter().map(|(_, b, v, t)| (b, v, t)).collect(),
+        total,
+        truncated,
+    )
+}
+
+fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Series<'b>) {
+    let blobs = s.hists.each_ref().map(Hist::to_bytes);
+    let mut row = vec![
+        (C::Bundle, V::S("series5")),
+        (C::Bucket, V::I(bucket)),
+        (C::FieldName, V::S(field)),
+        (C::Value, V::S(value)),
+        (C::Requests, V::I(s.requests)),
+        (C::CacheStateV2Requests, V::I(s.requests)),
+        (C::Status5xx, V::I(s.s5)),
+        (C::RespBytesSum, V::I(s.bytes)),
+        (C::RttSum, V::I(s.rtt.0)),
+        (C::RttCount, V::I(s.rtt.1)),
+        (C::PlossSum, V::F(s.ploss.0)),
+        (C::PlossCount, V::I(s.ploss.1)),
+        (C::Label, opt_s(s.label)),
+    ];
+    push_hists(&mut row, &HIST_COLS, &blobs);
+    out.push(&row);
+}
+
+/// `(sample_key, timestamp, batch, row)` of a `sample` row.
+type SampleAt = (i64, i64, usize, usize);
+
+/// The v3 rows (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`,
+/// `origin`, `urls`, `quality`, `filtered_rollups`, and their `dim_totals`) in one pass over the
+/// rows, returning `sample` rows in order for [`write_sample`].
+fn write_v3<'a>(
+    rows: &[Rows<'a>],
+    bucket: i64,
+    out: &mut Out,
+    filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
+) -> (
+    Vec<SampleAt>,
+    [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
+) {
+    const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
+    let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
+    let dim_at = |name: &str| DIMS.iter().position(|d| *d == name).expect("a dim");
+    let (country_at, asn_at, city_at, proto_at) = (
+        dim_at("country"),
+        dim_at("asn"),
+        dim_at("city"),
+        dim_at("proto"),
+    );
+    let field_at = FIELD_DIMS.map(dim_at);
+    let mut overall: BTreeMap<i64, Series> = BTreeMap::new();
+    let mut by_proto: FastMap<(i64, Cow<str>), Series> = FastMap::default();
+    let mut by_asn: FastMap<(i64, Cow<str>), Series> = FastMap::default();
+    let mut header_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
+    let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
+    // `[asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
+    let mut assets: FastMap<(&str, Cow<str>, &str, bool, bool), Asset> = FastMap::default();
+    // Max-heap of the smallest sample keys: (key, ts, batch, row).
+    let mut sample: std::collections::BinaryHeap<SampleAt> =
+        std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
+    let mut transport = Transport::default();
+    let mut by_transport: FastMap<Cow<str>, Transport> = FastMap::default();
+    let mut by_connection: FastMap<&str, Transport> = FastMap::default();
+    let mut origin_all = Origin::default();
+    let mut origin_legs: FastMap<Cow<str>, Origin> = FastMap::default();
+    let mut origin_pops: FastMap<Cow<str>, Origin> = FastMap::default();
+    let mut origin_series: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
+    let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
+    let mut by_raw_asn: FastMap<Cow<str>, UrlAgg> = FastMap::default();
+    let mut ttl_buckets: FastMap<&'static str, i64> = FastMap::default();
+    let mut map_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
+    let mut metro_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
+    let mut quality = Quality::default();
+    let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
+    let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
+    let mut filtered: [FastMap<Cow<str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()] =
+        Default::default();
+
+    for (at, r) in rows.iter().enumerate() {
+        let c = &r.net;
+        let connection: Option<&StringArray> = col(r.batch, "transport");
+        let source: Option<&StringArray> = col(r.batch, "_fla_source_fields_v1");
+        let mut previous_source = None;
+        let mut retrans_captured = false;
+        let field_cols = FIELD_DIMS.map(|d| FieldCol::resolve(r.batch, d));
+        let filter_cols = &filter_cols[at];
+        let (url_col, asn_col, pop_col) = (
+            FieldCol::resolve(r.batch, "url"),
+            FieldCol::resolve(r.batch, "asn"),
+            FieldCol::resolve(r.batch, "pop"),
+        );
+        for i in r.live() {
+            let marker = cell(source, i);
+            if marker != previous_source {
+                previous_source = marker;
+                retrans_captured = marker
+                    .is_some_and(|value| crate::catalog::source_marker_has_field(value, "retrans"));
+            }
+            let ts = r.ts.value(i);
+            let step = ts.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
+            let status = cell(r.status, i);
+            let cache = cell(r.cache, i);
+            let ttfb = cell(r.ttfb, i);
+            let elapsed = cell(r.elapsed, i);
+            let ottfb = cell(r.ottfb, i);
+            let rtt = c.rtt.get(i).map(|v| v.round() as i64);
+            let as_name = c.as_name.get(i, false);
+            let (country, city) = (c.country.get(i, false), c.city.get(i, false));
+            let n = Net {
+                status,
+                s5: status.is_some_and(|s| (500..=599).contains(&s)),
+                cache: cache_state::classify(cache),
+                bytes: cell(r.resp_bytes, i).unwrap_or(0),
+                lat_us: ottfb.map(|v| v as f64).or_else(|| ttfb.map(|t| t * 1e6)),
+                ost: cell(r.ost, i),
+                rtt,
+                ploss: c.ploss.get(i),
+                cwnd: c.cwnd.get(i),
+                rttvar: c.rttvar.get(i),
+                retrans: c.retrans.get(i).is_some_and(|v| v > 0.0),
+                geo: c.lat.get(i).zip(c.lon.get(i)),
+                metro: c.metro.get(i).and_then(|v| {
+                    let n = v.trunc();
+                    (n > 0.0 && n == v && n <= i64::MAX as f64).then_some(n as i64)
+                }),
+                as_name,
+                country: country.unwrap_or("Unknown"),
+                city: city.unwrap_or("Unknown"),
+                proto: c.proto.get(i, false).unwrap_or("Other"),
+                asn: c.asn.get(i).map_or(0, |v| v as i64),
+                lat: [
+                    lat(ttfb_us(ttfb)),
+                    lat(elapsed),
+                    lat(rtt),
+                    lat(ottfb),
+                    lat(cell(r.ottlb, i)),
+                ],
+            };
+
+            for (k, col) in field_at.iter().zip(&field_cols) {
+                if let Some(col) = col {
+                    col.for_each_key(i, true, |key| {
+                        dims[*k]
+                            .entry(DimKey::K(key))
+                            .or_default()
+                            .add(&n, false, false);
+                    });
+                }
+            }
+            dims[country_at]
+                .entry(DimKey::K(Key::S(n.country)))
+                .or_default()
+                .add(&n, false, false);
+            dims[asn_at]
+                .entry(DimKey::K(Key::I(n.asn)))
+                .or_default()
+                .add(&n, false, true);
+            dims[city_at]
+                .entry(DimKey::City(n.country, n.city))
+                .or_default()
+                .add(&n, true, false);
+            dims[proto_at]
+                .entry(DimKey::K(Key::S(n.proto)))
+                .or_default()
+                .add(&n, false, false);
+
+            overall.entry(step).or_default().add(&n, false);
+            by_proto
+                .entry((step, Cow::Borrowed(n.proto)))
+                .or_default()
+                .add(&n, false);
+            by_asn
+                .entry((step, Cow::Owned(n.asn.to_string())))
+                .or_default()
+                .add(&n, true);
+            if let Some(city) = city {
+                map_cells.entry((step, country, city)).or_default().add(&n);
+                if n.metro.is_some() {
+                    metro_cells
+                        .entry((step, country, city))
+                        .or_default()
+                        .add(&n);
+                }
+            }
+
+            quality.requests += 1;
+            if let Some(e) = c.tp_elapsed.get(i).filter(|e| *e > 0.0) {
+                quality.throughput.0 += c.body.get(i).unwrap_or(0.0) * 8.0 / e;
+                quality.throughput.1 += 1;
+            }
+            if let Some(country) = country {
+                let q = quality_regions
+                    .entry((country, c.region.get(i, false).unwrap_or("Unknown")))
+                    .or_default();
+                q.requests += 1;
+                if let Some(r) = n.rtt {
+                    q.rtt.0 += r;
+                    q.rtt.1 += 1;
+                }
+            }
+            let (client_ploss, client_rttvar) = (c.client_ploss.get(i), c.client_rttvar.get(i));
+            if client_ploss.is_some() || client_rttvar.is_some() {
+                let q = quality_asns.entry(n.asn).or_default();
+                q.requests += 1;
+                if let Some(p) = client_ploss {
+                    q.ploss.0 += p;
+                    q.ploss.1 += 1;
+                }
+                if let Some(v) = client_rttvar {
+                    q.rttvar.0 += v;
+                    q.rttvar.1 += 1;
+                }
+            }
+
+            if let Some(h) = c.header.get(i) {
+                *header_bins
+                    .entry((step, Cow::Borrowed(header_bin(h))))
+                    .or_default() += 1;
+            }
+            if let Some(sig) = cell(c.waf_sig, i) {
+                for bot in verified_bots(sig) {
+                    *bot_bins.entry((step, Cow::Borrowed(bot))).or_default() += 1;
+                }
+            }
+
+            let url = c.url.get(i, false);
+            let path = asset_path(url.unwrap_or(""));
+            let encoding = c.encoding.get(i, true);
+            let a = assets
+                .entry((
+                    url_asset_type(path),
+                    ascii_case(c.cache.get(i, true).unwrap_or("UNKNOWN"), true),
+                    encoding_norm(encoding),
+                    encoding_compressed(encoding),
+                    url_compressible(path),
+                ))
+                .or_default();
+            a.requests += 1;
+            a.bytes += c.body.get(i).map_or(0, |v| v as i64);
+            a.ttfb_ms += c.ttfb_ms.get(i).unwrap_or(0.0);
+            let origin = c.origin_ms.get(i).unwrap_or(0.0);
+            a.origin_ms += origin;
+            a.origin_requests += i64::from(origin > 0.0);
+
+            let ottlb = cell(r.ottlb, i);
+            let origin_lat = if ottfb.is_none() && n.cache.no_origin() {
+                None
+            } else {
+                lat(n.lat_us.map(|v| v.round() as i64))
+            };
+            let edge = cell(r.edge, i);
+            let elapsed_lat = n.lat[1];
+            let (body, t_rtt, rate) = (
+                c.body.get(i).map_or(0, |v| v as i64),
+                lat(c.transport_rtt.get(i).map(|v| v.round() as i64)),
+                c.delivery.get(i),
+            );
+            transport.add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
+            by_transport
+                .entry(Cow::Borrowed(
+                    c.transport_proto.get(i, false).unwrap_or("Unknown"),
+                ))
+                .or_default()
+                .add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
+            let connection = match cell(connection, i) {
+                Some("tcp") => "tcp",
+                Some("quic") => "quic",
+                _ => "Unknown",
+            };
+            let retrans = (connection == "tcp" && retrans_captured)
+                .then(|| c.captured_retrans.counter(i))
+                .flatten();
+            by_connection
+                .entry(connection)
+                .or_default()
+                .add(0, None, None, None, retrans);
+            for (k, col) in filter_cols.iter().enumerate() {
+                if let Some(col) = col {
+                    col.for_each_key(i, true, |key| {
+                        filtered[k]
+                            .entry(key.render())
+                            .or_default()
+                            .add(&n, elapsed, rate);
+                    });
+                }
+            }
+            if let Some(raw_ct) = c.content_type.get(i, true) {
+                let base = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
+                if !base.is_empty() {
+                    filtered[CONTENT_TYPE_ROLLUP_IDX]
+                        .entry(ascii_case(base, false))
+                        .or_default()
+                        .add(&n, elapsed, rate);
+                }
+            }
+            if let Some(latency) = origin_lat {
+                let o = OriginRow {
+                    lat: latency,
+                    miss: n.cache.outcome == Outcome::Miss,
+                    pass: n.cache.outcome == Outcome::Pass,
+                    ost: n.ost,
+                    ottlb,
+                    overhead: elapsed.zip(ottlb).map(|(e, l)| e - l),
+                    obytes: c.obytes.get(i).map(|v| v.round() as i64),
+                };
+                origin_all.add(&o, true);
+                origin_legs
+                    .entry(Cow::Borrowed(leg(edge)))
+                    .or_default()
+                    .add(&o, false);
+                if let Some(col) = &pop_col {
+                    col.for_each_key(i, true, |key| {
+                        origin_pops.entry(key.render()).or_default().add(&o, false);
+                    });
+                }
+            }
+            let s = origin_series
+                .entry((
+                    ts.div_euclid(MINUTE_MS) * MINUTE_MS,
+                    Cow::Borrowed(leg(edge)),
+                ))
+                .or_default();
+            s.requests += 1;
+            if let Some((v, slot)) = origin_lat {
+                s.lat.add_slot(v, slot);
+            }
+            if let Some((v, slot)) = n.lat[4] {
+                s.ottlb.add_slot(v, slot);
+            }
+            if let Some(col) = &url_col {
+                col.for_each_key(i, false, |key| {
+                    let rendered = key.render();
+                    let trimmed = rendered.trim();
+                    let url_key = if trimmed.len() == rendered.len() {
+                        rendered
+                    } else {
+                        Cow::Owned(trimmed.to_owned())
+                    };
+                    by_url
+                        .entry(url_key)
+                        .or_default()
+                        .add(origin_lat, elapsed_lat);
+                });
+            }
+            if let Some(col) = &asn_col {
+                col.for_each_key(i, false, |key| {
+                    by_raw_asn
+                        .entry(key.render())
+                        .or_default()
+                        .add(None, elapsed_lat);
+                });
+            }
+            if let Some(ttl) = c.ttl.get(i) {
+                *ttl_buckets.entry(ttl_bucket(ttl)).or_default() += 1;
+            }
+
+            if ttfb.is_some() {
+                let key = sample_key(c.req_id.get(i, false), ts, url, cell(r.ip, i), i);
+                let entry = (key, ts, at, i);
+                if sample.len() < SAMPLE_K {
+                    sample.push(entry);
+                } else if sample.peek().is_some_and(|top| entry < *top) {
+                    sample.pop();
+                    sample.push(entry);
+                }
+            }
+        }
+    }
+
+    for (k, dim) in DIMS.iter().enumerate() {
+        let map = std::mem::take(&mut dims[k]);
+        let total: i64 = map.values().map(|d| d.requests).sum();
+        let truncated = map.len() > DIM_K;
+        let mut ranked: Vec<(DimKey, i64, String)> = Vec::new();
+        let mut values: FastMap<DimKey, Dim> = map;
+        for (key, d) in &values {
+            ranked.push((*key, d.requests, key.render().into_owned()));
+        }
+        let kept = top_keys(ranked.into_iter(), DIM_K);
+        push_total(out, bucket, "dims", dim, total, truncated);
+        for (key, value) in &kept {
+            let d = values.remove(key).expect("a ranked key");
+            let blobs = d.hists.each_ref().map(Hist::to_bytes);
+            let mut row = vec![
+                (C::Bundle, V::S("dims")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(dim)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(d.requests)),
+                (C::CacheStateV2Requests, V::I(d.requests)),
+                (C::Errors, V::I(d.errors)),
+                (C::CacheHits, V::I(d.hits)),
+                (C::MissRequests, V::I(d.misses)),
+                (C::RespBytesSum, V::I(d.bytes)),
+                (C::LatUsSum, V::F(d.lat.0)),
+                (C::LatUsCount, V::I(d.lat.1)),
+                (C::Ost5xxCount, V::I(d.ost5)),
+                (C::OstTotalCount, V::I(d.ost)),
+                (C::RttSum, V::I(d.rtt.0)),
+                (C::RttCount, V::I(d.rtt.1)),
+                (C::PlossSum, V::F(d.ploss.0)),
+                (C::PlossCount, V::I(d.ploss.1)),
+                (C::Status5xx, V::I(d.s5)),
+                (C::CwndSum, V::F(d.cwnd.0)),
+                (C::CwndCount, V::I(d.cwnd.1)),
+                (C::RttvarSum, V::F(d.rttvar.0)),
+                (C::RttvarCount, V::I(d.rttvar.1)),
+                (C::RetransCount, V::I(d.retrans)),
+                (C::Label, opt_s(d.label)),
+            ];
+            if let Some((la, lo, n)) = d.geo {
+                row.extend([
+                    (C::LatSum, V::F(la)),
+                    (C::LonSum, V::F(lo)),
+                    (C::GeoCount, V::I(n)),
+                ]);
+            }
+            let cols = DIM_HISTS.map(|h| HIST_COLS[h]);
+            push_hists(&mut row, &cols, &blobs);
+            out.push(&row);
+        }
+    }
+    drop(dims);
+
+    let total: i64 = overall.values().map(|s| s.requests).sum();
+    push_total(out, bucket, "series5", "overall", total, false);
+    for (step, s) in &overall {
+        series_row(out, *step, "overall", "", s);
+    }
+    drop(overall);
+    let (proto, total, truncated) = top_timed(by_proto, |s| s.requests, DIM_K);
+    push_total(out, bucket, "series5", "proto", total, truncated);
+    for (step, value, s) in &proto {
+        series_row(out, *step, "proto", value, s);
+    }
+    drop(proto);
+    let (asn, total, truncated) = top_timed(by_asn, |s| s.requests, SERIES_ASN_K);
+    push_total(out, bucket, "series5", "asn", total, truncated);
+    for (step, value, s) in &asn {
+        series_row(out, *step, "asn", value, s);
+    }
+    drop(asn);
+    for (field, cells) in [("city", map_cells), (METRO_CITY, metro_cells)] {
+        let cells: FastMap<(i64, Cow<str>), MapCell> = cells
+            .into_iter()
+            .map(|((step, country, city), cell)| {
+                let key = serde_json::to_string(&(country, city)).expect("strings serialize");
+                ((step, Cow::Owned(key)), cell)
+            })
+            .collect();
+        let (cities, total, truncated) = top_timed(cells, |c| c.requests, SERIES_CITY_K);
+        push_total(out, bucket, "series5", field, total, truncated);
+        for (step, value, cell) in &cities {
+            cell.push(out, *step, field, value);
+        }
+    }
+    // Accumulated per minute; the five-minute rows merge them.
+    let mut origin_series5: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
+    for ((minute, value), s) in &origin_series {
+        let step = minute.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
+        let into = origin_series5.entry((step, value.clone())).or_default();
+        into.requests += s.requests;
+        into.lat.merge(&s.lat);
+        into.ottlb.merge(&s.ottlb);
+    }
+    for (name, series) in [("series5", origin_series5), ("series1", origin_series)] {
+        let (legs, total, truncated) = top_timed(series, |s| s.requests, DIM_K);
+        push_total(out, bucket, name, "origin", total, truncated);
+        for (step, value, s) in &legs {
+            let blobs = [&s.lat, &s.ottlb].map(Hist::to_bytes);
+            let mut row = vec![
+                (C::Bundle, V::S(name)),
+                (C::Bucket, V::I(*step)),
+                (C::FieldName, V::S("origin")),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(s.requests)),
+                (C::CacheStateV2Requests, V::I(s.requests)),
+            ];
+            push_hists(&mut row, &[C::TtfbHist, C::OttlbHist], &blobs);
+            out.push(&row);
+        }
+    }
+
+    for (field, bins) in [("req_header_size", header_bins), ("verified_bot", bot_bins)] {
+        let (kept, total, truncated) = top_timed(bins, |n| *n, DIM_K);
+        push_total(out, bucket, "bins", field, total, truncated);
+        for (step, value, n) in &kept {
+            out.push(&[
+                (C::Bundle, V::S("bins")),
+                (C::Bucket, V::I(*step)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(*n)),
+            ]);
+        }
+    }
+
+    let total: i64 = assets.values().map(|a| a.requests).sum();
+    let truncated = assets.len() > DIM_K;
+    let kept = top_keys(
+        assets.iter().map(|(k, a)| {
+            let value = serde_json::to_string(&(
+                k.0,
+                k.1.as_ref(),
+                k.2,
+                u8::from(k.3),
+                u8::from(k.4),
+                ASSET_RULE_VERSION,
+            ))
+            .expect("strings serialize");
+            (k, a.requests, value)
+        }),
+        DIM_K,
+    );
+    push_total(out, bucket, "assets", "asset", total, truncated);
+    for (key, value) in &kept {
+        let a = &assets[*key];
+        out.push(&[
+            (C::Bundle, V::S("assets")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("asset")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(a.requests)),
+            (C::RespBytesSum, V::I(a.bytes)),
+            (C::TtfbSum, V::F(a.ttfb_ms)),
+            (C::OriginWaitSum, V::F(a.origin_ms)),
+            (C::OriginRequests, V::I(a.origin_requests)),
+        ]);
+    }
+    drop(kept);
+    drop(assets);
+
+    push_total(
+        out,
+        bucket,
+        "transport",
+        "overall",
+        transport.requests,
+        false,
+    );
+    transport.push(out, bucket, "overall", "");
+    let (kept, total, truncated) = top_untimed(by_transport, |t| t.requests, DIM_K);
+    push_total(out, bucket, "transport", "proto", total, truncated);
+    for (value, t) in &kept {
+        t.push(out, bucket, "proto", value);
+    }
+    drop(kept);
+
+    push_total(
+        out,
+        bucket,
+        "transport",
+        "connection",
+        transport.requests,
+        false,
+    );
+    for (connection, values) in by_connection {
+        values.push(out, bucket, "connection", connection);
+    }
+
+    push_total(out, bucket, "origin", "overall", origin_all.requests, false);
+    origin_all.push(out, bucket, "overall", "", true);
+    for (field, map) in [("edge", origin_legs), ("pop", origin_pops)] {
+        let (kept, total, truncated) = top_untimed(map, |o| o.requests, DIM_K);
+        push_total(out, bucket, "origin", field, total, truncated);
+        for (value, o) in &kept {
+            o.push(out, bucket, field, value, false);
+        }
+    }
+
+    let (kept_urls, url_total, url_truncated) = top_urls(by_url, URL_K, 5);
+    push_total(out, bucket, "urls", "url", url_total, url_truncated);
+    for (value, u) in &kept_urls {
+        u.push(out, bucket, "url", value);
+    }
+    let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn, DIM_K, 10);
+    push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
+    for (value, u) in &kept_asns {
+        u.push(out, bucket, "asn", value);
+    }
+    let ttl_total: i64 = ttl_buckets.values().sum();
+    push_total(out, bucket, "urls", "ttl_bucket", ttl_total, false);
+    for (value, n) in &ttl_buckets {
+        out.push(&[
+            (C::Bundle, V::S("urls")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ttl_bucket")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(*n)),
+            (C::CacheStateV2Requests, V::I(*n)),
+        ]);
+    }
+
+    push_total(out, bucket, "quality", "overall", quality.requests, false);
+    quality.push(out, bucket, "overall", "");
+    let regions: FastMap<Cow<str>, Quality> = quality_regions
+        .into_iter()
+        .map(|(key, q)| {
+            let key = serde_json::to_string(&key).expect("strings serialize");
+            (Cow::Owned(key), q)
+        })
+        .collect();
+    let asns: FastMap<Cow<str>, Quality> = quality_asns
+        .into_iter()
+        .map(|(asn, q)| (Cow::Owned(asn.to_string()), q))
+        .collect();
+    for (field, map) in [("asn", asns), ("region", regions)] {
+        let (kept, total, truncated) = top_untimed(map, |q| q.requests, DIM_K);
+        push_total(out, bucket, "quality", field, total, truncated);
+        for (value, q) in &kept {
+            q.push(out, bucket, field, value);
+        }
+    }
+
+    (sample.into_sorted_vec(), filtered)
+}
+
+fn ttl_bucket(ttl: f64) -> &'static str {
+    if ttl < 60.0 {
+        "< 60s"
+    } else if ttl < 3600.0 {
+        "1m - 1h"
+    } else if ttl < 86400.0 {
+        "1h - 1d"
+    } else {
+        "> 1d"
+    }
+}
+
+fn write_filtered_rollups(
+    mut filtered: [FastMap<Cow<'_, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
+    bucket: i64,
+    out: &mut Out,
+) {
+    for (k, &field) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
+        let map = std::mem::take(&mut filtered[k]);
+        let (kept, total, truncated) = top_untimed(map, |a| a.requests, filtered_rollup_cap(field));
+        push_total(out, bucket, "filtered_rollups", field, total, truncated);
+        for (value, agg) in &kept {
+            agg.push(out, bucket, field, value);
+        }
+    }
+}
+
+fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
+    type AssetUrlKey<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
+    let mut large: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
+    let mut low: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
+    for r in rows {
+        let c = &r.net;
+        for i in r.live() {
+            let asset_url: Cow<'_, str> = Cow::Owned(c.url.get(i, false).unwrap_or("/").to_owned());
+            let kind: Cow<'_, str> = Cow::Borrowed(asset_type(
+                c.asset_type.get(i, true),
+                c.content_type.get(i, false),
+                Some(asset_url.as_ref()),
+            ));
+            let encoding: Cow<'_, str> = Cow::Owned(
+                ascii_case(c.encoding.get(i, true).unwrap_or("unknown"), false).into_owned(),
+            );
+            let normalized_cache: Cow<'_, str> =
+                Cow::Owned(ascii_case(c.cache.get(i, false).unwrap_or("OTHER"), true).into_owned());
+            let large_key = (asset_url.clone(), kind.clone(), encoding);
+            if matches!(large_key.2.as_ref(), "none" | "identity")
+                && matches!(large_key.1.as_ref(), "JavaScript" | "CSS" | "HTML" | "JSON")
+            {
+                let entry = large.entry(large_key).or_default();
+                entry.large_requests += 1;
+                entry.large_bytes += c.body.get(i).unwrap_or(0.0) as i64;
+                if let Some(status) = cell(r.status, i) {
+                    entry.large_status =
+                        Some(entry.large_status.map_or(status, |min| min.min(status)));
+                }
+            }
+            if !cache_state::classify(Some(&normalized_cache)).is_hit() {
+                if let Some(ttl) = c.ttl.get(i).filter(|ttl| *ttl < 3600.0) {
+                    let entry = low.entry((asset_url, kind, normalized_cache)).or_default();
+                    entry.low_requests += 1;
+                    entry.low_ttl += ttl;
+                }
+            }
+        }
+    }
+    for (field, map) in [("large", large), ("low_ttl", low)] {
+        let total: i64 = map
+            .values()
+            .map(|a| {
+                if field == "large" {
+                    a.large_requests
+                } else {
+                    a.low_requests
+                }
+            })
+            .sum();
+        let mut ranked: Vec<_> = map.into_iter().collect();
+        let truncated = ranked.len() > ASSET_URL_K;
+        rank(
+            &mut ranked,
+            |a, b| {
+                let ar = if field == "large" {
+                    a.1.large_requests
+                } else {
+                    a.1.low_requests
+                };
+                let br = if field == "large" {
+                    b.1.large_requests
+                } else {
+                    b.1.low_requests
+                };
+                br.cmp(&ar).then_with(|| a.0.cmp(&b.0))
+            },
+            ASSET_URL_K,
+        );
+        push_total(out, bucket, "asset_urls", field, total, truncated);
+        for ((url, kind, value), a) in ranked {
+            let key = serde_json::to_string(&[url.as_ref(), kind.as_ref(), value.as_ref()])
+                .expect("strings serialize");
+            let requests = if field == "large" {
+                a.large_requests
+            } else {
+                a.low_requests
+            };
+            let mut row = vec![
+                (C::Bundle, V::S("asset_urls")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(&key)),
+                (C::Requests, V::I(requests)),
+                (C::CacheStateV2Requests, V::I(requests)),
+            ];
+            if field == "large" {
+                row.extend([
+                    (C::RespBytesSum, V::I(a.large_bytes)),
+                    (C::StatusMin, a.large_status.map_or(V::Null, V::I)),
+                ]);
+            } else {
+                row.push((C::TtlSum, V::F(a.low_ttl)));
+            }
+            out.push(&row);
+        }
+    }
+}
+
+fn write_sample(rows: &[Rows], sample: Vec<SampleAt>, out: &mut Out) {
+    for (key, ts, at, i) in sample {
+        let r = &rows[at];
+        out.push(&[
+            (C::Bundle, V::S("sample")),
+            (C::Bucket, V::I(ts)),
+            (C::Value, opt_s(cell(r.cache, i))),
+            (C::TtfbSum, cell(r.ttfb, i).map_or(V::Null, V::F)),
+            (C::ElapsedUs, cell(r.elapsed, i).map_or(V::Null, V::I)),
+            (C::OttfbUs, cell(r.ottfb, i).map_or(V::Null, V::I)),
+            (
+                C::RttSum,
+                r.net.rtt.get(i).map_or(V::Null, |v| V::I(v.round() as i64)),
+            ),
+            (C::SampleKey, V::I(key)),
+        ]);
+    }
+}
+
+/// The /security and /fastly-value rows in one pass over the rows, each with its `dim_totals`:
+/// - `header_ip` `ip`: the largest request header (`value_max`) per non-empty IP, top
+///   [`HEADER_IP_K`] (/security top IPs by header size);
+/// - `bot_ua` `ua`: response bytes, requests and requests with a non-empty IP per non-empty user
+///   agent, top [`DIM_K`] by bytes (/security bot efficiency and well-known bots);
+/// - `tls_fp` `fp`: requests and proxied requests per `COALESCE(NULLIF(ja3, ''), NULLIF(ja4, ''))`,
+///   and `fp_country` the requests per JSON `[fp, country]`, each top [`TLS_FP_K`] (/security
+///   threat intel);
+/// - `value`: per UTC day, [`VALUE_FIELDS`] (/fastly-value caching, performance, security, bots
+///   and Image Optimizer);
+/// - `proxy` `sample`: the [`SAMPLE_K`] rows with an RTT minimum and the smallest `sample_key`
+///   (the zero-padded value), with /security proxies' columns.
+fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
+    let mut header_ips: FastMap<Cow<str>, i64> = FastMap::default();
+    let mut header_rows = 0i64;
+    let mut uas: FastMap<Cow<str>, Tally> = FastMap::default();
+    let mut fps: FastMap<Cow<str>, Tally> = FastMap::default();
+    let mut fp_countries: FastMap<(&str, &str), Tally> = FastMap::default();
+    let mut values: [FastMap<(i64, Cow<str>), ValueAgg>; 7] = Default::default();
+    let mut pairs: FastMap<(i64, &str, &str), ValueAgg> = FastMap::default();
+    let mut proxy: std::collections::BinaryHeap<(i64, usize, usize)> =
+        std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
+    let mut proxy_rows = 0i64;
+    for (at, r) in rows.iter().enumerate() {
+        let c = &r.net;
+        for i in r.live() {
+            let day = r.ts.value(i).div_euclid(DAY_MS) * DAY_MS;
+            let ip = cell(r.ip, i).filter(|s| !s.is_empty());
+            if let (Some(ip), Some(h)) = (ip, c.header.get(i)) {
+                header_rows += 1;
+                let h = h as i64;
+                header_ips
+                    .entry(Cow::Borrowed(ip))
+                    .and_modify(|m| *m = (*m).max(h))
+                    .or_insert(h);
+            }
+            if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
+                let t = uas.entry(Cow::Borrowed(ua)).or_default();
+                t.requests += 1;
+                t.bytes += cell(r.resp_bytes, i).unwrap_or(0);
+                t.count += i64::from(ip.is_some());
+            }
+            let fp = c
+                .ja3
+                .get(i, true)
+                .or_else(|| cell(r.ja4, i).filter(|s| !s.is_empty()));
+            if let Some(fp) = fp {
+                let t = fps.entry(Cow::Borrowed(fp)).or_default();
+                t.requests += 1;
+                t.count += i64::from(c.p_type.get(i, true).is_some());
+                if let Some(country) = cell(r.country, i) {
+                    fp_countries.entry((fp, country)).or_default().requests += 1;
+                }
+            }
+
+            let class = c.cache.get(i, true).map_or("", cache_class);
+            let body = c.body.get(i);
+            let edge = cell(r.edge, i);
+            let v = values[0].entry((day, Cow::Borrowed(class))).or_default();
+            v.add_body(body);
+            if let Some(e) = c.tp_elapsed.get(i) {
+                v.elapsed.0 += e;
+                v.elapsed.1 += 1;
+            }
+            if edge == Some(false) {
+                values[1]
+                    .entry((day, Cow::Borrowed(class)))
+                    .or_default()
+                    .requests += 1;
+            }
+            let out_format = c.out_format.get(i, true);
+            if out_format.is_some() {
+                values[2]
+                    .entry((day, Cow::Borrowed(leg(edge))))
+                    .or_default()
+                    .add_body(body);
+            }
+            let io = c.io_in.get(i).zip(c.io_out.get(i));
+            if let Some((io_in, io_out)) = io {
+                let v = values[3].entry((day, Cow::Borrowed(""))).or_default();
+                v.requests += 1;
+                v.io.0 += io_in as i64;
+                v.io.1 += io_out as i64;
+            }
+            if let Some(name) = c.bot_name.get(i, true) {
+                values[4]
+                    .entry((day, Cow::Borrowed(name)))
+                    .or_default()
+                    .requests += 1;
+            }
+            if let Some(sig) = cell(c.waf_sig, i) {
+                for signal in sig.split(',').filter(|s| !s.is_empty()) {
+                    values[5]
+                        .entry((day, Cow::Borrowed(signal)))
+                        .or_default()
+                        .requests += 1;
+                }
+            }
+            if let (Some(input), Some(output)) = (c.in_format.get(i, true), out_format) {
+                let v = pairs.entry((day, input, output)).or_default();
+                v.requests += 1;
+                if let Some((io_in, io_out)) = io.filter(|(_, o)| *o != 0.0) {
+                    v.ratio.0 += io_in / io_out;
+                    v.ratio.1 += 1;
+                }
+            }
+
+            if c.rtt_min.get(i).is_some() {
+                proxy_rows += 1;
+                let key = sample_key(
+                    c.req_id.get(i, false),
+                    r.ts.value(i),
+                    c.url.get(i, false),
+                    cell(r.ip, i),
+                    i,
+                );
+                let entry = (key, at, i);
+                if proxy.len() < SAMPLE_K {
+                    proxy.push(entry);
+                } else if proxy.peek().is_some_and(|top| entry < *top) {
+                    proxy.pop();
+                    proxy.push(entry);
+                }
+            }
+        }
+    }
+
+    let (kept, _, truncated) = top_untimed(header_ips, |m| *m, HEADER_IP_K);
+    push_total(out, bucket, "header_ip", "ip", header_rows, truncated);
+    for (ip, max) in &kept {
+        out.push(&[
+            (C::Bundle, V::S("header_ip")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ip")),
+            (C::Value, V::S(ip)),
+            (C::ValueMax, V::I(*max)),
+        ]);
+    }
+    drop(kept);
+
+    let crawler_uas: FastMap<Cow<str>, (i64, i64)> = uas
+        .iter()
+        .filter(|(ua, _)| is_crawler_ua(ua))
+        .map(|(ua, t)| (ua.clone(), (t.requests, t.bytes)))
+        .collect();
+    let (kept_crawlers, total_crawlers, truncated_crawlers) =
+        top_untimed(crawler_uas, |&(reqs, _)| reqs, DIM_K);
+    push_total(
+        out,
+        bucket,
+        "crawler_ua",
+        "ua",
+        total_crawlers,
+        truncated_crawlers,
+    );
+    for (ua, (requests, bytes)) in &kept_crawlers {
+        out.push(&[
+            (C::Bundle, V::S("crawler_ua")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ua")),
+            (C::Value, V::S(ua)),
+            (C::Requests, V::I(*requests)),
+            (C::RespBytesSum, V::I(*bytes)),
+        ]);
+    }
+    drop(kept_crawlers);
+
+    let total = uas.values().map(|t| t.requests).sum();
+    let (kept, _, truncated) = top_untimed(uas, |t| t.bytes, DIM_K);
+    push_total(out, bucket, "bot_ua", "ua", total, truncated);
+    for (ua, t) in &kept {
+        out.push(&[
+            (C::Bundle, V::S("bot_ua")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ua")),
+            (C::Value, V::S(ua)),
+            (C::RespBytesSum, V::I(t.bytes)),
+            (C::Requests, V::I(t.requests)),
+            (C::Count, V::I(t.count)),
+        ]);
+    }
+    drop(kept);
+
+    let countries: FastMap<Cow<str>, Tally> = fp_countries
+        .into_iter()
+        .map(|(key, t)| {
+            let key = serde_json::to_string(&key).expect("strings serialize");
+            (Cow::Owned(key), t)
+        })
+        .collect();
+    for (field, map) in [("fp", fps), ("fp_country", countries)] {
+        let (kept, total, truncated) = top_untimed(map, |t| t.requests, TLS_FP_K);
+        push_total(out, bucket, "tls_fp", field, total, truncated);
+        for (value, t) in &kept {
+            let count = if field == "fp" {
+                V::I(t.count)
+            } else {
+                V::Null
+            };
+            out.push(&[
+                (C::Bundle, V::S("tls_fp")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(t.requests)),
+                (C::Count, count),
+            ]);
+        }
+    }
+
+    values[6] = pairs
+        .into_iter()
+        .map(|((day, input, output), v)| {
+            let key = serde_json::to_string(&(input, output)).expect("strings serialize");
+            ((day, Cow::Owned(key)), v)
+        })
+        .collect();
+    for (field, map) in VALUE_FIELDS.iter().zip(values) {
+        let (kept, total, truncated) = top_timed(map, |v| v.requests, value_keep(field));
+        push_total(out, bucket, "value", field, total, truncated);
+        for (day, value, v) in &kept {
+            v.push(out, *day, field, value);
+        }
+    }
+
+    push_total(
+        out,
+        bucket,
+        "proxy",
+        "sample",
+        proxy_rows,
+        proxy_rows > SAMPLE_K as i64,
+    );
+    let mut last = None;
+    for (key, at, i) in proxy.into_sorted_vec() {
+        // Rows sharing a key (a repeated request id) are one row, as a bundle merges them.
+        if last.replace(key) == Some(key) {
+            continue;
+        }
+        let (r, c) = (&rows[at], &rows[at].net);
+        let num = |v: Option<f64>| v.map_or(V::Null, V::F);
+        out.push(&[
+            (C::Bundle, V::S("proxy")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("sample")),
+            (C::Value, V::S(&format!("{key:019}"))),
+            (C::Requests, V::I(1)),
+            (C::Ip, opt_s(cell(r.ip, i))),
+            (C::Asn, cell(r.asn, i).map_or(V::Null, V::I)),
+            (C::RttMin, num(c.rtt_min.get(i))),
+            (C::TcpRtt, num(c.proxy_rtt.get(i))),
+            (C::LatSum, num(c.lat.get(i))),
+            (C::LonSum, num(c.lon.get(i))),
+            (C::Pop, opt_s(c.pop.get(i, false))),
+            (C::Country, opt_s(cell(r.country, i))),
+            (C::Label, opt_s(c.plain_city.get(i, false))),
+        ]);
+    }
+}
+
+const AUTH_TOKENS: [&str; 21] = [
+    "login",
+    "signin",
+    "sign-in",
+    "log-in",
+    "auth",
+    "oauth",
+    "openid",
+    "token",
+    "sso",
+    "saml",
+    "session",
+    "account",
+    "password",
+    "passwd",
+    "passwrd",
+    "credential",
+    "xmlrpc",
+    "mfa",
+    "otp",
+    "2fa",
+    "verify",
+];
+
+const NEW_PROBE_TOKENS: [&str; 20] = [
+    "admin",
+    ".env",
+    ".git",
+    "wp-",
+    "phpmyadmin",
+    "config",
+    "backup",
+    "shell",
+    "passwd",
+    "xmlrpc",
+    "actuator",
+    "console",
+    "cgi-bin",
+    ".php",
+    ".asp",
+    "../../",
+    "swagger",
+    "api-docs",
+    "graphql",
+    "debug",
+];
+
+fn is_new_probe_url(url: &str) -> bool {
+    !url.is_empty() && NEW_PROBE_TOKENS.iter().any(|tok| contains_ci(url, tok))
+}
+
+fn is_deep_url(url: &str) -> bool {
+    url.starts_with('/') && url.bytes().filter(|&b| b == b'/').count() >= 3 && !url.contains('.')
+}
+
+fn stale_chrome_major(ua: &str) -> Option<&str> {
+    if !contains_ci(ua, "chrome")
+        || contains_ci(ua, "bot")
+        || contains_ci(ua, "crawler")
+        || contains_ci(ua, "spider")
+    {
+        return None;
+    }
+    let idx = ua.find("Chrome/")?;
+    let rest = &ua[idx + "Chrome/".len()..];
+    let dot = rest.find('.')?;
+    let digits = &rest[..dot];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let major: u32 = digits.parse().ok()?;
+    (major < 131).then_some(digits)
+}
+
+fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
+    let fields = crate::catalog::data()["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut common: Option<BTreeSet<String>> = None;
+    let mut previous = None;
+    for row in rows {
+        if row.live_rows.is_empty() {
+            continue;
+        }
+        let Some(values): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
+            return false;
+        };
+        for &i in &row.live_rows {
+            if values.is_null(i) {
+                return false;
+            }
+            let marker = values.value(i);
+            if previous == Some(marker) {
+                continue;
+            }
+            previous = Some(marker);
+            let Some((_, custom)) = marker.split_once(':') else {
+                return false;
+            };
+            let Some(bits) = crate::catalog::source_marker_bytes(marker) else {
+                return false;
+            };
+            if common.as_ref().is_some_and(BTreeSet::is_empty) {
+                continue;
+            }
+            let mut available = BTreeSet::new();
+            for field in fields {
+                let (Some(id), Some(slot)) = (field["id"].as_str(), field["wire_slot"].as_u64())
+                else {
+                    continue;
+                };
+                if bits
+                    .get(slot as usize / 8)
+                    .is_some_and(|byte| byte & (1 << (slot % 8)) != 0)
+                {
+                    available.insert(id.to_owned());
+                }
+            }
+            for entry in custom.split(',').filter(|_| !custom.is_empty()) {
+                if !entry.starts_with('!')
+                    && !fields.iter().any(|field| {
+                        field["id"].as_str() == Some(entry) && field["wire_slot"].as_u64().is_some()
+                    })
+                {
+                    available.insert(entry.to_owned());
+                }
+            }
+            match &mut common {
+                Some(existing) => {
+                    existing.retain(|name| available.contains(name));
+                }
+                None => common = Some(available),
+            }
+        }
+    }
+    push_total(
+        out,
+        bucket,
+        "ins_source",
+        "!source_coverage:complete_v1",
+        0,
+        false,
+    );
+    let Some(common) = common.filter(|fields| !fields.is_empty()) else {
+        return false;
+    };
+    push_total(out, bucket, "ins_source", SOURCE_CAPTURE_PROOF, 0, false);
+    for field in &common {
+        push_total(out, bucket, "ins_source", field, 0, false);
+    }
+    ["edge", "pop", "prid", "rid"]
+        .iter()
+        .all(|f| common.contains(*f))
+        && (common.contains("ottfb") || common.contains("ttfb"))
+}
+
+fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
+    let unsampled = rows.iter().all(|row| {
+        if row.live_rows.is_empty() {
+            return true;
+        }
+        let Some(markers): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
+            return false;
+        };
+        if row.sample_prob.is_none() && row.batch.schema().field_with_name("sample_prob").is_ok() {
+            return false;
+        }
+        let mut previous = None;
+        let mut enabled = None;
+        row.live_rows.iter().all(|&i| {
+            if markers.is_null(i) {
+                return false;
+            }
+            let marker = markers.value(i);
+            if previous != Some(marker) {
+                enabled = crate::catalog::source_marker_complete_probability_v2(marker);
+                previous = Some(marker);
+            }
+            let Some(enabled) = enabled else {
+                return false;
+            };
+            let prob = row
+                .sample_prob
+                .filter(|prob| prob.is_valid(i))
+                .map(|prob| prob.value(i));
+            if enabled {
+                prob == Some(1.0)
+            } else {
+                prob.is_none()
+            }
+        })
+    });
+    if unsampled {
+        push_total(
+            out,
+            bucket,
+            "ins_source",
+            "!sampling:unsampled_v2",
+            0,
+            false,
+        );
+    }
+    unsampled
+}
+
+fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
+    if rows.iter().all(|row| {
+        row.live_rows
+            .iter()
+            .all(|&i| cell(row.status, i).is_some_and(|status| status > 0))
+    }) {
+        push_total(out, bucket, "ins_source", "!status:positive_v1", 0, false);
+    }
+}
+
+/// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
+fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
+    let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
+    let mut ins_url_pcr: FastMap<Cow<str>, InsUrlPcrAgg> = FastMap::default();
+    let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
+    let mut ins_ip_win: FastMap<Cow<str>, InsIpWinAgg> = FastMap::default();
+    let mut ins_ip_rsa: FastMap<Cow<str>, InsIpRsaAgg> = FastMap::default();
+    let mut fp_cov_ja4: i64 = 0;
+    let mut fp_cov_ja3: i64 = 0;
+    let mut stale_browsers: FastMap<&str, InsSketchAgg> = FastMap::default();
+    let mut ip_ls: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
+    let mut ip_odc: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut ip_ca: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
+    let mut ip_sh: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut rfd_ja4: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut rfd_ja3: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    for r in rows {
+        let url_col = FieldCol::resolve(r.batch, "url");
+        for i in r.live() {
+            let status = cell(r.status, i);
+            let cache = cell(r.cache, i);
+            if let Some(col) = &url_col {
+                let s5 = i64::from(status.is_some_and(|s| s >= 500));
+                let state = cache_state::classify(cache);
+                let hit = i64::from(state.is_hit());
+                let miss = i64::from(state.outcome == Outcome::Miss);
+                let pass = i64::from(state.outcome == Outcome::Pass);
+                let has_pcr_encoding = !r.net.encoding.0.is_empty()
+                    && status == Some(200)
+                    && cell(r.resp_bytes, i).is_some_and(|b| b >= 1024);
+                let uncompressed = if has_pcr_encoding {
+                    let enc = r.net.encoding.get(i, true).unwrap_or("");
+                    !contains_ci(enc, "gzip")
+                        && !contains_ci(enc, "br")
+                        && !contains_ci(enc, "zstd")
+                        && !contains_ci(enc, "deflate")
+                } else {
+                    false
+                };
+                col.for_each_key(i, false, |key| {
+                    let rendered = key.render();
+                    let compressible = has_pcr_encoding
+                        && [".js", ".css", ".html", ".json", ".svg", ".xml", ".txt"]
+                            .iter()
+                            .any(|ext| contains_ci(&rendered, ext));
+                    if compressible {
+                        let pcr = ins_url_pcr.entry(rendered.clone()).or_default();
+                        pcr.requests += 1;
+                        if uncompressed {
+                            pcr.uncompressed += 1;
+                        }
+                    }
+                    let u = ins_urls.entry(rendered).or_default();
+                    u.requests += 1;
+                    u.s5 += s5;
+                    u.hit += hit;
+                    u.miss += miss;
+                    u.pass += pass;
+                });
+            }
+            let ip = cell(r.ip, i).filter(|s| !s.is_empty());
+            if let Some(ip_s) = ip {
+                if !r.net.header.0.is_empty() {
+                    let rsa = ins_ip_rsa.entry(Cow::Borrowed(ip_s)).or_default();
+                    rsa.requests += 1;
+                    if let Some(bytes) = r.net.header.get(i) {
+                        rsa.count += 1;
+                        rsa.sum += bytes;
+                    }
+                }
+            }
+            if cell(r.ja4, i).is_some_and(|s| !s.is_empty()) {
+                fp_cov_ja4 += 1;
+            }
+            if r.net.ja3.get(i, true).is_some() {
+                fp_cov_ja3 += 1;
+            }
+            if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
+                if let Some(major) = stale_chrome_major(ua) {
+                    let sb = stale_browsers.entry(major).or_default();
+                    sb.requests += 1;
+                    if let Some(ip_s) = ip {
+                        sb.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                }
+            }
+            let p_type = r.net.p_type.get(i, true);
+            if p_type != Some("hosting") {
+                let asn_key = r.net.asn.get(i).map(|v| (v as i64).to_string());
+                if let Some(fp) = cell(r.ja4, i).filter(|s| !s.is_empty()) {
+                    let agg = rfd_ja4.entry(Cow::Borrowed(fp)).or_default();
+                    agg.requests += 1;
+                    if let Some(ip_s) = ip {
+                        agg.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                    if let Some(asn_s) = asn_key.as_deref() {
+                        agg.sketch_b
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(asn_s));
+                    }
+                }
+                if let Some(fp) = r.net.ja3.get(i, true) {
+                    let agg = rfd_ja3.entry(Cow::Borrowed(fp)).or_default();
+                    agg.requests += 1;
+                    if let Some(ip_s) = ip {
+                        agg.sketch_a
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(ip_s));
+                    }
+                    if let Some(asn_s) = asn_key.as_deref() {
+                        agg.sketch_b
+                            .get_or_insert_with(Hll::default)
+                            .add_hash(hll_hash(asn_s));
+                    }
+                }
+            }
+            let Some(ip) = ip else {
+                continue;
+            };
+            let win = ins_ip_win.entry(Cow::Borrowed(ip)).or_default();
+            win.total_reqs += 1;
+            let raw_url = r.net.plain_url.get(i, true);
+            // ASCII case fold differs from RE2's Unicode `i` only for U+212A and U+017F.
+            if raw_url.is_some_and(|url| AUTH_TOKENS.iter().any(|tok| contains_ci(url, tok))) {
+                win.auth_attempts += 1;
+                if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
+                    win.auth_paths
+                        .get_or_insert_with(Hll::default)
+                        .add_hash(hll_hash(u));
+                }
+                if matches!(status, Some(401 | 403)) {
+                    win.denied += 1;
+                    ins_ips.entry(Cow::Borrowed(ip)).or_default().denied += 1;
+                }
+            }
+            if status == Some(404) {
+                win.c404 += 1;
+                ins_ips.entry(Cow::Borrowed(ip)).or_default().c404 += 1;
+                if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
+                    win.not_found_paths
+                        .get_or_insert_with(Hll::default)
+                        .add_hash(hll_hash(u));
+                }
+            }
+            if let Some(u) = raw_url.filter(|u| is_new_probe_url(u)) {
+                let ls = ip_ls.entry(Cow::Borrowed(ip)).or_default();
+                ls.requests += 1;
+                ls.sketch
+                    .get_or_insert_with(Hll::default)
+                    .add_hash(hll_hash(u));
+                ls.hist.add(r.ts.value(i).div_euclid(1000));
+            }
+            if let Some(u) = raw_url.filter(|u| is_deep_url(u)) {
+                let no_ref = r
+                    .net
+                    .referer
+                    .get(i, false)
+                    .is_none_or(|rf| rf.is_empty() || rf == "-");
+                if no_ref {
+                    let odc = ip_odc.entry(Cow::Borrowed(ip)).or_default();
+                    odc.requests += 1;
+                    odc.sketch_a
+                        .get_or_insert_with(Hll::default)
+                        .add_hash(hll_hash(u));
+                }
+            }
+            if let Some(cr) = r.net.conn_requests.get(i).filter(|&v| v > 0.0) {
+                let ca = ip_ca.entry(Cow::Borrowed(ip)).or_default();
+                ca.requests += 1;
+                ca.sum += cr;
+                ca.hist.add(cr.round() as i64);
+            }
+            if let Some(sid) = r.net.edge_sid.get(i, true) {
+                let sh = ip_sh.entry(Cow::Borrowed(ip)).or_default();
+                sh.requests += 1;
+                sh.sketch_a
+                    .get_or_insert_with(Hll::default)
+                    .add_hash(hll_hash(sid));
+            }
+        }
+    }
+
+    let (kept, total, truncated) = top_untimed(ins_urls, |u| u.requests, INS_URL_K);
+    push_total(out, bucket, "ins_url", "url", total, truncated);
+    // Error tracking must not grow with the unbounded pre-cut URL cardinality.
+    let mut url_errors: FastMap<&str, i64> =
+        kept.iter().map(|(value, _)| (value.as_ref(), 0)).collect();
+    for r in rows {
+        let Some(col) = FieldCol::resolve(r.batch, "url") else {
+            continue;
+        };
+        for &i in &r.live_rows {
+            if cell(r.status, i).is_some_and(|status| status >= 400) {
+                col.for_each_key(i, false, |key| {
+                    if let Some(count) = url_errors.get_mut(key.render().as_ref()) {
+                        *count += r.row_weight(i) as i64;
+                    }
+                });
+            }
+        }
+    }
+    push_total(out, bucket, "ins_source", "!probe_url:errors_v1", 0, false);
+    for (value, u) in &kept {
+        out.push(&[
+            (C::Bundle, V::S("ins_url")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("url")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(u.requests)),
+            (C::CacheStateV2Requests, V::I(u.requests)),
+            (C::Errors, V::I(url_errors[value.as_ref()])),
+            (C::Status5xx, V::I(u.s5)),
+            (C::HitRequests, V::I(u.hit)),
+            (C::MissRequests, V::I(u.miss)),
+            (C::PassRequests, V::I(u.pass)),
+        ]);
+    }
+
+    let (kept_pcr, total_pcr, truncated_pcr) = top_untimed(ins_url_pcr, |u| u.requests, INS_URL_K);
+    push_total(out, bucket, "ins_url", "pcr", total_pcr, truncated_pcr);
+    for (value, u) in &kept_pcr {
+        out.push(&[
+            (C::Bundle, V::S("ins_url")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("pcr")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(u.requests)),
+            (C::CacheStateV2Requests, V::I(u.requests)),
+            (C::Count, V::I(u.uncompressed)),
+        ]);
+    }
+
+    let (kept, total, truncated) = top_untimed(ins_ips, |x| x.denied + x.c404, INS_IP_K);
+    push_total(out, bucket, "ins_ip", "ip", total, truncated);
+    for (value, x) in &kept {
+        out.push(&[
+            (C::Bundle, V::S("ins_ip")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ip")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.denied + x.c404)),
+            (C::Errors, V::I(x.denied)),
+            (C::Count, V::I(x.c404)),
+        ]);
+    }
+
+    let total_win: i64 = ins_ip_win.values().map(|x| x.total_reqs).sum();
+    let truncated_win = ins_ip_win.len() > INS_IP_K;
+    let mut ranked_win: Vec<(Cow<str>, InsIpWinAgg)> = ins_ip_win.into_iter().collect();
+    rank(
+        &mut ranked_win,
+        |a, b| {
+            (b.1.denied + b.1.c404, b.1.total_reqs)
+                .cmp(&(a.1.denied + a.1.c404, a.1.total_reqs))
+                .then_with(|| a.0.cmp(&b.0))
+        },
+        INS_IP_K,
+    );
+    push_total(out, bucket, "ins_ip", "ip_win", total_win, truncated_win);
+    for (value, x) in &ranked_win {
+        let auth_blob = x.auth_paths.as_ref().map(Hll::to_bytes);
+        let nf_blob = x.not_found_paths.as_ref().map(Hll::to_bytes);
+        let mut row = vec![
+            (C::Bundle, V::S("ins_ip")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ip_win")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.denied + x.c404)),
+            (C::Errors, V::I(x.denied)),
+            (C::Count, V::I(x.c404)),
+            (C::AuthAttempts, V::I(x.auth_attempts)),
+            (C::IpTotalReqs, V::I(x.total_reqs)),
+        ];
+        if let Some(b) = auth_blob.as_deref() {
+            row.push((C::AuthPathSketch, V::Bin(b)));
+        }
+        if let Some(b) = nf_blob.as_deref() {
+            row.push((C::NotFoundPathSketch, V::Bin(b)));
+        }
+        out.push(&row);
+    }
+
+    let stale_map: FastMap<Cow<str>, InsSketchAgg> = stale_browsers
+        .into_iter()
+        .map(|(major, agg)| (Cow::Owned(format!("Chrome {major}")), agg))
+        .collect();
+    push_total(
+        out,
+        bucket,
+        "ins_source",
+        "!stale_browser:exact_v1",
+        0,
+        false,
+    );
+
+    for (field, map) in [
+        ("stale_browser", stale_map),
+        ("ip_odc", ip_odc),
+        ("ip_sh", ip_sh),
+        ("rfd_ja4", rfd_ja4),
+        ("rfd_ja3", rfd_ja3),
+    ] {
+        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
+        push_total(out, bucket, "ins_ip", field, total, truncated);
+        for (value, x) in &kept {
+            let blob_a = x.sketch_a.as_ref().map(Hll::to_bytes);
+            let blob_b = x.sketch_b.as_ref().map(Hll::to_bytes);
+            let mut row = vec![
+                (C::Bundle, V::S("ins_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(x.requests)),
+            ];
+            if let Some(b) = blob_a.as_deref() {
+                row.push((C::AuthPathSketch, V::Bin(b)));
+            }
+            if let Some(b) = blob_b.as_deref() {
+                row.push((C::NotFoundPathSketch, V::Bin(b)));
+            }
+            out.push(&row);
+        }
+    }
+
+    for (field, map) in [("ip_ls", ip_ls), ("ip_ca", ip_ca)] {
+        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
+        push_total(out, bucket, "ins_ip", field, total, truncated);
+        for (value, x) in &kept {
+            let blob = x.sketch.as_ref().map(Hll::to_bytes);
+            let h_blob = x.hist.to_bytes();
+            let mut row = vec![
+                (C::Bundle, V::S("ins_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(x.requests)),
+            ];
+            if field == "ip_ca" {
+                row.push((C::ElapsedSum, V::F(x.sum)));
+            }
+            if let Some(b) = blob.as_deref() {
+                row.push((C::AuthPathSketch, V::Bin(b)));
+            }
+            if let Some(h) = h_blob.as_deref() {
+                row.push((C::ElapsedHist, V::Bin(h)));
+            }
+            out.push(&row);
+        }
+    }
+
+    let (kept_rsa, total_rsa, truncated_rsa) = top_untimed(ins_ip_rsa, |x| x.sum as i64, INS_IP_K);
+    push_total(out, bucket, "ins_ip", "ip_rsa", total_rsa, truncated_rsa);
+    for (value, x) in &kept_rsa {
+        out.push(&[
+            (C::Bundle, V::S("ins_ip")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("ip_rsa")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.requests)),
+            (C::Count, V::I(x.count)),
+            (C::ElapsedSum, V::F(x.sum)),
+        ]);
+    }
+
+    push_total(
+        out,
+        bucket,
+        "ins_ip",
+        "fp_cov",
+        fp_cov_ja4 + fp_cov_ja3,
+        false,
+    );
+    for (field_name, count) in [("ja4", fp_cov_ja4), ("ja3", fp_cov_ja3)] {
+        if count > 0 {
+            out.push(&[
+                (C::Bundle, V::S("ins_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S("fp_cov")),
+                (C::Value, V::S(field_name)),
+                (C::Requests, V::I(count)),
+            ]);
+        }
+    }
+}
+
+/// The /insights latency, delivery, ASN hosting, and content-type rows (`ins_lat` over `city`,
+/// `pop`, `metro_dr`, `asn_metro` and `ins_asn` over `asn`, `health`, `c_type_mix`), in [`GROUPS`] order.
+fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
+    let mut cities: FastMap<(&str, Option<&str>, Option<&str>), InsLatAgg> = FastMap::default();
+    let mut pops: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
+    let mut server_regions: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
+    let mut ottfb_all = InsLatAgg::default();
+    let mut ts_connect = InsLatAgg::default();
+    let mut ts_read = InsLatAgg::default();
+    let mut metro_dr: FastMap<i64, InsLatAgg> = FastMap::default();
+    let mut asn_metro: FastMap<(i64, i64), InsLatAgg> = FastMap::default();
+    let mut asns: FastMap<Cow<str>, InsAsnAgg> = FastMap::default();
+    let mut asn_health: FastMap<Cow<str>, InsAsnHealthAgg> = FastMap::default();
+    let mut c_type_mix: FastMap<(&str, Option<&str>), i64> = FastMap::default();
+    for r in rows {
+        let asn_col = FieldCol::resolve(r.batch, "asn");
+        // Insight source markers certify only the wire fields, not custom /network aliases.
+        let ploss_col = Num::new(r.batch, &[("ploss", 1.0)]);
+        let rttvar_col = Num::new(r.batch, &[("rtt_var", 1.0)]);
+        for i in r.live() {
+            let elapsed_lat = lat(cell(r.elapsed, i));
+            if let Some(city) = r.net.plain_city.get(i, true) {
+                let region = r.net.plain_region.get(i, false);
+                let country = cell(r.country, i);
+                cities
+                    .entry((city, region, country))
+                    .or_default()
+                    .add(elapsed_lat);
+            }
+            if let Some(pop) = r.net.pop.get(i, true) {
+                pops.entry(Cow::Borrowed(pop)).or_default().add(elapsed_lat);
+            }
+            if let Some(server_region) = r.net.server_region.get(i, true) {
+                server_regions
+                    .entry(Cow::Borrowed(server_region))
+                    .or_default()
+                    .add(elapsed_lat);
+            }
+            let ottfb_us = cell(r.ottfb, i);
+            if let Some(us) = ottfb_us {
+                ottfb_all.add(lat(Some(us)));
+            }
+            if let Some(oconnect_ms) = r.net.oconnect_ms.get(i).filter(|v| v.is_finite()) {
+                let connect_us = (oconnect_ms * 1000.0).round() as i64;
+                ts_connect.add(lat(Some(connect_us)));
+                if let Some(us) = ottfb_us {
+                    let read_us = (us as f64 - oconnect_ms * 1000.0).max(0.0).round() as i64;
+                    ts_read.add(lat(Some(read_us)));
+                }
+            }
+            let metro = r.net.metro.get(i).and_then(|v| {
+                let n = v.trunc();
+                (n > 0.0 && n == v && n <= i64::MAX as f64).then_some(n as i64)
+            });
+            if let Some(m) = metro {
+                if let Some(dr) = r.net.delivery.get(i).filter(|&v| v > 0.0) {
+                    let dr_i = dr.round() as i64;
+                    if dr_i > 0 {
+                        metro_dr.entry(m).or_default().add(lat(Some(dr_i)));
+                    }
+                }
+                if cell(r.country, i) == Some("US") {
+                    if let (Some(asn_v), Some(rtt)) = (
+                        cell(r.asn, i).or_else(|| r.net.asn.get(i).map(|v| v as i64)),
+                        cell(r.tcp_rtt, i).filter(|&v| v > 0),
+                    ) {
+                        asn_metro.entry((asn_v, m)).or_default().add(lat(Some(rtt)));
+                    }
+                }
+            }
+            if let Some(col) = &asn_col {
+                let p_type = r.net.p_type.get(i, true);
+                let ploss = ploss_col.get(i);
+                let rttvar = rttvar_col.get(i);
+                let retrans = r.net.captured_retrans.get(i);
+                col.for_each_key(i, false, |key| {
+                    let key_s = key.render();
+                    if let Some(pt) = p_type {
+                        let a = asns.entry(key_s.clone()).or_default();
+                        a.requests += 1;
+                        a.hosting += i64::from(pt == "hosting");
+                    }
+                    let h = asn_health.entry(key_s).or_default();
+                    h.requests += 1;
+                    if let Some(v) = ploss {
+                        h.ploss.0 += v;
+                        h.ploss.1 += 1;
+                    }
+                    if let Some(v) = rttvar {
+                        h.rttvar.0 += v;
+                        h.rttvar.1 += 1;
+                    }
+                    if let Some(v) = retrans {
+                        h.retrans.0 += v;
+                        h.retrans.1 += 1;
+                    }
+                });
+            }
+            if let Some(c_type) = r.net.c_type.get(i, true) {
+                let c_speed = r.net.c_speed.get(i, false);
+                *c_type_mix.entry((c_type, c_speed)).or_default() += 1;
+            }
+        }
+    }
+
+    let cities_json: FastMap<Cow<str>, InsLatAgg> = cities
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
+                v,
+            )
+        })
+        .collect();
+    let (kept_cities, total, truncated) = top_untimed(cities_json, |x| x.requests, SERIES_CITY_K);
+    push_total(out, bucket, "ins_lat", "city", total, truncated);
+    for (value, x) in &kept_cities {
+        x.push(out, bucket, "city", value);
+    }
+
+    let (kept_pops, total, truncated) = top_untimed(pops, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "pop", total, truncated);
+    for (value, x) in &kept_pops {
+        x.push(out, bucket, "pop", value);
+    }
+
+    let (kept_regions, total, truncated) = top_untimed(server_regions, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "server_region", total, truncated);
+    for (value, x) in &kept_regions {
+        x.push(out, bucket, "server_region", value);
+    }
+
+    let mut ottfb_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
+    if ottfb_all.requests > 0 {
+        ottfb_map.insert(Cow::Borrowed("all"), ottfb_all);
+    }
+    let (kept_ottfb, total, truncated) = top_untimed(ottfb_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "ottfb", total, truncated);
+    for (value, x) in &kept_ottfb {
+        x.push(out, bucket, "ottfb", value);
+    }
+
+    let mut timeout_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
+    if ts_connect.requests > 0 {
+        timeout_map.insert(Cow::Borrowed("connect"), ts_connect);
+    }
+    if ts_read.requests > 0 {
+        timeout_map.insert(Cow::Borrowed("read"), ts_read);
+    }
+    let (kept_ts, total, truncated) = top_untimed(timeout_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "timeout_split", total, truncated);
+    for (value, x) in &kept_ts {
+        x.push(out, bucket, "timeout_split", value);
+    }
+
+    let metro_map: FastMap<Cow<str>, InsLatAgg> = metro_dr
+        .into_iter()
+        .map(|(m, v)| (Cow::Owned(m.to_string()), v))
+        .collect();
+    let (kept_metros, total, truncated) = top_untimed(metro_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "metro_dr", total, truncated);
+    for (value, x) in &kept_metros {
+        x.push(out, bucket, "metro_dr", value);
+    }
+
+    let asn_metro_map: FastMap<Cow<str>, InsLatAgg> = asn_metro
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("ints serialize")),
+                v,
+            )
+        })
+        .collect();
+    let (kept_asn_metro, total, truncated) = top_untimed(asn_metro_map, |x| x.requests, DIM_K);
+    push_total(out, bucket, "ins_lat", "asn_metro", total, truncated);
+    for (value, x) in &kept_asn_metro {
+        x.push(out, bucket, "asn_metro", value);
+    }
+
+    let (kept_asns, total, truncated) = top_untimed(asns, |x| x.requests, INS_ASN_K);
+    push_total(out, bucket, "ins_asn", "asn", total, truncated);
+    for (value, x) in &kept_asns {
+        out.push(&[
+            (C::Bundle, V::S("ins_asn")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("asn")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.requests)),
+            (C::Count, V::I(x.hosting)),
+        ]);
+    }
+
+    let (kept_health, total, truncated) = top_untimed(asn_health, |x| x.requests, INS_ASN_K);
+    push_total(out, bucket, "ins_asn", "health", total, truncated);
+    for (value, x) in &kept_health {
+        out.push(&[
+            (C::Bundle, V::S("ins_asn")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("health")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.requests)),
+            (C::PlossSum, V::F(x.ploss.0)),
+            (C::PlossCount, V::I(x.ploss.1)),
+            (C::RttvarSum, V::F(x.rttvar.0)),
+            (C::RttvarCount, V::I(x.rttvar.1)),
+            (C::RetransSum, V::F(x.retrans.0)),
+            (C::RetransCount, V::I(x.retrans.1)),
+        ]);
+    }
+
+    let c_type_map: FastMap<Cow<str>, i64> = c_type_mix
+        .into_iter()
+        .map(|(k, n)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
+                n,
+            )
+        })
+        .collect();
+    let (kept_ct, total, truncated) = top_untimed(c_type_map, |n| *n, DIM_K);
+    push_total(out, bucket, "ins_asn", "c_type_mix", total, truncated);
+    if rows.iter().all(|r| {
+        r.live_rows.is_empty()
+            || (col::<StringArray>(r.batch, "c_type").is_some()
+                && col::<StringArray>(r.batch, "c_speed").is_some())
+    }) {
+        push_total(out, bucket, "ins_source", "!c_type_mix:exact_v1", 0, false);
+    }
+    for (value, n) in &kept_ct {
+        out.push(&[
+            (C::Bundle, V::S("ins_asn")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("c_type_mix")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(*n)),
+        ]);
+    }
+}
+
+fn shield_legs(rows: &[Rows]) -> Option<Vec<u8>> {
+    let count = rows.iter().map(|r| r.live_rows.len()).sum::<usize>();
+    if count == 0 || count > SHIELD_JOIN_LIMIT / SHIELD_LEG_BYTES {
+        return None;
+    }
+    let mut legs = Vec::with_capacity(count * SHIELD_LEG_BYTES);
+    for r in rows {
+        for &i in &r.live_rows {
+            let edge = cell(r.edge, i)?;
+            let id = (if edge { &r.net.rid } else { &r.net.prid }).get(i, true)?;
+            let pop = r.net.pop.get(i, true)?;
+            if pop.len() != 3 || !pop.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
+            let time = match us {
+                None => u32::MAX,
+                Some(v) if (0..i64::from(u32::MAX)).contains(&v) => v as u32,
+                _ => return None,
+            };
+            legs.extend_from_slice(&Sha256::digest(id.as_bytes())[..16]);
+            legs.extend(pop.bytes().map(|b| b.to_ascii_uppercase()));
+            legs.push(u8::from(edge));
+            legs.extend_from_slice(&time.to_le_bytes());
+        }
+    }
+    Some(legs)
+}
+
+fn with_shield_legs(batch: RecordBatch, legs: Vec<u8>) -> Result<RecordBatch, String> {
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+    let mut arrays = batch.columns().to_vec();
+    let mut index = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
+    index.append_value(legs);
+    index.append_nulls(batch.num_rows() - 1);
+    arrays.push(Arc::new(index.finish()));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| "summary_batch".into())
+}
+
+fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
+    let mut shields: FastMap<&str, Vec<(&str, Option<i64>)>> = FastMap::default();
+    for r in rows {
+        for i in r.live() {
+            if leg(cell(r.edge, i)) != "false" {
+                continue;
+            }
+            let Some(prid) = r.net.prid.get(i, true) else {
+                continue;
+            };
+            let pop = r.net.pop.get(i, false).unwrap_or("");
+            let us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
+            shields.entry(prid).or_default().push((pop, us));
+        }
+    }
+
+    let mut routes: FastMap<Cow<str>, ShieldRouteAgg> = FastMap::default();
+    for r in rows {
+        for i in r.live() {
+            if leg(cell(r.edge, i)) != "true" {
+                continue;
+            }
+            let Some(rid) = r.net.rid.get(i, true) else {
+                continue;
+            };
+            let Some(matched) = shields.get(rid) else {
+                continue;
+            };
+            let e_pop = r.net.pop.get(i, false).unwrap_or("");
+            let e_us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
+            for &(s_pop, s_us) in matched {
+                let key = serde_json::to_string(&(e_pop, s_pop)).expect("strings serialize");
+                let agg = routes.entry(Cow::Owned(key)).or_default();
+                agg.requests += 1;
+                if let (Some(e), Some(s)) = (e_us, s_us) {
+                    let delta = e - s;
+                    agg.overhead.add(delta);
+                    if delta < 0 {
+                        agg.errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let (kept, total, truncated) = top_untimed(routes, |x| x.requests, SHIELD_ROUTE_K);
+    push_total(out, bucket, "shield_routes", "route", total, truncated);
+    for (value, x) in &kept {
+        let mut row = vec![
+            (C::Bundle, V::S("shield_routes")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("route")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(x.requests)),
+            (C::Errors, V::I(x.errors)),
+        ];
+        let blobs = [&x.overhead].map(Hist::to_bytes);
+        push_hists(&mut row, &[C::OverheadHist], &blobs);
+        out.push(&row);
+    }
+}
+
+/// Builds the summary for the rows of one window `[start, end)` (seconds). Deterministic: the
+/// same batches in the same order give the same bytes. Heap: one field's value map at a time
+/// (about rows x 48 bytes plus 4 bytes per IP row), plus at most `IP_TOP_K` sketches per field
+/// (4 bytes per distinct IP while sparse, 4 KiB once dense past 1,024) and `TOP_K` rows per field
+/// in the output builders.
+pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, String> {
+    let bucket = start * 1000;
+    let mut ip_table = IpTable::default();
+    let rows: Vec<Rows> = batches
+        .iter()
+        .filter_map(|b| Rows::new(b, &mut ip_table))
+        .collect();
+    let mut out = Out::new();
+
+    let mut ov = Overview::default();
+    let mut ov_hists: [Hist; 5] = Default::default();
+    let mut minutes: BTreeMap<i64, Minute> = BTreeMap::new();
+    let mut slices = FilterSlices::new(&rows);
+    let pivots = &mut slices.pivots;
+    for (b, r) in rows.iter().enumerate() {
+        for i in r.live() {
+            let status = cell(r.status, i);
+            let cache = cell(r.cache, i);
+            let bytes = cell(r.resp_bytes, i);
+            let ttfb = cell(r.ttfb, i);
+            let elapsed = cell(r.elapsed, i);
+            let ottfb = cell(r.ottfb, i);
+            let ottlb = cell(r.ottlb, i);
+            let rtt = r.net.rtt.get(i).map(|v| v.round() as i64);
+            for (h, v) in ov_hists
+                .iter_mut()
+                .zip([ttfb_us(ttfb), elapsed, rtt, ottfb, ottlb])
+            {
+                if let Some(v) = v {
+                    h.add(v);
+                }
+            }
+            let state = cache_state::classify(cache);
+            let minute_cache = cache.map(|c| (c, state));
+            let minute = r.ts.value(i).div_euclid(60_000);
+            minutes
+                .entry(minute)
+                .or_default()
+                .add(status, minute_cache, bytes, ttfb);
+            for p in pivots.iter_mut() {
+                let s = p.slot[b][i];
+                if s != NO_SLICE {
+                    let s = usize::from(s);
+                    p.minutes[s]
+                        .entry(minute)
+                        .or_default()
+                        .add(status, minute_cache, bytes, ttfb);
+                    if r.ip_id[i] != NO_IP {
+                        p.ips[s].push(r.ip_id[i]);
+                    }
+                }
+            }
+
+            ov.requests += 1;
+            let is_hit = state.is_hit();
+            let is_miss = state.outcome == Outcome::Miss;
+            ov.hit += i64::from(is_hit);
+            ov.miss += i64::from(is_miss);
+            ov.pass += i64::from(state.outcome == Outcome::Pass);
+            ov.synth += i64::from(state.outcome == Outcome::Synthetic);
+            ov.origin += i64::from(matches!(
+                state.outcome,
+                Outcome::Miss | Outcome::Pass | Outcome::Error
+            ));
+            if is_hit {
+                ov.saved += bytes.unwrap_or(0);
+            }
+            ov.total_bytes += bytes.unwrap_or(0);
+            ov.threats +=
+                i64::from(cell(r.waf, i) == Some(true) && cell(r.waf_resp, i) == Some(406));
+            if let Some(e) = elapsed {
+                if is_hit {
+                    ov.hit_elapsed.0 += e as f64;
+                    ov.hit_elapsed.1 += 1;
+                } else if is_miss {
+                    ov.miss_elapsed.0 += e as f64;
+                    ov.miss_elapsed.1 += 1;
+                }
+            }
+            if let Some(t) = ttfb {
+                if is_hit {
+                    ov.hit_ttfb.0 += t;
+                    ov.hit_ttfb.1 += 1;
+                } else if is_miss {
+                    ov.miss_ttfb.0 += t;
+                    ov.miss_ttfb.1 += 1;
+                }
+            }
+            if let (Some(t), Some(e)) = (ttfb, elapsed) {
+                let no_origin = state.no_origin();
+                let ottfb_ms = ottfb
+                    .filter(|&v| v >= 0)
+                    .map(|v| v as f64 / 1000.0)
+                    .or(if no_origin { Some(0.0) } else { None });
+                let ottlb_ms = if no_origin && ottfb.is_none() {
+                    Some(0.0)
+                } else {
+                    ottfb_ms.and_then(|_| ottlb.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0))
+                };
+                let ttfb_ms = t * 1000.0;
+                ov.waterfall += 1;
+                if let Some(first) = ottfb_ms {
+                    ov.waterfall_first_byte += 1;
+                    ov.edge_processing += (ttfb_ms - first).max(0.0);
+                    ov.origin_wait += first;
+                    if let Some(last) = ottlb_ms {
+                        ov.waterfall_last_byte += 1;
+                        ov.origin_download += (last - first).max(0.0);
+                        ov.client_download += (e as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0);
+                    }
+                }
+            }
+        }
+    }
+    let (ip_hll, ip_distinct) = ip_table.sketch_all();
+    let ip_blob = ip_hll.to_bytes();
+    let mut row = vec![
+        (C::Bundle, V::S("overview")),
+        (C::Bucket, V::I(bucket)),
+        (C::Requests, V::I(ov.requests)),
+        (C::CacheStateV2Requests, V::I(ov.requests)),
+        (C::HitRequests, V::I(ov.hit)),
+        (C::MissRequests, V::I(ov.miss)),
+        (C::PassRequests, V::I(ov.pass)),
+        (C::SynthRequests, V::I(ov.synth)),
+        (C::OriginRequests, V::I(ov.origin)),
+        (C::BandwidthSaved, V::I(ov.saved)),
+        (C::TotalBandwidth, V::I(ov.total_bytes)),
+        (C::ShieldHits, V::I(0)),
+        (C::ShieldTotal, V::I(0)),
+        (C::ThreatsBlocked, V::I(ov.threats)),
+        (C::HitElapsedSum, V::F(ov.hit_elapsed.0)),
+        (C::HitElapsedCount, V::I(ov.hit_elapsed.1)),
+        (C::MissElapsedSum, V::F(ov.miss_elapsed.0)),
+        (C::MissElapsedCount, V::I(ov.miss_elapsed.1)),
+        (C::HitTtfbSum, V::F(ov.hit_ttfb.0)),
+        (C::HitTtfbCount, V::I(ov.hit_ttfb.1)),
+        (C::MissTtfbSum, V::F(ov.miss_ttfb.0)),
+        (C::MissTtfbCount, V::I(ov.miss_ttfb.1)),
+        (C::WaterfallCount, V::I(ov.waterfall)),
+        (C::WaterfallFirstByteCount, V::I(ov.waterfall_first_byte)),
+        (C::WaterfallLastByteCount, V::I(ov.waterfall_last_byte)),
+        (C::EdgeProcessingSum, V::F(ov.edge_processing)),
+        (C::OriginWaitSum, V::F(ov.origin_wait)),
+        (C::OriginDownloadSum, V::F(ov.origin_download)),
+        (C::ClientDownloadSum, V::F(ov.client_download)),
+        (C::IpSketch, V::Bin(&ip_blob)),
+        (C::IpCountObserved, V::I(ip_distinct as i64)),
+        (C::SampleCapped, V::B(ip_distinct >= IP_SAMPLE_CAP)),
+    ];
+    let blobs = ov_hists.each_ref().map(Hist::to_bytes);
+    push_hists(&mut row, &HIST_COLS, &blobs);
+    out.push(&row);
+    for (minute, m) in &minutes {
+        m.push(&mut out, "time_series", *minute, None);
+    }
+    drop(minutes);
+    for p in pivots.iter_mut() {
+        out.push(&[
+            (C::Bundle, V::S("pivot_totals")),
+            (C::Bucket, V::I(bucket)),
+            (C::Pivot, V::S(p.field)),
+            (C::Count, V::I(p.total)),
+            (C::Truncated, V::B(p.truncated)),
+        ]);
+        for (s, value) in p.values.iter().enumerate() {
+            let at = Some((p.field, value.as_ref()));
+            let requests: i64 = p.minutes[s].values().map(|m| m.requests).sum();
+            let (hll, _) = sketch_ids(&mut p.ips[s], &ip_table.entries);
+            out.push(&[
+                (C::Bundle, V::S("slice_overview")),
+                (C::Bucket, V::I(bucket)),
+                (C::Pivot, V::S(p.field)),
+                (C::PivotValue, V::S(value)),
+                (C::Requests, V::I(requests)),
+                (C::IpSketch, V::Bin(&hll.to_bytes())),
+            ]);
+            for (minute, m) in &p.minutes[s] {
+                m.push(&mut out, "slice_ts", *minute, at);
+            }
+            p.minutes[s] = BTreeMap::new();
+            p.ips[s] = Vec::new();
+        }
+    }
+
+    let custom = custom_fields(batches);
+    let stems: Vec<Vec<(usize, String)>> = rows.iter().map(ref_stems).collect();
+    let mut extra: Vec<&str> = custom.iter().map(String::as_str).collect();
+    extra.push(REF_STEM);
+    extra.sort_unstable();
+    let ip_sketch = ip_sketch_fields();
+    let mut aggs: FastMap<Key, FieldAgg> = FastMap::default();
+    for field in fields().iter().copied().chain(extra) {
+        let sketched = ip_sketch.contains(&field);
+        for (b, (r, stems)) in rows.iter().zip(&stems).enumerate() {
+            let slots = |i: usize| -> RowSlots { std::array::from_fn(|p| pivots[p].slot[b][i]) };
+            if field == REF_STEM {
+                for (i, stem) in stems {
+                    count_key(&mut aggs, Key::S(stem), r.ip_id[*i], &slots(*i));
+                }
+                continue;
+            }
+            let Some(col) = FieldCol::resolve(r.batch, field) else {
+                continue;
+            };
+            for i in r.live() {
+                let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+                let row = slots(i);
+                col.for_each_key(i, false, |key| count_key(&mut aggs, key, ip_id, &row));
+            }
+        }
+        let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
+            .iter()
+            .map(|p| vec![Vec::new(); p.values.len()])
+            .collect();
+        for (key, agg) in &mut aggs {
+            for (id, n) in agg.slices.drain(..) {
+                sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
+            }
+        }
+        for (p, sliced) in pivots.iter().zip(sliced) {
+            for (value, counts) in p.values.iter().zip(sliced) {
+                let total: i64 = counts.iter().map(|(_, n)| n).sum();
+                if total == 0 {
+                    continue;
+                }
+                let truncated = counts.len() > TOP_K;
+                let mut ranked: Vec<(Cow<str>, i64)> =
+                    counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
+                rank(
+                    &mut ranked,
+                    |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+                    TOP_K,
+                );
+                out.push(&[
+                    (C::Bundle, V::S("slice_totals")),
+                    (C::Bucket, V::I(bucket)),
+                    (C::Pivot, V::S(p.field)),
+                    (C::PivotValue, V::S(value)),
+                    (C::FieldName, V::S(field)),
+                    (C::Count, V::I(total)),
+                    (C::Truncated, V::B(truncated)),
+                ]);
+                for (v, n) in &ranked {
+                    out.push(&[
+                        (C::Bundle, V::S("slice_fields")),
+                        (C::Bucket, V::I(bucket)),
+                        (C::Pivot, V::S(p.field)),
+                        (C::PivotValue, V::S(value)),
+                        (C::FieldName, V::S(field)),
+                        (C::Value, V::S(v)),
+                        (C::Count, V::I(*n)),
+                    ]);
+                }
+            }
+        }
+        let total: i64 = aggs.values().map(|a| a.count).sum();
+        let truncated = aggs.len() > TOP_K;
+        let mut ranked = top(&mut aggs, |a| a.count, TOP_K);
+        out.push(&[
+            (C::Bundle, V::S("field_totals")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Count, V::I(total)),
+            (C::Truncated, V::B(truncated)),
+        ]);
+        for (value, agg) in &ranked {
+            out.push(&[
+                (C::Bundle, V::S("all_fields")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Count, V::I(agg.count)),
+            ]);
+        }
+        if sketched {
+            let ip_total: i64 = ranked
+                .iter()
+                .take(IP_TOP_K)
+                .map(|(_, agg)| agg.ip_rows)
+                .sum();
+            out.push(&[
+                (C::Bundle, V::S("field_ip_totals")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Count, V::I(ip_total)),
+                (C::Truncated, V::B(ranked.len() > IP_TOP_K)),
+            ]);
+        }
+        for (value, agg) in ranked.iter_mut().take(IP_TOP_K) {
+            if agg.ip_rows == 0 {
+                continue;
+            }
+            let (hll, observed) = sketch_ids(&mut agg.ips, &ip_table.entries);
+            out.push(&[
+                (C::Bundle, V::S("all_fields_ip")),
+                (C::Bucket, V::I(bucket)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Count, V::I(agg.ip_rows)),
+                (C::IpSketch, V::Bin(&hll.to_bytes())),
+                (C::IpCountObserved, V::I(observed as i64)),
+                (C::SampleCapped, V::B(observed >= IP_SAMPLE_CAP)),
+            ]);
+        }
+    }
+
+    drop(aggs);
+    drop(ip_table);
+    let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
+    for r in &rows {
+        for i in r.live() {
+            let Some(ip) = cell(r.ip, i) else { continue };
+            let ts = r.ts.value(i);
+            let s = sessions
+                .entry((ip, cell(r.ja4, i)))
+                .or_insert_with(|| Session {
+                    first: ts,
+                    last: ts,
+                    ..Default::default()
+                });
+            s.first = s.first.min(ts);
+            s.last = s.last.max(ts);
+            s.reqs += 1;
+            s.country = min_opt(s.country, cell(r.country, i));
+            s.asn = min_opt(s.asn, cell(r.asn, i));
+            let status = cell(r.status, i);
+            s.r4 += i64::from(status.is_some_and(|x| (400..=499).contains(&x)));
+            s.r5 += i64::from(status.is_some_and(|x| x >= 500));
+            s.bytes += cell(r.resp_bytes, i).unwrap_or(0);
+            if let Some(rtt) = cell(r.tcp_rtt, i) {
+                s.rtt.0 += rtt;
+                s.rtt.1 += 1;
+            }
+            match cell(r.edge, i) {
+                Some(true) => s.edge += 1,
+                Some(false) => s.shield += 1,
+                None => {}
+            }
+            s.ua = min_opt(s.ua, cell(r.ua, i));
+        }
+    }
+    let mut sessions: Vec<_> = sessions.into_iter().collect();
+    rank(
+        &mut sessions,
+        |a, b| b.1.reqs.cmp(&a.1.reqs).then_with(|| a.0.cmp(&b.0)),
+        SESSION_K,
+    );
+    for ((ip, ja4), s) in &sessions {
+        out.push(&[
+            (C::Bundle, V::S("sessions")),
+            (C::Bucket, V::I(bucket)),
+            (C::Ip, V::S(ip)),
+            (C::Ja4, ja4.map_or(V::Null, V::S)),
+            (C::FirstTs, V::I(s.first)),
+            (C::LastTs, V::I(s.last)),
+            (C::ReqCount, V::I(s.reqs)),
+            (C::Country, s.country.map_or(V::Null, V::S)),
+            (C::Asn, s.asn.map_or(V::Null, V::I)),
+            (C::Reqs4xx, V::I(s.r4)),
+            (C::Reqs5xx, V::I(s.r5)),
+            (C::TotalBytes, V::I(s.bytes)),
+            (C::RttSum, V::I(s.rtt.0)),
+            (C::RttCount, V::I(s.rtt.1)),
+            (C::EdgeCount, V::I(s.edge)),
+            (C::ShieldCount, V::I(s.shield)),
+            (C::UaMin, s.ua.map_or(V::Null, V::S)),
+            (C::EdgeSidMax, V::Null),
+            (C::CmcdCount, V::I(0)),
+        ]);
+    }
+    drop(sessions);
+
+    let (sample, filtered) = write_v3(&rows, bucket, &mut out, &slices.cols);
+    write_ext(&rows, bucket, &mut out);
+    write_insights(&rows, bucket, &mut out);
+    write_asset_urls(&rows, bucket, &mut out);
+    write_insights_lat_asn(&rows, bucket, &mut out);
+    write_shield_routes(&rows, bucket, &mut out);
+    write_filtered_rollups(filtered, bucket, &mut out);
+    write_sample(&rows, sample, &mut out);
+    let shield_fields = write_insight_source_coverage(&rows, bucket, &mut out);
+    let unsampled = write_insight_sampling_coverage(&rows, bucket, &mut out);
+    write_insight_status_coverage(&rows, bucket, &mut out);
+
+    let mut batch = out.finish()?;
+    if shield_fields && unsampled {
+        if let Some(legs) = shield_legs(&rows) {
+            batch = with_shield_legs(batch, legs)?;
+        }
+    }
+    convert::encode_record_batch(
+        batch.schema(),
+        &batch,
+        vec![
+            KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
+            KeyValue::new(
+                "flp_request_catalog_plan".into(),
+                request_plan::current_request_catalog_plan_id().to_owned(),
+            ),
+        ],
+    )
+}

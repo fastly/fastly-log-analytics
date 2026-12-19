@@ -1,0 +1,1875 @@
+//! Row accessors, per-window accumulators, and [`SpaceSaving`] sketch for summary Parquet.
+
+use super::schema::{
+    filtered_rollup_cap, opt_s, push_hists, virtual_csv_source, Out, C, DIM_HISTS,
+    FILTERED_ROLLUP_FIELDS, HIST_COLS, PIVOT_FIELDS, PIVOT_K, SLOW_URL_RESERVE, V,
+};
+use crate::ingest::arrow::col;
+use crate::ingest::cache_state::{CacheState, Outcome};
+use crate::ingest::convert::FastMap;
+use crate::ingest::hist::{self, Hist};
+use crate::ingest::hll::{hash as hll_hash, Hll};
+use arrow_array::{
+    Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
+};
+use std::{borrow::Cow, collections::BTreeMap};
+
+pub(super) const NO_IP: u32 = u32::MAX;
+
+/// Window-wide dictionary of distinct IP hashes (`u64`) mapped to dense `u32` IDs and their
+/// precomputed HLL sparse entries, avoiding repeated MD5 hashing and 8-byte sorting across
+/// the 42 `all_fields` passes.
+#[derive(Default)]
+pub(super) struct IpTable<'a> {
+    pub(super) by_str: FastMap<&'a str, u32>,
+    pub(super) by_hash: FastMap<u64, u32>,
+    pub(super) entries: Vec<u32>,
+}
+
+impl<'a> IpTable<'a> {
+    pub(super) fn intern(&mut self, ip: &'a str) -> u32 {
+        if let Some(&id) = self.by_str.get(ip) {
+            return id;
+        }
+        let h = hll_hash(ip);
+        let id = *self.by_hash.entry(h).or_insert_with(|| {
+            let next = self.entries.len() as u32;
+            self.entries.push(crate::ingest::hll::entry(h));
+            next
+        });
+        self.by_str.insert(ip, id);
+        id
+    }
+
+    pub(super) fn sketch_all(&self) -> (Hll, u64) {
+        (
+            Hll::from_entries(self.entries.clone()),
+            self.entries.len() as u64,
+        )
+    }
+}
+
+/// The columns one batch contributes to the summary.
+pub(super) struct Rows<'a> {
+    pub(super) ts: &'a TimestampMillisecondArray,
+    pub(super) live_rows: Vec<usize>,
+    pub(super) sample_prob: Option<&'a Float64Array>,
+    pub(super) ip: Option<&'a StringArray>,
+    pub(super) ip_id: Vec<u32>,
+    pub(super) status: Option<&'a Int64Array>,
+    pub(super) cache: Option<&'a StringArray>,
+    pub(super) resp_bytes: Option<&'a Int64Array>,
+    pub(super) ttfb: Option<&'a Float64Array>,
+    pub(super) elapsed: Option<&'a Int64Array>,
+    pub(super) ottfb: Option<&'a Int64Array>,
+    pub(super) ottlb: Option<&'a Int64Array>,
+    pub(super) waf: Option<&'a BooleanArray>,
+    pub(super) waf_resp: Option<&'a Int64Array>,
+    pub(super) ja4: Option<&'a StringArray>,
+    pub(super) country: Option<&'a StringArray>,
+    pub(super) asn: Option<&'a Int64Array>,
+    pub(super) tcp_rtt: Option<&'a Int64Array>,
+    pub(super) edge: Option<&'a BooleanArray>,
+    pub(super) ua: Option<&'a StringArray>,
+    pub(super) ost: Option<&'a Int64Array>,
+    pub(super) net: NetCols<'a>,
+    pub(super) batch: &'a RecordBatch,
+}
+
+impl<'a> Rows<'a> {
+    pub(super) fn new(batch: &'a RecordBatch, ip_table: &mut IpTable<'a>) -> Option<Self> {
+        let ts: &TimestampMillisecondArray = col(batch, "timestamp")?;
+        let live_rows: Vec<usize> = (0..ts.len()).filter(|&i| ts.is_valid(i)).collect();
+        let ip: Option<&StringArray> = col(batch, "ip");
+        let mut ip_id = vec![NO_IP; batch.num_rows()];
+        if let Some(ip_arr) = ip {
+            for &i in &live_rows {
+                if ip_arr.is_valid(i) {
+                    ip_id[i] = ip_table.intern(ip_arr.value(i));
+                }
+            }
+        }
+        Some(Self {
+            ts,
+            live_rows,
+            sample_prob: col(batch, "sample_prob"),
+            ip,
+            ip_id,
+            status: col(batch, "status"),
+            cache: col(batch, "cache"),
+            resp_bytes: col(batch, "resp_bytes"),
+            ttfb: col(batch, "ttfb"),
+            elapsed: col(batch, "elapsed"),
+            ottfb: col(batch, "ottfb"),
+            ottlb: col(batch, "ottlb"),
+            waf: col(batch, "waf"),
+            waf_resp: col(batch, "waf_resp"),
+            ja4: col(batch, "ja4"),
+            country: col(batch, "country"),
+            asn: col(batch, "asn"),
+            tcp_rtt: col(batch, "tcp_rtt"),
+            edge: col(batch, "edge"),
+            ua: col(batch, "ua"),
+            ost: col(batch, "ost"),
+            net: NetCols::new(batch),
+            batch,
+        })
+    }
+
+    #[inline]
+    pub(super) fn row_weight(&self, i: usize) -> usize {
+        let prob = self
+            .sample_prob
+            .filter(|a| a.is_valid(i))
+            .map(|a| a.value(i))
+            .unwrap_or(1.0);
+        if !prob.is_finite() || prob <= 0.0 || prob >= 1.0 {
+            1
+        } else {
+            (1.0 / prob.clamp(0.01, 1.0)).round().max(1.0) as usize
+        }
+    }
+
+    /// Rows fla's `WHERE timestamp >= start AND timestamp < end` keeps: a null timestamp is out.
+    #[inline]
+    pub(super) fn live(&self) -> impl Iterator<Item = usize> + '_ {
+        self.live_rows
+            .iter()
+            .copied()
+            .flat_map(|i| std::iter::repeat_n(i, self.row_weight(i)))
+    }
+}
+
+/// A grouped value. Strings borrow from the batch; numbers and booleans render at write time.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Key<'a> {
+    S(&'a str),
+    I(i64),
+    B(bool),
+    /// `f64` bits, with -0.0 stored as 0.0.
+    F(u64),
+}
+
+impl<'a> Key<'a> {
+    pub(super) fn render(&self) -> Cow<'a, str> {
+        match self {
+            Key::S(s) => Cow::Borrowed(s),
+            Key::I(i) => Cow::Owned(i.to_string()),
+            Key::B(b) => Cow::Owned(b.to_string()),
+            Key::F(bits) => Cow::Owned(f64::from_bits(*bits).to_string()),
+        }
+    }
+}
+
+/// Sorts `items` by `order` and keeps the first `keep`, sorting only those.
+pub(super) fn rank<T>(
+    items: &mut Vec<T>,
+    order: impl Fn(&T, &T) -> std::cmp::Ordering,
+    keep: usize,
+) {
+    if keep == 0 {
+        items.clear();
+        return;
+    }
+    if items.len() > keep {
+        items.select_nth_unstable_by(keep - 1, &order);
+        items.truncate(keep);
+    }
+    items.sort_unstable_by(order);
+}
+
+/// The `keep` most counted values, ties by rendered value ascending.
+/// Drains `map`, which keeps its capacity for the next field.
+pub(super) fn top<'a, T>(
+    map: &mut FastMap<Key<'a>, T>,
+    count: impl Fn(&T) -> i64,
+    keep: usize,
+) -> Vec<(Cow<'a, str>, T)> {
+    let mut ranked: Vec<_> = map.drain().map(|(k, v)| (k.render(), v)).collect();
+    rank(
+        &mut ranked,
+        |a, b| count(&b.1).cmp(&count(&a.1)).then_with(|| a.0.cmp(&b.0)),
+        keep,
+    );
+    ranked
+}
+
+/// One column resolved and downcast once per batch outside the row loop. All-null columns resolve
+/// to `None` so callers skip scanning the batch entirely.
+#[derive(Clone, Copy)]
+pub(super) enum FieldCol<'a> {
+    CsvSplit(&'a StringArray),
+    S(&'a StringArray),
+    I(&'a Int64Array),
+    B(&'a BooleanArray),
+    F(&'a Float64Array),
+}
+
+impl<'a> FieldCol<'a> {
+    pub(super) fn resolve(batch: &'a RecordBatch, field: &str) -> Option<Self> {
+        if let Some(source) = virtual_csv_source(field) {
+            let a = col::<StringArray>(batch, source)?;
+            return (a.null_count() < a.len()).then_some(Self::CsvSplit(a));
+        }
+        let array = batch.column_by_name(field)?;
+        if array.null_count() >= array.len() {
+            return None;
+        }
+        let any = array.as_any();
+        if let Some(a) = any.downcast_ref::<StringArray>() {
+            Some(Self::S(a))
+        } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+            Some(Self::I(a))
+        } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+            Some(Self::B(a))
+        } else {
+            any.downcast_ref::<Float64Array>().map(Self::F)
+        }
+    }
+
+    /// Emits each key of row `i` as the dashboard counts them: NULL is skipped, '' is kept unless
+    /// `skip_empty` (fla's dims), and floats keep their exact value (`f64` Display, which
+    /// round-trips). `waf_sig_ind` is `waf_sig` split on ',' and trimmed, without empty tokens.
+    #[inline]
+    pub(super) fn for_each_key(&self, i: usize, skip_empty: bool, mut on_key: impl FnMut(Key<'a>)) {
+        match self {
+            Self::CsvSplit(a) => {
+                if a.is_valid(i) {
+                    for s in a
+                        .value(i)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        on_key(Key::S(s));
+                    }
+                }
+            }
+            Self::S(a) => {
+                if a.is_valid(i) {
+                    let s = a.value(i);
+                    if !(skip_empty && s.is_empty()) {
+                        on_key(Key::S(s));
+                    }
+                }
+            }
+            Self::I(a) => {
+                if a.is_valid(i) {
+                    on_key(Key::I(a.value(i)));
+                }
+            }
+            Self::B(a) => {
+                if a.is_valid(i) {
+                    on_key(Key::B(a.value(i)));
+                }
+            }
+            Self::F(a) => {
+                if a.is_valid(i) {
+                    let v = a.value(i);
+                    if v.is_finite() {
+                        on_key(Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Minute {
+    pub(super) requests: i64,
+    pub(super) s4: i64,
+    pub(super) s5: i64,
+    pub(super) hits: i64,
+    pub(super) misses: i64,
+    pub(super) cache_total: i64,
+    pub(super) resp_bytes: i64,
+    pub(super) ttfb_sum: f64,
+    pub(super) ttfb_count: i64,
+}
+
+impl Minute {
+    #[inline]
+    pub(super) fn add(
+        &mut self,
+        status: Option<i64>,
+        cache: Option<(&str, CacheState)>,
+        bytes: Option<i64>,
+        ttfb: Option<f64>,
+    ) {
+        self.requests += 1;
+        let s5 = status.is_some_and(|s| (500..=599).contains(&s));
+        self.s4 += i64::from(!s5 && status.is_some_and(|s| s >= 400));
+        self.s5 += i64::from(s5);
+        self.hits += i64::from(cache.is_some_and(|(_, state)| state.is_hit()));
+        self.misses += i64::from(cache.is_some_and(|(_, state)| state.outcome == Outcome::Miss));
+        self.cache_total += i64::from(cache.is_some());
+        self.resp_bytes += bytes.unwrap_or(0);
+        if let Some(t) = ttfb {
+            self.ttfb_sum += t;
+            self.ttfb_count += 1;
+        }
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bundle: &str,
+        minute: i64,
+        pivot: Option<(&str, &str)>,
+    ) {
+        let mut row = vec![
+            (C::Bundle, V::S(bundle)),
+            (C::Bucket, V::I(minute * 60_000)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Status4xx, V::I(self.s4)),
+            (C::Status5xx, V::I(self.s5)),
+            (C::Hits, V::I(self.hits)),
+            (C::MissRequests, V::I(self.misses)),
+            (C::CacheTotal, V::I(self.cache_total)),
+            (C::RespBytesSum, V::I(self.resp_bytes)),
+            (C::TtfbSum, V::F(self.ttfb_sum)),
+            (C::TtfbCount, V::I(self.ttfb_count)),
+        ];
+        if let Some((field, value)) = pivot {
+            row.push((C::Pivot, V::S(field)));
+            row.push((C::PivotValue, V::S(value)));
+        }
+        out.push(&row);
+    }
+}
+
+/// No slice: the row's pivot value is null or was cut.
+pub(super) const NO_SLICE: u16 = u16::MAX;
+
+/// One [`PIVOT_FIELDS`] entry of a window: its kept values and, per batch row, the slice the row
+/// falls in.
+pub(super) struct Pivot<'a> {
+    pub(super) field: &'static str,
+    /// Rows with a non-null value, cut ones included.
+    pub(super) total: i64,
+    pub(super) truncated: bool,
+    pub(super) values: Vec<Cow<'a, str>>,
+    /// Per batch, per row: an index into `values`, or [`NO_SLICE`].
+    pub(super) slot: Vec<Vec<u16>>,
+    pub(super) minutes: Vec<BTreeMap<i64, Minute>>,
+    pub(super) ips: Vec<Vec<u32>>,
+}
+
+impl<'a> Pivot<'a> {
+    pub(super) fn from_cols(
+        field: &'static str,
+        rows: &[Rows<'a>],
+        cols: &[Option<FieldCol<'a>>],
+        cap: usize,
+    ) -> Self {
+        let mut counted: FastMap<Key<'a>, i64> = FastMap::default();
+        for (r, col) in rows.iter().zip(cols) {
+            let Some(col) = col else { continue };
+            for i in r.live() {
+                col.for_each_key(i, false, |key| *counted.entry(key).or_default() += 1);
+            }
+        }
+        let total = counted.values().sum();
+        let truncated = counted.len() > cap;
+        let mut ranked: Vec<(Key<'a>, Cow<'a, str>, i64)> = counted
+            .into_iter()
+            .map(|(k, n)| (k, k.render(), n))
+            .collect();
+        rank(
+            &mut ranked,
+            |a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)),
+            cap,
+        );
+        let index: FastMap<Key<'a>, u16> = ranked
+            .iter()
+            .enumerate()
+            .map(|(n, (k, _, _))| (*k, n as u16))
+            .collect();
+        let slot = rows
+            .iter()
+            .zip(cols)
+            .map(|(r, col)| {
+                let mut slot = vec![NO_SLICE; r.batch.num_rows()];
+                if let Some(col) = col {
+                    for i in r.live() {
+                        col.for_each_key(i, false, |key| {
+                            if let Some(&n) = index.get(&key) {
+                                slot[i] = n;
+                            }
+                        });
+                    }
+                }
+                slot
+            })
+            .collect();
+        let n = ranked.len();
+        Self {
+            field,
+            total,
+            truncated,
+            values: ranked.into_iter().map(|(_, v, _)| v).collect(),
+            slot,
+            minutes: (0..n).map(|_| BTreeMap::new()).collect(),
+            ips: vec![Vec::new(); n],
+        }
+    }
+}
+
+/// Unified slice state across all [`FILTERED_ROLLUP_FIELDS`], resolving each column once
+/// and sharing the extracted `PIVOT_FIELDS` slices for backward compatibility.
+pub(super) struct FilterSlices<'a> {
+    pub(super) cols: Vec<[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]>,
+    pub(super) pivots: Vec<Pivot<'a>>,
+}
+
+impl<'a> FilterSlices<'a> {
+    pub(super) fn new(rows: &[Rows<'a>]) -> Self {
+        let cols: Vec<[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]> = rows
+            .iter()
+            .map(|r| {
+                FILTERED_ROLLUP_FIELDS.map(|f| {
+                    if f == "content_type" {
+                        None
+                    } else {
+                        FieldCol::resolve(r.batch, f)
+                    }
+                })
+            })
+            .collect();
+        let pivots = PIVOT_FIELDS
+            .iter()
+            .map(|&field| {
+                let field_idx = FILTERED_ROLLUP_FIELDS
+                    .iter()
+                    .position(|&f| f == field)
+                    .expect("PIVOT_FIELDS entry must be in FILTERED_ROLLUP_FIELDS");
+                let per_batch: Vec<Option<FieldCol<'a>>> =
+                    cols.iter().map(|c| c[field_idx]).collect();
+                Pivot::from_cols(
+                    field,
+                    rows,
+                    &per_batch,
+                    filtered_rollup_cap(field).min(PIVOT_K),
+                )
+            })
+            .collect();
+        Self { cols, pivots }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Overview {
+    pub(super) requests: i64,
+    pub(super) hit: i64,
+    pub(super) miss: i64,
+    pub(super) pass: i64,
+    pub(super) synth: i64,
+    pub(super) origin: i64,
+    pub(super) saved: i64,
+    pub(super) total_bytes: i64,
+    pub(super) threats: i64,
+    pub(super) hit_elapsed: (f64, i64),
+    pub(super) miss_elapsed: (f64, i64),
+    pub(super) hit_ttfb: (f64, i64),
+    pub(super) miss_ttfb: (f64, i64),
+    pub(super) waterfall: i64,
+    pub(super) waterfall_first_byte: i64,
+    pub(super) waterfall_last_byte: i64,
+    pub(super) edge_processing: f64,
+    pub(super) origin_wait: f64,
+    pub(super) origin_download: f64,
+    pub(super) client_download: f64,
+}
+
+#[derive(Default)]
+pub(super) struct Session<'a> {
+    pub(super) first: i64,
+    pub(super) last: i64,
+    pub(super) reqs: i64,
+    pub(super) country: Option<&'a str>,
+    pub(super) asn: Option<i64>,
+    pub(super) r4: i64,
+    pub(super) r5: i64,
+    pub(super) bytes: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) edge: i64,
+    pub(super) shield: i64,
+    pub(super) ua: Option<&'a str>,
+}
+
+pub(super) fn min_opt<T: PartialOrd + Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if y < x { y } else { x }),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// A numeric column of any type (a string parses like DuckDB's `TRY_CAST`), scaled.
+#[derive(Clone, Copy)]
+pub(super) enum AnyNum<'a> {
+    I(&'a Int64Array),
+    F(&'a Float64Array),
+    S(&'a StringArray),
+}
+
+/// `COALESCE` over numeric columns, each resolved once per batch; absent and all-null columns
+/// drop out.
+pub(super) struct Num<'a>(pub(super) Vec<(AnyNum<'a>, f64)>);
+
+impl<'a> Num<'a> {
+    pub(super) fn new(batch: &'a RecordBatch, names: &[(&str, f64)]) -> Self {
+        Self(
+            names
+                .iter()
+                .filter_map(|&(name, scale)| {
+                    let a = batch.column_by_name(name)?;
+                    if a.null_count() >= a.len() {
+                        return None;
+                    }
+                    let any = a.as_any();
+                    let col = if let Some(x) = any.downcast_ref::<Int64Array>() {
+                        AnyNum::I(x)
+                    } else if let Some(x) = any.downcast_ref::<Float64Array>() {
+                        AnyNum::F(x)
+                    } else {
+                        AnyNum::S(any.downcast_ref::<StringArray>()?)
+                    };
+                    Some((col, scale))
+                })
+                .collect(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn get(&self, i: usize) -> Option<f64> {
+        self.0.iter().find_map(|&(col, scale)| {
+            let v = match col {
+                AnyNum::I(a) => a.is_valid(i).then(|| a.value(i) as f64),
+                AnyNum::F(a) => a.is_valid(i).then(|| a.value(i)),
+                AnyNum::S(a) => a
+                    .is_valid(i)
+                    .then(|| a.value(i).trim().parse::<f64>().ok())
+                    .flatten(),
+            }?;
+            v.is_finite().then_some(v * scale)
+        })
+    }
+
+    pub(super) fn counter(&self, i: usize) -> Option<f64> {
+        self.0.iter().find_map(|&(col, scale)| {
+            let value = match col {
+                AnyNum::I(a) => a.is_valid(i).then(|| a.value(i) as f64),
+                // Legacy floats may already have rounded a fractional token to an integer.
+                AnyNum::F(_) => None,
+                AnyNum::S(a) => {
+                    if a.is_null(i) {
+                        return None;
+                    }
+                    let text = a.value(i).trim_matches(' ');
+                    let (whole, fraction) = text
+                        .split_once('.')
+                        .map_or((text, None), |(whole, frac)| (whole, Some(frac)));
+                    if whole.is_empty()
+                        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+                        || fraction.is_some_and(|frac| {
+                            frac.is_empty() || !frac.bytes().all(|byte| byte == b'0')
+                        })
+                    {
+                        return None;
+                    }
+                    whole.parse::<i64>().ok().map(|value| value as f64)
+                }
+            }? * scale;
+            (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value)
+        })
+    }
+}
+
+/// `COALESCE` over string columns; with `skip_empty`, `NULLIF(col, '')` each.
+pub(super) struct Str<'a>(pub(super) Vec<&'a StringArray>);
+
+impl<'a> Str<'a> {
+    pub(super) fn new(batch: &'a RecordBatch, names: &[&str]) -> Self {
+        Self(
+            names
+                .iter()
+                .filter_map(|name| col::<StringArray>(batch, name))
+                .filter(|a| a.null_count() < a.len())
+                .collect(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn get(&self, i: usize, skip_empty: bool) -> Option<&'a str> {
+        self.0.iter().find_map(|a| {
+            let v = a.is_valid(i).then(|| a.value(i))?;
+            (!(skip_empty && v.is_empty())).then_some(v)
+        })
+    }
+}
+
+/// The batch columns behind the v3 rows, with the dashboard's aliases: the /network,
+/// /performance, /security and /assets queries' `COALESCE`s.
+pub(super) struct NetCols<'a> {
+    pub(super) country: Str<'a>,
+    pub(super) city: Str<'a>,
+    pub(super) proto: Str<'a>,
+    pub(super) as_name: Str<'a>,
+    pub(super) asn: Num<'a>,
+    pub(super) rtt: Num<'a>,
+    pub(super) ploss: Num<'a>,
+    pub(super) cwnd: Num<'a>,
+    pub(super) rttvar: Num<'a>,
+    pub(super) retrans: Num<'a>,
+    pub(super) captured_retrans: Num<'a>,
+    pub(super) lat: Num<'a>,
+    pub(super) lon: Num<'a>,
+    pub(super) metro: Num<'a>,
+    pub(super) header: Num<'a>,
+    pub(super) waf_sig: Option<&'a StringArray>,
+    pub(super) asset_type: Str<'a>,
+    pub(super) content_type: Str<'a>,
+    pub(super) url: Str<'a>,
+    pub(super) cache: Str<'a>,
+    pub(super) encoding: Str<'a>,
+    pub(super) body: Num<'a>,
+    pub(super) ttl: Num<'a>,
+    pub(super) ttfb_ms: Num<'a>,
+    pub(super) origin_ms: Num<'a>,
+    pub(super) req_id: Str<'a>,
+    pub(super) rid: Str<'a>,
+    pub(super) prid: Str<'a>,
+    /// /network transport's `COALESCE(proto, protocol, 'Unknown')`, RTT and delivery rate.
+    pub(super) transport_proto: Str<'a>,
+    pub(super) transport_rtt: Num<'a>,
+    pub(super) delivery: Num<'a>,
+    pub(super) obytes: Num<'a>,
+    /// /network quality's `COALESCE(geo_region, region)`, client-only loss and RTT variance, and
+    /// throughput elapsed `COALESCE(time_elapsed_usec, elapsed)`.
+    pub(super) region: Str<'a>,
+    pub(super) client_ploss: Num<'a>,
+    pub(super) client_rttvar: Num<'a>,
+    pub(super) tp_elapsed: Num<'a>,
+    /// /security proxies' `COALESCE(rtt_min, tcpi_min_rtt)` and `COALESCE(tcp_rtt, tcpi_rtt)`,
+    /// and the plain columns its rows and threat intel read.
+    pub(super) rtt_min: Num<'a>,
+    pub(super) proxy_rtt: Num<'a>,
+    pub(super) pop: Str<'a>,
+    pub(super) server_region: Str<'a>,
+    pub(super) oconnect_ms: Num<'a>,
+    pub(super) plain_city: Str<'a>,
+    pub(super) plain_region: Str<'a>,
+    pub(super) plain_url: Str<'a>,
+    pub(super) referer: Str<'a>,
+    pub(super) ja3: Str<'a>,
+    pub(super) p_type: Str<'a>,
+    /// /fastly-value's bot name and Image Optimizer columns.
+    pub(super) bot_name: Str<'a>,
+    pub(super) in_format: Str<'a>,
+    pub(super) out_format: Str<'a>,
+    pub(super) io_in: Num<'a>,
+    pub(super) io_out: Num<'a>,
+    pub(super) c_type: Str<'a>,
+    pub(super) c_speed: Str<'a>,
+    pub(super) conn_requests: Num<'a>,
+    pub(super) edge_sid: Str<'a>,
+}
+
+impl<'a> NetCols<'a> {
+    pub(super) fn new(batch: &'a RecordBatch) -> Self {
+        Self {
+            country: Str::new(batch, &["geo_country", "country"]),
+            city: Str::new(batch, &["geo_city", "city"]),
+            proto: Str::new(batch, &["protocol", "proto"]),
+            as_name: Str::new(batch, &["as_name"]),
+            asn: Num::new(batch, &[("client_asn", 1.0), ("asn", 1.0)]),
+            rtt: Num::new(
+                batch,
+                &[
+                    ("client_rtt_us", 1.0),
+                    ("client_tcpi_rtt", 1.0),
+                    ("tcp_rtt", 1.0),
+                    ("tcpi_rtt", 1.0),
+                ],
+            ),
+            ploss: Num::new(batch, &[("client_ploss", 1.0), ("ploss", 1.0)]),
+            cwnd: Num::new(batch, &[("client_cwnd", 1.0)]),
+            rttvar: Num::new(
+                batch,
+                &[
+                    ("client_tcpi_rttvar", 1.0),
+                    ("rtt_var", 1.0),
+                    ("tcpi_rtt_var", 1.0),
+                ],
+            ),
+            retrans: Num::new(
+                batch,
+                &[("client_tcpi_delta_retrans", 1.0), ("retrans", 1.0)],
+            ),
+            captured_retrans: Num::new(batch, &[("retrans", 1.0)]),
+            lat: Num::new(batch, &[("lat", 1.0)]),
+            lon: Num::new(batch, &[("lon", 1.0)]),
+            metro: Num::new(batch, &[("metro", 1.0)]),
+            header: Num::new(batch, &[("req_header_bytes", 1.0)]),
+            waf_sig: col(batch, "waf_sig"),
+            asset_type: Str::new(batch, &["asset_type"]),
+            content_type: Str::new(batch, &["content_type"]),
+            url: Str::new(batch, &["url", "path"]),
+            cache: Str::new(batch, &["cache_status", "cache"]),
+            encoding: Str::new(batch, &["content_encoding", "resp_header_content_encoding"]),
+            body: Num::new(batch, &[("resp_body_size", 1.0), ("resp_bytes", 1.0)]),
+            ttl: Num::new(batch, &[("ttl", 1.0)]),
+            ttfb_ms: Num::new(
+                batch,
+                &[
+                    ("ttfb_ms", 1.0),
+                    ("ttfb", 1000.0),
+                    ("time_to_first_byte_ns", 1e-6),
+                    ("time_elapsed_usec", 1e-3),
+                    ("elapsed", 1e-3),
+                ],
+            ),
+            origin_ms: Num::new(batch, &[("origin_Whole_ms", 1.0), ("origin_time_ms", 1.0)]),
+            req_id: Str::new(batch, &["fastly_req_id", "rid"]),
+            rid: Str::new(batch, &["rid"]),
+            prid: Str::new(batch, &["prid"]),
+            transport_proto: Str::new(batch, &["proto", "protocol"]),
+            transport_rtt: Num::new(
+                batch,
+                &[
+                    ("tcp_rtt", 1.0),
+                    ("client_rtt_us", 1.0),
+                    ("client_tcpi_rtt", 1.0),
+                    ("tcpi_rtt", 1.0),
+                ],
+            ),
+            delivery: Num::new(
+                batch,
+                &[("delivery_rate", 1.0), ("tcpi_delivery_rate", 1.0)],
+            ),
+            obytes: Num::new(batch, &[("obytes", 1.0)]),
+            region: Str::new(batch, &["geo_region", "region"]),
+            client_ploss: Num::new(batch, &[("client_ploss", 1.0)]),
+            client_rttvar: Num::new(batch, &[("client_tcpi_rttvar", 1.0)]),
+            tp_elapsed: Num::new(batch, &[("time_elapsed_usec", 1.0), ("elapsed", 1.0)]),
+            rtt_min: Num::new(batch, &[("rtt_min", 1.0), ("tcpi_min_rtt", 1.0)]),
+            proxy_rtt: Num::new(batch, &[("tcp_rtt", 1.0), ("tcpi_rtt", 1.0)]),
+            pop: Str::new(batch, &["pop"]),
+            server_region: Str::new(batch, &["server_region"]),
+            oconnect_ms: Num::new(batch, &[("oconnect_ms", 1.0)]),
+            plain_city: Str::new(batch, &["city"]),
+            plain_region: Str::new(batch, &["region"]),
+            plain_url: Str::new(batch, &["url"]),
+            referer: Str::new(batch, &["referer"]),
+            ja3: Str::new(batch, &["ja3"]),
+            p_type: Str::new(batch, &["p_type"]),
+            bot_name: Str::new(batch, &["_bot_name"]),
+            in_format: Str::new(batch, &["io_input_format"]),
+            out_format: Str::new(batch, &["io_output_format"]),
+            io_in: Num::new(batch, &[("io_input_bytes", 1.0)]),
+            io_out: Num::new(batch, &[("io_output_bytes", 1.0)]),
+            c_type: Str::new(batch, &["c_type"]),
+            c_speed: Str::new(batch, &["c_speed"]),
+            conn_requests: Num::new(batch, &[("conn_requests", 1.0)]),
+            edge_sid: Str::new(batch, &["edge_sid"]),
+        }
+    }
+}
+
+/// Latencies in µs, in [`HIST_COLS`] order: TTFB, elapsed, RTT, origin TTFB, origin TTLB, each
+/// with its [`hist::slot`].
+pub(super) type Lat = [Option<(i64, i16)>; 5];
+
+/// One row's values for the v3 rows, computed once and shared by every group it lands in.
+pub(super) struct Net<'a> {
+    pub(super) status: Option<i64>,
+    pub(super) s5: bool,
+    pub(super) cache: CacheState,
+    pub(super) bytes: i64,
+    pub(super) lat_us: Option<f64>,
+    pub(super) ost: Option<i64>,
+    pub(super) rtt: Option<i64>,
+    pub(super) ploss: Option<f64>,
+    pub(super) cwnd: Option<f64>,
+    pub(super) rttvar: Option<f64>,
+    pub(super) retrans: bool,
+    pub(super) geo: Option<(f64, f64)>,
+    pub(super) metro: Option<i64>,
+    pub(super) as_name: Option<&'a str>,
+    pub(super) country: &'a str,
+    pub(super) city: &'a str,
+    pub(super) proto: &'a str,
+    pub(super) asn: i64,
+    pub(super) lat: Lat,
+}
+
+/// TTFB seconds as whole µs, the histograms' unit.
+pub(super) fn ttfb_us(ttfb: Option<f64>) -> Option<i64> {
+    ttfb.map(|t| (t * 1e6).round() as i64)
+}
+
+pub(super) fn lat(v: Option<i64>) -> Option<(i64, i16)> {
+    v.map(|v| (v, hist::slot(v)))
+}
+
+pub(super) fn add_lat(hists: &mut [Hist], lat: &Lat, which: &[usize]) {
+    for (h, &k) in hists.iter_mut().zip(which) {
+        if let Some((v, slot)) = lat[k] {
+            h.add_slot(v, slot);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Dim<'a> {
+    pub(super) requests: i64,
+    pub(super) errors: i64,
+    pub(super) hits: i64,
+    pub(super) misses: i64,
+    pub(super) bytes: i64,
+    pub(super) lat: (f64, i64),
+    pub(super) ost5: i64,
+    pub(super) ost: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) s5: i64,
+    pub(super) cwnd: (f64, i64),
+    pub(super) rttvar: (f64, i64),
+    pub(super) retrans: i64,
+    pub(super) geo: Option<(f64, f64, i64)>,
+    pub(super) label: Option<&'a str>,
+    pub(super) hists: [Hist; 4],
+}
+
+impl<'a> Dim<'a> {
+    pub(super) fn add(&mut self, n: &Net<'a>, geo: bool, label: bool) {
+        self.requests += 1;
+        self.errors += i64::from(n.status.is_some_and(|s| s >= 400 || s == 0));
+        self.hits += i64::from(n.cache.is_hit());
+        self.misses += i64::from(n.cache.outcome == Outcome::Miss);
+        self.bytes += n.bytes;
+        if let Some(l) = n.lat_us {
+            self.lat.0 += l;
+            self.lat.1 += 1;
+        }
+        if let Some(ost) = n.ost {
+            self.ost += 1;
+            self.ost5 += i64::from((500..600).contains(&ost));
+        }
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        self.s5 += i64::from(n.s5);
+        if let Some(c) = n.cwnd {
+            self.cwnd.0 += c;
+            self.cwnd.1 += 1;
+        }
+        if let Some(v) = n.rttvar {
+            self.rttvar.0 += v;
+            self.rttvar.1 += 1;
+        }
+        self.retrans += i64::from(n.retrans);
+        if geo {
+            let g = self.geo.get_or_insert((0.0, 0.0, 0));
+            if let Some((la, lo)) = n.geo {
+                g.0 += la;
+                g.1 += lo;
+                g.2 += 1;
+            }
+        }
+        if label {
+            self.label = min_opt(self.label, n.as_name);
+        }
+        add_lat(&mut self.hists, &n.lat, &DIM_HISTS);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilteredAgg {
+    pub(super) requests: i64,
+    pub(super) errors: i64,
+    pub(super) s5: i64,
+    pub(super) cache_hits: i64,
+    pub(super) hit_requests: i64,
+    pub(super) miss_requests: i64,
+    pub(super) pass_requests: i64,
+    pub(super) error_requests: i64,
+    pub(super) bytes: i64,
+    pub(super) lat: (f64, i64),
+    pub(super) ost5: i64,
+    pub(super) ost: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) cwnd: (f64, i64),
+    pub(super) rttvar: (f64, i64),
+    pub(super) retrans: i64,
+    pub(super) elapsed: (f64, i64),
+    pub(super) delivery: (f64, i64),
+    pub(super) hists: [Hist; 5],
+}
+
+impl FilteredAgg {
+    pub(super) fn add(&mut self, n: &Net, elapsed: Option<i64>, delivery: Option<f64>) {
+        self.requests += 1;
+        self.errors += i64::from(n.status.is_some_and(|s| s >= 400 || s == 0));
+        self.s5 += i64::from(n.s5);
+        self.cache_hits += i64::from(n.cache.is_hit());
+        self.hit_requests += i64::from(n.cache.is_hit());
+        self.miss_requests += i64::from(n.cache.outcome == Outcome::Miss);
+        self.pass_requests += i64::from(n.cache.outcome == Outcome::Pass);
+        self.error_requests += i64::from(n.cache.outcome == Outcome::Error);
+        self.bytes += n.bytes;
+        if let Some(l) = n.lat_us {
+            self.lat.0 += l;
+            self.lat.1 += 1;
+        }
+        if let Some(ost) = n.ost {
+            self.ost += 1;
+            self.ost5 += i64::from((500..600).contains(&ost));
+        }
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some(c) = n.cwnd {
+            self.cwnd.0 += c;
+            self.cwnd.1 += 1;
+        }
+        if let Some(v) = n.rttvar {
+            self.rttvar.0 += v;
+            self.rttvar.1 += 1;
+        }
+        self.retrans += i64::from(n.retrans);
+        if let Some(e) = elapsed {
+            self.elapsed.0 += e as f64;
+            self.elapsed.1 += 1;
+        }
+        if let Some(d) = delivery {
+            self.delivery.0 += d;
+            self.delivery.1 += 1;
+        }
+        add_lat(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let blobs = self.hists.each_ref().map(Hist::to_bytes);
+        let mut row = vec![
+            (C::Bundle, V::S("filtered_rollups")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Count, V::I(self.requests)),
+            (C::Errors, V::I(self.errors)),
+            (C::Status5xx, V::I(self.s5)),
+            (C::CacheHits, V::I(self.cache_hits)),
+            (C::HitRequests, V::I(self.hit_requests)),
+            (C::MissRequests, V::I(self.miss_requests)),
+            (C::PassRequests, V::I(self.pass_requests)),
+            (C::ErrorRequests, V::I(self.error_requests)),
+            (C::RespBytesSum, V::I(self.bytes)),
+            (C::LatUsSum, V::F(self.lat.0)),
+            (C::LatUsCount, V::I(self.lat.1)),
+            (C::Ost5xxCount, V::I(self.ost5)),
+            (C::OstTotalCount, V::I(self.ost)),
+            (C::RttSum, V::I(self.rtt.0)),
+            (C::RttCount, V::I(self.rtt.1)),
+            (C::PlossSum, V::F(self.ploss.0)),
+            (C::PlossCount, V::I(self.ploss.1)),
+            (C::CwndSum, V::F(self.cwnd.0)),
+            (C::CwndCount, V::I(self.cwnd.1)),
+            (C::RttvarSum, V::F(self.rttvar.0)),
+            (C::RttvarCount, V::I(self.rttvar.1)),
+            (C::RetransCount, V::I(self.retrans)),
+            (C::ElapsedSum, V::F(self.elapsed.0)),
+            (C::ElapsedCount, V::I(self.elapsed.1)),
+            (C::DeliveryRateSum, V::F(self.delivery.0)),
+            (C::DeliveryRateCount, V::I(self.delivery.1)),
+        ];
+        push_hists(&mut row, &HIST_COLS, &blobs);
+        out.push(&row);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Series<'a> {
+    pub(super) requests: i64,
+    pub(super) s5: i64,
+    pub(super) bytes: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) label: Option<&'a str>,
+    pub(super) hists: [Hist; 5],
+}
+
+impl<'a> Series<'a> {
+    pub(super) fn add(&mut self, n: &Net<'a>, label: bool) {
+        self.requests += 1;
+        self.s5 += i64::from(n.s5);
+        self.bytes += n.bytes;
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if label {
+            self.label = min_opt(self.label, n.as_name);
+        }
+        add_lat(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Asset {
+    pub(super) requests: i64,
+    pub(super) bytes: i64,
+    pub(super) ttfb_ms: f64,
+    pub(super) origin_ms: f64,
+    pub(super) origin_requests: i64,
+}
+
+#[derive(Default)]
+pub(super) struct AssetUrl {
+    pub(super) large_requests: i64,
+    pub(super) large_bytes: i64,
+    pub(super) large_status: Option<i64>,
+    pub(super) low_requests: i64,
+    pub(super) low_ttl: f64,
+}
+
+/// A `transport` row: /network transport's sums over every row.
+#[derive(Default)]
+pub(super) struct Transport {
+    pub(super) requests: i64,
+    pub(super) bytes: i64,
+    pub(super) rtt: Hist,
+    pub(super) ploss: (f64, i64),
+    pub(super) delivery: (f64, i64),
+    pub(super) retrans: i64,
+    pub(super) retrans_samples: i64,
+}
+
+impl Transport {
+    pub(super) fn add(
+        &mut self,
+        bytes: i64,
+        rtt: Option<(i64, i16)>,
+        ploss: Option<f64>,
+        rate: Option<f64>,
+        retrans: Option<f64>,
+    ) {
+        self.requests += 1;
+        self.bytes += bytes;
+        if let Some((v, slot)) = rtt {
+            self.rtt.add_slot(v, slot);
+        }
+        if let Some(p) = ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some(r) = rate {
+            self.delivery.0 += r;
+            self.delivery.1 += 1;
+        }
+        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
+        self.retrans_samples += i64::from(retrans.is_some());
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let rtt = self.rtt.to_bytes();
+        let mut row = vec![
+            (C::Bundle, V::S("transport")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::RespBytesSum, V::I(self.bytes)),
+            (C::PlossSum, V::F(self.ploss.0)),
+            (C::PlossCount, V::I(self.ploss.1)),
+            (C::DeliveryRateSum, V::F(self.delivery.0)),
+            (C::DeliveryRateCount, V::I(self.delivery.1)),
+            (C::RetransCount, V::I(self.retrans)),
+            (C::Count, V::I(self.retrans_samples)),
+        ];
+        push_hists(&mut row, &[C::RttHist], std::slice::from_ref(&rtt));
+        out.push(&row);
+    }
+}
+
+/// A `series5` `city` cell: the /network map's requests, 5xx, loss, coordinates, DMA metro code
+/// and RTT per bucket and `[COALESCE(geo_country, country), COALESCE(geo_city, city)]`.
+#[derive(Default)]
+pub(super) struct MapCell {
+    pub(super) requests: i64,
+    pub(super) s5: i64,
+    pub(super) ploss: (f64, i64),
+    pub(super) geo: (f64, f64, i64),
+    pub(super) metro: Option<i64>,
+    pub(super) rtt: Hist,
+}
+
+impl MapCell {
+    pub(super) fn add(&mut self, n: &Net<'_>) {
+        self.requests += 1;
+        self.s5 += i64::from(n.s5);
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some((la, lo)) = n.geo {
+            self.geo.0 += la;
+            self.geo.1 += lo;
+            self.geo.2 += 1;
+        }
+        self.metro = min_opt(self.metro, n.metro);
+        if let Some((v, slot)) = n.lat[2] {
+            self.rtt.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let rtt = self.rtt.to_bytes();
+        let metro = self.metro.map(|m| m.to_string());
+        let mut row = vec![
+            (C::Bundle, V::S("series5")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Status5xx, V::I(self.s5)),
+            (C::PlossSum, V::F(self.ploss.0)),
+            (C::PlossCount, V::I(self.ploss.1)),
+            (C::LatSum, V::F(self.geo.0)),
+            (C::LonSum, V::F(self.geo.1)),
+            (C::GeoCount, V::I(self.geo.2)),
+            (C::Label, opt_s(metro.as_deref())),
+        ];
+        push_hists(&mut row, &[C::RttHist], std::slice::from_ref(&rtt));
+        out.push(&row);
+    }
+}
+
+/// A `quality` row: /network quality's sums the other rows lack. `overall` counts every row and
+/// its throughput; `region` requests and RTT per `[country, region]`; `asn` the client-only loss
+/// and RTT variance, over rows that carry either.
+#[derive(Default)]
+pub(super) struct Quality {
+    pub(super) requests: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) rttvar: (f64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) throughput: (f64, i64),
+}
+
+impl Quality {
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        out.push(&[
+            (C::Bundle, V::S("quality")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::RttSum, V::I(self.rtt.0)),
+            (C::RttCount, V::I(self.rtt.1)),
+            (C::RttvarSum, V::F(self.rttvar.0)),
+            (C::RttvarCount, V::I(self.rttvar.1)),
+            (C::PlossSum, V::F(self.ploss.0)),
+            (C::PlossCount, V::I(self.ploss.1)),
+            (C::ThroughputSum, V::F(self.throughput.0)),
+            (C::ThroughputCount, V::I(self.throughput.1)),
+        ]);
+    }
+}
+
+/// One row's /origin values, over rows with an origin latency (`COALESCE(ottfb, ttfb * 1e6)`).
+pub(super) struct OriginRow {
+    pub(super) lat: (i64, i16),
+    pub(super) miss: bool,
+    pub(super) pass: bool,
+    pub(super) ost: Option<i64>,
+    pub(super) ottlb: Option<i64>,
+    pub(super) overhead: Option<i64>,
+    pub(super) obytes: Option<i64>,
+}
+
+/// An `origin` row: the /origin summary's counts and histograms (`overall`), or requests and
+/// latency per path leg (`edge`) or POP (`pop`).
+#[derive(Default)]
+pub(super) struct Origin {
+    pub(super) requests: i64,
+    pub(super) miss: i64,
+    pub(super) pass: i64,
+    pub(super) ost5: i64,
+    pub(super) ost: i64,
+    pub(super) lat: Hist,
+    pub(super) ottlb: Hist,
+    pub(super) overhead: Hist,
+    pub(super) obytes: Hist,
+}
+
+impl Origin {
+    pub(super) fn add(&mut self, o: &OriginRow, full: bool) {
+        self.requests += 1;
+        self.lat.add_slot(o.lat.0, o.lat.1);
+        if !full {
+            return;
+        }
+        self.miss += i64::from(o.miss);
+        self.pass += i64::from(o.pass);
+        if let Some(s) = o.ost {
+            self.ost += 1;
+            self.ost5 += i64::from((500..600).contains(&s));
+        }
+        for (h, v) in [
+            (&mut self.ottlb, o.ottlb),
+            (&mut self.overhead, o.overhead),
+            (&mut self.obytes, o.obytes),
+        ] {
+            if let Some(v) = v {
+                h.add(v);
+            }
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str, full: bool) {
+        let mut row = vec![
+            (C::Bundle, V::S("origin")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+        ];
+        if full {
+            row.extend([
+                (C::MissRequests, V::I(self.miss)),
+                (C::PassRequests, V::I(self.pass)),
+                (C::Ost5xxCount, V::I(self.ost5)),
+                (C::OstTotalCount, V::I(self.ost)),
+            ]);
+        }
+        let blobs = [&self.lat, &self.ottlb, &self.overhead, &self.obytes].map(Hist::to_bytes);
+        push_hists(
+            &mut row,
+            &[C::TtfbHist, C::OttlbHist, C::OverheadHist, C::ObytesHist],
+            &blobs,
+        );
+        out.push(&row);
+    }
+}
+
+/// A `urls` row: per URL, ASN, or `ttl_bucket`, tracking origin latency for /origin's slow URLs
+/// and elapsed time for /performance's rankings.
+#[derive(Default)]
+pub(super) struct UrlAgg {
+    pub(super) requests: i64,
+    pub(super) lat: Hist,
+    pub(super) elapsed: Hist,
+    pub(super) elapsed_sum: f64,
+}
+
+impl UrlAgg {
+    pub(super) fn add(&mut self, lat: Option<(i64, i16)>, elapsed: Option<(i64, i16)>) {
+        self.requests += 1;
+        if let Some((v, slot)) = lat {
+            self.lat.add_slot(v, slot);
+        }
+        if let Some((v, slot)) = elapsed {
+            self.elapsed.add_slot(v, slot);
+            self.elapsed_sum += v as f64;
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let mut row = vec![
+            (C::Bundle, V::S("urls")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::ElapsedSum, V::F(self.elapsed_sum)),
+            (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
+        ];
+        let blobs = [&self.lat, &self.elapsed].map(Hist::to_bytes);
+        push_hists(&mut row, &[C::TtfbHist, C::ElapsedHist], &blobs);
+        out.push(&row);
+    }
+}
+
+/// A `series5` or `series1` `origin` row per path leg: origin latency and OTTLB for /origin's
+/// series.
+#[derive(Default)]
+pub(super) struct OriginSeries {
+    pub(super) requests: i64,
+    pub(super) lat: Hist,
+    pub(super) ottlb: Hist,
+}
+
+/// `requests` per value of one untimed field, cut to the `keep` with the most: `(total,
+/// truncated)` and the kept values in order.
+pub(super) fn top_untimed<'a, T>(
+    map: FastMap<Cow<'a, str>, T>,
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+) -> (Vec<(Cow<'a, str>, T)>, i64, bool) {
+    let total = map.values().map(&requests).sum();
+    let truncated = map.len() > keep;
+    let mut ranked: Vec<(Cow<'a, str>, T)> = map.into_iter().collect();
+    rank(
+        &mut ranked,
+        |a, b| {
+            requests(&b.1)
+                .cmp(&requests(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        },
+        keep,
+    );
+    (ranked, total, truncated)
+}
+
+/// Retains `urls/url` and `urls/asn` entries across the union of slowest (`elapsed` max,
+/// `elapsed` avg, `ttfb` max) reserves and highest-request entries so high-latency long-tail
+/// URLs and ASNs are not evicted. Slow reserves prioritize entries meeting `requests > min_requests`
+/// so low-volume spikes do not crowd out entries eligible for Slowest URLs / Slowest Networks.
+pub(super) fn top_urls<'a>(
+    map: FastMap<Cow<'a, str>, UrlAgg>,
+    keep: usize,
+    min_requests: i64,
+) -> (Vec<(Cow<'a, str>, UrlAgg)>, i64, bool) {
+    let total = map.values().map(|u| u.requests).sum();
+    let truncated = map.len() > keep;
+    let mut items: Vec<(Cow<'a, str>, UrlAgg)> = map.into_iter().collect();
+    if items.len() <= keep {
+        items.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)));
+        return (items, total, false);
+    }
+    let metrics: Vec<(i64, i64, i64, i64)> = items
+        .iter()
+        .map(|(_, u)| {
+            let e_max = if u.elapsed.is_empty() {
+                0
+            } else {
+                u.elapsed.max
+            };
+            let e_cnt = u.elapsed.count();
+            let e_avg = if e_cnt == 0 {
+                0
+            } else {
+                (u.elapsed_sum / e_cnt as f64) as i64
+            };
+            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max };
+            (u.requests, e_max, e_avg, t_max)
+        })
+        .collect();
+    let mut selected = vec![false; items.len()];
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let reserve = SLOW_URL_RESERVE.min(keep);
+    let eligible_reserve = reserve / 2;
+    let unconditional_reserve = reserve - eligible_reserve;
+    for cmp_kind in 0..3 {
+        for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)] {
+            let cmp = |&i: &usize, &j: &usize| -> std::cmp::Ordering {
+                let a = metrics[i];
+                let b = metrics[j];
+                let a_elig = if eligible_only {
+                    a.0 > min_requests
+                } else if cmp_kind < 2 {
+                    a.1 > 0
+                } else {
+                    a.3 > 0
+                };
+                let b_elig = if eligible_only {
+                    b.0 > min_requests
+                } else if cmp_kind < 2 {
+                    b.1 > 0
+                } else {
+                    b.3 > 0
+                };
+                let ord = match cmp_kind {
+                    0 => b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)),
+                    1 => b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)),
+                    _ => b.3.cmp(&a.3).then_with(|| b.1.cmp(&a.1)),
+                };
+                b_elig
+                    .cmp(&a_elig)
+                    .then(ord)
+                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| items[i].0.cmp(&items[j].0))
+            };
+            if limit > 0 && limit < order.len() {
+                order.select_nth_unstable_by(limit - 1, cmp);
+            }
+            for &idx in order.iter().take(limit) {
+                selected[idx] = true;
+            }
+        }
+    }
+    let already_selected = selected.iter().filter(|&&s| s).count();
+    let remaining_quota = keep.saturating_sub(already_selected);
+    if remaining_quota > 0 {
+        let mut unselected: Vec<usize> = (0..items.len()).filter(|&i| !selected[i]).collect();
+        let cmp = |&i: &usize, &j: &usize| {
+            let a = metrics[i];
+            let b = metrics[j];
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| items[i].0.cmp(&items[j].0))
+        };
+        if remaining_quota < unselected.len() {
+            unselected.select_nth_unstable_by(remaining_quota - 1, cmp);
+        }
+        for &idx in unselected.iter().take(remaining_quota) {
+            selected[idx] = true;
+        }
+    }
+    let mut kept: Vec<(Cow<'a, str>, UrlAgg)> = items
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .collect();
+    kept.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)));
+    (kept, total, truncated)
+}
+
+/// `true`, `false` or '' (null): the /origin path leg.
+pub(super) fn leg(edge: Option<bool>) -> &'static str {
+    match edge {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "",
+    }
+}
+
+/// A `dims` key: a card-style value, or a `city` within its country.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum DimKey<'a> {
+    K(Key<'a>),
+    City(&'a str, &'a str),
+}
+
+impl<'a> DimKey<'a> {
+    pub(super) fn render(&self) -> Cow<'a, str> {
+        match self {
+            Self::K(k) => k.render(),
+            Self::City(country, city) => {
+                Cow::Owned(serde_json::to_string(&[country, city]).expect("strings serialize"))
+            }
+        }
+    }
+}
+
+pub(super) fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+pub(super) fn contains_ci(s: &str, needle: &str) -> bool {
+    s.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+pub(super) fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// `assets.ts` `DERIVED_ASSET_CTE`'s `derived_asset_type`.
+pub(super) fn asset_type<'a>(
+    declared: Option<&'a str>,
+    content_type: Option<&str>,
+    url: Option<&str>,
+) -> &'a str {
+    if let Some(t) = declared {
+        return t;
+    }
+    let ct = content_type.unwrap_or("");
+    let url = url.unwrap_or("");
+    if contains_ci(ct, "javascript") || ends_with_ci(url, ".js") {
+        "JavaScript"
+    } else if contains_ci(ct, "text/css") || ends_with_ci(url, ".css") {
+        "CSS"
+    } else if starts_with_ci(ct, "image/") {
+        "Image"
+    } else if starts_with_ci(ct, "font/") || contains_ci(url, ".woff") {
+        "Font"
+    } else if starts_with_ci(ct, "video/") || starts_with_ci(ct, "audio/") {
+        "Media"
+    } else if contains_ci(ct, "application/json") {
+        "JSON"
+    } else if contains_ci(ct, "text/html") {
+        "HTML"
+    } else {
+        "Other"
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FieldAgg {
+    pub(super) count: i64,
+    pub(super) ip_rows: i64,
+    pub(super) ips: Vec<u32>,
+    /// Counts per pivot slice, keyed by [`slice_id`]: one hash lookup counts a key for the field
+    /// and for its slices.
+    pub(super) slices: Vec<(u32, i64)>,
+}
+
+pub(super) fn slice_id(pivot: usize, slot: u16) -> u32 {
+    ((pivot as u32) << 16) | u32::from(slot)
+}
+
+pub(super) type RowSlots = [u16; PIVOT_FIELDS.len()];
+
+#[inline]
+pub(super) fn count_key<'a>(
+    aggs: &mut FastMap<Key<'a>, FieldAgg>,
+    key: Key<'a>,
+    ip_id: u32,
+    slots: &RowSlots,
+) {
+    let agg = aggs.entry(key).or_default();
+    agg.count += 1;
+    for (p, &slot) in slots.iter().enumerate() {
+        if slot != NO_SLICE {
+            let id = slice_id(p, slot);
+            match agg.slices.iter_mut().find(|(s, _)| *s == id) {
+                Some((_, n)) => *n += 1,
+                None => agg.slices.push((id, 1)),
+            }
+        }
+    }
+    if ip_id != NO_IP {
+        agg.ip_rows += 1;
+        if agg.ips.last() != Some(&ip_id) {
+            agg.ips.push(ip_id);
+        }
+    }
+}
+
+pub(super) fn sketch_ids(ids: &mut Vec<u32>, entries: &[u32]) -> (Hll, u64) {
+    ids.sort_unstable();
+    ids.dedup();
+    let hll = Hll::from_entries(ids.iter().map(|&id| entries[id as usize]).collect());
+    (hll, ids.len() as u64)
+}
+
+/// A `bot_ua` or `tls_fp` value: requests, response bytes and the requests with an IP (`bot_ua`)
+/// or a proxy type (`tls_fp`).
+#[derive(Default)]
+pub(super) struct Tally {
+    pub(super) requests: i64,
+    pub(super) bytes: i64,
+    pub(super) count: i64,
+}
+
+/// A `value` row: one value of a /fastly-value field on one UTC day.
+#[derive(Default)]
+pub(super) struct ValueAgg {
+    pub(super) requests: i64,
+    pub(super) bytes: (i64, i64),
+    pub(super) elapsed: (f64, i64),
+    pub(super) io: (i64, i64),
+    pub(super) ratio: (f64, i64),
+}
+
+impl ValueAgg {
+    pub(super) fn add_body(&mut self, body: Option<f64>) {
+        self.requests += 1;
+        if let Some(b) = body {
+            self.bytes.0 += b as i64;
+            self.bytes.1 += 1;
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, day: i64, field: &str, value: &str) {
+        let mut row = vec![
+            (C::Bundle, V::S("value")),
+            (C::Bucket, V::I(day)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+        ];
+        match field {
+            "cache" => row.extend([
+                (C::RespBytesSum, V::I(self.bytes.0)),
+                (C::Count, V::I(self.bytes.1)),
+                (C::ElapsedSum, V::F(self.elapsed.0)),
+                (C::ElapsedCount, V::I(self.elapsed.1)),
+            ]),
+            "io" => row.extend([
+                (C::RespBytesSum, V::I(self.bytes.0)),
+                (C::Count, V::I(self.bytes.1)),
+            ]),
+            "io_both" => row.extend([
+                (C::IoInSum, V::I(self.io.0)),
+                (C::IoOutSum, V::I(self.io.1)),
+            ]),
+            "io_pair" => row.extend([
+                (C::RatioSum, V::F(self.ratio.0)),
+                (C::RatioCount, V::I(self.ratio.1)),
+            ]),
+            _ => {}
+        }
+        out.push(&row);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InsUrlPcrAgg {
+    pub(super) requests: i64,
+    pub(super) uncompressed: i64,
+}
+
+#[derive(Default)]
+pub(super) struct InsIpRsaAgg {
+    pub(super) requests: i64,
+    pub(super) count: i64,
+    pub(super) sum: f64,
+}
+
+#[derive(Default)]
+pub(super) struct InsUrlAgg {
+    pub(super) requests: i64,
+    pub(super) s5: i64,
+    pub(super) hit: i64,
+    pub(super) miss: i64,
+    pub(super) pass: i64,
+}
+
+#[derive(Default)]
+pub(super) struct InsIpAgg {
+    pub(super) denied: i64,
+    pub(super) c404: i64,
+}
+
+#[derive(Default)]
+pub(super) struct InsIpWinAgg {
+    pub(super) denied: i64,
+    pub(super) auth_attempts: i64,
+    pub(super) c404: i64,
+    pub(super) total_reqs: i64,
+    pub(super) auth_paths: Option<Hll>,
+    pub(super) not_found_paths: Option<Hll>,
+}
+
+#[derive(Default)]
+pub(super) struct InsSketchAgg {
+    pub(super) requests: i64,
+    pub(super) sketch_a: Option<Hll>,
+    pub(super) sketch_b: Option<Hll>,
+}
+
+#[derive(Default)]
+pub(super) struct InsIpHistAgg {
+    pub(super) requests: i64,
+    pub(super) sum: f64,
+    pub(super) sketch: Option<Hll>,
+    pub(super) hist: Hist,
+}
+
+#[derive(Default)]
+pub(super) struct InsLatAgg {
+    pub(super) requests: i64,
+    pub(super) elapsed: Hist,
+}
+
+impl InsLatAgg {
+    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>) {
+        self.requests += 1;
+        if let Some((v, slot)) = elapsed {
+            self.elapsed.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let blobs = [self.elapsed.to_bytes()];
+        let mut row = vec![
+            (C::Bundle, V::S("ins_lat")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
+        ];
+        push_hists(&mut row, &[C::ElapsedHist], &blobs);
+        out.push(&row);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InsAsnAgg {
+    pub(super) requests: i64,
+    pub(super) hosting: i64,
+}
+
+#[derive(Default)]
+pub(super) struct InsAsnHealthAgg {
+    pub(super) requests: i64,
+    pub(super) ploss: (f64, i64),
+    pub(super) rttvar: (f64, i64),
+    pub(super) retrans: (f64, i64),
+}
+
+#[derive(Default)]
+pub(super) struct ShieldRouteAgg {
+    pub(super) requests: i64,
+    pub(super) overhead: Hist,
+    pub(super) errors: i64,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct SpaceSaving {
+    pub counters: Vec<(u64, u64, String)>,
+}
+
+impl SpaceSaving {
+    pub fn new() -> Self {
+        Self {
+            counters: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, item: String, count: u64) {
+        if let Some(pos) = self.counters.iter().position(|c| c.2 == item) {
+            self.counters[pos].0 += count;
+            return;
+        }
+        if self.counters.len() < 4096 {
+            self.counters.push((count, 0, item));
+        } else {
+            let mut min_idx = 0;
+            let mut min_val = u64::MAX;
+            for (i, c) in self.counters.iter().enumerate() {
+                if c.0 < min_val {
+                    min_val = c.0;
+                    min_idx = i;
+                }
+            }
+            let smallest = &mut self.counters[min_idx];
+            smallest.0 += count;
+            smallest.1 += count;
+            smallest.2 = item;
+        }
+    }
+
+    fn sort(&mut self) {
+        self.counters.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut sorted = self.clone();
+        sorted.sort();
+        let mut out = Vec::new();
+        out.push(4);
+        compute_common::varint::put(&mut out, sorted.counters.len() as u64);
+        for (c, e, s) in &sorted.counters {
+            compute_common::varint::put(&mut out, *c);
+            compute_common::varint::put(&mut out, *e);
+            compute_common::varint::put(&mut out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(blob: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if *blob.get(at)? != 4 {
+            return None;
+        }
+        at += 1;
+        let n = compute_common::varint::get(blob, &mut at, false)? as usize;
+        if n > 4096 {
+            return None;
+        }
+        let mut counters = Vec::with_capacity(n);
+        for _ in 0..n {
+            let c = compute_common::varint::get(blob, &mut at, false)?;
+            let e = compute_common::varint::get(blob, &mut at, false)?;
+            let l = compute_common::varint::get(blob, &mut at, false)? as usize;
+            if at + l > blob.len() {
+                return None;
+            }
+            let s = String::from_utf8(blob[at..at + l].to_vec()).ok()?;
+            at += l;
+            counters.push((c, e, s));
+        }
+        Some(Self { counters })
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        let mut merged: std::collections::BTreeMap<&str, (u64, u64, bool)> =
+            std::collections::BTreeMap::new();
+        let min_self = if self.counters.len() < 4096 {
+            0
+        } else {
+            self.counters.iter().map(|c| c.0).min().unwrap_or(0)
+        };
+        let min_other = if other.counters.len() < 4096 {
+            0
+        } else {
+            other.counters.iter().map(|c| c.0).min().unwrap_or(0)
+        };
+        for (c, e, s) in &self.counters {
+            merged.insert(s.as_str(), (*c, *e, false));
+        }
+        for (c_o, e_o, s) in &other.counters {
+            if let Some(entry) = merged.get_mut(s.as_str()) {
+                entry.0 += *c_o;
+                entry.1 += *e_o;
+                entry.2 = true;
+            } else {
+                merged.insert(s.as_str(), (min_self + *c_o, min_self + *e_o, true));
+            }
+        }
+        let mut next_counters: Vec<(u64, u64, String)> = merged
+            .into_iter()
+            .map(|(s, (c, e, seen_other))| {
+                if seen_other {
+                    (c, e, s.to_owned())
+                } else {
+                    (c + min_other, e + min_other, s.to_owned())
+                }
+            })
+            .collect();
+        next_counters.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        next_counters.truncate(4096);
+        self.counters = next_counters;
+    }
+
+    pub fn merge_bytes(&mut self, blob: &[u8]) -> bool {
+        if let Some(other) = Self::from_bytes(blob) {
+            self.merge(&other);
+            true
+        } else {
+            false
+        }
+    }
+}

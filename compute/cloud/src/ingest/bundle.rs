@@ -138,7 +138,7 @@ pub const WRITE_VCPU_STOP_MS: u64 = 530;
 const FINAL_WRITE_VCPU_STOP_MS: u64 = 435;
 /// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
 const FINAL_FOLD_VCPU_STOP_MS: u64 = 600;
-/// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 106-column
+/// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
 /// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 1,000ms.
 pub const DAY_VCPU_STOP_MS: u64 = 350;
 pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
@@ -149,7 +149,7 @@ pub const LINEAR_MEMORY_STOP_BYTES: u64 = 80 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
 pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 64 * 1024 * 1024;
 /// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
-/// 106-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
+/// 111-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
 const MAX_SUMMARY_RG_ROWS: usize = 4_096;
 const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
 /// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
@@ -2936,7 +2936,7 @@ impl Acc {
     }
 
     /// Encodes the full intermediate `Acc` state in a compact binary format (`PARTIAL_MAGIC`) so
-    /// resuming across ticks takes `< 1 ms` of vCPU instead of a 106-column ZSTD Parquet round-trip.
+    /// resuming across ticks takes `< 1 ms` of vCPU instead of a 111-column ZSTD Parquet round-trip.
     fn encode_partial(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         let _ = self.encode_partial_ref_to(&mut out);
