@@ -12,8 +12,7 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
-import { useBootstrapCacheSelector, useIsAnalyst } from '@/hooks/useBootstrap'
+import { useBootstrapCacheSelector, useCapabilities, useIsAnalyst } from '@/hooks/useBootstrap'
 import { useServiceStore } from '@/stores/filterStore'
 import { isServiceNavItemVisible } from '@/components/AppLayoutChrome'
 import {
@@ -48,7 +47,7 @@ export function CommandPalette() {
     command()
   }, [])
 
-  const cloudMode = isCloudMode()
+  const cloudMode = useCapabilities().edition === 'cloud'
   const isAnalyst = useIsAnalyst()
   const storeActiveServiceId = useServiceStore((s) => s.activeServiceId)
   const activeFeatureMask = useBootstrapCacheSelector(

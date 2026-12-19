@@ -17,7 +17,6 @@ import { ingestedFilesColumns } from '@/components/DataTable'
 import Loading from '../loading'
 import { ControlledSSEModal as SSEModal } from '@/components/SSEModal'
 import { MetadataStorageCard } from '@/components/SessionScoring/StoragePanels'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useLogsPageState, type CronRun, type CatalogMaps } from './useLogsPageState'
 import {
   CRON_EXPLANATIONS,
@@ -68,7 +67,7 @@ export default function LogsClient({ initialTab }: { initialTab?: string } = {})
   const queryClient = useQueryClient()
   const { data: bootstrap } = useBootstrap()
   const capabilities = useCapabilities(bootstrap)
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const logTabs = React.useMemo(() => buildLogTabs(cloudMode), [cloudMode])
   const bootstrapResolved = useBootstrapResolved()
   const auditColumns = useAuditColumns(s.catalogMaps)

@@ -8,6 +8,7 @@ import { CreateInviteDialog } from '@/app/admin/share/CreateInviteDialog'
 vi.mock('@/lib/cloud-engine/mode', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/cloud-engine/mode')>()),
   IS_CLOUD_MODE: true,
+  isCloudMode: () => true,
 }))
 
 async function createInvite(writeText: (text: string) => Promise<void>) {

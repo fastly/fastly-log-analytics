@@ -6,7 +6,6 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { cn } from '@/lib/utils'
 import { useSSE, useDateFormat } from '@/hooks/useSSE'
 import { useCapabilities } from '@/hooks/useBootstrap'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { CronRun } from './useLogsPageState'
 
 type ConsoleLine = { _id?: string; type: string; message?: string; file_name?: string; [key: string]: unknown }
@@ -103,7 +102,7 @@ export function CronLiveLog({
   onDone?: () => void
 }) {
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const isPersistedCloudRun = cloudMode && runId !== undefined && runId !== 'cloud-tick'
   const { lines: sseLines, status: sseStatus, start, stop } = useSSE()
   const startedForRunId = useRef<number | string | undefined>(undefined)

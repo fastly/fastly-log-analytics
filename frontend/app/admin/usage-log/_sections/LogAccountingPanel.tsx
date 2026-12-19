@@ -10,7 +10,6 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { AnalyticsCard, TimeSeriesChart, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import { IngestAccountingHelp } from '../../_sections/AdminHelp'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 
 const CLOUD_LOG_ACCOUNTING_PRESETS = [
   { label: 'Last full day', hours: 24, by: 'day' as const },
@@ -28,9 +27,9 @@ const HIGH_SCALE_LOG_ACCOUNTING_PRESETS = [
 export function LogAccountingPanel() {
   const mounted = useMounted()
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const presets = cloudMode ? CLOUD_LOG_ACCOUNTING_PRESETS : HIGH_SCALE_LOG_ACCOUNTING_PRESETS
-  const [presetIdx, setPresetIdx] = useState(() => (isCloudMode() ? 0 : 1))
+  const [presetIdx, setPresetIdx] = useState(() => (cloudMode ? 0 : 1))
   const safePresetIdx = Math.min(presetIdx, presets.length - 1)
   const preset = presets[safePresetIdx]
   const { data, isLoading, isFetching, error } = useQuery({

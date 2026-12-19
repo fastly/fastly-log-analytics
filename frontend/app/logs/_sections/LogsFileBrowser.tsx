@@ -32,7 +32,6 @@ import type { ColumnDef } from '@/lib/table'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { components } from '@/types/api.generated'
 import { useCapabilities } from '@/hooks/useBootstrap'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { clearManifestCache } from '@/lib/cloud-engine/dashboard/manifest'
 import { clearDashboardBrowserCaches, getStoreStats } from '@/lib/cloud-engine/dashboard/sources'
 import { clearOpsCaches } from '@/lib/cloud-engine/telemetry/sources'
@@ -119,7 +118,7 @@ export function SchemaTab({
   isLoadingSchema: boolean
 }) {
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const schemaColumns = React.useMemo(() => buildSchemaColumns(cloudMode), [cloudMode])
   const [clearingCache, setClearingCache] = useState(false)
   const handleClearBrowserCache = async () => {
@@ -265,7 +264,7 @@ export function QuickActionsBar({
   setConsoleOpen: (open: boolean) => void
 }) {
   const queryClient = useQueryClient()
-  const cloudMode = useCapabilities().edition === 'cloud' || isCloudMode()
+  const cloudMode = useCapabilities().edition === 'cloud'
   const triggerCronAction = async (
     endpoint: '/api/admin/ingest-logs',
     title: string,
@@ -370,7 +369,7 @@ function Node({ node, prefix, level, type, forceExpand }: TreeProps & { node: Tr
   const { full, abbr, relative } = useDateFormat()
   const activeServiceId = useServiceStore((s) => s.activeServiceId)
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const [seenForceExpand, setSeenForceExpand] = useState<boolean | undefined>(undefined)
 
   if (forceExpand !== seenForceExpand) {

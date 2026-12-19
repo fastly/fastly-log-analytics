@@ -20,7 +20,7 @@ import { PageHeader } from '@/components/ui/confirm-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { components } from '@/types/api.generated'
 import type { QueryMode } from './QueryEditorSection'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 
 export type QueryResponse = components['schemas']['QueryResponse']
 export type PresetQuery = components['schemas']['PresetQuery']
@@ -181,6 +181,7 @@ export function QueryToolbar({
 export const SKELETON_ROWS = Array.from({ length: 8 }, (_, i) => `query-skel-row-${i}`)
 
 export function QueryInitializingSkeleton({ controls }: { controls?: React.ReactNode }) {
+  const cloudMode = useCapabilities().edition === 'cloud'
   return (
     <div
       className="space-y-6 min-h-[820px] [contain-intrinsic-size:auto_820px] [content-visibility:auto]"
@@ -192,7 +193,7 @@ export function QueryInitializingSkeleton({ controls }: { controls?: React.React
       >
         <Button disabled size="lg" data-testid="query-run-btn">
           <Database className="h-4 w-4 mr-2 animate-spin" />
-          {IS_CLOUD_MODE ? 'Initializing DuckDB analytical engine...' : 'Initializing ClickHouse analytical engine...'}
+          {cloudMode ? 'Initializing DuckDB analytical engine...' : 'Initializing ClickHouse analytical engine...'}
         </Button>
       </PageHeader>
       {controls ?? <Skeleton className="h-9 w-full rounded-lg" />}

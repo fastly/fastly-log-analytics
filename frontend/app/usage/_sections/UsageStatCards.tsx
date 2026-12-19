@@ -23,8 +23,8 @@ import {
   formatDuration,
   formatUSD,
 } from '@/lib/utils'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
-import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import { highScaleIncurredLines, pricePeriodEgress, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
 import type { operations } from '@/types/api.generated'
 import {
@@ -166,6 +166,7 @@ export function UsageStatCards({
   /** High-Scale session-scorer Compute and KV rates from the usage settings. */
   scorerRates?: ScorerRates
 }) {
+  const cloudMode = useCapabilities().edition === 'cloud'
   const deletedBytesComplete = storage?.deleted_bytes_complete
   const deletedBytesProvenance = storage?.deleted_bytes_provenance
   const resolvedLocalGbHours = localStorageGbHours ?? storage?.total_billed_gb_hours ?? null
@@ -475,8 +476,7 @@ export function UsageStatCards({
   )
 
   const useCloudHeight = Boolean(
-    IS_CLOUD_MODE ||
-    isCloudMode() ||
+    cloudMode ||
     computeRow ||
     (compute != null && compute.source !== 'not_applicable') ||
     storage?.incurred?.lines?.length ||

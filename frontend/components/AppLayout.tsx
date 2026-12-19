@@ -21,7 +21,6 @@ import {
   useEnforceMaskedFilters, useAnalystHeartbeat, useAnalystLogout,
 } from '@/hooks/useBootstrap'
 import { PlotlyPrewarm, MapPrewarm } from '@/components/PlotlyChart'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   CLOUD_RAW_SCAN_PREFIXES,
   CLOUD_ROLLUP_WORKER_PREFIXES,
@@ -184,7 +183,7 @@ export function AppLayout({
   const analystName = (bootstrapSettings?.analyst_name as string | undefined) || undefined
 
   const capabilities = useCapabilities(bootstrapData)
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
 
   const shareBanner = useShareStatusBanner({ enabled: isSuccess && !isAnalyst })
   const { disconnected } = useAnalystHeartbeat({

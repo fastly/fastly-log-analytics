@@ -9,7 +9,6 @@ import { useRouter } from 'next/navigation'
 import { AlertCircle, CheckCircle2, DollarSign, ExternalLink, Loader2, MapPin, Pencil, RefreshCw, Save } from 'lucide-react'
 import type { components } from '@/types/api.generated'
 import { client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 import { SERVICE_DEFAULTS } from '@/lib/serviceDefaults'
 import { buildServiceHref, cn, panelDialogContent, panelDialogFooter, panelDialogHeaderMuted } from '@/lib/utils'
@@ -137,7 +136,7 @@ export function DiagnosticsPanel() {
   })
   const { data: bootstrapData } = useBootstrap()
   const capabilities = useCapabilities(bootstrapData)
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const debugBackendOn = (bootstrapData as { debug_state?: { debug_responses_enabled?: boolean } } | undefined)?.debug_state?.debug_responses_enabled !== false
   const debugDisabledTooltip = !debugBackendOn ? 'Backend debug responses are disabled — set DEBUG_RESPONSES=true in the server env (or .env file) and restart to see data here.' : undefined
   const panels = [
@@ -259,7 +258,7 @@ export const PricingSettings = () => {
   const queryClient = useQueryClient()
   const mounted = useMounted()
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const [editing, setEditing] = useState(false)
   const visibleFields = useMemo(
     () => PRICING_FIELDS.filter((f) => !f.cloudOnly || cloudMode),
@@ -367,7 +366,7 @@ export function GlobalSettings() {
   const router = useRouter()
   const mounted = useMounted()
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const storeServiceId = useServiceStore((s) => s.activeServiceId)
   const activeServiceId = mounted ? storeServiceId : null
   const [popLocationsOpen, setPopLocationsOpen] = useState(false)
