@@ -14,6 +14,7 @@ import { queryKeys } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
 import { MetadataStorageCard } from '@/components/SessionScoring/MetadataStorageCard'
+import { useServiceStore } from '@/stores/filterStore'
 
 const { getOperationalLoggingMock } = vi.hoisted(() => ({
   getOperationalLoggingMock: vi.fn(),
@@ -28,6 +29,7 @@ stubMatchMedia()
 describe('MetadataStorageCard', () => {
   beforeEach(() => {
     setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: 'svc-test', isInitialized: true })
     getOperationalLoggingMock.mockReset()
     getOperationalLoggingMock.mockResolvedValue({
       settings: {
@@ -41,6 +43,7 @@ describe('MetadataStorageCard', () => {
 
   afterEach(() => {
     setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: null, isInitialized: false })
     server.resetHandlers()
   })
 

@@ -17,7 +17,6 @@ import type { PlotlyLayout, PlotlyTrace } from '@/types/api'
 import { useServiceStore } from '@/stores/filterStore'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
-import { queryKeys } from '@/lib/api'
 
 let mockSearchParamsString = 'service=svc-test'
 let mockScoringSubcomponents = false
