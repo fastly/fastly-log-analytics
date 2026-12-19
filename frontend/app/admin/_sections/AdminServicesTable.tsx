@@ -7,7 +7,6 @@ import { AlertCircle, Bot, ChevronDown, Eraser, ExternalLink, Eye, FileJson, Key
 import type { ColumnDef } from '@/lib/table'
 import type { ServiceConfig } from '@/types/api'
 import { client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { cn, formatCount, panelDialogContent, panelDialogFooter, panelDialogHeaderSolid } from '@/lib/utils'
 import { formatDuration } from '@/lib/format'
 import { SERVICE_DEFAULTS } from '@/lib/serviceDefaults'
@@ -273,7 +272,7 @@ export function ServicesTable() {
   const [restoreOpen, setRestoreOpen] = useState(false)
   const [ngwafService, setNgwafService] = useState<ServiceConfig | null>(null)
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
 
   const openCredentials = React.useCallback((service: ServiceConfig) => setCredentialsService(service), [])
   const switchToService = React.useCallback((id: string) => {

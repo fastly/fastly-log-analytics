@@ -17,7 +17,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useAutoFlash, useCopyToClipboard } from "@/hooks/useSSE"
 import { useCapabilities } from "@/hooks/useBootstrap"
 import { client, extractApiError, unwrapClient } from "@/lib/api"
-import { isCloudMode } from "@/lib/cloud-engine/mode"
 import { formatDeterministicUTC } from "@/lib/utils"
 import { CreateInviteDialog } from "./CreateInviteDialog"
 import { SortableHead } from "./SharingControlPanel"
@@ -75,7 +74,7 @@ Note: You will be required to review and agree to the Terms of Access upon signi
 
 export function InvitationsPanel({ status, onRefresh, onError, onViewAuditLogs }: InvitationsPanelProps) {
   const capabilities = useCapabilities()
-  const isPasskeyMode = capabilities.auth_mode === 'passkey' || isCloudMode()
+  const isPasskeyMode = capabilities.auth_mode === 'passkey'
   const [createOpen, setCreateOpen] = React.useState(false)
   const { busy, run } = useShareMutation(onError, onRefresh)
   const [lastCopiedInviteId, setLastCopiedInviteId] = React.useState<string | null>(null)

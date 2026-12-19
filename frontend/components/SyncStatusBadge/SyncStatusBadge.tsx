@@ -27,7 +27,6 @@ import {
 } from '@/components/ui/popover'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 import { useIsAnalyst, useBootstrap, useCapabilities, useMounted } from '@/hooks/useBootstrap'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { ADMIN_PAGE_PREFIXES } from '@/lib/generated/routes.generated'
 import {
   useAdminEventStream,
@@ -364,7 +363,7 @@ function SyncStatusBadgeInner() {
 
   const isAnalyst = useIsAnalyst()
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
 
   // /share-login is the anonymous landing for unauthenticated remote
   // visitors. The header still mounts during the redirect window, but

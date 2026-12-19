@@ -12,7 +12,6 @@ import { Badge } from '@/components/ui/badge'
 import { buttonVariants } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { CLOUD_PRUNED_ADMIN_HREFS } from '@/components/AppLayoutChrome'
 import { AdminOverviewCardHelp } from './AdminHelp'
 
@@ -29,7 +28,7 @@ export function AdminPrefetchLinks() {
   const queryClient = useQueryClient()
   const mounted = useMounted()
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   const storeServiceId = useServiceStore(s => s.activeServiceId)
   const activeServiceId = mounted ? storeServiceId : null
   const visibleLinks = cloudMode
@@ -81,7 +80,7 @@ function useOpsOverviewSeed(): { seed: OpsOverviewSeed; seedServiceId: string | 
 
 export function OperationsOverview() {
   const capabilities = useCapabilities()
-  const cloudMode = capabilities.edition === 'cloud' || isCloudMode()
+  const cloudMode = capabilities.edition === 'cloud'
   if (cloudMode) {
     return (
       <div className="grid grid-cols-1 md:grid-cols-1 gap-3 min-h-[108px] [contain-intrinsic-size:auto_108px]" data-testid="admin-operations-overview">

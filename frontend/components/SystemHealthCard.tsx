@@ -9,7 +9,6 @@ import { ELAPSED_AGE_COMPACT, formatCount, formatElapsed } from "@/lib/utils"
 import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import { useSyncStatus } from '@/hooks/useSSE'
 import { client, unwrapClient, queryKeys } from "@/lib/api";
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 
 export const TICK_BACKEND_CALL_CEILING = 32
@@ -117,7 +116,7 @@ export function SystemHealthCard() {
   // client render to the server's loading state, then swap to data after mount.
   const mounted = useMounted()
   const capabilities = useCapabilities()
-  const cloud = capabilities.edition === 'cloud' || isCloudMode()
+  const cloud = capabilities.edition === 'cloud'
 
   // Freshness is driven by useAdminEventStream (mounted globally
   // in SyncStatusBadge, gated to /admin and /logs paths). The 5-min
