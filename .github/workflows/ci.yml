@@ -85,9 +85,10 @@ jobs:
         run: uv run mypy backend/
 
       - name: Type check expanded ratchet (advisory)
-        # The existing backend gate stays blocking. These paths currently have
-        # a known baseline; keep their diagnostics visible without claiming
-        # that the expanded scope passes.
+        # scripts/, compute/cloud/infra/, and compute/cloud/tools/ are gated
+        # blocking below with --follow-imports=silent. Keep the transitive
+        # diagnostics visible until the remaining backend/ and tests/ baseline
+        # errors are repaired.
         continue-on-error: true
         run: uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
@@ -104,8 +105,8 @@ jobs:
       - name: Cloud infra import boundary guard
         run: uv run python scripts/check_cloud_infra_imports.py
 
-      - name: Type check cloud infra (mypy)
-        run: uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent compute/cloud/infra/
+      - name: Type check scripts and cloud tools/infra (mypy)
+        run: uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent scripts/ compute/cloud/infra/ compute/cloud/tools/
 
       - name: Dependency hygiene (deptry)
         run: uv run deptry backend/ scripts/ compute/cloud/infra/ compute/cloud/tools/

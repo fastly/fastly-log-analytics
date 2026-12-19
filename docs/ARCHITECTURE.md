@@ -102,7 +102,7 @@ proof that a field was empty. For capture-proof on specific fields:
 
 Coverage handling is not yet universal across
 pages; see the [contributor field-change guidance](../CONTRIBUTING.md#adding-log-fields-and-insights).
-The Cloud [summary producer](../compute/cloud/src/ingest/summary.rs) defines
+The Cloud [summary producer](../compute/cloud/src/ingest/summary/) defines
 the supported summary groups and their limits;
 [compaction](../compute/cloud/src/ingest/compaction.rs) handles event files
 separately.
@@ -217,7 +217,7 @@ Compute only runs when a request arrives, so the front VCL service supplies its 
 ### FOS Storage, Fastly Stores & Browser Query Engine
 - **Fastly Object Storage (FOS):**
   - Raw logs (`raw/request/`, `raw/rum/`) are converted into immutable Parquet windows under `processed/{request,rum,ops}/`.
-  - Alongside each request window, the worker writes a **v3 rollup summary** (`processed/summary/`), which `summary_bundle` folds into hour bundles (`hour_bundle=`), day bundles (`day_bundle=`), and rolling open-hour snapshots (`open_bundle=`) under `processed/summary_bundle/` ([`compute/cloud/src/ingest/summary.rs`](../compute/cloud/src/ingest/summary.rs), [`bundle.rs`](../compute/cloud/src/ingest/bundle.rs)).
+  - Alongside each request window, the worker writes a **v3 rollup summary** (`processed/summary/`), which `summary_bundle` folds into hour bundles (`hour_bundle=`), day bundles (`day_bundle=`), and rolling open-hour snapshots (`open_bundle=`) under `processed/summary_bundle/` ([`compute/cloud/src/ingest/summary/`](../compute/cloud/src/ingest/summary/), [`bundle/`](../compute/cloud/src/ingest/bundle/)).
   - v3 summaries carry additive, mergeable groups: `time_series`, `overview`, `all_fields` (+ `field_totals` and `all_fields_ip` HLL sketches), `sessions`, `dims`, `series5`, `series1`, `bins`, `assets`, `transport`, `origin`, `urls` (per-URL/ASN elapsed histograms + exact `urls/ttl_bucket` counts), `quality`, `filtered_rollups`, `sample` (uniform 300-row scatter sample), `header_ip`, `bot_ua`, `tls_fp`, `value`, `proxy`, `dim_totals`, `ins_source`, `ins_url`, `ins_ip`, `ins_lat` (`region_latency` via `ins_lat/server_region`, `origin_latency_spike` via `ins_lat/ottfb`, `timeout_split` via `ins_lat/timeout_split`), `ins_asn` (`network_asn_health` via `ins_asn/health`), `shield_routes`, and `crawler_ua` (`crawler_ua/ua` byte metrics for `crawler_disparity`, which remains `raw_only` / `initially_deferred` for referral and IP counts). When older v3 summaries lack `ins_lat`, `ins_asn`, or `crawler_ua`, [`insights-residual.ts`](../frontend/lib/cloud-engine/insights-residual.ts) / [`insights-rollup.ts`](../frontend/lib/cloud-engine/insights-rollup.ts) fall back to raw Parquet scans.
 - **Fastly Stores:**
   - **KV Store:** Durable control plane (`cron:state`, service configs, `ingest:watermark`, `ingest:compact_state`, `ops:storage_inventory` snapshots for service-local `StorageBillingInterval` cost accounting, `ops:ingest_files`, `logq_*` telemetry outbox, auth/share sessions & invites).

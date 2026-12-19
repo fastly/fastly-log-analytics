@@ -81,6 +81,7 @@ _PROFILE_SETTINGS = (
     "max_bytes_before_external_sort = 134217728 MAX 134217728 CHANGEABLE_IN_READONLY, "
     "timeout_overflow_mode CHANGEABLE_IN_READONLY, timeout_before_checking_execution_speed CHANGEABLE_IN_READONLY, "
     "output_format_json_quote_64bit_integers CHANGEABLE_IN_READONLY, date_time_input_format CHANGEABLE_IN_READONLY, "
+    "optimize_read_in_order CHANGEABLE_IN_READONLY, "
     "memory_overcommit_ratio_denominator CHANGEABLE_IN_READONLY, "
     "memory_overcommit_ratio_denominator_for_user CHANGEABLE_IN_READONLY, "
     "max_memory_usage_for_user = 2147483648 MAX 2147483648, max_result_bytes = 67108864"

@@ -26,7 +26,7 @@ Source: [`frontend/app/assets-shield/`](../../frontend/app/assets-shield/): `pag
 
 ## Classification (both editions)
 
-Both editions classify and count by the same rules (High-Scale's `_ASSET_TYPE_CASE` in [`backend/high_scale/ingest_controller/service.py`](../../backend/high_scale/ingest_controller/service.py); Cloud's `ASSET_TYPE_SQL` in [`frontend/lib/cloud-engine/assets.ts`](../../frontend/lib/cloud-engine/assets.ts) and `url_asset_type` in [`compute/cloud/src/ingest/summary.rs`](../../compute/cloud/src/ingest/summary.rs)):
+Both editions classify and count by the same rules (High-Scale's `_ASSET_TYPE_CASE` in [`backend/high_scale/ingest_controller/service.py`](../../backend/high_scale/ingest_controller/service.py); Cloud's `ASSET_TYPE_SQL` in [`frontend/lib/cloud-engine/assets.ts`](../../frontend/lib/cloud-engine/assets.ts) and `url_asset_type` in [`compute/cloud/src/ingest/summary/writer.rs`](../../compute/cloud/src/ingest/summary/writer.rs)):
 
 - Asset type from the URL's extension: Images, Documents, JavaScript/CSS, Fonts, Video, else API/Dynamic. No content type is logged, so it is never used.
 - Cache status classification: `backend/core/cache_state.py` classifies each `cache` value from `catalog_data/fastly_cache_states.json`; an empty cache value is unknown (`other`), not a miss. Cache hit ratio is Fastly's `hit_ratio`: hits / (hits + misses), excluding PASS, synthetic, error and unknown states; 0 when an asset type has no hits or misses.

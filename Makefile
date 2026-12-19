@@ -62,7 +62,7 @@ cloud-infra-test:
 	PYTHONPATH=. uv run pytest -p tests.skip_gate compute/cloud/infra compute/cloud/tools -o addopts="-q -rs --strict-markers"
 	uv run python scripts/check_secret_values.py
 	uv run python scripts/check_cloud_infra_imports.py
-	uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent compute/cloud/infra/
+	uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent scripts/ compute/cloud/infra/ compute/cloud/tools/
 
 cloud-browser-test:
 	cd frontend && STATIC_EXPORT=1 NEXT_PUBLIC_DEPLOYMENT_MODE=cloud npx vitest run lib/cloud-engine/
@@ -166,9 +166,9 @@ format-check:
 typecheck:
 	uv run mypy backend/
 
-# Advisory ratchet: these paths are named explicitly so their diagnostics are
-# visible in local/CI output, but the existing backend gate remains the only
-# blocking mypy check until the pre-existing baseline is repaired.
+# Advisory transitive ratchet: cloud-infra-test blocks on scripts/, compute/cloud/infra/,
+# and compute/cloud/tools/ with --follow-imports=silent; without that flag, transitive
+# backend/ and tests/ imports still carry a pre-existing baseline.
 typecheck-expanded:
 	uv run mypy --check-untyped-defs --explicit-package-bases scripts/ compute/cloud/infra/ compute/cloud/tools/
 
