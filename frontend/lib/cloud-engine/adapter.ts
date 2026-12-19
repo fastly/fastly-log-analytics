@@ -25,7 +25,6 @@ import { cmcdRollupEligible } from "./cmcd-rollup";
 import { fetchManifest, fetchManifestWithSummaries, type Manifest } from "./dashboard/manifest";
 import { isCatalogHeadBehindError, ManifestRequestError } from "./manifest-error";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
-import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
 import { type CustomField } from "./dashboard/summaries";
 import {
@@ -55,14 +54,19 @@ import {
   type InsightsAdapterDeps,
 } from "./insights-adapter";
 import {
-  CLOUD_SCORING_SCAN_ROUTES,
-  cloudScoringPreflight,
-  cloudScoringRead,
-  queryCloudScoringChunked,
+  attachScoringScan,
+  copyScoringScan,
+  dispatchScoringControlRequest,
+  dispatchScoringRead,
+  isScoringControlPath,
+  isScoringPath,
+  isScoringScanRoute,
+  preflightScoringScan,
   scoringRequiredAnyColumns,
+  scoringRouteFromPath,
   scoringScanColumns,
-  type ScoringRangeLoader,
-} from "./scoring-reads";
+  type ScoringAdapterDeps,
+} from "./scoring-adapter";
 import {
   cloudNetworkRollup,
   cloudNetworkShielding,
@@ -133,7 +137,6 @@ import { beginCloudLoading, type LoadingStage } from "./loading-progress";
 import {
   bodyOrHeaderServiceId,
   bodyQueryOrHeaderServiceId,
-  explicitBodyOrHeaderServiceId,
   FIXED_RANGE_TOKEN_MS,
   filtersPayloadToPredicates,
   queryOrHeaderServiceId,
@@ -155,21 +158,23 @@ import {
   securityScanColumns,
   threatIntelScanColumns,
 } from "./security";
-import { cloudScoringControlBridge } from "./scoring-bridge";
 import { buildCloudShareStatusPayload, shareAuditRows } from "./share-audit";
 import {
   clearCloudSessionKeys,
-  handleSessionsDetail,
-  handleSessionsList,
-  handleSessionsListChunked,
   isDuckDbOomError,
-  openSessionToken,
-  sessionsDetailColumns,
-  sessionsListColumns,
-  type SessionDetailRequest,
-  type SessionsListRequest,
 } from "./sessions";
-import { sessionsLoadFrom, type SessionsRangeLoader, type SessionsRangeStreamer } from "./sessions-window";
+import {
+  attachSessionScan,
+  copySessionScan,
+  dispatchSessionsRequest,
+  isSessionsListPath,
+  openSessionToken,
+  sessionsInitialFrom,
+  sessionsProjectionExtras,
+  sessionsScanColumns,
+  validateSessionsDetailToken,
+  type SessionsAdapterDeps,
+} from "./sessions-adapter";
 import {
   adminRequest,
   deleteLogHistory,
@@ -664,7 +669,7 @@ function isLocalScan(path: string, method: string): boolean {
   if (method === "POST" && path === "/api/dashboard/bubbleup") return true;
   if (method === "POST" && path === "/api/network/bundle") return true;
   const scoring = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/);
-  if (scoring) return method === "GET" && (CLOUD_SCORING_SCAN_ROUTES.has(scoring[1]) || /^sessions\/[^/]+\/events$/.test(scoring[1]));
+  if (scoring) return method === "GET" && isScoringScanRoute(scoring[1]);
   if (path === "/api/insight-availability") return method === "GET";
   return /^\/api\/(?:origin\/aggregates|performance(?:\/aggregates)?|security\/(?:aggregates|bundle|proxies\/export|threat-intel)|network(?:-health|-quality)|value\/summary|assets\/aggregates|cmcd\/aggregates|sessions(?:\/detail)?|query(?:\/pipe)?|insights(?:\/(?:cache-collapse-detail|patterns))?|usage\/rum-breakdown)$/.test(path) ||
     /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events)$/.test(path);
@@ -1423,11 +1428,6 @@ async function cloudSectionRollup(
 }
 
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
-const sessionScans = new WeakMap<
-  Request,
-  { loadedFromMs: number; loadRange: SessionsRangeLoader; streamRange: SessionsRangeStreamer; fullStart: string; fullEnd: string }
->();
-const scoringScans = new WeakMap<Request, ScoringRangeLoader>();
 
 type ChunkedScanPlan = {
   from: string;
@@ -1534,6 +1534,26 @@ const queryAdapterDeps: QueryAdapterDeps = {
   loadServiceRollupFlags,
   parseRequestParams,
   resolveRequestMaskIpsAndRole,
+};
+
+const scoringAdapterDeps: ScoringAdapterDeps = {
+  assertAdapterEpoch,
+  controlRoomPrivacy,
+  decodeUriStrict,
+  jsonResponse,
+  unsupportedCloudEndpoint,
+  chunkedScans,
+  runChunkedPlan,
+};
+
+const sessionsAdapterDeps: SessionsAdapterDeps = {
+  assertAdapterEpoch,
+  extractRowGroupFilters,
+  jsonResponse,
+  parseRequestParams,
+  resolveRequestMaskIpsAndRole,
+  chunkedScans,
+  runChunkedPlan,
 };
 
 function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilterPredicate[] {
@@ -1653,7 +1673,7 @@ async function prepareCloudScan(
         .filter((ms): ms is number => ms !== null && Number.isFinite(ms))
     : [];
   const tsAnchorMs = (rumRequestLog || rumWaterfall) && typeof params.timestamp === "string" ? Date.parse(params.timestamp) : NaN;
-  const scoring = /\/scoring\//.test(url.pathname);
+  const scoring = isScoringPath(url.pathname);
   const tokenWindow =
     !Number.isFinite(tsAnchorMs) &&
     !bubbleup &&
@@ -1746,7 +1766,7 @@ async function prepareCloudScan(
   const filters = insights
     ? filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined) : [];
   const network = /^\/api\/network(?:\/bundle|-health|-quality)$/.test(url.pathname);
-  const scoringRoute = url.pathname.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
+  const scoringRoute = scoringRouteFromPath(url.pathname);
   const scanColumns = url.pathname === "/api/insights/patterns" ? ["url", "rid", "ts_ms", "service_id"]
     : isCacheCollapse ? [...CACHE_COLLAPSE_COLUMNS]
     : isDashboard ? dashboardChartScanColumns(params.chart_metric ?? params.metric, params.filters, params.custom_filters)
@@ -1761,16 +1781,15 @@ async function prepareCloudScan(
             ...getDuckDBEngine().getCustomColumnTypes().keys(),
           ]),
         )
-    : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by, params.custom_filters)
-    : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
-    : url.pathname === "/api/security/proxies/export"
+    : sessionsScanColumns(url.pathname, params)
+    ?? (url.pathname === "/api/security/proxies/export"
       ? securityScanColumns(params.filters, ["proxies"], params.custom_filters)
     : rumRequestLog ? [
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
       ]
     : rumWaterfall ? rumWaterfallColumns(resolveRequestMaskIpsAndRole(request, params).maskIps)
-    : scoringRoute ? scoringScanColumns(scoringRoute) : null;
+    : scoringRoute ? scoringScanColumns(scoringRoute) : null);
   const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
   // Newest-first windows end at the range end: 1h, then 4x wider until the whole range.
   const endMs = Date.parse(end);
@@ -1802,20 +1821,7 @@ async function prepareCloudScan(
   const rowGroupFilters: RowGroupFilterPredicate[] = isCacheCollapse && typeof params.url === "string" && params.url
     ? [{ field: "url", mode: "include", values: [params.url] }]
     : !insights && scanColumns ? extractRowGroupFilters(params) : [];
-  const loadSessions = async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
-    assertAdapterEpoch(request, entryMetaEpoch);
-    return ensureCloudRange(
-      new Date(fromMs).toISOString(), new Date(toMs).toISOString(), request.signal, ["request"], {
-        serviceId: decodedServiceId, customFields,
-        ...columns ? { projection: {
-          columns: [...columns],
-          preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-          ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
-        } } : {},
-      });
-  };
-  const sessionsFrom = url.pathname === "/api/sessions"
-    ? sessionsLoadFrom(params, Date.parse(scanStart), Date.parse(end)) : Date.parse(scanStart);
+  const sessionsFrom = sessionsInitialFrom(url.pathname, params, Date.parse(scanStart), Date.parse(end));
   const followUp = Boolean(detectors) && url.pathname === "/api/insights";
   const widenFollowUp = shouldWidenInsightsFollowUp(decodedServiceId, end, followUp, allowWider, decodeUriOrRaw);
   const scoringRequireAny = scoringRoute ? scoringRequiredAnyColumns(scoringRoute) : [];
@@ -1845,7 +1851,7 @@ async function prepareCloudScan(
       } } : {},
     } } : scanColumns ? { projection: {
       columns: scanColumns,
-      ...url.pathname === "/api/sessions" ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } : {},
+      ...sessionsProjectionExtras(url.pathname),
       ...sectionRoute?.requireAnyColumns?.length
         ? { requireAnyColumns: sectionRoute.requireAnyColumns }
         : rumRequestLog
@@ -1865,7 +1871,7 @@ async function prepareCloudScan(
   const fallbackOptions = buildEnsureOptions(false);
   const oomFallbackPlan = chunkable
     ? {
-        from: (url.pathname === "/api/sessions" || rumLiveEvents) ? scanStart : firstFrom,
+        from: (isSessionsListPath(url.pathname) || rumLiveEvents) ? scanStart : firstFrom,
         to: scanEnd,
         datasets,
         options: fallbackOptions,
@@ -1914,45 +1920,21 @@ async function prepareCloudScan(
       if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
       attachScans(prepared);
-      if (url.pathname === "/api/sessions") {
-        sessionScans.set(prepared, {
-          loadedFromMs: sessionsFrom,
-          fullStart: scanStart,
-          fullEnd: scanEnd,
-          loadRange: async (fromMs, toMs, columns) => {
-            const loaded = await loadSessions(fromMs, toMs, columns);
-            return {
-              runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-              release: () => loaded.release?.(),
-              presentColumns: () => loaded.getPresentColumns(),
-            };
-          },
-          streamRange: async (fromMs, toMs, columns, onChunk) => {
-            assertAdapterEpoch(request, entryMetaEpoch);
-            await streamCloudRange(
-              new Date(fromMs).toISOString(),
-              new Date(toMs).toISOString(),
-              request.signal,
-              ["request"],
-              {
-                serviceId: decodedServiceId,
-                customFields,
-                ...columns ? { projection: {
-                  columns: [...columns],
-                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-                  ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
-                } } : {},
-              },
-              async (loaded) => {
-                await onChunk({
-                  runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-                  presentColumns: () => loaded.getPresentColumns(),
-                });
-              },
-            );
-          },
-        });
-      }
+      attachSessionScan(
+        prepared,
+        {
+          request,
+          pathname: url.pathname,
+          sessionsFrom,
+          scanStart,
+          scanEnd,
+          decodedServiceId,
+          customFields,
+          rowGroupFilters,
+          entryMetaEpoch,
+        },
+        sessionsAdapterDeps,
+      );
       if (preparedQuery) preparedQuery.attachScan(prepared);
       return prepared;
     }
@@ -1963,25 +1945,19 @@ async function prepareCloudScan(
     if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
     else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
     attachScans(prepared);
-    if (/^\/api\/services\/[^/]+\/scoring\/(?:analytics|top-flagged)$/.test(url.pathname)) {
-      scoringScans.set(prepared, async (fromMs, toMs, columns) => {
-        assertAdapterEpoch(request, entryMetaEpoch);
-        const loaded = await ensureCloudRange(
-          new Date(fromMs).toISOString(), new Date(toMs).toISOString(), request.signal, ["request"], {
-            serviceId: decodedServiceId, customFields,
-            ...columns ? { projection: {
-              columns: [...columns],
-              ...scoringRequireAny.length > 0 ? { requireAnyColumns: scoringRequireAny } : {},
-              ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
-            } } : {},
-          });
-        return {
-          runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-          release: () => loaded.release?.(),
-          presentColumns: () => loaded.getPresentColumns(),
-        };
-      });
-    }
+    attachScoringScan(
+      prepared,
+      {
+        request,
+        pathname: url.pathname,
+        decodedServiceId,
+        customFields,
+        scoringRequireAny,
+        rowGroupFilters,
+        entryMetaEpoch,
+      },
+      scoringAdapterDeps,
+    );
     return prepared;
   } catch (error) {
     read.release?.();
@@ -2171,73 +2147,8 @@ async function handleCloudRequestInner(
     assertOpsEpoch(startOpsEpoch, request.signal);
     return response;
   }
-  const matrixVersionsMatch = path.match(/^\/api\/services\/([^/]+)\/scoring\/matrix-versions$/);
-  if (matrixVersionsMatch && request.method === "GET") {
-    const sid = decodeUriStrict(matrixVersionsMatch[1]);
-    const res = await fetch(`/api/services/${encodeURIComponent(sid)}/scoring/matrix/versions`, {
-      credentials: "include",
-      signal: request.signal,
-    });
-    if (!res.ok) return res;
-    const data = (await res.json()) as {
-      versions?: Array<string | Record<string, unknown>>;
-      active_version?: string | null;
-      current_version?: string | null;
-    };
-    const versions = (data.versions ?? []).map((entry) =>
-      typeof entry === "string" ? { version: entry } : entry,
-    );
-    return jsonResponse(
-      {
-        versions,
-        current_version: data.current_version ?? data.active_version ?? null,
-      },
-      request,
-    );
-  }
-  const matrixRestoreMatch = path.match(/^\/api\/services\/([^/]+)\/scoring\/matrix-versions\/([^/]+)\/restore$/);
-  if (matrixRestoreMatch && request.method === "POST") {
-    const sid = decodeUriStrict(matrixRestoreMatch[1]);
-    const version = decodeUriStrict(matrixRestoreMatch[2]);
-    const res = await fetch(
-      `/api/services/${encodeURIComponent(sid)}/scoring/matrix/versions/restore?confirm=true`,
-      {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ version }),
-        signal: request.signal,
-      },
-    );
-    if (!res.ok) return res;
-    const data = (await res.json()) as {
-      ok?: boolean;
-      version?: string;
-      restored_version?: string;
-      generation?: string;
-      deploy_hint?: string | null;
-    };
-    const restoredVersion = data.restored_version ?? data.version ?? version;
-    return jsonResponse(
-      {
-        ok: data.ok !== false,
-        restored_version: restoredVersion,
-        current_version: restoredVersion,
-        generation: data.generation,
-        deploy_hint: data.deploy_hint ?? null,
-      },
-      request,
-    );
-  }
-  if (/^\/api\/services\/[^/]+\/scoring\//.test(path) && !isLocalScan(path, request.method)) {
-    const control = await cloudScoringControlBridge(request);
-    assertAdapterEpoch(request, entryMetaEpoch);
-    if (control) return control;
-    if (isNativeCloudRoute(request.method, path)) return null;
-    assertAdapterEpoch(request, entryMetaEpoch);
-    const response = await cloudScoringRead(request, { maskIps: controlRoomPrivacy(request).maskIps });
-    assertAdapterEpoch(request, entryMetaEpoch);
-    return response ?? unsupportedCloudEndpoint(request);
+  if (isScoringControlPath(path) && !isLocalScan(path, request.method)) {
+    return dispatchScoringControlRequest(request, path, entryMetaEpoch, scoringAdapterDeps);
   }
   if (/^\/api\/services\/[^/]+\/(?:rum|cmcd)\/(?:status|versions)$/.test(path)) {
     assertAdapterEpoch(request, entryMetaEpoch);
@@ -2394,17 +2305,8 @@ async function handleCloudRequestInner(
       if (answer) return answer;
     }
     if (localScan && path === "/api/sessions/detail") {
-      const params = await readRequestParams(request);
-      assertAdapterEpoch(request, entryMetaEpoch);
-      const explicitSid = explicitBodyOrHeaderServiceId(request, params);
-      if (typeof params.session_token === "string" && params.session_token.length > 0 && !openSessionToken(params.session_token, explicitSid)) {
-        return jsonResponse(
-          { detail: { error: "session_token_invalid", message: "Invalid or malformed session token." } },
-          request,
-          undefined,
-          400,
-        );
-      }
+      const invalidToken = await validateSessionsDetailToken(request, entryMetaEpoch, sessionsAdapterDeps);
+      if (invalidToken) return invalidToken;
     }
     if (localScan && path === "/api/insight-availability") {
       return cloudInsightAvailability(request, entryMetaEpoch, insightsAdapterDeps);
@@ -2413,9 +2315,8 @@ async function handleCloudRequestInner(
       const answer = await cloudInsightsRollup(request, entryMetaEpoch, insightsAdapterDeps);
       if (answer) return answer;
     }
-    if (localScan && /\/scoring\//.test(path)) {
-      const shortCircuit = await cloudScoringPreflight(request);
-      assertAdapterEpoch(request, entryMetaEpoch);
+    if (localScan && isScoringPath(path)) {
+      const shortCircuit = await preflightScoringScan(request, entryMetaEpoch, scoringAdapterDeps);
       if (shortCircuit) return shortCircuit;
     }
     if (localScan) {
@@ -2447,28 +2348,12 @@ async function handleCloudRequestInner(
         let activePlan: ChunkedScanPlan | undefined = chunkedScans.get(prepared);
         const oomPlan = activePlan ?? oomChunkPlans.get(prepared);
         const retryBase = oomPlan ? prepared.clone() : null;
-        const scoringRouteName = path.match(/^\/api\/services\/[^/]+\/scoring\/(.+)$/)?.[1];
         const runPrepared = async (
           targetReq: Request,
           activeRead: DuckDBReadContext,
-          activeChunkPlan: ChunkedScanPlan | undefined,
         ): Promise<Response | null> => {
-          if (/\/scoring\//.test(path) && activeChunkPlan && scoringRouteName) {
-            return jsonResponse(
-              await queryCloudScoringChunked(
-                targetReq,
-                scoringRouteName,
-                (onChunk) => runChunkedPlan(activeChunkPlan, targetReq.signal, onChunk),
-                { loadRange: scoringScans.get(targetReq), maskIps: controlRoomPrivacy(targetReq).maskIps },
-              ),
-              targetReq,
-            );
-          }
-          if (/\/scoring\//.test(path)) {
-            return cloudScoringRead(targetReq, {
-              loadRange: scoringScans.get(targetReq),
-              maskIps: controlRoomPrivacy(targetReq).maskIps,
-            });
+          if (isScoringPath(path)) {
+            return dispatchScoringRead(targetReq, path, scoringAdapterDeps);
           }
           if (path === "/api/insights") {
             return dispatchInsightsWithFallback(targetReq, origin, activeRead, entryMetaEpoch, insightsAdapterDeps, insightBudget);
@@ -2483,9 +2368,9 @@ async function handleCloudRequestInner(
             if (path === "/api/insights") {
               const initialRead = read!;
               read = undefined;
-              response = await runPrepared(prepared, initialRead, activePlan);
+              response = await runPrepared(prepared, initialRead);
             } else {
-              response = await runPrepared(prepared, read!, activePlan);
+              response = await runPrepared(prepared, read!);
             }
             break;
           } catch (execError) {
@@ -2532,8 +2417,8 @@ async function handleCloudRequestInner(
               const retryReq = retryBase.clone();
               const emptyRead = createEmptyReadContext(retryReq.signal);
               bindCloudReadContext(retryReq, emptyRead);
-              if (sessionScans.has(prepared)) sessionScans.set(retryReq, sessionScans.get(prepared)!);
-              if (scoringScans.has(prepared)) scoringScans.set(retryReq, scoringScans.get(prepared)!);
+              copySessionScan(prepared, retryReq);
+              copyScoringScan(prepared, retryReq);
               copyRumRequestEdgesScan(prepared, retryReq);
               const baseOptions = (activePlan ?? oomPlan).options ?? {};
               const retryChunkPlan: ChunkedScanPlan = {
@@ -2870,13 +2755,6 @@ async function dispatchCloudRequest(
     return jsonResponse({ audit_logs }, request);
   }
 
-  const resolveMaskIpsAndRole = (
-    params: Record<string, unknown>,
-  ): {
-    maskIps: boolean;
-    role: ProductRole;
-  } => resolveRequestMaskIpsAndRole(request, params);
-
   const dashboardResponse = await dispatchDashboardRequest(
     {
       request,
@@ -3055,87 +2933,19 @@ async function dispatchCloudRequest(
     });
   }
 
-  if (pathname === "/api/sessions" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps, role } = resolveMaskIpsAndRole(params);
-    const serviceId = String(params.service_id ?? "default");
-    const sessCtx = {
-      serviceId,
-      signal: request.signal,
-      maskIps,
-      role,
-      customColumnTypes: read?.getCustomColumnTypes(),
-      ...sessionScans.get(request),
-    };
-    const chunkPlan = chunkedScans.get(request);
-    if (chunkPlan) {
-      const res = await handleSessionsListChunked(
-        params as unknown as SessionsListRequest,
-        sessCtx,
-        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    }
-    const cols = await getPresentColumns(undefined, request.signal);
-    try {
-      const res = await handleSessionsList(
-        params as unknown as SessionsListRequest,
-        {
-          ...sessCtx,
-          availableColumns: cols && cols.size > 0 ? cols : undefined,
-          runSql: (sql) => executeSql(sql, [], request.signal),
-        },
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    } catch (error) {
-      const sessScan = sessionScans.get(request);
-      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !sessScan) throw error;
-      const listCols = sessionsListColumns(params.filters, params.sort_by, params.custom_filters);
-      const rgFilters = listCols ? extractRowGroupFilters(params) : [];
-      const res = await handleSessionsListChunked(
-        params as unknown as SessionsListRequest,
-        sessCtx,
-        async (onChunk) => {
-          await streamCloudRange(
-            sessScan.fullStart,
-            sessScan.fullEnd,
-            request.signal,
-            ["request"],
-            {
-              serviceId: serviceId === "default" ? undefined : serviceId,
-              ...(listCols ? {
-                projection: {
-                  columns: listCols,
-                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-                  ...(rgFilters.length ? { filters: rgFilters } : {}),
-                },
-              } : {}),
-            },
-            async (chunkRead) => onChunk(chunkRead),
-          );
-        },
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    }
-  }
-
-  if (pathname === "/api/sessions/detail" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps, role } = resolveMaskIpsAndRole(params);
-    const explicitSid = explicitBodyOrHeaderServiceId(request, params);
-    const cols = await getPresentColumns(undefined, request.signal);
-    const res = await handleSessionsDetail(
-      params as unknown as SessionDetailRequest,
-      {
-        serviceId: explicitSid,
-        maskIps,
-        role,
-        availableColumns: cols && cols.size > 0 ? cols : undefined,
-        runSql: (sql) => executeSql(sql, [], request.signal),
-      },
-    );
-    return jsonResponse(res.body, request, undefined, res.status);
-  }
+  const sessionsResponse = await dispatchSessionsRequest(
+    {
+      request,
+      pathname,
+      searchParams,
+      method,
+      read,
+      executeSql,
+      getPresentColumns,
+    },
+    sessionsAdapterDeps,
+  );
+  if (sessionsResponse) return sessionsResponse;
 
   const queryResponse = await dispatchQueryRequest(
     { request, pathname, searchParams, method, executeSql },

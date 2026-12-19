@@ -1,0 +1,325 @@
+import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
+import type { DuckDBReadContext } from "./dashboard/duckdb";
+import {
+  WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+  type RowGroupFilterPredicate,
+} from "./dashboard/parquet-projection";
+import type { CustomField } from "./dashboard/summaries";
+import { explicitBodyOrHeaderServiceId, readRequestParams } from "./query-params";
+import { CloudBudgetError, ensureCloudRange } from "./range-loader";
+import {
+  handleSessionsDetail,
+  handleSessionsList,
+  handleSessionsListChunked,
+  isDuckDbOomError,
+  openSessionToken,
+  sessionsDetailColumns,
+  sessionsListColumns,
+  type SessionDetailRequest,
+  type SessionsListRequest,
+} from "./sessions";
+import {
+  sessionsLoadFrom,
+  type SessionsRangeLoader,
+  type SessionsRangeStreamer,
+} from "./sessions-window";
+import type { ProductRole } from "@/types/product-role";
+
+export { openSessionToken };
+
+export type SessionsChunkedScanPlan = {
+  from: string;
+  to: string;
+  datasets: readonly string[];
+  options: EnsureCloudRangeOptions;
+  initialError: CloudBudgetError;
+  initialSplit?: boolean;
+};
+
+export interface SessionsAdapterDeps {
+  assertAdapterEpoch: (request: Request, entryMetaEpoch: number) => void;
+  extractRowGroupFilters: (params: Record<string, unknown>) => RowGroupFilterPredicate[];
+  jsonResponse: (body: unknown, request: Request, debugQuery?: undefined, status?: number) => Response;
+  parseRequestParams: (
+    request: Request,
+    searchParams: URLSearchParams,
+    method: string,
+  ) => Promise<Record<string, unknown>>;
+  resolveRequestMaskIpsAndRole: (
+    request: Request,
+    params: Record<string, unknown>,
+  ) => { maskIps: boolean; role: ProductRole };
+  chunkedScans: WeakMap<Request, SessionsChunkedScanPlan>;
+  runChunkedPlan: (
+    plan: SessionsChunkedScanPlan,
+    signal: AbortSignal,
+    onChunk: (read: DuckDBReadContext) => Promise<void>,
+  ) => Promise<void>;
+}
+
+type SessionScan = {
+  loadedFromMs: number;
+  loadRange: SessionsRangeLoader;
+  streamRange: SessionsRangeStreamer;
+  fullStart: string;
+  fullEnd: string;
+};
+
+const sessionScans = new WeakMap<Request, SessionScan>();
+
+export function copySessionScan(from: Request, to: Request): void {
+  const scan = sessionScans.get(from);
+  if (scan) sessionScans.set(to, scan);
+}
+
+export function isSessionsListPath(pathname: string): boolean {
+  return pathname === "/api/sessions";
+}
+
+export function sessionsScanColumns(
+  pathname: string,
+  params: Record<string, unknown>,
+): string[] | null {
+  if (pathname === "/api/sessions") {
+    return sessionsListColumns(params.filters, params.sort_by, params.custom_filters);
+  }
+  if (pathname === "/api/sessions/detail") {
+    return sessionsDetailColumns();
+  }
+  return null;
+}
+
+export function sessionsInitialFrom(
+  pathname: string,
+  params: Record<string, unknown>,
+  scanStartMs: number,
+  endMs: number,
+): number {
+  return pathname === "/api/sessions"
+    ? sessionsLoadFrom(params, scanStartMs, endMs)
+    : scanStartMs;
+}
+
+export function sessionsProjectionExtras(
+  pathname: string,
+): { preferWholeUpToBytes?: number } {
+  return pathname === "/api/sessions"
+    ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES }
+    : {};
+}
+
+export interface AttachSessionScanContext {
+  request: Request;
+  pathname: string;
+  sessionsFrom: number;
+  scanStart: string;
+  scanEnd: string;
+  decodedServiceId: string | undefined;
+  customFields: CustomField[];
+  rowGroupFilters: readonly RowGroupFilterPredicate[];
+  entryMetaEpoch: number;
+}
+
+export function attachSessionScan(
+  prepared: Request,
+  ctx: AttachSessionScanContext,
+  deps: Pick<SessionsAdapterDeps, "assertAdapterEpoch">,
+): void {
+  if (ctx.pathname !== "/api/sessions") return;
+  const loadSessions = async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
+    deps.assertAdapterEpoch(ctx.request, ctx.entryMetaEpoch);
+    return ensureCloudRange(
+      new Date(fromMs).toISOString(),
+      new Date(toMs).toISOString(),
+      ctx.request.signal,
+      ["request"],
+      {
+        serviceId: ctx.decodedServiceId,
+        customFields: ctx.customFields,
+        ...(columns
+          ? {
+              projection: {
+                columns: [...columns],
+                preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+                ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
+              },
+            }
+          : {}),
+      },
+    );
+  };
+  sessionScans.set(prepared, {
+    loadedFromMs: ctx.sessionsFrom,
+    fullStart: ctx.scanStart,
+    fullEnd: ctx.scanEnd,
+    loadRange: async (fromMs, toMs, columns) => {
+      const loaded = await loadSessions(fromMs, toMs, columns);
+      return {
+        runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], ctx.request.signal),
+        release: () => loaded.release?.(),
+        presentColumns: () => loaded.getPresentColumns(),
+      };
+    },
+    streamRange: async (fromMs, toMs, columns, onChunk) => {
+      deps.assertAdapterEpoch(ctx.request, ctx.entryMetaEpoch);
+      await streamCloudRange(
+        new Date(fromMs).toISOString(),
+        new Date(toMs).toISOString(),
+        ctx.request.signal,
+        ["request"],
+        {
+          serviceId: ctx.decodedServiceId,
+          customFields: ctx.customFields,
+          ...(columns
+            ? {
+                projection: {
+                  columns: [...columns],
+                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+                  ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
+                },
+              }
+            : {}),
+        },
+        async (loaded) => {
+          await onChunk({
+            runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], ctx.request.signal),
+            presentColumns: () => loaded.getPresentColumns(),
+          });
+        },
+      );
+    },
+  });
+}
+
+export async function validateSessionsDetailToken(
+  request: Request,
+  entryMetaEpoch: number,
+  deps: Pick<SessionsAdapterDeps, "assertAdapterEpoch" | "jsonResponse">,
+): Promise<Response | null> {
+  const params = await readRequestParams(request);
+  deps.assertAdapterEpoch(request, entryMetaEpoch);
+  const explicitSid = explicitBodyOrHeaderServiceId(request, params);
+  if (
+    typeof params.session_token === "string" &&
+    params.session_token.length > 0 &&
+    !openSessionToken(params.session_token, explicitSid)
+  ) {
+    return deps.jsonResponse(
+      { detail: { error: "session_token_invalid", message: "Invalid or malformed session token." } },
+      request,
+      undefined,
+      400,
+    );
+  }
+  return null;
+}
+
+export interface SessionsDispatchContext {
+  request: Request;
+  pathname: string;
+  searchParams: URLSearchParams;
+  method: string;
+  read?: DuckDBReadContext;
+  executeSql: (
+    sql: string,
+    params?: readonly unknown[],
+    signal?: AbortSignal,
+  ) => Promise<Record<string, unknown>[]>;
+  getPresentColumns: (
+    keys?: readonly string[],
+    signal?: AbortSignal,
+  ) => Promise<Set<string>>;
+}
+
+export async function dispatchSessionsRequest(
+  ctx: SessionsDispatchContext,
+  deps: SessionsAdapterDeps,
+): Promise<Response | null> {
+  const { request, pathname, searchParams, method, read, executeSql, getPresentColumns } = ctx;
+
+  if (pathname === "/api/sessions" && method === "POST") {
+    const params = await deps.parseRequestParams(request, searchParams, method);
+    const { maskIps, role } = deps.resolveRequestMaskIpsAndRole(request, params);
+    const serviceId = String(params.service_id ?? "default");
+    const sessCtx = {
+      serviceId,
+      signal: request.signal,
+      maskIps,
+      role,
+      customColumnTypes: read?.getCustomColumnTypes(),
+      ...sessionScans.get(request),
+    };
+    const chunkPlan = deps.chunkedScans.get(request);
+    if (chunkPlan) {
+      const res = await handleSessionsListChunked(
+        params as unknown as SessionsListRequest,
+        sessCtx,
+        (onChunk) => deps.runChunkedPlan(chunkPlan, request.signal, onChunk),
+      );
+      return deps.jsonResponse(res.body, request, undefined, res.status);
+    }
+    const cols = await getPresentColumns(undefined, request.signal);
+    try {
+      const res = await handleSessionsList(
+        params as unknown as SessionsListRequest,
+        {
+          ...sessCtx,
+          availableColumns: cols && cols.size > 0 ? cols : undefined,
+          runSql: (sql) => executeSql(sql, [], request.signal),
+        },
+      );
+      return deps.jsonResponse(res.body, request, undefined, res.status);
+    } catch (error) {
+      const sessScan = sessionScans.get(request);
+      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !sessScan) throw error;
+      const listCols = sessionsListColumns(params.filters, params.sort_by, params.custom_filters);
+      const rgFilters = listCols ? deps.extractRowGroupFilters(params) : [];
+      const res = await handleSessionsListChunked(
+        params as unknown as SessionsListRequest,
+        sessCtx,
+        async (onChunk) => {
+          await streamCloudRange(
+            sessScan.fullStart,
+            sessScan.fullEnd,
+            request.signal,
+            ["request"],
+            {
+              serviceId: serviceId === "default" ? undefined : serviceId,
+              ...(listCols
+                ? {
+                    projection: {
+                      columns: listCols,
+                      preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
+                      ...(rgFilters.length ? { filters: rgFilters } : {}),
+                    },
+                  }
+                : {}),
+            },
+            async (chunkRead) => onChunk(chunkRead),
+          );
+        },
+      );
+      return deps.jsonResponse(res.body, request, undefined, res.status);
+    }
+  }
+
+  if (pathname === "/api/sessions/detail" && method === "POST") {
+    const params = await deps.parseRequestParams(request, searchParams, method);
+    const { maskIps, role } = deps.resolveRequestMaskIpsAndRole(request, params);
+    const explicitSid = explicitBodyOrHeaderServiceId(request, params);
+    const cols = await getPresentColumns(undefined, request.signal);
+    const res = await handleSessionsDetail(
+      params as unknown as SessionDetailRequest,
+      {
+        serviceId: explicitSid,
+        maskIps,
+        role,
+        availableColumns: cols && cols.size > 0 ? cols : undefined,
+        runSql: (sql) => executeSql(sql, [], request.signal),
+      },
+    );
+    return deps.jsonResponse(res.body, request, undefined, res.status);
+  }
+
+  return null;
+}
