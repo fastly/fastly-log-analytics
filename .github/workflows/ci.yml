@@ -476,7 +476,7 @@ jobs:
         run: npm ci
 
       - name: Verify generated OpenAPI, catalog, and route artifacts
-        run: cd .. && make openapi-drift
+        run: cd .. && make generated-check
 
       - name: Type check (tsc)
         run: npx tsc --noEmit
@@ -636,10 +636,7 @@ jobs:
           falco --version
 
       - name: Verify catalog, route, VCL fixture, and OpenAPI sync
-        run: |
-          make openapi-drift
-          make cloud-sync-catalog
-          make cloud-sync-check
+        run: make generated-check
 
       - name: Compute workspace lint, tests, and VCL tests
         env:

@@ -75,9 +75,7 @@ test-e2e-security:
 # Mirrors the Cloud Compute & Browser Engine job, including dedicated native
 # browser acceptance. Excluding Cloud specs from Standard must not drop coverage.
 cloud-ci: test-e2e-security
-	$(MAKE) openapi-drift
-	$(MAKE) cloud-sync-catalog
-	$(MAKE) cloud-sync-check
+	$(MAKE) generated-check
 	$(MAKE) compute-lint
 	$(MAKE) compute-test
 	$(MAKE) compute-wasm-check
@@ -111,10 +109,9 @@ cloud-sync-catalog:
 	uv run python scripts/generate_catalog_artifacts.py
 
 cloud-sync-check:
-	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts frontend/lib/generated/capabilities.generated.ts compute/cloud/src/capabilities_generated.rs
+	git diff --exit-code compute/cloud/src/logging/catalog.json compute/cloud/src/logging/cmcd.json compute/cloud/vcl/capture/templates.json compute/cloud/tests/generator_fixtures.json frontend/lib/generated/catalogMeta.generated.ts frontend/lib/generated/capabilities.generated.ts compute/cloud/src/capabilities_generated.rs frontend/lib/generated/routes.generated.ts frontend/static-export-policy.json compute/cloud/src/routes_generated.rs
 
 generated-check:
-	$(MAKE) cloud-sync-catalog
 	$(MAKE) openapi-drift
 	$(MAKE) cloud-sync-check
 
