@@ -25,6 +25,7 @@ export type PerformanceRollupBody = {
   start_time?: string | number | null;
   end_time?: string | number | null;
   filters?: unknown;
+  custom_filters?: unknown;
   sections?: readonly string[] | null;
   sort_by?: string | null;
 };
@@ -103,7 +104,7 @@ function scatter(result: RollupResult) {
 /** Whether summaries may answer this /performance read at all, before any range or listing is resolved. */
 export function performanceRollupEligible(path: string, body: PerformanceRollupBody): boolean {
   // None of PERFORMANCE_ROLLUP_SECTIONS (waterfall, ttl_dist, top_urls, top_asns, scatter) are in filtered_rollups.
-  if (!/^\/api\/performance(?:\/aggregates)?\/*$/.test(path) || hasFilterValues(body.filters)) return false;
+  if (!/^\/api\/performance(?:\/aggregates)?\/*$/.test(path) || hasFilterValues(body.filters, body.custom_filters)) return false;
   if (!Array.isArray(body.sections) || body.sections.length === 0) return true;
   const servable = new Set<string>(PERFORMANCE_ROLLUP_SECTIONS);
   return body.sections.every((section) => servable.has(section));
