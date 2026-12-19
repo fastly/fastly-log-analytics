@@ -595,19 +595,30 @@ export const ASSETS_SCAN_COLUMNS = [
   "time_to_first_byte_ns", "time_elapsed_usec", "elapsed", "origin_Whole_ms", "origin_time_ms",
 ] as const;
 
+const ASSETS_LATENCY_COLUMNS = new Set<string>([
+  "ttfb_ms", "ttfb", "time_to_first_byte_ns", "time_elapsed_usec", "elapsed", "origin_Whole_ms", "origin_time_ms",
+]);
+
 /**
- * The columns a projected /api/assets/aggregates load needs: the canonical
- * ASSETS_SCAN_COLUMNS superset plus any filter columns, so summary-fallback and
- * URL-table requests coalesce onto one `file.scopedKey` and DuckDB registration.
+ * The columns a projected /api/assets/aggregates load needs: ASSETS_SCAN_COLUMNS
+ * (omitting the 7 latency columns when `sections` explicitly targets only
+ * non-summary URL-table sections) plus any filter columns.
  * Null when the filters can't name theirs.
  */
 export function assetsScanColumns(
   filters: unknown,
-  _sections?: unknown,
+  sections?: unknown,
   customFilters?: unknown,
   customColumns?: ReadonlyMap<string, string> | ReadonlySet<string> | Iterable<string>,
 ): string[] | null {
-  const columns: string[] = [...ASSETS_SCAN_COLUMNS];
+  const omitLatency =
+    Array.isArray(sections) &&
+    sections.length > 0 &&
+    !sections.includes("summary") &&
+    sections.some((section) => section === "large_uncompressed_assets" || section === "low_ttl_assets");
+  const columns: string[] = omitLatency
+    ? ASSETS_SCAN_COLUMNS.filter((col) => !ASSETS_LATENCY_COLUMNS.has(col))
+    : [...ASSETS_SCAN_COLUMNS];
   if (filters != null && filters !== "" && typeof filters !== "object") return null;
   const customCols = extractFilterFieldNames(undefined, customFilters);
   if (customCols === null) return null;

@@ -237,8 +237,11 @@ describe("Cloud route column projections", () => {
       assets({ filters: { method: { mode: "include", values: ["method-1"] } } }),
       assets({ filters: [{ column: "geo_country", operator: "!=", value: "x" }, { column: "asset_type", operator: "=", value: "Image" }] }),
     ]);
-    // All /assets-shield endpoints share the canonical ASSETS_SCAN_COLUMNS superset so summary
-    // fallback and URL-table scans coalesce onto a single file.scopedKey and DuckDB registration.
+    // Non-summary URL-table sections omit the 7 latency columns while summary/default/unknown
+    // section requests retain the canonical ASSETS_SCAN_COLUMNS superset.
+    const latencyCols = new Set([
+      "ttfb_ms", "ttfb", "time_to_first_byte_ns", "time_elapsed_usec", "elapsed", "origin_Whole_ms", "origin_time_ms",
+    ]);
     const tables = ["large_uncompressed_assets", "low_ttl_assets"];
     await guard([
       assets({ filters: {}, service_id: "svc", sections: tables }),
@@ -248,10 +251,14 @@ describe("Cloud route column projections", () => {
       assets({ filters: {}, sections: ["summary"] }),
     ], true);
     const canonical = [...ASSETS_SCAN_COLUMNS].toSorted();
-    expect(assetsScanColumns({}, tables)?.toSorted()).toEqual(canonical);
+    const withoutLatency = ASSETS_SCAN_COLUMNS.filter((col) => !latencyCols.has(col)).toSorted();
+    expect(assetsScanColumns({}, tables)?.toSorted()).toEqual(withoutLatency);
     expect(assetsScanColumns({}, ["summary"])?.toSorted()).toEqual(canonical);
-    expect(assetsScanColumns({}, ["low_ttl_assets"])?.toSorted()).toEqual(canonical);
-    expect(assetsScanColumns({}, ["large_uncompressed_assets"])?.toSorted()).toEqual(canonical);
+    expect(assetsScanColumns({}, ["low_ttl_assets"])?.toSorted()).toEqual(withoutLatency);
+    expect(assetsScanColumns({}, ["large_uncompressed_assets"])?.toSorted()).toEqual(withoutLatency);
+    expect(assetsScanColumns({}, ["summary", "low_ttl_assets"])?.toSorted()).toEqual(canonical);
+    expect(assetsScanColumns([{ column: "ttfb_ms", operator: "=", value: "10" }], ["low_ttl_assets"])?.toSorted())
+      .toEqual([...withoutLatency, "ttfb_ms"].toSorted());
     expect(assetsScanColumns({}, ["nope"])?.toSorted()).toEqual(canonical);
     expect(assetsScanColumns({}, [])?.toSorted()).toEqual(canonical);
     expect(assetsScanColumns([{ column: "ua", operator: "=", value: "x" }])?.toSorted()).toEqual([...ASSETS_SCAN_COLUMNS, "ua"].toSorted());
