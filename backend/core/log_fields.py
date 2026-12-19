@@ -50,7 +50,6 @@ from backend.core.catalog import (  # noqa: F401
     LogField,
     SqlType,
     _detect_substr_cap,
-    _f,
     _field_from_dict,
     _filter_user_custom_fields,
     _g,

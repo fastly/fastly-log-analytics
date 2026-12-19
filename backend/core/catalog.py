@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field as _dc_field
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
@@ -217,107 +218,392 @@ def vcl_encode_chain(vcl_var: str, encode: dict[str, str]) -> str:
     return expr
 
 
-def _f(
-    id: str, group: str | None, label: str, description: str, vcl: str | None,
-    storage_kind: str = "VARCHAR", typical_bytes: int = 0, required_by: list[str] | None = None, *,
-    wire_slot: int | None = None,
-    edge_capture: tuple[str, str] | None = None,
-    materialized_cf: str | None = None,
-    hs_dimension_col: str | bool = False,
-    hs_extra_agg_dim: bool = False,
-    hs_dashboard_bucket_group: int | None = None,
-    cloud_summary: bool = False,
-    categorical_rollup: str | None = None,
-    cloud_ip_sketch: bool = False,
-    dashboard_category: str | None = None,
-    cloud_card_category: str | None = None,
-    dashboard_cloud_only: bool = False,
-    filter_common: bool = False,
-    query_type: str | None = None,
-    formatter: str | None = None, precision: int | None = None, unit: str | None = None,
-    note: str | None = None, individually_toggleable: bool | None = None,
-    pii: bool | None = None, pii_kind: str | None = None, default_off: bool | None = None,
-    round_to_int: bool = False, csv_source_field: str | None = None,
-    required_any_fields: tuple[str, ...] | None = None,
-    vcl_format: str | None = None,
-    default_limit: int | None = None,
-    edge_http_header: str | None = None,
-    origin_timing_hook: bool = False,
-    enum_encode: Mapping[str, str] | None = None,
-    enum_encode_table: str | None = None,
-    cloud_ip_sketch_order: int | None = None,
-    requires_capability: str | None = None,
-    prereq_message: str | None = None,
-    filter_label: str | None = None,
-) -> _CatalogEntry:
-    d = _CatalogEntry({"id": id, "group": group, "label": label, "description": description})
-    for k, v in (("formatter", formatter), ("precision", precision), ("unit", unit), ("note", note)):
+class SqlType(StrEnum):
+    """Logical SQL column types in use across the field catalog."""
+
+    TIMESTAMP = "TIMESTAMP"
+    VARCHAR = "VARCHAR"
+    BOOLEAN = "BOOLEAN"
+    UTINYINT = "UTINYINT"
+    USMALLINT = "USMALLINT"
+    UINTEGER = "UINTEGER"
+    UBIGINT = "UBIGINT"
+    BIGINT = "BIGINT"
+    INTEGER = "INTEGER"
+    FLOAT = "FLOAT"
+    DOUBLE = "DOUBLE"
+
+
+class Group(StrEnum):
+    """Field grouping (`CORE` replaces legacy `None` sentinel)."""
+
+    CORE = "CORE"
+    A = "A"
+    B = "B"
+    C = "C"
+    D = "D"
+    E = "E"
+    F = "F"
+    G = "G"
+    H = "H"
+    I = "I"  # noqa: E741
+    J = "J"
+    K = "K"
+    L = "L"
+    M = "M"
+    METRICS = "METRICS"
+    VIRTUAL = "VIRTUAL"
+    INTERNAL = "INTERNAL"
+
+    @classmethod
+    def from_legacy(cls, raw: str | None) -> Group:
+        return cls.CORE if raw is None else cls(raw)
+
+
+import sys as _sys
+import types as _types
+
+if __name__ not in _sys.modules:
+    _sys.modules[__name__] = _types.ModuleType(__name__)
+
+
+def _is_non_bool_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+@dataclass(frozen=True, slots=True)
+class Semantic:
+    """Identity, grouping, typing, and dependency metadata for a catalog field."""
+
+    code: str
+    label: str
+    group: Group
+    storage_kind: SqlType
+    description: str = ""
+    query_type: str | None = None
+    pii: bool = False
+    pii_kind: str | None = None
+    required_by: tuple[str, ...] = ()
+    required_any_fields: tuple[str, ...] = ()
+    requires_capability: str | None = None
+    prereq_message: str | None = None
+    csv_source_field: str | None = None
+    round_to_int: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not self.code:
+            raise ValueError("Semantic.code must be a non-empty string")
+        if not isinstance(self.label, str) or not self.label:
+            raise ValueError(f"{self.code}: Semantic.label must be a non-empty string")
+        if not isinstance(self.group, Group):
+            raise ValueError(f"{self.code}: Semantic.group must be a Group")
+        if not isinstance(self.storage_kind, SqlType):
+            raise ValueError(f"{self.code}: Semantic.storage_kind must be a SqlType")
+        if not isinstance(self.pii, bool):
+            raise ValueError(f"{self.code}: Semantic.pii must be a boolean")
+        if self.pii_kind not in (None, "ip", "session"):
+            raise ValueError(f"{self.code}: unsupported pii_kind {self.pii_kind!r}")
+        if self.pii_kind is not None and not self.pii:
+            raise ValueError(f"{self.code}: pii_kind requires pii=True")
+
+
+@dataclass(frozen=True, slots=True)
+class Capture:
+    """VCL log-emission, wire-slot, truncation, and edge-capture settings for a field."""
+
+    vcl: str | None = None
+    vcl_format: str | None = None
+    wire_slot: int | None = None
+    typical_bytes: int = 0
+    substr_cap: int | None = None
+    edge_capture: tuple[str, str] | None = None
+    edge_http_header: str | None = None
+    default_limit: int | None = None
+    origin_timing_hook: bool = False
+    enum_encode: Mapping[str, str] | None = None
+    enum_encode_table: str | None = None
+    individually_toggleable: bool = False
+    default_off: bool = False
+
+    def __post_init__(self) -> None:
+        if not _is_non_bool_int(self.typical_bytes) or self.typical_bytes < 0:
+            raise ValueError(f"Capture.typical_bytes must be a non-negative integer, got {self.typical_bytes!r}")
+        if self.wire_slot is not None and (not _is_non_bool_int(self.wire_slot) or self.wire_slot < 0):
+            raise ValueError(f"Capture.wire_slot must be a non-negative integer, got {self.wire_slot!r}")
+        if self.default_limit is not None and (not _is_non_bool_int(self.default_limit) or self.default_limit <= 0):
+            raise ValueError(f"Capture.default_limit must be a positive integer, got {self.default_limit!r}")
+        if self.substr_cap is not None and (not _is_non_bool_int(self.substr_cap) or self.substr_cap <= 0):
+            raise ValueError(f"Capture.substr_cap must be a positive integer, got {self.substr_cap!r}")
+        if self.edge_capture is not None:
+            if (
+                not isinstance(self.edge_capture, tuple)
+                or len(self.edge_capture) != 2
+                or not all(isinstance(part, str) and part for part in self.edge_capture)
+            ):
+                raise ValueError("Capture.edge_capture must be a (key, expr) tuple of non-empty strings")
+        if self.enum_encode is not None:
+            if not isinstance(self.enum_encode, Mapping) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in self.enum_encode.items()
+            ):
+                raise ValueError("Capture.enum_encode must be a mapping of string keys to string codes")
+            if not isinstance(self.enum_encode, MappingProxyType):
+                object.__setattr__(self, "enum_encode", MappingProxyType(dict(self.enum_encode)))
+        if self.enum_encode_table is not None and self.enum_encode is None:
+            raise ValueError("Capture.enum_encode_table requires enum_encode")
+
+
+@dataclass(frozen=True, slots=True)
+class HighScale:
+    """ClickHouse materialization and High-Scale dimension/bucket metadata."""
+
+    materialized_cf: str | None = None
+    hs_dimension_col: str | None = None
+    hs_extra_agg_dim: bool = False
+    hs_dashboard_bucket_group: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.materialized_cf is not None and (not isinstance(self.materialized_cf, str) or not self.materialized_cf):
+            raise ValueError("HighScale.materialized_cf must be a non-empty string")
+        if self.hs_dimension_col is not None and (
+            not isinstance(self.hs_dimension_col, str) or not self.hs_dimension_col
+        ):
+            raise ValueError("HighScale.hs_dimension_col must be a non-empty string")
+        if self.hs_dashboard_bucket_group is not None and (
+            not _is_non_bool_int(self.hs_dashboard_bucket_group) or self.hs_dashboard_bucket_group < 0
+        ):
+            raise ValueError(
+                f"HighScale.hs_dashboard_bucket_group must be a non-negative integer, got {self.hs_dashboard_bucket_group!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class Cloud:
+    """Cloud summary, sketch, rollup, and card-placement metadata."""
+
+    summary: bool = False
+    categorical_rollup: str | None = None
+    ip_sketch: bool = False
+    ip_sketch_order: int | None = None
+    card_category: str | None = None
+    dashboard_cloud_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dashboard_cloud_only, bool):
+            raise ValueError("Cloud.dashboard_cloud_only must be a boolean")
+        if self.ip_sketch_order is not None and (
+            not _is_non_bool_int(self.ip_sketch_order) or self.ip_sketch_order < 0
+        ):
+            raise ValueError(f"Cloud.ip_sketch_order must be a non-negative integer, got {self.ip_sketch_order!r}")
+        if self.ip_sketch_order is not None and not self.ip_sketch:
+            raise ValueError("Cloud.ip_sketch_order requires ip_sketch=True")
+        if self.categorical_rollup is not None and self.categorical_rollup != "categorical_count_v1":
+            raise ValueError(f"Cloud.categorical_rollup unsupported: {self.categorical_rollup!r}")
+        if self.card_category is not None and self.card_category not in VALID_UI_CATEGORIES:
+            raise ValueError(f"Cloud.card_category invalid: {self.card_category!r}")
+        if self.dashboard_cloud_only and not self.card_category:
+            raise ValueError("Cloud.dashboard_cloud_only requires card_category")
+
+
+@dataclass(frozen=True, slots=True)
+class Presentation:
+    """Dashboard category, filter placement, formatting, and help-text metadata."""
+
+    dashboard_category: str | None = None
+    filter_common: bool = False
+    filter_label: str | None = None
+    formatter: str | None = None
+    unit: str | None = None
+    precision: int | None = None
+    note: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.dashboard_category is not None and self.dashboard_category not in VALID_UI_CATEGORIES:
+            raise ValueError(f"Presentation.dashboard_category invalid: {self.dashboard_category!r}")
+        if self.precision is not None and (not _is_non_bool_int(self.precision) or self.precision < 0):
+            raise ValueError(f"Presentation.precision must be a non-negative integer, got {self.precision!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class LogField:
+    """One row of the field catalog (frozen + slotted typed read view)."""
+
+    semantic: Semantic
+    capture: Capture = _dc_field(default_factory=Capture)
+    high_scale: HighScale = _dc_field(default_factory=HighScale)
+    cloud: Cloud = _dc_field(default_factory=Cloud)
+    presentation: Presentation = _dc_field(default_factory=Presentation)
+
+    def __post_init__(self) -> None:
+        if self.capture.vcl is not None and self.capture.wire_slot is None:
+            raise ValueError(f"{self.semantic.code}: logged field must declare wire_slot")
+        if self.cloud.categorical_rollup is not None and (
+            self.semantic.storage_kind != SqlType.VARCHAR
+            or self.semantic.query_type not in (None, "VARCHAR")
+            or self.capture.wire_slot is None
+            or not 0 <= self.capture.wire_slot < 255
+            or not self.capture.vcl
+        ):
+            raise ValueError(f"{self.semantic.code}: unsupported categorical rollup or source coverage")
+        if self.cloud.dashboard_cloud_only and (
+            not self.capture.vcl or self.semantic.group in (Group.VIRTUAL, Group.METRICS, Group.INTERNAL)
+        ):
+            raise ValueError(f"{self.semantic.code}: dashboard_cloud_only requires a logged Cloud card")
+
+    @property
+    def code(self) -> str:
+        return self.semantic.code
+
+    @property
+    def label(self) -> str:
+        return self.semantic.label
+
+    @property
+    def group(self) -> Group:
+        return self.semantic.group
+
+    @property
+    def storage_kind(self) -> SqlType:
+        return self.semantic.storage_kind
+
+    @property
+    def description(self) -> str:
+        return self.semantic.description
+
+    @property
+    def vcl(self) -> str | None:
+        return self.capture.vcl
+
+    @property
+    def typical_bytes(self) -> int:
+        return self.capture.typical_bytes
+
+    @property
+    def required_by(self) -> tuple[str, ...]:
+        return self.semantic.required_by
+
+    @property
+    def substr_cap(self) -> int | None:
+        return self.capture.substr_cap
+
+    @property
+    def individually_toggleable(self) -> bool:
+        return self.capture.individually_toggleable
+
+    @property
+    def default_off(self) -> bool:
+        return self.capture.default_off
+
+    @property
+    def formatter(self) -> str | None:
+        return self.presentation.formatter
+
+    @property
+    def unit(self) -> str | None:
+        return self.presentation.unit
+
+    @property
+    def precision(self) -> int | None:
+        return self.presentation.precision
+
+    @property
+    def note(self) -> str | None:
+        return self.presentation.note
+
+    @property
+    def is_derived(self) -> bool:
+        return self.capture.vcl is None
+
+
+_SUBSTR_RE = re.compile(r"substr\([^,]+,\s*0,\s*(\d+)\)")
+
+
+def _detect_substr_cap(vcl: str | None) -> int | None:
+    if vcl is None or not (m := _SUBSTR_RE.search(vcl)):
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:  # pragma: no cover
+        return None
+
+
+def _to_catalog_entry(lf: LogField) -> _CatalogEntry:
+    s, c, hs, cl, p = lf.semantic, lf.capture, lf.high_scale, lf.cloud, lf.presentation
+    d = _CatalogEntry(
+        {
+            "id": s.code,
+            "group": None if s.group is Group.CORE else str(s.group),
+            "label": s.label,
+            "description": s.description,
+        }
+    )
+    for k, v in (("formatter", p.formatter), ("precision", p.precision), ("unit", p.unit), ("note", p.note)):
         if v is not None:
             d[k] = v
-    d.update({"vcl": vcl, "sql_type": storage_kind, "typical_bytes": typical_bytes})
-    if pii_kind is not None:
-        pii = True
-        d["pii_kind"] = pii_kind
-    for k, v in (("individually_toggleable", individually_toggleable), ("pii", pii), ("default_off", default_off)):
-        if v is not None:
-            d[k] = v
-    if round_to_int:
+    d.update({"vcl": c.vcl, "sql_type": str(s.storage_kind), "typical_bytes": c.typical_bytes})
+    if s.pii_kind is not None:
+        d["pii_kind"] = s.pii_kind
+    for k, v in (
+        ("individually_toggleable", c.individually_toggleable),
+        ("pii", s.pii),
+        ("default_off", c.default_off),
+    ):
+        if v:
+            d[k] = True
+    if s.round_to_int:
         d["round_to_int"] = True
-    if csv_source_field is not None:
-        d["csv_source_field"] = csv_source_field
-    if required_any_fields is not None:
-        d["required_any_fields"] = list(required_any_fields)
-    if wire_slot is not None:
-        d["wire_slot"] = wire_slot
-    if edge_capture is not None:
-        d["edge_capture"] = edge_capture
-    if materialized_cf is not None:
-        d["materialized_cf"] = materialized_cf
-    if hs_dimension_col is not False:
-        d["hs_dimension_col"] = id if hs_dimension_col is True else hs_dimension_col
-    if hs_extra_agg_dim:
+    if s.csv_source_field is not None:
+        d["csv_source_field"] = s.csv_source_field
+    if s.required_any_fields:
+        d["required_any_fields"] = list(s.required_any_fields)
+    if c.wire_slot is not None:
+        d["wire_slot"] = c.wire_slot
+    if c.edge_capture is not None:
+        d["edge_capture"] = c.edge_capture
+    if hs.materialized_cf is not None:
+        d["materialized_cf"] = hs.materialized_cf
+    if hs.hs_dimension_col is not None:
+        d["hs_dimension_col"] = hs.hs_dimension_col
+    if hs.hs_extra_agg_dim:
         d["hs_extra_agg_dim"] = True
-    if hs_dashboard_bucket_group is not None:
-        d["hs_dashboard_bucket_group"] = hs_dashboard_bucket_group
-    if cloud_summary:
+    if hs.hs_dashboard_bucket_group is not None:
+        d["hs_dashboard_bucket_group"] = hs.hs_dashboard_bucket_group
+    if cl.summary:
         d["cloud_summary"] = True
-    if categorical_rollup is not None:
-        d["categorical_rollup"] = categorical_rollup
-    if cloud_ip_sketch:
+    if cl.categorical_rollup is not None:
+        d["categorical_rollup"] = cl.categorical_rollup
+    if cl.ip_sketch:
         d["cloud_ip_sketch"] = True
-    if dashboard_category is not None:
-        d["dashboard_category"] = dashboard_category
-    if cloud_card_category is not None:
-        d["cloud_card_category"] = cloud_card_category
-    if not isinstance(dashboard_cloud_only, bool):
-        raise ValueError(f"{id}: dashboard_cloud_only must be a boolean")
-    if dashboard_cloud_only:
-        d["dashboard_cloud_only"] = dashboard_cloud_only
-    if filter_common:
+    if p.dashboard_category is not None:
+        d["dashboard_category"] = p.dashboard_category
+    if cl.card_category is not None:
+        d["cloud_card_category"] = cl.card_category
+    if cl.dashboard_cloud_only:
+        d["dashboard_cloud_only"] = True
+    if p.filter_common:
         d["filter_common"] = True
-    if query_type is not None:
-        d["cloud_duckdb_type"] = query_type
-    if default_limit is not None:
-        d["default_limit"] = default_limit
-    if edge_http_header is not None:
-        d["edge_http_header"] = edge_http_header
-    if origin_timing_hook:
+    if s.query_type is not None:
+        d["cloud_duckdb_type"] = s.query_type
+    if c.default_limit is not None:
+        d["default_limit"] = c.default_limit
+    if c.edge_http_header is not None:
+        d["edge_http_header"] = c.edge_http_header
+    if c.origin_timing_hook:
         d["origin_timing_hook"] = True
-    if enum_encode is not None:
-        d["enum_encode"] = dict(enum_encode)
-    if enum_encode_table is not None:
-        d["enum_encode_table"] = enum_encode_table
-    if cloud_ip_sketch_order is not None:
-        d["cloud_ip_sketch_order"] = cloud_ip_sketch_order
-    if requires_capability is not None:
-        d["requires_capability"] = requires_capability
-    if prereq_message is not None:
-        d["prereq_message"] = prereq_message
-    if filter_label is not None:
-        d["filter_label"] = filter_label
-    d["required_by"] = list(required_by) if required_by is not None else []
-    if vcl_format is not None:
-        d._vcl_format_override = vcl_format
+    if c.enum_encode is not None:
+        d["enum_encode"] = dict(c.enum_encode)
+    if c.enum_encode_table is not None:
+        d["enum_encode_table"] = c.enum_encode_table
+    if cl.ip_sketch_order is not None:
+        d["cloud_ip_sketch_order"] = cl.ip_sketch_order
+    if s.requires_capability is not None:
+        d["requires_capability"] = s.requires_capability
+    if s.prereq_message is not None:
+        d["prereq_message"] = s.prereq_message
+    if p.filter_label is not None:
+        d["filter_label"] = p.filter_label
+    d["required_by"] = list(s.required_by)
+    if c.vcl_format is not None:
+        d._vcl_format_override = c.vcl_format
     return d
 
 
@@ -329,7 +615,18 @@ def _m(
     storage_kind: str = "DOUBLE",
     unit: str | None = None,
 ) -> _CatalogEntry:
-    return _f(id, "METRICS", label, description, None, storage_kind, 0, formatter=formatter, unit=unit)
+    return _to_catalog_entry(
+        LogField(
+            semantic=Semantic(
+                code=id,
+                label=label,
+                group=Group.METRICS,
+                storage_kind=SqlType(storage_kind),
+                description=description,
+            ),
+            presentation=Presentation(formatter=formatter, unit=unit),
+        )
+    )
 
 
 def _v(
@@ -352,26 +649,29 @@ def _v(
     for key, fields in (("required_fields", required_fields), ("required_any_fields", required_any_fields)):
         if fields is not None and not isinstance(fields, (list, tuple)):
             raise ValueError(f"{id}: {key} must be a list or tuple of field references")
-    return _f(
-        id,
-        "VIRTUAL",
-        label,
-        description,
-        None,
-        "VARCHAR",
-        0,
-        required_by=list(required_fields) if required_fields is not None else None,
-        materialized_cf=materialized_cf,
-        hs_dimension_col=hs_dimension_col,
-        cloud_summary=cloud_summary,
-        cloud_card_category=cloud_card_category,
-        dashboard_category=dashboard_category,
-        csv_source_field=csv_source_field,
-        required_any_fields=required_any_fields,
-        requires_capability=requires_capability,
-        prereq_message=prereq_message,
-        filter_label=filter_label,
+    hs_dim = id if hs_dimension_col is True else (hs_dimension_col if hs_dimension_col else None)
+    entry = _to_catalog_entry(
+        LogField(
+            semantic=Semantic(
+                code=id,
+                label=label,
+                group=Group.VIRTUAL,
+                storage_kind=SqlType.VARCHAR,
+                description=description,
+                required_by=tuple(required_fields) if required_fields is not None else (),
+                required_any_fields=tuple(required_any_fields) if required_any_fields is not None else (),
+                requires_capability=requires_capability,
+                prereq_message=prereq_message,
+                csv_source_field=csv_source_field,
+            ),
+            high_scale=HighScale(materialized_cf=materialized_cf, hs_dimension_col=hs_dim),
+            cloud=Cloud(summary=cloud_summary, card_category=cloud_card_category),
+            presentation=Presentation(dashboard_category=dashboard_category, filter_label=filter_label),
+        )
     )
+    if required_any_fields is not None and not required_any_fields:
+        entry["required_any_fields"] = []
+    return entry
 
 
 def _g(
@@ -395,84 +695,83 @@ def _g(
 
 
 LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
-    _f('timestamp', None, 'Timestamp', 'UTC timestamp of the request start time (ISO 8601 with timezone).', '"timestamp":"%{strftime(\\{"%Y-%m-%dT%H:%M:%S%z"\\},time.start)}V"', 'TIMESTAMP', 40, wire_slot=0, query_type='TIMESTAMPTZ'),
-    _f('ts_ms', None, 'Timestamp (ms)', 'Request start time in milliseconds since the Unix epoch. Routes rows into windows and orders window files.', '"ts_ms":%{time.start.msec}V', 'TIMESTAMP', 22, wire_slot=1, query_type='BIGINT'),
-    _f('ip', None, 'Client IP', 'Client IP address. Captured at the real edge via x-fos-edge-data header; falls back to client.ip for requests answered before capture ran (e.g. redirects).', '"ip":"%{json.escape(if(req.http.x-fos-edge-data:ip != "", req.http.x-fos-edge-data:ip, if(req.http.Fastly-Client-IP != "", req.http.Fastly-Client-IP, client.ip)))}V"', 'VARCHAR', 22, ['low_and_slow', 'credential_enumeration', 'content_discovery', 'botnet_grouping'], wire_slot=2, edge_capture=('ip', 'client.ip'), hs_dimension_col='client_ip', hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, pii_kind='ip'),
-    _f('status', None, 'Response Status', 'HTTP response status code (e.g. 200, 404, 503).', '"status":%{if(resp.status > 0, "" + resp.status, "null")}V', 'USMALLINT', 17, ['error_spikes', 'city_error_spikes', 'credential_enumeration', 'content_discovery', 'waf_signal_spikes', 'image_optimization_opportunities'], wire_slot=3, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, formatter='status'),
-    _f('elapsed', None, 'Elapsed Time (µs)', 'Total request processing time in microseconds.', '"elapsed":%{if(time.elapsed.usec != "", time.elapsed.usec, "null")}V', 'UBIGINT', 18, ['latency_regression', 'city_latency_regressions', 'network_asn_health', 'tail_latency', 'region_latency'], wire_slot=4, materialized_cf='String', formatter='number', unit='µs'),
-    _f('cache', None, 'Cache State', 'Fastly cache state (fastly.info.state): HIT, HIT-STALE, MISS, PASS, HITPASS, HIT-SYNTH, ERROR, etc., with optional -CLUSTER, -WAIT and -REFRESH suffixes.', '"cache":"%{json.escape(fastly_info.state)}V"', 'VARCHAR', 18, ['cache_collapse', 'cache_hit_cliff', 'cache_pressure'], wire_slot=5, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True),
-    _f('resp_bytes', None, 'Response Bytes', 'Bytes delivered to the client in the response body.', '"resp_bytes":%{if(resp.bytes_written > 0, "" + resp.bytes_written, "0")}V', 'UBIGINT', 18, ['cache_pressure', 'network_asn_health', 'image_optimization_opportunities'], wire_slot=6, materialized_cf='String', formatter='bytes'),
-    _f('host', 'A', 'Host', 'HTTP Host header (domain name) captured at the true client edge before any rewrites.', '"host":"%{json.escape(substr(if(req.http.x-fos-edge-data:host != "", req.http.x-fos-edge-data:host, req.http.Host), 0, 512))}V"', 'VARCHAR', 22, ['new_probe_urls'], wire_slot=7, edge_capture=('host', 'req.http.Host'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True),
-    _f('url', 'A', 'URL', 'Request URL path and query string. Average ~30 bytes; varies widely.', '"url":"%{json.escape(substr(req.url, 0, 2000))}V"', 'VARCHAR', 37, ['error_spikes', 'latency_regression', 'new_probe_urls', 'low_and_slow', 'credential_enumeration', 'content_discovery', 'tail_latency', 'image_optimization_opportunities'], wire_slot=8, hs_dimension_col=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, default_limit=2000),
-    _f('method', 'A', 'HTTP Method', 'Request method: GET, POST, HEAD, PUT, DELETE, etc.', '"method":"%{json.escape(substr(req.method, 0, 128))}V"', 'VARCHAR', 19, ['method_drift'], wire_slot=9, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, categorical_rollup="categorical_count_v1", dashboard_category='request', cloud_card_category='request', filter_common=True),
-    _f('proto', 'A', 'HTTP Version', 'HTTP protocol version: 1.0, 1.1, 2.0, or 3.0.', '"proto":"%{if(req.proto != "", regsub(req.proto, "^HTTP/", ""), "")}V"', 'VARCHAR', 15, wire_slot=10, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, formatter='number', precision=1),
-    _f('ua', 'A', 'User-Agent', 'Client browser or bot identifier. Largest single field — bots inflate this significantly.', '"ua":"%{json.escape(substr(if(req.http.x-fos-edge-data:ua != "", req.http.x-fos-edge-data:ua, req.http.User-Agent), 0, 1000))}V"', 'VARCHAR', 90, ['ua_monoculture', 'botnet_grouping', 'image_optimization_opportunities'], wire_slot=11, edge_capture=('ua', 'req.http.User-Agent'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, note='Largest single field — bots tend to have verbose user-agents.', individually_toggleable=True, default_limit=1000, edge_http_header='User-Agent'),
-    _f('referer', 'A', 'Referer', 'Referring URL. Often empty; useful for traffic source analysis.', '"referer":"%{json.escape(substr(if(req.http.x-fos-edge-data:referer != "", req.http.x-fos-edge-data:referer, req.http.Referer), 0, 1000))}V"', 'VARCHAR', 44, ['referer_monoculture'], wire_slot=12, edge_capture=('referer', 'req.http.Referer'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True, individually_toggleable=True, default_limit=1000, edge_http_header='Referer'),
-    _f('req_bytes', 'A', 'Request Body Size', 'Request body size in bytes from Content-Length header. Zero for GET/HEAD or any request without Content-Length.', '"req_bytes":%{if(req.http.Content-Length ~ "^[0-9]+$", req.http.Content-Length, "0")}V', 'UBIGINT', 13, ['request_size_anomaly'], wire_slot=13, formatter='bytes'),
-    _f('req_header_bytes', 'A', 'Request Header Size', 'Total bytes in the request headers. Large values are an injection or WAF bypass signal.', '"req_header_bytes":%{if(req.header_bytes_read > 0, "" + req.header_bytes_read, "0")}V', 'UINTEGER', 20, ['request_size_anomaly'], wire_slot=14, materialized_cf='String', formatter='bytes'),
-    _f('resp_header_content_encoding', 'A', 'Response Content-Encoding', 'Content-Encoding of the response served to the client (gzip / br / zstd, or empty when the response was sent uncompressed). Low-cardinality. Read directly from the final response at log time — no edge capture needed.', '"resp_header_content_encoding":"%{json.escape(resp.http.Content-Encoding)}V"', 'VARCHAR', 38, ['payload_compression_regression'], wire_slot=15, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, categorical_rollup="categorical_count_v1", dashboard_category='request', cloud_card_category='request', individually_toggleable=True),
-    _f('ttl', 'B', 'Object TTL', 'Time-to-live assigned by origin headers. Null when object is not cacheable.', '"ttl":%{if(obj.ttl > 0s, regsub("" + obj.ttl, "(\\.[0-9]+)?s$", ""), "null")}V', 'FLOAT', 18, ['cache_pressure', 'cache_ttl_mismatch'], wire_slot=16, materialized_cf='String', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='cache', cloud_card_category='cache', formatter='number', precision=0, unit='s', round_to_int=True),
-    _f('age', 'B', 'Object Age', 'How long the object has been in the Fastly cache (seconds).', '"age":%{if(obj.age > 0s, regsub("" + obj.age, "(\\.[0-9]+)?s$", ""), "null")}V', 'FLOAT', 17, ['cache_pressure', 'cache_ttl_mismatch'], wire_slot=17, materialized_cf='String', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='cache', cloud_card_category='cache', formatter='number', precision=0, unit='s', round_to_int=True),
-    _f('hits', 'B', 'Object Hit Count', 'Number of times this cached object has been served.', '"hits":%{if(obj.hits > 0, "" + obj.hits, "null")}V', 'UINTEGER', 14, ['cache_ttl_mismatch'], wire_slot=18, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='cache', cloud_card_category='cache'),
-    _f('digest', 'B', 'Content Digest', 'Content hash for exact object identity. Required for Cache Pressure Analysis.', '"digest":"%{req.digest}V"', 'VARCHAR', 47, ['cache_pressure', 'pop_latency_regression'], wire_slot=19, materialized_cf='String', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='cache', cloud_card_category='cache', note='Required for Cache Pressure Analysis (eviction detection).'),
-    _f('pop', 'C', 'Edge PoP', 'Fastly Point of Presence code (e.g. JFK, LHR, SYD).', '"pop":"%{server.datacenter}V"', 'VARCHAR', 18, ['cache_pressure'], wire_slot=20, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge', filter_common=True, formatter='pop'),
-    _f('backend', 'C', 'Backend', 'Origin backend name as configured in Fastly.', '"backend":"%{json.escape(req.backend)}V"', 'VARCHAR', 21, wire_slot=21, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge', filter_common=True),
-    _f('edge', 'C', 'Edge Hit', 'True when the request hit the real edge (not a shield or restart).', '"edge":%{if(fastly.ff.visits_this_service == 0, "1", "0")}V', 'BOOLEAN', 9, wire_slot=22, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge', filter_common=True),
-    _f('ttfb', 'C', 'Time to First Byte (s)', 'Seconds from request receipt to first byte of response from origin. Subtract from elapsed to isolate Fastly processing time.', '"ttfb":%{if(time.to_first_byte > 0s, regsub("" + time.to_first_byte, "s$", ""), "null")}V', 'FLOAT', 14, ['region_latency'], wire_slot=23, materialized_cf='String', formatter='number', precision=3, unit='s'),
-    _f('server_region', 'C', 'Server Region', 'Fastly billing region of the serving PoP (e.g. NA, EU, APAC). Captured at edge for accurate attribution through shields.', '"server_region":"%{json.escape(if(req.http.x-fos-edge-data:srv_region != "", req.http.x-fos-edge-data:srv_region, server.region))}V"', 'VARCHAR', 20, ['region_latency'], wire_slot=24, edge_capture=('srv_region', 'server.region'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge'),
-    _f('is_ipv6', 'C', 'IPv6', 'True when the client connected over IPv6. IPv6 clients can have different routing and latency profiles.', '"is_ipv6":%{if(req.http.x-fos-edge-data:is_ipv6 ~ "^[0-9]+$", req.http.x-fos-edge-data:is_ipv6, if(req.is_ipv6, "1", "0"))}V', 'BOOLEAN', 12, wire_slot=25, edge_capture=('is_ipv6', 'if(req.is_ipv6, "1", "0")'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge'),
-    _f('conn_requests', 'C', 'Conn. Request Count', 'Number of requests made on this TCP/QUIC connection. High values indicate HTTP/2 keep-alive multiplexing.', '"conn_requests":%{if(req.http.x-fos-edge-data:conn_reqs ~ "^[0-9]+$", req.http.x-fos-edge-data:conn_reqs, if(client.requests > 0, "" + client.requests, "null"))}V', 'USMALLINT', 20, ['connection_abuse'], wire_slot=26, edge_capture=('conn_reqs', 'if(client.requests > 0, "" + client.requests, "null")'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge'),
-    _f('tls', 'C', 'TLS Version', 'TLS protocol version as a float: 1.2 or 1.3.', '"tls":"%{json.escape(if(req.http.x-fos-edge-data:tls != "", req.http.x-fos-edge-data:tls, if(tls.client.protocol != "", regsub(tls.client.protocol, "^TLSv", ""), "")))}V"', 'VARCHAR', 10, wire_slot=27, edge_capture=('tls', 'if(tls.client.protocol != "", regsub(tls.client.protocol, "^TLSv", ""), "null")'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='edge', cloud_card_category='edge', filter_common=True, formatter='number', precision=1),
-    _f('country', 'D', 'Country', 'ISO 3166-1 alpha-2 country code (e.g. US, DE, JP). Enables world map.', '"country":"%{json.escape(if(req.http.x-fos-edge-data:country != "", req.http.x-fos-edge-data:country, client.geo.country_code))}V"', 'VARCHAR', 15, ['new_country_traffic', 'city_surges', 'city_error_spikes', 'city_latency_regressions', 'new_city_traffic'], wire_slot=28, edge_capture=('country', 'client.geo.country_code'), hs_dimension_col=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='geo', cloud_card_category='geo', filter_common=True, formatter='country', individually_toggleable=True),
-    _f('city', 'D', 'City', 'City name from Fastly geo-IP. Variable length.', '"city":"%{json.escape(if(req.http.x-fos-edge-data:city != "", req.http.x-fos-edge-data:city, client.geo.city))}V"', 'VARCHAR', 18, ['city_surges', 'city_error_spikes', 'city_latency_regressions', 'new_city_traffic'], wire_slot=29, edge_capture=('city', 'client.geo.city'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='geo', cloud_card_category='geo', filter_common=True, formatter='city', individually_toggleable=True),
-    _f('region', 'D', 'Region', 'ISO 3166-2 region/state/province code.', '"region":"%{json.escape(if(req.http.x-fos-edge-data:region != "", req.http.x-fos-edge-data:region, if(client.geo.region == "?", "", client.geo.region)))}V"', 'VARCHAR', 14, wire_slot=30, edge_capture=('region', 'client.geo.region'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='geo', cloud_card_category='geo', formatter='region', individually_toggleable=True),
-    _f('lat', 'E', 'Latitude', 'Client latitude (-90 to 90). Null for unresolvable IPs.', '"lat":%{if(req.http.x-fos-edge-data:lat ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:lat, if(client.geo.country_code != "?", "" + client.geo.latitude, "null"))}V', 'FLOAT', 12, ['network_asn_health'], wire_slot=31, edge_capture=('lat', 'if(client.geo.country_code != "?", "" + client.geo.latitude, "")'), materialized_cf='String', formatter='number', precision=4),
-    _f('lon', 'E', 'Longitude', 'Client longitude (-180 to 180). Null for unresolvable IPs.', '"lon":%{if(req.http.x-fos-edge-data:lon ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:lon, if(client.geo.country_code != "?", "" + client.geo.longitude, "null"))}V', 'FLOAT', 13, ['network_asn_health'], wire_slot=32, edge_capture=('lon', 'if(client.geo.country_code != "?", "" + client.geo.longitude, "")'), materialized_cf='String', formatter='number', precision=4),
-    _f('metro', 'E', 'Metro Code', 'US DMA metro area code (e.g. 501 = New York City). Empty for non-US.', '"metro":%{if(req.http.x-fos-edge-data:metro ~ "^[0-9]+$", req.http.x-fos-edge-data:metro, if(client.geo.metro_code > 0, "" + client.geo.metro_code, "null"))}V', 'USMALLINT', 14, ['metro_delivery_degradation'], wire_slot=33, edge_capture=('metro', 'if(client.geo.metro_code > 0, "" + client.geo.metro_code, "")'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='geo', cloud_card_category='geo'),
-    _f('asn', 'F', 'ASN', 'Client Autonomous System Number (ISP identity). Enables ASN-level analysis.', '"asn":%{if(req.http.x-fos-edge-data:asn ~ "^[0-9]+$", req.http.x-fos-edge-data:asn, if(client.as.number > 0, "" + client.as.number, "null"))}V', 'UINTEGER', 11, ['asn_concentration', 'asn_hosting_shift', 'new_asn_traffic', 'network_asn_health', 'region_latency'], wire_slot=34, edge_capture=('asn', 'if(client.as.number > 0, "" + client.as.number, "")'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='request', cloud_card_category='request', filter_common=True),
-    _f('tcp_rtt', 'F', 'TCP RTT (µs)', 'TCP round-trip time in microseconds at the Fastly edge.', '"tcp_rtt":%{if(req.http.x-fos-edge-data:rtt ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt, if(client.socket.tcpi_rtt > 0, "" + client.socket.tcpi_rtt, "null"))}V', 'UINTEGER', 19, ['network_asn_health'], wire_slot=35, edge_capture=('rtt', 'if(client.socket.tcpi_rtt > 0, "" + client.socket.tcpi_rtt, "")'), materialized_cf='String', dashboard_category='network', formatter='number', unit='µs'),
-    _f('transport', 'F', 'Transport Protocol', "Transport protocol: 'tcp' or 'quic'. Low-cardinality; essentially free in Parquet.", '"transport":"%{json.escape(if(req.http.x-fos-edge-data:transport != "", req.http.x-fos-edge-data:transport, transport.type))}V"', 'VARCHAR', 18, ['network_asn_health', 'http3_fallback'], wire_slot=36, edge_capture=('transport', 'transport.type'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='network', cloud_card_category='network'),
-    _f('ploss', 'G', 'Packet Loss', 'Packet loss fraction (0.0–1.0). Direct indicator of network congestion.', '"ploss":%{if(req.http.x-fos-edge-data:ploss ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:ploss, if(client.socket.ploss > 0, "" + client.socket.ploss, "null"))}V', 'FLOAT', 18, ['network_asn_health'], wire_slot=37, edge_capture=('ploss', 'if(client.socket.ploss > 0, "" + client.socket.ploss, "")'), materialized_cf='String', dashboard_category='network', formatter='percent', precision=4),
-    _f('rtt_min', 'G', 'Minimum RTT (µs)', 'Minimum RTT seen on this TCP connection (geography baseline). Delta from tcp_rtt isolates congestion.', '"rtt_min":%{if(req.http.x-fos-edge-data:rtt_min ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt_min, if(client.socket.tcpi_min_rtt > 0, "" + client.socket.tcpi_min_rtt, "null"))}V', 'UINTEGER', 19, ['network_asn_health'], wire_slot=38, edge_capture=('rtt_min', 'if(client.socket.tcpi_min_rtt > 0, "" + client.socket.tcpi_min_rtt, "")'), materialized_cf='String', dashboard_category='network', formatter='number', unit='µs'),
-    _f('rtt_var', 'G', 'RTT Variance / Jitter (µs)', 'RTT variance in microseconds. Jitter causes streaming buffer stalls more than raw latency.', '"rtt_var":%{if(req.http.x-fos-edge-data:rtt_var ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt_var, if(client.socket.tcpi_rttvar > 0, "" + client.socket.tcpi_rttvar, "null"))}V', 'UINTEGER', 18, ['network_asn_health'], wire_slot=39, edge_capture=('rtt_var', 'if(client.socket.tcpi_rttvar > 0, "" + client.socket.tcpi_rttvar, "")'), materialized_cf='String', dashboard_category='network', formatter='number', unit='µs'),
-    _f('retrans', 'G', 'TCP Retransmissions', 'Retransmitted TCP packets since request start, measured at log time on the direct edge. Multiplexed request attribution is approximate.', '"retrans":%{if(fastly.ff.visits_this_service == 0, if(transport.type == "tcp" && client.socket.tcpi_delta_retrans >= 0, "" + client.socket.tcpi_delta_retrans, "null"), if(req.http.x-fos-edge-data:retrans ~ "^[0-9]+$", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, "" + client.socket.tcpi_delta_retrans, "null")))}V', 'UTINYINT', 15, ['network_asn_health'], wire_slot=40, edge_capture=('retrans', 'if(client.socket.tcpi_delta_retrans > 0, "" + client.socket.tcpi_delta_retrans, "null")'), materialized_cf='String', dashboard_category='network', formatter='number'),
-    _f('bw', 'K', 'Bandwidth Estimate', "Fastly's estimated bandwidth for this connection (bytes/sec or bits/sec — see note). Only applicable for QUIC; TCP connections should use delivery_rate instead.", '"bw":%{if(req.http.x-fos-edge-data:bw ~ "^[0-9]+$", req.http.x-fos-edge-data:bw, if(transport.bw_estimate > 0, "" + transport.bw_estimate, "null"))}V', 'UBIGINT', 17, wire_slot=41, edge_capture=('bw', 'if(transport.bw_estimate > 0, "" + transport.bw_estimate, "null")'), dashboard_category='quic', formatter='bytes'),
-    _f('c_speed', 'G', 'Connection Speed Class', 'Geo-IP speed classification: broadband, cable, dsl, mobile, satellite, dialup. Low-cardinality.', '"c_speed":"%{json.escape(if(req.http.x-fos-edge-data:c_speed != "", req.http.x-fos-edge-data:c_speed, if(client.geo.conn_speed == "?", "", client.geo.conn_speed)))}V"', 'VARCHAR', 14, ['network_asn_health', 'connection_type_mix'], wire_slot=42, edge_capture=('c_speed', vcl_encode_chain('client.geo.conn_speed', CONN_SPEED_ENCODE)), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='network', cloud_card_category='network', enum_encode=CONN_SPEED_ENCODE, enum_encode_table='CONN_SPEED_ENCODE'),
-    _f('c_type', 'G', 'Connection Type', 'Geo-IP connection type: residential, commercial, cellular, corporate. Low-cardinality.', '"c_type":"%{json.escape(if(req.http.x-fos-edge-data:c_type != "", req.http.x-fos-edge-data:c_type, if(client.geo.conn_type == "?", "", client.geo.conn_type)))}V"', 'VARCHAR', 27, ['network_asn_health', 'connection_type_mix'], wire_slot=43, edge_capture=('c_type', 'if(client.geo.conn_type == "?", "", client.geo.conn_type)'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, dashboard_category='network', cloud_card_category='network'),
-    _f('delivery_rate', 'G', 'TCP Delivery Rate', 'Actual TCP delivery rate in bytes/sec measured by the kernel. More reliable than bandwidth estimate for TCP connections.', '"delivery_rate":%{if(req.http.x-fos-edge-data:del_rate ~ "^[0-9]+$", req.http.x-fos-edge-data:del_rate, if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null"))}V', 'UBIGINT', 22, ['network_asn_health', 'metro_delivery_degradation'], wire_slot=44, edge_capture=('del_rate', 'if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null")'), materialized_cf='String', dashboard_category='network', formatter='bytes'),
-    _f('data_segs_out', 'G', 'TCP Data Segments Out', 'Total TCP data segments sent on this connection. Enables retransmit ratio: retrans / data_segs_out.', '"data_segs_out":%{if(req.http.x-fos-edge-data:data_segs ~ "^[0-9]+$", req.http.x-fos-edge-data:data_segs, if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null"))}V', 'UINTEGER', 21, ['network_asn_health'], wire_slot=45, edge_capture=('data_segs', 'if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null")'), dashboard_category='network', formatter='number'),
-    _f('ja3', 'H', 'JA3 Fingerprint', 'MD5 TLS client fingerprint. Older standard; widely supported. 41 bytes avg.', '"ja3":"%{json.escape(if(req.http.x-fos-edge-data:ja3 != "", req.http.x-fos-edge-data:ja3, tls.client.ja3_md5))}V"', 'VARCHAR', 41, ['botnet_grouping'], wire_slot=46, edge_capture=('ja3', 'tls.client.ja3_md5'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, cloud_ip_sketch=True, cloud_ip_sketch_order=4, dashboard_category='security', cloud_card_category='security', filter_common=True, individually_toggleable=True),
-    _f('ja4', 'H', 'JA4 Fingerprint', 'Newer, richer TLS fingerprint standard. 43 bytes avg.', '"ja4":"%{json.escape(if(req.http.x-fos-edge-data:ja4 != "", req.http.x-fos-edge-data:ja4, tls.client.ja4))}V"', 'VARCHAR', 43, ['botnet_grouping'], wire_slot=47, edge_capture=('ja4', 'tls.client.ja4'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, cloud_ip_sketch=True, cloud_ip_sketch_order=3, dashboard_category='security', cloud_card_category='security', filter_common=True, individually_toggleable=True),
-    _f('tls_ciphers_sha', 'H', 'TLS Cipher Suite SHA', "SHA fingerprint of the client's offered cipher suite list. Evasion-resistant complement to JA3/JA4 for bot farm detection.", '"tls_ciphers_sha":"%{json.escape(if(req.http.x-fos-edge-data:tls_csha != "", req.http.x-fos-edge-data:tls_csha, tls.client.ciphers_list_sha))}V"', 'VARCHAR', 48, ['cipher_spread'], wire_slot=48, edge_capture=('tls_csha', 'tls.client.ciphers_list_sha'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, cloud_ip_sketch=True, cloud_ip_sketch_order=0, dashboard_category='security', cloud_card_category='security', filter_common=True, individually_toggleable=True),
-    _f('p_type', 'I', 'Proxy Type', 'Anonymizing proxy type: VPN, Tor, DCH (data center), etc.', '"p_type":"%{json.escape(if(req.http.x-fos-edge-data:p_type != "", req.http.x-fos-edge-data:p_type, if(client.geo.proxy_type == "?", "", client.geo.proxy_type)))}V"', 'VARCHAR', 10, ['asn_hosting_shift', 'proxy_surge'], wire_slot=49, edge_capture=('p_type', vcl_encode_chain('client.geo.proxy_type', PROXY_TYPE_ENCODE)), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='security', cloud_card_category='security', filter_common=True, enum_encode=PROXY_TYPE_ENCODE, enum_encode_table='PROXY_TYPE_ENCODE'),
-    _f('p_desc', 'I', 'Proxy Description', 'Anonymizing proxy provider name.', '"p_desc":"%{json.escape(if(req.http.x-fos-edge-data:p_desc != "", req.http.x-fos-edge-data:p_desc, if(client.geo.proxy_description == "?", "", client.geo.proxy_description)))}V"', 'VARCHAR', 10, ['proxy_surge'], wire_slot=50, edge_capture=('p_desc', vcl_encode_chain('client.geo.proxy_description', PROXY_DESC_ENCODE)), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='security', cloud_card_category='security', filter_common=True, enum_encode=PROXY_DESC_ENCODE, enum_encode_table='PROXY_DESC_ENCODE'),
-    _f('waf', 'J', 'WAF Executed', 'Whether NGWAF inspected this request (waf.inspection.verdict or waf.executed is set). NGWAF runs only on cache misses and passes, so hits are false.', '"waf":%{if(waf.inspection.verdict != "" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != ""), "1", "0")}V', 'BOOLEAN', 8, ['waf_signal_spikes'], wire_slot=51, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='security', cloud_card_category='security', filter_common=True),
-    _f('waf_resp', 'J', 'WAF Agent Response', 'NGWAF decision code: waf.inspection.agentresponse when set, else resp.status for a block verdict, else x-sigsci-agentresponse for VCL NGWAF, else 200 for allow; null when uninspected.', '"waf_resp":%{if(waf.inspection.verdict != "" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict == "block", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ "^[0-9]+$", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict == "allow", "200", "null"))))}V', 'USMALLINT', 16, ['waf_signal_spikes'], wire_slot=52, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='security', cloud_card_category='security', filter_common=True, formatter='status'),
-    _f('waf_ms', 'J', 'WAF Latency (ms)', 'NGWAF inspection decision time in ms (waf.inspection.decision_ms or x-sigsci-decision-ms); null when uninspected.', '"waf_ms":%{if(waf.inspection.verdict != "" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ "^[0-9]+$", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict != "" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), "null")))}V', 'UINTEGER', 13, wire_slot=53, materialized_cf='String', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=0, cloud_summary=True, dashboard_category='security', cloud_card_category='security', formatter='number', unit='ms'),
-    _f('waf_sig', 'J', 'WAF Signal Tags', 'NGWAF signal tags from waf.inspection.tags or x-sigsci-tags (e.g. SQLI, XSS, TRAVERSAL).', '"waf_sig":"%{json.escape(if(waf.inspection.tags != "", waf.inspection.tags, if(req.http.x-sigsci-tags, req.http.x-sigsci-tags, "")))}V"', 'VARCHAR', 13, ['waf_signal_spikes'], wire_slot=54, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True),
-    _f('waf_req_id', 'J', 'WAF Request ID', 'NGWAF request correlation ID header, when the edge integration sets one.', '"waf_req_id":"%{if(req.http.x-fastly-ngwaf:requestid != "", json.escape(req.http.x-fastly-ngwaf:requestid), if(req.http.x-sigsci-requestid != "", json.escape(req.http.x-sigsci-requestid), ""))}V"', 'VARCHAR', 16, wire_slot=55, hs_extra_agg_dim=True, vcl_format='"waf_req_id":"%{if(waf.inspection.request_id != "", json.escape(waf.inspection.request_id), if(req.http.x-fastly-ngwaf:requestid != "", json.escape(req.http.x-fastly-ngwaf:requestid), if(req.http.x-sigsci-requestid != "", json.escape(req.http.x-sigsci-requestid), "")))}V"'),
-    _f('q_rtt', 'K', 'QUIC Smoothed RTT (µs)', 'QUIC smoothed RTT in microseconds. Null for TCP connections.', '"q_rtt":%{if(req.http.x-fos-edge-data:q_rtt ~ "^[0-9]+$", req.http.x-fos-edge-data:q_rtt, if(transport.type == "quic", "" + quic.rtt.smoothed, "null"))}V', 'UINTEGER', 19, wire_slot=56, edge_capture=('q_rtt', 'if(transport.type == "quic", "" + quic.rtt.smoothed, "null")'), dashboard_category='quic', formatter='number', unit='µs'),
-    _f('q_rtt_var', 'K', 'QUIC RTT Variance (µs)', 'QUIC RTT variance in microseconds. Null for TCP connections.', '"q_rtt_var":%{if(req.http.x-fos-edge-data:q_rtt_var ~ "^[0-9]+$", req.http.x-fos-edge-data:q_rtt_var, if(transport.type == "quic", "" + quic.rtt.variance, "null"))}V', 'UINTEGER', 19, wire_slot=57, edge_capture=('q_rtt_var', 'if(transport.type == "quic", "" + quic.rtt.variance, "null")'), dashboard_category='quic', formatter='number', unit='µs'),
-    _f('q_lost', 'K', 'QUIC Packets Lost', 'QUIC packets lost counter. Null for TCP connections.', '"q_lost":%{if(req.http.x-fos-edge-data:q_lost ~ "^[0-9]+$", req.http.x-fos-edge-data:q_lost, if(transport.type == "quic", "" + quic.num_packets.lost, "null"))}V', 'UINTEGER', 17, wire_slot=58, edge_capture=('q_lost', 'if(transport.type == "quic", "" + quic.num_packets.lost, "null")'), dashboard_category='quic', formatter='number'),
-    _f('q_cwnd', 'K', 'QUIC Congestion Window', 'QUIC congestion window size. Null for TCP connections.', '"q_cwnd":%{if(req.http.x-fos-edge-data:q_cwnd ~ "^[0-9]+$", req.http.x-fos-edge-data:q_cwnd, if(transport.type == "quic", "" + quic.cc.cwnd, "null"))}V', 'UINTEGER', 16, wire_slot=59, edge_capture=('q_cwnd', 'if(transport.type == "quic", "" + quic.cc.cwnd, "null")'), dashboard_category='quic', formatter='number'),
-    _f('ottfb', 'L', 'Origin TTFB (µs)', 'µs from fetch start to first byte of origin/shield response headers. Null on HITs.', '"ottfb":%{if(req.http.x-of-ttfb ~ "^[0-9]+$", req.http.x-of-ttfb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike', 'region_latency'], wire_slot=60, materialized_cf='String', dashboard_category='origin', query_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
-    _f('ottlb', 'L', 'Origin TTLB (µs)', 'µs from fetch start to full response body received. Null on HITs.', '"ottlb":%{if(req.http.x-of-ttlb ~ "^[0-9]+$", req.http.x-of-ttlb, "null")}V', 'UBIGINT', 16, ['origin_latency_spike'], wire_slot=61, materialized_cf='String', dashboard_category='origin', query_type='DOUBLE', formatter='number', unit='µs', origin_timing_hook=True),
-    _f('oconnect_ms', 'L', 'Origin Connect (ms)', 'Milliseconds to establish the connection (TCP + TLS handshake) to origin/shield, from beresp.handshake_time_to_origin_ms. Distinct from ottfb (first byte). Null on HITs and on failed fetches that never connected — connection timeouts land in vcl_error, where beresp (and therefore the handshake timing) is unavailable.', '"oconnect_ms":%{if(req.http.x-of-connect ~ "^[0-9]+$", req.http.x-of-connect, "null")}V', 'UINTEGER', 16, ['timeout_split'], wire_slot=62, materialized_cf='String', formatter='number', unit='ms', origin_timing_hook=True),
-    _f('ost', 'L', 'Origin Status', 'HTTP status returned by origin or shield. Null on HITs.', '"ost":%{if(req.http.x-of-status ~ "^[0-9]+$", req.http.x-of-status, "null")}V', 'USMALLINT', 10, ['origin_error_rate', 'origin_ip_failure'], wire_slot=63, materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True, cloud_summary=True, dashboard_category='origin', formatter='status', origin_timing_hook=True),
-    _f('obytes', 'L', 'Origin Bytes', "Bytes written in the response (resp.bytes_written). Null on HITs. Same variable as resp_bytes but null-on-HIT makes it queryable as 'total bytes fetched from origin'.", '"obytes":%{if(req.http.x-of-start ~ "^[0-9]+$", "" + resp.bytes_written, "null")}V', 'UBIGINT', 15, wire_slot=64, materialized_cf='String', dashboard_category='origin', origin_timing_hook=True),
-    _f('oip', 'L', 'Origin IP', 'IP address of the backend server that handled the fetch. Null on HITs.', '"oip":"%{json.escape(if(req.http.x-of-oip, req.http.x-of-oip, ""))}V"', 'VARCHAR', 15, ['origin_ip_failure'], wire_slot=65, materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True, cloud_summary=True, dashboard_category='origin', pii_kind='ip', origin_timing_hook=True),
-    _f('oretries', 'L', 'Origin Retries', 'Backend connection retry count before success or failure. Null on HITs.', '"oretries":%{if(req.http.x-of-oretries ~ "^[0-9]+$", req.http.x-of-oretries, "null")}V', 'UTINYINT', 13, ['origin_retries'], wire_slot=66, materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True, dashboard_category='origin', formatter='number', origin_timing_hook=True),
-    _f('rid', 'L', 'Request ID', '8-char random ID generated at this POP. Always set. Use with prid to correlate edge + shield log lines.', '"rid":"%{req.http.x-req-id}V"', 'VARCHAR', 16, wire_slot=67, materialized_cf='String', hs_extra_agg_dim=True),
-    _f('prid', 'L', 'Parent Request ID', "Edge POP's rid forwarded to the shield. Non-null only on shield log lines (edge=0, cache=MISS).", '"prid":"%{json.escape(req.http.x-edge-req-id)}V"', 'VARCHAR', 16, wire_slot=68, materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True, origin_timing_hook=True),
-    _f('io_input_bytes', 'M', 'IO Input Bytes', 'Original image size in bytes before IO processing, from Fastly-Io-Transform-Stats ifsz field.', '"io_input_bytes":%{if(req.http.x-fos-io-ifsz ~ "^[0-9]+$", req.http.x-fos-io-ifsz, "null")}V', 'UBIGINT', 20, wire_slot=69, formatter='bytes'),
-    _f('io_output_bytes', 'M', 'IO Output Bytes', 'Optimized image size in bytes after IO processing, from Fastly-Io-Transform-Stats ofsz field.', '"io_output_bytes":%{if(req.http.x-fos-io-ofsz ~ "^[0-9]+$", req.http.x-fos-io-ofsz, "null")}V', 'UBIGINT', 20, wire_slot=70, formatter='bytes'),
-    _f('io_input_format', 'M', 'IO Input Format', 'Original image format before IO processing, from Fastly-Io-Transform-Stats ifmt field.', '"io_input_format":"%{json.escape(if(req.http.x-fos-io-ifmt != "", req.http.x-fos-io-ifmt, ""))}V"', 'VARCHAR', 20, wire_slot=71, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='io', cloud_card_category='io'),
-    _f('io_output_format', 'M', 'IO Output Format', 'Output image format after IO processing, from Fastly-Io-Transform-Stats ofmt field.', '"io_output_format":"%{json.escape(if(req.http.x-fos-io-ofmt != "", req.http.x-fos-io-ofmt, ""))}V"', 'VARCHAR', 20, wire_slot=72, materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=2, cloud_summary=True, dashboard_category='io', cloud_card_category='io'),
-    _f('sample_prob', 'L', 'Sample Probability', 'Inverse-probability weight denominator recorded at log emission (1.0 for Tier-1 captures, 0.0-1.0 for Tier-2).', '"sample_prob":%{if(req.http.x-fla-sample-prob ~ "^(0\\.[0-9]+|1(\\.0+)?)$", req.http.x-fla-sample-prob, "1.0")}V', 'FLOAT', 6, wire_slot=73, materialized_cf='String', default_off=True),
-    _f('trace_id', 'L', 'W3C Trace ID', 'W3C Trace Context trace ID (32 hex characters).', '"trace_id":"%{json.escape(if(req.http.traceparent ~ \"^00-([0-9a-f]{32})-\", re.group.1, \"\"))}V"', 'VARCHAR', 34, wire_slot=74, materialized_cf='String', default_off=True),
-    _f('span_id', 'L', 'W3C Span ID', 'W3C Trace Context span ID (16 hex characters).', '"span_id":"%{json.escape(if(req.http.traceparent ~ \"^00-[0-9a-f]{32}-([0-9a-f]{16})-\", re.group.1, \"\"))}V"', 'VARCHAR', 18, wire_slot=75, materialized_cf='String', default_off=True),
-    _f('tls_cipher', 'H', 'TLS Client Cipher', 'OpenSSL name of the cipher suite negotiated with the client on TLS connections (e.g. TLS_AES_128_GCM_SHA256). Empty on plaintext HTTP.', '"tls_cipher":"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != "", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V"', 'VARCHAR', 36, wire_slot=76, edge_capture=('tls_cipher', 'tls.client.cipher'), materialized_cf='LowCardinality(String)', hs_dimension_col=True, hs_extra_agg_dim=True, hs_dashboard_bucket_group=1, cloud_summary=True, cloud_ip_sketch=True, cloud_ip_sketch_order=1, dashboard_category='security', cloud_card_category='security', filter_common=True, individually_toggleable=True, default_off=True),
-
+    _to_catalog_entry(LogField(semantic=Semantic(code='timestamp', label='Timestamp', group=Group.CORE, storage_kind=SqlType.TIMESTAMP, description='UTC timestamp of the request start time (ISO 8601 with timezone).', query_type='TIMESTAMPTZ'), capture=Capture(vcl='"timestamp":"%{strftime(\\{"%Y-%m-%dT%H:%M:%S%z"\\},time.start)}V"', wire_slot=0, typical_bytes=40))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ts_ms', label='Timestamp (ms)', group=Group.CORE, storage_kind=SqlType.TIMESTAMP, description='Request start time in milliseconds since the Unix epoch. Routes rows into windows and orders window files.', query_type='BIGINT'), capture=Capture(vcl='"ts_ms":%{time.start.msec}V', wire_slot=1, typical_bytes=22))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ip', label='Client IP', group=Group.CORE, storage_kind=SqlType.VARCHAR, description='Client IP address. Captured at the real edge via x-fos-edge-data header; falls back to client.ip for requests answered before capture ran (e.g. redirects).', pii=True, pii_kind='ip', required_by=('low_and_slow', 'credential_enumeration', 'content_discovery', 'botnet_grouping')), capture=Capture(vcl='"ip":"%{json.escape(if(req.http.x-fos-edge-data:ip != "", req.http.x-fos-edge-data:ip, if(req.http.Fastly-Client-IP != "", req.http.Fastly-Client-IP, client.ip)))}V"', wire_slot=2, typical_bytes=22, edge_capture=('ip', 'client.ip')), high_scale=HighScale(hs_dimension_col='client_ip', hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='status', label='Response Status', group=Group.CORE, storage_kind=SqlType.USMALLINT, description='HTTP response status code (e.g. 200, 404, 503).', required_by=('error_spikes', 'city_error_spikes', 'credential_enumeration', 'content_discovery', 'waf_signal_spikes', 'image_optimization_opportunities')), capture=Capture(vcl='"status":%{if(resp.status > 0, "" + resp.status, "null")}V', wire_slot=3, typical_bytes=17), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='status', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True, formatter='status'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='elapsed', label='Elapsed Time (µs)', group=Group.CORE, storage_kind=SqlType.UBIGINT, description='Total request processing time in microseconds.', required_by=('latency_regression', 'city_latency_regressions', 'network_asn_health', 'tail_latency', 'region_latency')), capture=Capture(vcl='"elapsed":%{if(time.elapsed.usec != "", time.elapsed.usec, "null")}V', wire_slot=4, typical_bytes=18), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='cache', label='Cache State', group=Group.CORE, storage_kind=SqlType.VARCHAR, description='Fastly cache state (fastly.info.state): HIT, HIT-STALE, MISS, PASS, HITPASS, HIT-SYNTH, ERROR, etc., with optional -CLUSTER, -WAIT and -REFRESH suffixes.', required_by=('cache_collapse', 'cache_hit_cliff', 'cache_pressure')), capture=Capture(vcl='"cache":"%{json.escape(fastly_info.state)}V"', wire_slot=5, typical_bytes=18), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='cache', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='resp_bytes', label='Response Bytes', group=Group.CORE, storage_kind=SqlType.UBIGINT, description='Bytes delivered to the client in the response body.', required_by=('cache_pressure', 'network_asn_health', 'image_optimization_opportunities')), capture=Capture(vcl='"resp_bytes":%{if(resp.bytes_written > 0, "" + resp.bytes_written, "0")}V', wire_slot=6, typical_bytes=18), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='host', label='Host', group=Group.A, storage_kind=SqlType.VARCHAR, description='HTTP Host header (domain name) captured at the true client edge before any rewrites.', required_by=('new_probe_urls',)), capture=Capture(vcl='"host":"%{json.escape(substr(if(req.http.x-fos-edge-data:host != "", req.http.x-fos-edge-data:host, req.http.Host), 0, 512))}V"', wire_slot=7, typical_bytes=22, edge_capture=('host', 'req.http.Host')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='host', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='url', label='URL', group=Group.A, storage_kind=SqlType.VARCHAR, description='Request URL path and query string. Average ~30 bytes; varies widely.', required_by=('error_spikes', 'latency_regression', 'new_probe_urls', 'low_and_slow', 'credential_enumeration', 'content_discovery', 'tail_latency', 'image_optimization_opportunities')), capture=Capture(vcl='"url":"%{json.escape(substr(req.url, 0, 2000))}V"', wire_slot=8, typical_bytes=37, default_limit=2000), high_scale=HighScale(hs_dimension_col='url', hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='method', label='HTTP Method', group=Group.A, storage_kind=SqlType.VARCHAR, description='Request method: GET, POST, HEAD, PUT, DELETE, etc.', required_by=('method_drift',)), capture=Capture(vcl='"method":"%{json.escape(substr(req.method, 0, 128))}V"', wire_slot=9, typical_bytes=19), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='method', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, categorical_rollup="categorical_count_v1", card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='proto', label='HTTP Version', group=Group.A, storage_kind=SqlType.VARCHAR, description='HTTP protocol version: 1.0, 1.1, 2.0, or 3.0.'), capture=Capture(vcl='"proto":"%{if(req.proto != "", regsub(req.proto, "^HTTP/", ""), "")}V"', wire_slot=10, typical_bytes=15), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='proto', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True, formatter='number', precision=1))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ua', label='User-Agent', group=Group.A, storage_kind=SqlType.VARCHAR, description='Client browser or bot identifier. Largest single field — bots inflate this significantly.', required_by=('ua_monoculture', 'botnet_grouping', 'image_optimization_opportunities')), capture=Capture(vcl='"ua":"%{json.escape(substr(if(req.http.x-fos-edge-data:ua != "", req.http.x-fos-edge-data:ua, req.http.User-Agent), 0, 1000))}V"', wire_slot=11, typical_bytes=90, edge_capture=('ua', 'req.http.User-Agent'), edge_http_header='User-Agent', default_limit=1000, individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='ua', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True, note='Largest single field — bots tend to have verbose user-agents.'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='referer', label='Referer', group=Group.A, storage_kind=SqlType.VARCHAR, description='Referring URL. Often empty; useful for traffic source analysis.', required_by=('referer_monoculture',)), capture=Capture(vcl='"referer":"%{json.escape(substr(if(req.http.x-fos-edge-data:referer != "", req.http.x-fos-edge-data:referer, req.http.Referer), 0, 1000))}V"', wire_slot=12, typical_bytes=44, edge_capture=('referer', 'req.http.Referer'), edge_http_header='Referer', default_limit=1000, individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='referer', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='req_bytes', label='Request Body Size', group=Group.A, storage_kind=SqlType.UBIGINT, description='Request body size in bytes from Content-Length header. Zero for GET/HEAD or any request without Content-Length.', required_by=('request_size_anomaly',)), capture=Capture(vcl='"req_bytes":%{if(req.http.Content-Length ~ "^[0-9]+$", req.http.Content-Length, "0")}V', wire_slot=13, typical_bytes=13), presentation=Presentation(formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='req_header_bytes', label='Request Header Size', group=Group.A, storage_kind=SqlType.UINTEGER, description='Total bytes in the request headers. Large values are an injection or WAF bypass signal.', required_by=('request_size_anomaly',)), capture=Capture(vcl='"req_header_bytes":%{if(req.header_bytes_read > 0, "" + req.header_bytes_read, "0")}V', wire_slot=14, typical_bytes=20), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='resp_header_content_encoding', label='Response Content-Encoding', group=Group.A, storage_kind=SqlType.VARCHAR, description='Content-Encoding of the response served to the client (gzip / br / zstd, or empty when the response was sent uncompressed). Low-cardinality. Read directly from the final response at log time — no edge capture needed.', required_by=('payload_compression_regression',)), capture=Capture(vcl='"resp_header_content_encoding":"%{json.escape(resp.http.Content-Encoding)}V"', wire_slot=15, typical_bytes=38, individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='resp_header_content_encoding', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, categorical_rollup="categorical_count_v1", card_category='request'), presentation=Presentation(dashboard_category='request'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ttl', label='Object TTL', group=Group.B, storage_kind=SqlType.FLOAT, description='Time-to-live assigned by origin headers. Null when object is not cacheable.', required_by=('cache_pressure', 'cache_ttl_mismatch'), round_to_int=True), capture=Capture(vcl='"ttl":%{if(obj.ttl > 0s, regsub("" + obj.ttl, "(\\.[0-9]+)?s$", ""), "null")}V', wire_slot=16, typical_bytes=18), high_scale=HighScale(materialized_cf='String', hs_dimension_col='ttl', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='cache'), presentation=Presentation(dashboard_category='cache', formatter='number', unit='s', precision=0))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='age', label='Object Age', group=Group.B, storage_kind=SqlType.FLOAT, description='How long the object has been in the Fastly cache (seconds).', required_by=('cache_pressure', 'cache_ttl_mismatch'), round_to_int=True), capture=Capture(vcl='"age":%{if(obj.age > 0s, regsub("" + obj.age, "(\\.[0-9]+)?s$", ""), "null")}V', wire_slot=17, typical_bytes=17), high_scale=HighScale(materialized_cf='String', hs_dimension_col='age', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='cache'), presentation=Presentation(dashboard_category='cache', formatter='number', unit='s', precision=0))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='hits', label='Object Hit Count', group=Group.B, storage_kind=SqlType.UINTEGER, description='Number of times this cached object has been served.', required_by=('cache_ttl_mismatch',)), capture=Capture(vcl='"hits":%{if(obj.hits > 0, "" + obj.hits, "null")}V', wire_slot=18, typical_bytes=14), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='hits', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='cache'), presentation=Presentation(dashboard_category='cache'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='digest', label='Content Digest', group=Group.B, storage_kind=SqlType.VARCHAR, description='Content hash for exact object identity. Required for Cache Pressure Analysis.', required_by=('cache_pressure', 'pop_latency_regression')), capture=Capture(vcl='"digest":"%{req.digest}V"', wire_slot=19, typical_bytes=47), high_scale=HighScale(materialized_cf='String', hs_dimension_col='digest', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='cache'), presentation=Presentation(dashboard_category='cache', note='Required for Cache Pressure Analysis (eviction detection).'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='pop', label='Edge PoP', group=Group.C, storage_kind=SqlType.VARCHAR, description='Fastly Point of Presence code (e.g. JFK, LHR, SYD).', required_by=('cache_pressure',)), capture=Capture(vcl='"pop":"%{server.datacenter}V"', wire_slot=20, typical_bytes=18), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='pop', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge', filter_common=True, formatter='pop'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='backend', label='Backend', group=Group.C, storage_kind=SqlType.VARCHAR, description='Origin backend name as configured in Fastly.'), capture=Capture(vcl='"backend":"%{json.escape(req.backend)}V"', wire_slot=21, typical_bytes=21), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='backend', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='edge', label='Edge Hit', group=Group.C, storage_kind=SqlType.BOOLEAN, description='True when the request hit the real edge (not a shield or restart).'), capture=Capture(vcl='"edge":%{if(fastly.ff.visits_this_service == 0, "1", "0")}V', wire_slot=22, typical_bytes=9), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='edge', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ttfb', label='Time to First Byte (s)', group=Group.C, storage_kind=SqlType.FLOAT, description='Seconds from request receipt to first byte of response from origin. Subtract from elapsed to isolate Fastly processing time.', required_by=('region_latency',)), capture=Capture(vcl='"ttfb":%{if(time.to_first_byte > 0s, regsub("" + time.to_first_byte, "s$", ""), "null")}V', wire_slot=23, typical_bytes=14), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='number', unit='s', precision=3))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='server_region', label='Server Region', group=Group.C, storage_kind=SqlType.VARCHAR, description='Fastly billing region of the serving PoP (e.g. NA, EU, APAC). Captured at edge for accurate attribution through shields.', required_by=('region_latency',)), capture=Capture(vcl='"server_region":"%{json.escape(if(req.http.x-fos-edge-data:srv_region != "", req.http.x-fos-edge-data:srv_region, server.region))}V"', wire_slot=24, typical_bytes=20, edge_capture=('srv_region', 'server.region')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='server_region', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='is_ipv6', label='IPv6', group=Group.C, storage_kind=SqlType.BOOLEAN, description='True when the client connected over IPv6. IPv6 clients can have different routing and latency profiles.'), capture=Capture(vcl='"is_ipv6":%{if(req.http.x-fos-edge-data:is_ipv6 ~ "^[0-9]+$", req.http.x-fos-edge-data:is_ipv6, if(req.is_ipv6, "1", "0"))}V', wire_slot=25, typical_bytes=12, edge_capture=('is_ipv6', 'if(req.is_ipv6, "1", "0")')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='is_ipv6', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='conn_requests', label='Conn. Request Count', group=Group.C, storage_kind=SqlType.USMALLINT, description='Number of requests made on this TCP/QUIC connection. High values indicate HTTP/2 keep-alive multiplexing.', required_by=('connection_abuse',)), capture=Capture(vcl='"conn_requests":%{if(req.http.x-fos-edge-data:conn_reqs ~ "^[0-9]+$", req.http.x-fos-edge-data:conn_reqs, if(client.requests > 0, "" + client.requests, "null"))}V', wire_slot=26, typical_bytes=20, edge_capture=('conn_reqs', 'if(client.requests > 0, "" + client.requests, "null")')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='conn_requests', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='tls', label='TLS Version', group=Group.C, storage_kind=SqlType.VARCHAR, description='TLS protocol version as a float: 1.2 or 1.3.'), capture=Capture(vcl='"tls":"%{json.escape(if(req.http.x-fos-edge-data:tls != "", req.http.x-fos-edge-data:tls, if(tls.client.protocol != "", regsub(tls.client.protocol, "^TLSv", ""), "")))}V"', wire_slot=27, typical_bytes=10, edge_capture=('tls', 'if(tls.client.protocol != "", regsub(tls.client.protocol, "^TLSv", ""), "null")')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='tls', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='edge'), presentation=Presentation(dashboard_category='edge', filter_common=True, formatter='number', precision=1))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='country', label='Country', group=Group.D, storage_kind=SqlType.VARCHAR, description='ISO 3166-1 alpha-2 country code (e.g. US, DE, JP). Enables world map.', required_by=('new_country_traffic', 'city_surges', 'city_error_spikes', 'city_latency_regressions', 'new_city_traffic')), capture=Capture(vcl='"country":"%{json.escape(if(req.http.x-fos-edge-data:country != "", req.http.x-fos-edge-data:country, client.geo.country_code))}V"', wire_slot=28, typical_bytes=15, edge_capture=('country', 'client.geo.country_code'), individually_toggleable=True), high_scale=HighScale(hs_dimension_col='country', hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='geo'), presentation=Presentation(dashboard_category='geo', filter_common=True, formatter='country'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='city', label='City', group=Group.D, storage_kind=SqlType.VARCHAR, description='City name from Fastly geo-IP. Variable length.', required_by=('city_surges', 'city_error_spikes', 'city_latency_regressions', 'new_city_traffic')), capture=Capture(vcl='"city":"%{json.escape(if(req.http.x-fos-edge-data:city != "", req.http.x-fos-edge-data:city, client.geo.city))}V"', wire_slot=29, typical_bytes=18, edge_capture=('city', 'client.geo.city'), individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='city', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='geo'), presentation=Presentation(dashboard_category='geo', filter_common=True, formatter='city'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='region', label='Region', group=Group.D, storage_kind=SqlType.VARCHAR, description='ISO 3166-2 region/state/province code.'), capture=Capture(vcl='"region":"%{json.escape(if(req.http.x-fos-edge-data:region != "", req.http.x-fos-edge-data:region, if(client.geo.region == "?", "", client.geo.region)))}V"', wire_slot=30, typical_bytes=14, edge_capture=('region', 'client.geo.region'), individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='region', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='geo'), presentation=Presentation(dashboard_category='geo', formatter='region'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='lat', label='Latitude', group=Group.E, storage_kind=SqlType.FLOAT, description='Client latitude (-90 to 90). Null for unresolvable IPs.', required_by=('network_asn_health',)), capture=Capture(vcl='"lat":%{if(req.http.x-fos-edge-data:lat ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:lat, if(client.geo.country_code != "?", "" + client.geo.latitude, "null"))}V', wire_slot=31, typical_bytes=12, edge_capture=('lat', 'if(client.geo.country_code != "?", "" + client.geo.latitude, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='number', precision=4))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='lon', label='Longitude', group=Group.E, storage_kind=SqlType.FLOAT, description='Client longitude (-180 to 180). Null for unresolvable IPs.', required_by=('network_asn_health',)), capture=Capture(vcl='"lon":%{if(req.http.x-fos-edge-data:lon ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:lon, if(client.geo.country_code != "?", "" + client.geo.longitude, "null"))}V', wire_slot=32, typical_bytes=13, edge_capture=('lon', 'if(client.geo.country_code != "?", "" + client.geo.longitude, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='number', precision=4))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='metro', label='Metro Code', group=Group.E, storage_kind=SqlType.USMALLINT, description='US DMA metro area code (e.g. 501 = New York City). Empty for non-US.', required_by=('metro_delivery_degradation',)), capture=Capture(vcl='"metro":%{if(req.http.x-fos-edge-data:metro ~ "^[0-9]+$", req.http.x-fos-edge-data:metro, if(client.geo.metro_code > 0, "" + client.geo.metro_code, "null"))}V', wire_slot=33, typical_bytes=14, edge_capture=('metro', 'if(client.geo.metro_code > 0, "" + client.geo.metro_code, "")')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='metro', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='geo'), presentation=Presentation(dashboard_category='geo'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='asn', label='ASN', group=Group.F, storage_kind=SqlType.UINTEGER, description='Client Autonomous System Number (ISP identity). Enables ASN-level analysis.', required_by=('asn_concentration', 'asn_hosting_shift', 'new_asn_traffic', 'network_asn_health', 'region_latency')), capture=Capture(vcl='"asn":%{if(req.http.x-fos-edge-data:asn ~ "^[0-9]+$", req.http.x-fos-edge-data:asn, if(client.as.number > 0, "" + client.as.number, "null"))}V', wire_slot=34, typical_bytes=11, edge_capture=('asn', 'if(client.as.number > 0, "" + client.as.number, "")')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='asn', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='request'), presentation=Presentation(dashboard_category='request', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='tcp_rtt', label='TCP RTT (µs)', group=Group.F, storage_kind=SqlType.UINTEGER, description='TCP round-trip time in microseconds at the Fastly edge.', required_by=('network_asn_health',)), capture=Capture(vcl='"tcp_rtt":%{if(req.http.x-fos-edge-data:rtt ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt, if(client.socket.tcpi_rtt > 0, "" + client.socket.tcpi_rtt, "null"))}V', wire_slot=35, typical_bytes=19, edge_capture=('rtt', 'if(client.socket.tcpi_rtt > 0, "" + client.socket.tcpi_rtt, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='transport', label='Transport Protocol', group=Group.F, storage_kind=SqlType.VARCHAR, description="Transport protocol: 'tcp' or 'quic'. Low-cardinality; essentially free in Parquet.", required_by=('network_asn_health', 'http3_fallback')), capture=Capture(vcl='"transport":"%{json.escape(if(req.http.x-fos-edge-data:transport != "", req.http.x-fos-edge-data:transport, transport.type))}V"', wire_slot=36, typical_bytes=18, edge_capture=('transport', 'transport.type')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='transport', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='network'), presentation=Presentation(dashboard_category='network'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ploss', label='Packet Loss', group=Group.G, storage_kind=SqlType.FLOAT, description='Packet loss fraction (0.0–1.0). Direct indicator of network congestion.', required_by=('network_asn_health',)), capture=Capture(vcl='"ploss":%{if(req.http.x-fos-edge-data:ploss ~ "^-?[0-9]+(\\.[0-9]+)?$", req.http.x-fos-edge-data:ploss, if(client.socket.ploss > 0, "" + client.socket.ploss, "null"))}V', wire_slot=37, typical_bytes=18, edge_capture=('ploss', 'if(client.socket.ploss > 0, "" + client.socket.ploss, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='percent', precision=4))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='rtt_min', label='Minimum RTT (µs)', group=Group.G, storage_kind=SqlType.UINTEGER, description='Minimum RTT seen on this TCP connection (geography baseline). Delta from tcp_rtt isolates congestion.', required_by=('network_asn_health',)), capture=Capture(vcl='"rtt_min":%{if(req.http.x-fos-edge-data:rtt_min ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt_min, if(client.socket.tcpi_min_rtt > 0, "" + client.socket.tcpi_min_rtt, "null"))}V', wire_slot=38, typical_bytes=19, edge_capture=('rtt_min', 'if(client.socket.tcpi_min_rtt > 0, "" + client.socket.tcpi_min_rtt, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='rtt_var', label='RTT Variance / Jitter (µs)', group=Group.G, storage_kind=SqlType.UINTEGER, description='RTT variance in microseconds. Jitter causes streaming buffer stalls more than raw latency.', required_by=('network_asn_health',)), capture=Capture(vcl='"rtt_var":%{if(req.http.x-fos-edge-data:rtt_var ~ "^[0-9]+$", req.http.x-fos-edge-data:rtt_var, if(client.socket.tcpi_rttvar > 0, "" + client.socket.tcpi_rttvar, "null"))}V', wire_slot=39, typical_bytes=18, edge_capture=('rtt_var', 'if(client.socket.tcpi_rttvar > 0, "" + client.socket.tcpi_rttvar, "")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='retrans', label='TCP Retransmissions', group=Group.G, storage_kind=SqlType.UTINYINT, description='Retransmitted TCP packets since request start, measured at log time on the direct edge. Multiplexed request attribution is approximate.', required_by=('network_asn_health',)), capture=Capture(vcl='"retrans":%{if(fastly.ff.visits_this_service == 0, if(transport.type == "tcp" && client.socket.tcpi_delta_retrans >= 0, "" + client.socket.tcpi_delta_retrans, "null"), if(req.http.x-fos-edge-data:retrans ~ "^[0-9]+$", req.http.x-fos-edge-data:retrans, if(client.socket.tcpi_delta_retrans > 0, "" + client.socket.tcpi_delta_retrans, "null")))}V', wire_slot=40, typical_bytes=15, edge_capture=('retrans', 'if(client.socket.tcpi_delta_retrans > 0, "" + client.socket.tcpi_delta_retrans, "null")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='number'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='bw', label='Bandwidth Estimate', group=Group.K, storage_kind=SqlType.UBIGINT, description="Fastly's estimated bandwidth for this connection (bytes/sec or bits/sec — see note). Only applicable for QUIC; TCP connections should use delivery_rate instead."), capture=Capture(vcl='"bw":%{if(req.http.x-fos-edge-data:bw ~ "^[0-9]+$", req.http.x-fos-edge-data:bw, if(transport.bw_estimate > 0, "" + transport.bw_estimate, "null"))}V', wire_slot=41, typical_bytes=17, edge_capture=('bw', 'if(transport.bw_estimate > 0, "" + transport.bw_estimate, "null")')), presentation=Presentation(dashboard_category='quic', formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='c_speed', label='Connection Speed Class', group=Group.G, storage_kind=SqlType.VARCHAR, description='Geo-IP speed classification: broadband, cable, dsl, mobile, satellite, dialup. Low-cardinality.', required_by=('network_asn_health', 'connection_type_mix')), capture=Capture(vcl='"c_speed":"%{json.escape(if(req.http.x-fos-edge-data:c_speed != "", req.http.x-fos-edge-data:c_speed, if(client.geo.conn_speed == "?", "", client.geo.conn_speed)))}V"', wire_slot=42, typical_bytes=14, edge_capture=('c_speed', vcl_encode_chain('client.geo.conn_speed', CONN_SPEED_ENCODE)), enum_encode=CONN_SPEED_ENCODE, enum_encode_table='CONN_SPEED_ENCODE'), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='c_speed', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='network'), presentation=Presentation(dashboard_category='network'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='c_type', label='Connection Type', group=Group.G, storage_kind=SqlType.VARCHAR, description='Geo-IP connection type: residential, commercial, cellular, corporate. Low-cardinality.', required_by=('network_asn_health', 'connection_type_mix')), capture=Capture(vcl='"c_type":"%{json.escape(if(req.http.x-fos-edge-data:c_type != "", req.http.x-fos-edge-data:c_type, if(client.geo.conn_type == "?", "", client.geo.conn_type)))}V"', wire_slot=43, typical_bytes=27, edge_capture=('c_type', 'if(client.geo.conn_type == "?", "", client.geo.conn_type)')), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='c_type', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, card_category='network'), presentation=Presentation(dashboard_category='network'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='delivery_rate', label='TCP Delivery Rate', group=Group.G, storage_kind=SqlType.UBIGINT, description='Actual TCP delivery rate in bytes/sec measured by the kernel. More reliable than bandwidth estimate for TCP connections.', required_by=('network_asn_health', 'metro_delivery_degradation')), capture=Capture(vcl='"delivery_rate":%{if(req.http.x-fos-edge-data:del_rate ~ "^[0-9]+$", req.http.x-fos-edge-data:del_rate, if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null"))}V', wire_slot=44, typical_bytes=22, edge_capture=('del_rate', 'if(client.socket.tcpi_delivery_rate > 0, "" + client.socket.tcpi_delivery_rate, "null")')), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='network', formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='data_segs_out', label='TCP Data Segments Out', group=Group.G, storage_kind=SqlType.UINTEGER, description='Total TCP data segments sent on this connection. Enables retransmit ratio: retrans / data_segs_out.', required_by=('network_asn_health',)), capture=Capture(vcl='"data_segs_out":%{if(req.http.x-fos-edge-data:data_segs ~ "^[0-9]+$", req.http.x-fos-edge-data:data_segs, if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null"))}V', wire_slot=45, typical_bytes=21, edge_capture=('data_segs', 'if(client.socket.tcpi_data_segs_out > 0, "" + client.socket.tcpi_data_segs_out, "null")')), presentation=Presentation(dashboard_category='network', formatter='number'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ja3', label='JA3 Fingerprint', group=Group.H, storage_kind=SqlType.VARCHAR, description='MD5 TLS client fingerprint. Older standard; widely supported. 41 bytes avg.', required_by=('botnet_grouping',)), capture=Capture(vcl='"ja3":"%{json.escape(if(req.http.x-fos-edge-data:ja3 != "", req.http.x-fos-edge-data:ja3, tls.client.ja3_md5))}V"', wire_slot=46, typical_bytes=41, edge_capture=('ja3', 'tls.client.ja3_md5'), individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='ja3', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, ip_sketch=True, ip_sketch_order=4, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ja4', label='JA4 Fingerprint', group=Group.H, storage_kind=SqlType.VARCHAR, description='Newer, richer TLS fingerprint standard. 43 bytes avg.', required_by=('botnet_grouping',)), capture=Capture(vcl='"ja4":"%{json.escape(if(req.http.x-fos-edge-data:ja4 != "", req.http.x-fos-edge-data:ja4, tls.client.ja4))}V"', wire_slot=47, typical_bytes=43, edge_capture=('ja4', 'tls.client.ja4'), individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='ja4', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, ip_sketch=True, ip_sketch_order=3, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='tls_ciphers_sha', label='TLS Cipher Suite SHA', group=Group.H, storage_kind=SqlType.VARCHAR, description="SHA fingerprint of the client's offered cipher suite list. Evasion-resistant complement to JA3/JA4 for bot farm detection.", required_by=('cipher_spread',)), capture=Capture(vcl='"tls_ciphers_sha":"%{json.escape(if(req.http.x-fos-edge-data:tls_csha != "", req.http.x-fos-edge-data:tls_csha, tls.client.ciphers_list_sha))}V"', wire_slot=48, typical_bytes=48, edge_capture=('tls_csha', 'tls.client.ciphers_list_sha'), individually_toggleable=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='tls_ciphers_sha', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, ip_sketch=True, ip_sketch_order=0, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='p_type', label='Proxy Type', group=Group.I, storage_kind=SqlType.VARCHAR, description='Anonymizing proxy type: VPN, Tor, DCH (data center), etc.', required_by=('asn_hosting_shift', 'proxy_surge')), capture=Capture(vcl='"p_type":"%{json.escape(if(req.http.x-fos-edge-data:p_type != "", req.http.x-fos-edge-data:p_type, if(client.geo.proxy_type == "?", "", client.geo.proxy_type)))}V"', wire_slot=49, typical_bytes=10, edge_capture=('p_type', vcl_encode_chain('client.geo.proxy_type', PROXY_TYPE_ENCODE)), enum_encode=PROXY_TYPE_ENCODE, enum_encode_table='PROXY_TYPE_ENCODE'), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='p_type', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='p_desc', label='Proxy Description', group=Group.I, storage_kind=SqlType.VARCHAR, description='Anonymizing proxy provider name.', required_by=('proxy_surge',)), capture=Capture(vcl='"p_desc":"%{json.escape(if(req.http.x-fos-edge-data:p_desc != "", req.http.x-fos-edge-data:p_desc, if(client.geo.proxy_description == "?", "", client.geo.proxy_description)))}V"', wire_slot=50, typical_bytes=10, edge_capture=('p_desc', vcl_encode_chain('client.geo.proxy_description', PROXY_DESC_ENCODE)), enum_encode=PROXY_DESC_ENCODE, enum_encode_table='PROXY_DESC_ENCODE'), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='p_desc', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='waf', label='WAF Executed', group=Group.J, storage_kind=SqlType.BOOLEAN, description='Whether NGWAF inspected this request (waf.inspection.verdict or waf.executed is set). NGWAF runs only on cache misses and passes, so hits are false.', required_by=('waf_signal_spikes',)), capture=Capture(vcl='"waf":%{if(waf.inspection.verdict != "" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != ""), "1", "0")}V', wire_slot=51, typical_bytes=8), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='waf', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='waf_resp', label='WAF Agent Response', group=Group.J, storage_kind=SqlType.USMALLINT, description='NGWAF decision code: waf.inspection.agentresponse when set, else resp.status for a block verdict, else x-sigsci-agentresponse for VCL NGWAF, else 200 for allow; null when uninspected.', required_by=('waf_signal_spikes',)), capture=Capture(vcl='"waf_resp":%{if(waf.inspection.verdict != "" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict == "block", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ "^[0-9]+$", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict == "allow", "200", "null"))))}V', wire_slot=52, typical_bytes=16), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='waf_resp', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True, formatter='status'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='waf_ms', label='WAF Latency (ms)', group=Group.J, storage_kind=SqlType.UINTEGER, description='NGWAF inspection decision time in ms (waf.inspection.decision_ms or x-sigsci-decision-ms); null when uninspected.'), capture=Capture(vcl='"waf_ms":%{if(waf.inspection.verdict != "" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ "^[0-9]+$", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict != "" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), "null")))}V', wire_slot=53, typical_bytes=13), high_scale=HighScale(materialized_cf='String', hs_dimension_col='waf_ms', hs_extra_agg_dim=True, hs_dashboard_bucket_group=0), cloud=Cloud(summary=True, card_category='security'), presentation=Presentation(dashboard_category='security', formatter='number', unit='ms'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='waf_sig', label='WAF Signal Tags', group=Group.J, storage_kind=SqlType.VARCHAR, description='NGWAF signal tags from waf.inspection.tags or x-sigsci-tags (e.g. SQLI, XSS, TRAVERSAL).', required_by=('waf_signal_spikes',)), capture=Capture(vcl='"waf_sig":"%{json.escape(if(waf.inspection.tags != "", waf.inspection.tags, if(req.http.x-sigsci-tags, req.http.x-sigsci-tags, "")))}V"', wire_slot=54, typical_bytes=13), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='waf_sig', hs_extra_agg_dim=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='waf_req_id', label='WAF Request ID', group=Group.J, storage_kind=SqlType.VARCHAR, description='NGWAF request correlation ID header, when the edge integration sets one.'), capture=Capture(vcl='"waf_req_id":"%{if(req.http.x-fastly-ngwaf:requestid != "", json.escape(req.http.x-fastly-ngwaf:requestid), if(req.http.x-sigsci-requestid != "", json.escape(req.http.x-sigsci-requestid), ""))}V"', vcl_format='"waf_req_id":"%{if(waf.inspection.request_id != "", json.escape(waf.inspection.request_id), if(req.http.x-fastly-ngwaf:requestid != "", json.escape(req.http.x-fastly-ngwaf:requestid), if(req.http.x-sigsci-requestid != "", json.escape(req.http.x-sigsci-requestid), "")))}V"', wire_slot=55, typical_bytes=16), high_scale=HighScale(hs_extra_agg_dim=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='q_rtt', label='QUIC Smoothed RTT (µs)', group=Group.K, storage_kind=SqlType.UINTEGER, description='QUIC smoothed RTT in microseconds. Null for TCP connections.'), capture=Capture(vcl='"q_rtt":%{if(req.http.x-fos-edge-data:q_rtt ~ "^[0-9]+$", req.http.x-fos-edge-data:q_rtt, if(transport.type == "quic", "" + quic.rtt.smoothed, "null"))}V', wire_slot=56, typical_bytes=19, edge_capture=('q_rtt', 'if(transport.type == "quic", "" + quic.rtt.smoothed, "null")')), presentation=Presentation(dashboard_category='quic', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='q_rtt_var', label='QUIC RTT Variance (µs)', group=Group.K, storage_kind=SqlType.UINTEGER, description='QUIC RTT variance in microseconds. Null for TCP connections.'), capture=Capture(vcl='"q_rtt_var":%{if(req.http.x-fos-edge-data:q_rtt_var ~ "^[0-9]+$", req.http.x-fos-edge-data:q_rtt_var, if(transport.type == "quic", "" + quic.rtt.variance, "null"))}V', wire_slot=57, typical_bytes=19, edge_capture=('q_rtt_var', 'if(transport.type == "quic", "" + quic.rtt.variance, "null")')), presentation=Presentation(dashboard_category='quic', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='q_lost', label='QUIC Packets Lost', group=Group.K, storage_kind=SqlType.UINTEGER, description='QUIC packets lost counter. Null for TCP connections.'), capture=Capture(vcl='"q_lost":%{if(req.http.x-fos-edge-data:q_lost ~ "^[0-9]+$", req.http.x-fos-edge-data:q_lost, if(transport.type == "quic", "" + quic.num_packets.lost, "null"))}V', wire_slot=58, typical_bytes=17, edge_capture=('q_lost', 'if(transport.type == "quic", "" + quic.num_packets.lost, "null")')), presentation=Presentation(dashboard_category='quic', formatter='number'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='q_cwnd', label='QUIC Congestion Window', group=Group.K, storage_kind=SqlType.UINTEGER, description='QUIC congestion window size. Null for TCP connections.'), capture=Capture(vcl='"q_cwnd":%{if(req.http.x-fos-edge-data:q_cwnd ~ "^[0-9]+$", req.http.x-fos-edge-data:q_cwnd, if(transport.type == "quic", "" + quic.cc.cwnd, "null"))}V', wire_slot=59, typical_bytes=16, edge_capture=('q_cwnd', 'if(transport.type == "quic", "" + quic.cc.cwnd, "null")')), presentation=Presentation(dashboard_category='quic', formatter='number'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ottfb', label='Origin TTFB (µs)', group=Group.L, storage_kind=SqlType.UBIGINT, description='µs from fetch start to first byte of origin/shield response headers. Null on HITs.', query_type='DOUBLE', required_by=('origin_latency_spike', 'region_latency')), capture=Capture(vcl='"ottfb":%{if(req.http.x-of-ttfb ~ "^[0-9]+$", req.http.x-of-ttfb, "null")}V', wire_slot=60, typical_bytes=16, origin_timing_hook=True), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='origin', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ottlb', label='Origin TTLB (µs)', group=Group.L, storage_kind=SqlType.UBIGINT, description='µs from fetch start to full response body received. Null on HITs.', query_type='DOUBLE', required_by=('origin_latency_spike',)), capture=Capture(vcl='"ottlb":%{if(req.http.x-of-ttlb ~ "^[0-9]+$", req.http.x-of-ttlb, "null")}V', wire_slot=61, typical_bytes=16, origin_timing_hook=True), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='origin', formatter='number', unit='µs'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='oconnect_ms', label='Origin Connect (ms)', group=Group.L, storage_kind=SqlType.UINTEGER, description='Milliseconds to establish the connection (TCP + TLS handshake) to origin/shield, from beresp.handshake_time_to_origin_ms. Distinct from ottfb (first byte). Null on HITs and on failed fetches that never connected — connection timeouts land in vcl_error, where beresp (and therefore the handshake timing) is unavailable.', required_by=('timeout_split',)), capture=Capture(vcl='"oconnect_ms":%{if(req.http.x-of-connect ~ "^[0-9]+$", req.http.x-of-connect, "null")}V', wire_slot=62, typical_bytes=16, origin_timing_hook=True), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(formatter='number', unit='ms'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='ost', label='Origin Status', group=Group.L, storage_kind=SqlType.USMALLINT, description='HTTP status returned by origin or shield. Null on HITs.', required_by=('origin_error_rate', 'origin_ip_failure')), capture=Capture(vcl='"ost":%{if(req.http.x-of-status ~ "^[0-9]+$", req.http.x-of-status, "null")}V', wire_slot=63, typical_bytes=10, origin_timing_hook=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True), cloud=Cloud(summary=True), presentation=Presentation(dashboard_category='origin', formatter='status'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='obytes', label='Origin Bytes', group=Group.L, storage_kind=SqlType.UBIGINT, description="Bytes written in the response (resp.bytes_written). Null on HITs. Same variable as resp_bytes but null-on-HIT makes it queryable as 'total bytes fetched from origin'."), capture=Capture(vcl='"obytes":%{if(req.http.x-of-start ~ "^[0-9]+$", "" + resp.bytes_written, "null")}V', wire_slot=64, typical_bytes=15, origin_timing_hook=True), high_scale=HighScale(materialized_cf='String'), presentation=Presentation(dashboard_category='origin'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='oip', label='Origin IP', group=Group.L, storage_kind=SqlType.VARCHAR, description='IP address of the backend server that handled the fetch. Null on HITs.', pii=True, pii_kind='ip', required_by=('origin_ip_failure',)), capture=Capture(vcl='"oip":"%{json.escape(if(req.http.x-of-oip, req.http.x-of-oip, ""))}V"', wire_slot=65, typical_bytes=15, origin_timing_hook=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True), cloud=Cloud(summary=True), presentation=Presentation(dashboard_category='origin'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='oretries', label='Origin Retries', group=Group.L, storage_kind=SqlType.UTINYINT, description='Backend connection retry count before success or failure. Null on HITs.', required_by=('origin_retries',)), capture=Capture(vcl='"oretries":%{if(req.http.x-of-oretries ~ "^[0-9]+$", req.http.x-of-oretries, "null")}V', wire_slot=66, typical_bytes=13, origin_timing_hook=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True), presentation=Presentation(dashboard_category='origin', formatter='number'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='rid', label='Request ID', group=Group.L, storage_kind=SqlType.VARCHAR, description='8-char random ID generated at this POP. Always set. Use with prid to correlate edge + shield log lines.'), capture=Capture(vcl='"rid":"%{req.http.x-req-id}V"', wire_slot=67, typical_bytes=16), high_scale=HighScale(materialized_cf='String', hs_extra_agg_dim=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='prid', label='Parent Request ID', group=Group.L, storage_kind=SqlType.VARCHAR, description="Edge POP's rid forwarded to the shield. Non-null only on shield log lines (edge=0, cache=MISS)."), capture=Capture(vcl='"prid":"%{json.escape(req.http.x-edge-req-id)}V"', wire_slot=68, typical_bytes=16, origin_timing_hook=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_extra_agg_dim=True))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='io_input_bytes', label='IO Input Bytes', group=Group.M, storage_kind=SqlType.UBIGINT, description='Original image size in bytes before IO processing, from Fastly-Io-Transform-Stats ifsz field.'), capture=Capture(vcl='"io_input_bytes":%{if(req.http.x-fos-io-ifsz ~ "^[0-9]+$", req.http.x-fos-io-ifsz, "null")}V', wire_slot=69, typical_bytes=20), presentation=Presentation(formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='io_output_bytes', label='IO Output Bytes', group=Group.M, storage_kind=SqlType.UBIGINT, description='Optimized image size in bytes after IO processing, from Fastly-Io-Transform-Stats ofsz field.'), capture=Capture(vcl='"io_output_bytes":%{if(req.http.x-fos-io-ofsz ~ "^[0-9]+$", req.http.x-fos-io-ofsz, "null")}V', wire_slot=70, typical_bytes=20), presentation=Presentation(formatter='bytes'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='io_input_format', label='IO Input Format', group=Group.M, storage_kind=SqlType.VARCHAR, description='Original image format before IO processing, from Fastly-Io-Transform-Stats ifmt field.'), capture=Capture(vcl='"io_input_format":"%{json.escape(if(req.http.x-fos-io-ifmt != "", req.http.x-fos-io-ifmt, ""))}V"', wire_slot=71, typical_bytes=20), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='io_input_format', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='io'), presentation=Presentation(dashboard_category='io'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='io_output_format', label='IO Output Format', group=Group.M, storage_kind=SqlType.VARCHAR, description='Output image format after IO processing, from Fastly-Io-Transform-Stats ofmt field.'), capture=Capture(vcl='"io_output_format":"%{json.escape(if(req.http.x-fos-io-ofmt != "", req.http.x-fos-io-ofmt, ""))}V"', wire_slot=72, typical_bytes=20), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='io_output_format', hs_extra_agg_dim=True, hs_dashboard_bucket_group=2), cloud=Cloud(summary=True, card_category='io'), presentation=Presentation(dashboard_category='io'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='sample_prob', label='Sample Probability', group=Group.L, storage_kind=SqlType.FLOAT, description='Inverse-probability weight denominator recorded at log emission (1.0 for Tier-1 captures, 0.0-1.0 for Tier-2).'), capture=Capture(vcl='"sample_prob":%{if(req.http.x-fla-sample-prob ~ "^(0\\.[0-9]+|1(\\.0+)?)$", req.http.x-fla-sample-prob, "1.0")}V', wire_slot=73, typical_bytes=6, default_off=True), high_scale=HighScale(materialized_cf='String'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='trace_id', label='W3C Trace ID', group=Group.L, storage_kind=SqlType.VARCHAR, description='W3C Trace Context trace ID (32 hex characters).'), capture=Capture(vcl='"trace_id":"%{json.escape(if(req.http.traceparent ~ \"^00-([0-9a-f]{32})-\", re.group.1, \"\"))}V"', wire_slot=74, typical_bytes=34, default_off=True), high_scale=HighScale(materialized_cf='String'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='span_id', label='W3C Span ID', group=Group.L, storage_kind=SqlType.VARCHAR, description='W3C Trace Context span ID (16 hex characters).'), capture=Capture(vcl='"span_id":"%{json.escape(if(req.http.traceparent ~ \"^00-[0-9a-f]{32}-([0-9a-f]{16})-\", re.group.1, \"\"))}V"', wire_slot=75, typical_bytes=18, default_off=True), high_scale=HighScale(materialized_cf='String'))),
+    _to_catalog_entry(LogField(semantic=Semantic(code='tls_cipher', label='TLS Client Cipher', group=Group.H, storage_kind=SqlType.VARCHAR, description='OpenSSL name of the cipher suite negotiated with the client on TLS connections (e.g. TLS_AES_128_GCM_SHA256). Empty on plaintext HTTP.'), capture=Capture(vcl='"tls_cipher":"%{json.escape(if(req.http.x-fos-edge-data:tls_cipher != "", req.http.x-fos-edge-data:tls_cipher, tls.client.cipher))}V"', wire_slot=76, typical_bytes=36, edge_capture=('tls_cipher', 'tls.client.cipher'), individually_toggleable=True, default_off=True), high_scale=HighScale(materialized_cf='LowCardinality(String)', hs_dimension_col='tls_cipher', hs_extra_agg_dim=True, hs_dashboard_bucket_group=1), cloud=Cloud(summary=True, ip_sketch=True, ip_sketch_order=1, card_category='security'), presentation=Presentation(dashboard_category='security', filter_common=True))),
     _m("requests", "Requests", "Total number of requests.", "number", "BIGINT"),
     _m('hit_rate', 'Cache Hit Rate', 'Cache hits as a percentage of cache hits plus misses (Fastly hit_ratio). PASS, synthetic and error requests are excluded.', 'percent', 'DOUBLE', unit='%'),
     _m("5xx", "5xx Errors", "Number of requests with 5xx status codes.", "number", "BIGINT"),
@@ -487,7 +786,7 @@ LOG_FIELD_CATALOG: list[dict[str, Any]] = _CatalogList([
     _v("_ngwaf_bot_name", "NGWAF Verified Bots", "Virtual field enriched with NGWAF bot signal data.", dashboard_category="security", required_any_fields=("waf_sig", _CustomFieldRef("ngwaf_action"), "waf_req_id"), requires_capability="ngwaf_configured", prereq_message="Requires NGWAF fields to be enabled in Fastly logging.", filter_label="Fastly Verified Bot"),
     _v("waf_sig_ind", "NGWAF Signals", "Individual NGWAF signals extracted from the waf_sig list.", hs_dimension_col=True, cloud_summary=True, cloud_card_category="security", dashboard_category="security", csv_source_field="waf_sig", required_fields=("waf_sig",), requires_capability="ngwaf_configured", prereq_message="Requires NGWAF fields to be enabled in Fastly logging."),
     _v('edge_score_reason_ind', 'Score Reasons', "Individual scoring reasons extracted from the comma-separated edge_score_reason field (e.g. 'cookie-missing', 'impossibly-fast', 'robotic-consistency', 'rare-transition'). Lets the dashboard show top-N reason breakdowns and filter by a single reason even when one request triggers multiple.", cloud_summary=True, cloud_card_category="security", dashboard_category="security", csv_source_field="edge_score_reason", required_fields=("edge_score_reason",)),
-    _f('_source_file', 'INTERNAL', 'Source File', 'Original raw log file in Fastly Object Storage.', None, 'VARCHAR', 60),
+    _to_catalog_entry(LogField(semantic=Semantic(code='_source_file', label='Source File', group=Group.INTERNAL, storage_kind=SqlType.VARCHAR, description='Original raw log file in Fastly Object Storage.'), capture=Capture(typical_bytes=60))),
 ])
 
 GROUP_INFO: dict[str | None, dict[str, Any]] = {
@@ -1589,314 +1888,6 @@ def get_lf_config(cfg: dict) -> dict:
         if isinstance(cf, dict) and "sql_type" not in cf:
             cf["sql_type"] = _VALUE_TYPE_TO_SQL_TYPE.get(str(cf.get("value_type", "")).lower(), "VARCHAR")
     return lf
-
-
-class SqlType(StrEnum):
-    """Logical SQL column types in use across the field catalog."""
-
-    TIMESTAMP = "TIMESTAMP"
-    VARCHAR = "VARCHAR"
-    BOOLEAN = "BOOLEAN"
-    UTINYINT = "UTINYINT"
-    USMALLINT = "USMALLINT"
-    UINTEGER = "UINTEGER"
-    UBIGINT = "UBIGINT"
-    BIGINT = "BIGINT"
-    INTEGER = "INTEGER"
-    FLOAT = "FLOAT"
-    DOUBLE = "DOUBLE"
-
-
-class Group(StrEnum):
-    """Field grouping (`CORE` replaces legacy `None` sentinel)."""
-
-    CORE = "CORE"
-    A = "A"
-    B = "B"
-    C = "C"
-    D = "D"
-    E = "E"
-    F = "F"
-    G = "G"
-    H = "H"
-    I = "I"  # noqa: E741
-    J = "J"
-    K = "K"
-    L = "L"
-    M = "M"
-    METRICS = "METRICS"
-    VIRTUAL = "VIRTUAL"
-    INTERNAL = "INTERNAL"
-
-    @classmethod
-    def from_legacy(cls, raw: str | None) -> Group:
-        return cls.CORE if raw is None else cls(raw)
-
-
-import sys as _sys
-import types as _types
-
-if __name__ not in _sys.modules:
-    _sys.modules[__name__] = _types.ModuleType(__name__)
-
-
-def _is_non_bool_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-@dataclass(frozen=True, slots=True)
-class Semantic:
-    """Identity, grouping, typing, and dependency metadata for a catalog field."""
-
-    code: str
-    label: str
-    group: Group
-    storage_kind: SqlType
-    description: str = ""
-    query_type: str | None = None
-    pii: bool = False
-    pii_kind: str | None = None
-    required_by: tuple[str, ...] = ()
-    required_any_fields: tuple[str, ...] = ()
-    requires_capability: str | None = None
-    prereq_message: str | None = None
-    csv_source_field: str | None = None
-    round_to_int: bool = False
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.code, str) or not self.code:
-            raise ValueError("Semantic.code must be a non-empty string")
-        if not isinstance(self.label, str) or not self.label:
-            raise ValueError(f"{self.code}: Semantic.label must be a non-empty string")
-        if not isinstance(self.group, Group):
-            raise ValueError(f"{self.code}: Semantic.group must be a Group")
-        if not isinstance(self.storage_kind, SqlType):
-            raise ValueError(f"{self.code}: Semantic.storage_kind must be a SqlType")
-        if not isinstance(self.pii, bool):
-            raise ValueError(f"{self.code}: Semantic.pii must be a boolean")
-        if self.pii_kind not in (None, "ip", "session"):
-            raise ValueError(f"{self.code}: unsupported pii_kind {self.pii_kind!r}")
-        if self.pii_kind is not None and not self.pii:
-            raise ValueError(f"{self.code}: pii_kind requires pii=True")
-
-
-@dataclass(frozen=True, slots=True)
-class Capture:
-    """VCL log-emission, wire-slot, truncation, and edge-capture settings for a field."""
-
-    vcl: str | None = None
-    vcl_format: str | None = None
-    wire_slot: int | None = None
-    typical_bytes: int = 0
-    substr_cap: int | None = None
-    edge_capture: tuple[str, str] | None = None
-    edge_http_header: str | None = None
-    default_limit: int | None = None
-    origin_timing_hook: bool = False
-    enum_encode: Mapping[str, str] | None = None
-    enum_encode_table: str | None = None
-    individually_toggleable: bool = False
-    default_off: bool = False
-
-    def __post_init__(self) -> None:
-        if not _is_non_bool_int(self.typical_bytes) or self.typical_bytes < 0:
-            raise ValueError(f"Capture.typical_bytes must be a non-negative integer, got {self.typical_bytes!r}")
-        if self.wire_slot is not None and (not _is_non_bool_int(self.wire_slot) or self.wire_slot < 0):
-            raise ValueError(f"Capture.wire_slot must be a non-negative integer, got {self.wire_slot!r}")
-        if self.default_limit is not None and (not _is_non_bool_int(self.default_limit) or self.default_limit <= 0):
-            raise ValueError(f"Capture.default_limit must be a positive integer, got {self.default_limit!r}")
-        if self.substr_cap is not None and (not _is_non_bool_int(self.substr_cap) or self.substr_cap <= 0):
-            raise ValueError(f"Capture.substr_cap must be a positive integer, got {self.substr_cap!r}")
-        if self.edge_capture is not None:
-            if (
-                not isinstance(self.edge_capture, tuple)
-                or len(self.edge_capture) != 2
-                or not all(isinstance(part, str) and part for part in self.edge_capture)
-            ):
-                raise ValueError("Capture.edge_capture must be a (key, expr) tuple of non-empty strings")
-        if self.enum_encode is not None:
-            if not isinstance(self.enum_encode, Mapping) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in self.enum_encode.items()
-            ):
-                raise ValueError("Capture.enum_encode must be a mapping of string keys to string codes")
-            if not isinstance(self.enum_encode, MappingProxyType):
-                object.__setattr__(self, "enum_encode", MappingProxyType(dict(self.enum_encode)))
-        if self.enum_encode_table is not None and self.enum_encode is None:
-            raise ValueError("Capture.enum_encode_table requires enum_encode")
-
-
-@dataclass(frozen=True, slots=True)
-class HighScale:
-    """ClickHouse materialization and High-Scale dimension/bucket metadata."""
-
-    materialized_cf: str | None = None
-    hs_dimension_col: str | None = None
-    hs_extra_agg_dim: bool = False
-    hs_dashboard_bucket_group: int | None = None
-
-    def __post_init__(self) -> None:
-        if self.materialized_cf is not None and (not isinstance(self.materialized_cf, str) or not self.materialized_cf):
-            raise ValueError("HighScale.materialized_cf must be a non-empty string")
-        if self.hs_dimension_col is not None and (
-            not isinstance(self.hs_dimension_col, str) or not self.hs_dimension_col
-        ):
-            raise ValueError("HighScale.hs_dimension_col must be a non-empty string")
-        if self.hs_dashboard_bucket_group is not None and (
-            not _is_non_bool_int(self.hs_dashboard_bucket_group) or self.hs_dashboard_bucket_group < 0
-        ):
-            raise ValueError(
-                f"HighScale.hs_dashboard_bucket_group must be a non-negative integer, got {self.hs_dashboard_bucket_group!r}"
-            )
-
-
-@dataclass(frozen=True, slots=True)
-class Cloud:
-    """Cloud summary, sketch, rollup, and card-placement metadata."""
-
-    summary: bool = False
-    categorical_rollup: str | None = None
-    ip_sketch: bool = False
-    ip_sketch_order: int | None = None
-    card_category: str | None = None
-    dashboard_cloud_only: bool = False
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.dashboard_cloud_only, bool):
-            raise ValueError("Cloud.dashboard_cloud_only must be a boolean")
-        if self.ip_sketch_order is not None and (
-            not _is_non_bool_int(self.ip_sketch_order) or self.ip_sketch_order < 0
-        ):
-            raise ValueError(f"Cloud.ip_sketch_order must be a non-negative integer, got {self.ip_sketch_order!r}")
-        if self.ip_sketch_order is not None and not self.ip_sketch:
-            raise ValueError("Cloud.ip_sketch_order requires ip_sketch=True")
-        if self.categorical_rollup is not None and self.categorical_rollup != "categorical_count_v1":
-            raise ValueError(f"Cloud.categorical_rollup unsupported: {self.categorical_rollup!r}")
-        if self.card_category is not None and self.card_category not in VALID_UI_CATEGORIES:
-            raise ValueError(f"Cloud.card_category invalid: {self.card_category!r}")
-        if self.dashboard_cloud_only and not self.card_category:
-            raise ValueError("Cloud.dashboard_cloud_only requires card_category")
-
-
-@dataclass(frozen=True, slots=True)
-class Presentation:
-    """Dashboard category, filter placement, formatting, and help-text metadata."""
-
-    dashboard_category: str | None = None
-    filter_common: bool = False
-    filter_label: str | None = None
-    formatter: str | None = None
-    unit: str | None = None
-    precision: int | None = None
-    note: str | None = None
-
-    def __post_init__(self) -> None:
-        if self.dashboard_category is not None and self.dashboard_category not in VALID_UI_CATEGORIES:
-            raise ValueError(f"Presentation.dashboard_category invalid: {self.dashboard_category!r}")
-        if self.precision is not None and (not _is_non_bool_int(self.precision) or self.precision < 0):
-            raise ValueError(f"Presentation.precision must be a non-negative integer, got {self.precision!r}")
-
-
-@dataclass(frozen=True, slots=True)
-class LogField:
-    """One row of the field catalog (frozen + slotted typed read view)."""
-
-    semantic: Semantic
-    capture: Capture
-    high_scale: HighScale
-    cloud: Cloud
-    presentation: Presentation
-
-    def __post_init__(self) -> None:
-        if self.capture.vcl is not None and self.capture.wire_slot is None:
-            raise ValueError(f"{self.semantic.code}: logged field must declare wire_slot")
-        if self.cloud.categorical_rollup is not None and (
-            self.semantic.storage_kind != SqlType.VARCHAR
-            or self.semantic.query_type not in (None, "VARCHAR")
-            or self.capture.wire_slot is None
-            or not 0 <= self.capture.wire_slot < 255
-            or not self.capture.vcl
-        ):
-            raise ValueError(f"{self.semantic.code}: unsupported categorical rollup or source coverage")
-        if self.cloud.dashboard_cloud_only and (
-            not self.capture.vcl or self.semantic.group in (Group.VIRTUAL, Group.METRICS, Group.INTERNAL)
-        ):
-            raise ValueError(f"{self.semantic.code}: dashboard_cloud_only requires a logged Cloud card")
-
-    @property
-    def code(self) -> str:
-        return self.semantic.code
-
-    @property
-    def label(self) -> str:
-        return self.semantic.label
-
-    @property
-    def group(self) -> Group:
-        return self.semantic.group
-
-    @property
-    def storage_kind(self) -> SqlType:
-        return self.semantic.storage_kind
-
-    @property
-    def description(self) -> str:
-        return self.semantic.description
-
-    @property
-    def vcl(self) -> str | None:
-        return self.capture.vcl
-
-    @property
-    def typical_bytes(self) -> int:
-        return self.capture.typical_bytes
-
-    @property
-    def required_by(self) -> tuple[str, ...]:
-        return self.semantic.required_by
-
-    @property
-    def substr_cap(self) -> int | None:
-        return self.capture.substr_cap
-
-    @property
-    def individually_toggleable(self) -> bool:
-        return self.capture.individually_toggleable
-
-    @property
-    def default_off(self) -> bool:
-        return self.capture.default_off
-
-    @property
-    def formatter(self) -> str | None:
-        return self.presentation.formatter
-
-    @property
-    def unit(self) -> str | None:
-        return self.presentation.unit
-
-    @property
-    def precision(self) -> int | None:
-        return self.presentation.precision
-
-    @property
-    def note(self) -> str | None:
-        return self.presentation.note
-
-    @property
-    def is_derived(self) -> bool:
-        return self.capture.vcl is None
-
-
-_SUBSTR_RE = re.compile(r"substr\([^,]+,\s*0,\s*(\d+)\)")
-
-
-def _detect_substr_cap(vcl: str | None) -> int | None:
-    if vcl is None or not (m := _SUBSTR_RE.search(vcl)):
-        return None
-    try:
-        return int(m.group(1))
-    except ValueError:  # pragma: no cover
-        return None
 
 
 def _opt_str(v: object) -> str | None:
