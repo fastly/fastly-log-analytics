@@ -4858,4 +4858,69 @@ describe("P2-5 summary-backed Insights detectors", () => {
     expect(third?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(42);
     expect(fetches).toEqual([bKey, bKey]);
   });
+
+  it("answers from window summaries when the baseline interval is provably empty", async () => {
+    const W0 = Date.UTC(2026, 11, 19, 16, 0, 0);
+    const W1 = W0 + 3_600_000;
+    const W2 = W1 + 4 * 3_600_000;
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=19/hour_bundle=18-c1-n100-h1.parquet";
+    const wBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["dims", "dim_totals", "dim_totals"] },
+        { name: "bucket", type: "INT64", data: [BigInt(W1 + 3_600_000), null, null] },
+        { name: "field", type: "STRING", data: ["proto", "proto", "!sampling:unsampled_v2"] },
+        { name: "value", type: "STRING", data: ["HTTP/2", "dims", "ins_source"] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(100), BigInt(100), BigInt(0)] },
+      ],
+    });
+    const wFile = {
+      key: wKey,
+      start: new Date(W1 + 3_600_000).toISOString(),
+      end: new Date(W1 + 2 * 3_600_000).toISOString(),
+      size: wBuf.byteLength,
+      rows: 100,
+      etag: '"w-18"',
+      kind: "hour" as const,
+      sources: 1,
+    };
+    const src = {
+      cacheScope: `empty-baseline-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        if (parsed.searchParams.get("view") === "summary") {
+          const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+          const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+          const overlapping = Date.parse(wFile.start) < toMs && Date.parse(wFile.end) > fromMs ? [wFile] : [];
+          return { files: overlapping, complete: true, next_cursor: null };
+        }
+        return { files: [], complete: true, next_cursor: null };
+      },
+      async fetchFile(key: string) {
+        if (key !== wKey) throw new Error(`unexpected file fetch: ${key}`);
+        return { bytes: wBuf, cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      {
+        service_id: "svc-gap",
+        window_size_hrs: 4,
+        baseline_hours: 1,
+        clamp_end: new Date(W2).toISOString(),
+        earliest_log_at: new Date(W0 - 16 * 3_600_000).toISOString(),
+        enabled_log_fields: ["timestamp", "url", "status"],
+      },
+      [],
+      src,
+      signal,
+    );
+    expect(res).not.toBeNull();
+    expect(res!.window_total_requests).toBe(100);
+    expect(res!.rollup.data_from).toBe(wFile.start);
+    const errorSpikes = res!.insights.find((card) => card.id === "error_spikes");
+    expect(errorSpikes?.placeholder).not.toBe(true);
+    expect(errorSpikes?.summary).toContain("Requires at least 1h of baseline history");
+    expect(res!.deferred_detectors).not.toContain("error_spikes");
+  });
 });

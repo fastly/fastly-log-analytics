@@ -17,6 +17,7 @@ import {
   type InsightsRequest,
 } from "./insights";
 import {
+  CLOUD_INSIGHT_DETECTORS,
   insightFollowUpChunks,
   insightScanColumns,
   insightsOverBudget,
@@ -456,8 +457,25 @@ export async function prepareInsightsWorkScan(
     );
     return { prepared, insightBudget };
   } catch (error) {
-    const skipped = error instanceof CloudBudgetError
-      ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch, deps, insightBudget, loadedBaseline)
+    const budgetError = error instanceof CloudBudgetError
+      ? error
+      : path === "/api/insights" && isDuckDbOomError(error)
+        ? new CloudBudgetError(
+            error instanceof Error ? error.message : "Out of Memory Error",
+            { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
+          )
+        : null;
+    const skipped = budgetError
+      ? await insightsFollowUpOverBudget(
+          request,
+          budgetError,
+          origin,
+          entryMetaEpoch,
+          deps,
+          insightBudget,
+          loadedBaseline,
+          !(error instanceof CloudBudgetError),
+        )
       : null;
     if (!skipped) throw error;
     return { response: skipped };
@@ -486,6 +504,7 @@ export async function handleInsightsWorkOom(
     deps,
     insightBudget,
     preloadedBaseline !== undefined ? { result: preloadedBaseline } : undefined,
+    true,
   );
 }
 
@@ -618,10 +637,12 @@ async function insightsFollowUpOverBudget(
   deps: InsightsAdapterDeps,
   followUpBudget?: FollowUpBudget,
   preloadedBaseline?: { end?: string; result: RollupResult | null },
+  allowPrimaryFallback = false,
 ): Promise<Response | null> {
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
   const body = await request.clone().json() as Record<string, unknown>;
-  if (!Array.isArray(body.detectors) || body.detectors.length === 0) return null;
+  const hasExplicitDetectors = Array.isArray(body.detectors) && body.detectors.length > 0;
+  if (!hasExplicitDetectors && !allowPrimaryFallback) return null;
   type OverBudgetBody = Parameters<typeof insightsOverBudget>[0];
   type FollowUpEnvelope = {
     window_start: string;
@@ -667,7 +688,16 @@ async function insightsFollowUpOverBudget(
   if (!hasEdgeOnly && typeof insightFlags?.edge_only === "boolean") {
     sharedBody.edge_only = insightFlags.edge_only;
   }
-  const detectorIds = body.detectors.map(String);
+  if (!hasExplicitDetectors) {
+    return deps.jsonResponse(
+      insightsOverBudget(
+        { ...sharedBody, detectors: [...CLOUD_INSIGHT_DETECTORS] } as OverBudgetBody,
+        error.detail,
+      ),
+      request,
+    );
+  }
+  const detectorIds = (body.detectors as unknown[]).map(String);
   const preliminaryChunks = insightFollowUpChunks(detectorIds);
   const hasBaselineEligible = preliminaryChunks.some((chunk) => !chunk.windowOnly && chunk.summaryCovered);
   const sharedEnd = String(sharedBody.end_time ?? sharedBody.end ?? sharedBody.clamp_end ?? "");
@@ -843,7 +873,7 @@ async function insightsFollowUpOverBudget(
     skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
   }
   if (evaluated.length === 0 && skipped.length === 0) {
-    console.warn(`fla: /insights ${body.detectors.join(", ")} not evaluated: ${error.message}`);
+    console.warn(`fla: /insights ${detectorIds.join(", ")} not evaluated: ${error.message}`);
     return deps.jsonResponse(insightsOverBudget(sharedBody as OverBudgetBody, error.detail), request);
   }
   // Every scan covers the same selected window and baseline, so any envelope frames the answer.

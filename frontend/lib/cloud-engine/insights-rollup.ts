@@ -1754,6 +1754,12 @@ export async function insightsFromRollup(
 
     const persistedBaseline = cachedBaseline
       ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest);
+    const emptyBaseline =
+      !persistedBaseline &&
+      baselineManifest.raw.complete &&
+      baselineManifest.summaries.complete &&
+      baselineManifest.raw.files.length === 0 &&
+      baselineManifest.summaries.files.length === 0;
     const [wRes, computedBaseline] = await Promise.all([
       queryRollup(source, {
         fromMs: fromWindow,
@@ -1765,19 +1771,34 @@ export async function insightsFromRollup(
       }),
       persistedBaseline
         ? Promise.resolve(persistedBaseline)
-        : queryRollup(source, {
-            fromMs: fromStart,
-            toMs: fromWindow,
-            signal,
-            spec: baselineSpec ?? undefined,
-            residual: INSIGHTS_ROLLUP_RESIDUAL,
-            manifest: baselineManifest,
-          }),
+        : emptyBaseline
+          ? Promise.resolve<RollupResult>({
+              rollup: {
+                seriesStepMs: 300_000,
+                dims: new Map(),
+                series: new Map(),
+                fields: new Map(),
+                truncated: new Set(),
+                present: new Set(),
+              },
+              dataFromMs: fromStart,
+              dataThroughMs: fromStart,
+            })
+          : queryRollup(source, {
+              fromMs: fromStart,
+              toMs: fromWindow,
+              signal,
+              spec: baselineSpec ?? undefined,
+              residual: INSIGHTS_ROLLUP_RESIDUAL,
+              manifest: baselineManifest,
+            }),
     ]);
-    if (!persistedBaseline) {
+    if (!persistedBaseline && !emptyBaseline) {
       await writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest, computedBaseline);
     }
-    setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
+    if (!emptyBaseline) {
+      setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
+    }
     return [wRes, computedBaseline] as const;
   };
 
@@ -1811,10 +1832,10 @@ export async function insightsFromRollup(
 
   const wRollup = windowResult.rollup;
   const bRollup = baselineResult.rollup;
-  const windowSamplingUnknown = !wRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
-  const baselineSamplingUnknown = !bRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
   const windowRequests = sumTotalRequests(wRollup);
   const baselineRequests = sumTotalRequests(bRollup);
+  const windowSamplingUnknown = !wRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
+  const baselineSamplingUnknown = baselineRequests > 0 && !bRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
 
   const histOf = (agg: RollupAgg | undefined) =>
     agg && agg.elapsedCount > 0
@@ -2521,6 +2542,7 @@ export async function insightsFromRollup(
     if (requirement.required_fields.includes("status")
       && (!wRollup.present?.has(POSITIVE_STATUS_COVERAGE)
         || ((!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
+          && baselineRequests > 0
           && !bRollup.present?.has(POSITIVE_STATUS_COVERAGE)))) {
       deferred.add(id);
       notEvaluated.delete(id);
@@ -2606,7 +2628,7 @@ export async function insightsFromRollup(
       _approx_note: "Request counts use unverified summary sampling weights and may be inaccurate.",
     } : {}),
     rollup: {
-      data_from: new Date(baselineResult.dataFromMs).toISOString(),
+      data_from: new Date(baselineRequests > 0 ? baselineResult.dataFromMs : windowResult.dataFromMs).toISOString(),
       data_through: new Date(windowResult.dataThroughMs).toISOString(),
       approximate: [...approximate],
       lower_bound: [...lowerBound],
