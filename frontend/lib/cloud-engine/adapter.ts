@@ -1882,6 +1882,53 @@ function securityNgwafBotsDecorator(
   };
 }
 
+async function parseRequestParams(
+  request: Request,
+  searchParams: URLSearchParams,
+  method: string,
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of searchParams.entries()) {
+    out[k] = v;
+  }
+  if (method === "POST" || method === "PUT" || method === "PATCH") {
+    const body = (await request.clone().json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+    if (body && typeof body === "object") {
+      Object.assign(out, body);
+    }
+  }
+  const headerSid = request.headers.get("x-service-id");
+  if (headerSid && !out.service_id) {
+    out.service_id = headerSid;
+  }
+  return out;
+}
+
+async function dispatchValueSummary({
+  request,
+  pathname,
+  searchParams,
+  method,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  const params = await parseRequestParams(request, searchParams, method);
+  const data = chunkPlan
+    ? await queryValueSummaryChunked(
+        { ...params, signal: request.signal } as ValueQueryParams,
+        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+      )
+    : await handleValueRequest(pathname, {
+        ...params,
+        signal: request.signal,
+        engine: read,
+      } as ValueQueryParams);
+  return jsonResponse(data, request);
+}
+
 async function dispatchOriginAggregates({
   request,
   pathname,
@@ -1942,7 +1989,13 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/assets/aggregates": { label: "/assets", eligible: assetsRollupEligible },
   "/api/cmcd/aggregates": { label: "/cmcd", eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams) },
   "/api/rum/analytics": { label: "/rum", eligible: (_path, params) => rumRollupEligible(params as RumQueryParams) },
-  "/api/value/summary": { label: "/fastly-value", eligible: valueRollupEligible, decorate: valueStatsDecorator },
+  "/api/value/summary": {
+    label: "/fastly-value",
+    eligible: valueRollupEligible,
+    decorate: valueStatsDecorator,
+    scanColumns: (_path, params) => valueScanColumns(params),
+    dispatch: dispatchValueSummary,
+  },
 };
 
 const RUM_REQUEST_EDGE_COLUMNS = ["timestamp", "ts_ms", "service_id", "rid", "elapsed", "asn"] as const;
@@ -2828,7 +2881,6 @@ async function prepareCloudScan(
     : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps, params.dimensions)
     : network ? networkScanColumns(url.pathname, params)
     : sectionRoute?.scanColumns ? sectionRoute.scanColumns(url.pathname, params)
-    : url.pathname === "/api/value/summary" ? valueScanColumns(params)
     : url.pathname === "/api/assets/aggregates"
       ? assetsScanColumns(
           params.filters,
@@ -5598,33 +5650,12 @@ async function dispatchCloudRequest(
     return jsonResponse(decorated, request);
   }
 
-  const parseRequestParams = async (): Promise<Record<string, unknown>> => {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of searchParams.entries()) {
-      out[k] = v;
-    }
-    if (method === "POST" || method === "PUT" || method === "PATCH") {
-      const body = (await request.clone().json().catch(() => ({}))) as Record<
-        string,
-        unknown
-      >;
-      if (body && typeof body === "object") {
-        Object.assign(out, body);
-      }
-    }
-    const headerSid = request.headers.get("x-service-id");
-    if (headerSid && !out.service_id) {
-      out.service_id = headerSid;
-    }
-    return out;
-  };
-
   if (
     (pathname === "/api/network/bundle" && method === "POST") ||
     pathname === "/api/network-health" ||
     pathname === "/api/network-quality"
   ) {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const netServiceId =
       typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
     const netFlags =
@@ -5663,27 +5694,11 @@ async function dispatchCloudRequest(
     }
   }
 
-  if (pathname === "/api/value/summary" || pathname.startsWith("/api/value/")) {
-    const params = await parseRequestParams();
-    const chunkPlan = chunkedScans.get(request);
-    const data = chunkPlan
-      ? await queryValueSummaryChunked(
-          { ...params, signal: request.signal } as ValueQueryParams,
-          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-        )
-      : await handleValueRequest(pathname, {
-          ...params,
-          signal: request.signal,
-          engine: read,
-        } as ValueQueryParams);
-    return jsonResponse(data, request);
-  }
-
   if (
     pathname === "/api/assets/aggregates" ||
     pathname.startsWith("/api/assets/")
   ) {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const chunkPlan = chunkedScans.get(request);
     const data = chunkPlan
       ? await queryAssetsAggregatesChunked(
@@ -5702,7 +5717,7 @@ async function dispatchCloudRequest(
     /^\/api\/services\/([^/]+)\/rum\/(analytics|live-events|request-log|waterfall)$/,
   );
   if (rumServiceMatch) {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps } = resolveMaskIpsAndRole(params);
     const serviceId = decodeUriStrict(rumServiceMatch[1]);
     const rumParams = {
@@ -5797,7 +5812,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/cmcd/aggregates" || pathname.startsWith("/api/cmcd/")) {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const serviceId = String(params.service_id ?? "default");
     const cmcdFlags = await loadServiceRollupFlags(
       serviceId === "default" ? undefined : serviceId,
@@ -5820,7 +5835,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/sessions" && method === "POST") {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps, role } = resolveMaskIpsAndRole(params);
     const serviceId = String(params.service_id ?? "default");
     const sessCtx = {
@@ -5884,7 +5899,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/sessions/detail" && method === "POST") {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps, role } = resolveMaskIpsAndRole(params);
     const explicitSid = explicitBodyOrHeaderServiceId(request, params);
     const cols = await getPresentColumns(undefined, request.signal);
@@ -5908,7 +5923,7 @@ async function dispatchCloudRequest(
   }
 
   if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     if (pathname === "/api/query/pipe" && typeof params.pipe === "string" && !params.sql) {
       const customNumericCols = [...getDuckDBEngine().getCustomColumnTypes().entries()]
         .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
@@ -5954,7 +5969,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/insights" && (method === "POST" || method === "GET")) {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps } = resolveMaskIpsAndRole(params);
     const insightServiceId =
       typeof params.service_id === "string" && params.service_id ? params.service_id : undefined;
@@ -5990,7 +6005,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/insights/cache-collapse-detail" && method === "POST") {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps } = resolveMaskIpsAndRole(params);
     const data = await queryCloudCacheCollapse(
       params as unknown as CacheCollapseDetailRequest,
@@ -6000,7 +6015,7 @@ async function dispatchCloudRequest(
   }
 
   if (pathname === "/api/insights/patterns" && method === "POST") {
-    const params = await parseRequestParams();
+    const params = await parseRequestParams(request, searchParams, method);
     const { maskIps } = resolveMaskIpsAndRole(params);
     const serviceId =
       typeof params.service_id === "string" && params.service_id

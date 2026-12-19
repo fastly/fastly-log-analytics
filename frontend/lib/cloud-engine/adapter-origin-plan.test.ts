@@ -18,7 +18,11 @@ import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { queryRumWireFromRollup } from "./rum-rollup";
 import { securityScanColumns, THREAT_INTEL_SCAN_COLUMNS } from "./security";
 import { securityFromRollup } from "./security-rollup";
-import { valueScanColumns } from "./value";
+import {
+  handleValueRequest,
+  queryValueSummaryChunked,
+  valueScanColumns,
+} from "./value";
 import { valueFromRollup } from "./value-rollup";
 
 vi.mock("./range-loader", async (importOriginal) => ({
@@ -79,6 +83,15 @@ vi.mock("./rum-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./rum-rollup")>(),
   queryRumWireFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./value", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./value")>();
+  return {
+    ...actual,
+    handleValueRequest: vi.fn(actual.handleValueRequest),
+    queryValueSummaryChunked: vi.fn(actual.queryValueSummaryChunked),
+  };
+});
 
 vi.mock("./value-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./value-rollup")>(),
@@ -187,6 +200,8 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     vi.mocked(streamCloudRange).mockClear();
     vi.mocked(handleOriginRequest).mockClear();
     vi.mocked(handleOriginRequestChunked).mockClear();
+    vi.mocked(handleValueRequest).mockClear();
+    vi.mocked(queryValueSummaryChunked).mockClear();
     vi.mocked(originFromRollup).mockReset().mockResolvedValue(null);
     vi.mocked(performanceFromRollup).mockReset().mockResolvedValue(null);
     vi.mocked(securityFromRollup).mockReset().mockResolvedValue(null);
@@ -584,6 +599,56 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     expect(badAsset?.status).toBe(400);
     expect(await badAsset!.json()).toMatchObject({
       detail: { error: "unknown_filter_field" },
+    });
+  });
+
+  it("dispatches /api/value/summary unchunked and chunked through SECTION_ROLLUPS with x-service-id fallback", async () => {
+    servicesPayload = {
+      services: [
+        ...servicesPayload.services,
+        { service_id: "svc-hdr" },
+        { service_id: "svc-body" },
+      ],
+    };
+    const body = { ...RANGE, sections: ["network"] };
+    const unchunked = await post("/api/value/summary", body, "svc-hdr");
+    expect(unchunked?.status).toBe(200);
+    expect(handleValueRequest).toHaveBeenCalledTimes(1);
+    expect(queryValueSummaryChunked).not.toHaveBeenCalled();
+    expect(vi.mocked(handleValueRequest).mock.calls[0][0]).toBe("/api/value/summary");
+    expect(vi.mocked(handleValueRequest).mock.calls[0][1]).toMatchObject({
+      ...body,
+      service_id: "svc-hdr",
+    });
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: valueScanColumns(body),
+    });
+
+    vi.mocked(handleValueRequest).mockClear();
+    const withBodySid = await post("/api/value/summary", { ...body, service_id: "svc-body" }, "svc-hdr");
+    expect(withBodySid?.status).toBe(200);
+    expect(vi.mocked(handleValueRequest).mock.calls[0][1]).toMatchObject({
+      service_id: "svc-body",
+    });
+
+    vi.mocked(handleValueRequest).mockClear();
+    vi.mocked(queryValueSummaryChunked).mockClear();
+    vi.mocked(streamCloudRange).mockClear();
+    const MiB = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+      new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+    );
+    const chunked = await post("/api/value/summary", body, "svc-hdr");
+    expect(chunked?.status).toBe(200);
+    expect(handleValueRequest).not.toHaveBeenCalled();
+    expect(queryValueSummaryChunked).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(queryValueSummaryChunked).mock.calls[0][0]).toMatchObject({
+      ...body,
+      service_id: "svc-hdr",
+    });
+    expect(streamCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: valueScanColumns(body),
     });
   });
 });
