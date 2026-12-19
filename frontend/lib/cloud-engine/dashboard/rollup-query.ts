@@ -272,8 +272,10 @@ export type Rollup = {
   slices?: Map<string, RollupPivotSlices>;
   /** `filtered_rollups` bucketed series: field → value → bucket start ms → sums. */
   filteredSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
-  /** `assets` rows: JSON `[asset_type, cache, encoding_norm, compressed, compressible]` → sums (absent before any assets row). */
+  /** `assets` rows: JSON `[asset_type, cache, encoding_norm, compressed, compressible, version]` → sums. */
   assets?: Map<string, RollupAsset>;
+  /** `assets/asset_status` rows: JSON `[status, asset_type, cache, encoding_norm, compressed, compressible, version]` → sums. */
+  assetsByStatus?: Map<string, RollupAsset>;
   /** `transport`, `origin`, `urls` and `quality` rows: group → field → value → sums; read them through `rollupGroup`. */
   groups?: Map<string, Map<string, Map<string, RollupAgg>>>;
   /**
@@ -730,6 +732,7 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   unloaded("slices", "pivot_totals");
   unloaded("filteredSeries", "filtered_rollups");
   unloaded("assets", "assets");
+  unloaded("assetsByStatus", "assets");
   unloaded("samples", "sample");
   unloaded("series1", "series1");
   unloaded("value", "value");
@@ -1034,9 +1037,11 @@ export async function decodeRollup(
       case "assets": {
         const asset = {} as RollupAsset;
         for (const key of ASSET_KEYS) asset[key] = colNum(ASSET_COLUMNS[key], i);
-        const assets = (rollup.assets ??= new Map());
+        const target = name === "asset_status"
+          ? (rollup.assetsByStatus ??= new Map())
+          : (rollup.assets ??= new Map());
         const key = String(value[i] ?? "");
-        assets.set(key, addSums(assets.get(key), asset, ASSET_KEYS));
+        target.set(key, addSums(target.get(key), asset, ASSET_KEYS));
         break;
       }
       case "all_fields": {
@@ -1279,6 +1284,13 @@ function mergeKept(
     if (assets) {
       const into = (out.assets ??= new Map());
       for (const [key, asset] of assets) into.set(key, addSums(into.get(key), asset, ASSET_KEYS));
+    }
+  }
+  if (keep("assets/asset_status")) {
+    const assetsByStatus = own(rollup, "assetsByStatus");
+    if (assetsByStatus) {
+      const into = (out.assetsByStatus ??= new Map());
+      for (const [key, asset] of assetsByStatus) into.set(key, addSums(into.get(key), asset, ASSET_KEYS));
     }
   }
   for (const [field, values] of own(rollup, "value") ?? []) {
@@ -1726,6 +1738,7 @@ type EncodedRollup = {
   slices?: [string, { total: number; truncated: boolean; values: [string, EncodedPivotSlice][] }][];
   filteredSeries?: [string, [string, [number, EncodedAgg][]][]][];
   assets?: [string, Record<string, number | null>][];
+  assetsByStatus?: [string, Record<string, number | null>][];
   samples?: [string, number, string | null, number | null, number | null, number | null, (number | null)?][];
   value?: [string, [string, [number, Record<string, number | null>][]][]][];
   valueTotals?: [string, number | null][];
@@ -1939,6 +1952,10 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   if (assets && assets.size > 0) {
     payload.assets = [...assets].map(([k, asset]) => [k, encodeNumsRecord(asset, ASSET_KEYS)]);
   }
+  const assetsByStatus = own(rollup, "assetsByStatus");
+  if (assetsByStatus && assetsByStatus.size > 0) {
+    payload.assetsByStatus = [...assetsByStatus].map(([k, asset]) => [k, encodeNumsRecord(asset, ASSET_KEYS)]);
+  }
   const samples = own(rollup, "samples");
   if (samples && samples.length > 0) {
     payload.samples = samples.map((s) => [
@@ -2082,6 +2099,11 @@ export function deserializeDecodedRollup(
     const assets = new Map<string, RollupAsset>();
     for (const [k, asset] of raw.assets) assets.set(k, decodeNumsRecord<RollupAsset>(asset, ASSET_KEYS));
     rollup.assets = assets;
+  }
+  if (raw.assetsByStatus) {
+    const assetsByStatus = new Map<string, RollupAsset>();
+    for (const [k, asset] of raw.assetsByStatus) assetsByStatus.set(k, decodeNumsRecord<RollupAsset>(asset, ASSET_KEYS));
+    rollup.assetsByStatus = assetsByStatus;
   }
   if (raw.samples) {
     rollup.samples = raw.samples.map(([k, tsMs, cache, ttfbS, elapsedUs, rttUs, ottfbUs]) => ({

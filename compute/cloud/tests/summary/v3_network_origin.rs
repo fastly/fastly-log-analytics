@@ -396,6 +396,16 @@ fn asset_keys_match_raw_path_and_encoding_rules() {
         assets[r#"["API/Dynamic","HIT","uncompressed",0,0,2]"#]["requests"],
         1
     );
+    let (assets_by_status, status_total) = group_rows(&out, "assets", "asset_status");
+    assert_eq!(status_total["requests"], 3);
+    assert_eq!(
+        assets_by_status[r#"[null,"JavaScript/CSS","UNKNOWN","zstd",1,1,2]"#]["requests"],
+        2
+    );
+    assert_eq!(
+        assets_by_status[r#"[null,"API/Dynamic","HIT","uncompressed",0,0,2]"#]["requests"],
+        1
+    );
 }
 
 #[test]
@@ -615,7 +625,10 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
         e.1 += i(r, "resp_bytes").unwrap();
         e.2 += ttfb_ms;
     }
-    let assets = bundle(&out, "assets");
+    let assets: Vec<_> = bundle(&out, "assets")
+        .into_iter()
+        .filter(|r| r["field"] == "asset")
+        .collect();
     assert_eq!(assets.len(), want.len());
     for row in assets {
         let (n, b, t) = want[row["value"].as_str().unwrap()];

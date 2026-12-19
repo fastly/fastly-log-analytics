@@ -438,8 +438,8 @@ pub(super) const GROUPS: [Group; 23] = [
         name: "assets",
         cols: ASSET_COLS,
         timed: false,
-        fields: &["asset"],
-        gated: &[],
+        fields: &["asset", "asset_status"],
+        gated: &["asset_status"],
     },
     Group {
         name: "transport",
@@ -674,6 +674,9 @@ impl Group {
             }
             Unit::Day if self.name == "urls" && (field == "url" || field == "asn") => DAY_URL_K,
             Unit::Day if self.name == "proxy" => summary::SAMPLE_K,
+            Unit::Day if self.name == "assets" && field == "asset_status" => {
+                summary::ASSET_STATUS_DAY_K
+            }
             Unit::Day if self.name == "ins_lat" => self.keep(field),
             Unit::Day => self.keep(field).min(DAY_TOP_K),
         }

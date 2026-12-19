@@ -99,7 +99,16 @@ export const ASSETS_RAW_SECTIONS = ["large_uncompressed_assets", "low_ttl_assets
  * filter when the only one is an exact-value `cache` filter (the `assets` key
  * carries the cache status), or false when the raw scan must answer.
  */
-export function assetsRollupCacheFilter(filters: unknown): { mode: "include" | "exclude"; values: string[] } | null | false {
+export type AssetsRollupFilter =
+  | { kind: "cache"; mode: "include" | "exclude"; values: string[] }
+  | { kind: "status"; mode: "include"; values: number[] };
+
+/**
+ * The filter summaries can apply to /assets: null when unfiltered, an exact
+ * `cache` filter (include/exclude) or exact 3-digit `status` include filter,
+ * or false when the raw scan must answer.
+ */
+export function assetsRollupFilter(filters: unknown): AssetsRollupFilter | null | false {
   if (!hasFilterValues(filters)) return null;
   if (!filters || typeof filters !== "object" || Array.isArray(filters)) return false;
   const active = Object.entries(filters as Record<string, unknown>).filter(([key, spec]) =>
@@ -107,9 +116,27 @@ export function assetsRollupCacheFilter(filters: unknown): { mode: "include" | "
   if (active.length !== 1) return false;
   const [field, spec] = active[0];
   const { mode, values } = (spec ?? {}) as { mode?: unknown; values?: unknown };
-  if (field !== "cache" || (mode !== "include" && mode !== "exclude") || !Array.isArray(values)) return false;
-  if (!values.every((value) => typeof value === "string" && value !== "" && !value.includes("*"))) return false;
-  return { mode, values: values as string[] };
+  if (field === "cache") {
+    if ((mode !== "include" && mode !== "exclude") || !Array.isArray(values)) return false;
+    if (!values.every((value) => typeof value === "string" && value !== "" && !value.includes("*"))) return false;
+    return { kind: "cache", mode, values: values as string[] };
+  }
+  if (field === "status") {
+    if (mode !== "include" || !Array.isArray(values) || values.length === 0) return false;
+    const codes: number[] = [];
+    for (const value of values) {
+      if (typeof value !== "string" || !/^\d{3}$/.test(value)) return false;
+      codes.push(Number(value));
+    }
+    return { kind: "status", mode: "include", values: codes };
+  }
+  return false;
+}
+
+export function assetsRollupCacheFilter(filters: unknown): { mode: "include" | "exclude"; values: string[] } | null | false {
+  const parsed = assetsRollupFilter(filters);
+  if (parsed === null || parsed === false) return parsed;
+  return parsed.kind === "cache" ? { mode: parsed.mode, values: parsed.values } : false;
 }
 
 /**
