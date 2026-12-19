@@ -307,12 +307,17 @@ function epochSecondKey(ts: string): string {
   return Number.isFinite(ms) ? String(Math.floor(ms / 1000)) : ts
 }
 
-function mergeCloudTicks(prevTicks: MetricsTick[], incoming: MetricsTick[], limit = 120): MetricsTick[] {
+function isGapTick(tick: MetricsTick): boolean {
+  return tick.status === 'ok' && Object.values(tick.data).every((v) => v == null)
+}
+
+export function mergeCloudTicks(prevTicks: MetricsTick[], incoming: MetricsTick[], limit = 120): MetricsTick[] {
   const bySec = new Map<string, MetricsTick>()
   for (const tick of prevTicks) {
-    bySec.set(epochSecondKey(tick.timestamp), tick)
+    if (!isGapTick(tick)) bySec.set(epochSecondKey(tick.timestamp), tick)
   }
   for (const tick of incoming) {
+    if (isGapTick(tick)) continue
     const key = epochSecondKey(tick.timestamp)
     const existing = bySec.get(key)
     if (!existing || tick.status === 'ok' || existing.status === 'rt_down') {
