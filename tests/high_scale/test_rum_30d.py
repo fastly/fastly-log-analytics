@@ -71,6 +71,8 @@ def test_rum_pk_sample_clauses_30d_covers_every_utc_day_and_bounds_request_facts
     ]
     assert len(rum_wins) == 30
     assert len(req_wins) == 30
+    offsets_from_midnight = {ws % 86_400 for ws, _ in rum_wins}
+    assert len(offsets_from_midnight) >= 15
     for i, ((ws, we), (rs, re_)) in enumerate(zip(rum_wins, req_wins, strict=True)):
         assert we - ws == 5400
         assert rs == ws - 600 and re_ == we + 600
@@ -91,6 +93,8 @@ def test_rum_analytics_30d_samples_pk_uses_tdigest_and_scales_weights(
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_sample_probe */" in sql:
+            return [{"total_rows": 300_000}]
         if "/* rum_analytics_counts_trends_pages */" in sql:
             return [
                 {
@@ -121,8 +125,10 @@ def test_rum_analytics_30d_samples_pk_uses_tdigest_and_scales_weights(
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
 
-    assert len(client.calls) == 5
-    for sql, _ in client.calls:
+    assert len(client.calls) == 6
+    data_calls = [c for c in client.calls if "/* rum_analytics_sample_probe */" not in c[0]]
+    assert len(data_calls) == 5
+    for sql, _ in data_calls:
         assert "event_timestamp >= toDateTime(" in sql
         assert "* 16" in sql
         if "rum_analytics_exceptions" not in sql and "rum_analytics_environments" not in sql:
@@ -153,6 +159,8 @@ def test_rum_analytics_30d_empty_sample_falls_back_to_unsampled(
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         calls.append(sql)
+        if "/* rum_analytics_sample_probe */" in sql:
+            return [{"total_rows": 300_000}]
         sampled = "event_timestamp >= toDateTime(" in sql
         if "/* rum_analytics_counts_trends_pages */" in sql:
             if sampled:
@@ -189,8 +197,46 @@ def test_rum_analytics_30d_empty_sample_falls_back_to_unsampled(
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
 
-    assert len(client.calls) == 10
-    assert any("event_timestamp >= toDateTime(" in sql for sql in calls[:5])
-    assert all("event_timestamp >= toDateTime(" not in sql for sql in calls[5:])
+    assert len(client.calls) == 11
+    assert any("event_timestamp >= toDateTime(" in sql for sql in calls[1:6])
+    assert all("event_timestamp >= toDateTime(" not in sql for sql in calls[6:])
     assert res["beacon_count"] == 7
+    assert res["estimated"] is False
+
+
+def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_sample_probe */" in sql:
+            return [{"total_rows": 33_366}]
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [
+                {
+                    "kind": "count",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "",
+                    "beacons": 1200,
+                    "views": 1000,
+                    "pageviews": 800,
+                    "interactions": 200,
+                    "errors": 200,
+                    "sampled": 0,
+                }
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = _service(client, "svc-ch-small-30d")
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
+
+    assert any("/* rum_analytics_sample_probe */" in sql for sql, _ in client.calls)
+    data_calls = [sql for sql, _ in client.calls if "/* rum_analytics_sample_probe */" not in sql]
+    assert len(data_calls) == 5
+    assert all("event_timestamp >= toDateTime(" not in sql for sql in data_calls)
+    assert all("* 16" not in sql for sql in data_calls)
+    assert res["beacon_count"] == 1200
     assert res["estimated"] is False
