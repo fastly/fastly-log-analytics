@@ -13,6 +13,7 @@ import { useServiceStore } from '@/stores/filterStore'
 
 vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
+  useBootstrapSettled: () => true,
   useEffectiveServiceId: () => 'svc-1',
 }))
 
