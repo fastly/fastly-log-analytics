@@ -918,4 +918,43 @@ describe("Feature F21 — Network cloud-engine", () => {
       await engine.reset();
     }
   });
+
+  it("handles SUM(delivery_rate) and SUM(resp_bytes) exceeding MAX_SAFE_INTEGER in chunked and raw bundles", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests
+        (scoped_key, ts_ms, pop, status, resp_bytes, transport, delivery_rate, proto)
+        VALUES
+          ('p', 1700000100000, 'SJC', 200, 5000000000000000, 'tcp', 5000000000000000, 'HTTP/2'),
+          ('p', 1700000105000, 'SJC', 200, 5000000000000000, 'tcp', 5000000000000000, 'HTTP/2')`);
+      const params = {
+        sections: ["pop_health", "transport"],
+        active_log_field_ids: ["delivery_rate", "transport"],
+      };
+      const chunked = (await handleNetworkRequestChunked(
+        "/api/network/bundle",
+        params,
+        (read) => read(engine.readContext()),
+      )) as {
+        transport: { bandwidth_bytes: number; delivery_rate_mbps: number | null };
+        pop_health: Array<{ bandwidth_bytes: number }>;
+      };
+      expect(chunked.transport.bandwidth_bytes).toBe(10_000_000_000_000_000);
+      expect(chunked.transport.delivery_rate_mbps).toBeCloseTo(40_000_000_000, -1);
+      expect(chunked.pop_health[0]?.bandwidth_bytes).toBe(10_000_000_000_000_000);
+
+      const raw = (await handleNetworkRequest("/api/network/bundle", {
+        ...params,
+        engine,
+      })) as unknown as {
+        transport: { bandwidth_bytes: number; delivery_rate_mbps: number | null };
+        pop_health: Array<{ bandwidth_bytes: number }>;
+      };
+      expect(raw.transport.bandwidth_bytes).toBe(10_000_000_000_000_000);
+      expect(raw.transport.delivery_rate_mbps).toBeCloseTo(40_000_000_000, -1);
+      expect(raw.pop_health[0]?.bandwidth_bytes).toBe(10_000_000_000_000_000);
+    } finally {
+      await engine.reset();
+    }
+  });
 });
