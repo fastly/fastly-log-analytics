@@ -2606,7 +2606,7 @@ def ensure_cloud_binaries() -> tuple[Path, Path]:
         scorer_shim = driver_dir / "scorer_matrix_inner.rs"
         scorer_shim_src = (
             SCORER_MATRIX_RS.read_text(encoding="utf-8")
-            + "\npub fn check_parse_fsm1(buf: &[u8]) -> bool { parse_fsm1(buf).is_some() }\n"
+            + "\npub fn check_parse_fsm1(buf: &[u8]) -> bool { from_fsm1_bytes(buf.to_vec()).is_some() }\n"
         )
         if not scorer_shim.exists() or scorer_shim.read_text(encoding="utf-8") != scorer_shim_src:
             tmp_shim = driver_dir / f"scorer_matrix_inner.{os.getpid()}.{secrets.token_hex(4)}.rs.tmp"
