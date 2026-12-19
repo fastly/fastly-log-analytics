@@ -16,7 +16,6 @@ import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime as _datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -168,34 +167,27 @@ class VclBuilder:
         return "\n\n".join(s for s in sections if s.strip())
 
 
-ANALYTICS_LOG_LAYOUT = "raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
-RUM_LOG_LAYOUT = "raw/rum/year=%Y/month=%m/day=%d/hour=%H/minute=%M/"
-
-
-def analytics_log_path() -> str:
-    """Logging-endpoint ``path`` for the main analytics log stream."""
-    return ANALYTICS_LOG_LAYOUT
-
-
-def rum_log_path() -> str:
-    """Logging-endpoint ``path`` for the RUM beacon log stream."""
-    return RUM_LOG_LAYOUT
-
-
-def minute_list_prefix(dt: _datetime) -> str:
-    """S3 LIST ``Prefix`` bounding exactly one closed minute of analytics logs."""
-    return dt.strftime("raw/request/year=%Y/month=%m/day=%d/hour=%H/minute=%M/")
-
-
-def hour_list_prefix(dt: _datetime) -> str:
-    """S3 LIST ``Prefix`` bounding exactly one closed hour of analytics logs."""
-    return dt.strftime("raw/request/year=%Y/month=%m/day=%d/hour=%H/")
-
-
-def rum_minute_list_prefix(dt: _datetime) -> str:
-    """S3 LIST ``Prefix`` bounding exactly one closed minute of RUM beacon logs."""
-    return dt.strftime("raw/rum/year=%Y/month=%m/day=%d/hour=%H/minute=%M/")
-
+from backend.core.fos_paths import (
+    ANALYTICS_LOG_LAYOUT as ANALYTICS_LOG_LAYOUT,
+)
+from backend.core.fos_paths import (
+    RUM_LOG_LAYOUT as RUM_LOG_LAYOUT,
+)
+from backend.core.fos_paths import (
+    analytics_log_path as analytics_log_path,
+)
+from backend.core.fos_paths import (
+    hour_list_prefix as hour_list_prefix,
+)
+from backend.core.fos_paths import (
+    minute_list_prefix as minute_list_prefix,
+)
+from backend.core.fos_paths import (
+    rum_log_path as rum_log_path,
+)
+from backend.core.fos_paths import (
+    rum_minute_list_prefix as rum_minute_list_prefix,
+)
 
 _draft_logger = logging.getLogger("backend.provision.draft_version")
 
@@ -469,8 +461,8 @@ def handle_teardown(args):
 def handle_reset_logs(args):
     banner("Fastly Log Analysis — Delete Data")
     from backend import config as svcconfig
+    from backend.core.hooks import reload_scheduler
     from backend.core.reset import reset_service_logs
-    from backend.cron.scheduler import get_scheduler
 
     service_id = getattr(args, "service_id", None)
     cfg = svcconfig.load_config(service_id) if service_id else None
@@ -502,7 +494,7 @@ def handle_reset_logs(args):
             delete_raw_logs=args.delete_raw,
             preserve_usage_history=not args.wipe_usage,
             actor="cli",
-            reload_scheduler=lambda: get_scheduler().reload(),
+            reload_scheduler=reload_scheduler,
         ):
             if event["type"] == "status":
                 info(event["message"])

@@ -9,6 +9,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+from backend.core import fos_keys as _fos_keys
 from backend.core.fastly.client import fastly, is_fastly_auth_error, is_mock_mode  # noqa: E402
 from backend.core.fos_client import build_direct_fos_s3_client
 from backend.provision.cli import BOLD, _c, info, ok, warn  # noqa: E402
@@ -406,14 +407,7 @@ def object_storage_enabled(token: str) -> bool:
 
 
 def find_fos_key(description: str, token: str) -> dict | None:
-    try:
-        resp = fastly("GET", "/resources/object-storage/access-keys", token=token)
-        for key in resp.get("data", []):
-            if key.get("description") == description:
-                return key
-    except RuntimeError:
-        pass
-    return None
+    return _fos_keys.find_fos_key(description, token, call=fastly)
 
 
 def ensure_fos_access_key(
@@ -426,31 +420,31 @@ def ensure_fos_access_key(
     status_cb=None,
 ) -> dict:
     """Create an FOS access key and return {id, access_key, secret_key}."""
-    existing = find_fos_key(description, token)
-    if existing:
-        if description.startswith("fos-log-analysis-"):
-            warn(f"An FOS key with description '{description}' already exists. Recreating...")
+
+    def _on_phase(phase: str, detail: str) -> None:
+        if phase == "recreating":
+            warn(f"An FOS key with description '{detail}' already exists. Recreating...")
             if status_cb:
-                status_cb(f"🔄 Recreating existing key '{description}'...")
-            fastly(
-                "DELETE",
-                f"/resources/object-storage/access-keys/{existing['access_key']}",
-                token=token,
-                expect_empty=True,
-            )
-        else:
-            raise RuntimeError("FOS access key exists and is not managed by this tool.")
-    info(f"Creating FOS access key ({permission})…")
-    if status_cb:
-        status_cb(f"⏳ Creating {permission} access key...")
-    payload: dict[str, Any] = {"permission": permission, "description": description}
-    if buckets:
-        payload["buckets"] = buckets
-    key = fastly("POST", "/resources/object-storage/access-keys", payload, token=token)
-    ok(f"FOS access key created  (key: {key['access_key']})")
-    if status_cb:
-        status_cb("✅ Access key created.")
-    return {"id": key["access_key"], "access_key": key["access_key"], "secret_key": key["secret_key"]}
+                status_cb(f"🔄 Recreating existing key '{detail}'...")
+        elif phase == "creating":
+            info(f"Creating FOS access key ({detail})…")
+            if status_cb:
+                status_cb(f"⏳ Creating {detail} access key...")
+        elif phase == "created":
+            ok(f"FOS access key created  (key: {detail})")
+            if status_cb:
+                status_cb("✅ Access key created.")
+
+    return _fos_keys.ensure_fos_access_key(
+        description,
+        state,
+        token,
+        permission=permission,
+        buckets=buckets,
+        call=fastly,
+        find_fn=find_fos_key,
+        on_phase=_on_phase,
+    )
 
 
 def delete_fos_access_key(key_id: str, token: str, status_cb=None):

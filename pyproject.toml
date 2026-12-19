@@ -386,3 +386,31 @@ name = "Repositories do not depend on routers"
 type = "forbidden"
 source_modules = ["backend.repositories"]
 forbidden_modules = ["backend.routers"]
+
+[[tool.importlinter.contracts]]
+name = "Repositories do not depend on high_scale"
+type = "forbidden"
+source_modules = ["backend.repositories"]
+forbidden_modules = ["backend.high_scale"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "High-scale does not depend on provision"
+type = "forbidden"
+source_modules = ["backend.high_scale"]
+forbidden_modules = ["backend.provision"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Provision does not depend on cron"
+type = "forbidden"
+source_modules = ["backend.provision"]
+forbidden_modules = ["backend.cron"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Provision does not depend on high_scale"
+type = "forbidden"
+source_modules = ["backend.provision"]
+forbidden_modules = ["backend.high_scale"]
+allow_indirect_imports = true

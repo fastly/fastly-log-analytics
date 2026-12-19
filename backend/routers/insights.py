@@ -143,7 +143,8 @@ async def cache_collapse_detail_endpoint(
         return await asyncio.to_thread(hs_detail, high_scale_service, req, clamp_start, clamp_end, mask_ips)
 
 
-from backend.repositories.patterns import PatternsRequest, PatternsResponse, get_patterns
+from backend.high_scale.patterns import get_patterns
+from backend.repositories.patterns import PatternsRequest, PatternsResponse
 
 
 @router.post("/insights/patterns", response_model=PatternsResponse)

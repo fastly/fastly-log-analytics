@@ -364,15 +364,56 @@ def test_cleanup_local_data_variants(tmp_path, monkeypatch):
 
 
 def test_sync_crontab_tolerates_missing_scheduler_and_busy_lease():
-    with patch("backend.cron.scheduler.get_scheduler", side_effect=ImportError("no scheduler")):
+    with patch("backend.core.hooks.reload_scheduler", side_effect=ImportError("no scheduler")):
         orchestrator._sync_crontab()
 
-    class _Sched:
-        def reload(self):
-            raise CronLeaseHeldError("scheduler busy")
-
-    with patch("backend.cron.scheduler.get_scheduler", return_value=_Sched()):
+    with patch("backend.core.hooks.reload_scheduler", side_effect=CronLeaseHeldError("scheduler busy")):
         orchestrator._sync_crontab()
+
+
+def test_runtime_hooks_noop_when_unset_and_dispatch_when_registered():
+    from backend.core import hooks, lifespan
+
+    prev_reloader = hooks._scheduler_reloader
+    prev_post = hooks._post_provision_hook
+    try:
+        hooks.register_scheduler_reloader(None)
+        hooks.register_post_provision_hook(None)
+        hooks.reload_scheduler()
+        hooks.run_post_provision_hook("svc", {}, {})
+
+        calls: list[tuple] = []
+        hooks.register_scheduler_reloader(lambda: calls.append(("reload",)))
+        hooks.register_post_provision_hook(lambda sid, src, st: calls.append(("post", sid, src["bucket"])))
+        hooks.reload_scheduler()
+        hooks.run_post_provision_hook("svc-1", {"bucket": "bkt"}, {"delete_after": False})
+        assert calls == [("reload",), ("post", "svc-1", "bkt")]
+
+        fake_ch = object()
+        fake_registry = MagicMock()
+        fake_admin = MagicMock()
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_admin
+        fake_cm.__exit__.return_value = False
+        with (
+            patch("backend.core.lifespan.clickhouse_client.get_clickhouse_client", return_value=fake_ch),
+            patch("backend.high_scale.archive.clickhouse_batch.install_clickhouse_schema") as mock_schema,
+            patch("backend.core.lifespan.get_high_scale_service_registry", return_value=fake_registry),
+            patch("backend.core.lifespan.console_access.provisioning_client", return_value=fake_cm),
+            patch("backend.core.lifespan.console_access.provision_configured_services") as mock_console,
+        ):
+            lifespan._post_provision_high_scale("svc-1", {"bucket": "bkt", "prefix": "pfx"}, {"delete_after": False})
+        mock_schema.assert_called_once_with(fake_ch)
+        fake_registry.register.assert_called_once()
+        reg = fake_registry.register.call_args.args[0]
+        assert reg.service_id == "svc-1"
+        assert reg.source_bucket == "bkt"
+        assert reg.source_prefix == "pfx"
+        assert reg.delete_raw_after_commit is False
+        mock_console.assert_called_once_with(fake_admin, ("svc-1",))
+    finally:
+        hooks.register_scheduler_reloader(prev_reloader)
+        hooks.register_post_provision_hook(prev_post)
 
 
 def test_provision_preflight_and_happy_path(tmp_path, monkeypatch):
@@ -590,16 +631,13 @@ def test_provision_rollback_resume_and_storage_warnings(tmp_path, monkeypatch):
             write_side_effect=None,
             source_return={"name": "svc", "service_id": "sid", "logging_service_id": "lsid", "bucket": "b"},
         ),
-        patch.multiple(
-            "backend.high_scale.ingest_controller",
-            create=True,
-            HighScaleServiceRegistration=MagicMock(),
-            get_high_scale_service_registry=MagicMock(),
-        ),
+        patch("backend.core.hooks.run_post_provision_hook") as mock_hook,
         patch("backend.core.metadata.record_audit") as mock_audit,
     ):
         events, exc = _consume(orchestrator.provision(_provision_cfg()))
     assert exc is None and events[-1]["type"] == "done"
+    mock_hook.assert_called_once()
+    assert mock_hook.call_args.args[0] == "svc-prov-test"
     mock_audit.assert_called_once()
 
 

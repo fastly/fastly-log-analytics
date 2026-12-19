@@ -2517,7 +2517,7 @@ class PostgresControlPlane:
 
         Buckets are the first ``width`` characters (13 = hour, 10 = day) of the basename timestamp Fastly writes.
         """
-        from backend.provision.cli import minute_list_prefix
+        from backend.core.fos_paths import minute_list_prefix
 
         _require_text(service_id, "service_id")
         if width not in (10, 13):
