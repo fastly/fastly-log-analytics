@@ -260,8 +260,9 @@ import { getTimezoneAbbr, DEBUG_RESPONSES_COOKIE } from '@/lib/utils'
 import { DebugPanel } from '@/components/DebugPanel'
 import { DiagnosticsPanel } from '@/app/admin/_sections/AdminGlobalSettings'
 import { server } from '@/__tests__/helpers/msw/handlers'
-import { client, getApiBase, getPageLoadId } from '@/lib/api'
+import { client, getApiBase, getPageLoadId, queryKeys } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
+import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
 import { CronSettingsModal, LogSyncSection } from '@/components/CronSettingsModal/CronSettingsModal'
 import LogsClient, { CronLiveLog, QuickActionsBar, SchemaTab, CRON_EXPLANATIONS, CRON_DISPLAY_NAMES, CRON_GROUPS } from '@/app/logs/_sections/LogsClient'
 import { DataTable, DataTableReadonly, DateTimeCell, FilterValueCell, buildDashboardFilterUrl, makeLatencyColumns, type LatencyRow } from '@/components/DataTable'
@@ -869,6 +870,45 @@ describe('DebugPanel & DiagnosticsPanel', () => {
     expect(screen.getByText('/service/current')).toBeInTheDocument()
     expect(screen.getByText('503')).toBeInTheDocument()
     expect(screen.getByText('19.75ms')).toBeInTheDocument()
+  })
+
+  test('gates Postgres profiler UI and polling on bootstrap capabilities.sqlite_debug_profiler', async () => {
+    setCloudModeRuntime(false)
+    let recentCalls = 0
+    server.use(
+      http.get(`${API_BASE}/api/debug/recent-postgres`, () => {
+        recentCalls += 1
+        return HttpResponse.json({ queries: [], buffer_size: 0, buffer_cap: 500, dropped: 0 })
+      }),
+    )
+    act(() => { useDebugStore.setState({ enabled: true, apiCallsEnabled: false }) })
+
+    const cloudQc = makeDebugClient()
+    cloudQc.setQueryData(queryKeys.bootstrap(), { capabilities: CLOUD_CAPABILITIES })
+    const { unmount: unmountCloud } = renderDebugWith(cloudQc)
+    expect(await screen.findByText('Data Queries (DuckDB)')).toBeInTheDocument()
+    expect(screen.queryByText('Postgres Queries')).not.toBeInTheDocument()
+    expect(recentCalls).toBe(0)
+    unmountCloud()
+    setCloudModeRuntime(false)
+
+    const overrideQc = makeDebugClient()
+    overrideQc.setQueryData(queryKeys.bootstrap(), {
+      capabilities: { ...HIGH_SCALE_CAPABILITIES, sqlite_debug_profiler: false },
+    })
+    const { unmount: unmountOverride } = renderDebugWith(overrideQc)
+    expect(await screen.findByText('Data Queries (ClickHouse)')).toBeInTheDocument()
+    expect(screen.queryByText('Postgres Queries')).not.toBeInTheDocument()
+    expect(recentCalls).toBe(0)
+    unmountOverride()
+
+    const hsQc = makeDebugClient()
+    hsQc.setQueryData(queryKeys.bootstrap(), { capabilities: HIGH_SCALE_CAPABILITIES })
+    renderDebugWith(hsQc)
+    expect(await screen.findByText('Postgres Queries')).toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: /Process-wide/i }))
+    await waitFor(() => expect(recentCalls).toBeGreaterThanOrEqual(1))
   })
 
   test('cookie-heal shim writes missing cookie + invalidates cache, and skips when cookie present', async () => {

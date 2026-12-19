@@ -16,6 +16,8 @@ import {
 } from '@/lib/utils'
 import AlertsClient, { AlertPreview, CreateAlertForm } from '@/app/alerts/_sections/AlertsClient'
 import InsightsClient from '@/app/insights/_sections/InsightsClient'
+import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { useServiceStore, useFilterStore, useTimezoneStore, useSessionRoleStore } from '@/stores/filterStore'
 
 let mockSearchParamsString = 'service=svc-test'
@@ -399,6 +401,62 @@ describe('Alerts & Insights Pages', () => {
       }
       expect(screen.getByTestId('analyst-alert-enabled-alert-firing')).toHaveTextContent('On')
     })
+  })
+
+  test('gates Alerts UI, queries, and focus refresh on bootstrap capabilities.alerts', async () => {
+    let alertRequests = 0
+    let loggingRequests = 0
+    server.use(
+      http.get(`${API_BASE}/api/alerts/test-svc`, () => {
+        alertRequests += 1
+        return HttpResponse.json({ data: SAMPLE_ALERTS, evaluated_at: new Date().toISOString() })
+      }),
+      http.get(`${API_BASE}/api/services/test-svc/logging-settings`, () => {
+        loggingRequests += 1
+        return HttpResponse.json({ period: 60 })
+      }),
+    )
+
+    try {
+      queryClient.setQueryData(['bootstrap'], {
+        settings: { role: 'admin', is_remote_analyst: false, mask_ips: false },
+        capabilities: CLOUD_CAPABILITIES,
+      })
+      const { unmount } = renderWithQuery(<AlertsClient />, { queryClient })
+      expect(await screen.findByTestId('alerts-unavailable')).toBeInTheDocument()
+      expect(screen.queryByTestId('alerts-page-root')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('alerts-create-btn')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('alerts-evaluate-btn')).not.toBeInTheDocument()
+      fireEvent.focus(window)
+      await new Promise((r) => setTimeout(r, 50))
+      expect(alertRequests).toBe(0)
+      expect(loggingRequests).toBe(0)
+      unmount()
+      setCloudModeRuntime(false)
+
+      queryClient.clear()
+      queryClient.setQueryData(['bootstrap'], {
+        settings: { role: 'admin', is_remote_analyst: false, mask_ips: false },
+        capabilities: { ...HIGH_SCALE_CAPABILITIES, alerts: false },
+      })
+      const { unmount: unmountOverride } = renderWithQuery(<AlertsClient />, { queryClient })
+      expect(await screen.findByTestId('alerts-unavailable')).toBeInTheDocument()
+      await new Promise((r) => setTimeout(r, 50))
+      expect(alertRequests).toBe(0)
+      unmountOverride()
+
+      queryClient.clear()
+      queryClient.setQueryData(['bootstrap'], {
+        settings: { role: 'admin', is_remote_analyst: false, mask_ips: false },
+        capabilities: HIGH_SCALE_CAPABILITIES,
+      })
+      renderWithQuery(<AlertsClient />, { queryClient })
+      expect(await screen.findByTestId('alerts-page-root')).toBeInTheDocument()
+      expect(await screen.findByText('High 5xx Spike')).toBeInTheDocument()
+      expect(alertRequests).toBeGreaterThanOrEqual(1)
+    } finally {
+      setCloudModeRuntime(false)
+    }
   })
 
   const basePreviewProps = {

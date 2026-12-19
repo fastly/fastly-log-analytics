@@ -8,9 +8,9 @@ import { CopyButton } from '@/components/ui/confirm-dialog'
 import { ChevronDown, ChevronUp, Database, HardDrive, Network, Trash2 } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Badge } from '@/components/ui/badge'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { client, extractApiError, getPageLoadId, queryKeys, unwrapClient } from '@/lib/api'
 import { DEBUG_RESPONSES_COOKIE } from '@/lib/utils'
-import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 import type { DebugCall as ApiDebugCall, DebugQuery as ApiDebugQuery } from '@/types/api'
 import { summarizeCalls, type ServerTimingEntry } from '@/lib/call-timeline'
@@ -120,7 +120,9 @@ function collectDebugEnvelope(
 
 export function DebugPanel() {
   const { enabled, apiCallsEnabled, apiCalls } = useDebugStore()
-  const cloudActive = IS_CLOUD_MODE || isCloudMode()
+  const capabilities = useCapabilities()
+  const cloudActive = capabilities.edition === 'cloud'
+  const profilerEnabled = capabilities.sqlite_debug_profiler
   const [isQueryOpen, setIsQueryOpen] = React.useState(false)
   const [isCallsOpen, setIsCallsOpen] = React.useState(false)
   const [isPostgresOpen, setIsPostgresOpen] = React.useState(false)
@@ -146,7 +148,7 @@ export function DebugPanel() {
       if (error) throw new Error(extractApiError(error) || 'recent-postgres failed')
       return data as SqliteRecentResponse
     },
-    enabled: enabled && pgScope === 'buffer' && !cloudActive,
+    enabled: enabled && pgScope === 'buffer' && profilerEnabled,
     refetchInterval: 5000,
     refetchIntervalInBackground: false,
     staleTime: 0,
@@ -414,7 +416,7 @@ ${calls.map((c) => `[${c.service}] ${c.method} ${c.path} (${c.status}, ${c.time_
         </section>
       )}
 
-      {enabled && !cloudActive && (
+      {enabled && profilerEnabled && (
         <section>
           <div className="flex items-center justify-between mb-4">
             <div className="flex items-center gap-3">

@@ -11,11 +11,10 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { SSEModal } from '@/components/SSEModal'
-import { useMounted } from '@/hooks/useBootstrap'
+import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
 import { formatBytesTiered, formatCountMaybe } from '@/lib/utils'
 import type { components, Expect, WireParity } from '@/types/api'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
 import { getOperationalLogging } from '@/lib/cloud-engine/telemetry/admin'
 import { OperationalMetadataStorageHelp } from '@/app/logs/_sections/LogsHelp'
 
@@ -188,7 +187,8 @@ function MetadataStorageTable({
 }
 
 export function MetadataStorageCard() {
-  return IS_CLOUD_MODE ? <CloudMetadataStorageCard /> : <StandardMetadataStorageCard />
+  const { postgres_metadata_storage: postgresMetadataStorage } = useCapabilities()
+  return postgresMetadataStorage ? <StandardMetadataStorageCard /> : <CloudMetadataStorageCard />
 }
 
 function CloudMetadataStorageCard() {

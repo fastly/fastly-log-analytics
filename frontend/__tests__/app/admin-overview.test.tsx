@@ -16,6 +16,8 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import type { PlotlyLayout, PlotlyTrace } from '@/types/api'
 import { useServiceStore } from '@/stores/filterStore'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
+import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
+import { queryKeys } from '@/lib/api'
 
 let mockSearchParamsString = 'service=svc-test'
 let mockScoringSubcomponents = false
@@ -795,6 +797,55 @@ describe('Admin Live Query Monitor (/admin/queries)', () => {
     await waitFor(() => expect(queryRoutes).toHaveLength(3))
     expect(queryRoutes[2]).toBe('/api/admin/queries?include_completed=true&cold_limit=50')
     unmount()
+  })
+
+  it('gates QueryMonitorClient on bootstrap capabilities.operational_logs', async () => {
+    setCloudModeRuntime(false)
+    const calledRoutes: string[] = []
+    adminJsonSpy.mockImplementation(async (_spec: string, route: string) => {
+      calledRoutes.push(route)
+      if (route === '/api/admin/app-config/query-monitor') return { enabled: false }
+      return { last_seq: 1, active: [], completed: [] }
+    })
+
+    try {
+      const cloudQc = createTestQueryClient()
+      cloudQc.setQueryData(queryKeys.bootstrap(), { capabilities: CLOUD_CAPABILITIES })
+      const { unmount: unmountCloud } = renderWithQuery(<QueryMonitorPage />, {
+        queryClient: cloudQc,
+        wrapper: withNuqsTestingAdapter(),
+      })
+      expect(await screen.findByTestId('admin-queries-unavailable')).toBeDefined()
+      expect(screen.queryByText(/QUERY_MONITOR_ENABLED=1/)).toBeNull()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(calledRoutes).toEqual([])
+      unmountCloud()
+      setCloudModeRuntime(false)
+
+      const overrideQc = createTestQueryClient()
+      overrideQc.setQueryData(queryKeys.bootstrap(), {
+        capabilities: { ...HIGH_SCALE_CAPABILITIES, operational_logs: false },
+      })
+      const { unmount: unmountOverride } = renderWithQuery(<QueryMonitorPage />, {
+        queryClient: overrideQc,
+        wrapper: withNuqsTestingAdapter(),
+      })
+      expect(await screen.findByTestId('admin-queries-unavailable')).toBeDefined()
+      await new Promise((r) => setTimeout(r, 30))
+      expect(calledRoutes).toEqual([])
+      unmountOverride()
+
+      const hsQc = createTestQueryClient()
+      hsQc.setQueryData(queryKeys.bootstrap(), { capabilities: HIGH_SCALE_CAPABILITIES })
+      renderWithQuery(<QueryMonitorPage />, {
+        queryClient: hsQc,
+        wrapper: withNuqsTestingAdapter(),
+      })
+      expect(await screen.findByText(/QUERY_MONITOR_ENABLED=1/)).toBeDefined()
+      expect(calledRoutes).toContain('/api/admin/app-config/query-monitor')
+    } finally {
+      setCloudModeRuntime(false)
+    }
   })
 })
 

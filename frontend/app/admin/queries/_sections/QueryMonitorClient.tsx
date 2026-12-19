@@ -16,9 +16,9 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog, PageHeader } from '@/components/ui/confirm-dialog'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { useCopyToClipboard } from '@/hooks/useSSE'
 import { adminJson, adminJsonResult, extractApiError, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   type ActiveRow,
   type AnyRow,
@@ -56,6 +56,7 @@ export * from './QueryMonitorComponents'
 export * from './QueryMonitorSections'
 
 export function QueryMonitorPage() {
+  const { operational_logs: operationalLogsEnabled } = useCapabilities()
   const queryClient = useQueryClient()
   const visible = useDocumentVisible()
   const {
@@ -100,10 +101,10 @@ export function QueryMonitorPage() {
         '/api/admin/app-config/query-monitor',
         { signal },
       ),
-    enabled: !isCloudMode(),
+    enabled: operationalLogsEnabled,
     staleTime: 60_000,
   })
-  const enabled = !isCloudMode() && cfg?.enabled !== false
+  const enabled = operationalLogsEnabled && cfg?.enabled !== false
   const includeCompleted = viewMode !== 'live'
   const lastSeqRef = React.useRef(0)
   const completedRef = React.useRef<Map<number, CompletedRow>>(new Map())
@@ -315,7 +316,16 @@ export function QueryMonitorPage() {
       >
         <BackToAdminLink variant="secondary" prefetch={false} />
       </PageHeader>
-      {!enabled && (
+      {!operationalLogsEnabled && (
+        <Alert data-testid="admin-queries-unavailable">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Live Query Monitor is unavailable</AlertTitle>
+          <AlertDescription>
+            Operational query monitoring is not available for this deployment edition.
+          </AlertDescription>
+        </Alert>
+      )}
+      {operationalLogsEnabled && !enabled && (
         <Alert>
           <AlertTriangle className="h-4 w-4" />
           <AlertTitle>Live Query Monitor is disabled</AlertTitle>

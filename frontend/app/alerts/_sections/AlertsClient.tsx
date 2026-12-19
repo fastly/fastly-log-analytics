@@ -17,13 +17,14 @@ import {
   Zap,
 } from 'lucide-react'
 import { client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import {
   useBootstrapCacheSelector,
+  useCapabilities,
   useEffectiveServiceId,
   useBootstrapResolved,
   useIsAnalyst,
 } from '@/hooks/useBootstrap'
+import { Alert as UiAlert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { keepPreviousWithinService } from '@/hooks/useDashboardCards'
 import { useDateFormat, useDeferredDeleteWithUndo } from '@/hooks/useSSE'
 import { ReportShell } from '@/components/ReportLayout'
@@ -65,6 +66,7 @@ export default function AlertsClient() {
   const activeServiceId = useEffectiveServiceId() ?? null
   const bootstrapResolved = useBootstrapResolved()
   const isAnalyst = useIsAnalyst()
+  const { alerts: alertsEnabled } = useCapabilities()
   const queryClient = useQueryClient()
   const [isFormOpen, setIsFormOpen] = React.useState(false)
   const [editingAlert, setEditingAlert] = React.useState<Alert | null>(null)
@@ -87,7 +89,7 @@ export default function AlertsClient() {
         : null,
     // Defer live Fastly VCL logging-settings lookup until the create/edit modal opens so
     // an expired Fastly token never injects a 400 failed request on passive /alerts page views.
-    enabled: !isCloudMode() && !!activeServiceId && !isAnalyst && isFormOpen,
+    enabled: alertsEnabled && !!activeServiceId && !isAnalyst && isFormOpen,
     staleTime: 5 * 60_000,
   })
   const bootstrapLogPeriod = useBootstrapCacheSelector(
@@ -121,17 +123,18 @@ export default function AlertsClient() {
           )
         : unwrapClient(client.GET('/api/alerts/', { signal })),
     placeholderData: keepPreviousWithinService(queryKeys.alerts(activeServiceId), 1),
-    enabled: !isCloudMode() && !isAnalyst,
+    enabled: alertsEnabled && !isAnalyst,
     refetchInterval: logPeriodSeconds * 1000,
     refetchIntervalInBackground: false,
   })
 
   React.useEffect(() => {
+    if (!alertsEnabled) return
     const onFocus = () =>
       queryClient.invalidateQueries({ queryKey: queryKeys.alerts(activeServiceId) })
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
-  }, [queryClient, activeServiceId])
+  }, [queryClient, activeServiceId, alertsEnabled])
 
   const allAlerts = React.useMemo(() => alertsRes?.data || [], [alertsRes?.data])
   const alerts = React.useMemo(
@@ -269,6 +272,7 @@ export default function AlertsClient() {
       requireService={false}
       isReadyOverride={true}
       headerActions={
+        alertsEnabled ? (
         <div className="flex items-center gap-3 flex-wrap">
           <Badge variant="secondary" className="gap-2 font-mono text-xs w-[290px] justify-center">
             <Clock className="w-3 h-3 text-muted-foreground shrink-0" />
@@ -307,6 +311,7 @@ export default function AlertsClient() {
             </Button>
           )}
         </div>
+        ) : undefined
       }
       description={
         <div className="flex items-center gap-2 flex-wrap">
@@ -343,6 +348,15 @@ export default function AlertsClient() {
         </div>
       }
     >
+      {!alertsEnabled ? (
+        <UiAlert data-testid="alerts-unavailable">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Alerts are unavailable</AlertTitle>
+          <AlertDescription>
+            Alert rules and webhook evaluations are not available for this deployment edition.
+          </AlertDescription>
+        </UiAlert>
+      ) : (
       <div
         data-testid="alerts-page-root"
         className="space-y-6 min-h-[820px] [contain-intrinsic-size:auto_820px]"
@@ -528,6 +542,7 @@ export default function AlertsClient() {
           </div>
         )}
       </div>
+      )}
     </ReportShell>
   )
 }

@@ -13,6 +13,8 @@ import {
 import { server } from '@/__tests__/helpers/msw/handlers'
 import { RestoreFromFosDialog } from '@/components/RestoreFromFosDialog'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
+import { CLOUD_CAPABILITIES, HIGH_SCALE_CAPABILITIES } from '@/lib/generated/capabilities.generated'
+import { queryKeys } from '@/lib/api'
 import { subscribeCloudMetadataInvalidation } from '@/lib/cloud-engine/metadata-cache'
 import { useServiceStore } from '@/stores/filterStore'
 
@@ -211,5 +213,41 @@ describe('RestoreFromFosDialog', () => {
     rerender(<RestoreFromFosDialog open={true} onOpenChange={vi.fn()} />)
     expect(screen.getByLabelText('Fastly API Token')).toHaveValue('')
     expect(screen.getByLabelText('Fastly Service ID')).toHaveValue('')
+  })
+
+  it('selects single-service recovery vs multi-service restore from bootstrap capabilities.fos_multi_service_restore', () => {
+    setCloudModeRuntime(false)
+
+    const cloudQc = createTestQueryClient()
+    cloudQc.setQueryData(queryKeys.bootstrap(), { capabilities: CLOUD_CAPABILITIES })
+    const { unmount: unmountCloud } = renderWithQuery(
+      <RestoreFromFosDialog open={true} onOpenChange={vi.fn()} />,
+      { queryClient: cloudQc },
+    )
+    expect(screen.getByRole('heading', { name: 'Recover Service from FOS' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Archive Prefix')).not.toBeInTheDocument()
+    unmountCloud()
+    setCloudModeRuntime(false)
+
+    const overrideQc = createTestQueryClient()
+    overrideQc.setQueryData(queryKeys.bootstrap(), {
+      capabilities: { ...HIGH_SCALE_CAPABILITIES, fos_multi_service_restore: false },
+    })
+    const { unmount: unmountOverride } = renderWithQuery(
+      <RestoreFromFosDialog open={true} onOpenChange={vi.fn()} />,
+      { queryClient: overrideQc },
+    )
+    expect(screen.getByRole('heading', { name: 'Recover Service from FOS' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Archive Prefix')).not.toBeInTheDocument()
+    unmountOverride()
+
+    const hsQc = createTestQueryClient()
+    hsQc.setQueryData(queryKeys.bootstrap(), { capabilities: HIGH_SCALE_CAPABILITIES })
+    renderWithQuery(
+      <RestoreFromFosDialog open={true} onOpenChange={vi.fn()} />,
+      { queryClient: hsQc },
+    )
+    expect(screen.getByRole('heading', { name: 'Restore Service from FOS' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Archive Prefix')).toHaveValue('high-scale/archive')
   })
 })

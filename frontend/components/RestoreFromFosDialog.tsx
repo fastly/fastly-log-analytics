@@ -4,11 +4,11 @@ import React, { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, CheckCircle2, Loader2, RotateCcw } from 'lucide-react'
 import { adminFetch, client, extractApiError, queryKeys, unwrapClient } from '@/lib/api'
-import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import { invalidateCloudConfigMetadata, resetCloudMetadataCache } from '@/lib/cloud-engine/metadata-cache'
 import type { components as CloudComponents } from '@/lib/cloud-engine/cloud-api.generated'
 import { REGION_LABELS } from '@/lib/format'
 import { cn, panelDialogContent, panelDialogFooter, panelDialogHeaderSolid } from '@/lib/utils'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { useOpenGeneration } from '@/hooks/useSSE'
 import type { components as ApiComponents } from '@/types/api.generated'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -42,7 +42,8 @@ export function RestoreFromFosDialog(props: RestoreFromFosDialogProps) {
 }
 
 function RestoreFromFosDialogBody({ open, onOpenChange, onRestored }: RestoreFromFosDialogProps) {
-  const cloudMode = IS_CLOUD_MODE || isCloudMode()
+  const { fos_multi_service_restore: multiServiceRestore } = useCapabilities()
+  const cloudMode = !multiServiceRestore
   const queryClient = useQueryClient()
 
   const [serviceId, setServiceId] = useState('')
