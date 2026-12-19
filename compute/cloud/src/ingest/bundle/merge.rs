@@ -650,6 +650,7 @@ impl Group {
             ("tls_fp", _) => summary::TLS_FP_K,
             ("value", field) => summary::value_keep(field),
             ("asset_urls", _) => summary::ASSET_URL_K,
+            ("assets", "asset_status") => summary::ASSET_STATUS_K,
             ("proxy", _) => summary::SAMPLE_K,
             ("ins_url", _) => summary::INS_URL_K,
             ("ins_ip", _) => summary::INS_IP_K,

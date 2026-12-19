@@ -409,6 +409,35 @@ fn asset_keys_match_raw_path_and_encoding_rules() {
 }
 
 #[test]
+fn asset_status_caps_at_asset_status_k_and_marks_truncated() {
+    use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
+
+    let mut rows = Vec::new();
+    let total_combos = summary::ASSET_STATUS_K + 30;
+    for idx in 0..total_combos {
+        let status = 100 + idx as i64;
+        let repeats = if idx == 0 { 3 } else { 1 };
+        for _ in 0..repeats {
+            rows.push(json!({"timestamp": iso(BASE * 1000), "url": "/app.js", "status": status, "cache": "HIT"}));
+        }
+    }
+    let window = summary::write_summary(&[&batch(&rows)], BASE).unwrap();
+    let hour = bundles::merge(&[&window], BASE, Unit::Hour).unwrap();
+    let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
+    for bytes in [&window, &hour, &day] {
+        let out = read(bytes);
+        let (kept, total) = group_rows(&out, "assets", "asset_status");
+        assert_eq!(kept.len(), summary::ASSET_STATUS_K);
+        assert_eq!(total["truncated"], json!(true));
+        assert_eq!(total["requests"], json!(total_combos as i64 + 2));
+        assert_eq!(
+            kept[r#"[100,"JavaScript/CSS","HIT","uncompressed",0,1,2]"#]["requests"],
+            3
+        );
+    }
+}
+
+#[test]
 fn metro_city_only_counts_coded_rows_even_when_a_city_shares_a_bucket() {
     use fastly_log_analytics::ingest::bundle::{self as bundles, Unit};
     let rows = [
