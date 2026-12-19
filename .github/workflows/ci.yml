@@ -458,6 +458,7 @@ jobs:
 
     env:
       METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
+      TEST_METADATA_DSN: postgresql://fla:fla_test_password@localhost:5432/fla_test
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

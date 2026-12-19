@@ -14,6 +14,7 @@ Usage (typically invoked by frontend/e2e/global-setup.ts):
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from collections.abc import Awaitable, Callable
@@ -25,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 _STREAMING_FIXTURE_PATH = "/api/__e2e__/streaming-fixture"
 _STREAMING_FIXTURE_COOKIE = "fla_streaming_fixture"
+logger = logging.getLogger(__name__)
 
 
 def install_streaming_fixture(app: FastAPI) -> None:
@@ -121,7 +123,8 @@ def _ensure_metadata_database() -> None:
                 except psycopg.errors.DuplicateDatabase:
                     pass
     except Exception:
-        pass
+        logger.exception("Failed to ensure PostgreSQL database %r exists", db_name)
+        raise
 
     repo_root = str(Path(__file__).resolve().parents[1])
     if repo_root not in sys.path:
@@ -155,7 +158,8 @@ def _ensure_metadata_database() -> None:
                     activated_ver = None
                 svcconfig.record_deployed_config(sid, activated_ver)
     except Exception:
-        pass
+        logger.exception("Failed to ensure PostgreSQL schema or seed contract configs for %r", db_name)
+        raise
 
 
 def main() -> int:
