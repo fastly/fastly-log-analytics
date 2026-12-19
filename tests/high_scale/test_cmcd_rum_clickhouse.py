@@ -57,6 +57,106 @@ def test_cmcd_sample_stride_tiers() -> None:
     assert hs_cmcd._cmcd_sample_stride(2592000) == 20
 
 
+def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    bucket_epoch = int((end - timedelta(hours=1)).timestamp())
+    barrier = threading.Barrier(4, timeout=1.5)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if any(
+            m in sql
+            for m in (
+                "/* cmcd:timeseries */",
+                "/* cmcd:sessions */",
+                "/* cmcd:session_breakdowns */",
+                "/* cmcd:breakdowns */",
+            )
+        ):
+            barrier.wait()
+        if "/* cmcd:timeseries */" in sql:
+            return [
+                {
+                    "is_probe": 0,
+                    "bucket_ts": bucket_epoch,
+                    "events": 200,
+                    "has_bl": 1,
+                    "has_br": 1,
+                    "has_bs": 1,
+                    "has_mtp": 1,
+                    "has_ot": 1,
+                    "has_su": 1,
+                    "has_cid": 1,
+                    "has_country": 1,
+                    "has_asn": 1,
+                    "has_sf": 1,
+                    "has_st": 1,
+                    "concurrent_sessions": 20,
+                    "_reb_sess": 1,
+                    "rebuffer_session_pct": 5.0,
+                    "p50_buffer": 10.0,
+                    "p95_buffer": 18.0,
+                    "p50_buffer_all": 10.0,
+                    "p95_buffer_all": 18.0,
+                    "starvation_rate": 1.0,
+                    "avg_bl_v": 10.0,
+                    "avg_bl_all": 10.0,
+                    "avg_bitrate": 3000.0,
+                    "avg_bitrate_all": 3000.0,
+                    "utilization_ratio": 0.5,
+                    "utilization_ratio_all": 0.5,
+                    "p50_throughput": 8000.0,
+                    "p95_throughput": 9000.0,
+                    "p99_throughput": 9500.0,
+                    "p50_throughput_all": 8000.0,
+                    "p95_throughput_all": 9000.0,
+                    "p99_throughput_all": 9500.0,
+                    "startup_ratio": 1.0,
+                },
+                {
+                    "is_probe": 1,
+                    "bucket_ts": 0,
+                    "events": 200,
+                    "has_bl": 1,
+                    "has_br": 1,
+                    "has_bs": 1,
+                    "has_mtp": 1,
+                    "has_ot": 1,
+                    "has_su": 1,
+                    "has_cid": 1,
+                    "has_country": 1,
+                    "has_asn": 1,
+                    "has_sf": 1,
+                    "has_st": 1,
+                    "concurrent_sessions": 100,
+                    "_reb_sess": 5,
+                    "avg_bl_v": 10.0,
+                    "avg_bl_all": 10.0,
+                    "avg_bitrate": 3000.0,
+                    "avg_bitrate_all": 3000.0,
+                    "p50_throughput": 8000.0,
+                    "p50_throughput_all": 8000.0,
+                },
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    res = hs_cmcd.cmcd_aggregates(
+        _service(client, "svc-ch-par-24h"),
+        CmcdRequest(bucket_seconds=3600, top_n=10),
+        start_24h.isoformat(),
+        end.isoformat(),
+        None,
+        False,
+    )
+    assert not barrier.broken
+    assert res["has_data"] is True
+    assert all("cityHash64(cmcd['sid']) % 4 = 0" in sql for sql, _, _ in client.calls)
+
+
 def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -488,7 +488,7 @@ export function UsageStatCards({
       className={cn(
         'grid grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity duration-100 [content-visibility:auto]',
         useCloudHeight
-          ? 'min-h-[420px] [contain-intrinsic-size:420px]'
+          ? 'min-h-[480px] [contain-intrinsic-size:480px]'
           : 'min-h-[180px] [contain-intrinsic-size:180px]',
         isFetchingAny && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
@@ -613,7 +613,7 @@ export function UsageStatCards({
         helpContent={<EstimatedIncurredCostHelp />}
         value={hasAnyCost ? fmtUSD(roughTotal) : <span className="text-muted-foreground">—</span>}
         sub={
-          <div className={useCloudHeight ? 'min-h-[320px]' : 'min-h-[96px]'}>
+          <div className={useCloudHeight ? 'min-h-[380px]' : 'min-h-[96px]'}>
             {loadingCost ? (
               <div className="flex flex-col gap-1.5 mt-2">
                 <Skeleton className="h-3 w-full" />
