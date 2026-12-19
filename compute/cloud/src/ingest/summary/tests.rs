@@ -1,0 +1,956 @@
+use super::accumulators::{top_urls, UrlAgg};
+use super::schema::{
+    fields, fields_from_catalog, ip_sketch_fields, DEFAULT_FIELDS, DEFAULT_IP_SKETCH_FIELDS,
+    SUMMARY_VERSION, URL_K,
+};
+use super::writer::{
+    asset_path, encoding_compressed, encoding_norm, sample_key, url_asset_type, url_compressible,
+    verified_bots, write_summary,
+};
+use super::SpaceSaving;
+use crate::ingest::arrow::{cell, col};
+use crate::ingest::convert::{self, FastMap};
+use crate::ingest::hist;
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
+};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+
+#[test]
+fn default_summary_field_lists_match_catalog() {
+    let cat = crate::catalog::data();
+    let expected_fields: Vec<&str> = cat["summary_fields"]
+        .as_array()
+        .expect("catalog.json summary_fields")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let expected_sketches: Vec<&str> = cat["ip_sketch_fields"]
+        .as_array()
+        .expect("catalog.json ip_sketch_fields")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!expected_fields.is_empty());
+    assert!(!expected_sketches.is_empty());
+    let legacy_fields: Vec<_> = fields()
+        .iter()
+        .copied()
+        .filter(|field| cat["categorical_rollups"].get(*field).is_none())
+        .collect();
+    assert_eq!(legacy_fields, expected_fields);
+    for (field, recipe) in cat["categorical_rollups"].as_object().unwrap() {
+        let position = recipe["position"].as_u64().unwrap() as usize;
+        assert_eq!(fields()[position], field);
+    }
+    assert_eq!(ip_sketch_fields(), expected_sketches.as_slice());
+    for f in DEFAULT_FIELDS {
+        assert!(
+            fields().contains(f),
+            "DEFAULT_FIELDS entry {f} missing from catalog summary_fields"
+        );
+    }
+    for f in DEFAULT_IP_SKETCH_FIELDS {
+        assert!(
+            ip_sketch_fields().contains(f),
+            "DEFAULT_IP_SKETCH_FIELDS entry {f} missing from catalog ip_sketch_fields"
+        );
+    }
+}
+
+/// The browser residuals' `sample` keys are merged with these and the smallest kept, so both
+/// must hash onto the same `[0, 2^63)` scale; `frontend` reads the same vectors.
+#[test]
+fn sample_keys_match_the_shared_browser_vectors() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../tests/fixtures/sample_keys.json")).unwrap();
+    assert!(!vectors.is_empty());
+    for v in &vectors {
+        let input = format!(
+            "{}|{}|{}",
+            v["ts_ms"].as_i64().unwrap(),
+            v["url"].as_str().unwrap_or(""),
+            v["row"].as_u64().unwrap()
+        );
+        let expected: i64 = v["key"].as_str().unwrap().parse().unwrap();
+        assert!(expected >= 0, "{input}");
+        assert_eq!(
+            sample_key(Some(&input), 0, None, None, 0),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn categorical_plan_does_not_infer_support_from_legacy_field_flags() {
+    for change in [
+        serde_json::json!({"version": 2}),
+        serde_json::json!({"coverage": "enabled_in_settings"}),
+        serde_json::json!({"empty": "count"}),
+        serde_json::json!({"nulls": "count"}),
+        serde_json::json!({"kind": "sum"}),
+        serde_json::json!({"normalization": "fold_case"}),
+        serde_json::json!({"position": 500}),
+    ] {
+        let mut catalog = crate::catalog::data().clone();
+        catalog["summary_fields"]
+            .as_array_mut()
+            .unwrap()
+            .push("method".into());
+        catalog["categorical_rollups"]["method"]
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        assert!(!fields_from_catalog(&catalog).contains(&"method"));
+    }
+    let legacy = serde_json::json!({"summary_fields": ["method", "resp_header_content_encoding"]});
+    assert_eq!(
+        fields_from_catalog(&legacy),
+        ["method", "resp_header_content_encoding"]
+    );
+    assert_eq!(fields_from_catalog(&serde_json::json!({})), DEFAULT_FIELDS);
+}
+
+#[test]
+fn categorical_plan_cannot_emit_a_zero_for_a_missing_or_incompatible_source() {
+    for change in [
+        serde_json::json!({"id": "renamed_method"}),
+        serde_json::json!({"duckdb_type": "DOUBLE"}),
+        serde_json::json!({"wire_slot": 255}),
+    ] {
+        let mut catalog = crate::catalog::data().clone();
+        catalog["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == "method")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let fields = fields_from_catalog(&catalog);
+        assert!(!fields.contains(&"method"));
+        assert!(fields.contains(&"resp_header_content_encoding"));
+    }
+}
+
+mod asset_rule_tests {
+    use super::*;
+
+    #[test]
+    fn assets_follow_the_raw_url_and_encoding_rules() {
+        for (url, kind) in [
+            ("/a/LOGO.PNG", "Images"),
+            ("/r.pdf", "Documents"),
+            ("/app.mjs", "JavaScript/CSS"),
+            ("/f.woff2", "Fonts"),
+            ("/s/seg.ts", "Video"),
+            ("/login", "API/Dynamic"),
+            ("/x.js?v=1", "JavaScript/CSS"),
+        ] {
+            assert_eq!(url_asset_type(asset_path(url)), kind, "{url}");
+        }
+        assert!(
+            url_compressible("/i.SVG")
+                && url_compressible("/d.json")
+                && !url_compressible("/p.png")
+        );
+        assert_eq!(encoding_norm(None), "uncompressed");
+        assert_eq!(encoding_norm(Some("")), "uncompressed");
+        assert_eq!(encoding_norm(Some("gzip, br")), "br");
+        assert_eq!(encoding_norm(Some("GZIP")), "gzip");
+        assert_eq!(encoding_norm(Some("ZSTD")), "zstd");
+        assert!(encoding_compressed(Some("Deflate")) && !encoding_compressed(Some("gzip, br")));
+    }
+}
+
+mod map_metro_tests {
+    use super::*;
+    use crate::ingest::bundle::{self, Unit};
+    use bytes::Bytes;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    #[test]
+    fn source_coverage_rejects_oversized_markers_but_preserves_captured_null() {
+        let slot = crate::catalog::data()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["id"] == "method")
+            .unwrap()["wire_slot"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut bits = [0u8; 32];
+        bits[slot / 8] |= 1 << (slot % 8);
+        let encoded = hex::encode(bits);
+        let markers = [
+            Some(format!("{encoded}:")),
+            Some(format!("{}:", hex::encode(&bits[..=slot / 8]))),
+            Some(format!("{encoded}:{}", "a".repeat(3200))),
+            Some(format!("{encoded}00:")),
+            Some(format!("{encoded}:{}", "a".repeat(3201))),
+            None,
+        ];
+        let base = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let timestamp = time::OffsetDateTime::from_unix_timestamp(base + 1)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let observed: Vec<bool> = markers
+            .into_iter()
+            .map(|marker| {
+                let mut row = serde_json::json!({"timestamp": timestamp, "method": null});
+                if let Some(marker) = marker {
+                    row["_fla_source_fields_v1"] = marker.into();
+                }
+                let plain = format!("{row}\n");
+                let compressed = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+                let converted =
+                    convert::convert_object_capped(&compressed, 300, base, u64::MAX, &schema)
+                        .unwrap();
+                let batch = converted.windows.into_values().next().unwrap();
+                let parquet = write_summary(&[&batch], base).unwrap();
+                let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                reader.into_iter().any(|batch| {
+                    let batch = batch.unwrap();
+                    let bundle = col::<StringArray>(&batch, "bundle").unwrap();
+                    let field = col::<StringArray>(&batch, "field").unwrap();
+                    let value = col::<StringArray>(&batch, "value").unwrap();
+                    (0..batch.num_rows()).any(|i| {
+                        bundle.value(i) == "dim_totals"
+                            && field.value(i) == "method"
+                            && value.value(i) == "ins_source"
+                    })
+                })
+            })
+            .collect();
+        assert_eq!(observed, [true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn verified_bot_tags_are_split_trimmed_and_case_insensitive() {
+        assert_eq!(
+            verified_bots(" noise, VERIFIED-BOT.Googlebot, verified-bot.BingBot, Search duckbot "),
+            vec!["Googlebot", "BingBot"]
+        );
+    }
+
+    fn read_city_labels(parquet: Vec<u8>) -> BTreeMap<String, Option<String>> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut out = BTreeMap::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let bundle = col::<StringArray>(&batch, "bundle").unwrap();
+            let field = col::<StringArray>(&batch, "field").unwrap();
+            let value = col::<StringArray>(&batch, "value").unwrap();
+            let label = col::<StringArray>(&batch, "label").unwrap();
+            for i in 0..batch.num_rows() {
+                if bundle.is_valid(i)
+                    && bundle.value(i) == "series5"
+                    && field.is_valid(i)
+                    && field.value(i) == "city"
+                    && value.is_valid(i)
+                {
+                    let l = label.is_valid(i).then(|| label.value(i).to_owned());
+                    out.insert(value.value(i).to_owned(), l);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn series5_city_records_positive_metro_in_label_and_bundle_preserves_it() {
+        let base = 1_800_000_000i64;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let make_window = |offset: i64, rows: &[serde_json::Value]| -> Vec<u8> {
+            let mut plain = Vec::new();
+            for row in rows {
+                plain.extend_from_slice(row.to_string().as_bytes());
+                plain.push(b'\n');
+            }
+            let gz = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+            let converted =
+                convert::convert_object_capped(&gz, 300, base + offset, u64::MAX, &schema).unwrap();
+            let batch = converted.windows.into_values().next().unwrap();
+            write_summary(&[&batch], base + offset).unwrap()
+        };
+        let ts = |s: i64| {
+            time::OffsetDateTime::from_unix_timestamp(base + s)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+
+        let w1 = make_window(
+            0,
+            &[
+                serde_json::json!({"timestamp": ts(1), "country": "US", "city": "New York", "lat": 40.71, "lon": -74.01, "metro": 501}),
+                serde_json::json!({"timestamp": ts(2), "country": "US", "city": "Denver", "lat": 39.74, "lon": -104.99, "metro": 0}),
+                serde_json::json!({"timestamp": ts(3), "country": "GB", "city": "London", "lat": 51.51, "lon": -0.13}),
+            ],
+        );
+        let w2 = make_window(
+            300,
+            &[
+                serde_json::json!({"timestamp": ts(301), "country": "US", "city": "New York", "lat": 40.71, "lon": -74.01, "metro": 501}),
+                serde_json::json!({"timestamp": ts(302), "country": "US", "city": "Denver", "lat": 39.74, "lon": -104.99, "metro": 751}),
+            ],
+        );
+
+        let w1_labels = read_city_labels(w1.clone());
+        assert_eq!(
+            w1_labels.get(r#"["US","New York"]"#),
+            Some(&Some("501".to_owned()))
+        );
+        assert_eq!(w1_labels.get(r#"["US","Denver"]"#), Some(&None));
+        assert_eq!(w1_labels.get(r#"["GB","London"]"#), Some(&None));
+
+        let hour = bundle::merge(&[w1.as_slice(), w2.as_slice()], base, Unit::Hour).unwrap();
+        let hour_labels = read_city_labels(hour.clone());
+        assert_eq!(
+            hour_labels.get(r#"["US","New York"]"#),
+            Some(&Some("501".to_owned()))
+        );
+        assert_eq!(
+            hour_labels.get(r#"["US","Denver"]"#),
+            Some(&Some("751".to_owned()))
+        );
+        assert_eq!(hour_labels.get(r#"["GB","London"]"#), Some(&None));
+
+        let day = bundle::merge(&[hour.as_slice()], base, Unit::Day).unwrap();
+        let day_labels = read_city_labels(day);
+        assert_eq!(
+            day_labels.get(r#"["US","New York"]"#),
+            Some(&Some("501".to_owned()))
+        );
+        assert_eq!(
+            day_labels.get(r#"["US","Denver"]"#),
+            Some(&Some("751".to_owned()))
+        );
+        assert_eq!(day_labels.get(r#"["GB","London"]"#), Some(&None));
+    }
+
+    #[test]
+    fn top_urls_retains_slowest_urls_beyond_alphabetical_cutoff() {
+        let mut map: FastMap<Cow<'static, str>, UrlAgg> = FastMap::default();
+        for i in 0..(URL_K + 500) {
+            let mut u = UrlAgg::default();
+            u.add(None, Some(hist_val(1_000)));
+            map.insert(Cow::Owned(format!("/a_fast_{i:05}")), u);
+        }
+        let mut slow_elapsed = UrlAgg::default();
+        slow_elapsed.add(None, Some(hist_val(10_111_570)));
+        map.insert(Cow::Borrowed("/z_slow_elapsed"), slow_elapsed);
+
+        let mut slow_ttfb = UrlAgg::default();
+        slow_ttfb.add(Some(hist_val(8_200_000)), Some(hist_val(2_000)));
+        map.insert(Cow::Borrowed("/z_slow_ttfb"), slow_ttfb);
+
+        let (kept, total, truncated) = top_urls(map, URL_K, 5);
+        assert!(truncated);
+        assert_eq!(total, (URL_K + 502) as i64);
+        assert_eq!(kept.len(), URL_K);
+        let urls: std::collections::HashSet<&str> = kept.iter().map(|(u, _)| u.as_ref()).collect();
+        assert!(urls.contains("/z_slow_elapsed"), "slow elapsed URL evicted");
+        assert!(
+            urls.contains("/z_slow_ttfb"),
+            "slow origin TTFB URL evicted"
+        );
+    }
+
+    fn hist_val(us: i64) -> (i64, i16) {
+        (us, hist::slot(us))
+    }
+
+    #[test]
+    fn space_saving_preserves_top_k_within_memory_budget_and_merges_associatively() {
+        let mut a = SpaceSaving::new();
+        let mut b = SpaceSaving::new();
+        for i in 0..10_000 {
+            a.add(
+                format!("/item/{}", i % 5_000),
+                if i % 10 == 0 { 20 } else { 1 },
+            );
+            b.add(
+                format!("/item/{}", (i * 7) % 5_000),
+                if i % 15 == 0 { 15 } else { 1 },
+            );
+        }
+        assert!(a.counters.len() <= 4096);
+        assert!(a.to_bytes().len() < 128 * 1024);
+
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab.to_bytes(), ba.to_bytes());
+        assert_eq!(SpaceSaving::from_bytes(&ab.to_bytes()), Some(ab));
+    }
+
+    #[test]
+    fn crawler_ua_emits_byte_bearing_rows_and_dim_totals_presence_row() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "ua": "GPTBot/1.0",
+                "resp_bytes": 1200
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "ua": "GPTBot/1.0",
+                "resp_bytes": 800
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:03Z",
+                "ua": "python-requests/2.31",
+                "resp_bytes": 500
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:04Z",
+                "ua": "Mozilla/5.0 Chrome/120.0",
+                "resp_bytes": 5000
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut crawler_rows = BTreeMap::new();
+        let mut dim_total = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let bytes = col::<Int64Array>(&rb, "resp_bytes_sum").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "crawler_ua" && f.value(i) == "ua" {
+                    crawler_rows.insert(v.value(i).to_owned(), (reqs.value(i), bytes.value(i)));
+                } else if b.value(i) == "dim_totals"
+                    && f.value(i) == "ua"
+                    && v.value(i) == "crawler_ua"
+                {
+                    dim_total = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(dim_total, Some(3));
+        assert_eq!(crawler_rows.get("GPTBot/1.0"), Some(&(2, 2000)));
+        assert_eq!(crawler_rows.get("python-requests/2.31"), Some(&(1, 500)));
+        assert!(!crawler_rows.contains_key("Mozilla/5.0 Chrome/120.0"));
+
+        // Empty crawler traffic still emits dim_totals presence row with requests = 0.
+        let human_only = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:05Z",
+            "ua": "Mozilla/5.0 Chrome/120.0",
+            "resp_bytes": 100
+        })
+        .to_string();
+        let gz_h = zstd::stream::encode_all(human_only.as_bytes(), 1).unwrap();
+        let conv_h = convert::convert_object_capped(&gz_h, 300, start, u64::MAX, &schema).unwrap();
+        let batch_h = conv_h.windows.into_values().next().unwrap();
+        let pq_h = write_summary(&[&batch_h], start).unwrap();
+        let reader_h = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(pq_h))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut saw_presence = None;
+        for rb in reader_h {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
+                    saw_presence = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(saw_presence, Some(0));
+    }
+
+    #[test]
+    fn ins_lat_server_region_emits_hist_and_dim_totals() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "server_region": "US-East",
+                "elapsed": 120_000
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "server_region": "US-East"
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:03Z",
+                "server_region": "EU-West",
+                "elapsed": 450_000
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:04Z",
+                "server_region": "",
+                "elapsed": 900_000
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut region_rows = BTreeMap::new();
+        let mut dim_total = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let ec = col::<Int64Array>(&rb, "elapsed_count").unwrap();
+            let eh = rb
+                .column_by_name("elapsed_hist")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryArray>()
+                .unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "ins_lat" && f.value(i) == "server_region" {
+                    region_rows.insert(
+                        v.value(i).to_owned(),
+                        (
+                            reqs.value(i),
+                            ec.value(i),
+                            !eh.is_null(i) && !eh.value(i).is_empty(),
+                        ),
+                    );
+                } else if b.value(i) == "dim_totals"
+                    && f.value(i) == "server_region"
+                    && v.value(i) == "ins_lat"
+                {
+                    dim_total = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(dim_total, Some(3));
+        assert_eq!(region_rows.get("US-East"), Some(&(2, 1, true)));
+        assert_eq!(region_rows.get("EU-West"), Some(&(1, 1, true)));
+        assert!(!region_rows.contains_key(""));
+
+        let empty_plain = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:05Z",
+            "pop": "ORD",
+            "elapsed": 100_000
+        })
+        .to_string();
+        let gz_empty = zstd::stream::encode_all(empty_plain.as_bytes(), 1).unwrap();
+        let converted_empty =
+            convert::convert_object_capped(&gz_empty, 300, start, u64::MAX, &schema).unwrap();
+        let batch_empty = converted_empty.windows.into_values().next().unwrap();
+        let parquet_empty = write_summary(&[&batch_empty], start).unwrap();
+        let reader_empty =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet_empty))
+                .unwrap()
+                .build()
+                .unwrap();
+        let mut saw_presence = None;
+        for rb in reader_empty {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals"
+                    && f.value(i) == "server_region"
+                    && v.value(i) == "ins_lat"
+                {
+                    saw_presence = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(saw_presence, Some(0));
+    }
+
+    #[test]
+    fn ins_lat_ottfb_and_timeout_split_emit_hists_and_dim_totals() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::new(Vec::new());
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "ottfb": 120_000,
+                "oconnect_ms": 20
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "ottfb": 200_000
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:03Z",
+                "oconnect_ms": 15
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut ottfb_rows = BTreeMap::new();
+        let mut ts_rows = BTreeMap::new();
+        let mut dim_totals = BTreeMap::new();
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let ec = col::<Int64Array>(&rb, "elapsed_count").unwrap();
+            let eh = rb
+                .column_by_name("elapsed_hist")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryArray>()
+                .unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "ins_lat" && f.value(i) == "ottfb" {
+                    ottfb_rows.insert(
+                        v.value(i).to_owned(),
+                        (
+                            reqs.value(i),
+                            ec.value(i),
+                            !eh.is_null(i) && !eh.value(i).is_empty(),
+                        ),
+                    );
+                } else if b.value(i) == "ins_lat" && f.value(i) == "timeout_split" {
+                    ts_rows.insert(
+                        v.value(i).to_owned(),
+                        (
+                            reqs.value(i),
+                            ec.value(i),
+                            !eh.is_null(i) && !eh.value(i).is_empty(),
+                        ),
+                    );
+                } else if b.value(i) == "dim_totals"
+                    && v.value(i) == "ins_lat"
+                    && matches!(f.value(i), "ottfb" | "timeout_split")
+                {
+                    dim_totals.insert(f.value(i).to_owned(), reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(dim_totals.get("ottfb"), Some(&2));
+        assert_eq!(dim_totals.get("timeout_split"), Some(&3));
+        assert_eq!(ottfb_rows.get("all"), Some(&(2, 2, true)));
+        assert_eq!(ts_rows.get("connect"), Some(&(2, 2, true)));
+        assert_eq!(ts_rows.get("read"), Some(&(1, 1, true)));
+
+        let empty_plain = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:05Z",
+            "pop": "ORD",
+            "elapsed": 100_000
+        })
+        .to_string();
+        let gz_empty = zstd::stream::encode_all(empty_plain.as_bytes(), 1).unwrap();
+        let converted_empty =
+            convert::convert_object_capped(&gz_empty, 300, start, u64::MAX, &schema).unwrap();
+        let batch_empty = converted_empty.windows.into_values().next().unwrap();
+        let parquet_empty = write_summary(&[&batch_empty], start).unwrap();
+        let reader_empty =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet_empty))
+                .unwrap()
+                .build()
+                .unwrap();
+        let mut saw_presence = BTreeMap::new();
+        for rb in reader_empty {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals"
+                    && v.value(i) == "ins_lat"
+                    && matches!(f.value(i), "ottfb" | "timeout_split")
+                {
+                    saw_presence.insert(f.value(i).to_owned(), reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(saw_presence.get("ottfb"), Some(&0));
+        assert_eq!(saw_presence.get("timeout_split"), Some(&0));
+    }
+
+    #[test]
+    fn ins_asn_health_emits_aggregates_and_dim_totals() {
+        let start = 1_800_000_000;
+        let schema = convert::RequestSchema::for_fields(&serde_json::json!({
+            "custom_fields": [
+                {"name": "client_ploss", "duckdb_type": "DOUBLE", "enabled": true},
+                {"name": "client_tcpi_rttvar", "duckdb_type": "DOUBLE", "enabled": true},
+                {"name": "client_tcpi_delta_retrans", "duckdb_type": "DOUBLE", "enabled": true}
+            ]
+        }));
+        let plain = [
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:01Z",
+                "asn": 15169,
+                "ploss": 0.1,
+                "rtt_var": 50,
+                "client_ploss": 0.9,
+                "client_tcpi_rttvar": 100000,
+                "client_tcpi_delta_retrans": 99,
+                "retrans": 2
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:02Z",
+                "asn": 15169,
+                "ploss": 0.2,
+                "retrans": 0
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2027-01-15T08:00:03Z",
+                "asn": 13335,
+                "client_ploss": 0.5,
+                "client_tcpi_delta_retrans": 20,
+                "rtt_var": 15
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let gz = zstd::stream::encode_all(plain.as_bytes(), 1).unwrap();
+        let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+        let batch = converted.windows.into_values().next().unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut health_rows = BTreeMap::new();
+        let mut dim_total = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let ps = col::<Float64Array>(&rb, "ploss_sum").unwrap();
+            let pc = col::<Int64Array>(&rb, "ploss_count").unwrap();
+            let rs = col::<Float64Array>(&rb, "rttvar_sum").unwrap();
+            let rc = col::<Int64Array>(&rb, "rttvar_count").unwrap();
+            let rts = col::<Float64Array>(&rb, "retrans_sum").unwrap();
+            let rtc = col::<Int64Array>(&rb, "retrans_count").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "ins_asn" && f.value(i) == "health" {
+                    health_rows.insert(
+                        v.value(i).to_owned(),
+                        (
+                            reqs.value(i),
+                            ps.value(i),
+                            pc.value(i),
+                            rs.value(i),
+                            rc.value(i),
+                            rts.value(i),
+                            rtc.value(i),
+                        ),
+                    );
+                } else if b.value(i) == "dim_totals"
+                    && f.value(i) == "health"
+                    && v.value(i) == "ins_asn"
+                {
+                    dim_total = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(dim_total, Some(3));
+        let g = health_rows.get("15169").expect("15169 health row");
+        assert_eq!(g.0, 2);
+        assert!((g.1 - 0.3).abs() < 1e-9);
+        assert_eq!(g.2, 2);
+        assert!((g.3 - 50.0).abs() < 1e-9);
+        assert_eq!(g.4, 1);
+        assert!((g.5 - 2.0).abs() < 1e-9);
+        assert_eq!(g.6, 2);
+
+        let c = health_rows.get("13335").expect("13335 health row");
+        assert_eq!(c.0, 1);
+        assert_eq!(c.2, 0);
+        assert!((c.3 - 15.0).abs() < 1e-9);
+        assert_eq!(c.4, 1);
+        assert_eq!(c.6, 0);
+
+        let empty_plain = serde_json::json!({
+            "timestamp": "2027-01-15T08:00:05Z",
+            "pop": "ORD",
+            "elapsed": 100_000
+        })
+        .to_string();
+        let gz_empty = zstd::stream::encode_all(empty_plain.as_bytes(), 1).unwrap();
+        let converted_empty =
+            convert::convert_object_capped(&gz_empty, 300, start, u64::MAX, &schema).unwrap();
+        let batch_empty = converted_empty.windows.into_values().next().unwrap();
+        let parquet_empty = write_summary(&[&batch_empty], start).unwrap();
+        let reader_empty =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet_empty))
+                .unwrap()
+                .build()
+                .unwrap();
+        let mut saw_presence = None;
+        for rb in reader_empty {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            for i in 0..rb.num_rows() {
+                if b.value(i) == "dim_totals" && f.value(i) == "health" && v.value(i) == "ins_asn" {
+                    saw_presence = Some(reqs.value(i));
+                }
+            }
+        }
+        assert_eq!(saw_presence, Some(0));
+    }
+}
+
+mod accessor_tests {
+    use super::*;
+    use arrow_array::{BinaryArray, Int32Array};
+
+    fn accessor_batch() -> RecordBatch {
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "s",
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    None,
+                    Some(""),
+                    Some("d"),
+                ])),
+            ),
+            (
+                "f",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    None,
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                ])),
+            ),
+            (
+                "i32",
+                Arc::new(Int32Array::from(vec![Some(-3), None, Some(0), Some(9)])),
+            ),
+            (
+                "i64",
+                Arc::new(Int64Array::from(vec![Some(-3), None, Some(0), Some(9)])),
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(5),
+                    None,
+                    Some(0),
+                    Some(-1),
+                ])),
+            ),
+            (
+                "bin",
+                Arc::new(BinaryArray::from(vec![
+                    Some(&b"x"[..]),
+                    None,
+                    Some(&b""[..]),
+                    Some(&b"yz"[..]),
+                ])),
+            ),
+            (
+                "b",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                ])),
+            ),
+        ];
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    #[test]
+    fn column_accessors_read_typed_cells_and_skip_nulls() {
+        let batch = accessor_batch();
+        assert!(col::<StringArray>(&batch, "f").is_none());
+        assert!(col::<StringArray>(&batch, "missing").is_none());
+        let rows = 0..4;
+        let s = col::<StringArray>(&batch, "s");
+        assert_eq!(
+            rows.clone().map(|r| cell(s, r)).collect::<Vec<_>>(),
+            [Some("a"), None, Some(""), Some("d")]
+        );
+        let i = col::<Int64Array>(&batch, "i64");
+        assert_eq!(
+            rows.clone().map(|r| cell(i, r)).collect::<Vec<_>>(),
+            [Some(-3), None, Some(0), Some(9)]
+        );
+        let f = col::<Float64Array>(&batch, "f");
+        let got: Vec<_> = rows.clone().map(|r| cell(f, r)).collect();
+        assert_eq!(
+            (got[0], got[1], got[3]),
+            (Some(1.5), None, Some(f64::INFINITY))
+        );
+        assert!(got[2].is_some_and(f64::is_nan));
+        let b = col::<BooleanArray>(&batch, "b");
+        assert_eq!(
+            rows.clone().map(|r| cell(b, r)).collect::<Vec<_>>(),
+            [Some(true), None, Some(false), Some(true)]
+        );
+        assert_eq!(cell(None::<&StringArray>, 0), None);
+    }
+}
