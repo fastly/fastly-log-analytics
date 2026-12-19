@@ -329,6 +329,7 @@ async function fetchSnapshot(
         : {}),
     };
   }
+  const baseIdentity = catalogBaseIdentity(fetchJson);
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
   const scopeKey = manifestCacheKey(fetchJson, dataset, view, includeSummaries);
@@ -364,7 +365,7 @@ async function fetchSnapshot(
       }
       for (const file of tail.files) files.set(file.key, file);
       const merged = [...files.values()];
-      if (tail.complete && readIdentity === catalogReadIdentity(fetchJson)) {
+      if (tail.complete && baseIdentity === catalogBaseIdentity(fetchJson)) {
         remember({ ...tail.hint }, merged, fromMs, toMs, scopeKey);
       }
       return { files: merged, complete: tail.complete };
@@ -380,7 +381,7 @@ async function fetchSnapshot(
     includeSummaries,
     budget,
   );
-  if (listing.complete && readIdentity === catalogReadIdentity(fetchJson))
+  if (listing.complete && baseIdentity === catalogBaseIdentity(fetchJson))
     remember(listing.hint, listing.files, fromMs, toMs, scopeKey);
   return {
     files: listing.files,
@@ -447,6 +448,7 @@ export function filesOverlapping(
 import { sleepWithAbort } from "../fetch-retry";
 import {
   accountManifestPage,
+  catalogBaseIdentity,
   catalogReadIdentity,
   clearCatalogManifests,
   fetchCatalogManifest,

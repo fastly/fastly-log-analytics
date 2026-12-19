@@ -107,7 +107,7 @@ export function NetworkQualitySection({
   ]
 
   return (
-    <div className="space-y-4 min-h-[400px] [contain-intrinsic-size:400px]">
+    <div className="space-y-4 min-h-[540px] [contain-intrinsic-size:540px]">
       <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Network Quality</h2>
       {isQualityLoadingInitial ? (
         <SkeletonGrid count={4} height="180px" className="rounded-xl" />

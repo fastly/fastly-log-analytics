@@ -45,7 +45,7 @@ const PopHealthHeatmap = dynamic(
 )
 const TransportSection = dynamic(
   () => import('./TransportSection').then((m) => m.TransportSection),
-  { ssr: false, loading: () => <Skeleton className="w-full h-[220px] [contain-intrinsic-size:220px] rounded-xl my-6" /> },
+  { ssr: false, loading: () => <Skeleton className="w-full h-[320px] [contain-intrinsic-size:320px] rounded-xl my-6" /> },
 )
 const ShieldingSection = dynamic(
   () => import('./TransportAndShielding').then((m) => m.ShieldingSection),
@@ -65,7 +65,7 @@ const NetworkLeaderboardsSection = dynamic(
 )
 const NetworkQualitySection = dynamic(
   () => import('./NetworkLeaderboardsAndQuality').then((m) => m.NetworkQualitySection),
-  { ssr: false, loading: () => <Skeleton className="w-full h-[400px] [contain-intrinsic-size:400px] rounded-xl" /> },
+  { ssr: false, loading: () => <Skeleton className="w-full h-[540px] [contain-intrinsic-size:540px] rounded-xl" /> },
 )
 
 export {

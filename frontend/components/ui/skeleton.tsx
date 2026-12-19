@@ -353,6 +353,7 @@ export function RouteSkeleton({ variant }: { variant: RouteSkeletonVariant }) {
             <div className="min-h-[236px]" data-testid="admin-session-scoring-status-reservation">
               <Skeleton className="h-[236px] w-full rounded-xl" />
             </div>
+            <Skeleton className="h-9 w-80 max-w-full rounded-md" data-testid="admin-session-scoring-tabs-reservation" />
             <div className="space-y-6 min-h-[900px]" data-testid="admin-session-scoring-overview-reservation">
               <Skeleton className="h-[240px] w-full rounded-xl" />
               <Skeleton className="h-80 w-full rounded-xl" />

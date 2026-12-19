@@ -28,7 +28,7 @@ vi.mock("./active-log-fields", () => ({
 }));
 import { handleInsightAvailability, INSIGHT_DEFINITIONS } from "./insights";
 import * as sqlBuilder from "../sqlBuilder";
-import { insightsBaselineFromRollup } from "./insights-rollup";
+import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollup";
 import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
@@ -60,10 +60,14 @@ vi.mock("./dashboard/sources", async (importOriginal) => ({
   browserSource: () => source,
   dashboardCacheScope: () => scopeState.value,
 }));
-vi.mock("./insights-rollup", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./insights-rollup")>(),
-  insightsBaselineFromRollup: vi.fn(async () => null),
-}));
+vi.mock("./insights-rollup", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./insights-rollup")>();
+  return {
+    ...actual,
+    insightsBaselineFromRollup: vi.fn(async () => null),
+    insightsFromRollup: vi.fn(actual.insightsFromRollup),
+  };
+});
 // Lets a test stand in footer-planned sizes for large files without allocating them.
 const planned = vi.hoisted(() => ({ projectedBytes: null as number | null }));
 vi.mock("./dashboard/parquet-projection", async (importOriginal) => {
@@ -99,7 +103,21 @@ beforeEach(async () => {
   vi.mocked(fetchManifest).mockClear();
   source.fetchFile.mockClear();
   source.fetchRange.mockReset();
-  source.withOptions.mockReset().mockReturnValue(source);
+  source.withOptions.mockReset().mockImplementation((opts?: { serviceId?: string }) => {
+    const sid = opts?.serviceId;
+    if (!sid) return source;
+    return {
+      ...source,
+      fetchJson: Object.assign(
+        (path: string, reqSignal?: AbortSignal) => {
+          const url = new URL(path, globalThis.location?.origin ?? "http://localhost");
+          url.searchParams.set("service_id", sid);
+          return source.fetchJson(`${url.pathname}${url.search}`, reqSignal);
+        },
+        { manifestCacheScope: () => dashboardManifestCacheScope("", sid) },
+      ),
+    };
+  });
   derived.clear();
   source.readDerivedFile.mockReset().mockImplementation(async (key: string, identity: string) => {
     const hit = derived.get(JSON.stringify([key, identity]));
@@ -638,6 +656,7 @@ describe("Cloud first-page analytical range loading", () => {
     const baselineFile = hourFile("processed/request/baseline.parquet", "2026-11-04T12:00:00Z");
     await analyticalFiles([windowFile, baselineFile]);
     const reads = (key: string) => source.fetchRange.mock.calls.filter(([entry]) => (entry as ManifestFile).key === key).length;
+    vi.mocked(insightsFromRollup).mockResolvedValueOnce(null);
     vi.mocked(insightsBaselineFromRollup).mockResolvedValueOnce({
       rollup: mergeRollups([]), dataFromMs: windowStart - 24 * 3_600_000, dataThroughMs: windowStart,
     });
@@ -2676,7 +2695,15 @@ describe("Cloud first-page analytical range loading", () => {
     });
     vi.stubGlobal("dispatchEvent", target.dispatchEvent.bind(target));
     vi.stubGlobal("location", { origin: "http://localhost", pathname: "/query", search: "" });
-    source.withOptions.mockReturnValue({ ...source, fetchJson: scopedFetchJson(serviceId) });
+    const directScopedFetchJson = Object.assign(
+      (reqPath: string, signal?: AbortSignal) => {
+        const url = new URL(reqPath, globalThis.location?.origin ?? "http://localhost");
+        url.searchParams.set("service_id", serviceId);
+        return source.fetchJson(`${url.pathname}${url.search}`, signal);
+      },
+      { manifestCacheScope: () => dashboardManifestCacheScope("", serviceId) },
+    );
+    source.withOptions.mockReturnValue({ ...source, fetchJson: directScopedFetchJson });
     const scoped = cloudFileSource(serviceId);
     let requests = 0;
     let rawRequests = 0;

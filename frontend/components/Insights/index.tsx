@@ -19,7 +19,7 @@ import {
   useDebounce,
   useInsightsDefaults,
 } from '@/hooks/useDashboardCards'
-import { useEffectiveServiceId } from '@/hooks/useBootstrap'
+import { useBootstrapSettled, useEffectiveServiceId } from '@/hooks/useBootstrap'
 import { useDateFormat } from '@/hooks/useSSE'
 import { useTimezone } from '@/hooks/usePersistentPreferences'
 import { client, queryKeys, unwrapClient } from '@/lib/api'
@@ -519,13 +519,14 @@ export function InsightsClient({
   const [rescanError, setRescanError] = useState<string | null>(null)
   const { relative, full, abbr } = useDateFormat()
 
+  const bootstrapSettled = useBootstrapSettled()
   const queryClient = useQueryClient()
   const { data: extentsData, isPending: extentsPending } = useQuery({
     queryKey: queryKeys.logExtents(activeServiceId),
     queryFn: async () => {
       return unwrapClient(client.GET('/api/log-extents'))
     },
-    enabled: !!activeServiceId,
+    enabled: bootstrapSettled && !!activeServiceId,
     staleTime: 60_000,
   })
 

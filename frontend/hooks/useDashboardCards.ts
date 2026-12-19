@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 import { QueryClientContext, useQuery, type UseQueryOptions, type QueryFunctionContext, type QueryKey } from '@tanstack/react-query'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  useBootstrapSettled,
   useDebounce,
   useDebouncedFilterPayload,
   useFilterPayload,
@@ -397,12 +398,13 @@ const NO_OVERRIDE: Override = { sid: undefined }
 export function useInsightsDefaults(
   activeServiceId: string | null | undefined,
 ): InsightsDefaults {
+  const bootstrapSettled = useBootstrapSettled()
   const { data } = useQuery({
     queryKey: queryKeys.logExtents(activeServiceId),
     queryFn: async ({ signal }) => {
       return await unwrapClient(client.GET('/api/log-extents', { signal }))
     },
-    enabled: !!activeServiceId,
+    enabled: bootstrapSettled && !!activeServiceId,
     staleTime: 60_000,
   })
 
