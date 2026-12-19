@@ -718,10 +718,10 @@ def test_fastly_rt_targets_rt_host_with_token(monkeypatch):
         return _Resp(json.dumps({"Data": []}).encode())
 
     with patch("urllib.request.urlopen", side_effect=_urlopen):
-        out = fastly_client.fastly_rt("/v1/channel/abc/ts/h?limit=120", token="tok")
+        out = fastly_client.fastly_rt("/v1/channel/abc/ts/h/limit/120", token="tok")
 
     assert out == {"Data": []}
-    assert seen == {"url": "https://rt.fastly.com/v1/channel/abc/ts/h?limit=120", "key": "tok", "timeout": 10}
+    assert seen == {"url": "https://rt.fastly.com/v1/channel/abc/ts/h/limit/120", "key": "tok", "timeout": 10}
 
 
 def test_fastly_rt_raises_runtime_error_on_http_error(monkeypatch):

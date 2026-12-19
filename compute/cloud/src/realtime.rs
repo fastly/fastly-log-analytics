@@ -744,8 +744,16 @@ pub fn seed_response(runtime: &impl Runtime, service: &Service, now: u64) -> Val
         });
     };
 
-    let path = format!("/v1/channel/{}/ts/h?limit=60", service.service_id);
-    match runtime.realtime_api(&path, &token, SEED_TIMEOUT) {
+    let seed_path = format!("/v1/channel/{}/ts/h/limit/15", service.service_id);
+    let mut response = runtime.realtime_api(&seed_path, &token, SEED_TIMEOUT);
+    if matches!(response, Ok((502..=504, _))) {
+        response = runtime.realtime_api(&seed_path, &token, SEED_TIMEOUT);
+    }
+    if matches!(&response, Err(err) if err == "backend_response_too_large") {
+        let fallback_path = format!("/v1/channel/{}/ts/h/limit/1", service.service_id);
+        response = runtime.realtime_api(&fallback_path, &token, SEED_TIMEOUT);
+    }
+    match response {
         Ok((200, rt_json)) if rt_json.is_object() => {
             let cursor = rt_json
                 .get("Timestamp")
@@ -787,6 +795,10 @@ pub fn seed_response(runtime: &impl Runtime, service: &Service, now: u64) -> Val
             cache_store_json(runtime, &seed_key, SEED_CACHE_TTL, &payload);
             payload
         }
+        Err(err) if err == "rt_timeout" => json!({
+            "ticks": [gap_tick_payload(now)],
+            "cursor": 0,
+        }),
         _ => {
             let last_good = cache_lookup_json(runtime, &lastgood_key);
             json!({
@@ -813,7 +825,7 @@ pub fn tick_response(runtime: &impl Runtime, service: &Service, cursor: u64, now
     };
 
     let path = if cursor == 0 {
-        format!("/v1/channel/{}/ts/h?limit=1", service.service_id)
+        format!("/v1/channel/{}/ts/h/limit/1", service.service_id)
     } else {
         format!("/v1/channel/{}/ts/{cursor}", service.service_id)
     };
@@ -1132,8 +1144,55 @@ mod tests {
         assert_eq!(rt_with_secret.calls.borrow().len(), 1);
         assert_eq!(
             rt_with_secret.calls.borrow()[0].0,
-            "/v1/channel/svc-1/ts/h?limit=60"
+            "/v1/channel/svc-1/ts/h/limit/15"
         );
+    }
+
+    #[test]
+    fn seed_response_falls_back_to_limit_1_retries_503_and_treats_timeout_as_gap() {
+        let mut rt = MockRtRuntime::default();
+        rt.secrets.insert("svc_token_1".into(), "tok".into());
+        let service = fixture_service();
+
+        rt.responses
+            .borrow_mut()
+            .push_back(Err("backend_response_too_large".into()));
+        rt.responses.borrow_mut().push_back(Ok((
+            200,
+            json!({
+                "Timestamp": 1_700_000_500,
+                "Data": [{"aggregated": {"requests": 9, "hits": 9, "miss": 0}}]
+            }),
+        )));
+        let fallback = seed_response(&rt, &service, 1_700_000_500);
+        assert_eq!(fallback["cursor"], 1_700_000_500);
+        assert_eq!(fallback["ticks"][0]["status"], "ok");
+        assert_eq!(rt.calls.borrow()[0].0, "/v1/channel/svc-1/ts/h/limit/15");
+        assert_eq!(rt.calls.borrow()[1].0, "/v1/channel/svc-1/ts/h/limit/1");
+
+        let mut rt2 = MockRtRuntime::default();
+        rt2.secrets.insert("svc_token_1".into(), "tok".into());
+        rt2.responses.borrow_mut().push_back(Ok((503, Value::Null)));
+        rt2.responses.borrow_mut().push_back(Ok((
+            200,
+            json!({
+                "Timestamp": 1_700_000_510,
+                "Data": [{"aggregated": {"requests": 4, "hits": 4, "miss": 0}}]
+            }),
+        )));
+        let retried = seed_response(&rt2, &service, 1_700_000_510);
+        assert_eq!(retried["cursor"], 1_700_000_510);
+        assert_eq!(rt2.calls.borrow().len(), 2);
+
+        let mut rt3 = MockRtRuntime::default();
+        rt3.secrets.insert("svc_token_1".into(), "tok".into());
+        rt3.responses
+            .borrow_mut()
+            .push_back(Err("rt_timeout".into()));
+        let timed_out = seed_response(&rt3, &service, 1_700_000_520);
+        assert_eq!(timed_out["cursor"], 0);
+        assert_eq!(timed_out["ticks"][0]["status"], "ok");
+        assert!(timed_out["ticks"][0]["data"]["requests_per_second"].is_null());
     }
 
     #[test]
@@ -1159,7 +1218,7 @@ mod tests {
         assert_eq!(ok_tick["cursor"], 1_700_000_105);
         assert_eq!(ok_tick["tick"]["status"], "ok");
         assert_eq!(ok_tick["tick"]["data"]["requests_per_second"], 42.0);
-        assert_eq!(rt.calls.borrow()[0].0, "/v1/channel/svc-1/ts/h?limit=1");
+        assert_eq!(rt.calls.borrow()[0].0, "/v1/channel/svc-1/ts/h/limit/1");
 
         let gap_tick = tick_response(&rt, &service, 1_700_000_105, 1_700_000_106);
         assert_eq!(gap_tick["cursor"], 1_700_000_105);

@@ -55,6 +55,7 @@ const ID_AFTER: &[&str] = &[
     "workspaces",
     "channel",
     "ts",
+    "limit",
 ];
 
 /// Literal path segments of our own routes and of the Fastly API calls we make. Anything else
@@ -206,6 +207,7 @@ const KNOWN_SEGMENTS: &[&str] = &[
     "channel",
     "ts",
     "h",
+    "limit",
     "mcp",
     "error-stream",
     "recent-errors",

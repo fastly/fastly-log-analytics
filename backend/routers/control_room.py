@@ -66,7 +66,7 @@ def _fetch_seed_ticks(service_id: str, count: int = 60) -> list[dict[str, Any]]:
     from backend.core.fastly.client import fastly_rt
 
     try:
-        rt_json = fastly_rt(f"/v1/channel/{fastly_service_id}/ts/h?limit=120", token=api_key)
+        rt_json = fastly_rt(f"/v1/channel/{fastly_service_id}/ts/h/limit/120", token=api_key)
     except Exception:
         logger.warning("RT seed fetch failed for %s", service_id)
         return []

@@ -723,7 +723,7 @@ class RealtimePoller:
             return None
 
         if cursor == 0:
-            path = f"/v1/channel/{fastly_service_id}/ts/h?limit=120"
+            path = f"/v1/channel/{fastly_service_id}/ts/h/limit/120"
         else:
             path = f"/v1/channel/{fastly_service_id}/ts/{cursor}"
 
