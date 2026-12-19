@@ -68,15 +68,14 @@ GATEWAY_MATCHER_BLOCK_RE = re.compile(
 def fetch_fastly_cidr_lists(client: httpx.Client | None = None) -> tuple[list[str], list[str]]:
     """Fetch and return sorted (v4, v6) Fastly edge CIDR lists."""
     owns_client = client is None
-    if owns_client:
-        client = httpx.Client(timeout=10.0)
+    active_client = httpx.Client(timeout=10.0) if client is None else client
     try:
-        resp = client.get(FASTLY_PUBLIC_IP_LIST)
+        resp = active_client.get(FASTLY_PUBLIC_IP_LIST)
         resp.raise_for_status()
         payload = resp.json()
     finally:
         if owns_client:
-            client.close()
+            active_client.close()
 
     addresses = payload.get("addresses") or []
     if not addresses:

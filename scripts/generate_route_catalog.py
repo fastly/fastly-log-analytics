@@ -474,7 +474,11 @@ def render_vcl_file(data: dict[str, Any], vcl_text: str) -> str:
     for pattern, block, label in replacements:
         if not pattern.search(out):
             raise ValueError(f"Missing {label} block in {VCL_PATH}")
-        out = pattern.sub(lambda _m, b=block: b, out, count=1)
+
+        def _replace(_m: re.Match[str], b: str = block) -> str:
+            return b
+
+        out = pattern.sub(_replace, out, count=1)
     return out
 
 
