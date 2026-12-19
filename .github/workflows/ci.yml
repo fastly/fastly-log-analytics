@@ -339,7 +339,7 @@ jobs:
           RUN_DISPOSABLE_JOURNEY: "1"
           FLA_REQUIRE_GATES: RUN_DISPOSABLE_JOURNEY
           FLA_FAIL_ON_SKIP: "1"
-        run: uv run pytest -n 0 "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[high_scale]"
+        run: env -u DISPOSABLE_POSTGRES_DSN -u TEST_METADATA_DSN -u METADATA_DSN -u DISPOSABLE_CLICKHOUSE_HTTP_URL uv run pytest -n 0 "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[high_scale]"
 
       - name: Worker-crash diagnostics (memory and kernel log)
         # pytest-xdist reports a killed worker only as "node down: Not properly terminated";

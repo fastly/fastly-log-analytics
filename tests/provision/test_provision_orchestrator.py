@@ -398,7 +398,7 @@ def test_runtime_hooks_noop_when_unset_and_dispatch_when_registered():
         with (
             patch("backend.core.lifespan.clickhouse_client.get_clickhouse_client", return_value=fake_ch),
             patch("backend.high_scale.archive.clickhouse_batch.install_clickhouse_schema") as mock_schema,
-            patch("backend.core.lifespan.get_high_scale_service_registry", return_value=fake_registry),
+            patch("backend.high_scale.ingest_controller.get_high_scale_service_registry", return_value=fake_registry),
             patch("backend.core.lifespan.console_access.provisioning_client", return_value=fake_cm),
             patch("backend.core.lifespan.console_access.provision_configured_services") as mock_console,
         ):
