@@ -260,6 +260,12 @@ export function catalogReadIdentity(fetchJson: FetchJson): string {
   ]);
 }
 
+export function catalogBaseIdentity(fetchJson: FetchJson): string {
+  const identity = scope(fetchJson);
+  const requirement = requirements.get(identity);
+  return JSON.stringify([identity, epoch, requirement?.reset ?? 0]);
+}
+
 export function invalidateCatalogRecent(): void {
   recentEpoch++;
   recent.clear();
@@ -867,7 +873,19 @@ export async function fetchCatalogManifest(
     loadSnapshot,
   )
     .then((manifest) => {
-      if (startEpoch === epoch && readIdentity === catalogReadIdentity(fetchJson)) {
+      const reqNow = requirements.get(identity);
+      const stillSameReadBase =
+        startEpoch === epoch &&
+        scope(fetchJson) === identity &&
+        own.recentEpoch === recentEpoch &&
+        reset === (reqNow?.reset ?? 0);
+      const recentStillValid = incremental
+        ? stillSameReadBase &&
+          (reqNow?.generation === undefined ||
+            (manifest.catalogGeneration !== undefined &&
+              manifest.catalogGeneration >= reqNow.generation))
+        : stillSameReadBase && commits === (reqNow?.commits ?? 0);
+      if (recentStillValid) {
         recent.set(shareKey, {
           key,
           fromMs,
@@ -877,7 +895,7 @@ export async function fetchCatalogManifest(
           epoch,
           reset,
           commits,
-          required,
+          required: incremental ? required : reqNow?.generation,
         });
         while (recent.size > MAX_SNAPSHOTS)
           recent.delete(recent.keys().next().value!);
@@ -1062,7 +1080,13 @@ async function fetchCatalogManifestUncached(
     const minimum = requirements.get(identity)?.generation;
     if (minimum !== undefined && generation < minimum)
       throw new ManifestRequestError(503, "catalog_head_behind");
-    if (!isCurrent()) return result;
+    if (
+      startEpoch !== epoch ||
+      scope(fetchJson) !== identity ||
+      shared.recentEpoch !== recentEpoch ||
+      reset !== (requirements.get(identity)?.reset ?? 0)
+    )
+      return result;
     const current = selectBaseSnapshot(key, fromMs, toMs, summaries);
     if (!current || generation >= current.generation || resynced) {
       for (const candidate of hydratedWindows) {

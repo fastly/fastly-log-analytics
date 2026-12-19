@@ -2318,6 +2318,7 @@ describe('useDashboardBundle, useSSE, useUrlServiceSync, useDashboardCards, useF
 
       const { useRumStatus } = await import('@/hooks/useDashboardCards')
       const qc = createTestQueryClient()
+      qc.setQueryData(queryKeys.bootstrap(), {})
       const wrapper = makeQueryWrapper(qc)
 
       const { result: catalog } = renderHook(() => useLogFieldsCatalog('svc-sig'), { wrapper })

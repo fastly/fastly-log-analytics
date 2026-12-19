@@ -8,7 +8,6 @@ import { IncompleteManifestError, ManifestRequestError } from "./dashboard/catal
 import {
   browserSource,
   dashboardCacheScope,
-  dashboardManifestCacheScope,
   type DerivedFile,
 } from "./dashboard/sources";
 import {
@@ -238,14 +237,7 @@ export function resetRangeLoaderCache(): void {
 
 export function scopedFetchJson(serviceId?: string) {
   if (!serviceId) return source.fetchJson;
-  return Object.assign(
-    (path: string, signal?: AbortSignal) => {
-      const url = new URL(path, globalThis.location?.origin ?? "http://localhost");
-      url.searchParams.set("service_id", serviceId);
-      return source.fetchJson(`${url.pathname}${url.search}`, signal);
-    },
-    { manifestCacheScope: () => dashboardManifestCacheScope("", serviceId) },
-  );
+  return source.withOptions({ serviceId }).fetchJson;
 }
 
 const fileIdentity = (scope: string, serviceId: string | undefined, dataset: string, file: ManifestFile) =>
