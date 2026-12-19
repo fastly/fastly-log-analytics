@@ -41,9 +41,9 @@ impl std::error::Error for SourceIndexError {}
 
 const LIMIT: usize = 512 * 1024;
 const PREPARING: &str = "ingest:source_index_preparing";
-const GROUPS_PER_STEP: usize = 8;
+const GROUPS_PER_STEP: usize = 24;
 const FIELD: &str = "raw_sources";
-const WORK_VCPU_MS: u64 = 40;
+const WORK_VCPU_MS: u64 = 120;
 const REQUEST_LIMIT: usize = 2 * LIMIT;
 
 #[derive(Serialize, Deserialize)]
