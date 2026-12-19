@@ -1611,6 +1611,81 @@ describe("adapter.ts domain route dispatching", () => {
         messages: [queryBudgetMsg],
       });
     });
+
+    it("compiles and dispatches POST /api/query/pipe without chunked fallback on budget error", async () => {
+      const sqlSeen: string[] = [];
+      const datasetsSeen: string[][] = [];
+      vi.mocked(ensureCloudRange).mockReset().mockImplementationOnce(async (_from, _to, _signal, datasets) => {
+        datasetsSeen.push([...(datasets ?? [])]);
+        return {
+          assertCurrent: () => {},
+          release: vi.fn(),
+          executeSql: async (sql: string) => {
+            sqlSeen.push(sql);
+            return Array.from({ length: 5 }, () => ({ status: 503 }));
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pipe: "where status >= 500 | limit 5", max_rows: 100 }),
+        }));
+        expect(res?.status).toBe(200);
+        expect(datasetsSeen).toEqual([["request"]]);
+        expect(sqlSeen.some((sql) => sql.includes("status >= 500"))).toBe(true);
+        expect((await res!.json()).row_count).toBe(5);
+
+        vi.mocked(ensureCloudRange).mockReset().mockRejectedValue(
+          new CloudBudgetError("over", { unit: "bytes", needed: 200 * MiB, limit: 64 * MiB }),
+        );
+        const overRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pipe: "where status >= 500 | limit 5", max_rows: 100 }),
+        }));
+        expect(overRes?.status).toBe(413);
+        expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+      }
+    });
+
+    it.each(["client_vitals", "client_errors"] as const)(
+      "routes dataset %s to rum with no projection and no chunked fallback on budget error",
+      async (dataset) => {
+        const calls: { datasets: string[]; columns: readonly string[] | undefined }[] = [];
+        vi.mocked(ensureCloudRange).mockReset().mockImplementationOnce(async (_from, _to, _signal, datasets, options) => {
+          calls.push({ datasets: [...(datasets ?? [])], columns: options?.projection?.columns });
+          return fakeRead(5);
+        });
+        try {
+          const okRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sql: `SELECT * FROM ${dataset} LIMIT 5`, dataset, max_rows: 100 }),
+          }));
+          expect(okRes?.status).toBe(200);
+          expect(calls).toEqual([{ datasets: ["rum"], columns: undefined }]);
+          expect((await okRes!.json()).row_count).toBe(5);
+
+          vi.mocked(ensureCloudRange).mockReset().mockRejectedValue(
+            new CloudBudgetError("over", { unit: "bytes", needed: 200 * MiB, limit: 64 * MiB }),
+          );
+          const overRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/query/pipe", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pipe: "limit 5", dataset, max_rows: 100 }),
+          }));
+          expect(overRes?.status).toBe(413);
+          expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+          expect((await overRes!.json()).detail.message).toContain("every column");
+        } finally {
+          vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+        }
+      },
+    );
   });
 
   describe("/api/sessions range loading", () => {

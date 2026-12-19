@@ -27,7 +27,7 @@ import { isCatalogHeadBehindError, ManifestRequestError } from "./manifest-error
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
 import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
-import { CUSTOM_DUCKDB_TYPES, type CustomField } from "./dashboard/summaries";
+import { type CustomField } from "./dashboard/summaries";
 import {
   bubbleupScanColumns,
   DASHBOARD_PATH,
@@ -82,12 +82,11 @@ import { handlePerformanceRequest, handlePerformanceRequestChunked, performanceS
 import { performanceRollupEligible } from "./performance-rollup";
 import { securityRollupEligible } from "./security-rollup";
 import {
-  executeCloudQuery,
-  getQueryPresets,
-  planCloudQueryScan,
-  type CloudQueryScanPlan,
-  type QueryRequest,
-} from "./query";
+  compileQueryPipeSql,
+  dispatchQueryRequest,
+  prepareCloudQueryScan,
+  type QueryAdapterDeps,
+} from "./query-adapter";
 import {
   attachRumScans,
   copyRumRequestEdgesScan,
@@ -101,7 +100,9 @@ import {
   redactRumAnalytics,
   rumWaterfallColumns,
 } from "./rum-wire";
-import { compilePipeToDuckDBSql } from "../pipe-compiler";
+import {
+  bindCloudReadContext, CloudBudgetError, cloudFileSource, cloudReadContext, ensureCloudRange,
+} from "./range-loader";
 import { buildZipBytes } from "../zip";
 import { cloudLogFieldsCatalog, cloudSchema } from "./log-fields";
 import { parseEpochMs } from "./engine-utils";
@@ -129,10 +130,6 @@ import { cloudProvisionExecute } from "./provision";
 import { cloudLogAccounting, cloudQuarantine } from "./admin-reads";
 import { cloudAdminWire, resetCronWireCache } from "./admin-wire";
 import { beginCloudLoading, type LoadingStage } from "./loading-progress";
-import {
-  bindCloudReadContext, CloudBudgetError, cloudFileSource, cloudReadContext, ensureCloudRange,
-  formatBudgetAmount,
-} from "./range-loader";
 import {
   bodyOrHeaderServiceId,
   bodyQueryOrHeaderServiceId,
@@ -1425,20 +1422,7 @@ async function cloudSectionRollup(
   }
 }
 
-const QUERY_TABLES = ["logs", "requests", "client_vitals", "client_errors"];
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
-
-/**
- * A `/api/query` scan by the prepared request: its plan, the newest-window
- * start its read covers (null for the whole range), and how to load the next
- * wider window.
- */
-type QueryScan = {
-  plan: CloudQueryScanPlan;
-  windowFrom: number | null;
-  widen(): Promise<{ read: DuckDBReadContext; windowFrom: number | null }>;
-};
-const queryScans = new WeakMap<Request, QueryScan>();
 const sessionScans = new WeakMap<
   Request,
   { loadedFromMs: number; loadRange: SessionsRangeLoader; streamRange: SessionsRangeStreamer; fullStart: string; fullEnd: string }
@@ -1544,14 +1528,13 @@ const insightsAdapterDeps: InsightsAdapterDeps = {
   runChunkedPlan,
 };
 
-function queryBudgetError(error: CloudBudgetError, columns: readonly string[] | null): CloudBudgetError {
-  const { detail } = error;
-  if (!detail) return error;
-  const reads = detail.unit === "files" ? `${formatBudgetAmount(detail.unit, detail.needed)} of log data`
-    : `${formatBudgetAmount(detail.unit, detail.needed)} of log data (${columns ? `columns: ${columns.join(", ")}` : "every column"})`;
-  return new CloudBudgetError(`Cloud query over this time range needs ${reads} but the browser scan budget is ${
-    formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range${detail.unit === "bytes" ? " or select fewer columns" : ""}`, detail);
-}
+const queryAdapterDeps: QueryAdapterDeps = {
+  assertAdapterEpoch,
+  jsonResponse,
+  loadServiceRollupFlags,
+  parseRequestParams,
+  resolveRequestMaskIpsAndRole,
+};
 
 function extractRowGroupFilters(params: Record<string, unknown>): RowGroupFilterPredicate[] {
   for (const raw of [params.filters, params.custom_filters]) {
@@ -1753,17 +1736,7 @@ async function prepareCloudScan(
     }
   }
   if (url.pathname === "/api/query/pipe" && typeof params.pipe === "string") {
-    const customNumericCols = new Set<string>([
-      ...customFields.filter((field) => field.type === "number" || field.type === "bigint").map((field) => field.id),
-      ...[...getDuckDBEngine().getCustomColumnTypes().entries()]
-        .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
-        .map(([colName]) => colName),
-    ]);
-    params.sql = compilePipeToDuckDBSql(
-      params.pipe,
-      dataset === "client_vitals" || dataset === "client_errors" ? String(dataset) : "requests",
-      customNumericCols,
-    );
+    params.sql = compileQueryPipeSql(params.pipe, dataset, customFields);
   }
   // Detail and arbitrary SQL may explicitly include their upper endpoint.
   const scanEnd = token || url.pathname === "/api/query" || url.pathname === "/api/query/pipe" ? new Date(Date.parse(end) + 1).toISOString() : end;
@@ -1799,15 +1772,6 @@ async function prepareCloudScan(
     : rumWaterfall ? rumWaterfallColumns(resolveRequestMaskIpsAndRole(request, params).maskIps)
     : scoringRoute ? scoringScanColumns(scoringRoute) : null;
   const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
-  const queryPlan = (url.pathname === "/api/query" || url.pathname === "/api/query/pipe") ? await planCloudQueryScan(params as unknown as QueryRequest, {
-    tableName: rum ? String(dataset) : "requests",
-    allowedTables: QUERY_TABLES,
-    customColumns: Object.fromEntries(customFields.map((field) => [field.id, CUSTOM_DUCKDB_TYPES[field.type]])),
-    runSql: (sql) => generation.executeSql(sql, [], request.signal),
-    signal: request.signal,
-  }) : null;
-  generation.assertCurrent();
-  assertAdapterEpoch(request, entryMetaEpoch);
   // Newest-first windows end at the range end: 1h, then 4x wider until the whole range.
   const endMs = Date.parse(end);
   const windowFromIso = (windowMs: number, minFromMs: number): string | null => {
@@ -1816,16 +1780,25 @@ async function prepareCloudScan(
   };
   const queryWindow = (step: number): string | null =>
     windowFromIso(QUERY_FIRST_WINDOW_MS * 4 ** step, Date.parse(scanStart));
-  const loadQuery = async (from: string) => {
-    assertAdapterEpoch(request, entryMetaEpoch);
-    return ensureCloudRange(from, scanEnd, request.signal, rum ? ["rum"] : ["request"], {
-      serviceId: decodedServiceId, customFields,
-      ...queryPlan?.columns && !rum ? { projection: { columns: queryPlan.columns } } : {},
-    }).catch((error: unknown) => {
-      throw error instanceof CloudBudgetError ? queryBudgetError(error, rum ? null : queryPlan?.columns ?? null) : error;
-    });
-  };
-  const firstQueryWindow = queryPlan?.newestFirst ? queryWindow(0) : null;
+  const preparedQuery = await prepareCloudQueryScan(
+    {
+      request,
+      pathname: url.pathname,
+      params,
+      rum,
+      dataset,
+      decodedServiceId,
+      customFields,
+      scanStart,
+      scanEnd,
+      entryMetaEpoch,
+      runSql: (sql) => generation.executeSql(sql, [], request.signal),
+      queryWindow,
+    },
+    queryAdapterDeps,
+  );
+  generation.assertCurrent();
+  assertAdapterEpoch(request, entryMetaEpoch);
   const rowGroupFilters: RowGroupFilterPredicate[] = isCacheCollapse && typeof params.url === "string" && params.url
     ? [{ field: "url", mode: "include", values: [params.url] }]
     : !insights && scanColumns ? extractRowGroupFilters(params) : [];
@@ -1887,7 +1860,7 @@ async function prepareCloudScan(
   const loadRange = (wider: boolean, from = firstFrom) => ensureCloudRange(
     from, scanEnd, request.signal, datasets, buildEnsureOptions(wider),
   );
-  const chunkable = !insights && !isCacheCollapse && !queryPlan && !token && !rumWaterfall && !params.network_residual;
+  const chunkable = !insights && !isCacheCollapse && !preparedQuery && !token && !rumWaterfall && !params.network_residual;
   let chunkPlan: ChunkedScanPlan | null = null;
   const fallbackOptions = buildEnsureOptions(false);
   const oomFallbackPlan = chunkable
@@ -1898,7 +1871,7 @@ async function prepareCloudScan(
         options: fallbackOptions,
       }
     : null;
-  const read = queryPlan ? await loadQuery(firstQueryWindow ?? scanStart) : await loadRange(widenFollowUp).catch((error: unknown) => {
+  const read = preparedQuery ? await preparedQuery.loadQuery(preparedQuery.firstQueryWindow ?? scanStart) : await loadRange(widenFollowUp).catch((error: unknown) => {
     // When no earlier pass loaded the window wide, its every-column read can outgrow the budget alone;
     // file-count overflows apply to the whole range regardless of column projection, so don't retry them.
     if (widenFollowUp && error instanceof CloudBudgetError && error.detail?.unit !== "files") return loadRange(false);
@@ -1980,17 +1953,7 @@ async function prepareCloudScan(
           },
         });
       }
-      if (queryPlan) {
-        let step = 0;
-        queryScans.set(prepared, {
-          plan: queryPlan,
-          windowFrom: firstQueryWindow === null ? null : Date.parse(firstQueryWindow),
-          widen: async () => {
-            const from = queryWindow(++step);
-            return { read: await loadQuery(from ?? scanStart), windowFrom: from === null ? null : Date.parse(from) };
-          },
-        });
-      }
+      if (preparedQuery) preparedQuery.attachScan(prepared);
       return prepared;
     }
     if (tokenWindow || !url.searchParams.has("start_time")) url.searchParams.set("start_time", start);
@@ -3174,57 +3137,11 @@ async function dispatchCloudRequest(
     return jsonResponse(res.body, request, undefined, res.status);
   }
 
-  if (pathname === "/api/presets" && method === "GET") {
-    const serviceId = queryOrHeaderServiceId(request, searchParams) ?? undefined;
-    const fields = await loadServiceRollupFlags(serviceId, request.signal);
-    return jsonResponse(getQueryPresets(serviceId, "logs", fields.active_log_field_ids), request);
-  }
-
-  if ((pathname === "/api/query" || pathname === "/api/query/pipe") && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    if (pathname === "/api/query/pipe" && typeof params.pipe === "string" && !params.sql) {
-      const customNumericCols = [...getDuckDBEngine().getCustomColumnTypes().entries()]
-        .filter(([, colType]) => colType === "BIGINT" || colType === "DOUBLE")
-        .map(([colName]) => colName);
-      params.sql = compilePipeToDuckDBSql(
-        params.pipe,
-        params.dataset === "client_vitals" || params.dataset === "client_errors" ? String(params.dataset) : "requests",
-        customNumericCols,
-      );
-    }
-    const { maskIps, role } = resolveMaskIpsAndRole(params);
-    const scan = queryScans.get(request);
-    const newest = scan?.plan.newestFirst;
-    const wider: DuckDBReadContext[] = [];
-    try {
-      let windowFrom = scan?.windowFrom ?? null;
-      for (;;) {
-        const windowRead = wider.at(-1);
-        const res = await executeCloudQuery(params as unknown as QueryRequest, {
-          serviceId: String(params.service_id ?? "default"),
-          maskIps,
-          role,
-          allowedTables: QUERY_TABLES,
-          tableName: params.dataset === "client_vitals" || params.dataset === "client_errors"
-            ? params.dataset : "requests",
-          runSql: (sql) => windowRead
-            ? windowRead.executeSql<Record<string, unknown>>(sql, [], request.signal) : executeSql(sql, [], request.signal),
-          // Every file holding a row at or after the window start is loaded, so those rows are exact.
-          ...newest?.ordered && windowFrom !== null ? { since: { table: newest.table, ms: windowFrom } } : {},
-        });
-        // A window answers once it fills the LIMIT or truncates; until then older rows may belong.
-        if (!scan || !newest || windowFrom === null || res.status !== 200 || !("data" in res.body) ||
-            res.body.truncated || newest.limit !== null && res.body.row_count >= newest.limit) {
-          return jsonResponse(res.body, request, undefined, res.status);
-        }
-        const next = await scan.widen();
-        wider.push(next.read);
-        windowFrom = next.windowFrom;
-      }
-    } finally {
-      for (const read of wider) read.release?.();
-    }
-  }
+  const queryResponse = await dispatchQueryRequest(
+    { request, pathname, searchParams, method, executeSql },
+    queryAdapterDeps,
+  );
+  if (queryResponse) return queryResponse;
 
   return dispatchInsightsRequest(
     {
