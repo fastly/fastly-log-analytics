@@ -41,7 +41,7 @@ make ci        # Full CI gate
 CI enforces coverage and code-quality ratchets:
 - Backend coverage floor: `--cov-fail-under=85`
 - Frontend vitest coverage floors: lines 66 / statements 65 / functions 54 / branches 52
-- Security regression count floor: `scripts/check_security_regression_count.sh`
+- Security-invariants manifest gate: `uv run python scripts/check_security_invariants.py` (`scripts/security_invariants.json`)
 - Pattern ratchet guards: `make retry-guard`, `make coalesce-guard`, `make dateparse-guard`, `make urllib-guard`, `make import-contracts`, `make secret-scan`
 
 ### Backend (`tests/`)

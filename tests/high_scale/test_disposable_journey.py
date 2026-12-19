@@ -972,6 +972,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             pg_meta.reset_pg_pool_for_tests()
 
 
+@pytest.mark.security_regression
 def test_disposable_store_helpers_reject_external_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DISPOSABLE_POSTGRES_DSN", "postgresql://user:pass@live.example/db")
     with pytest.raises(RuntimeError, match="refuses externally configured Postgres"):

@@ -12,7 +12,7 @@ from backend.provision.fastly_api import generate_capture_vcl
 FALCO_INSTALLED = shutil.which("falco") is not None
 FALCO_REQUIRED = os.environ.get("FALCO_REQUIRED") == "1"
 
-pytestmark = pytest.mark.no_postgres
+pytestmark = [pytest.mark.no_postgres, pytest.mark.security_regression]
 
 if FALCO_REQUIRED and not FALCO_INSTALLED:
     raise RuntimeError(

@@ -1,6 +1,6 @@
 import pytest
 
-pytestmark = pytest.mark.no_postgres
+pytestmark = [pytest.mark.no_postgres, pytest.mark.security_regression]
 from backend.core.catalog import FASTLY_LOG_LINE_DELIVER_MAX
 from backend.core.vcl_generator import VclSafetyError, generate_log_format, generate_traceparent_vcl, lint_log_format
 from backend.provision.fastly_api import generate_capture_vcl
