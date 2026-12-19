@@ -30,11 +30,11 @@ export function NetworkKpiGrid({
 }) {
   return (
     <div className="space-y-2">
-      {approx === true && (
-        <div className="flex items-center">
+      <div className="flex min-h-[20px] items-center">
+        {approx === true && (
           <ApproxBadge message={approxNote ?? 'Network health metrics are sampled and scaled.'} />
-        </div>
-      )}
+        )}
+      </div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
       {[
         {
