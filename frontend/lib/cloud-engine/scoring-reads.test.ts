@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { parquetFixture } from "./dashboard/test-fixtures";
 import {
+  cloudScoringPreflight,
   cloudScoringRead,
+  invalidateScoringLabelsCache,
   queryCloudScoring,
   queryCloudScoringChunked,
   SCORING_CORE_COLUMNS,
@@ -12,6 +14,7 @@ import {
   scoringRequiredAnyColumns,
   scoringScanColumns,
 } from "./scoring-reads";
+import { resetCloudMetadataCache } from "./metadata-cache";
 import { CloudBudgetError, bindCloudReadContext, cloudReadContext } from "./range-loader";
 import { useSessionRoleStore } from "@/stores/filterStore";
 
@@ -33,10 +36,12 @@ const request = (route: string) => new Request(
 beforeEach(async () => {
   useSessionRoleStore.setState({ role: "admin" });
   await engine.reset();
+  invalidateScoringLabelsCache();
+  resetCloudMetadataCache();
   settings.ids = new Set(["edge_score"]);
   settings.asked = [];
 });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); invalidateScoringLabelsCache(); });
 
 function scoringFixture(optional = false) {
   return parquetWriteBuffer({ columnData: [
@@ -501,5 +506,115 @@ describe("Cloud scoring reads", () => {
     ) as { total_scored_sessions: number; flagged: { total: number } };
     expect(Math.abs(previewChunked.total_scored_sessions - count)).toBeLessThanOrEqual(count * 0.03);
     expect(Math.abs(previewChunked.flagged.total - 102_500)).toBeLessThanOrEqual(102_500 * 0.03);
+  });
+
+  it("deduplicates concurrent and repeated /scoring/labels fetches and isolates caller aborts", async () => {
+    let labelCalls = 0;
+    let releaseFetch!: (resp: Response) => void;
+    const deferred = new Promise<Response>((resolve) => {
+      releaseFetch = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/scoring/labels")) {
+          labelCalls += 1;
+          return deferred;
+        }
+        return Response.json({}, { status: 404 });
+      }),
+    );
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = cloudScoringPreflight(new Request(request("curves"), { signal: ac1.signal }));
+    const p2 = cloudScoringPreflight(new Request(request("evaluation"), { signal: ac2.signal }));
+    await Promise.resolve();
+    ac1.abort(new DOMException("cancelled", "AbortError"));
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+
+    releaseFetch(
+      Response.json({
+        labels: [
+          { sid: "s1", label: "good" },
+          { sid: "s2", label: "bad" },
+        ],
+      }),
+    );
+    const res2 = await p2;
+    expect(res2?.status).toBe(200);
+    expect(await res2?.json()).toMatchObject({ n_good: 1, n_bad: 1, has_min_samples: false });
+
+    const res3 = await cloudScoringPreflight(request("evaluation/per-reason"));
+    expect(res3?.status).toBe(200);
+    expect(await res3?.json()).toMatchObject({ n_good: 1, n_bad: 1, has_min_samples_overall: false });
+    expect(labelCalls).toBe(1);
+
+    invalidateScoringLabelsCache("fixture-service");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/scoring/labels")) {
+          labelCalls += 1;
+          return Response.json({ labels: [{ sid: "s1", label: "good" }] });
+        }
+        return Response.json({}, { status: 404 });
+      }),
+    );
+    const res4 = await cloudScoringPreflight(request("evaluation"));
+    expect(await res4?.json()).toMatchObject({ n_good: 1, n_bad: 0 });
+    expect(labelCalls).toBe(2);
+
+    resetCloudMetadataCache();
+    const res5 = await cloudScoringPreflight(request("evaluation"));
+    expect(await res5?.json()).toMatchObject({ n_good: 1, n_bad: 0 });
+    expect(labelCalls).toBe(3);
+
+    invalidateScoringLabelsCache("fixture-service");
+    let failedOnce = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        labelCalls += 1;
+        if (!failedOnce) {
+          failedOnce = true;
+          return Response.json({}, { status: 500 });
+        }
+        return Response.json({ labels: [{ sid: "s9", label: "bad" }] });
+      }),
+    );
+    const failedRes = await cloudScoringPreflight(request("evaluation"));
+    expect(await failedRes?.json()).toMatchObject({ n_good: 0, n_bad: 0 });
+    const recoveredRes = await cloudScoringPreflight(request("evaluation"));
+    expect(await recoveredRes?.json()).toMatchObject({ n_good: 0, n_bad: 1 });
+    expect(labelCalls).toBe(5);
+  });
+
+  it("does not repopulate labels cache with an in-flight read invalidated before completion", async () => {
+    let labelCalls = 0;
+    let releaseFirst!: (resp: Response) => void;
+    const first = new Promise<Response>((resolve) => {
+      releaseFirst = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        labelCalls += 1;
+        if (labelCalls === 1) return first;
+        return Response.json({ labels: [{ sid: "fresh", label: "bad" }] });
+      }),
+    );
+
+    const inflight = cloudScoringPreflight(request("evaluation"));
+    await Promise.resolve();
+    invalidateScoringLabelsCache("fixture-service");
+    releaseFirst(Response.json({ labels: [{ sid: "stale", label: "good" }] }));
+    await inflight;
+
+    const after = await cloudScoringPreflight(request("evaluation"));
+    expect(await after?.json()).toMatchObject({ n_good: 0, n_bad: 1 });
+    expect(labelCalls).toBe(2);
   });
 });

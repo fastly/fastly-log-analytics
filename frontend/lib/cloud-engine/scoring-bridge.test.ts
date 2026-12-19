@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import scoringDefaults from "../../../catalog_data/scoring_defaults.json";
 import { cloudScoringControlBridge } from "./scoring-bridge";
+import { resetCloudMetadataCache, seedCloudMetadata } from "./metadata-cache";
+import { cloudScoringPreflight, invalidateScoringLabelsCache } from "./scoring-reads";
 import * as scoringTrain from "./scoring-train";
 
 describe("cloudScoringControlBridge", () => {
@@ -366,5 +368,90 @@ describe("cloudScoringControlBridge", () => {
       }),
     );
     expect(passthrough).toBeNull();
+  });
+
+  it("invalidates cached scoring labels after successful POST, PATCH, and DELETE label mutations", async () => {
+    resetCloudMetadataCache();
+    invalidateScoringLabelsCache();
+    seedCloudMetadata(
+      "/api/services",
+      JSON.stringify({ services: [{ service_id: "svc-1", active_log_field_ids: ["edge_score"] }] }),
+    );
+    let labelGets = 0;
+    let labelsPayload = [{ id: "l1", edge_sid: "sid-1", label: "good", created_by: "admin" }];
+    let failPost = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.endsWith("/scoring/labels") && method === "GET") {
+          labelGets += 1;
+          return Response.json({ labels: labelsPayload });
+        }
+        if (url.endsWith("/scoring/labels") && method === "POST") {
+          if (failPost) return Response.json({ error: "boom" }, { status: 500 });
+          labelsPayload = [
+            ...labelsPayload,
+            { id: "l2", edge_sid: "sid-2", label: "bad", created_by: "admin" },
+          ];
+          return Response.json({ ok: true, label: labelsPayload[1] });
+        }
+        if (url.endsWith("/scoring/labels/l1") && method === "PATCH") {
+          labelsPayload = [{ ...labelsPayload[0], label: "bad" }, labelsPayload[1]];
+          return Response.json({ ok: true, label: labelsPayload[0] });
+        }
+        if (url.endsWith("/scoring/labels/l1") && method === "DELETE") {
+          labelsPayload = [labelsPayload[1]];
+          return Response.json({ ok: true });
+        }
+        return Response.json({}, { status: 404 });
+      }),
+    );
+
+    const evalReq = () => new Request("http://localhost/api/services/svc-1/scoring/evaluation");
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 1, n_bad: 0 });
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 1, n_bad: 0 });
+    expect(labelGets).toBe(1);
+
+    await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sid: "sid-2", label: "bad" }),
+      }),
+    );
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 1, n_bad: 1 });
+    expect(labelGets).toBe(2);
+
+    await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels/l1", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: "bad" }),
+      }),
+    );
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 0, n_bad: 2 });
+    expect(labelGets).toBe(3);
+
+    await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels/l1", { method: "DELETE" }),
+    );
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 0, n_bad: 1 });
+    expect(labelGets).toBe(4);
+
+    failPost = true;
+    await cloudScoringControlBridge(
+      new Request("http://localhost/api/services/svc-1/scoring/labels", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sid: "sid-3", label: "good" }),
+      }),
+    );
+    expect(await (await cloudScoringPreflight(evalReq()))?.json()).toMatchObject({ n_good: 0, n_bad: 1 });
+    expect(labelGets).toBe(4);
+    invalidateScoringLabelsCache();
+    resetCloudMetadataCache();
   });
 });

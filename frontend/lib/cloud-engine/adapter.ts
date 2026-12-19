@@ -58,6 +58,7 @@ import {
   copyScoringScan,
   dispatchScoringControlRequest,
   dispatchScoringRead,
+  invalidateScoringLabelsCache,
   isScoringControlPath,
   isScoringPath,
   isScoringScanRoute,
@@ -226,6 +227,7 @@ let _lastBootstrapMaskIps = false;
 export function resetCloudPlatformBundleCache(): void {
   resetUsageEndpointsCache();
   resetShieldingCache();
+  invalidateScoringLabelsCache();
   _lastBootstrapSessionKey = null;
   _lastBootstrapRole = null;
   _lastBootstrapMaskIps = false;
