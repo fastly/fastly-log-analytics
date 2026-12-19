@@ -1,0 +1,32 @@
+{
+  "specs": [
+    {
+      "section": "tls_fingerprints",
+      "field": "tls_ciphers_sha",
+      "key_field": "fingerprint",
+      "key_header": "Cipher Fingerprint (SHA)",
+      "filter_column": "tls_ciphers_sha",
+      "key_max_width_class": "max-w-[200px]",
+      "limit": 20,
+      "include_uniq_ip": true,
+      "include_share_pct": false,
+      "tie_break_asc": false,
+      "reject_on_custom_client_ip": true
+    },
+    {
+      "section": "tls_ciphers",
+      "field": "tls_cipher",
+      "key_field": "cipher",
+      "key_header": "Cipher Suite",
+      "filter_column": "tls_cipher",
+      "key_max_width_class": "max-w-[260px]",
+      "limit": 20,
+      "include_uniq_ip": true,
+      "include_share_pct": true,
+      "tie_break_asc": true,
+      "require_available_column": true,
+      "reject_on_custom_client_ip": true,
+      "opt_in_field": "tls_cipher"
+    }
+  ]
+}

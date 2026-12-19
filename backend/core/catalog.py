@@ -14,11 +14,66 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any
 
+from backend.core.catalog_presentation import (
+    _COMMON_FILTER_ORDER as _COMMON_FILTER_ORDER,
+)
+from backend.core.catalog_presentation import (
+    _UI_CARD_ORDER as _UI_CARD_ORDER,
+)
+from backend.core.catalog_presentation import (
+    _UI_CATEGORY_DEFS as _UI_CATEGORY_DEFS,
+)
+from backend.core.catalog_presentation import VALID_UI_CATEGORIES
 from backend.core.presets import PRESETS
 from backend.core.system_custom_fields import (
     _CMCD_CUSTOM_FIELDS,
     _RUM_CUSTOM_FIELDS,
     _SCORING_CUSTOM_FIELDS,
+)
+from backend.core.vcl_validation import (
+    _FORBIDDEN_VCL_CONDITION_IDENTIFIERS_RE as _FORBIDDEN_VCL_CONDITION_IDENTIFIERS_RE,
+)
+from backend.core.vcl_validation import (
+    _FORBIDDEN_VCL_IDENTIFIERS_RE as _FORBIDDEN_VCL_IDENTIFIERS_RE,
+)
+from backend.core.vcl_validation import (
+    _VCL_BS_QUOTE_ERR as _VCL_BS_QUOTE_ERR,
+)
+from backend.core.vcl_validation import (
+    _VCL_CONTROL_CHAR_RE as _VCL_CONTROL_CHAR_RE,
+)
+from backend.core.vcl_validation import (
+    _VCL_DEFERRED_QUOTE_ERRS as _VCL_DEFERRED_QUOTE_ERRS,
+)
+from backend.core.vcl_validation import (
+    _VCL_FN_BOUNDARY as _VCL_FN_BOUNDARY,
+)
+from backend.core.vcl_validation import (
+    _VCL_FORBIDDEN_HEADER_COOKIE_FN_RE as _VCL_FORBIDDEN_HEADER_COOKIE_FN_RE,
+)
+from backend.core.vcl_validation import (
+    _VCL_HEX_DIGITS as _VCL_HEX_DIGITS,
+)
+from backend.core.vcl_validation import (
+    _VCL_ID_BOUNDARY as _VCL_ID_BOUNDARY,
+)
+from backend.core.vcl_validation import (
+    _VCL_PCT_ESCAPE_ERR as _VCL_PCT_ESCAPE_ERR,
+)
+from backend.core.vcl_validation import (
+    _VCL_RTIME_BOUNDARY as _VCL_RTIME_BOUNDARY,
+)
+from backend.core.vcl_validation import (
+    _VCL_TABLE_LOOKUP_RE as _VCL_TABLE_LOOKUP_RE,
+)
+from backend.core.vcl_validation import (
+    check_vcl_quotes_and_parens as check_vcl_quotes_and_parens,
+)
+from backend.core.vcl_validation import (
+    validate_vcl_custom_condition as validate_vcl_custom_condition,
+)
+from backend.core.vcl_validation import (
+    validate_vcl_log_expression as validate_vcl_log_expression,
 )
 
 FASTLY_LOG_LINE_DELIVER_MAX = 16 * 1024  # 16 KiB hard cap, silent truncation
@@ -670,91 +725,6 @@ def get_groups_for_api() -> list:
     return result
 
 
-_UI_CATEGORY_DEFS: tuple[tuple[str, str, dict[str, str]], ...] = (
-    (
-        "request",
-        "Request",
-        {
-            "bg": "bg-blue-50/60 dark:bg-blue-950/40",
-            "border": "border-blue-200/70 dark:border-blue-900/60",
-            "dot": "bg-blue-500",
-        },
-    ),
-    (
-        "cache",
-        "Cache",
-        {
-            "bg": "bg-amber-50/60 dark:bg-amber-950/40",
-            "border": "border-amber-200/70 dark:border-amber-900/60",
-            "dot": "bg-amber-500",
-        },
-    ),
-    (
-        "geo",
-        "Geography",
-        {
-            "bg": "bg-emerald-50/60 dark:bg-emerald-950/40",
-            "border": "border-emerald-200/70 dark:border-emerald-900/60",
-            "dot": "bg-emerald-500",
-        },
-    ),
-    (
-        "network",
-        "Network & Connection",
-        {
-            "bg": "bg-cyan-50/60 dark:bg-cyan-950/40",
-            "border": "border-cyan-200/70 dark:border-cyan-900/60",
-            "dot": "bg-cyan-500",
-        },
-    ),
-    (
-        "edge",
-        "Edge Infrastructure",
-        {
-            "bg": "bg-violet-50/60 dark:bg-violet-950/40",
-            "border": "border-violet-200/70 dark:border-violet-900/60",
-            "dot": "bg-violet-500",
-        },
-    ),
-    (
-        "security",
-        "Security",
-        {
-            "bg": "bg-rose-50/60 dark:bg-rose-950/40",
-            "border": "border-rose-200/70 dark:border-rose-900/60",
-            "dot": "bg-rose-500",
-        },
-    ),
-    (
-        "origin",
-        "Origin",
-        {
-            "bg": "bg-yellow-50/60 dark:bg-yellow-950/40",
-            "border": "border-yellow-200/70 dark:border-yellow-900/60",
-            "dot": "bg-yellow-500",
-        },
-    ),
-    (
-        "quic",
-        "QUIC / HTTP3",
-        {
-            "bg": "bg-indigo-50/60 dark:bg-indigo-950/40",
-            "border": "border-indigo-200/70 dark:border-indigo-900/60",
-            "dot": "bg-indigo-500",
-        },
-    ),
-    (
-        "io",
-        "Image Optimization",
-        {
-            "bg": "bg-fuchsia-50/60 dark:bg-fuchsia-950/40",
-            "border": "border-fuchsia-200/70 dark:border-fuchsia-900/60",
-            "dot": "bg-fuchsia-500",
-        },
-    ),
-)
-
-
 def iter_logged_catalog_entries() -> list[dict[str, Any]]:
     """Return logged catalog entries ordered strictly by immutable ``wire_slot``."""
     return sorted(
@@ -787,107 +757,6 @@ def get_materialized_cf_specs() -> dict[str, str]:
         if isinstance(entry.get("materialized_cf"), str)
     }
 
-
-_UI_CARD_ORDER: dict[str, int] = {
-    fid: idx
-    for idx, fid in enumerate(
-        (
-            "ip",
-            "asn",
-            "host",
-            "url",
-            "method",
-            "status",
-            "cache",
-            "proto",
-            "ua",
-            "referer",
-            "resp_header_content_encoding",
-            "ttl",
-            "age",
-            "hits",
-            "digest",
-            "city",
-            "region",
-            "country",
-            "metro",
-            "tcp_rtt",
-            "transport",
-            "ploss",
-            "rtt_min",
-            "rtt_var",
-            "retrans",
-            "c_speed",
-            "c_type",
-            "delivery_rate",
-            "data_segs_out",
-            "pop",
-            "backend",
-            "edge",
-            "server_region",
-            "tls",
-            "is_ipv6",
-            "conn_requests",
-            "_bot_name",
-            "_ngwaf_bot_name",
-            "waf_sig_ind",
-            "edge_score_reason_ind",
-            "waf",
-            "waf_resp",
-            "waf_ms",
-            "p_type",
-            "p_desc",
-            "ja3",
-            "ja4",
-            "tls_ciphers_sha",
-            "tls_cipher",
-            "ottfb",
-            "ottlb",
-            "ost",
-            "obytes",
-            "oip",
-            "oretries",
-            "bw",
-            "q_rtt",
-            "q_rtt_var",
-            "q_lost",
-            "q_cwnd",
-            "io_input_format",
-            "io_output_format",
-        )
-    )
-}
-
-_COMMON_FILTER_ORDER: dict[str, int] = {
-    fid: idx
-    for idx, fid in enumerate(
-        (
-            "ip",
-            "url",
-            "host",
-            "method",
-            "status",
-            "ua",
-            "country",
-            "city",
-            "asn",
-            "p_type",
-            "p_desc",
-            "ja4",
-            "ja3",
-            "tls_cipher",
-            "cache",
-            "edge",
-            "pop",
-            "backend",
-            "proto",
-            "tls",
-            "referer",
-            "waf",
-            "waf_resp",
-        )
-    )
-}
 
 _HS_FIELD_DIM_ORDER: dict[str, int] = {
     fid: idx
@@ -1073,13 +942,12 @@ def get_cloud_ip_sketch_fields() -> list[str]:
 
 def _categories_for_key(key: str) -> list[dict[str, Any]]:
     by_cat: dict[str, list[tuple[int, str]]] = {}
-    valid_categories = {cat_id for cat_id, _, _ in _UI_CATEGORY_DEFS}
     for idx, entry in enumerate(LOG_FIELD_CATALOG):
         cat = entry.get(key)
         if key == "dashboard_category" and cat is None and entry.get("dashboard_cloud_only"):
             cat = entry.get("cloud_card_category")
         if cat is not None:
-            if not isinstance(cat, str) or cat not in valid_categories:
+            if not isinstance(cat, str) or cat not in VALID_UI_CATEGORIES:
                 raise ValueError(f"{entry['id']}: invalid {key}: {cat!r}")
             by_cat.setdefault(str(cat), []).append((idx, str(entry["id"])))
     result: list[dict[str, Any]] = []
@@ -1423,161 +1291,6 @@ def get_numeric_query_columns() -> frozenset[str]:
 
 
 _BUILTIN_FIELD_NAMES = frozenset(f["id"] for f in LOG_FIELD_CATALOG)
-
-_VCL_CONTROL_CHAR_RE = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
-_VCL_RTIME_BOUNDARY = r"(?<=\dms)|(?<=\d\.ms)|(?<=\d[smhdwy])|(?<=\d\.[smhdwy])"
-_VCL_FN_BOUNDARY = rf"(?:(?<![a-zA-Z0-9_.])(?<![a-zA-Z0-9_]-)|{_VCL_RTIME_BOUNDARY})"
-_VCL_ID_BOUNDARY = rf"(?:(?<![a-zA-Z0-9_])|{_VCL_RTIME_BOUNDARY})"
-_VCL_TABLE_LOOKUP_RE = re.compile(
-    rf"{_VCL_FN_BOUNDARY}(table\s*\.\s*(?:lookup\w*|contains))\b",
-    re.IGNORECASE,
-)
-_VCL_FORBIDDEN_HEADER_COOKIE_FN_RE = re.compile(
-    rf"{_VCL_FN_BOUNDARY}"
-    r"(header\s*\.\s*(?:filter_except|filter|get|set|unset)"
-    r"|setcookie\s*\.\s*[a-zA-Z_]\w*)\b",
-    re.IGNORECASE,
-)
-_FORBIDDEN_VCL_IDENTIFIERS_RE = re.compile(
-    r"("
-    rf"{_VCL_ID_BOUNDARY}(?:fos_credentials|session_scoring_secrets|cdn_auth|auth_fail_rc|auth_fail_pb"
-    r"|fla_fos_credentials|fla_fos_buckets|fla_front_auth|fastly-key|authorization)\b"
-    r"|x-edge-scorer-auth"
-    r"|x-fastly-key"
-    r"|x-fla-(?!sample-prob(?![\w-]))"
-    r"|(?:req|bereq|resp|beresp|obj)\.http\.(?:cookie|set-cookie)(?=\b|:)"
-    r")",
-    re.IGNORECASE,
-)
-_FORBIDDEN_VCL_CONDITION_IDENTIFIERS_RE = re.compile(
-    r"("
-    rf"{_VCL_ID_BOUNDARY}(?:fos_credentials|session_scoring_secrets|cdn_auth|auth_fail_rc|auth_fail_pb"
-    r"|fla_fos_credentials|fla_fos_buckets|fla_front_auth|fastly-key|authorization)\b"
-    r"|x-edge-scorer-auth"
-    r"|x-fastly-key"
-    r"|x-fla-(?!sample-prob(?![\w-]))"
-    r"|(?:req|bereq|resp|beresp|obj)\.http\.cookie(?=\b|:)"
-    r"|(?:resp|beresp|obj)\.http\.set-cookie(?=\b|:)"
-    r")",
-    re.IGNORECASE,
-)
-_VCL_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-
-
-_VCL_PCT_ESCAPE_ERR = "must not contain percent-encoded hex escapes in VCL string literals"
-_VCL_BS_QUOTE_ERR = 'Backslash-escaped quotes (\\") are not permitted inside VCL string literals'
-_VCL_DEFERRED_QUOTE_ERRS = (_VCL_PCT_ESCAPE_ERR, _VCL_BS_QUOTE_ERR)
-
-
-def check_vcl_quotes_and_parens(expr: str) -> str | None:
-    """Verify balanced Fastly VCL double quotes, balanced parens outside quotes, and no bare backslashes."""
-    in_quotes = False
-    prev_backslash_in_quotes = False
-    has_pct_escape = False
-    has_backslash_quote = False
-    paren_depth = 0
-    for idx, ch in enumerate(expr):
-        if ch == '"':
-            if in_quotes and prev_backslash_in_quotes:
-                has_backslash_quote = True
-            in_quotes = not in_quotes
-            prev_backslash_in_quotes = False
-        elif in_quotes:
-            if ch == "%" and idx + 2 < len(expr):
-                c1, c2 = expr[idx + 1], expr[idx + 2]
-                if (c1 in _VCL_HEX_DIGITS and c2 in _VCL_HEX_DIGITS) or (
-                    c1 in ("u", "U") and (c2 == "{" or c2 in _VCL_HEX_DIGITS)
-                ):
-                    has_pct_escape = True
-            prev_backslash_in_quotes = ch == "\\"
-        else:
-            if ch == "\\":
-                if expr.endswith("\\"):
-                    return "must not end with a trailing backslash"
-                return "must not contain backslashes outside double quotes"
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                paren_depth -= 1
-                if paren_depth < 0:
-                    return "contains unbalanced parentheses"
-    if expr.endswith("\\"):
-        return "must not end with a trailing backslash"
-    if in_quotes:
-        return "contains unbalanced double quotes"
-    if paren_depth != 0:
-        return "contains unbalanced parentheses"
-    if has_backslash_quote:
-        return _VCL_BS_QUOTE_ERR
-    if has_pct_escape:
-        return _VCL_PCT_ESCAPE_ERR
-    return None
-
-
-def validate_vcl_log_expression(expr: str, *, field_name: str = "vcl_log_expression") -> list[str]:
-    """Validate a custom-field VCL log expression against syntax breakout and secret exfiltration."""
-    if not isinstance(expr, str) or not expr.strip():
-        return [f"'{field_name}' must not be empty"]
-    errors: list[str] = []
-    if len(expr) > 512:
-        errors.append(f"'{field_name}' must be ≤ 512 characters (got {len(expr)})")
-    if "\n" in expr:
-        errors.append(f"'{field_name}' must not contain raw newlines")
-    if ";" in expr:
-        errors.append(f"'{field_name}' must not contain semicolons (;)")
-    if "//" in expr or "/*" in expr or "*/" in expr or "#" in expr:
-        errors.append(f"'{field_name}' must not contain VCL comments (//, /*, */, or #)")
-    if "\r" in expr or "\x00" in expr or _VCL_CONTROL_CHAR_RE.search(expr):
-        errors.append(f"'{field_name}' must not contain carriage returns, NUL, or control characters")
-    if "${" in expr or "%{" in expr or "}V" in expr or "{" in expr or "}" in expr:
-        errors.append(f"'{field_name}' must not contain braces or template markers ({{, }}, }}V, ${{, %{{)")
-    if "'" in expr:
-        errors.append(f"'{field_name}' must use double quotes, not single quotes")
-    quote_paren_err = check_vcl_quotes_and_parens(expr)
-    if quote_paren_err:
-        errors.append(f"'{field_name}' {quote_paren_err}")
-    if _VCL_TABLE_LOOKUP_RE.search(expr):
-        errors.append(f"'{field_name}' must not call table.lookup(...)")
-    if m := _VCL_FORBIDDEN_HEADER_COOKIE_FN_RE.search(expr):
-        errors.append(f"'{field_name}' must not call '{m.group(1)}(...)'")
-    if m := _FORBIDDEN_VCL_IDENTIFIERS_RE.search(expr):
-        errors.append(f"'{field_name}' must not reference sensitive dictionary or header '{m.group(1)}'")
-    return errors
-
-
-def validate_vcl_custom_condition(condition: str | None, *, field_name: str = "custom_condition") -> str | None:
-    """Validate a VCL boolean condition embedded inside ``if (<condition>)``."""
-    if condition is None:
-        return None
-    if not isinstance(condition, str):
-        return f"'{field_name}' must be a string"
-    if "\n" in condition or "\r" in condition or "\x00" in condition or _VCL_CONTROL_CHAR_RE.search(condition):
-        return f"'{field_name}' must be a single-line VCL boolean expression without control characters"
-    raw = condition.strip()
-    if not raw:
-        return None
-    if len(raw) > 2048:
-        return f"'{field_name}' exceeds maximum length of 2048 characters"
-    if ";" in raw:
-        return f"'{field_name}' must not contain semicolons (;)"
-    if "${" in raw or "%{" in raw or "}V" in raw or "{" in raw or "}" in raw:
-        return f"'{field_name}' must not contain braces or template markers ({{, }}, }}V, ${{, %{{)"
-    if "'" in raw:
-        return f"'{field_name}' must use double quotes, not single quotes"
-    if "//" in raw or "/*" in raw or "*/" in raw or "#" in raw:
-        return f"'{field_name}' must not contain VCL comments (//, /*, */, or #)"
-    quote_paren_err = check_vcl_quotes_and_parens(raw)
-    if quote_paren_err and quote_paren_err not in _VCL_DEFERRED_QUOTE_ERRS:
-        return f"'{field_name}' {quote_paren_err}"
-    if _VCL_TABLE_LOOKUP_RE.search(raw):
-        return f"'{field_name}' must not call table.lookup(...)"
-    if m := _VCL_FORBIDDEN_HEADER_COOKIE_FN_RE.search(raw):
-        return f"'{field_name}' must not call '{m.group(1)}(...)'"
-    if quote_paren_err:
-        return f"'{field_name}' {quote_paren_err}"
-    if m := _FORBIDDEN_VCL_CONDITION_IDENTIFIERS_RE.search(raw):
-        return f"'{field_name}' must not reference sensitive dictionary or header '{m.group(1)}'"
-    return None
 
 
 def _parse_strict_custom_field_int(
@@ -1927,29 +1640,251 @@ if __name__ not in _sys.modules:
     _sys.modules[__name__] = _types.ModuleType(__name__)
 
 
+def _is_non_bool_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 @dataclass(frozen=True, slots=True)
-class LogField:
-    """One row of the field catalog (frozen + slotted typed read view)."""
+class Semantic:
+    """Identity, grouping, typing, and dependency metadata for a catalog field."""
 
     code: str
     label: str
     group: Group
     storage_kind: SqlType
     description: str = ""
-    vcl: str | None = None
-    typical_bytes: int = 0
+    query_type: str | None = None
+    pii: bool = False
+    pii_kind: str | None = None
     required_by: tuple[str, ...] = ()
+    required_any_fields: tuple[str, ...] = ()
+    requires_capability: str | None = None
+    prereq_message: str | None = None
+    csv_source_field: str | None = None
+    round_to_int: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not self.code:
+            raise ValueError("Semantic.code must be a non-empty string")
+        if not isinstance(self.label, str) or not self.label:
+            raise ValueError(f"{self.code}: Semantic.label must be a non-empty string")
+        if not isinstance(self.group, Group):
+            raise ValueError(f"{self.code}: Semantic.group must be a Group")
+        if not isinstance(self.storage_kind, SqlType):
+            raise ValueError(f"{self.code}: Semantic.storage_kind must be a SqlType")
+        if not isinstance(self.pii, bool):
+            raise ValueError(f"{self.code}: Semantic.pii must be a boolean")
+        if self.pii_kind not in (None, "ip", "session"):
+            raise ValueError(f"{self.code}: unsupported pii_kind {self.pii_kind!r}")
+        if self.pii_kind is not None and not self.pii:
+            raise ValueError(f"{self.code}: pii_kind requires pii=True")
+
+
+@dataclass(frozen=True, slots=True)
+class Capture:
+    """VCL log-emission, wire-slot, truncation, and edge-capture settings for a field."""
+
+    vcl: str | None = None
+    vcl_format: str | None = None
+    wire_slot: int | None = None
+    typical_bytes: int = 0
     substr_cap: int | None = None
+    edge_capture: tuple[str, str] | None = None
+    edge_http_header: str | None = None
+    default_limit: int | None = None
+    origin_timing_hook: bool = False
+    enum_encode: Mapping[str, str] | None = None
+    enum_encode_table: str | None = None
     individually_toggleable: bool = False
     default_off: bool = False
+
+    def __post_init__(self) -> None:
+        if not _is_non_bool_int(self.typical_bytes) or self.typical_bytes < 0:
+            raise ValueError(f"Capture.typical_bytes must be a non-negative integer, got {self.typical_bytes!r}")
+        if self.wire_slot is not None and (not _is_non_bool_int(self.wire_slot) or self.wire_slot < 0):
+            raise ValueError(f"Capture.wire_slot must be a non-negative integer, got {self.wire_slot!r}")
+        if self.default_limit is not None and (not _is_non_bool_int(self.default_limit) or self.default_limit <= 0):
+            raise ValueError(f"Capture.default_limit must be a positive integer, got {self.default_limit!r}")
+        if self.substr_cap is not None and (not _is_non_bool_int(self.substr_cap) or self.substr_cap <= 0):
+            raise ValueError(f"Capture.substr_cap must be a positive integer, got {self.substr_cap!r}")
+        if self.edge_capture is not None:
+            if (
+                not isinstance(self.edge_capture, tuple)
+                or len(self.edge_capture) != 2
+                or not all(isinstance(part, str) and part for part in self.edge_capture)
+            ):
+                raise ValueError("Capture.edge_capture must be a (key, expr) tuple of non-empty strings")
+        if self.enum_encode is not None:
+            if not isinstance(self.enum_encode, Mapping) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in self.enum_encode.items()
+            ):
+                raise ValueError("Capture.enum_encode must be a mapping of string keys to string codes")
+            if not isinstance(self.enum_encode, MappingProxyType):
+                object.__setattr__(self, "enum_encode", MappingProxyType(dict(self.enum_encode)))
+        if self.enum_encode_table is not None and self.enum_encode is None:
+            raise ValueError("Capture.enum_encode_table requires enum_encode")
+
+
+@dataclass(frozen=True, slots=True)
+class HighScale:
+    """ClickHouse materialization and High-Scale dimension/bucket metadata."""
+
+    materialized_cf: str | None = None
+    hs_dimension_col: str | None = None
+    hs_extra_agg_dim: bool = False
+    hs_dashboard_bucket_group: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.materialized_cf is not None and (not isinstance(self.materialized_cf, str) or not self.materialized_cf):
+            raise ValueError("HighScale.materialized_cf must be a non-empty string")
+        if self.hs_dimension_col is not None and (
+            not isinstance(self.hs_dimension_col, str) or not self.hs_dimension_col
+        ):
+            raise ValueError("HighScale.hs_dimension_col must be a non-empty string")
+        if self.hs_dashboard_bucket_group is not None and (
+            not _is_non_bool_int(self.hs_dashboard_bucket_group) or self.hs_dashboard_bucket_group < 0
+        ):
+            raise ValueError(
+                f"HighScale.hs_dashboard_bucket_group must be a non-negative integer, got {self.hs_dashboard_bucket_group!r}"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class Cloud:
+    """Cloud summary, sketch, rollup, and card-placement metadata."""
+
+    summary: bool = False
+    categorical_rollup: str | None = None
+    ip_sketch: bool = False
+    ip_sketch_order: int | None = None
+    card_category: str | None = None
+    dashboard_cloud_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.dashboard_cloud_only, bool):
+            raise ValueError("Cloud.dashboard_cloud_only must be a boolean")
+        if self.ip_sketch_order is not None and (
+            not _is_non_bool_int(self.ip_sketch_order) or self.ip_sketch_order < 0
+        ):
+            raise ValueError(f"Cloud.ip_sketch_order must be a non-negative integer, got {self.ip_sketch_order!r}")
+        if self.ip_sketch_order is not None and not self.ip_sketch:
+            raise ValueError("Cloud.ip_sketch_order requires ip_sketch=True")
+        if self.categorical_rollup is not None and self.categorical_rollup != "categorical_count_v1":
+            raise ValueError(f"Cloud.categorical_rollup unsupported: {self.categorical_rollup!r}")
+        if self.card_category is not None and self.card_category not in VALID_UI_CATEGORIES:
+            raise ValueError(f"Cloud.card_category invalid: {self.card_category!r}")
+        if self.dashboard_cloud_only and not self.card_category:
+            raise ValueError("Cloud.dashboard_cloud_only requires card_category")
+
+
+@dataclass(frozen=True, slots=True)
+class Presentation:
+    """Dashboard category, filter placement, formatting, and help-text metadata."""
+
+    dashboard_category: str | None = None
+    filter_common: bool = False
+    filter_label: str | None = None
     formatter: str | None = None
     unit: str | None = None
     precision: int | None = None
     note: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.dashboard_category is not None and self.dashboard_category not in VALID_UI_CATEGORIES:
+            raise ValueError(f"Presentation.dashboard_category invalid: {self.dashboard_category!r}")
+        if self.precision is not None and (not _is_non_bool_int(self.precision) or self.precision < 0):
+            raise ValueError(f"Presentation.precision must be a non-negative integer, got {self.precision!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class LogField:
+    """One row of the field catalog (frozen + slotted typed read view)."""
+
+    semantic: Semantic
+    capture: Capture
+    high_scale: HighScale
+    cloud: Cloud
+    presentation: Presentation
+
+    def __post_init__(self) -> None:
+        if self.capture.vcl is not None and self.capture.wire_slot is None:
+            raise ValueError(f"{self.semantic.code}: logged field must declare wire_slot")
+        if self.cloud.categorical_rollup is not None and (
+            self.semantic.storage_kind != SqlType.VARCHAR
+            or self.semantic.query_type not in (None, "VARCHAR")
+            or self.capture.wire_slot is None
+            or not 0 <= self.capture.wire_slot < 255
+            or not self.capture.vcl
+        ):
+            raise ValueError(f"{self.semantic.code}: unsupported categorical rollup or source coverage")
+        if self.cloud.dashboard_cloud_only and (
+            not self.capture.vcl or self.semantic.group in (Group.VIRTUAL, Group.METRICS, Group.INTERNAL)
+        ):
+            raise ValueError(f"{self.semantic.code}: dashboard_cloud_only requires a logged Cloud card")
+
+    @property
+    def code(self) -> str:
+        return self.semantic.code
+
+    @property
+    def label(self) -> str:
+        return self.semantic.label
+
+    @property
+    def group(self) -> Group:
+        return self.semantic.group
+
+    @property
+    def storage_kind(self) -> SqlType:
+        return self.semantic.storage_kind
+
+    @property
+    def description(self) -> str:
+        return self.semantic.description
+
+    @property
+    def vcl(self) -> str | None:
+        return self.capture.vcl
+
+    @property
+    def typical_bytes(self) -> int:
+        return self.capture.typical_bytes
+
+    @property
+    def required_by(self) -> tuple[str, ...]:
+        return self.semantic.required_by
+
+    @property
+    def substr_cap(self) -> int | None:
+        return self.capture.substr_cap
+
+    @property
+    def individually_toggleable(self) -> bool:
+        return self.capture.individually_toggleable
+
+    @property
+    def default_off(self) -> bool:
+        return self.capture.default_off
+
+    @property
+    def formatter(self) -> str | None:
+        return self.presentation.formatter
+
+    @property
+    def unit(self) -> str | None:
+        return self.presentation.unit
+
+    @property
+    def precision(self) -> int | None:
+        return self.presentation.precision
+
+    @property
+    def note(self) -> str | None:
+        return self.presentation.note
+
     @property
     def is_derived(self) -> bool:
-        return self.vcl is None
+        return self.capture.vcl is None
 
 
 _SUBSTR_RE = re.compile(r"substr\([^,]+,\s*0,\s*(\d+)\)")
@@ -1982,22 +1917,72 @@ def _field_from_dict(d: Mapping[str, Any]) -> LogField:
     raw_group = d.get("group")
     vcl_raw = d.get("vcl")
     vcl: str | None = None if vcl_raw is None else str(vcl_raw)
+    raw_edge_capture = d.get("edge_capture")
+    edge_capture = (str(raw_edge_capture[0]), str(raw_edge_capture[1])) if raw_edge_capture is not None else None
+    raw_hs_dim = d.get("hs_dimension_col")
+    hs_dim = code if raw_hs_dim is True else _opt_str(raw_hs_dim) if raw_hs_dim else None
+    raw_enum_encode = d.get("enum_encode")
+    enum_encode = (
+        MappingProxyType({str(k): str(v) for k, v in raw_enum_encode.items()})
+        if isinstance(raw_enum_encode, Mapping)
+        else None
+    )
+    pii_kind = _opt_str(d.get("pii_kind"))
     return LogField(
-        code=code,
-        label=str(d.get("label", code)),
-        group=Group.from_legacy(raw_group if raw_group is None else str(raw_group)),
-        storage_kind=SqlType(str(d["sql_type"])),
-        description=str(d.get("description", "")),
-        vcl=vcl,
-        typical_bytes=int(d.get("typical_bytes", 0) or 0),
-        required_by=tuple(str(x) for x in (d.get("required_by") or ())),
-        substr_cap=_detect_substr_cap(vcl),
-        individually_toggleable=bool(d.get("individually_toggleable", False)),
-        default_off=bool(d.get("default_off", False)),
-        formatter=_opt_str(d.get("formatter")),
-        unit=_opt_str(d.get("unit")),
-        precision=_opt_int(d.get("precision")),
-        note=_opt_str(d.get("note")),
+        semantic=Semantic(
+            code=code,
+            label=str(d.get("label", code)),
+            group=Group.from_legacy(raw_group if raw_group is None else str(raw_group)),
+            storage_kind=SqlType(str(d["sql_type"])),
+            description=str(d.get("description", "")),
+            query_type=_opt_str(d.get("cloud_duckdb_type")),
+            pii=bool(d.get("pii", False)) or pii_kind is not None,
+            pii_kind=pii_kind,
+            required_by=tuple(str(x) for x in (d.get("required_by") or ())),
+            required_any_fields=tuple(str(x) for x in (d.get("required_any_fields") or ())),
+            requires_capability=_opt_str(d.get("requires_capability")),
+            prereq_message=_opt_str(d.get("prereq_message")),
+            csv_source_field=_opt_str(d.get("csv_source_field")),
+            round_to_int=bool(d.get("round_to_int", False)),
+        ),
+        capture=Capture(
+            vcl=vcl,
+            vcl_format=_opt_str(getattr(d, "_vcl_format_override", None)),
+            wire_slot=_opt_int(d.get("wire_slot")),
+            typical_bytes=int(d.get("typical_bytes", 0) or 0),
+            substr_cap=_detect_substr_cap(vcl),
+            edge_capture=edge_capture,
+            edge_http_header=_opt_str(d.get("edge_http_header")),
+            default_limit=_opt_int(d.get("default_limit")),
+            origin_timing_hook=bool(d.get("origin_timing_hook", False)),
+            enum_encode=enum_encode,
+            enum_encode_table=_opt_str(d.get("enum_encode_table")),
+            individually_toggleable=bool(d.get("individually_toggleable", False)),
+            default_off=bool(d.get("default_off", False)),
+        ),
+        high_scale=HighScale(
+            materialized_cf=_opt_str(d.get("materialized_cf")),
+            hs_dimension_col=hs_dim,
+            hs_extra_agg_dim=bool(d.get("hs_extra_agg_dim", False)),
+            hs_dashboard_bucket_group=_opt_int(d.get("hs_dashboard_bucket_group")),
+        ),
+        cloud=Cloud(
+            summary=bool(d.get("cloud_summary", False)),
+            categorical_rollup=_opt_str(d.get("categorical_rollup")),
+            ip_sketch=bool(d.get("cloud_ip_sketch", False)),
+            ip_sketch_order=_opt_int(d.get("cloud_ip_sketch_order")),
+            card_category=_opt_str(d.get("cloud_card_category")),
+            dashboard_cloud_only=bool(d.get("dashboard_cloud_only", False)),
+        ),
+        presentation=Presentation(
+            dashboard_category=_opt_str(d.get("dashboard_category")),
+            filter_common=bool(d.get("filter_common", False)),
+            filter_label=_opt_str(d.get("filter_label")),
+            formatter=_opt_str(d.get("formatter")),
+            unit=_opt_str(d.get("unit")),
+            precision=_opt_int(d.get("precision")),
+            note=_opt_str(d.get("note")),
+        ),
     )
 
 

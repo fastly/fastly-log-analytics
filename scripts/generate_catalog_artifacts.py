@@ -24,6 +24,8 @@ CAPABILITIES_TS_PATH = ROOT / "frontend" / "lib" / "generated" / "capabilities.g
 CAPABILITIES_RUST_PATH = ROOT / "compute" / "cloud" / "src" / "capabilities_generated.rs"
 REQUEST_SCHEMA_SQL_PATH = ROOT / "backend" / "high_scale" / "sql" / "request_schema.sql"
 RUM_SCHEMA_PATH = ROOT / "catalog_data" / "rum_schema.json"
+SECURITY_BREAKDOWNS_PATH = ROOT / "catalog_data" / "security_breakdowns.json"
+SECURITY_BREAKDOWNS_TS_PATH = ROOT / "frontend" / "lib" / "cloud-engine" / "security-breakdowns.ts"
 DUCKDB_TS_PATH = ROOT / "frontend" / "lib" / "cloud-engine" / "dashboard" / "duckdb.ts"
 _CF_MAT_BLOCK_RE = re.compile(r"(?ms)^-- CF_MATERIALIZED_BEGIN\n.*?^-- CF_MATERIALIZED_END$")
 
@@ -533,6 +535,54 @@ def _replace_rum_duckdb_maps(duckdb_ts: str) -> str:
     return pattern.sub(rendered, duckdb_ts, count=1)
 
 
+def _ts_single_quoted(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
+    return f"'{escaped}'"
+
+
+def _render_security_breakdown_specs() -> str:
+    data = json.loads(SECURITY_BREAKDOWNS_PATH.read_text(encoding="utf-8"))
+    specs = data.get("specs")
+    if not isinstance(specs, list) or not specs:
+        raise ValueError("catalog_data/security_breakdowns.json must contain a non-empty 'specs' list")
+    lines = ["export const SECURITY_SHARED_BREAKDOWN_SPECS = {"]
+    for entry in specs:
+        if not isinstance(entry, dict):
+            raise ValueError("security breakdown spec must be an object")
+        section = str(entry["section"])
+        lines.append(f"  {section}: {{")
+        lines.append(f"    section: {_ts_single_quoted(section)},")
+        lines.append(f"    field: {_ts_single_quoted(str(entry['field']))},")
+        lines.append(f"    keyField: {_ts_single_quoted(str(entry['key_field']))},")
+        lines.append(f"    keyHeader: {_ts_single_quoted(str(entry['key_header']))},")
+        lines.append(f"    filterColumn: {_ts_single_quoted(str(entry['filter_column']))},")
+        if "key_max_width_class" in entry:
+            lines.append(f"    keyMaxWidthClass: {_ts_single_quoted(str(entry['key_max_width_class']))},")
+        lines.append(f"    limit: {int(entry['limit'])},")
+        lines.append(f"    includeUniqIp: {str(bool(entry['include_uniq_ip'])).lower()},")
+        lines.append(f"    includeSharePct: {str(bool(entry['include_share_pct'])).lower()},")
+        lines.append(f"    tieBreakAsc: {str(bool(entry['tie_break_asc'])).lower()},")
+        if "require_available_column" in entry:
+            lines.append(f"    requireAvailableColumn: {str(bool(entry['require_available_column'])).lower()},")
+        lines.append(f"    rejectOnCustomClientIp: {str(bool(entry['reject_on_custom_client_ip'])).lower()},")
+        if "opt_in_field" in entry:
+            lines.append(f"    optInField: {_ts_single_quoted(str(entry['opt_in_field']))},")
+        lines.append("  },")
+    lines.append("} as const satisfies Record<string, SharedSecurityBreakdownSpec>;")
+    return "\n".join(lines)
+
+
+def _replace_security_breakdown_specs(ts_text: str) -> str:
+    rendered = _render_security_breakdown_specs()
+    pattern = re.compile(
+        r"export const SECURITY_SHARED_BREAKDOWN_SPECS = \{.*?\n\} as const satisfies Record<string, SharedSecurityBreakdownSpec>;",
+        re.S,
+    )
+    if not pattern.search(ts_text):
+        raise ValueError(f"SECURITY_SHARED_BREAKDOWN_SPECS not found in {SECURITY_BREAKDOWNS_TS_PATH}")
+    return pattern.sub(lambda _m: rendered, ts_text, count=1)
+
+
 def _render_cf_materialized_block() -> str:
     from backend.core.clickhouse import client as ch_client
 
@@ -599,6 +649,8 @@ def main() -> int:
     sql_text = REQUEST_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
     duckdb_text = DUCKDB_TS_PATH.read_text(encoding="utf-8")
     rendered_duckdb = _replace_rum_duckdb_maps(duckdb_text)
+    security_breakdowns_text = SECURITY_BREAKDOWNS_TS_PATH.read_text(encoding="utf-8")
+    rendered_security_breakdowns = _replace_security_breakdown_specs(security_breakdowns_text)
     if not _CF_MAT_BLOCK_RE.search(sql_text):
         print(
             f"Missing CF_MATERIALIZED_BEGIN/END markers in {REQUEST_SCHEMA_SQL_PATH.relative_to(ROOT)}", file=sys.stderr
@@ -631,6 +683,12 @@ def main() -> int:
         if duckdb_text != rendered_duckdb:
             print(f"stale generated RUM DuckDB maps: {DUCKDB_TS_PATH.relative_to(ROOT)}", file=sys.stderr)
             return 1
+        if security_breakdowns_text != rendered_security_breakdowns:
+            print(
+                f"stale generated security breakdown specs: {SECURITY_BREAKDOWNS_TS_PATH.relative_to(ROOT)}",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     TS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -641,6 +699,8 @@ def main() -> int:
         REQUEST_SCHEMA_SQL_PATH.write_text(rendered_sql, encoding="utf-8")
     if duckdb_text != rendered_duckdb:
         DUCKDB_TS_PATH.write_text(rendered_duckdb, encoding="utf-8")
+    if security_breakdowns_text != rendered_security_breakdowns:
+        SECURITY_BREAKDOWNS_TS_PATH.write_text(rendered_security_breakdowns, encoding="utf-8")
     return 0
 
 
