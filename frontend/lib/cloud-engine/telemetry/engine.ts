@@ -34,12 +34,15 @@ import {
   type OpsKind,
 } from "./kinds";
 import {
+  INGEST_DAY_FOLD_PREFIX,
   OpsRangeUnsupportedError,
   clearOpsDecodedCache,
   deleteDecodedParquet,
+  getCachedIngestFold,
   loadDecodedParquet,
   loadFosDeletionsFileFold,
   loadIngestFileFold,
+  setCachedIngestFold,
 } from "./decoded-cache";
 import {
   FOS_DELETION_COLUMNS,
@@ -106,6 +109,19 @@ export type OpsSource = {
   ) => Promise<IngestLifecycleFold | null>;
   writeIngestFold?: (
     key: string,
+    fold: IngestLifecycleFold,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  readIngestDayFold?: (
+    dir: string,
+    mode: string,
+    expectedSig: string,
+    signal?: AbortSignal,
+  ) => Promise<IngestLifecycleFold | null>;
+  writeIngestDayFold?: (
+    dir: string,
+    mode: string,
+    expectedSig: string,
     fold: IngestLifecycleFold,
     signal?: AbortSignal,
   ) => Promise<void>;
@@ -941,6 +957,13 @@ interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; max
   readPersistedFold?: (key: string, signal?: AbortSignal) => Promise<TFold | null>;
   readPersistedForFile?: (file: ManifestFile, signal?: AbortSignal) => Promise<TFold | null>;
   writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
+  dayFold?: {
+    fileMode: (file: ManifestFile) => "full" | "raw" | "raw-no-del";
+    getCached: (scope: string, key: string) => TFold | undefined;
+    setCached: (scope: string, key: string, fold: TFold) => void;
+    read?: (dir: string, mode: string, expectedSig: string, signal?: AbortSignal) => Promise<TFold | null>;
+    write?: (dir: string, mode: string, expectedSig: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
+  };
 }
 
 const OPS_MANIFEST_WINDOW_MS = 60 * 86_400_000;
@@ -1169,22 +1192,155 @@ async function readCompactedOpsFold<
   ];
 
   const totalFold = spec.createFold();
-  queueProgress(firstWave.map((item) => item.file));
+  const isFileInterior = (file: ManifestFile, parsed: ParsedKey | null): boolean => {
+    const bySpan = parsed !== null && parsed.spanFrom >= fromMs && parsed.spanTo <= toMs;
+    const fileStartMs = Date.parse(file.start);
+    const fileEndMs = Date.parse(file.end);
+    const byFileSpan =
+      spec.allowFileSpanCache?.(file) === true &&
+      Number.isFinite(fileStartMs) &&
+      Number.isFinite(fileEndMs) &&
+      fileStartMs >= fromMs &&
+      fileEndMs <= toMs;
+    return bySpan || byFileSpan;
+  };
+
+  type DayGroupMeta = {
+    dir: string;
+    mode: "full" | "raw" | "raw-no-del" | "mixed";
+    sig: string;
+    memKey: string;
+    items: FirstWaveItem[];
+    fold: TFold;
+    done: number;
+    valid: boolean;
+  };
+  const dayGroupByFile = new Map<string, DayGroupMeta>();
+  const dayGroups: DayGroupMeta[] = [];
+  let remainingFirstWave = firstWave;
+
+  if (spec.dayFold && source.cacheScope) {
+    const byDir = new Map<string, FirstWaveItem[]>();
+    for (const item of firstWave) {
+      if (!item.parsed || !isFileInterior(item.file, item.parsed)) continue;
+      const list = byDir.get(item.parsed.dir) ?? [];
+      list.push(item);
+      byDir.set(item.parsed.dir, list);
+    }
+    const dayHitFiles = new Set<string>();
+    const candidateGroups: DayGroupMeta[] = [];
+    for (const [dir, items] of byDir) {
+      const modes = new Set<"full" | "raw" | "raw-no-del">();
+      const parts = items
+        .map(({ file }) => {
+          const itemMode = spec.dayFold!.fileMode(file);
+          modes.add(itemMode);
+          return `${file.key}\0${file.size}\0${file.etag ?? ""}\0${file.rows}\0${file.schema_version ?? ""}\0${itemMode}`;
+        })
+        .sort();
+      const mode: DayGroupMeta["mode"] = modes.size === 1 ? [...modes][0] : "mixed";
+      if (items.length === 1 && mode === "full") continue;
+      const sig = `v=3|mode=${mode}|count=${items.length}\n${parts.join("\n")}`;
+      candidateGroups.push({
+        dir,
+        mode,
+        sig,
+        memKey: `${INGEST_DAY_FOLD_PREFIX}${dir}\0${mode}\0${sig}`,
+        items,
+        fold: spec.createFold(),
+        done: 0,
+        valid: true,
+      });
+    }
+    await mapLimit(
+      candidateGroups,
+      async (group) => {
+        let hit = spec.dayFold!.getCached(source.cacheScope!, group.memKey) ?? null;
+        if (!hit && spec.dayFold!.read) {
+          hit = await spec.dayFold!.read(group.dir, group.mode, group.sig, signal).catch((err) => {
+            if (signal?.aborted) throw err;
+            return null;
+          });
+          signal?.throwIfAborted();
+          if (hit) {
+            if (hit.rowCount === 0 || (hit.minTs >= fromMs && hit.maxTs < toMs)) {
+              spec.dayFold!.setCached(source.cacheScope!, group.memKey, hit);
+            } else {
+              hit = null;
+            }
+          }
+        } else if (hit && !(hit.rowCount === 0 || (hit.minTs >= fromMs && hit.maxTs < toMs))) {
+          hit = null;
+        }
+        if (hit) {
+          for (const item of group.items) {
+            dayHitFiles.add(item.file.key);
+            if (item.kind === "compact") {
+              for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+            }
+          }
+          progress.toDecode += group.items.length;
+          stats.cached += group.items.length;
+          stats.read += group.items.length;
+          progress.cached += group.items.length;
+          progress.done += group.items.length;
+          onProgress?.({ ...progress });
+          spec.mergeFold(totalFold, hit);
+          return;
+        }
+        dayGroups.push(group);
+        for (const item of group.items) {
+          dayGroupByFile.set(item.file.key, group);
+        }
+      },
+      signal,
+    );
+    if (dayHitFiles.size > 0) {
+      remainingFirstWave = firstWave.filter((item) => !dayHitFiles.has(item.file.key));
+    }
+  }
+
+  queueProgress(remainingFirstWave.map((item) => item.file));
   await mapLimit(
-    firstWave,
+    remainingFirstWave,
     async (item) => {
       const fold = await loadFold(item.file, item.parsed);
+      const dayGroup = dayGroupByFile.get(item.file.key);
       if (item.kind === "compact") {
         if (fold.rowCount !== item.parsed.rows) {
           stats.ignoredCompact++;
+          if (dayGroup) dayGroup.valid = false;
           return;
         }
         for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+      }
+      if (dayGroup) {
+        if (fold.rowCount === 0 || (fold.minTs >= fromMs && fold.maxTs < toMs)) {
+          spec.mergeFold(dayGroup.fold, fold);
+        } else {
+          dayGroup.valid = false;
+        }
+        dayGroup.done++;
       }
       spec.mergeFold(totalFold, fold);
     },
     signal,
   );
+  if (spec.dayFold && source.cacheScope && !signal?.aborted) {
+    const writes: Promise<void>[] = [];
+    for (const group of dayGroups) {
+      if (!group.valid || group.done !== group.items.length) continue;
+      spec.dayFold.setCached(source.cacheScope, group.memKey, group.fold);
+      if (spec.dayFold.write) {
+        writes.push(
+          spec.dayFold
+            .write(group.dir, group.mode, group.sig, group.fold, signal)
+            .catch(() => {}),
+        );
+      }
+    }
+    if (writes.length > 0) await Promise.all(writes);
+  }
 
   const fallbackWindows = coveredWindows.filter(({ file }) => !covered.has(file.key));
   stats.skippedCovered = coveredWindows.length - fallbackWindows.length;
@@ -1258,6 +1414,21 @@ export async function readIngestLifecycle(
           return source.writeIngestFold!(persistKey, fold, sig);
         }
       : undefined,
+    dayFold:
+      source.readIngestDayFold || source.writeIngestDayFold
+        ? {
+            fileMode: (file) =>
+              isHistoricalFile(file)
+                ? mayNeedDeletedOutputs(file)
+                  ? "raw"
+                  : "raw-no-del"
+                : "full",
+            getCached: getCachedIngestFold,
+            setCached: setCachedIngestFold,
+            read: source.readIngestDayFold,
+            write: source.writeIngestDayFold,
+          }
+        : undefined,
     // INGEST_LIFECYCLE_COLUMNS includes raw_key and output_keys_json, which dominate
     // ingest_files Parquet files (>50% of bytes), so default to fetching whole files in one
     // request to avoid wasted 64 KiB Range footer probes and populate Browser Cache API.
@@ -1389,7 +1560,7 @@ export async function readFosDeletions(
         rangeProject: true,
         minBytes: 64 * 1024,
         maxRatio: 0.85,
-        footerProbeBytes: Math.min(32 * 1024, Math.max(8 * 1024, Math.floor(file.size / 20))),
+        footerProbeBytes: Math.min(file.size, 32 * 1024),
         rowGroupFilters: [{ field: "op", mode: "include", values: ["DELETE", "DELETE_OBJECTS"] }],
         stats,
         progress,

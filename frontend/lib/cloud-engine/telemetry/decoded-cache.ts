@@ -63,6 +63,13 @@ export function setDecodedParquet(
   }
 }
 
+export const INGEST_DAY_FOLD_PREFIX = "__day\0v1\0";
+const DAY_DIR_RE = /^(.*\/year=\d{4}\/month=\d{2}\/day=\d{2}\/)/;
+
+export function extractOpsDayDir(key: string): string | null {
+  return DAY_DIR_RE.exec(key)?.[1] ?? null;
+}
+
 export function deleteDecodedParquet(scope: string, key: string): void {
   decodedCacheGeneration += 1;
   const prefix = `${scope}\0${key}\0`;
@@ -75,6 +82,40 @@ export function deleteDecodedParquet(scope: string, key: string): void {
     for (const cacheKey of [...foldCache.keys()]) {
       if (cacheKey.startsWith(prefix)) foldCache.delete(cacheKey);
     }
+  }
+  const dayDir = extractOpsDayDir(key);
+  if (dayDir) {
+    const dayPrefix = `${scope}\0${INGEST_DAY_FOLD_PREFIX}${dayDir}\0`;
+    for (const cacheKey of [...ingestFoldCache.keys()]) {
+      if (cacheKey.startsWith(dayPrefix)) ingestFoldCache.delete(cacheKey);
+    }
+  }
+}
+
+export function getCachedIngestFold(
+  scope: string,
+  key: string,
+): IngestLifecycleFold | undefined {
+  const foldKey = `${scope}\0${key}`;
+  const cached = ingestFoldCache.get(foldKey);
+  if (cached !== undefined) {
+    ingestFoldCache.delete(foldKey);
+    ingestFoldCache.set(foldKey, cached);
+  }
+  return cached;
+}
+
+export function setCachedIngestFold(
+  scope: string,
+  key: string,
+  fold: IngestLifecycleFold,
+): void {
+  const foldKey = `${scope}\0${key}`;
+  ingestFoldCache.delete(foldKey);
+  ingestFoldCache.set(foldKey, fold);
+  if (ingestFoldCache.size > MAX_DECODED_PARQUET_ENTRIES) {
+    const oldest = ingestFoldCache.keys().next().value;
+    if (oldest !== undefined) ingestFoldCache.delete(oldest);
   }
 }
 

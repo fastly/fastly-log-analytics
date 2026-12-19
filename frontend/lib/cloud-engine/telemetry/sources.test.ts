@@ -480,6 +480,36 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(buckets.has(`${OPS_FOLD_CACHE_PREFIX}alice:admin`)).toBe(false);
   });
 
+  it("persists, validates signatures, and evicts day-level ingest folds in OPS_FOLD_CACHE_PREFIX", async () => {
+    const buckets = installMemoryCaches();
+    const src = browserOpsSource("http://localhost", {
+      user: "alice",
+      role: "admin",
+    });
+    const dir = "processed/ops/ingest_files/year=2026/month=11/day=11/";
+    const key = `${dir}compact=1-2-c1-n1.parquet`;
+    const fold = createIngestLifecycleFold();
+    fold.rowCount = 1;
+    fold.minTs = 1000;
+    fold.maxTs = 1000;
+    fold.deletedParquetKeys.add("processed/request/old.parquet");
+
+    await src.writeIngestDayFold!(dir, "raw-no-del", "sig-v1", fold);
+    expect(buckets.has(`${OPS_FOLD_CACHE_PREFIX}alice:admin`)).toBe(true);
+    expect(await src.cachedKeys()).toEqual([]);
+
+    expect(await src.readIngestDayFold!(dir, "raw-no-del", "sig-v2")).toBeNull();
+    expect(await src.readIngestDayFold!(dir, "raw", "sig-v1")).toBeNull();
+
+    const loaded = await src.readIngestDayFold!(dir, "raw-no-del", "sig-v1");
+    expect(loaded).not.toBeNull();
+    expect(loaded!.rowCount).toBe(1);
+    expect([...loaded!.deletedParquetKeys]).toEqual(["processed/request/old.parquet"]);
+
+    await src.evict(key);
+    expect(await src.readIngestDayFold!(dir, "raw-no-del", "sig-v1")).toBeNull();
+  });
+
   it("retries transient network TypeErrors in fetchJson, fetchFile, and fetchRange", async () => {
     const payload = new Uint8Array([9, 8, 7, 6]);
     const file = {

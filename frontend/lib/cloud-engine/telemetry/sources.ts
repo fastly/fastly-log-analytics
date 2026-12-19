@@ -15,13 +15,16 @@ import {
 import { createSharedRequests } from "../shared-request";
 import {
   clearOpsDecodedCache,
+  extractOpsDayDir,
   OpsRangeUnsupportedError,
 } from "./decoded-cache";
 import type { OpsSource } from "./engine";
 import {
   deserializeFosDeletionsFold,
+  deserializeIngestDayFold,
   deserializeIngestLifecycleFold,
   serializeFosDeletionsFold,
+  serializeIngestDayFold,
   serializeIngestLifecycleFold,
 } from "./ingest-lifecycle";
 
@@ -348,6 +351,8 @@ export function browserOpsSource(
   const fileUrl = (key: string) => `${baseUrl}${fileRequestPath(key)}`;
   const foldUrl = (key: string) =>
     `${baseUrl}/__fla_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
+  const dayFoldUrl = (dir: string, mode: string) =>
+    `${baseUrl}/__fla_ingest_day_fold?${new URLSearchParams({ v: "1", dir, mode })}`;
   const fosDeletionsFoldUrl = (key: string) =>
     `${baseUrl}/__fla_fos_deletions_fold?${new URLSearchParams({ v: "1", key })}`;
   const readPersistedFold = async <T>(
@@ -812,6 +817,21 @@ export function browserOpsSource(
     writeIngestFold(key, fold, signal) {
       return writePersistedFold(foldUrl(key), fold, serializeIngestLifecycleFold, signal);
     },
+    readIngestDayFold(dir, mode, expectedSig, signal) {
+      return readPersistedFold(
+        dayFoldUrl(dir, mode),
+        (bytes) => deserializeIngestDayFold(bytes, expectedSig),
+        signal,
+      );
+    },
+    writeIngestDayFold(dir, mode, expectedSig, fold, signal) {
+      return writePersistedFold(
+        dayFoldUrl(dir, mode),
+        fold,
+        (value) => serializeIngestDayFold(expectedSig, value),
+        signal,
+      );
+    },
     readFosDeletionsFold(key, signal) {
       return readPersistedFold(fosDeletionsFoldUrl(key), deserializeFosDeletionsFold, signal);
     },
@@ -829,11 +849,17 @@ export function browserOpsSource(
     async evict(key) {
       const callEpoch = opsCacheEpoch;
       const foldCache = await openFold(callEpoch);
+      const dayDir = extractOpsDayDir(key);
       await Promise.all([
         (await open(callEpoch))?.delete(fileUrl(key)),
         foldCache?.delete(foldUrl(key)),
         foldCache?.delete(foldUrl(`${key}\0raw-only`)),
         foldCache?.delete(foldUrl(`${key}\0raw-no-del`)),
+        ...(dayDir
+          ? ["full", "raw", "raw-no-del", "mixed"].map((mode) =>
+              foldCache?.delete(dayFoldUrl(dayDir, mode)),
+            )
+          : []),
         foldCache?.delete(fosDeletionsFoldUrl(key)),
       ]);
     },

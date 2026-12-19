@@ -3601,6 +3601,40 @@ describe("adapter.ts domain route dispatching", () => {
       .toEqual([new Date(end - 24 * hour).toISOString()]);
   });
 
+  it("reuses the baseline loaded during prepareInsightsScan when insightsFollowUpOverBudget splits an over-budget follow-up", async () => {
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const rollup = mergeRollups([]);
+    rollup.present = new Set(["ins_lat/asn_metro", "ins_source/asn", "ins_source/metro", "ins_source/tcp_rtt", "ins_source/country"]);
+    rollup.groups = new Map([["ins_lat", new Map([["asn_metro", new Map()]])]]);
+    vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValue({
+      rollup, dataFromMs: end - 192 * hour, dataThroughMs: end - 24 * hour,
+    });
+    vi.mocked(ensureCloudRange).mockClear()
+      .mockRejectedValueOnce(new CloudBudgetError("initial batch exceeds budget", {
+        unit: "bytes", needed: 32 * 1024 * 1024, limit: 16 * 1024 * 1024,
+      }))
+      .mockImplementation(async () => getDuckDBEngine().readContext());
+    try {
+      const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1", "x-fla-insights-followup": "1" },
+        body: JSON.stringify({
+          window_size_hrs: 24,
+          baseline_hours: 168,
+          filters: {},
+          end_time: new Date(end).toISOString(),
+          detectors: ["asn_metro_performance", "origin_retries"],
+        }),
+      }));
+      expect(response?.status).toBe(200);
+      expect(insightsBaselineFromRollup).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
   it("splits window-only follow-ups by scan so an expensive fingerprint scan does not block URL detectors", async () => {
     const mib = 1024 * 1024;
     vi.mocked(ensureCloudRange).mockClear().mockImplementation(async (_from, _to, _signal, _datasets, options) => {
