@@ -9,13 +9,14 @@ import {
   CLOUD_SCORING_SCAN_ROUTES,
   cloudScoringPreflight,
   cloudScoringRead,
+  invalidateScoringLabelsCache,
   queryCloudScoringChunked,
   scoringRequiredAnyColumns,
   scoringScanColumns,
   type ScoringRangeLoader,
 } from "./scoring-reads";
 
-export { scoringRequiredAnyColumns, scoringScanColumns };
+export { invalidateScoringLabelsCache, scoringRequiredAnyColumns, scoringScanColumns };
 
 export type ScoringChunkedScanPlan = {
   from: string;

@@ -279,3 +279,76 @@ def test_security_escalates_1h_burst_over_exact_budget_when_not_under_pytest_gua
     overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
     assert "line_ordinal % 4 = 0" in overview_sql
     assert res_1h["fingerprint_coverage"] == {"tls_ciphers_sha": 1.0}
+
+
+def test_security_tls_ciphers_only_skips_window_budget_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:window_budget */" in sql:
+            return [{"total_requests": 3_000_000}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+
+    res = hs_security.security_aggregates(
+        _service(client, "svc-ch-ciphers-only"),
+        SimpleNamespace(filters={}, bucket_seconds=300),
+        "2026-09-21T16:00:00Z",
+        "2026-09-21T17:00:00Z",
+        sections={"tls_ciphers"},
+    ).model_dump(by_alias=True)
+
+    assert not any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
+    assert res["_approx"] is False
+
+
+def test_security_window_budget_memoized_across_stride_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_a, **_kw: {})
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:window_budget */" in sql:
+            return [{"total_requests": 3_000_000}]
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [{"bucket_ts": 1_790_000_000, "total_rows": 10, "tls_populated": 10}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = _service(client, "svc-ch-6h-budget-memo")
+    req = SimpleNamespace(filters={}, bucket_seconds=300)
+
+    first = hs_security.security_aggregates(
+        svc,
+        req,
+        "2026-09-21T11:00:00Z",
+        "2026-09-21T17:00:00Z",
+        sections={"fingerprint_coverage", "req_size_dist"},
+    ).model_dump(by_alias=True)
+    second = hs_security.security_aggregates(
+        svc,
+        req,
+        "2026-09-21T11:00:00Z",
+        "2026-09-21T17:00:00Z",
+        sections={"bot_efficiency"},
+    ).model_dump(by_alias=True)
+
+    budget_calls = [sql for sql, _ in client.calls if "/* hs_security:window_budget */" in sql]
+    assert len(budget_calls) == 1
+    assert first["_approx"] is True
+    assert second["_approx"] is True
+
+    third_client = _FakeRealCHClient(_handler)
+    third_svc = _service(third_client, "svc-ch-6h-budget-memo")
+    hs_security.security_aggregates(
+        third_svc,
+        req,
+        "2026-09-21T11:00:00Z",
+        "2026-09-21T17:00:00Z",
+        sections={"bot_efficiency"},
+    )
+    assert sum("/* hs_security:window_budget */" in sql for sql, _ in third_client.calls) == 1

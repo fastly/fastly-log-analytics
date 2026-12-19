@@ -1,10 +1,14 @@
+import { abortError } from "./abort";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { CloudBudgetError, cloudReadContext } from "./range-loader";
 import { computeRocAuc } from "./scoring-train";
 import { roundTo } from "./engine-utils";
 import { buildScoringSourceSql } from "./sessions";
 import { duckSqlString, type DuckDBReadContext } from "./dashboard/duckdb";
+import { dashboardCacheIdentity } from "./dashboard/sources";
 import { TDigest } from "./dashboard/tdigest";
+import { currentCloudMetadataEpoch } from "./metadata-cache";
+import { currentOpsCacheEpoch } from "./telemetry/sources";
 import { useSessionRoleStore } from "@/stores/filterStore";
 import { productRoleMasksPii } from "@/types/product-role";
 import { maskIp } from "./pii-mask";
@@ -330,17 +334,102 @@ function decodeScoringServiceId(pathname: string): string {
   }
 }
 
+const SCORING_LABELS_CACHE_TTL_MS = 15_000;
+type ScoringLabelsCacheEntry = {
+  at: number;
+  globalEpoch: number;
+  serviceEpoch: number;
+  metaEpoch: number;
+  opsEpoch: number;
+  identity: string | null;
+  value: Promise<{ ok: boolean; labels: ScoringLabel[] }>;
+};
+let scoringLabelsGlobalEpoch = 0;
+const scoringLabelsServiceEpoch = new Map<string, number>();
+const scoringLabelsCache = new Map<string, ScoringLabelsCacheEntry>();
+
+export function invalidateScoringLabelsCache(serviceId?: string): void {
+  if (!serviceId) {
+    scoringLabelsGlobalEpoch += 1;
+    scoringLabelsServiceEpoch.clear();
+    scoringLabelsCache.clear();
+    return;
+  }
+  scoringLabelsServiceEpoch.set(serviceId, (scoringLabelsServiceEpoch.get(serviceId) ?? 0) + 1);
+  scoringLabelsCache.delete(serviceId);
+}
+
+async function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) throw signal.reason ?? abortError();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function fetchScoringLabels(serviceId: string, signal?: AbortSignal): Promise<ScoringLabel[]> {
   if (!serviceId) return [];
-  try {
-    const resp = await fetch(`/api/services/${encodeURIComponent(serviceId)}/scoring/labels`, { signal });
-    if (!resp.ok) return [];
-    const data = (await resp.json()) as { labels?: ScoringLabel[] };
-    return Array.isArray(data.labels) ? data.labels : [];
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    return [];
+  if (signal?.aborted) throw signal.reason ?? abortError();
+  const now = Date.now();
+  const globalEpoch = scoringLabelsGlobalEpoch;
+  const serviceEpoch = scoringLabelsServiceEpoch.get(serviceId) ?? 0;
+  const metaEpoch = currentCloudMetadataEpoch();
+  const opsEpoch = currentOpsCacheEpoch();
+  const identity = dashboardCacheIdentity();
+  let entry = scoringLabelsCache.get(serviceId);
+  const isFresh =
+    entry !== undefined &&
+    entry.globalEpoch === globalEpoch &&
+    entry.serviceEpoch === serviceEpoch &&
+    entry.metaEpoch === metaEpoch &&
+    entry.opsEpoch === opsEpoch &&
+    entry.identity === identity &&
+    now - entry.at < SCORING_LABELS_CACHE_TTL_MS;
+  if (!isFresh) {
+    // Do not tie the shared fetch to any single caller's signal so aborting one
+    // panel cannot cancel concurrent scoring reads sharing the same request.
+    const value = (async (): Promise<{ ok: boolean; labels: ScoringLabel[] }> => {
+      try {
+        const resp = await fetch(`/api/services/${encodeURIComponent(serviceId)}/scoring/labels`);
+        if (!resp.ok) return { ok: false, labels: [] };
+        const data = (await resp.json()) as { labels?: ScoringLabel[] };
+        return { ok: true, labels: Array.isArray(data.labels) ? data.labels : [] };
+      } catch {
+        return { ok: false, labels: [] };
+      }
+    })();
+    const created: ScoringLabelsCacheEntry = {
+      at: now,
+      globalEpoch,
+      serviceEpoch,
+      metaEpoch,
+      opsEpoch,
+      identity,
+      value,
+    };
+    scoringLabelsCache.set(serviceId, created);
+    value.then((result) => {
+      const stale =
+        globalEpoch !== scoringLabelsGlobalEpoch ||
+        serviceEpoch !== (scoringLabelsServiceEpoch.get(serviceId) ?? 0) ||
+        metaEpoch !== currentCloudMetadataEpoch() ||
+        opsEpoch !== currentOpsCacheEpoch() ||
+        identity !== dashboardCacheIdentity();
+      if ((!result.ok || stale) && scoringLabelsCache.get(serviceId) === created) {
+        scoringLabelsCache.delete(serviceId);
+      }
+    });
+    entry = created;
   }
+  const result = await raceWithSignal(entry!.value, signal);
+  return result.labels.slice();
 }
 
 function trapezoidArea(points: Array<[number, number]>): number {

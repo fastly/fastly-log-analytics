@@ -769,6 +769,18 @@ def _hs_window_exceeds_exact_budget(
 ) -> bool:
     if start is None or end is None:
         return False
+    memo_key = service_digest_key(
+        service_id,
+        {
+            "ep": "hs_security_window_budget",
+            "cid": client_cache_token(client),
+            "s": normalize_cache_bound(start),
+            "e": normalize_cache_bound(end),
+            "max_rows": int(max_rows),
+        },
+    )
+    if (cached := _security_memo.cache.get(memo_key)) is not None:
+        return bool(cached)
     try:
         rows = client.execute(
             "/* hs_security:window_budget */ "
@@ -781,7 +793,9 @@ def _hs_window_exceeds_exact_budget(
             {"service_id": service_id, "start": start, "end": end},
         )
         total = int((rows[0].get("total_requests") if rows else 0) or 0)
-        return total > max_rows
+        exceeded = total > max_rows
+        _security_memo.cache[memo_key] = exceeded
+        return exceeded
     except Exception:
         return False
 
@@ -1170,22 +1184,29 @@ def security_aggregates(
             else ()
         )
         coalesced_breakdown_set = frozenset(coalesced_breakdowns)
+        need_stride = use_combined_tls_ips or use_combined_overview or want("bot_efficiency") or want("proxies")
         span_s = (
             (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
         )
         stride = (
             _security_sample_stride(span_s)
-            if (is_real_ch and span_s > 0 and (span_s >= 259_200 or not os.getenv("PYTEST_CURRENT_TEST")))
+            if (
+                need_stride
+                and is_real_ch
+                and span_s > 0
+                and (span_s >= 259_200 or not os.getenv("PYTEST_CURRENT_TEST"))
+            )
             else 1
         )
-        if stride > 1:
-            from backend.high_scale.network import _hs_window_small_enough_for_exact
+        if need_stride:
+            if stride > 1:
+                from backend.high_scale.network import _hs_window_small_enough_for_exact
 
-            if _hs_window_small_enough_for_exact(service.client, service.service_id, scope.start, scope.end):
-                stride = 1
-        elif is_real_ch and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
-            if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
-                stride = 4
+                if _hs_window_small_enough_for_exact(service.client, service.service_id, scope.start, scope.end):
+                    stride = 1
+            elif is_real_ch and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
+                if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
+                    stride = 4
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "_combined_tls_ips",

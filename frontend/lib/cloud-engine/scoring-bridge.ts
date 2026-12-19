@@ -1,5 +1,5 @@
 import scoringDefaults from "../../../catalog_data/scoring_defaults.json";
-import { CLOUD_SCORING_SCAN_ROUTES } from "./scoring-reads";
+import { CLOUD_SCORING_SCAN_ROUTES, invalidateScoringLabelsCache } from "./scoring-reads";
 import { retrainCloudScoring } from "./scoring-train";
 import type { components } from "@/types/api";
 
@@ -388,6 +388,7 @@ export async function cloudScoringControlBridge(request: Request): Promise<Respo
       created_by: createdBy,
     });
     if (!res.ok) return res.response;
+    invalidateScoringLabelsCache(serviceId);
     const unwrapped = res.data.label !== undefined ? asRecord(res.data.label) : res.data;
     return Response.json(toLabelRow(unwrapped, serviceId), { status: res.status });
   }
@@ -399,12 +400,14 @@ export async function cloudScoringControlBridge(request: Request): Promise<Respo
       const body = (await readJsonBody(request)) ?? {};
       const res = await forwardUpstream(request, url.toString(), "PATCH", body);
       if (!res.ok) return res.response;
+      invalidateScoringLabelsCache(serviceId);
       const unwrapped = res.data.label !== undefined ? asRecord(res.data.label) : res.data;
       return Response.json(toLabelRow(unwrapped, serviceId), { status: res.status });
     }
     if (method === "DELETE") {
       const res = await forwardUpstream(request, url.toString(), "DELETE");
       if (!res.ok) return res.response;
+      invalidateScoringLabelsCache(serviceId);
       const out: ScoringLabelDeleteResponse = {
         status: asString(res.data.status) ?? (res.data.ok === false ? "error" : "deleted"),
         id: asString(res.data.id) ?? labelId,
