@@ -407,7 +407,7 @@ def handle_teardown(args):
                 "scoring": svc_cfg.get("scoring") or {},
             }
 
-    if not state:
+    if not state or not service_id:
         fail("No service config found — cannot determine what to remove.")
         sys.exit(1)
 
@@ -474,7 +474,7 @@ def handle_reset_logs(args):
 
     service_id = getattr(args, "service_id", None)
     cfg = svcconfig.load_config(service_id) if service_id else None
-    if not cfg:
+    if not service_id or not cfg:
         fail(f"No service config found for {service_id!r}.")
         sys.exit(1)
 
@@ -681,9 +681,8 @@ def handle_list_groups(args):
     from backend import config as svcconfig
     from backend.core import log_fields as lf
 
-    existing_cfg = (
-        svcconfig.load_config(args.service_id).get("log_fields", {}) if getattr(args, "service_id", None) else {}
-    )
+    loaded_cfg = svcconfig.load_config(args.service_id) if getattr(args, "service_id", None) else None
+    existing_cfg = (loaded_cfg or {}).get("log_fields", {})
     enabled_groups = set(existing_cfg.get("groups", lf.PRESETS["standard"]["groups"]))
     print(f"\n  {'Group':<7} {'Enabled':<9} {'Bytes':>6}    Fields")
     for gid, _info_dict in lf.GROUP_INFO.items():

@@ -89,9 +89,9 @@ def get_pop_locations():
         from backend import config as svcconfig
 
         overlays = [
-            config.get("pop_locations_overlay")
+            overlay
             for config in svcconfig.list_configs()
-            if isinstance(config.get("pop_locations_overlay"), dict)
+            if isinstance((overlay := config.get("pop_locations_overlay")), dict)
         ]
         latest = max(overlays, key=lambda overlay: str(overlay.get("version") or ""), default=None)
         refreshed = latest.get("pops") if latest else []

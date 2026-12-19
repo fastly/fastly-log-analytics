@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -723,6 +724,7 @@ def test_vcl_builder_cmcd_removal_and_log_paths():
     assert _CMCD_FIELD_NAMES <= {c["name"] for c in cfg["log_fields"]["custom_fields"]}
     orch._remove_cmcd_custom_fields(cfg)
     assert {c["name"] for c in cfg["log_fields"]["custom_fields"]} == {"mine"}
+    empty_cfg: dict[str, Any]
     for empty_cfg in ({}, {"log_fields": {}}, {"log_fields": {"custom_fields": []}}):
         orch._remove_cmcd_custom_fields(empty_cfg)
 
@@ -2321,7 +2323,7 @@ def test_m4_parity_setcookie_wildcard_unary_table_system_byte_limit_and_string_b
             f"Expected system_names byte_limit rejection for {bad_bl!r}"
         )
 
-    str_est_cfg = {
+    str_est_cfg: dict[str, Any] = {
         "groups": ["A"],
         "custom_fields": [
             {

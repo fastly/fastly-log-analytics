@@ -33,6 +33,7 @@ from backend.models.admin import (
     TosDocument,
     WordphraseResponse,
 )
+from backend.models.admin.sharing import AuthConfigProvider, OAuthProviderInfo
 from backend.models.analytics import SharePurgeResponse
 from backend.models.common import DEFAULT_ERROR_RESPONSES, OkResponse
 from backend.routers.share_admin.tunnel_routes import _audit
@@ -155,7 +156,9 @@ def wordphrase():
 
 @sessions_admin_router.get("/oauth-providers", response_model=OAuthProvidersResponse)
 def oauth_providers():
-    return OAuthProvidersResponse(providers=[p.admin_dict() for p in oauth_registry.get_all_providers()])
+    return OAuthProvidersResponse(
+        providers=[OAuthProviderInfo.model_validate(p.admin_dict()) for p in oauth_registry.get_all_providers()]
+    )
 
 
 @sessions_admin_router.post("/purge", response_model=SharePurgeResponse, response_model_exclude_unset=True)
@@ -185,7 +188,7 @@ def trigger_share_purge(
 def share_auth_config():
     return AuthConfigResponse(
         passcode_enabled=oauth_registry.passcode_login_enabled(),
-        providers=[p.public_dict() for p in oauth_registry.get_enabled_providers()],
+        providers=[AuthConfigProvider.model_validate(p.public_dict()) for p in oauth_registry.get_enabled_providers()],
     )
 
 
