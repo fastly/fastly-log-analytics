@@ -1785,6 +1785,136 @@ describe("adapter.ts domain route dispatching", () => {
       expect((await list())?.status).toBe(413);
       expect(loads.length).toBeGreaterThanOrEqual(1);
     });
+
+    it("falls back to handleSessionsListChunked on inner DuckDB OOM without applying the outer 16 MiB cap", async () => {
+      const prevRole = useSessionRoleStore.getState().role;
+      useSessionRoleStore.getState().setRole("admin");
+      const maxBytesSeen: Array<number | undefined> = [];
+      let emittedRow = false;
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+        const release = vi.fn();
+        loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        maxBytesSeen.push(options?.maxBytes);
+        const callIndex = loads.length - 1;
+        return {
+          assertCurrent: () => {},
+          release,
+          getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (sql: string) => {
+            if (callIndex === 0) {
+              throw new Error("Out of Memory Error: could not allocate block of size 262144");
+            }
+            if (/page_keys/.test(sql)) return [{ i: 0, ua: "curl/8", unique_urls: 3 }];
+            if (emittedRow) return [];
+            emittedRow = true;
+            return [{
+              ip: "192.0.2.10",
+              ja4: "t13d",
+              sid: 1,
+              start_t: end - 60_000,
+              end_t: end - 1_000,
+              req_count: 2,
+              streaming_reqs: 0,
+              edge_sid: null,
+              edge_count: 2,
+              shield_count: 0,
+              asn: null,
+              country: "US",
+              reqs_4xx: 0,
+              reqs_5xx: 0,
+              status_known: 2,
+              total_bytes: 512,
+            }];
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await list();
+        expect(res?.status).toBe(200);
+        const body = await res!.json() as {
+          total_scope: string;
+          sessions: Array<Record<string, unknown>>;
+        };
+        expect(body.total_scope).toBe("full");
+        expect(body.sessions).toHaveLength(1);
+        expect(body.sessions[0]).toMatchObject({ ip: "192.0.2.10", ua: "curl/8", unique_urls: 2 });
+        expect(loads.length).toBeGreaterThanOrEqual(2);
+        expect(maxBytesSeen.every((cap) => cap === undefined)).toBe(true);
+      } finally {
+        useSessionRoleStore.getState().setRole(prevRole);
+      }
+    });
+
+    it("retries /api/sessions through the outer DuckDB OOM loop while preserving sessionScans via copySessionScan", async () => {
+      const prevRole = useSessionRoleStore.getState().role;
+      useSessionRoleStore.getState().setRole("admin");
+      const outerChunkMaxBytes: Array<number | undefined> = [];
+      const outerChunkSql: string[] = [];
+      const enrichCalls: Array<readonly string[] | undefined> = [];
+      let emittedOuterRow = false;
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+        const release = vi.fn();
+        loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        const isEnrich = options?.projection?.columns?.includes("ua") === true;
+        const isOuterRetry = options?.maxBytes === 16 * 1024 * 1024;
+        if (isEnrich) enrichCalls.push(options?.projection?.columns);
+        if (isOuterRetry) outerChunkMaxBytes.push(options?.maxBytes);
+        return {
+          assertCurrent: () => {},
+          release,
+          getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (sql: string) => {
+            if (isEnrich && /page_keys/.test(sql)) {
+              return [{ i: 0, ua: "curl/8", unique_urls: 3 }];
+            }
+            if (!isOuterRetry) {
+              throw new Error("Out of Memory Error: could not allocate block of size 262144");
+            }
+            outerChunkSql.push(sql);
+            if (emittedOuterRow) return [];
+            emittedOuterRow = true;
+            return [{
+              ip: "192.0.2.20",
+              ja4: "t13d",
+              sid: 1,
+              start_t: end - 60_000,
+              end_t: end - 1_000,
+              req_count: 2,
+              streaming_reqs: 0,
+              edge_sid: null,
+              edge_count: 2,
+              shield_count: 0,
+              asn: null,
+              country: "US",
+              reqs_4xx: 0,
+              reqs_5xx: 0,
+              status_known: 2,
+              total_bytes: 512,
+            }];
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await list();
+        expect(res?.status).toBe(200);
+        const body = await res!.json() as {
+          total_scope: string;
+          sessions: Array<Record<string, unknown>>;
+        };
+        expect(body.total_scope).toBe("full");
+        expect(outerChunkMaxBytes.length).toBeGreaterThanOrEqual(1);
+        expect(outerChunkMaxBytes.every((cap) => cap === 16 * 1024 * 1024)).toBe(true);
+        expect(outerChunkSql.length).toBeGreaterThanOrEqual(1);
+        expect(outerChunkSql[0]).not.toMatch(/"ua"|"url"/);
+        expect(enrichCalls.length).toBeGreaterThanOrEqual(1);
+        expect(enrichCalls[0]).toEqual(expect.arrayContaining(["ua", "url"]));
+        expect(body.sessions[0]).toMatchObject({ ip: "192.0.2.20", ua: "curl/8", unique_urls: 2 });
+      } finally {
+        useSessionRoleStore.getState().setRole(prevRole);
+      }
+    });
   });
 
   it("answers a range over budget down to its newest hour with a terminal 413 instead of a retryable failure", async () => {

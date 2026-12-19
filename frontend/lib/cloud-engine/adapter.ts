@@ -25,7 +25,6 @@ import { cmcdRollupEligible } from "./cmcd-rollup";
 import { fetchManifest, fetchManifestWithSummaries, type Manifest } from "./dashboard/manifest";
 import { isCatalogHeadBehindError, ManifestRequestError } from "./manifest-error";
 import { currentStoreMetaEpoch } from "./dashboard/file-store";
-import { WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } from "./dashboard/parquet-projection";
 import { parseVcpuMsHeader } from "./dashboard/sources";
 import { type CustomField } from "./dashboard/summaries";
 import {
@@ -138,7 +137,6 @@ import { beginCloudLoading, type LoadingStage } from "./loading-progress";
 import {
   bodyOrHeaderServiceId,
   bodyQueryOrHeaderServiceId,
-  explicitBodyOrHeaderServiceId,
   FIXED_RANGE_TOKEN_MS,
   filtersPayloadToPredicates,
   queryOrHeaderServiceId,
@@ -163,17 +161,20 @@ import {
 import { buildCloudShareStatusPayload, shareAuditRows } from "./share-audit";
 import {
   clearCloudSessionKeys,
-  handleSessionsDetail,
-  handleSessionsList,
-  handleSessionsListChunked,
   isDuckDbOomError,
-  openSessionToken,
-  sessionsDetailColumns,
-  sessionsListColumns,
-  type SessionDetailRequest,
-  type SessionsListRequest,
 } from "./sessions";
-import { sessionsLoadFrom, type SessionsRangeLoader, type SessionsRangeStreamer } from "./sessions-window";
+import {
+  attachSessionScan,
+  copySessionScan,
+  dispatchSessionsRequest,
+  isSessionsListPath,
+  openSessionToken,
+  sessionsInitialFrom,
+  sessionsProjectionExtras,
+  sessionsScanColumns,
+  validateSessionsDetailToken,
+  type SessionsAdapterDeps,
+} from "./sessions-adapter";
 import {
   adminRequest,
   deleteLogHistory,
@@ -1427,10 +1428,6 @@ async function cloudSectionRollup(
 }
 
 const QUERY_FIRST_WINDOW_MS = 3_600_000;
-const sessionScans = new WeakMap<
-  Request,
-  { loadedFromMs: number; loadRange: SessionsRangeLoader; streamRange: SessionsRangeStreamer; fullStart: string; fullEnd: string }
->();
 
 type ChunkedScanPlan = {
   from: string;
@@ -1545,6 +1542,16 @@ const scoringAdapterDeps: ScoringAdapterDeps = {
   decodeUriStrict,
   jsonResponse,
   unsupportedCloudEndpoint,
+  chunkedScans,
+  runChunkedPlan,
+};
+
+const sessionsAdapterDeps: SessionsAdapterDeps = {
+  assertAdapterEpoch,
+  extractRowGroupFilters,
+  jsonResponse,
+  parseRequestParams,
+  resolveRequestMaskIpsAndRole,
   chunkedScans,
   runChunkedPlan,
 };
@@ -1774,16 +1781,15 @@ async function prepareCloudScan(
             ...getDuckDBEngine().getCustomColumnTypes().keys(),
           ]),
         )
-    : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by, params.custom_filters)
-    : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
-    : url.pathname === "/api/security/proxies/export"
+    : sessionsScanColumns(url.pathname, params)
+    ?? (url.pathname === "/api/security/proxies/export"
       ? securityScanColumns(params.filters, ["proxies"], params.custom_filters)
     : rumRequestLog ? [
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
       ]
     : rumWaterfall ? rumWaterfallColumns(resolveRequestMaskIpsAndRole(request, params).maskIps)
-    : scoringRoute ? scoringScanColumns(scoringRoute) : null;
+    : scoringRoute ? scoringScanColumns(scoringRoute) : null);
   const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
   // Newest-first windows end at the range end: 1h, then 4x wider until the whole range.
   const endMs = Date.parse(end);
@@ -1815,20 +1821,7 @@ async function prepareCloudScan(
   const rowGroupFilters: RowGroupFilterPredicate[] = isCacheCollapse && typeof params.url === "string" && params.url
     ? [{ field: "url", mode: "include", values: [params.url] }]
     : !insights && scanColumns ? extractRowGroupFilters(params) : [];
-  const loadSessions = async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
-    assertAdapterEpoch(request, entryMetaEpoch);
-    return ensureCloudRange(
-      new Date(fromMs).toISOString(), new Date(toMs).toISOString(), request.signal, ["request"], {
-        serviceId: decodedServiceId, customFields,
-        ...columns ? { projection: {
-          columns: [...columns],
-          preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-          ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
-        } } : {},
-      });
-  };
-  const sessionsFrom = url.pathname === "/api/sessions"
-    ? sessionsLoadFrom(params, Date.parse(scanStart), Date.parse(end)) : Date.parse(scanStart);
+  const sessionsFrom = sessionsInitialFrom(url.pathname, params, Date.parse(scanStart), Date.parse(end));
   const followUp = Boolean(detectors) && url.pathname === "/api/insights";
   const widenFollowUp = shouldWidenInsightsFollowUp(decodedServiceId, end, followUp, allowWider, decodeUriOrRaw);
   const scoringRequireAny = scoringRoute ? scoringRequiredAnyColumns(scoringRoute) : [];
@@ -1858,7 +1851,7 @@ async function prepareCloudScan(
       } } : {},
     } } : scanColumns ? { projection: {
       columns: scanColumns,
-      ...url.pathname === "/api/sessions" ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } : {},
+      ...sessionsProjectionExtras(url.pathname),
       ...sectionRoute?.requireAnyColumns?.length
         ? { requireAnyColumns: sectionRoute.requireAnyColumns }
         : rumRequestLog
@@ -1878,7 +1871,7 @@ async function prepareCloudScan(
   const fallbackOptions = buildEnsureOptions(false);
   const oomFallbackPlan = chunkable
     ? {
-        from: (url.pathname === "/api/sessions" || rumLiveEvents) ? scanStart : firstFrom,
+        from: (isSessionsListPath(url.pathname) || rumLiveEvents) ? scanStart : firstFrom,
         to: scanEnd,
         datasets,
         options: fallbackOptions,
@@ -1927,45 +1920,21 @@ async function prepareCloudScan(
       if (chunkPlan) chunkedScans.set(prepared, chunkPlan);
       else if (oomFallbackPlan) oomChunkPlans.set(prepared, oomFallbackPlan);
       attachScans(prepared);
-      if (url.pathname === "/api/sessions") {
-        sessionScans.set(prepared, {
-          loadedFromMs: sessionsFrom,
-          fullStart: scanStart,
-          fullEnd: scanEnd,
-          loadRange: async (fromMs, toMs, columns) => {
-            const loaded = await loadSessions(fromMs, toMs, columns);
-            return {
-              runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-              release: () => loaded.release?.(),
-              presentColumns: () => loaded.getPresentColumns(),
-            };
-          },
-          streamRange: async (fromMs, toMs, columns, onChunk) => {
-            assertAdapterEpoch(request, entryMetaEpoch);
-            await streamCloudRange(
-              new Date(fromMs).toISOString(),
-              new Date(toMs).toISOString(),
-              request.signal,
-              ["request"],
-              {
-                serviceId: decodedServiceId,
-                customFields,
-                ...columns ? { projection: {
-                  columns: [...columns],
-                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-                  ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
-                } } : {},
-              },
-              async (loaded) => {
-                await onChunk({
-                  runSql: (sql) => loaded.executeSql<Record<string, unknown>>(sql, [], request.signal),
-                  presentColumns: () => loaded.getPresentColumns(),
-                });
-              },
-            );
-          },
-        });
-      }
+      attachSessionScan(
+        prepared,
+        {
+          request,
+          pathname: url.pathname,
+          sessionsFrom,
+          scanStart,
+          scanEnd,
+          decodedServiceId,
+          customFields,
+          rowGroupFilters,
+          entryMetaEpoch,
+        },
+        sessionsAdapterDeps,
+      );
       if (preparedQuery) preparedQuery.attachScan(prepared);
       return prepared;
     }
@@ -2336,17 +2305,8 @@ async function handleCloudRequestInner(
       if (answer) return answer;
     }
     if (localScan && path === "/api/sessions/detail") {
-      const params = await readRequestParams(request);
-      assertAdapterEpoch(request, entryMetaEpoch);
-      const explicitSid = explicitBodyOrHeaderServiceId(request, params);
-      if (typeof params.session_token === "string" && params.session_token.length > 0 && !openSessionToken(params.session_token, explicitSid)) {
-        return jsonResponse(
-          { detail: { error: "session_token_invalid", message: "Invalid or malformed session token." } },
-          request,
-          undefined,
-          400,
-        );
-      }
+      const invalidToken = await validateSessionsDetailToken(request, entryMetaEpoch, sessionsAdapterDeps);
+      if (invalidToken) return invalidToken;
     }
     if (localScan && path === "/api/insight-availability") {
       return cloudInsightAvailability(request, entryMetaEpoch, insightsAdapterDeps);
@@ -2457,7 +2417,7 @@ async function handleCloudRequestInner(
               const retryReq = retryBase.clone();
               const emptyRead = createEmptyReadContext(retryReq.signal);
               bindCloudReadContext(retryReq, emptyRead);
-              if (sessionScans.has(prepared)) sessionScans.set(retryReq, sessionScans.get(prepared)!);
+              copySessionScan(prepared, retryReq);
               copyScoringScan(prepared, retryReq);
               copyRumRequestEdgesScan(prepared, retryReq);
               const baseOptions = (activePlan ?? oomPlan).options ?? {};
@@ -2795,13 +2755,6 @@ async function dispatchCloudRequest(
     return jsonResponse({ audit_logs }, request);
   }
 
-  const resolveMaskIpsAndRole = (
-    params: Record<string, unknown>,
-  ): {
-    maskIps: boolean;
-    role: ProductRole;
-  } => resolveRequestMaskIpsAndRole(request, params);
-
   const dashboardResponse = await dispatchDashboardRequest(
     {
       request,
@@ -2980,87 +2933,19 @@ async function dispatchCloudRequest(
     });
   }
 
-  if (pathname === "/api/sessions" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps, role } = resolveMaskIpsAndRole(params);
-    const serviceId = String(params.service_id ?? "default");
-    const sessCtx = {
-      serviceId,
-      signal: request.signal,
-      maskIps,
-      role,
-      customColumnTypes: read?.getCustomColumnTypes(),
-      ...sessionScans.get(request),
-    };
-    const chunkPlan = chunkedScans.get(request);
-    if (chunkPlan) {
-      const res = await handleSessionsListChunked(
-        params as unknown as SessionsListRequest,
-        sessCtx,
-        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    }
-    const cols = await getPresentColumns(undefined, request.signal);
-    try {
-      const res = await handleSessionsList(
-        params as unknown as SessionsListRequest,
-        {
-          ...sessCtx,
-          availableColumns: cols && cols.size > 0 ? cols : undefined,
-          runSql: (sql) => executeSql(sql, [], request.signal),
-        },
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    } catch (error) {
-      const sessScan = sessionScans.get(request);
-      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !sessScan) throw error;
-      const listCols = sessionsListColumns(params.filters, params.sort_by, params.custom_filters);
-      const rgFilters = listCols ? extractRowGroupFilters(params) : [];
-      const res = await handleSessionsListChunked(
-        params as unknown as SessionsListRequest,
-        sessCtx,
-        async (onChunk) => {
-          await streamCloudRange(
-            sessScan.fullStart,
-            sessScan.fullEnd,
-            request.signal,
-            ["request"],
-            {
-              serviceId: serviceId === "default" ? undefined : serviceId,
-              ...(listCols ? {
-                projection: {
-                  columns: listCols,
-                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-                  ...(rgFilters.length ? { filters: rgFilters } : {}),
-                },
-              } : {}),
-            },
-            async (chunkRead) => onChunk(chunkRead),
-          );
-        },
-      );
-      return jsonResponse(res.body, request, undefined, res.status);
-    }
-  }
-
-  if (pathname === "/api/sessions/detail" && method === "POST") {
-    const params = await parseRequestParams(request, searchParams, method);
-    const { maskIps, role } = resolveMaskIpsAndRole(params);
-    const explicitSid = explicitBodyOrHeaderServiceId(request, params);
-    const cols = await getPresentColumns(undefined, request.signal);
-    const res = await handleSessionsDetail(
-      params as unknown as SessionDetailRequest,
-      {
-        serviceId: explicitSid,
-        maskIps,
-        role,
-        availableColumns: cols && cols.size > 0 ? cols : undefined,
-        runSql: (sql) => executeSql(sql, [], request.signal),
-      },
-    );
-    return jsonResponse(res.body, request, undefined, res.status);
-  }
+  const sessionsResponse = await dispatchSessionsRequest(
+    {
+      request,
+      pathname,
+      searchParams,
+      method,
+      read,
+      executeSql,
+      getPresentColumns,
+    },
+    sessionsAdapterDeps,
+  );
+  if (sessionsResponse) return sessionsResponse;
 
   const queryResponse = await dispatchQueryRequest(
     { request, pathname, searchParams, method, executeSql },
