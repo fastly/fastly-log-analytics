@@ -455,6 +455,7 @@ describe("performanceFromRollup", () => {
 
   it("leaves filtered reads, unknown sections, missing start_time and other routes to the raw scan", async () => {
     for (const params of [
+      body({ custom_filters: { response_1: { values: ["vip"], mode: "include" } } }),
       body({ filters: { pop: { values: ["IAD"], mode: "include" } } }),
       body({ filters: { pop: ["IAD"] } }),
       body({ sections: ["waterfall", "nope"] }),

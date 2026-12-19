@@ -253,7 +253,7 @@ function round2(value: number | null): number | null {
 /** Whether `cmcd_summary` may answer this /api/cmcd/aggregates read. */
 export function cmcdRollupEligible(params: CmcdQueryParams): boolean {
   if (
-    hasFilterValues(params.filters) ||
+    hasFilterValues(params.filters, params.custom_filters) ||
     params.sections?.some((s) => s === "bitrate_ladder" || s === "stream_type_dist")
   ) {
     return false;

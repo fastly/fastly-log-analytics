@@ -533,6 +533,7 @@ describe("securityFromRollup", () => {
 
   it("leaves filtered reads, unknown or unnamed sections, bad ranges and other routes to the raw scan", async () => {
     for (const params of [
+      body({ custom_filters: { response_1: { values: ["vip"], mode: "include" } } }),
       body({ filters: { pop: { values: ["IAD"], mode: "include" } } }),
       body({ filters: { country: ["US"] } }),
       body({ sections: [...SECTIONS, "unknown"] }),
@@ -549,6 +550,7 @@ describe("securityFromRollup", () => {
     }
     expect(securityRollupEligible("/api/security/threat-intel", { start_time: START, end_time: END })).toBe(true);
     expect(securityRollupEligible("/api/security/threat-intel", body({ filters: { pop: { values: ["IAD"] } } }))).toBe(false);
+    expect(securityRollupEligible("/api/security/threat-intel", body({ custom_filters: { response_1: { values: ["vip"], mode: "include" } } }))).toBe(false);
   });
 });
 

@@ -53,6 +53,7 @@ export type SecurityRollupBody = {
   start_time?: string | number | null;
   end_time?: string | number | null;
   filters?: unknown;
+  custom_filters?: unknown;
   bucket_seconds?: unknown;
   sections?: readonly string[] | null;
   mask_ips?: unknown;
@@ -1298,7 +1299,7 @@ const THREAT_INTEL_PATH = /^\/api\/security\/threat-intel\/*$/;
 
 /** Whether summaries may answer this /security read at all, before any range or listing is resolved. */
 export function securityRollupEligible(path: string, body: SecurityRollupBody): boolean {
-  if (hasFilterValues(body.filters)) return false;
+  if (hasFilterValues(body.filters, body.custom_filters)) return false;
   if (THREAT_INTEL_PATH.test(path)) return true;
   if (!/^\/api\/security\/(?:aggregates|bundle)\/*$/.test(path)) return false;
   const servable = new Set<string>(SECURITY_ROLLUP_SECTIONS);
