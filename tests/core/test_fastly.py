@@ -2368,3 +2368,64 @@ def test_multi_second_aggregation():
     assert d["ipv6_pct"] == 15.0
     assert d["tls12_pct"] == 25.0
     assert d["tls13_pct"] == 75.0
+
+
+@pytest.mark.no_postgres
+def test_shared_pure_endpoint_and_region_helpers():
+    from backend.core.fastly import client as fastly_client
+
+    assert fastly_client.API_BASE == "https://api.fastly.com"
+    assert fastly_client.SHIELD_MAP["us-east-1"] == "iad-va-us"
+    assert fastly_client.region_endpoint("eu-central-1") == "eu-central-1.object.fastlystorage.app"
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("vcl", "expected"),
+    [
+        ("pragma optional_param ratelimit_opt_in true;", True),
+        ("pragma optional_param ratelimit_opt_in\ttrue\n", True),
+        ("pragma optional_param ratelimit_opt_in false;", False),
+        ("pragma optional_param ratelimit_opt_in trueish;", False),
+        ("sub vcl_recv {}\n", False),
+        ("", False),
+    ],
+)
+def test_vcl_has_rate_limiting_classifier(vcl, expected):
+    from backend.core.fastly import client as fastly_client
+
+    assert fastly_client.vcl_has_rate_limiting(vcl) is expected
+
+
+@pytest.mark.no_postgres
+def test_sigv4_local_vars_match_rendered_block_and_deconflict_helper():
+    import re
+
+    from backend.core.fastly import client as fastly_client
+
+    block = fastly_client.render_vcl_sigv4_signing_block(condition='req.method == "GET"')
+    declared = tuple(re.findall(r"declare local var\.([A-Za-z0-9_]+) STRING;", block))
+    assert declared == fastly_client.SIGV4_LOCAL_VARS
+
+    unmanaged = ["declare local var.fosAccessKey STRING;", "declare local var.scope STRING;"]
+    updated, omitted = fastly_client.deconflict_vcl_local_vars(block, unmanaged)
+    assert omitted == ("fosAccessKey", "scope")
+    assert "# declare local var.fosAccessKey STRING; (omitted to prevent collision with unmanaged snippet)" in updated
+    assert "# declare local var.scope STRING; (omitted to prevent collision with unmanaged snippet)" in updated
+    assert "declare local var.fosSecretKey STRING;" in updated
+    assert "declare local var.fosAccessKey STRING;" in block
+
+    unchanged, omitted_none = fastly_client.deconflict_vcl_local_vars(block, [])
+    assert unchanged == block
+    assert omitted_none == ()
+
+    custom_body = "declare local var.customVar STRING;"
+    custom_updated, custom_omitted = fastly_client.deconflict_vcl_local_vars(
+        custom_body,
+        ["declare local var.customVar STRING;", "declare local var.absentVar STRING;"],
+        ("customVar", "absentVar"),
+    )
+    assert custom_omitted == ("customVar", "absentVar")
+    assert (
+        custom_updated == "# declare local var.customVar STRING; (omitted to prevent collision with unmanaged snippet)"
+    )

@@ -35,7 +35,7 @@ REPO_ROOT = (
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.core.fastly.client import API_BASE, SHIELD_MAP, region_endpoint  # noqa: E402
+from backend.core.fastly.client import API_BASE, SHIELD_MAP, region_endpoint, vcl_has_rate_limiting  # noqa: E402
 from backend.core.retry import retry_call  # noqa: E402
 from backend.provision import cli as _cli  # noqa: E402
 from backend.provision import stores as _stores  # noqa: E402
@@ -861,7 +861,7 @@ def account_has_rate_limiting(api: Any, *service_ids: str) -> bool | None:
             )
             content = result.get("content", "")
             if content:
-                return bool(re.search(r"ratelimit_opt_in\s+true\b", content))
+                return vcl_has_rate_limiting(content)
         except APIError:
             continue
     return None
@@ -2223,7 +2223,6 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("--apply requires --inventory for partial-resource recovery")
                 deploy_token = _credential("FASTLY_API_TOKEN", "Local deploy token: ")
                 api = FastlyAPI(deploy_token)
-                erl: bool | None
                 if args.no_erl:
                     erl = False
                 elif args.erl_service_id:

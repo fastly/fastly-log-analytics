@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from backend.core.fastly.client import fastly
+from backend.core.fastly.client import deconflict_vcl_local_vars, fastly
 from backend.provision.declarative.models import (
     _AUTO_INJECTED_NAMES,
     MANAGED_BACKEND_NAMES,
@@ -791,36 +791,14 @@ def _apply_diff(
 
     desired_endpoints = desired_endpoints or []
     unmanaged_snippets = [s for s in (current_snippets or []) if not _is_managed_snippet(s.name)]
-    vars_to_deconflict = (
-        "fosAccessKey",
-        "fosSecretKey",
-        "fosBucket",
-        "fosRegion",
-        "fosHost",
-        "canonicalHeaders",
-        "signedHeaders",
-        "canonicalRequest",
-        "canonicalQuery",
-        "stringToSign",
-        "dateStamp",
-        "signature",
-        "scope",
-    )
     for snippet in diff.snippets_to_add + diff.snippets_to_update:
-        body, subroutine = snippet.body, snippet.subroutine
-        for var_name in vars_to_deconflict:
-            if any(
-                subroutine == s.subroutine and f"declare local var.{var_name}" in s.body for s in unmanaged_snippets
-            ):
-                if status_cb:
-                    status_cb(
-                        f"ℹ️  unmanaged snippet already declares 'var.{var_name}' in '{subroutine}'. Skipping duplicate declaration."
-                    )
-                body = body.replace(
-                    f"declare local var.{var_name} STRING;",
-                    f"# declare local var.{var_name} STRING; (omitted to prevent collision with unmanaged snippet)",
+        unmanaged_bodies = [s.body for s in unmanaged_snippets if snippet.subroutine == s.subroutine]
+        snippet.body, omitted_vars = deconflict_vcl_local_vars(snippet.body, unmanaged_bodies)
+        if status_cb:
+            for var_name in omitted_vars:
+                status_cb(
+                    f"ℹ️  unmanaged snippet already declares 'var.{var_name}' in '{snippet.subroutine}'. Skipping duplicate declaration."
                 )
-        snippet.body = body
     bucket_name = region = None
     try:
         cfg = svcconfig.load_config(service_id)

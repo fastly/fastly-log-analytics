@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
@@ -38,6 +38,49 @@ SHIELD_MAP = {
 
 def region_endpoint(region: str) -> str:
     return f"{region}.object.fastlystorage.app"
+
+
+_RATELIMIT_OPT_IN_RE = re.compile(r"ratelimit_opt_in\s+true\b")
+
+SIGV4_LOCAL_VARS: tuple[str, ...] = (
+    "fosAccessKey",
+    "fosSecretKey",
+    "fosBucket",
+    "fosRegion",
+    "fosHost",
+    "canonicalHeaders",
+    "signedHeaders",
+    "canonicalRequest",
+    "canonicalQuery",
+    "stringToSign",
+    "dateStamp",
+    "signature",
+    "scope",
+)
+
+
+def vcl_has_rate_limiting(generated_vcl: str) -> bool:
+    """Return True when generated VCL contains the Edge Rate Limiting opt-in pragma."""
+    return bool(_RATELIMIT_OPT_IN_RE.search(generated_vcl))
+
+
+def deconflict_vcl_local_vars(
+    body: str,
+    unmanaged_bodies: Sequence[str],
+    var_names: Sequence[str] = SIGV4_LOCAL_VARS,
+) -> tuple[str, tuple[str, ...]]:
+    """Comment out duplicate ``STRING`` local-var declarations present in unmanaged snippets."""
+    omitted: list[str] = []
+    updated = body
+    for var_name in var_names:
+        declaration = f"declare local var.{var_name}"
+        if any(declaration in other for other in unmanaged_bodies):
+            omitted.append(var_name)
+            updated = updated.replace(
+                f"{declaration} STRING;",
+                f"# {declaration} STRING; (omitted to prevent collision with unmanaged snippet)",
+            )
+    return updated, tuple(omitted)
 
 
 def parse_period(s: str) -> int:

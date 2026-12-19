@@ -35,6 +35,7 @@ from backend.core.fastly.client import (
     region_endpoint,
     render_vcl_sigv4_signing_block,
     validate_rum_custom_condition,
+    vcl_has_rate_limiting,
 )
 from backend.provision.cli import BOLD, VclBuilder, _c, draft_version, fail, info, ok, warn
 
@@ -58,6 +59,7 @@ __all__ = [
     "region_endpoint",
     "render_vcl_sigv4_signing_block",
     "validate_rum_custom_condition",
+    "vcl_has_rate_limiting",
 ]
 
 EDGE_DATA_MAPPING = fc.get_edge_data_mapping()
@@ -577,7 +579,6 @@ def _validate_log_format_regex(raw: str) -> list[str]:
     return errors
 
 
-_RATELIMIT_OPT_IN_RE = re.compile(r"ratelimit_opt_in\s+true\b")
 _FIX_UNSENT_BODY_DRAIN_RE = re.compile(r"fix_unsent_body_drain\s+true\b")
 _NO_BODY_IF_BEREQ_GET_OR_HEAD_RE = re.compile(r"no_body_if_bereq_is_get_or_head\s+true\b")
 
@@ -599,7 +600,7 @@ def account_has_rate_limiting(token: str, *service_ids: str) -> bool | None:
     for service_id in service_ids:
         content = _fetch_active_generated_vcl(service_id, token)
         if content:
-            return bool(_RATELIMIT_OPT_IN_RE.search(content))
+            return vcl_has_rate_limiting(content)
     return None
 
 

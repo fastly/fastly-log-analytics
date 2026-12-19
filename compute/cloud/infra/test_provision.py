@@ -2708,3 +2708,64 @@ def test_fastly_api_reuses_persistent_http_client_and_respects_transport_swap(
         assert not created_clients[1].is_closed
 
     assert created_clients[1].is_closed
+
+
+def test_fastly_api_ignores_mock_mode_and_opens_no_db_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psycopg
+    import psycopg_pool
+
+    from backend.core.fastly import client as fastly_client
+
+    monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
+    monkeypatch.setenv("FASTLY_API_MOCK", "1")
+    monkeypatch.delenv("FLA_PRODUCTION", raising=False)
+    assert fastly_client.is_mock_mode() is True
+
+    def forbid_mock(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("CLI FastlyAPI must stay isolated from backend mock mode")
+
+    def forbid_db(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("CLI FastlyAPI must not open a database connection")
+
+    monkeypatch.setattr(fastly_client, "is_mock_mode", forbid_mock)
+    monkeypatch.setattr(fastly_client, "mock_response", forbid_mock)
+    monkeypatch.setattr(psycopg, "connect", forbid_db)
+    monkeypatch.setattr(psycopg_pool.ConnectionPool, "__init__", forbid_db)
+
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/service":
+            return httpx.Response(200, json={"id": "real-transport-svc"})
+        return httpx.Response(404, json={"msg": "not found"})
+
+    with provision.FastlyAPI("deploy-token", transport=httpx.MockTransport(handler)) as api:
+        assert api.request("POST", "/service", {"name": "demo"}, form=True) == {"id": "real-transport-svc"}
+        with pytest.raises(provision.APIError, match="returned 404"):
+            api.request("GET", "/service/missing")
+
+        monkeypatch.setenv("FLA_PRODUCTION", "1")
+        assert api.request("POST", "/service", {"name": "prod"}, form=True) == {"id": "real-transport-svc"}
+
+    assert seen == [
+        ("POST", "/service"),
+        ("GET", "/service/missing"),
+        ("POST", "/service"),
+    ]
+
+
+def test_shared_pure_helpers_reused_from_fastly_client() -> None:
+    from backend.core.fastly import client as fastly_client
+
+    assert provision.API_BASE == "https://api.fastly.com"
+    assert provision.API_BASE is fastly_client.API_BASE
+    assert provision.SHIELD_MAP is fastly_client.SHIELD_MAP
+    assert provision.FOS_REGIONS == tuple(fastly_client.SHIELD_MAP.keys())
+    assert provision.region_endpoint is fastly_client.region_endpoint
+    assert provision.region_endpoint("us-east-1") == "us-east-1.object.fastlystorage.app"
+    assert provision.vcl_has_rate_limiting is fastly_client.vcl_has_rate_limiting
+    assert provision.vcl_has_rate_limiting("pragma optional_param ratelimit_opt_in true;") is True
+    assert provision.vcl_has_rate_limiting("pragma optional_param ratelimit_opt_in false;") is False
