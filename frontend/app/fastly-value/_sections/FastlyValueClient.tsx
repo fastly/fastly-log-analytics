@@ -3,7 +3,7 @@
 import React, { useState } from 'react'
 import { TrendingUp } from 'lucide-react'
 import { useReportPageState, useAnalyticsReportQuery } from '@/hooks/useReportPageState'
-import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useCapabilities } from '@/hooks/useBootstrap'
 import { client, unwrapClient } from '@/lib/api'
 import type { RangeWire } from '@/lib/utils'
 import { ReportLayout } from '@/components/ReportLayout'
@@ -11,7 +11,6 @@ import { CardErrorState } from '@/components/AnalyticsCard'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues, singleLowCardFilter, VALUE_ROLLUP_SECTIONS } from '@/lib/cloud-engine/rollup-sections'
 import type { components, FiltersPayload } from '@/types/api'
 import { AssetsReportContent } from '@/app/assets-shield/_sections/AssetsClient'
@@ -61,9 +60,10 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
   // Cloud answers VALUE_ROLLUP_SECTIONS from summaries when unfiltered, and overview from
   // filtered_rollups for a single low-cardinality include filter on an hour-aligned range;
   // split them only when valueRollupEligible will actually serve the rollup leg.
-  const rollupFirst = isCloudMode() && !hasFilterValues(filterPayload)
+  const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
+  const rollupFirst = analyticsRollupFirst && !hasFilterValues(filterPayload)
   const filteredRollup =
-    isCloudMode() &&
+    analyticsRollupFirst &&
     singleLowCardFilter(filterPayload, undefined, { start_time: startTime, end_time: endTime }) !== null
   const [rollupSections, rawSections] = React.useMemo(() => {
     if (activeTab === 'assets') return [[], sections]

@@ -29,7 +29,7 @@ import {
   StorageBreakdownHelp,
 } from './CacheHelp'
 import { formatCount, formatLocalDateTime } from '@/lib/format'
-import { IS_CLOUD_MODE } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import {
   clearAllBrowserCaches,
   inspectBrowserCaches,
@@ -49,13 +49,14 @@ function quotaPercentValue(usage: number | null, quota: number | null): number {
 }
 
 export function CacheClient() {
+  const { browser_parquet_cache: browserParquetCache } = useCapabilities()
   const [snapshot, setSnapshot] = useState<BrowserCacheSnapshot | null>(null)
-  const [loading, setLoading] = useState<boolean>(IS_CLOUD_MODE)
+  const [loading, setLoading] = useState<boolean>(browserParquetCache)
   const [clearing, setClearing] = useState<boolean>(false)
   const [error, setError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
-    if (!IS_CLOUD_MODE) return
+    if (!browserParquetCache) return
     setLoading(true)
     setError(null)
     try {
@@ -66,10 +67,10 @@ export function CacheClient() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [browserParquetCache])
 
   useEffect(() => {
-    if (!IS_CLOUD_MODE) return
+    if (!browserParquetCache) return
     let cancelled = false
     inspectBrowserCaches()
       .then((next) => {
@@ -86,7 +87,7 @@ export function CacheClient() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [browserParquetCache])
 
   const handleClear = async () => {
     setClearing(true)
@@ -123,12 +124,12 @@ export function CacheClient() {
             Browser Cache
           </h1>
           <p className="text-sm text-muted-foreground">
-            {IS_CLOUD_MODE
+            {browserParquetCache
               ? 'Cloud caches Parquet log files, manifests, and query rollups locally in this browser to keep dashboards fast and avoid re-downloading data.'
               : 'Browser Parquet caching is only used in Cloud deployments. High-Scale queries ClickHouse directly on the server.'}
           </p>
         </div>
-        {IS_CLOUD_MODE && (
+        {browserParquetCache && (
           <div className="flex items-center gap-2 shrink-0">
             <Button
               type="button"
@@ -167,7 +168,7 @@ export function CacheClient() {
         )}
       </div>
 
-      {!IS_CLOUD_MODE ? (
+      {!browserParquetCache ? (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Not applicable in High-Scale mode</CardTitle>

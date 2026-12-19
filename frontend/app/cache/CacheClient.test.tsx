@@ -8,6 +8,7 @@ const mockShowToast = vi.fn()
 
 vi.mock('@/lib/cloud-engine/mode', () => ({
   IS_CLOUD_MODE: true,
+  isCloudMode: () => true,
 }))
 
 vi.mock('@/lib/utils', async (importOriginal) => {

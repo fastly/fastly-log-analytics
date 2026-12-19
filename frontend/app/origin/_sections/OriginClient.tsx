@@ -19,11 +19,10 @@ import {
   useColumnVisibility,
   useReportPageState,
 } from '@/hooks/useReportPageState'
-import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useCapabilities } from '@/hooks/useBootstrap'
 import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { ChartIntervalButtons, ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { ORIGIN_SSR_SECTIONS } from '@/lib/ssr/sections'
 import { hasFilterValues, originRollupSections } from '@/lib/cloud-engine/rollup-sections'
 import {
@@ -90,7 +89,7 @@ function OriginReportContent({
   const [urlVisibility, setUrlVisibility, onUrlVisChange] = useColumnVisibility()
   const [popVisibility, setPopVisibility, onPopVisChange] = useColumnVisibility()
   const [ipVisibility, setIpVisibility, onIpVisChange] = useColumnVisibility()
-  const cloudMode = isCloudMode()
+  const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
   const interval = config.effectiveInterval === '1 second' ? '1 minute' : config.effectiveInterval
   const bucketMinutes = INTERVAL_SECONDS[interval] / 60
   const validIntervals = new Set(config.validIntervals)
@@ -98,7 +97,7 @@ function OriginReportContent({
   validIntervals.add(interval)
   const validTrends = new Set(config.validTrends)
   validTrends.delete('1m')
-  const unfilteredCloud = cloudMode && !hasFilterValues(filterPayload)
+  const unfilteredCloud = analyticsRollupFirst && !hasFilterValues(filterPayload)
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
 
   const bundleScopeKey = React.useMemo(

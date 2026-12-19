@@ -12,6 +12,7 @@ import {
   type SnapshotIntervalMinutes,
 } from '@/lib/serviceDefaults'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -427,9 +428,9 @@ export function LoggingSetupSection({ config, update, updateMany }: StorageSecti
 }
 
 export function AutomationSection({ config, selectedServiceId, update }: StorageSectionProps) {
-  const cloud = isCloudMode()
+  const { inprocess_ingest_scheduler: hasInprocessScheduler } = useCapabilities()
   const isLogging = config.logging_enabled !== false
-  const syncDisabledClass = !cloud && !config.enable_cron_sync ? "opacity-30 pointer-events-none" : undefined
+  const syncDisabledClass = hasInprocessScheduler && !config.enable_cron_sync ? "opacity-30 pointer-events-none" : undefined
   const pollFreqShort = isLogging
     ? config.log_period >= 120
       ? `${Math.floor(config.log_period / 120)}m`
@@ -447,8 +448,8 @@ export function AutomationSection({ config, selectedServiceId, update }: Storage
 
   return (
     <div className="space-y-5">
-      <SectionHeader title={cloud ? "Retention & RUM Options" : "Automation"} icon={Settings} />
-      {!cloud && (
+      <SectionHeader title={hasInprocessScheduler ? "Automation" : "Retention & RUM Options"} icon={Settings} />
+      {hasInprocessScheduler && (
         <div className="grid grid-cols-2 gap-4">
           <div className="flex items-center justify-between p-3 border rounded-md bg-muted/5">
             <div className="space-y-0.5">
@@ -489,7 +490,7 @@ export function AutomationSection({ config, selectedServiceId, update }: Storage
       )}
 
       <div className={cn("p-4 border rounded-md bg-muted/5 space-y-4 transition-opacity", syncDisabledClass)}>
-        {!cloud && (
+        {hasInprocessScheduler && (
           <div className="space-y-1.5 max-w-sm">
             <LabelWithInfo
               label="Cloud Snapshot Interval"
@@ -518,9 +519,9 @@ export function AutomationSection({ config, selectedServiceId, update }: Storage
           <LabelWithInfo
             label="Data Retention Policy"
             info={
-              cloud
-                ? "Control how long Parquet data is kept in Fastly Object Storage before retention cleanup."
-                : "Control how long data is stored in ClickHouse and Fastly Object Storage (FOS) Archive Parquet before being pruned to manage storage size and billing. General edge logs are high-volume, while RUM beacons are low-volume."
+              hasInprocessScheduler
+                ? "Control how long data is stored in ClickHouse and Fastly Object Storage (FOS) Archive Parquet before being pruned to manage storage size and billing. General edge logs are high-volume, while RUM beacons are low-volume."
+                : "Control how long Parquet data is kept in Fastly Object Storage before retention cleanup."
             }
           />
           <p className="text-[10px] text-muted-foreground leading-relaxed">

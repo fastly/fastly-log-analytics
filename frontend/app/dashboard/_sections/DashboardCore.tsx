@@ -13,7 +13,7 @@ import {
   useReportRangeAnchor, useAnalyticsReportQuery, useDashboardCards, useCardVisibility, usePlotlyRangeZoom,
   type DashboardCard, type ReportConfiguration,
 } from '@/hooks/useDashboardCards'
-import { useIsDataReady, useActiveLogFields, useLogFieldsCatalog, useBootstrapSettled } from '@/hooks/useBootstrap'
+import { useIsDataReady, useActiveLogFields, useCapabilities, useLogFieldsCatalog, useBootstrapSettled } from '@/hooks/useBootstrap'
 import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
@@ -28,7 +28,6 @@ import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { TrafficOverTimeHelp, RawLogInspectorHelp } from './DashboardHelp'
 import { useShallow } from 'zustand/react/shallow'
 import { cn, TRENDS, buildTrafficData, TIME_HOVER_LAYOUT, makeTimeXAxis, resolveDashboardDefaultWindow, DEFAULT_RANGE_TOKEN, type BuildTrafficDataParams } from '@/lib/utils'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { useLocalStorageString } from '@/hooks/useSSE'
 import type {
   CardGridProps,
@@ -357,6 +356,8 @@ function DashboardBody({
 
   const visibleCardList = React.useMemo(() => allCards.filter((c) => visibleCards.has(c.id)), [allCards, visibleCards])
   const fields = React.useMemo(() => visibleCardList.map(card => card.id).sort(), [visibleCardList])
+  const { query_engine: queryEngine } = useCapabilities()
+  const isClickHouse = queryEngine === 'clickhouse'
   const isReady = useIsDataReady()
   const autoDefaultActive = isAutoRange && !relativeRange
   const { data: logExtents, isPending: logExtentsPending } = useQuery({
@@ -372,9 +373,9 @@ function DashboardBody({
     return resolveDashboardDefaultWindow(
       new Date(endMs),
       logExtents?.earliest_log_at,
-      isCloudMode() ? null : logExtents?.latest_log_at,
+      isClickHouse ? logExtents?.latest_log_at : null,
     )
-  }, [autoDefaultActive, endTime, anchor, logExtents?.earliest_log_at, logExtents?.latest_log_at])
+  }, [autoDefaultActive, endTime, anchor, logExtents?.earliest_log_at, logExtents?.latest_log_at, isClickHouse])
   const sub24hAutoClamped = Boolean(resolvedAuto?.clampedToExtents)
   const storeStartTime = useFilterStore((state) => state.startTime)
   const needsStoreClampSync = Boolean(sub24hAutoClamped && resolvedAuto &&

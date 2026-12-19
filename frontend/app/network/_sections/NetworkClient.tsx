@@ -3,7 +3,6 @@
 import React, { useState } from 'react'
 import dynamic from 'next/dynamic'
 import { approxMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
 import { client, unwrapClient } from '@/lib/api'
 import type { components, PlotlyTrace } from '@/types/api'
@@ -12,7 +11,7 @@ import {
   useColumnVisibility,
   useReportPageState,
 } from '@/hooks/useReportPageState'
-import { useActiveLogFields, useIsServiceEdgeOnly } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useCapabilities, useIsServiceEdgeOnly } from '@/hooks/useBootstrap'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AnalyticsCard, useInViewOnce, type AnalyticsCardError } from '@/components/AnalyticsCard'
 import {
@@ -159,7 +158,7 @@ function NetworkBody({ startTime, endTime, activeServiceId, filterPayload }: Rep
   const { isFieldActive } = useActiveLogFields()
   const isEdgeOnly = useIsServiceEdgeOnly(activeServiceId)
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
-  const cloudMode = isCloudMode()
+  const { analytics_rollup_first: cloudMode } = useCapabilities()
   const rollupFirst = cloudMode && !hasFilterValues(filterPayload)
   const highScaleBundle = !cloudMode
 

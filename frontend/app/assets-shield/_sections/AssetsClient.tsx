@@ -5,10 +5,9 @@ import { AlertTriangle, Layers } from 'lucide-react'
 import { useInViewOnce } from '@/components/AnalyticsCard'
 import { ReportLayout } from '@/components/ReportLayout'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
-import { useActiveLogFields } from '@/hooks/useBootstrap'
+import { useActiveLogFields, useCapabilities } from '@/hooks/useBootstrap'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useReportPageState'
 import { client, unwrapClient } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { GENERATED_WIDGET_PREREQS } from '@/lib/generated/catalogMeta.generated'
 import {
   ASSETS_RAW_SECTIONS,
@@ -93,7 +92,8 @@ export function AssetsReportContent({
 }: AssetsReportContentProps) {
   // Cloud answers the summary cards and breakdowns from summaries when unfiltered or filtered on cache
   // status alone; read them apart so they paint without waiting on the URL-level raw scan.
-  const rollupFirst = isCloudMode() && assetsRollupCacheFilter(filterPayload) !== false
+  const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
+  const rollupFirst = analyticsRollupFirst && assetsRollupCacheFilter(filterPayload) !== false
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
   const postAssets = (sections: readonly AssetsSection[] | undefined, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) => {
     const body: components['schemas']['AssetsRequest'] = {

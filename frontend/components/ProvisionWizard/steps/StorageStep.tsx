@@ -1,7 +1,7 @@
 "use client"
 
 import React from 'react'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { useForm, type PathValue } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import type { ProvisionConfig, WizardState } from '../types'
@@ -17,6 +17,7 @@ import {
 export { RumVersionPicker, storageStepSchema, type RumVersionPickerProps, type StorageStepFormValues }
 
 export function StorageStep({ s }: { s: WizardState }) {
+  const { cdn_proxy_provisioning: hasCdnProxy } = useCapabilities()
   const { config, setConfig, domainStatus, domainMessage, checkDomain } = s
   const { setValue } = useForm<StorageStepFormValues>({
     resolver: zodResolver(storageStepSchema),
@@ -44,7 +45,7 @@ export function StorageStep({ s }: { s: WizardState }) {
     <div className="flex-1 overflow-y-auto min-h-0">
       <div className="p-8 space-y-10 pb-12 max-w-3xl mx-auto">
         <LoggingSetupSection config={config} update={update} updateMany={updateMany} />
-        {!isCloudMode() && (
+        {hasCdnProxy && (
           <CdnFrontSection
             cdnPrefix={config.cdn_prefix}
             cdnShield={config.cdn_shield}

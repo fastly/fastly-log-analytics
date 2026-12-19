@@ -20,7 +20,7 @@ import { useSSE } from '@/hooks/useSSE'
 import { SSEActionDialogShell, SSEExecutionSection } from '@/components/SSEModal'
 import { cn } from "@/lib/utils";
 import type { ServiceConfig } from '@/types/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 
 interface DeleteDataDialogProps {
   service: ServiceConfig | null
@@ -172,10 +172,14 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
     useWatch({ control: form.control }) as z.infer<typeof teardownFormSchema>
 
   const { lines, status, error: sseError, start, stop } = useSSE()
+  const {
+    cdn_proxy_provisioning: hasCdnProxy,
+    query_engine: queryEngine,
+  } = useCapabilities()
 
   if (!service) return null
 
-  const cloud = isCloudMode()
+  const isClickHouse = queryEngine === 'clickhouse'
   const removeCdn = removeLogging
   const bucketDisabled = !removeLogging || !removeRum
   const effectiveRemoveBucket = bucketDisabled ? false : removeBucket
@@ -197,7 +201,7 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
   }
 
   const tokenRequired = (removeLogging || removeRum || removeCdn || effectiveRemoveBucket)
-  const hasSelectedAnyAction = removeLogging || removeRum || (!cloud && removeCache)
+  const hasSelectedAnyAction = removeLogging || removeRum || (isClickHouse && removeCache)
   const canExecute = (!tokenRequired || apiToken.trim().length > 0) && hasSelectedAnyAction
 
   const handleExecute = () => {
@@ -314,7 +318,7 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
                     <Switch id="rem-logging" checked={removeLogging} disabled={true} className="opacity-50" />
                   </div>
 
-                  {!cloud && (
+                  {hasCdnProxy && (
                     <div className={cn("flex items-center justify-between group", !removeLogging && "opacity-50")}>
                       <div className="space-y-0.5">
                         <Label htmlFor="rem-cdn" className="text-sm font-medium">Delete CDN VCL proxy service</Label>
@@ -357,7 +361,7 @@ function TeardownDialogBody({ service, open, onOpenChange, onComplete }: Teardow
                     )} />
                   </div>
 
-                  {!cloud && (
+                  {isClickHouse && (
                     <div className="flex items-center justify-between group">
                       <div className="space-y-0.5">
                         <Label htmlFor="rem-cache-new" className="text-sm font-medium cursor-pointer">Purge local database and cache</Label>

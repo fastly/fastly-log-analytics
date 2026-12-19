@@ -21,8 +21,7 @@ import { NextRunCountdown } from '@/components/SyncStatusBadge/SyncStatusBadge'
 import { DataTableReadonly } from '@/components/DataTable'
 import { useDateFormat } from '@/hooks/useSSE'
 import { adminFetch, client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
-import { useMounted } from '@/hooks/useBootstrap'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities, useMounted } from '@/hooks/useBootstrap'
 import {
   ELAPSED_RELATIVE_AGO_JUST_NOW,
   formatCount,
@@ -129,7 +128,7 @@ function fmtRelative(iso: string | null | undefined): string {
 }
 
 export function BotSourcesPanel() {
-  const cloudMode = isCloudMode()
+  const { inprocess_ingest_scheduler: hasInprocessScheduler } = useCapabilities()
   const mounted = useMounted()
   const [refreshingSource, setRefreshingSource] = useState<string | null>(null)
   const [enriching, setEnriching] = useState(false)
@@ -142,7 +141,7 @@ export function BotSourcesPanel() {
     staleTime: 60_000,
   })
   const botSourcesData = mounted ? queryBotSourcesData : undefined
-  const cloudSourceMode = cloudMode || botSourcesData?.refresh_supported === false
+  const cloudSourceMode = !hasInprocessScheduler || botSourcesData?.refresh_supported === false
 
   async function handleRefreshBotSource(sourceId: string) {
     setRefreshingSource(sourceId)
@@ -349,7 +348,7 @@ export function BotSourcesPanel() {
         </div>
       )}
       {sourceMutationError && <div className="text-xs text-red-500" role="alert">{sourceMutationError}</div>}
-      {!cloudMode && <div className="flex items-center justify-between text-sm">
+      {hasInprocessScheduler && <div className="flex items-center justify-between text-sm">
         <div className="flex items-center gap-4 text-muted-foreground text-xs">
           <span className="flex items-center gap-1.5">
             <Wifi className="h-3.5 w-3.5" />
@@ -393,7 +392,7 @@ export function BotSourcesPanel() {
           </Button>
         </div>
       </div>}
-      {!cloudMode && <SystemJobsStrip />}
+      {hasInprocessScheduler && <SystemJobsStrip />}
     </div>
   )
 }

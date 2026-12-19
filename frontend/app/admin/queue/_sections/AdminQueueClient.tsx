@@ -5,7 +5,7 @@ import dynamic from 'next/dynamic'
 import { RefreshCw } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { PageHeader } from '@/components/ui/confirm-dialog'
@@ -33,21 +33,21 @@ export * from './QueueOverviewPanels'
 const INGEST_STATUS_CHANNELS: AdminEventChannel[] = ['ingest-status']
 
 export function QueueClient() {
-  const cloudMode = isCloudMode()
-  const { state: sseConnected } = useAdminEventStream(!cloudMode, INGEST_STATUS_CHANNELS)
+  const { inprocess_ingest_scheduler: hasInprocessScheduler } = useCapabilities()
+  const { state: sseConnected } = useAdminEventStream(hasInprocessScheduler, INGEST_STATUS_CHANNELS)
   const [ledgerFilter, setLedgerFilter] = React.useState<LedgerStatusFilter>('problem')
 
   const { data, isLoading, isFetching, isFetched, error, refetch } = useQuery({
     queryKey: queryKeys.admin.ingestStatus(),
     queryFn: async ({ signal }) =>
       unwrapClient(client.GET('/api/admin/ingest/status', { signal })),
-    enabled: !cloudMode,
+    enabled: hasInprocessScheduler,
     refetchInterval: sseConnected === 'open' ? false : 5000,
   })
 
   const problemCount = data?.ledger?.problem ?? 0
   const missingCount = data?.ledger?.source_missing ?? 0
-  const shouldInspectLedger = !cloudMode && (problemCount > 0 || ledgerFilter !== 'problem')
+  const shouldInspectLedger = hasInprocessScheduler && (problemCount > 0 || ledgerFilter !== 'problem')
 
   const {
     data: ledgerData,

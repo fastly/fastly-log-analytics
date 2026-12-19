@@ -3035,6 +3035,15 @@ describe('runEventStream, useEventStream, useServiceStream & useAdminEventStream
           sqlite_debug_profiler: false,
           fos_multi_service_restore: false,
           heartbeat_required: false,
+          browser_parquet_cache: true,
+          realtime_error_sse: false,
+          quarantine_line_evidence: false,
+          query_engine: 'duckdb_wasm',
+          inprocess_ingest_scheduler: false,
+          cdn_proxy_provisioning: false,
+          native_service_reconcile: true,
+          min_log_period_seconds: 60,
+          analytics_rollup_first: true,
         },
       })
       const { result: fromBootstrap } = renderHook(() => useCapabilities(), {
