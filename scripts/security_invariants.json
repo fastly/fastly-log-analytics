@@ -1,0 +1,226 @@
+{
+  "version": 1,
+  "invariants": {
+    "auth_and_sessions": {
+      "description": "Authentication, session revocation and scoping, OAuth/OIDC verification, share DB invariants, router auth/scope guards, gateway/token boundaries, and Cloud passkey revocation.",
+      "pytest": [
+        "tests/remote_access/test_middleware.py::test_admin_attachment_analyst_scope_and_revocation_lifecycle",
+        "tests/remote_access/test_middleware.py::test_analyst_without_session_blocked",
+        "tests/remote_access/test_middleware.py::test_analyst_service_scope_enforcement",
+        "tests/remote_access/test_middleware.py::test_forged_gateway_header_is_rejected_even_on_loopback",
+        "tests/remote_access/test_middleware.py::test_public_marker_cannot_be_promoted_with_gateway_token",
+        "tests/remote_access/test_middleware.py::test_duplicate_gateway_headers_are_rejected",
+        "tests/remote_access/test_middleware.py::test_uncredentialed_loopback_cannot_reach_admin_in_required_mode",
+        "tests/remote_access/test_middleware.py::test_every_real_route_is_blocked_or_inventoried",
+        "tests/remote_access/test_middleware.py::test_unclassified_route_fails_the_tripwire",
+        "tests/remote_access/test_oauth.py::test_callback_uninvited_and_sub_mismatch_are_byte_identical",
+        "tests/remote_access/test_oauth.py::test_revoke_invalidates_live_oauth_session",
+        "tests/remote_access/test_oauth.py::test_verify_alg_none_rejected",
+        "tests/remote_access/test_oauth.py::test_verify_hs256_confusion_rejected",
+        "tests/remote_access/test_oauth.py::test_oauth_session_blocked_from_admin_paths",
+        "tests/remote_access/test_oauth.py::test_oauth_session_inherits_masking_and_scope",
+        "tests/remote_access/test_share_db.py::test_validate_session_revoked_invite_evicts",
+        "tests/remote_access/test_share_db.py::test_validate_session_refreshes_role_downgrade_and_compatibility_projection",
+        "tests/remote_access/test_share_db.py::test_validate_session_propagates_explicit_service_ids_null_revocation",
+        "tests/remote_access/test_share_db.py::test_create_session_cap_is_atomic_under_concurrent_logins",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_metrics_blocks_proxied_and_analyst_requests_allows_pod_and_gateway",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_bootstrap_enforces_fingerprint_ip_whitelist_and_sharing_active",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_debug_router_blocks_remote_and_analyst_even_when_visibility_both",
+        "tests/security/test_router_auth_and_scope_guards.py::test_share_claim_enforces_ip_whitelist_and_never_logs_raw_token_prefix",
+        "tests/security/test_router_auth_and_scope_guards.py::test_share_login_normalizes_ip_whitelist_rejection_to_401_no_oracle",
+        "tests/security/test_router_auth_and_scope_guards.py::test_oauth_authorize_sets_secure_flow_state_cookie_behind_tls_proxy",
+        "tests/security/test_router_auth_and_scope_guards.py::test_oauth_callback_sets_secure_cookies_with_x_forwarded_proto_https",
+        "tests/security/test_gateway_and_token_boundaries.py::test_all_admin_router_endpoints_require_admin_while_preserving_sync_status_scope_error",
+        "tests/security/test_gateway_and_token_boundaries.py::test_session_token_secret_fallback_hierarchy_and_helm_template",
+        "tests/security/test_gateway_and_token_boundaries.py::test_downloads_enforce_admin_auth_traversal_root_allowlist_and_safe_cdn",
+        "tests/security/test_gateway_and_token_boundaries.py::test_active_service_cookie_and_get_service_id_validation"
+      ],
+      "e2e_security": [
+        "tests/e2e_security/test_tier5_adversarial_hardening.py::test_t5_c06_b10_cloud_passkey_revoke_epoch_429_retry_reissue_host_cookie_and_policy_version"
+      ],
+      "rust": []
+    },
+    "mtls_admin_gateway": {
+      "description": "Admin gateway mutual TLS enforcement, credential overwrite and header hygiene, Caddy/Helm isolation, and proxy trust boundaries.",
+      "pytest": [
+        "tests/test_admin_certificates.py::test_mtls_rejects_bad_clients_before_http[missing]",
+        "tests/test_admin_certificates.py::test_mtls_rejects_bad_clients_before_http[untrusted]",
+        "tests/test_admin_certificates.py::test_mtls_rejects_bad_clients_before_http[expired]",
+        "tests/test_admin_certificates.py::test_mtls_rejects_bad_clients_before_http[wrong-purpose]",
+        "tests/test_admin_certificates.py::test_mtls_overwrites_credentials_and_removes_analyst_markers[/dashboard]",
+        "tests/test_admin_certificates.py::test_mtls_overwrites_credentials_and_removes_analyst_markers[/api/bootstrap]",
+        "tests/test_admin_certificates.py::test_mtls_overwrites_credentials_and_removes_analyst_markers[/api/admin/system-metrics]",
+        "tests/test_admin_certificates.py::test_caddyfile_keeps_mtls_and_share_sites_isolated",
+        "tests/test_admin_certificates.py::test_hardened_container_enforces_client_mtls",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_mtls_admin_gateway_stays_local_with_xff_but_rejects_public_markers[X-Admin-Gateway-Token]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_mtls_admin_gateway_stays_local_with_xff_but_rejects_public_markers[X-FLA-Admin-Gateway]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers0]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers1]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers2]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers3]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers4]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers5]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers6]",
+        "tests/security/test_edge_and_proxy_trust_boundary.py::test_loopback_peer_with_public_or_client_ip_headers_is_remote[spoof_headers7]",
+        "tests/chart/test_helm.py::test_app_default_is_unchanged_and_mtls_wires_both_containers"
+      ],
+      "e2e_security": [
+        "tests/e2e_security/test_tier1_authorized_contracts.py::test_f1_mtls_admin_gateway_token_grants_admin_and_blocks_missing",
+        "tests/e2e_security/test_tier1_authorized_contracts.py::test_f1_mtls_admin_gateway_post_provision_reconcile_sse_contract"
+      ],
+      "rust": []
+    },
+    "analyst_no_pii_and_masking": {
+      "description": "18-key PII masking, AnalystNoPii role enforcement, ClickHouse readonly profile and masked views, BubbleUp redaction, and Cloud Rust MCP/session PII boundaries.",
+      "pytest": [
+        "tests/high_scale/test_query_filter_hardening.py::test_console_access_masked_keys_matches_18_shared_pii_keys_and_masks_underscore_origin_keys",
+        "tests/high_scale/test_query_filter_hardening.py::test_hs_query_order_by_timestamp_rewrites_to_event_timestamp_and_read_in_order",
+        "tests/high_scale/test_orchestration.py::test_a_masked_view_replaces_client_ips_and_sensitive_map_keys_in_the_data",
+        "tests/high_scale/test_orchestration.py::test_a_masked_view_lists_its_columns_explicitly_so_a_new_base_column_is_invisible_not_leaked",
+        "tests/high_scale/test_orchestration.py::test_every_masked_key_that_is_a_column_name_is_handled_by_the_redaction",
+        "tests/high_scale/test_orchestration.py::test_the_profile_pins_readonly_and_caps_every_resource_the_client_sends",
+        "tests/high_scale/test_orchestration.py::test_every_setting_a_console_query_sends_is_changeable_under_the_readonly_profile",
+        "tests/high_scale/test_orchestration.py::test_a_masked_identity_never_receives_a_client_ip_session_or_client_id",
+        "tests/high_scale/test_orchestration.py::test_the_masked_identity_has_no_path_to_the_raw_data",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_explicit_pii_dims_for_no_pii_analyst",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_all_pii_dims_returns_empty_without_array_join",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_scrubs_and_merges_embedded_ips_when_masked",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_filter_keys_when_masked[client_ip]",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_filter_keys_when_masked[edge_sid]",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_filter_keys_when_masked[x_forwarded_for]",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_filter_keys_when_masked[filter_ip]",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_filter_keys_when_masked[xfilter_ip]",
+        "tests/high_scale/test_bubbleup.py::test_bubbleup_blocks_pii_multi_bucket_filter_list_when_masked",
+        "tests/security/test_tier5_backend_hardening.py::test_bug_hs_py_01_mask_ips_blocks_oip_origin_ip_plural_fields_and_query_filters",
+        "tests/security/test_tier5_backend_hardening.py::test_bug_hs_py_02_cmcd_session_aliases_sessions_detail_rum_live_and_schema_pii_stripping",
+        "tests/security/test_tier5_backend_hardening.py::test_bug_hs_py_03_included_router_path_service_ids_active_cookie_and_no_admin_sid_leak",
+        "tests/security/test_tier5_backend_hardening.py::test_bug_gw_02_and_admin_gateway_caddy_header_hygiene",
+        "tests/security/test_tier5_backend_hardening.py::test_recursive_cte_anchor_cannot_shadow_disallowed_base_table",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_shared_pii_keys_and_saved_view_bypass_matrix",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[c_ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[cid]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[client_id]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[client_ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[cookie_session]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[edge_sid]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[fastly-client-ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[fastly_client_ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[ip_address]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[oip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[remote_addr]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[session_id]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[sid]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[true-client-ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[true_client_ip]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[x-forwarded-for]",
+        "tests/routers/test_router_scope_and_auth_guards.py::test_saved_views_hide_all_18_pii_filter_keys_when_mask_ips_true[x_forwarded_for]"
+      ],
+      "e2e_security": [
+        "tests/e2e_security/test_tier1_authorized_contracts.py::test_f6_cloud_analyst_with_pii_reads_all_saved_views_and_extents",
+        "tests/e2e_security/test_tier1_authorized_contracts.py::test_f6_cloud_analyst_no_pii_reads_non_pii_saved_views_and_dashboard",
+        "tests/e2e_security/test_tier2_vcl_and_cloud_boundaries.py::test_f6_cloud_analyst_no_pii_hides_or_redacts_pii_filter_views",
+        "tests/e2e_security/test_tier3_pairwise_interactions.py::test_t3_01_hs_analyst_mask_ips_bootstrap_ip_ua_whitelist_and_secret_stripping",
+        "tests/e2e_security/test_tier3_pairwise_interactions.py::test_t3_02_hs_mask_ips_18_pii_saved_views_scoring_events_and_metrics",
+        "tests/e2e_security/test_tier3_pairwise_interactions.py::test_t3_10_cloud_views_rbac_and_analyst_no_pii_18_key_redaction_parity",
+        "tests/e2e_security/test_tier5_adversarial_hardening.py::test_t5_hs01_clickhouse_console_access_ddl_18_masked_keys_and_fail_closed_isolation",
+        "tests/e2e_security/test_tier5_adversarial_hardening.py::test_t5_hs02_production_query_and_request_facts_cache_role_mask_window_tenant_isolation",
+        "tests/e2e_security/test_tier5_adversarial_hardening.py::test_t5_hs04_py01_py03_service_pollution_non_default_tenant_and_18_pii_filter_field_oracles",
+        "tests/e2e_security/test_tier5_adversarial_hardening.py::test_t5_hs05_py02_py04_session_token_aead_cmcd_rum_ip_scrubbing_and_schema_pii_stripping"
+      ],
+      "rust": [
+        {
+          "file": "compute/cloud/src/auth/session.rs",
+          "test": "cdn_cookie_role_field_is_the_serialized_role_variant"
+        },
+        {
+          "file": "compute/cloud/src/auth/session.rs",
+          "test": "cdn_cookie_binds_service_role_scope_session_ttl_and_epoch"
+        },
+        {
+          "file": "compute/cloud/src/mcp.rs",
+          "test": "test_scrub_json_value_recursive_pii_and_ips"
+        },
+        {
+          "file": "compute/cloud/src/mcp.rs",
+          "test": "test_admin_infra_tools_require_admin_role"
+        },
+        {
+          "file": "compute/cloud/src/mcp.rs",
+          "test": "test_insights_list_tenancy_and_pii_filtering"
+        }
+      ]
+    },
+    "vcl_validation_vectors": {
+      "description": "Shared Python/Rust VCL rejection vectors, Fastly log-line budget validation, and VCL header/key/dictionary breakout safety.",
+      "pytest": [
+        "tests/core/test_vcl_validation_vectors.py::test_vcl_reject_vectors_are_rejected_by_python",
+        "tests/core/test_vcl_validation_vectors.py::test_url_scrub_and_hmac_vectors_preserve_parameter_order_and_actions",
+        "tests/core/test_vcl_validation_vectors.py::test_full_feature_vector_stays_within_fastly_budget_and_falco_lints",
+        "tests/core/test_vcl_semantics.py::test_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets",
+        "tests/core/test_vcl_semantics.py::test_falco_simulation_blocks_spoofed_x_fos_request_and_signs_only_rum_assets",
+        "tests/core/test_vcl_semantics.py::test_scoring_scrub_without_logging_rum_add_set_cookie_and_rum_js_fetch_guard",
+        "tests/core/test_vcl_semantics.py::test_vcl_backslash_quote_lexer_differential_blocked_and_regex_escape_allowed",
+        "tests/core/test_vcl_semantics.py::test_vcl_forbidden_header_and_setcookie_functions_blocked",
+        "tests/core/test_vcl_semantics.py::test_vcl_rtime_adjacent_functions_and_identifiers_blocked",
+        "tests/core/test_vcl_semantics.py::test_vcl_interpolation_sinks_exclude_regex_and_shield_pop_blocked",
+        "tests/core/test_vcl_semantics.py::test_m4_parity_setcookie_wildcard_unary_table_system_byte_limit_and_string_bytes_estimate",
+        "tests/core/test_vcl_semantics.py::test_m4_wave2_cross_edition_vcl_validator_and_duplicate_system_field_parity",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[req.http.x-fastly-key]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[req.http.Fastly-Key]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[req.http.Authorization]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[req.http.Cookie]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[resp.http.Set-Cookie]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[\"fla_fos_credentials\"]",
+        "tests/core/test_vcl_semantics.py::test_vcl_validators_block_all_breakout_and_exfiltration_vectors[\"session_scoring_secrets\"]"
+      ],
+      "e2e_security": [],
+      "rust": [
+        {
+          "file": "compute/cloud/tests/generator_parity.rs",
+          "test": "shared_vcl_vectors_reject_the_union_and_preserve_url_contracts"
+        }
+      ]
+    },
+    "url_scrub_redaction": {
+      "description": "Cross-edition URL query-parameter scrubbing with querystring.filtersep() and unsafe parameter rejection, verified in Python, Rust, and Falco.",
+      "pytest": [
+        "tests/core/test_vcl_traceparent_pii.py::test_pii_scrub_url",
+        "tests/core/test_vcl_traceparent_pii.py::test_pii_scrub_rejects_unsafe_param_name"
+      ],
+      "e2e_security": [],
+      "rust": [
+        {
+          "file": "compute/cloud/src/logging/mod.rs",
+          "test": "url_scrub_joins_params_with_filtersep_in_both_wire_formats"
+        },
+        {
+          "file": "compute/cloud/tests/generator_parity.rs",
+          "test": "url_scrub_configs_execute_in_falco_and_preserve_non_pii_params"
+        }
+      ]
+    },
+    "deletion_and_disposable_guards": {
+      "description": "Disposable journey isolation against external endpoints, deletion ledger and sweeper safety, FOS key deletion/filtering, and teardown failure reporting.",
+      "pytest": [
+        "tests/high_scale/test_disposable_journey.py::test_disposable_store_helpers_reject_external_endpoints",
+        "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[high_scale]",
+        "tests/high_scale/test_disposable_journey.py::test_disposable_real_store_journey[cloud]",
+        "tests/high_scale/test_orchestration.py::test_postgres_deletion_ledger_mark_deleted_resolves_owner_epoch_itself",
+        "tests/high_scale/test_orchestration.py::test_sweeper_deletes_eligible_sources_and_skips_ineligible_ones",
+        "tests/high_scale/test_orchestration.py::test_delete_manifest_sources_multi_source",
+        "tests/high_scale/test_orchestration.py::test_delete_manifest_sources_uses_delete_many_once_for_multiple_keys",
+        "tests/high_scale/test_orchestration.py::test_archive_expirer_deletes_objects_then_marks_and_adds_a_day_of_margin",
+        "tests/provision/test_provision_orchestrator.py::test_delete_fos_tokens_for_service_raises_when_keys_cannot_be_listed_or_deleted",
+        "tests/provision/test_provision_orchestrator.py::test_perform_teardown_reports_left_over_scoring_stores_and_created_key_failures",
+        "tests/provision/test_provision_orchestrator.py::test_perform_teardown_keeps_fos_storage_when_logging_endpoint_removal_fails[opts0-skipped0]",
+        "tests/provision/test_provision_orchestrator.py::test_perform_teardown_keeps_fos_storage_when_logging_endpoint_removal_fails[opts1-skipped1]",
+        "tests/provision/test_provision_orchestrator.py::test_perform_teardown_reports_each_failed_step_instead_of_swallowing_it",
+        "tests/provision/test_provision_orchestrator.py::test_perform_teardown_filters_fastly_keys_by_managed_description_prefix",
+        "tests/provision/test_provision_orchestrator.py::test_provision_rollback_names_resources_left_when_cleanup_is_incomplete"
+      ],
+      "e2e_security": [],
+      "rust": []
+    }
+  }
+}

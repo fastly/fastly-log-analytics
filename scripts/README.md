@@ -20,7 +20,7 @@ from env vars or config, never hard-coded infra.
 | `check_no_raw_dateparse.sh` | `make ci`, `ci.yml` — enforces `backend.utils.date_utils.parse_iso_utc` over raw date parsing |
 | `check_no_raw_urllib.sh` | `make ci`, `ci.yml` — forbids raw `urllib.request` in favor of shared HTTP helpers |
 | `check_secret_values.py` | `make ci`, `ci.yml` — scans tracked files for credential exposures |
-| `check_security_regression_count.sh` | `make ci` + `ci.yml` — floor on security-regression test count |
+| `check_security_invariants.py` | `make ci` + `ci.yml` — named security-invariant manifest gate (`scripts/security_invariants.json`) |
 | `validate_deploy_config.sh` | `make deploy-validate`, `ci.yml` — validates Helm, Compose, and deploy configs |
 | `check_osv.py` | `make ci`, `ci.yml` — runs `osv-scanner`, derives severity, fails on threshold |
 | `perf_gate.sh` | `perf-nightly.yml`, `make` — compares `tests/perf/latest.json` against `baseline.json` |

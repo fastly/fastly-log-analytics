@@ -178,7 +178,7 @@ _SHARED_COMMAND_GATES = [
         "Metric COALESCE guard (no new inline COALESCE in repositories + rollups)",
         f"bash scripts/{COALESCE}",
     ),
-    ("security-regression", "Security-regression count gate", "bash scripts/check_security_regression_count.sh"),
+    ("security-regression", "Security-invariants manifest gate", "uv run python scripts/check_security_invariants.py"),
 ]
 
 

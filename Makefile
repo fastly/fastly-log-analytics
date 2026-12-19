@@ -422,10 +422,10 @@ ci:
 perf:
 	bash scripts/perf_gate.sh
 
-# Security-regression count gate. Asserts the
-# @pytest.mark.security_regression count stays monotonically >= floor.
+# Security-invariants manifest gate. Verifies every named security invariant
+# test in scripts/security_invariants.json is still collected or present.
 security-regression:
-	bash scripts/check_security_regression_count.sh
+	uv run python scripts/check_security_invariants.py
 
 # ADR-08 §5: fail if a tracked deploy file activates the
 # OTEL_EXPORTER=console spam mode (the 2026-06-10 prod-stdout-flood incident).

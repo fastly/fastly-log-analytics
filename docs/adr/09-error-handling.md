@@ -97,7 +97,7 @@ Don't add request-level retry logic in the frontend on top of React-Query. React
 | New retry decorator added without ADR amendment | Code review catches; the three tiers in §2.1 (fast-fail / self-heal-once / bounded-backoff) cover everything that's come up. A 4th policy is a smell. |
 | Cron job ships without idempotency contract | The next time the process dies mid-tick, the recovery path either no-ops (good) or duplicates state (bad). Code review is the only gate; there's no automated idempotency test suite. |
 | Self-heal retry runs in a loop indefinitely | All self-heal primitives are bounded to a single retry. If the second attempt fails, the error surfaces. If you see infinite-retry behavior, the wrapping layer is recursing — read the call chain. |
-| ContextVar isolation regression (cross-tenant leak) | Caught by [security_regression](../../tests/) test marker and CI regression suite. The 2026-06-06 incident is the canonical case; the monotonic floor in `scripts/check_security_regression_count.sh` prevents silent removal of coverage. |
+| ContextVar isolation regression (cross-tenant leak) | Caught by [security_regression](../../tests/) test marker and CI regression suite. The 2026-06-06 incident is the canonical case; the named manifest gate in `scripts/check_security_invariants.py` and `scripts/security_invariants.json` prevents silent removal or renaming of critical coverage. |
 
 ## 5. Verification
 
@@ -106,7 +106,7 @@ This ADR succeeds if:
 - A new contributor adding a cron job grep-reads this doc, finds the "Pattern A — Mark-before-write" section, and applies it without help.
 - `git log --grep="retry"` over the next year shows additions that fit one of the three tiers; nobody invents a 4th decorator.
 - Production incidents that involve retry behavior cite a specific tier ("self-heal exhausted", "bounded backoff didn't recover") rather than "the retry didn't work."
-- The security_regression test count never drops below the floor in `scripts/check_security_regression_count.sh`, which prevents regression of audited fixes.
+- Every named security invariant in `scripts/security_invariants.json` is verified by `scripts/check_security_invariants.py`, preventing silent removal or renaming of audited fixes.
 
 It fails if the codebase accumulates `try/except`-with-sleep retry loops in router handlers, or if a new cron job ships without a stated idempotency pattern.
 

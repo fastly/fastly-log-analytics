@@ -415,11 +415,12 @@ jobs:
             exit 1
           fi
 
-      - name: Security-regression count gate
-        # Asserts the @pytest.mark.security_regression count never drops below
-        # the baseline floor so a refactor cannot silently delete security
-        # regression coverage without surfacing the change.
-        run: bash scripts/check_security_regression_count.sh
+      - name: Security-invariants manifest gate
+        # Verifies every named security invariant test in
+        # scripts/security_invariants.json is collected (main pytest and
+        # tests/e2e_security) or present as a Rust #[test] so a refactor cannot
+        # silently rename or delete critical security coverage.
+        run: uv run python scripts/check_security_invariants.py
 
       - name: Emit perf samples (CI-scale synthetic load)
         # Produces tests/perf/latest.json from a 100K-row synthetic dataset.
