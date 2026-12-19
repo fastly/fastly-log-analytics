@@ -575,8 +575,16 @@ type SerializedIngestFold = {
   c: [number, 0 | 1, number, number | null, number][];
 };
 
-export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBuffer {
-  const payload: SerializedIngestFold = {
+const INGEST_DAY_FOLD_VERSION = 1;
+
+type SerializedIngestDayFold = {
+  v: typeof INGEST_DAY_FOLD_VERSION;
+  sig: string;
+  fold: SerializedIngestFold;
+};
+
+function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold {
+  return {
     v: 3,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
@@ -602,17 +610,18 @@ export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBu
       f.rows,
     ]),
   };
+}
+
+function encodeJsonBytes(payload: unknown): ArrayBuffer {
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
-export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecycleFold | null {
-  let raw: SerializedIngestFold;
-  try {
-    raw = JSON.parse(new TextDecoder().decode(bytes)) as SerializedIngestFold;
-  } catch {
-    return null;
-  }
+export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBuffer {
+  return encodeJsonBytes(toSerializedIngestFold(fold));
+}
+
+function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFold | null {
   if (
     !raw ||
     raw.v !== 3 ||
@@ -702,6 +711,41 @@ export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecy
     });
   }
   return fold;
+}
+
+export function deserializeIngestLifecycleFold(bytes: ArrayBuffer): IngestLifecycleFold | null {
+  let raw: SerializedIngestFold;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(bytes)) as SerializedIngestFold;
+  } catch {
+    return null;
+  }
+  return fromSerializedIngestFold(raw);
+}
+
+export function serializeIngestDayFold(sig: string, fold: IngestLifecycleFold): ArrayBuffer {
+  const payload: SerializedIngestDayFold = {
+    v: INGEST_DAY_FOLD_VERSION,
+    sig,
+    fold: toSerializedIngestFold(fold),
+  };
+  return encodeJsonBytes(payload);
+}
+
+export function deserializeIngestDayFold(
+  bytes: ArrayBuffer,
+  expectedSig: string,
+): IngestLifecycleFold | null {
+  let raw: SerializedIngestDayFold;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(bytes)) as SerializedIngestDayFold;
+  } catch {
+    return null;
+  }
+  if (!raw || raw.v !== INGEST_DAY_FOLD_VERSION || raw.sig !== expectedSig) {
+    return null;
+  }
+  return fromSerializedIngestFold(raw.fold);
 }
 
 export const FOS_DELETION_COLUMNS = [

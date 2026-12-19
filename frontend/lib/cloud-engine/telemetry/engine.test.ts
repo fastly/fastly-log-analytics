@@ -2044,8 +2044,10 @@ describe("tagged compact files (Rust parity)", () => {
     expect(res.rows[0].caller).toMatch(/^caller-long-string-/);
     expect(res.stats?.ignoredCompact).toBe(0);
     // Pruned 4 GET-only row groups: only footer probe + row group 0's columns are fetched.
+    const probeBytes = rangeCalls[0].end - rangeCalls[0].start;
     expect(rangeCalls.length).toBeLessThanOrEqual(3);
-    expect(rangeBytes).toBeLessThan(multiRgFos.byteLength * 0.25);
+    expect(rangeBytes - probeBytes).toBeLessThan(multiRgFos.byteLength * 0.25);
+    expect(rangeBytes).toBeLessThan(multiRgFos.byteLength * 0.35);
   });
 
   it("readIngestLifecycle projects 64-128 KiB and 50%-85% ratio historical compacts via Range without whole-file fallback", async () => {
@@ -2294,5 +2296,165 @@ describe("tagged compact files (Rust parity)", () => {
     clearOpsDecodedCache();
     await readFosDeletions(src, range);
     expect(fetchCount).toBe(1);
+  });
+
+  it("readFosDeletions uses >= 20 KiB initial footer probe on 160-200 KiB files", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 5_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const buf = parquetWriteBuffer({
+      rowGroupSize: 1_000,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        { name: "event_id", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}`) },
+        { name: "caller", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}`) },
+        { name: "op", type: "STRING", data: Array.from({ length: rowCount }, () => "GET") },
+        { name: "dataset", type: "STRING", data: Array.from({ length: rowCount }, () => "pq_request") },
+        { name: "bytes_deleted", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(0)) },
+        { name: "bytes_deleted_complete", type: "BOOLEAN", data: Array.from({ length: rowCount }, () => true) },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(buf.byteLength).toBeGreaterThanOrEqual(160 * 1024);
+    const key = `${DIR}compact=300-400-c2-n${rowCount}.parquet`;
+    const firstProbeSizes: number[] = [];
+    const { src } = source({
+      live: noLive,
+      manifest: [{
+        files: [{
+          key,
+          start: "2026-10-29T10:00:00Z",
+          end: "2026-10-29T11:00:00Z",
+          size: buf.byteLength,
+          rows: rowCount,
+        }],
+        next_cursor: null,
+      }],
+      files: { [key]: buf },
+    });
+    src.fetchRange = async (_file, start, end) => {
+      firstProbeSizes.push(end - start);
+      return { bytes: buf.slice(start, end), cached: false, cdn: "HIT" };
+    };
+
+    const res = await readFosDeletions(src, {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T12:00:00Z",
+    });
+    expect(res.rows).toEqual([]);
+    expect(firstProbeSizes[0]).toBeGreaterThanOrEqual(20 * 1024);
+    expect(firstProbeSizes[0]).toBeLessThanOrEqual(32 * 1024);
+  });
+
+  it("readIngestLifecycle serves matching days from 1 day-fold read and invalidates on revision or mode change", async () => {
+    clearOpsDecodedCache();
+    const dayDir = "processed/ops/ingest_files/year=2026/month=10/day=29/";
+    const makeBuf = (rawKey: string, tsOffset: number, status: string, deleted: boolean, version: number, outKey?: string) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(DAY_MS + tsOffset)] },
+          { name: "dataset", type: "STRING", data: ["request"] },
+          { name: "raw_key", type: "STRING", data: [rawKey] },
+          { name: "raw_size", type: "INT64", data: [BigInt(4096)] },
+          { name: "raw_bytes", type: "INT64", data: [BigInt(8192)] },
+          { name: "rows", type: "INT64", data: [BigInt(10)] },
+          { name: "status", type: "STRING", data: [status] },
+          { name: "state_version", type: "INT64", data: [BigInt(version)] },
+          { name: "output_keys_json", type: "STRING", data: [outKey ? JSON.stringify([{ key: outKey, bytes: 1024 }]) : null] },
+          { name: "raw_deleted", type: "BOOLEAN", data: [deleted] },
+          { name: "raw_deleted_at", type: "TIMESTAMP", data: [deleted ? new Date(DAY_MS + tsOffset) : null] },
+        ],
+        codec: "SNAPPY",
+      });
+    const k1 = `${dayDir}hour=01/window=${minute(1, 0)}-${minute(1, 4)}-aa11-n1.parquet`;
+    const k2 = `${dayDir}hour=02/window=${minute(2, 0)}-${minute(2, 4)}-bb22-n1.parquet`;
+    const b1 = makeBuf("raw/a.gz", 3_600_000, "converted", false, 1, "processed/request/a.parquet");
+    const b2 = makeBuf("raw/a.gz", 7_200_000, "raw_deleted", true, 2);
+    const files: Record<string, ArrayBuffer> = { [k1]: b1, [k2]: b2 };
+    const manifestFiles: ManifestFile[] = [
+      { key: k1, start: "2026-10-29T01:00:00Z", end: "2026-10-29T01:05:00Z", size: b1.byteLength, rows: 1, etag: "e1" },
+      { key: k2, start: "2026-10-29T02:00:00Z", end: "2026-10-29T02:05:00Z", size: b2.byteLength, rows: 1, etag: "e2" },
+    ];
+    let fileFetches = 0;
+    let fileFoldReads = 0;
+    let dayFoldReads = 0;
+    let dayFoldWrites = 0;
+    const perFile = new Map<string, unknown>();
+    const dayStore = new Map<string, { sig: string; fold: unknown }>();
+    const makeSrc = (list: ManifestFile[]) => {
+      const { src } = source({
+        live: noLive,
+        manifest: [{ files: list, next_cursor: null }],
+        files,
+      });
+      src.cacheScope = "day-fold-unit-scope";
+      const origFetch = src.fetchFile;
+      src.fetchFile = async (k, sig) => {
+        fileFetches++;
+        return origFetch(k, sig);
+      };
+      src.readIngestFold = async (k) => {
+        fileFoldReads++;
+        return (perFile.get(k) as never) ?? null;
+      };
+      src.writeIngestFold = async (k, f) => {
+        perFile.set(k, f);
+      };
+      src.readIngestDayFold = async (dir, mode, expectedSig) => {
+        dayFoldReads++;
+        const entry = dayStore.get(`${dir}\0${mode}`);
+        return entry && entry.sig === expectedSig ? (entry.fold as never) : null;
+      };
+      src.writeIngestDayFold = async (dir, mode, expectedSig, f) => {
+        dayFoldWrites++;
+        dayStore.set(`${dir}\0${mode}`, { sig: expectedSig, fold: f });
+      };
+      return src;
+    };
+
+    const opts = {
+      from: "2026-10-29T00:00:00Z",
+      to: "2026-10-29T12:00:00Z",
+      minimumBilledDays: 30,
+    };
+    const cold = await readIngestLifecycle(makeSrc(manifestFiles), opts);
+    expect(fileFetches).toBe(2);
+    expect(dayFoldWrites).toBe(1);
+    expect(cold.intervals).toHaveLength(1);
+    expect(cold.outputs).toEqual([{ key: "processed/request/a.parquet", bytes: 1024, createdAt: DAY_MS + 3_600_000 }]);
+
+    // Warm reload (cleared in-memory cache): must hit 1 day-fold read, 0 per-file fold reads, 0 Parquet fetches.
+    clearOpsDecodedCache();
+    fileFetches = 0;
+    fileFoldReads = 0;
+    dayFoldReads = 0;
+    const warm = await readIngestLifecycle(makeSrc(manifestFiles), opts);
+    expect(dayFoldReads).toBe(1);
+    expect(fileFoldReads).toBe(0);
+    expect(fileFetches).toBe(0);
+    expect(warm.intervals).toEqual(cold.intervals);
+    expect(warm.outputs).toEqual(cold.outputs);
+    expect(warm.convertedFiles).toEqual(cold.convertedFiles);
+
+    // Changing one file's etag must miss the day fold and re-read.
+    clearOpsDecodedCache();
+    dayFoldReads = 0;
+    fileFoldReads = 0;
+    const revised = [manifestFiles[0], { ...manifestFiles[1], etag: "e2-new" }];
+    await readIngestLifecycle(makeSrc(revised), opts);
+    expect(dayFoldReads).toBe(1);
+    expect(fileFoldReads).toBeGreaterThan(0);
+
+    // Invalid compact (rowCount mismatch) must never persist a day fold.
+    clearOpsDecodedCache();
+    dayStore.clear();
+    dayFoldWrites = 0;
+    const badCompact = `${dayDir}compact=${minute(1, 0)}-${minute(2, 4)}-c2-n99.parquet`;
+    files[badCompact] = b1;
+    await readIngestLifecycle(
+      makeSrc([{ key: badCompact, start: "2026-10-29T01:00:00Z", end: "2026-10-29T02:05:00Z", size: b1.byteLength, rows: 99 }]),
+      opts,
+    );
+    expect(dayFoldWrites).toBe(0);
   });
 });
