@@ -271,6 +271,7 @@ fn assert_scalar_formats(mut config: Value, names: &[&str]) {
     config["wire_format"] = json!("array");
     let array = logging::generate_log_format(&config).unwrap();
     assert!(object.len() <= 12_288 && array.len() <= 12_288);
+    assert!(!object.contains(r#"&& ("" +"#) && !array.contains(r#"&& ("" +"#));
     for name in names {
         let expr = object.split_once(&format!("\"{name}\":")).unwrap().1;
         let expr = expr.split_once("}V").unwrap().0;

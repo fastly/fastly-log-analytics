@@ -295,6 +295,12 @@ def test_typed_custom_fields_emit_whole_json_scalars() -> None:
     fields = [
         {"name": "counted", "value_type": "numeric", "sql_type": "INTEGER", "byte_limit": 3},
         {"name": "flagged", "value_type": "boolean", "sql_type": "BOOLEAN"},
+        {
+            "name": "delivered",
+            "value_type": "boolean",
+            "collection_stage": "deliver",
+            "vcl_log_expression": "req.http.X-Flag",
+        },
         {"name": "exact", "value_type": "numeric", "sql_type": "BIGINT", "collection_stage": "origin"},
         {
             "name": "duration",
@@ -305,11 +311,13 @@ def test_typed_custom_fields_emit_whole_json_scalars() -> None:
         },
     ]
     fmt = generate_log_format({"groups": ["A"], "custom_fields": fields})
+    assert '&& ("" +' not in fmt
     ok, reason = lint_log_format(fmt)
     assert ok, reason
     cases = {
         "counted": [("123", "123"), ("12345", "null"), ("007", "null"), ("0", "0"), ("1.2", "null")],
         "flagged": [("true", "1"), ("false", "0"), ("1", "1"), ("0", "0"), ("2", "null")],
+        "delivered": [("True", "1"), ("FALSE", "0"), ("yes", "null"), ("", "null")],
         "exact": [
             ("9007199254740993.0", "9007199254740993"),
             ("-9223372036854775808.0", "-9223372036854775808"),
@@ -326,6 +334,8 @@ def test_typed_custom_fields_emit_whole_json_scalars() -> None:
             header = "req.http.x-fos-origin-data:exact"
         elif name == "duration":
             header = "req.http.X-Duration"
+        elif name == "delivered":
+            header = "req.http.X-Flag"
         for raw, expected in samples:
             checks.append(f'set {header} = "{raw}";\nassert.equal({expr}, "{expected}");')
     result = _run_raw_falco_test(
