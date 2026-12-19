@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -498,6 +499,8 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
     with _isolated_postgres_dsn() as pg_dsn, _isolated_clickhouse_client() as ch_client:
         monkeypatch.setenv("METADATA_DSN", pg_dsn)
         monkeypatch.setenv("REMOTE_SHARE_DB_DIR", str(tmp_path / "system"))
+        monkeypatch.setenv("HIGH_SCALE_ARCHIVE_PREFIX", "")
+        monkeypatch.setenv("HIGH_SCALE_CURSOR_SECRET", "disp-hs-cursor-secret-32-bytes!!")
         pg_meta.close_all_pg_connections()
         pg_meta.reset_pg_pool_for_tests()
         pg_meta.ensure_pg_schema(force=True)
@@ -559,6 +562,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 return {"id": "mock-token", "scope": "global", "customer_id": "mock-customer"}
             return {"id": sid, "customer_id": "mock-customer"}
 
+        monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: ch_client)
         monkeypatch.setattr("backend.core.vcl_generator.fastly", fake_fastly)
         monkeypatch.setattr("backend.utils.pop_utils.fetch_pop_locations", lambda _tok: [])
         monkeypatch.setattr("backend.provision._sync_crontab", lambda: None)
@@ -588,10 +592,29 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             "backend.provision.orchestrator.ensure_cdn_service",
             lambda *_a, **_kw: {"id": "cdn-disp-hs", "name": "Disp HS CDN", "version": 1},
         )
+        monkeypatch.setattr("backend.core.fastly.client.get_active_version", lambda *_a, **_kw: 1)
+        monkeypatch.setattr(
+            "backend.provision.orchestrator.reconcile_vcl_state",
+            lambda service_id, *_a, **_kw: SimpleNamespace(
+                service_id=service_id,
+                activated_version=2,
+                changes_applied=[],
+                duration_ms=1,
+                error=None,
+            ),
+        )
         monkeypatch.setattr("backend.provision.orchestrator.delete_fos_access_key", lambda *_a, **_kw: None)
         monkeypatch.setattr(
             "backend.provision.orchestrator.delete_fos_tokens_for_service",
             lambda *_a, **_kw: None,
+        )
+        monkeypatch.setattr(
+            "backend.core.fos_client._get_fos_client",
+            lambda source: _DisposableFosClient(
+                objects if source.get("bucket") == bucket else other_objects,
+                buckets,
+                str(source["bucket"]),
+            ),
         )
         monkeypatch.setattr(
             "backend.provision.fos_setup._get_fos_s3_client",
