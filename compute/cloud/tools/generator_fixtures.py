@@ -39,7 +39,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +105,7 @@ def main(reference: Path, lint: bool = False) -> None:
         check=True,
     )
     sys.path.insert(0, str(reference))
-    catalog = importlib.import_module("backend.core.catalog")
+    catalog: Any = importlib.import_module("backend.core.catalog")
     sys.modules["backend.core.log_fields"] = catalog
     namespace = dict(vars(catalog))
     namespace.update(re=re, hashlib=hashlib)
@@ -132,14 +132,14 @@ def main(reference: Path, lint: bool = False) -> None:
         namespace,
     )
     capture = namespace["generate_capture_vcl"]
-    pure_api = ModuleType("backend.provision.fastly_api")
+    pure_api: Any = ModuleType("backend.provision.fastly_api")
     pure_api.__dict__.update(namespace)
     sys.modules["backend.provision.fastly_api"] = pure_api
-    provision = ModuleType("backend.provision")
+    provision: Any = ModuleType("backend.provision")
     provision.__path__ = []
     provision.fastly_api = pure_api
     sys.modules["backend.provision"] = provision
-    cmcd_namespace = {}
+    cmcd_namespace: dict[str, Any] = {}
     definitions(
         reference / "backend/provision/cmcd_fields.py",
         {
@@ -157,12 +157,12 @@ def main(reference: Path, lint: bool = False) -> None:
     cmcd_module = ModuleType("backend.provision.cmcd_fields")
     cmcd_module.__dict__.update(cmcd_namespace)
     sys.modules["backend.provision.cmcd_fields"] = cmcd_module
-    orchestrator = ModuleType("backend.provision.orchestrator")
+    orchestrator: Any = ModuleType("backend.provision.orchestrator")
     orchestrator.generate_cmcd_vcl = cmcd_namespace["generate_cmcd_vcl"]
     sys.modules["backend.provision.orchestrator"] = orchestrator
     namespace.update(dataclass=dataclasses.dataclass, asdict=dataclasses.asdict)
     namespace["__name__"] = "generator_reference_models"
-    sys.modules["generator_reference_models"] = SimpleNamespace(**namespace)
+    sys.modules["generator_reference_models"] = cast(ModuleType, SimpleNamespace(**namespace))
     # Recompile after registering the module for dataclasses' annotation lookup.
     definitions(
         reference / "backend/provision/declarative/models.py",
@@ -249,7 +249,7 @@ def main(reference: Path, lint: bool = False) -> None:
         },
         {"name": "disabled", "enabled": False, "vcl_log_expression": "req.http.X-No"},
     ]
-    cases = [{"name": "minimal", "config": {}}]
+    cases: list[dict[str, Any]] = [{"name": "minimal", "config": {}}]
     cases += [{"name": f"group_{g}", "config": {"groups": [g]}} for g in "ABCDEFGHIJKLM"]
     cases += [
         {"name": "standard", "config": {"groups": ["A", "C", "D", "I"]}},
@@ -350,7 +350,7 @@ def main(reference: Path, lint: bool = False) -> None:
         endpoint_namespace,
     )
     pure_api.load_log_format = endpoint_namespace["load_log_format"]
-    rum = ModuleType("backend.provision.rum_orchestrator_v2")
+    rum: Any = ModuleType("backend.provision.rum_orchestrator_v2")
     rum._RUM_FIELD_NAMES = frozenset()
     sys.modules[rum.__name__] = rum
     definitions(
@@ -447,7 +447,7 @@ def main(reference: Path, lint: bool = False) -> None:
         case["direct_endpoint_bodies"] = captured_bodies[:]
         case["direct_endpoint_bodies_canonical"] = [canonical_json(body) for body in captured_bodies]
         captured_bodies.clear()
-        conditions = []
+        conditions: list[dict[str, str]] = []
         exec(  # noqa: S102
             condition_code,
             {
@@ -460,7 +460,7 @@ def main(reference: Path, lint: bool = False) -> None:
             },
         )
         case["conditions"] = conditions
-    endpoint_settings_cases = [
+    endpoint_settings_cases: list[dict[str, Any]] = [
         {
             "name": "planned_name_nondefault_period_nonempty_prefix",
             "state": {
@@ -598,7 +598,7 @@ def main(reference: Path, lint: bool = False) -> None:
     )
     validations = []
     valid = dict(custom[1])
-    for change in [
+    changes: list[dict[str, Any]] = [
         {},
         {"name": "select"},
         {"name": "url"},
@@ -617,7 +617,8 @@ def main(reference: Path, lint: bool = False) -> None:
         {"bytes_estimate": 1},
         {"bytes_estimate": 1024},
         {"bytes_estimate": 1025},
-    ]:
+    ]
+    for change in changes:
         value = valid | change
         validations.append({"field": value, "errors": catalog.validate_custom_field(value, [])})
     validations.append({"field": {}, "errors": catalog.validate_custom_field({}, [])})
@@ -814,7 +815,7 @@ def sync_catalog_and_templates(
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
-    catalog = importlib.import_module("backend.core.catalog")
+    catalog: Any = importlib.import_module("backend.core.catalog")
     insights_mod = importlib.import_module("backend.core.insight_definitions")
     presets_mod = importlib.import_module("backend.core.presets")
     faro_mod = importlib.import_module("backend.core.faro_versions")

@@ -47,10 +47,10 @@ def credential_values(
                 if separator and not name.lstrip().startswith("#"):
                     collect(value.strip().strip("\"'"), name)
         elif SENSITIVE.search(path.name):
-            value = path.read_bytes().strip()
-            values.add(value)
-            if b":" in value:
-                values.add(value.split(b":", 1)[1].strip())
+            raw_value = path.read_bytes().strip()
+            values.add(raw_value)
+            if b":" in raw_value:
+                values.add(raw_value.split(b":", 1)[1].strip())
     return {value for value in values if len(value) >= 12}
 
 

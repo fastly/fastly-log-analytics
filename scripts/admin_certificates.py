@@ -155,11 +155,11 @@ def execute(args: argparse.Namespace) -> None:
             raise ValueError("host must be one explicit DNS hostname, without wildcard, scheme or port")
         if args.command == "server":
             state = args.state.resolve(strict=True)
-            password = password_file(args.password_file)
+            leaf_password: bytes | None = password_file(args.password_file)
         else:
-            password = password_file(args.password_file) if args.password_file else None
+            leaf_password = password_file(args.password_file) if args.password_file else None
         key_path, csr = directory / f"{name}.key", directory / f"{name}.csr"
-        priv = key(key_path, password if args.command == "client-request" else None)
+        priv = key(key_path, leaf_password if args.command == "client-request" else None)
         reserve(csr)
         csr_obj = (
             x509.CertificateSigningRequestBuilder()
@@ -168,8 +168,8 @@ def execute(args: argparse.Namespace) -> None:
         )
         csr.write_bytes(csr_obj.public_bytes(serialization.Encoding.PEM))
         if args.command == "server":
-            assert password is not None
-            sign(csr, directory / "server.crt", state, password, "serverAuth", args.days, args.host)
+            assert leaf_password is not None
+            sign(csr, directory / "server.crt", state, leaf_password, "serverAuth", args.days, args.host)
     elif args.command == "sign-client":
         directory = output_dir(args.out)
         sign(
@@ -200,8 +200,8 @@ def execute(args: argparse.Namespace) -> None:
     elif args.command == "bundle":
         directory = output_dir(args.out)
         state = args.state.resolve(strict=True)
-        credential = private_file(state / "gateway-secret").read_text().strip()
-        if len(credential) < 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", credential):
+        gateway_secret = private_file(state / "gateway-secret").read_text().strip()
+        if len(gateway_secret) < 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", gateway_secret):
             raise ValueError("gateway-secret must contain at least 32 URL-safe characters")
         server_cert = x509.load_pem_x509_certificate(args.server_cert.read_bytes())
         server_key = serialization.load_pem_private_key(private_file(args.server_key).read_bytes(), password=None)

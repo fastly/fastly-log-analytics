@@ -40,10 +40,14 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
-import pyarrow.compute as pc
+import pyarrow.compute as _pc
 import pyarrow.parquet as pq
+
+# pyarrow.compute registers kernels dynamically at import time.
+pc: Any = _pc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_PATH = REPO_ROOT / "tests" / "perf" / "latest.json"
