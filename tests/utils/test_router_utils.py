@@ -1516,7 +1516,7 @@ def test_poller_fetch_retries_503_then_succeeds_and_sends_key(rt_creds):
 
     assert out == {"Timestamp": 5, "Data": []}
     assert len(seen) == 2
-    assert seen[0][0] == "https://rt.fastly.com/v1/channel/FSID/ts/h?limit=120"
+    assert seen[0][0] == "https://rt.fastly.com/v1/channel/FSID/ts/h/limit/120"
     assert all(k == "tok-test" for _, k in seen)
 
 

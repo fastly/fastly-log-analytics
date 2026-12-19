@@ -891,7 +891,7 @@ def test_fetch_seed_ticks_goes_through_fastly_rt_client(monkeypatch):
     monkeypatch.setattr("backend.core.fastly.client.fastly_rt", _fake_rt)
     monkeypatch.setattr("backend.core.realtime.transform_single_second", lambda point, ts: {"ts": ts})
     ticks = cr_mod._fetch_seed_ticks(MOCK_SERVICE_ID, count=5)
-    assert calls == [("/v1/channel/cdn123/ts/h?limit=120", "tok")] and len(ticks) == 1
+    assert calls == [("/v1/channel/cdn123/ts/h/limit/120", "tok")] and len(ticks) == 1
 
 
 def test_fetch_seed_ticks_returns_empty_when_rt_fetch_fails(monkeypatch):

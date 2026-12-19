@@ -1275,7 +1275,10 @@ fn paths_are_normalized_without_query_and_with_ids_collapsed() {
         ),
         ("/api/realtime/seed", "/api/realtime/seed"),
         ("/api/realtime/tick?cursor=123", "/api/realtime/tick"),
-        ("/v1/channel/svc123/ts/h?limit=60", "/v1/channel/:id/ts/:id"),
+        (
+            "/v1/channel/svc123/ts/h/limit/15",
+            "/v1/channel/:id/ts/:id/limit/:id",
+        ),
         ("/v1/channel/svc123/ts/1700000000", "/v1/channel/:id/ts/:id"),
     ] {
         assert_eq!(api::normalize_path(raw), expected, "{raw}");
