@@ -5,6 +5,7 @@ import { assetsFromRollup } from "./assets-rollup";
 import { streamCloudRange } from "./chunk-runner";
 import { CMCD_REQUIRED_ANY_COLUMNS, CMCD_SCAN_COLUMNS } from "./cmcd";
 import { cmcdFromRollup } from "./cmcd-rollup";
+import { bumpStoreMetaEpoch } from "./dashboard/file-store";
 import { getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import {
   handleOriginRequest,
@@ -12,13 +13,28 @@ import {
   originScanColumns,
 } from "./origin";
 import { originFromRollup } from "./origin-rollup";
-import { PERFORMANCE_SCAN_COLUMNS } from "./performance";
+import {
+  handlePerformanceRequest,
+  handlePerformanceRequestChunked,
+  PERFORMANCE_SCAN_COLUMNS,
+  performanceScanColumns,
+} from "./performance";
 import { performanceFromRollup } from "./performance-rollup";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { queryRumWireFromRollup } from "./rum-rollup";
-import { securityScanColumns, THREAT_INTEL_SCAN_COLUMNS } from "./security";
+import {
+  handleSecurityRequest,
+  handleSecurityRequestChunked,
+  securityScanColumns,
+  THREAT_INTEL_SCAN_COLUMNS,
+  threatIntelScanColumns,
+} from "./security";
 import { securityFromRollup } from "./security-rollup";
-import { valueScanColumns } from "./value";
+import {
+  handleValueRequest,
+  queryValueSummaryChunked,
+  valueScanColumns,
+} from "./value";
 import { valueFromRollup } from "./value-rollup";
 
 vi.mock("./range-loader", async (importOriginal) => ({
@@ -55,10 +71,28 @@ vi.mock("./origin-rollup", async (importOriginal) => ({
   originFromRollup: vi.fn(async () => null),
 }));
 
+vi.mock("./performance", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./performance")>();
+  return {
+    ...actual,
+    handlePerformanceRequest: vi.fn(actual.handlePerformanceRequest),
+    handlePerformanceRequestChunked: vi.fn(actual.handlePerformanceRequestChunked),
+  };
+});
+
 vi.mock("./performance-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./performance-rollup")>(),
   performanceFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./security", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./security")>();
+  return {
+    ...actual,
+    handleSecurityRequest: vi.fn(actual.handleSecurityRequest),
+    handleSecurityRequestChunked: vi.fn(actual.handleSecurityRequestChunked),
+  };
+});
 
 vi.mock("./security-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./security-rollup")>(),
@@ -79,6 +113,15 @@ vi.mock("./rum-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./rum-rollup")>(),
   queryRumWireFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./value", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./value")>();
+  return {
+    ...actual,
+    handleValueRequest: vi.fn(actual.handleValueRequest),
+    queryValueSummaryChunked: vi.fn(actual.queryValueSummaryChunked),
+  };
+});
 
 vi.mock("./value-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./value-rollup")>(),
@@ -132,8 +175,11 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
       edge_only?: boolean;
       active_log_field_ids?: string[];
       cmcd?: { enabled?: boolean };
+      ngwaf_configured?: boolean;
     }>;
   };
+  let ngwafPayload: Record<string, unknown>;
+  let onLogExtents: (() => void) | null;
 
   beforeEach(() => {
     fetchPaths = [];
@@ -147,6 +193,13 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         },
       ],
     };
+    ngwafPayload = {
+      ngwaf_configured: true,
+      ngwaf_verified_bots: [{ name: "GoodBot", request_count: 7 }],
+      ngwaf_verified_bots_ts: [],
+      ngwaf_bots: [{ name: "NgwafBot", request_count: 3 }],
+    };
+    onLogExtents = null;
     resetCloudMetadataCache();
     vi.stubGlobal(
       "fetch",
@@ -154,7 +207,11 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         const pathname = new URL(requestUrl(input), "http://localhost").pathname;
         fetchPaths.push(pathname);
         if (pathname === "/api/log-extents") {
+          onLogExtents?.();
           return Response.json({ latest_log_at: RANGE.end_time });
+        }
+        if (pathname === "/api/security/ngwaf-bots") {
+          return Response.json(ngwafPayload);
         }
         if (pathname === "/api/services") {
           return Response.json(servicesPayload);
@@ -187,6 +244,12 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     vi.mocked(streamCloudRange).mockClear();
     vi.mocked(handleOriginRequest).mockClear();
     vi.mocked(handleOriginRequestChunked).mockClear();
+    vi.mocked(handlePerformanceRequest).mockClear();
+    vi.mocked(handlePerformanceRequestChunked).mockClear();
+    vi.mocked(handleSecurityRequest).mockClear();
+    vi.mocked(handleSecurityRequestChunked).mockClear();
+    vi.mocked(handleValueRequest).mockClear();
+    vi.mocked(queryValueSummaryChunked).mockClear();
     vi.mocked(originFromRollup).mockReset().mockResolvedValue(null);
     vi.mocked(performanceFromRollup).mockReset().mockResolvedValue(null);
     vi.mocked(securityFromRollup).mockReset().mockResolvedValue(null);
@@ -584,6 +647,240 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     expect(badAsset?.status).toBe(400);
     expect(await badAsset!.json()).toMatchObject({
       detail: { error: "unknown_filter_field" },
+    });
+  });
+
+  it("dispatches /api/value/summary unchunked and chunked through SECTION_ROLLUPS with x-service-id fallback", async () => {
+    servicesPayload = {
+      services: [
+        ...servicesPayload.services,
+        { service_id: "svc-hdr" },
+        { service_id: "svc-body" },
+      ],
+    };
+    const body = { ...RANGE, sections: ["network"] };
+    const unchunked = await post("/api/value/summary", body, "svc-hdr");
+    expect(unchunked?.status).toBe(200);
+    expect(handleValueRequest).toHaveBeenCalledTimes(1);
+    expect(queryValueSummaryChunked).not.toHaveBeenCalled();
+    expect(vi.mocked(handleValueRequest).mock.calls[0][0]).toBe("/api/value/summary");
+    expect(vi.mocked(handleValueRequest).mock.calls[0][1]).toMatchObject({
+      ...body,
+      service_id: "svc-hdr",
+    });
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: valueScanColumns(body),
+    });
+
+    vi.mocked(handleValueRequest).mockClear();
+    const withBodySid = await post("/api/value/summary", { ...body, service_id: "svc-body" }, "svc-hdr");
+    expect(withBodySid?.status).toBe(200);
+    expect(vi.mocked(handleValueRequest).mock.calls[0][1]).toMatchObject({
+      service_id: "svc-body",
+    });
+
+    vi.mocked(handleValueRequest).mockClear();
+    vi.mocked(queryValueSummaryChunked).mockClear();
+    vi.mocked(streamCloudRange).mockClear();
+    const MiB = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+      new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+    );
+    const chunked = await post("/api/value/summary", body, "svc-hdr");
+    expect(chunked?.status).toBe(200);
+    expect(handleValueRequest).not.toHaveBeenCalled();
+    expect(queryValueSummaryChunked).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(queryValueSummaryChunked).mock.calls[0][0]).toMatchObject({
+      ...body,
+      service_id: "svc-hdr",
+    });
+    expect(streamCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: valueScanColumns(body),
+    });
+  });
+
+  it.each(["/api/performance", "/api/performance/aggregates"])(
+    "dispatches %s unchunked and chunked through SECTION_ROLLUPS",
+    async (path) => {
+      const body = { ...RANGE, sections: ["waterfall"] };
+      const unchunked = await post(path, body, "svc-1");
+      expect(unchunked?.status).toBe(200);
+      expect(handlePerformanceRequest).toHaveBeenCalledTimes(1);
+      expect(handlePerformanceRequestChunked).not.toHaveBeenCalled();
+      expect(vi.mocked(handlePerformanceRequest).mock.calls[0][1]).toBe(path);
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: performanceScanColumns(undefined, undefined),
+      });
+
+      vi.mocked(handlePerformanceRequest).mockClear();
+      vi.mocked(handlePerformanceRequestChunked).mockClear();
+      vi.mocked(streamCloudRange).mockClear();
+      const MiB = 1024 * 1024;
+      vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+        new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+      );
+      const chunked = await post(path, body, "svc-1");
+      expect(chunked?.status).toBe(200);
+      expect(handlePerformanceRequest).not.toHaveBeenCalled();
+      expect(handlePerformanceRequestChunked).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(handlePerformanceRequestChunked).mock.calls[0][2]).toBe(path);
+      expect(streamCloudRange).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: performanceScanColumns(undefined, undefined),
+      });
+    },
+  );
+
+  it.each(["/api/security/aggregates", "/api/security/bundle"])(
+    "propagates x-mask-ips, applies NGWAF overlay, and dispatches %s chunked through SECTION_ROLLUPS",
+    async (path) => {
+      servicesPayload = {
+        services: [{ ...servicesPayload.services[0], ngwaf_configured: true }],
+      };
+      const body = { ...RANGE, sections: ["ngwaf_verified_bots"] };
+      const unchunkedReq = new Request(`http://localhost${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-service-id": "svc-1",
+          "x-session-role": "analyst-no-pii",
+        },
+        body: JSON.stringify(body),
+      });
+      const unchunked = await handleCloudAnalyticalRequest(unchunkedReq);
+      expect(unchunked?.status).toBe(200);
+      expect(await unchunked!.json()).toMatchObject({
+        ngwaf_configured: true,
+        ngwaf_verified_bots: [{ name: "GoodBot", request_count: 7 }],
+      });
+      expect(fetchPaths).toContain("/api/security/ngwaf-bots");
+      expect(vi.mocked(securityFromRollup).mock.calls[0][1]).toMatchObject({ mask_ips: true });
+      expect(handleSecurityRequest).toHaveBeenCalledTimes(1);
+      expect(handleSecurityRequestChunked).not.toHaveBeenCalled();
+      expect(vi.mocked(handleSecurityRequest).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
+      expect(unchunkedReq.headers.has("x-mask-ips")).toBe(false);
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: securityScanColumns(undefined, ["ngwaf_verified_bots"], undefined),
+      });
+
+      fetchPaths.length = 0;
+      vi.mocked(handleSecurityRequest).mockClear();
+      vi.mocked(handleSecurityRequestChunked).mockClear();
+      vi.mocked(streamCloudRange).mockClear();
+      const MiB = 1024 * 1024;
+      vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+        new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+      );
+      const chunked = await handleCloudAnalyticalRequest(
+        new Request(`http://localhost${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-service-id": "svc-1",
+            "x-session-role": "analyst-no-pii",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+      expect(chunked?.status).toBe(200);
+      expect(await chunked!.json()).toMatchObject({
+        ngwaf_configured: true,
+        ngwaf_verified_bots: [{ name: "GoodBot", request_count: 7 }],
+      });
+      expect(handleSecurityRequest).not.toHaveBeenCalled();
+      expect(handleSecurityRequestChunked).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(handleSecurityRequestChunked).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
+      expect(streamCloudRange).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: securityScanColumns(undefined, ["ngwaf_verified_bots"], undefined),
+      });
+    },
+  );
+
+  it("skips NGWAF overlay and supports chunked dispatch on /api/security/threat-intel", async () => {
+    servicesPayload = {
+      services: [{ ...servicesPayload.services[0], ngwaf_configured: true }],
+    };
+    const makeReq = () =>
+      new Request(
+        `http://localhost/api/security/threat-intel?start_time=${RANGE.start_time}&end_time=${RANGE.end_time}`,
+        {
+          headers: {
+            "x-service-id": "svc-1",
+            "x-session-role": "analyst-no-pii",
+          },
+        },
+      );
+    const unchunked = await handleCloudAnalyticalRequest(makeReq());
+    expect(unchunked?.status).toBe(200);
+    expect(fetchPaths).not.toContain("/api/security/ngwaf-bots");
+    expect(vi.mocked(securityFromRollup).mock.calls[0][1]).toMatchObject({ mask_ips: true });
+    expect(handleSecurityRequest).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(handleSecurityRequest).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: threatIntelScanColumns(undefined, undefined),
+    });
+
+    fetchPaths.length = 0;
+    vi.mocked(handleSecurityRequest).mockClear();
+    vi.mocked(handleSecurityRequestChunked).mockClear();
+    vi.mocked(streamCloudRange).mockClear();
+    const MiB = 1024 * 1024;
+    vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+      new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+    );
+    const chunked = await handleCloudAnalyticalRequest(makeReq());
+    expect(chunked?.status).toBe(200);
+    expect(fetchPaths).not.toContain("/api/security/ngwaf-bots");
+    expect(handleSecurityRequest).not.toHaveBeenCalled();
+    expect(handleSecurityRequestChunked).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(handleSecurityRequestChunked).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
+    expect(streamCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: threatIntelScanColumns(undefined, undefined),
+    });
+  });
+
+  it("aborts /api/security/aggregates dispatch when store epoch advances during /api/log-extents", async () => {
+    let extentsCalls = 0;
+    onLogExtents = () => {
+      extentsCalls += 1;
+      if (extentsCalls === 2) bumpStoreMetaEpoch();
+    };
+    vi.mocked(ensureCloudRange).mockImplementationOnce(async () => {
+      resetCloudMetadataCache();
+      return createFakeRead();
+    });
+    await expect(
+      post(
+        "/api/security/aggregates",
+        { end_time: "", sections: ["tls_fingerprints"], filters: { pop: { mode: "include", values: ["IAD"] } } },
+        "svc-1",
+      ),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(extentsCalls).toBe(2);
+    expect(handleSecurityRequest).not.toHaveBeenCalled();
+    expect(handleSecurityRequestChunked).not.toHaveBeenCalled();
+  });
+
+  it("keeps /api/security/proxies/export on [proxies] projection and fallback dispatch without NGWAF overlay", async () => {
+    servicesPayload = {
+      services: [{ ...servicesPayload.services[0], ngwaf_configured: true }],
+    };
+    const res = await handleCloudAnalyticalRequest(
+      new Request(
+        `http://localhost/api/security/proxies/export?start_time=${RANGE.start_time}&end_time=${RANGE.end_time}`,
+        { headers: { "x-service-id": "svc-1", "x-session-role": "analyst-no-pii" } },
+      ),
+    );
+    expect(res?.status).toBe(200);
+    expect(fetchPaths).not.toContain("/api/security/ngwaf-bots");
+    expect(securityFromRollup).not.toHaveBeenCalled();
+    expect(handleSecurityRequest).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(handleSecurityRequest).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: securityScanColumns(undefined, ["proxies"], undefined),
     });
   });
 });
