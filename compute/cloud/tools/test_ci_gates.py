@@ -21,7 +21,9 @@ def test_cloud_ci_mirrors_every_workflow_make_gate() -> None:
     assert re.findall(r"\$\(MAKE\) ([\w-]+)", recipe) == re.findall(
         r"^\s*make ([\w-]+)\s*$", workflow_commands, re.MULTILINE
     )
-    assert "\t$(MAKE) cloud-sync-catalog\n\t$(MAKE) cloud-sync-check\n" in recipe
+    assert "\t$(MAKE) generated-check\n" in recipe
+    generated_check = make.split("\ngenerated-check:\n", 1)[1].split("\n\n", 1)[0]
+    assert generated_check == "\t$(MAKE) openapi-drift\n\t$(MAKE) cloud-sync-check"
     sync_check = make.split("\ncloud-sync-check:\n", 1)[1].split("\n\n", 1)[0]
     assert sync_check.startswith("\tgit diff --exit-code compute/cloud/src/logging/catalog.json")
     assert "\t$(MAKE) -j1 test-ci test-frontend-ci cloud-ci\n" in make.split("\nci:\n", 1)[1].split("\n\n", 1)[0]
@@ -39,8 +41,10 @@ def test_cloud_ci_checks_openapi_drift() -> None:
     make = (ROOT / "Makefile").read_text()
     recipe = make.split("\ncloud-ci: test-e2e-security\n", 1)[1].split("\n\n", 1)[0]
     workflow_commands = "\n".join(step.get("run", "") for step in cloud_job()["steps"])
-    assert "$(MAKE) openapi-drift" in recipe
-    assert re.search(r"^\s*make openapi-drift\s*$", workflow_commands, re.MULTILINE)
+    assert "$(MAKE) generated-check" in recipe
+    assert re.search(r"^\s*make generated-check\s*$", workflow_commands, re.MULTILINE)
+    generated_check = make.split("\ngenerated-check:\n", 1)[1].split("\n\n", 1)[0]
+    assert "$(MAKE) openapi-drift" in generated_check
 
 
 def test_fast_ci_runs_deterministic_release_confidence_tests() -> None:
