@@ -101,3 +101,53 @@ _RE_EXPORTED_NAMES = (
 @pytest.mark.parametrize("name", _RE_EXPORTED_NAMES)
 def test_re_exported_symbol_is_same_object_as_log_fields(name: str) -> None:
     assert getattr(fr, name) is getattr(lf, name)
+
+
+def test_log_field_nested_profiles_and_validation() -> None:
+    from types import MappingProxyType
+
+    from backend.core import catalog, catalog_presentation, vcl_validation
+    from backend.core.catalog import Capture, Cloud, Group, HighScale, Presentation, Semantic, SqlType
+
+    waf_req_id = catalog.get("waf_req_id")
+    assert isinstance(waf_req_id.semantic, Semantic)
+    assert isinstance(waf_req_id.capture, Capture)
+    assert isinstance(waf_req_id.high_scale, HighScale)
+    assert isinstance(waf_req_id.cloud, Cloud)
+    assert isinstance(waf_req_id.presentation, Presentation)
+    assert waf_req_id.capture.vcl_format is not None
+    assert waf_req_id.capture.vcl_format != waf_req_id.capture.vcl
+
+    p_type = catalog.get("p_type")
+    assert isinstance(p_type.capture.enum_encode, MappingProxyType)
+    with pytest.raises(TypeError):
+        p_type.capture.enum_encode["x"] = "y"  # type: ignore[index]
+    with pytest.raises((AttributeError, TypeError)):
+        p_type.cloud.summary = False  # type: ignore[misc]
+
+    assert catalog._UI_CATEGORY_DEFS is catalog_presentation._UI_CATEGORY_DEFS
+    assert catalog.validate_vcl_log_expression is vcl_validation.validate_vcl_log_expression
+    assert catalog.validate_vcl_custom_condition is vcl_validation.validate_vcl_custom_condition
+
+    with pytest.raises(ValueError, match="pii_kind"):
+        Semantic(code="x", label="X", group=Group.A, storage_kind=SqlType.VARCHAR, pii_kind="ip")
+    with pytest.raises(ValueError, match="ip_sketch_order"):
+        Cloud(ip_sketch=False, ip_sketch_order=1)
+    with pytest.raises(ValueError, match="dashboard_category"):
+        Presentation(dashboard_category="nonexistent")
+    with pytest.raises(ValueError, match="wire_slot"):
+        LogField(
+            semantic=Semantic(code="x", label="X", group=Group.A, storage_kind=SqlType.VARCHAR),
+            capture=Capture(vcl='"x":"1"'),
+            high_scale=HighScale(),
+            cloud=Cloud(),
+            presentation=Presentation(),
+        )
+    with pytest.raises(ValueError, match="categorical"):
+        LogField(
+            semantic=Semantic(code="x", label="X", group=Group.A, storage_kind=SqlType.UINTEGER),
+            capture=Capture(vcl='"x":1', wire_slot=99),
+            high_scale=HighScale(),
+            cloud=Cloud(categorical_rollup="categorical_count_v1"),
+            presentation=Presentation(),
+        )

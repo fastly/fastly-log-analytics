@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import json
 import os
 import sys
 from collections import defaultdict
@@ -10,6 +11,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
@@ -183,30 +185,37 @@ def _normalize_proxy_type(raw: Any) -> str:
     return _PROXY_TYPE_DECODE.get(s, s)
 
 
-SECURITY_BREAKDOWN_SPECS: dict[str, DimensionBreakdownSpec] = {
-    "tls_fingerprints": DimensionBreakdownSpec(
-        section="tls_fingerprints",
-        cf_key="tls_ciphers_sha",
-        key_alias="fingerprint",
-        kind_tag="fp",
-        shaper=lambda key, ip_cnt, req_cnt, _tot: shape_security_fingerprint_row(key, ip_cnt, req_cnt),
-        limit=20,
-        include_uniq_ip=True,
-        include_share_pct=False,
-        tie_break_asc=False,
+_SECURITY_BREAKDOWNS_PATH = Path(__file__).resolve().parents[2] / "catalog_data" / "security_breakdowns.json"
+_SECURITY_BREAKDOWN_PYTHON_META: dict[str, tuple[str, Callable[[Any, Any, int, int], dict[str, Any]]]] = {
+    "tls_fingerprints": (
+        "fp",
+        lambda key, ip_cnt, req_cnt, _tot: shape_security_fingerprint_row(key, ip_cnt, req_cnt),
     ),
-    "tls_ciphers": DimensionBreakdownSpec(
-        section="tls_ciphers",
-        cf_key="tls_cipher",
-        key_alias="cipher",
-        kind_tag="cipher",
-        shaper=shape_security_cipher_row,
-        limit=20,
-        include_uniq_ip=True,
-        include_share_pct=True,
-        tie_break_asc=True,
-    ),
+    "tls_ciphers": ("cipher", shape_security_cipher_row),
 }
+
+
+def _load_security_breakdown_specs() -> dict[str, DimensionBreakdownSpec]:
+    data = json.loads(_SECURITY_BREAKDOWNS_PATH.read_text(encoding="utf-8"))
+    specs: dict[str, DimensionBreakdownSpec] = {}
+    for entry in data["specs"]:
+        section = str(entry["section"])
+        kind_tag, shaper = _SECURITY_BREAKDOWN_PYTHON_META[section]
+        specs[section] = DimensionBreakdownSpec(
+            section=section,
+            cf_key=str(entry["field"]),
+            key_alias=str(entry["key_field"]),
+            kind_tag=kind_tag,
+            shaper=shaper,
+            limit=int(entry["limit"]),
+            include_uniq_ip=bool(entry["include_uniq_ip"]),
+            include_share_pct=bool(entry["include_share_pct"]),
+            tie_break_asc=bool(entry["tie_break_asc"]),
+        )
+    return specs
+
+
+SECURITY_BREAKDOWN_SPECS: dict[str, DimensionBreakdownSpec] = _load_security_breakdown_specs()
 
 
 def _run_breakdown(service: HighScaleService, scope: _Scope, spec: DimensionBreakdownSpec) -> list[dict[str, Any]]:

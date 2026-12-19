@@ -662,7 +662,8 @@ def test_security_breakdown_specs_match_cloud_engine() -> None:
     from backend.high_scale.security import SECURITY_BREAKDOWN_SPECS
     from backend.models.analytics.security import SecurityAggregatesResponse, SecuritySectionName
 
-    shared_ts = (ROOT / "frontend" / "lib" / "cloud-engine" / "security-breakdowns.ts").read_text(encoding="utf-8")
+    security_breakdowns = json.loads((ROOT / "catalog_data" / "security_breakdowns.json").read_text(encoding="utf-8"))
+    spec_rows = security_breakdowns["specs"]
     security_ts = (ROOT / "frontend" / "lib" / "cloud-engine" / "security.ts").read_text(encoding="utf-8")
     bots_cfg_ts = (ROOT / "frontend" / "app" / "security" / "_sections" / "botsSectionConfig.tsx").read_text(
         encoding="utf-8"
@@ -671,29 +672,16 @@ def test_security_breakdown_specs_match_cloud_engine() -> None:
     assert "toCloudBreakdownSpec" in security_ts
     assert "Object.fromEntries" in security_ts
 
-    block = re.search(r"SECURITY_SHARED_BREAKDOWN_SPECS\s*=\s*\{(.*?)\n\}\s*as const", shared_ts, re.S)
-    assert block is not None, "SECURITY_SHARED_BREAKDOWN_SPECS not found in security-breakdowns.ts"
-    ts_keys = set(re.findall(r"^\s{2}([a-z_][a-z0-9_]*):\s*\{", block.group(1), re.M))
-    assert set(SECURITY_BREAKDOWN_SPECS) == ts_keys
+    assert set(SECURITY_BREAKDOWN_SPECS) == {row["section"] for row in spec_rows}
     assert set(SECURITY_BREAKDOWN_SPECS) <= set(SecurityAggregatesResponse.model_fields)
     assert set(SECURITY_BREAKDOWN_SPECS) <= set(get_args(SecuritySectionName))
 
     opt_in_cards_m = re.search(r"OPT_IN_UI_METADATA:[^=]*=\s*\{(.*?)\n\}", bots_cfg_ts, re.S)
     assert opt_in_cards_m is not None, "OPT_IN_UI_METADATA not found in botsSectionConfig.tsx"
     card_sections = set(re.findall(r"^\s{2}([a-z_][a-z0-9_]*):\s*\{", opt_in_cards_m.group(1), re.M))
-
-    for section, spec in SECURITY_BREAKDOWN_SPECS.items():
-        entry_m = re.search(rf"^\s{{2}}{re.escape(section)}:\s*\{{(.*?)\n\s{{2}}\}}", block.group(1), re.S | re.M)
-        assert entry_m is not None
-        body = entry_m.group(1)
-        assert f"field: '{spec.cf_key}'" in body
-        assert f"keyField: '{spec.key_alias}'" in body
-        assert f"limit: {spec.limit}" in body
-        assert f"includeUniqIp: {'true' if spec.include_uniq_ip else 'false'}" in body
-        assert f"includeSharePct: {'true' if spec.include_share_pct else 'false'}" in body
-        assert f"tieBreakAsc: {'true' if spec.tie_break_asc else 'false'}" in body
-        if "optInField:" in body:
-            assert section in card_sections
+    for row in spec_rows:
+        if row.get("opt_in_field"):
+            assert row["section"] in card_sections
 
 
 def test_cmcd_json_matches_python_cmcd_fields() -> None:
