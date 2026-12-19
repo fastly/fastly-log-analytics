@@ -1340,7 +1340,7 @@ export async function queryPopHealth(params: NetworkQueryParams = {}) {
       COALESCE(${cacheRatioSql("COALESCE(cache_status, cache)", "hit_ratio", 100)}, 0) AS cache_hit_rate,
       COUNT(*) FILTER (WHERE ${POP_HIT_RATIO_PARTS.numerator}) AS cache_hits,
       COUNT(*) FILTER (WHERE ${POP_HIT_RATIO_PARTS.denominator}) AS cache_cacheable,
-      SUM(COALESCE(resp_body_size, resp_bytes, 0)) AS bandwidth_bytes,
+      SUM(COALESCE(resp_body_size, resp_bytes, 0))::DOUBLE AS bandwidth_bytes,
       QUANTILE_CONT(COALESCE(ttfb_ms, ttfb * 1000.0), 0.95) AS p95_ttfb_ms,
       QUANTILE_CONT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt), 0.5)::DOUBLE AS p50_us,
       QUANTILE_CONT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt), 0.95)::DOUBLE AS p95_us,
@@ -1413,7 +1413,7 @@ async function queryNetworkTransport(params: NetworkQueryParams) {
     ), grouped AS (
       SELECT GROUPING(protocol_key) = 0 AS is_protocol, protocol_key,
         COUNT(*) AS total_requests,
-        SUM(bytes) AS bandwidth_bytes,
+        SUM(bytes)::DOUBLE AS bandwidth_bytes,
         QUANTILE_CONT(rtt_us, [0.5, 0.9, 0.95, 0.99]) AS rtt_quantiles,
         CASE WHEN BOOL_AND(retrans_unsampled AND COALESCE(connection_type = 'quic' OR
             (connection_type = 'tcp' AND retrans_covered AND isfinite(retrans_value)
@@ -1700,7 +1700,7 @@ export async function handleNetworkRequestChunked(
           COUNT(rtt_us)::BIGINT AS rtt_n, MIN(rtt_us)::DOUBLE AS rtt_min,
           QUANTILE_CONT(rtt_us, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
           MAX(rtt_us)::DOUBLE AS rtt_max,
-          SUM(ploss_value) AS ploss_sum, COUNT(ploss_value) AS ploss_n,
+          SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value) AS ploss_n,
           (COUNT(*) FILTER (WHERE status >= 500))::BIGINT AS errors_5xx
         FROM scoped
         GROUP BY GROUPING SETS ((bucket_ms, asn_key), (bucket_ms, city_key, country_key, map_key))`, [], params.signal);
@@ -1906,7 +1906,7 @@ export async function handleNetworkRequestChunked(
         COUNT(*) FILTER (WHERE status >= 500) AS errors,
         COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("COALESCE(cache_status, cache)", ["hit"])}) AS hits,
         COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("COALESCE(cache_status, cache)", ["miss"])}) AS misses,
-        SUM(COALESCE(resp_body_size, resp_bytes, 0)) AS bandwidth_bytes,
+        SUM(COALESCE(resp_body_size, resp_bytes, 0))::DOUBLE AS bandwidth_bytes,
         COUNT(COALESCE(ttfb_ms, ttfb * 1000.0))::BIGINT AS ttfb_n,
         MIN(COALESCE(ttfb_ms, ttfb * 1000.0))::DOUBLE AS ttfb_min,
         QUANTILE_CONT(COALESCE(ttfb_ms, ttfb * 1000.0), [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ttfb_qs,
@@ -1954,7 +1954,7 @@ export async function handleNetworkRequestChunked(
           FROM requests WHERE ${where}
         )
         SELECT GROUPING(protocol_key) = 0 AS is_protocol, protocol_key,
-          COUNT(*) AS total_requests, SUM(bytes) AS bandwidth_bytes,
+          COUNT(*) AS total_requests, SUM(bytes)::DOUBLE AS bandwidth_bytes,
           COUNT(rtt_us) AS rtt_n, MIN(rtt_us) / 1000.0 AS rtt_min,
           QUANTILE_CONT(rtt_us / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
           MAX(rtt_us) / 1000.0 AS rtt_max,
@@ -1964,8 +1964,8 @@ export async function handleNetworkRequestChunked(
             (connection_type = 'tcp' AND retrans_covered AND isfinite(retrans_value)
               AND retrans_value >= 0 AND retrans_value = trunc(retrans_value)), FALSE))
             AS retrans_covered,
-          SUM(ploss_value) AS ploss_sum, COUNT(ploss_value) AS ploss_n,
-          SUM(delivery_rate_value) AS deliv_sum, COUNT(delivery_rate_value) AS deliv_n
+          SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value) AS ploss_n,
+          SUM(delivery_rate_value)::DOUBLE AS deliv_sum, COUNT(delivery_rate_value) AS deliv_n
         FROM scoped GROUP BY GROUPING SETS ((), (protocol_key))`, [], params.signal);
       for (const r of rows) {
         if (!r.is_protocol) {
