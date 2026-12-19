@@ -1907,6 +1907,18 @@ async function parseRequestParams(
   return out;
 }
 
+async function dispatchPerformance({
+  request,
+  pathname,
+  url,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  return chunkPlan
+    ? handlePerformanceRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
+    : handlePerformanceRequest(request, pathname, url, read);
+}
+
 async function dispatchValueSummary({
   request,
   pathname,
@@ -1981,8 +1993,18 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     scanColumns: originScanColumns,
     dispatch: dispatchOriginAggregates,
   },
-  "/api/performance": { label: "/performance", eligible: performanceRollupEligible },
-  "/api/performance/aggregates": { label: "/performance", eligible: performanceRollupEligible },
+  "/api/performance": {
+    label: "/performance",
+    eligible: performanceRollupEligible,
+    scanColumns: (_path, params) => performanceScanColumns(params.filters, params.custom_filters),
+    dispatch: dispatchPerformance,
+  },
+  "/api/performance/aggregates": {
+    label: "/performance",
+    eligible: performanceRollupEligible,
+    scanColumns: (_path, params) => performanceScanColumns(params.filters, params.custom_filters),
+    dispatch: dispatchPerformance,
+  },
   "/api/security/aggregates": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
   "/api/security/bundle": { label: "/security", eligible: securityRollupEligible, decorate: securityNgwafBotsDecorator },
   "/api/security/threat-intel": { label: "/security", eligible: securityRollupEligible },
@@ -2891,7 +2913,6 @@ async function prepareCloudScan(
             ...getDuckDBEngine().getCustomColumnTypes().keys(),
           ]),
         )
-    : /^\/api\/performance(?:\/aggregates)?$/.test(url.pathname) ? performanceScanColumns(params.filters, params.custom_filters)
     : url.pathname === "/api/sessions" ? sessionsListColumns(params.filters, params.sort_by, params.custom_filters)
     : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
     : /^\/api\/security\/(?:aggregates|bundle|proxies\/export)$/.test(url.pathname)
@@ -5590,17 +5611,6 @@ async function dispatchCloudRequest(
       read,
       chunkPlan: chunkedScans.get(request),
     });
-  }
-
-  if (
-    pathname === "/api/performance/aggregates" ||
-    pathname === "/api/performance" ||
-    pathname.startsWith("/api/performance/")
-  ) {
-    const chunkPlan = chunkedScans.get(request);
-    return chunkPlan
-      ? handlePerformanceRequestChunked(request, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
-      : handlePerformanceRequest(request, pathname, url, read);
   }
 
   // Compute serves /api/security/ngwaf-bots at the edge.

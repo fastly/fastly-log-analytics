@@ -12,7 +12,12 @@ import {
   originScanColumns,
 } from "./origin";
 import { originFromRollup } from "./origin-rollup";
-import { PERFORMANCE_SCAN_COLUMNS } from "./performance";
+import {
+  handlePerformanceRequest,
+  handlePerformanceRequestChunked,
+  PERFORMANCE_SCAN_COLUMNS,
+  performanceScanColumns,
+} from "./performance";
 import { performanceFromRollup } from "./performance-rollup";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { queryRumWireFromRollup } from "./rum-rollup";
@@ -58,6 +63,15 @@ vi.mock("./origin-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./origin-rollup")>(),
   originFromRollup: vi.fn(async () => null),
 }));
+
+vi.mock("./performance", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./performance")>();
+  return {
+    ...actual,
+    handlePerformanceRequest: vi.fn(actual.handlePerformanceRequest),
+    handlePerformanceRequestChunked: vi.fn(actual.handlePerformanceRequestChunked),
+  };
+});
 
 vi.mock("./performance-rollup", async (importOriginal) => ({
   ...await importOriginal<typeof import("./performance-rollup")>(),
@@ -200,6 +214,8 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
     vi.mocked(streamCloudRange).mockClear();
     vi.mocked(handleOriginRequest).mockClear();
     vi.mocked(handleOriginRequestChunked).mockClear();
+    vi.mocked(handlePerformanceRequest).mockClear();
+    vi.mocked(handlePerformanceRequestChunked).mockClear();
     vi.mocked(handleValueRequest).mockClear();
     vi.mocked(queryValueSummaryChunked).mockClear();
     vi.mocked(originFromRollup).mockReset().mockResolvedValue(null);
@@ -651,4 +667,36 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
       columns: valueScanColumns(body),
     });
   });
+
+  it.each(["/api/performance", "/api/performance/aggregates"])(
+    "dispatches %s unchunked and chunked through SECTION_ROLLUPS",
+    async (path) => {
+      const body = { ...RANGE, sections: ["waterfall"] };
+      const unchunked = await post(path, body, "svc-1");
+      expect(unchunked?.status).toBe(200);
+      expect(handlePerformanceRequest).toHaveBeenCalledTimes(1);
+      expect(handlePerformanceRequestChunked).not.toHaveBeenCalled();
+      expect(vi.mocked(handlePerformanceRequest).mock.calls[0][1]).toBe(path);
+      expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: performanceScanColumns(undefined, undefined),
+      });
+
+      vi.mocked(handlePerformanceRequest).mockClear();
+      vi.mocked(handlePerformanceRequestChunked).mockClear();
+      vi.mocked(streamCloudRange).mockClear();
+      const MiB = 1024 * 1024;
+      vi.mocked(ensureCloudRange).mockRejectedValueOnce(
+        new CloudBudgetError("over", { unit: "bytes", needed: 100 * MiB, limit: 64 * MiB }),
+      );
+      const chunked = await post(path, body, "svc-1");
+      expect(chunked?.status).toBe(200);
+      expect(handlePerformanceRequest).not.toHaveBeenCalled();
+      expect(handlePerformanceRequestChunked).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(handlePerformanceRequestChunked).mock.calls[0][2]).toBe(path);
+      expect(streamCloudRange).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(streamCloudRange).mock.calls[0][4]?.projection).toEqual({
+        columns: performanceScanColumns(undefined, undefined),
+      });
+    },
+  );
 });
