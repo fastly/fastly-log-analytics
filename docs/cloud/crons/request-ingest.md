@@ -113,8 +113,8 @@ There are no direct public endpoints. The stage runs from `/_tick` or from the a
 
 - `POST /api/cron-runs/trigger` runs a full tick, including this stage, immediately.
 - `GET /api/sync-status` (admin) reports the `earliest_log_at`/`latest_log_at` extents and the tick times. Its v3-shaped ingestion fields (`active_run`, `latest_ingested_file_at`) are always `null`.
-- Config `ingest_fanout` (1–8, default 8) caps the worker width.
-- Config `ingest_relay` (0–16, default 0) sends up to that many shards through each worker call as a relay; 0 or 1 dispatches directly.
+- Config `ingest_fanout` (1–8, default 4) caps the worker width.
+- Config `ingest_relay` (0–16, default 4 for request ingest, 0 for RUM) sends up to that many shards through each worker call as a relay; 0 or 1 dispatches directly.
 - Config `ingest_segment_kib` (64–24576, default 1536) sets the decompressed segment size for request ingest (1.5 MiB default, 24 MiB max). RUM is never segmented.
 
 ## Telemetry
@@ -129,7 +129,7 @@ There are no direct public endpoints. The stage runs from `/_tick` or from the a
 
 ## Constraints and gotchas
 
-- Throughput: up to 8 shards × 22 objects = 176 settled objects per tick, within the 200-key LIST page. With `ingest_relay` the shard count per tick rises to calls × relay, still within one 200-key LIST page per plan; see [cost-methodology.md](../cost-methodology.md) for the capacity envelope. The sustained-load test holds 60 files a minute at one tick every 2 minutes with no growing backlog.
+- Throughput: with the defaults (`ingest_fanout` 4, `ingest_relay` 4), up to 16 shards fit in one tick within the 200-key LIST page. With `ingest_relay` disabled (0 or 1), up to `ingest_fanout` × 22 objects convert per tick; see [cost-methodology.md](../cost-methodology.md) for the capacity envelope. The sustained-load test holds 60 files a minute at one tick every 2 minutes with no growing backlog.
 - Exactly once:
   - Output keys carry the plan and shard (`<plan_id>s<shard>`), so a retried shard rewrites identical keys.
   - Split halves write under new ids. This is safe because a shard splits before any PUT, so its parent wrote nothing.

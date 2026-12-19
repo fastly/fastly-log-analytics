@@ -80,6 +80,9 @@ fn a_crash_at_any_call_of_the_tick_never_duplicates_or_loses_rows() {
         let mut crash = 0;
         loop {
             let fake = Fake::new(BASE + 7200);
+            fake.config_overrides
+                .borrow_mut()
+                .insert("ingest_relay".into(), Some("0".into()));
             let expected = seed(&fake, 3, 20);
             if lost {
                 // One shard's answer is lost, so the tick saves partial results instead.
@@ -4198,6 +4201,7 @@ fn plan_new_mixed_truncation_keeps_recent_after_before_forward_keys() {
     let mut opts = ingest::coordinator::Options::request(&fake);
     opts.sweep = true;
     opts.max_width = 1;
+    opts.relay = 0;
     let report = ingest::coordinator::coordinate(
         &fake,
         &service(),

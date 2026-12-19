@@ -107,6 +107,7 @@ fn cron_runs_count_the_workers_each_relay_dispatched_even_when_its_reply_is_lost
 fn without_relay_the_width_stays_the_worker_call_count() {
     let fake = Fake::new();
     fake.set("ingest_fanout", "2");
+    fake.set("ingest_relay", "0");
     let expected = put_minutes(&fake, 8 * worker::SHARD_MAX_OBJECTS, 3);
     let report = tick(&fake).unwrap();
     assert_eq!(report.shards_dispatched, 2);

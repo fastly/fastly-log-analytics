@@ -4,7 +4,7 @@
 
 ## Purpose
 
-One Compute execution has 32 backend calls and 60 s. A single tick cannot read, convert and write a minute's worth of raw files. Each worker execution brings its own budget, so the coordinator fans a plan out over up to 8 worker calls (`ingest_fanout`, bounded by the coordinator's own call budget). With `ingest_relay` each call can be a relay that reaches up to 16 shard workers.
+One Compute execution has 32 backend calls and 60 s. A single tick cannot read, convert and write a minute's worth of raw files. Each worker execution brings its own budget, so the coordinator fans a plan out over up to 8 worker calls (`ingest_fanout`, default 4, bounded by the coordinator's own call budget). With `ingest_relay` (default 4 for request ingest, 0 for RUM) each call can be a relay that reaches up to 16 shard workers.
 
 ## Why it exists
 
@@ -19,7 +19,7 @@ A Compute service cannot call its own domain, so the fan-out goes to a peer serv
 - Dispatch is refused when `worker_service_id` is unset. On the worker service itself only shard requests (`/_internal/ingest`, `/_internal/ingest-range`) may be dispatched, and they go to backend `fla_compute` (host config `compute_host`): a service can't call its own domain, so a relay reaches the main service, never itself.
 - The batch is generic: the stage worker can send `/_internal/stage` requests in it too.
 
-**Relay** (`POST /_internal/relay`, `worker.rs` `handle_worker_relay`), opt-in with config `ingest_relay` = shards per relay (2..=16; 0 or 1 is off)
+**Relay** (`POST /_internal/relay`, `worker.rs` `handle_worker_relay`), controlled by config `ingest_relay` = shards per relay (default 4 for request ingest, 0 for RUM; 2..=16 enabled, 0 or 1 off)
 - Body `{deadline_ms, requests: [[path, ShardRequest]…]}`, at most 60,000 bytes (`RELAY_BODY_LIMIT`), 2..=16 requests (`MAX_RELAY_SHARDS`), each path a shard path and `deadline_ms` ≤ 32 s. Anything else is 400; a wrong worker key is 403.
 - The relay runs on `fla-worker` and dispatches its shards to `fla`'s own `compute_host`, where `main.rs` routes a worker-keyed `POST /_internal/ingest(-range)` straight to `handle_worker_ingest` (the worker key is checked there) instead of the front-authenticated shell. Each shard therefore still runs in its own execution with its own 32 calls; the relay spends 1 secret read + 1 call per shard.
 - It waits until every shard answered or `deadline_ms − 2 s` (`RELAY_MARGIN`), then answers `{status: "ok", replies: [{reply} | {error}], calls, vcpu_ms}` in request order. Relayed shards get a worker stop 2 s earlier than direct ones.

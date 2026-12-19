@@ -1207,7 +1207,7 @@ fn logged_traffic_reports_the_ingest_relay_setting() {
     tick_runtime(&fake);
     let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["logging"]["ingest_relay"], json!(0));
+    assert_eq!(body["logging"]["ingest_relay"], json!(4));
 }
 
 #[test]
@@ -1220,7 +1220,7 @@ fn logged_traffic_degrades_gracefully_when_fastly_stats_fail() {
     assert_eq!(body["available"], json!(false));
     assert_eq!(body["reason"], json!("fastly_stats_403"));
     assert_eq!(body["days"], json!([]));
-    assert_eq!(body["logging"]["ingest_relay"], json!(0));
+    assert_eq!(body["logging"]["ingest_relay"], json!(4));
 }
 
 #[test]

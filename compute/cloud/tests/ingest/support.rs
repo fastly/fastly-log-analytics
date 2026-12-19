@@ -1299,6 +1299,25 @@ impl Runtime for Fake {
                 out.push(reply);
                 continue;
             }
+            if path == ingest::worker::RELAY_PATH {
+                let request = fastly_log_analytics::http::Request {
+                    method: "POST".into(),
+                    path: path.clone(),
+                    headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+                    body: body.to_string().into_bytes(),
+                };
+                let (response, used) = self.execution("ingest_relay", || {
+                    let response = ingest::worker::handle_worker_relay(self, &request);
+                    (response, self.calls.get())
+                });
+                assert!(used <= BUDGET, "relay used {used} calls");
+                if response.status != 200 {
+                    out.push(Err(format!("worker_http_{}", response.status)));
+                } else {
+                    out.push(serde_json::from_slice(&response.body).map_err(|e| e.to_string()));
+                }
+                continue;
+            }
             if path != ingest::worker::PATH {
                 out.push(Ok(json!({"path": path, "echo": body})));
                 continue;
