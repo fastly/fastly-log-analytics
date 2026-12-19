@@ -1807,14 +1807,32 @@ type SectionRollup = {
   label: string;
   eligible: (path: string, params: Record<string, unknown>) => boolean;
   loadsServiceFlags?: boolean;
+  prefetchRollupManifest?: boolean;
   validateKnownFilterFields?: boolean;
+  validateFilters?: (
+    params: Record<string, unknown>,
+    catalogCustomFieldNames: ReadonlySet<string>,
+  ) => boolean;
   enrichParams?: (ctx: {
     request: Request;
     url: URL;
     params: Record<string, unknown>;
     body: Record<string, unknown>;
   }) => void;
-  scanColumns?: (path: string, params: Record<string, unknown>) => string[] | null;
+  enrichRollupParams?: (
+    params: Record<string, unknown>,
+    serviceFlags: {
+      active_log_field_ids?: string[];
+      edge_only?: boolean;
+      cmcd_available?: boolean;
+    },
+  ) => Record<string, unknown>;
+  scanColumns?: (
+    path: string,
+    params: Record<string, unknown>,
+    customFieldNames?: ReadonlySet<string>,
+  ) => string[] | null;
+  requireAnyColumns?: readonly string[];
   dispatch?: (ctx: SectionDispatchContext) => Promise<Response | null>;
   /** Starts side reads alongside the summaries and returns how to finish their answer. */
   decorate?: (
@@ -2009,6 +2027,57 @@ async function dispatchPerformance({
     : handlePerformanceRequest(request, pathname, url, read);
 }
 
+async function dispatchAssetsAggregates({
+  request,
+  pathname,
+  searchParams,
+  method,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  const params = await parseRequestParams(request, searchParams, method);
+  const data = chunkPlan
+    ? await queryAssetsAggregatesChunked(
+        { ...params, signal: request.signal } as AssetsQueryParams,
+        (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
+      )
+    : await handleAssetsRequest(pathname, {
+        ...params,
+        signal: request.signal,
+        engine: read,
+      } as AssetsQueryParams);
+  return jsonResponse(data, request);
+}
+
+async function dispatchCmcdAggregates({
+  request,
+  pathname,
+  searchParams,
+  method,
+  read,
+  chunkPlan,
+}: SectionDispatchContext): Promise<Response | null> {
+  const params = await parseRequestParams(request, searchParams, method);
+  const serviceId = String(params.service_id ?? "default");
+  const cmcdFlags = await loadServiceRollupFlags(
+    serviceId === "default" ? undefined : serviceId,
+    request.signal,
+  );
+  const cmcdParams: CmcdQueryParams = {
+    ...params,
+    service_id: serviceId,
+    ...(typeof cmcdFlags.cmcd_available === "boolean" && typeof params.available !== "boolean"
+      ? { available: cmcdFlags.cmcd_available }
+      : {}),
+    signal: request.signal,
+    engine: read,
+  };
+  const data = chunkPlan
+    ? await queryCmcdAggregatesChunked(cmcdParams, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk))
+    : await handleCmcdRequest(pathname, cmcdParams);
+  return jsonResponse(data, request);
+}
+
 async function dispatchValueSummary({
   request,
   pathname,
@@ -2118,8 +2187,43 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     scanColumns: (_path, params) => threatIntelScanColumns(params.filters, params.custom_filters),
     dispatch: dispatchSecurity,
   },
-  "/api/assets/aggregates": { label: "/assets", eligible: assetsRollupEligible },
-  "/api/cmcd/aggregates": { label: "/cmcd", eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams) },
+  "/api/assets/aggregates": {
+    label: "/assets",
+    eligible: assetsRollupEligible,
+    loadsServiceFlags: true,
+    validateKnownFilterFields: true,
+    validateFilters: (params, catalogCustomFieldNames) =>
+      !Array.isArray(params.filters) ||
+      params.filters.every(
+        (clause) =>
+          typeof clause?.column !== "string" ||
+          isAllowedAssetFilterCol(clause.column, catalogCustomFieldNames),
+      ),
+    scanColumns: (_path, params, customFieldNames) =>
+      assetsScanColumns(
+        params.filters,
+        params.sections,
+        params.custom_filters,
+        customFieldNames,
+      ),
+    dispatch: dispatchAssetsAggregates,
+  },
+  "/api/cmcd/aggregates": {
+    label: "/cmcd",
+    eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams),
+    loadsServiceFlags: true,
+    prefetchRollupManifest: false,
+    enrichRollupParams: (params, serviceFlags) => ({
+      ...params,
+      ...(typeof serviceFlags.cmcd_available === "boolean"
+        ? { available: serviceFlags.cmcd_available }
+        : {}),
+    }),
+    scanColumns: (_path, params) =>
+      cmcdScanColumns(params.filters, params.sections, params.custom_filters),
+    requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS,
+    dispatch: dispatchCmcdAggregates,
+  },
   "/api/rum/analytics": { label: "/rum", eligible: (_path, params) => rumRollupEligible(params as RumQueryParams) },
   "/api/value/summary": {
     label: "/fastly-value",
@@ -2306,12 +2410,9 @@ async function cloudSectionRollup(
   }
   const { start } = tokenWindow ?? queryRange({ ...params, end }, 24);
   const serviceId = pathServiceId ?? bodyOrHeaderServiceId(request, params, decodeUriStrict);
-  const serviceFlags =
-    path === "/api/assets/aggregates" ||
-    route.loadsServiceFlags ||
-    path === "/api/cmcd/aggregates"
-      ? await loadServiceRollupFlags(serviceId, request.signal)
-      : {};
+  const serviceFlags = route.loadsServiceFlags
+    ? await loadServiceRollupFlags(serviceId, request.signal)
+    : {};
   assertAdapterEpoch(request, entryMetaEpoch);
   const finish = route.decorate?.(
     start,
@@ -2343,7 +2444,7 @@ async function cloudSectionRollup(
         assertAdapterEpoch(request, entryMetaEpoch);
         rawPrefetched = { dataset: "rum", from: listFrom, to: listTo, manifest: rawManifest };
       }
-    } else if (path !== "/api/cmcd/aggregates") {
+    } else if (route.prefetchRollupManifest !== false) {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
     }
     const hasVitalsFiles = rawManifest
@@ -2392,17 +2493,24 @@ async function cloudSectionRollup(
         throw enrichError;
       }
     }
-    const answer = await rollupAnswer(path, {
+    const baseRollupParams: Record<string, unknown> = {
       ...params,
       start_time: start,
       end_time: end,
       ...serviceId ? { service_id: serviceId } : {},
       ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
       ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
-      ...(path === "/api/cmcd/aggregates" && typeof serviceFlags.cmcd_available === "boolean"
-        ? { available: serviceFlags.cmcd_available }
-        : {}),
-    }, serviceId, request.signal, rawManifest ? { rawManifest } : rollupManifest ? { rollupManifest } : undefined);
+    };
+    const rollupParams = route.enrichRollupParams
+      ? route.enrichRollupParams(baseRollupParams, serviceFlags)
+      : baseRollupParams;
+    const answer = await rollupAnswer(
+      path,
+      rollupParams,
+      serviceId,
+      request.signal,
+      rawManifest ? { rawManifest } : rollupManifest ? { rollupManifest } : undefined,
+    );
     assertAdapterEpoch(request, entryMetaEpoch);
     if (!answer) return null;
     let enriched = answer;
@@ -2969,16 +3077,22 @@ async function prepareCloudScan(
   const sectionRoute = Object.hasOwn(SECTION_ROLLUPS, url.pathname)
     ? SECTION_ROLLUPS[url.pathname]
     : undefined;
-  if (sectionRoute?.validateKnownFilterFields || url.pathname === "/api/assets/aggregates" ||
+  if (sectionRoute?.validateKnownFilterFields ||
+      sectionRoute?.validateFilters ||
       (catalogLoad && DASHBOARD_PATH.test(url.pathname))) {
-    const predicates = filtersPayloadToPredicates(
-      params.filters as Parameters<typeof filtersPayloadToPredicates>[0],
-      params.custom_filters as Parameters<typeof filtersPayloadToPredicates>[1],
-    );
     const names = new Set(customFields.map(f => f.id));
-    const unknownAsset = url.pathname === "/api/assets/aggregates" && Array.isArray(params.filters) &&
-      params.filters.some(clause => typeof clause?.column === "string" && !isAllowedAssetFilterCol(clause.column, names));
-    if (unknownAsset || predicates.some(({ field }) => !Object.hasOwn(FIELD_DUCKDB_TYPES, field) &&
+    const invalidSectionFilter = sectionRoute?.validateFilters
+      ? !sectionRoute.validateFilters(params, names)
+      : false;
+    const predicates =
+      !invalidSectionFilter &&
+      (sectionRoute?.validateKnownFilterFields || (catalogLoad && DASHBOARD_PATH.test(url.pathname)))
+        ? filtersPayloadToPredicates(
+            params.filters as Parameters<typeof filtersPayloadToPredicates>[0],
+            params.custom_filters as Parameters<typeof filtersPayloadToPredicates>[1],
+          )
+        : [];
+    if (invalidSectionFilter || predicates.some(({ field }) => !Object.hasOwn(FIELD_DUCKDB_TYPES, field) &&
       !VIRTUAL_DASHBOARD_FIELDS.has(field) && !names.has(field))) {
       throw new UnknownFilterFieldError("Unknown field in Cloud analytics filter");
     }
@@ -3010,12 +3124,10 @@ async function prepareCloudScan(
     : isDashboard ? dashboardChartScanColumns(params.chart_metric ?? params.metric, params.filters, params.custom_filters)
     : bubbleup ? bubbleupScanColumns(params.filters, params.custom_filters, resolveRequestMaskIpsAndRole(request, params).maskIps, params.dimensions)
     : network ? networkScanColumns(url.pathname, params)
-    : sectionRoute?.scanColumns ? sectionRoute.scanColumns(url.pathname, params)
-    : url.pathname === "/api/assets/aggregates"
-      ? assetsScanColumns(
-          params.filters,
-          params.sections,
-          params.custom_filters,
+    : sectionRoute?.scanColumns
+      ? sectionRoute.scanColumns(
+          url.pathname,
+          params,
           new Set([
             ...customFields.map((f) => f.id),
             ...getDuckDBEngine().getCustomColumnTypes().keys(),
@@ -3025,8 +3137,6 @@ async function prepareCloudScan(
     : url.pathname === "/api/sessions/detail" ? sessionsDetailColumns()
     : url.pathname === "/api/security/proxies/export"
       ? securityScanColumns(params.filters, ["proxies"], params.custom_filters)
-    : url.pathname === "/api/cmcd/aggregates"
-      ? cmcdScanColumns(params.filters, params.sections, params.custom_filters)
     : rumRequestLog ? [
         "timestamp", "ts_ms", "service_id", "rid", "method", "url", "host", "status", "cache",
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
@@ -3108,8 +3218,8 @@ async function prepareCloudScan(
     } } : scanColumns ? { projection: {
       columns: scanColumns,
       ...url.pathname === "/api/sessions" ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES } : {},
-      ...url.pathname === "/api/cmcd/aggregates"
-        ? { requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS }
+      ...sectionRoute?.requireAnyColumns?.length
+        ? { requireAnyColumns: sectionRoute.requireAnyColumns }
         : rumRequestLog
           ? { requireAnyColumns: ["rid"] }
           : scoringRequireAny.length > 0
@@ -5766,23 +5876,17 @@ async function dispatchCloudRequest(
     }
   }
 
-  if (
-    pathname === "/api/assets/aggregates" ||
-    pathname.startsWith("/api/assets/")
-  ) {
-    const params = await parseRequestParams(request, searchParams, method);
-    const chunkPlan = chunkedScans.get(request);
-    const data = chunkPlan
-      ? await queryAssetsAggregatesChunked(
-          { ...params, signal: request.signal } as AssetsQueryParams,
-          (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk),
-        )
-      : await handleAssetsRequest(pathname, {
-          ...params,
-          signal: request.signal,
-          engine: read,
-        } as AssetsQueryParams);
-    return jsonResponse(data, request);
+  if (pathname.startsWith("/api/assets/")) {
+    return dispatchAssetsAggregates({
+      request,
+      pathname,
+      url,
+      searchParams,
+      method,
+      entryMetaEpoch,
+      read,
+      chunkPlan: chunkedScans.get(request),
+    });
   }
 
   const rumServiceMatch = pathname.match(
@@ -5883,27 +5987,17 @@ async function dispatchCloudRequest(
     }
   }
 
-  if (pathname === "/api/cmcd/aggregates" || pathname.startsWith("/api/cmcd/")) {
-    const params = await parseRequestParams(request, searchParams, method);
-    const serviceId = String(params.service_id ?? "default");
-    const cmcdFlags = await loadServiceRollupFlags(
-      serviceId === "default" ? undefined : serviceId,
-      request.signal,
-    );
-    const chunkPlan = chunkedScans.get(request);
-    const cmcdParams: CmcdQueryParams = {
-      ...params,
-      service_id: serviceId,
-      ...(typeof cmcdFlags.cmcd_available === "boolean" && typeof params.available !== "boolean"
-        ? { available: cmcdFlags.cmcd_available }
-        : {}),
-      signal: request.signal,
-      engine: read,
-    };
-    const data = chunkPlan
-      ? await queryCmcdAggregatesChunked(cmcdParams, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk))
-      : await handleCmcdRequest(pathname, cmcdParams);
-    return jsonResponse(data, request);
+  if (pathname.startsWith("/api/cmcd/")) {
+    return dispatchCmcdAggregates({
+      request,
+      pathname,
+      url,
+      searchParams,
+      method,
+      entryMetaEpoch,
+      read,
+      chunkPlan: chunkedScans.get(request),
+    });
   }
 
   if (pathname === "/api/sessions" && method === "POST") {
