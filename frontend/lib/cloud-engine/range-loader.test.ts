@@ -2767,9 +2767,11 @@ describe("Cloud first-page analytical range loading", () => {
           });
         }
       }
-      expect(route).toHaveBeenCalledTimes(filtered ? 0 : 1);
-      if (!filtered) expect(route.mock.calls[0][0]).toBe(path);
-      if (useWorker && !fallback) {
+      // Main-thread prefetchRollupManifest throws catalog_head_behind before calling the worker.
+      const prefetched = !filtered && !fallback && (path === "/api/performance/aggregates" || path === "/api/network-quality");
+      expect(route).toHaveBeenCalledTimes(filtered || prefetched ? 0 : 1);
+      if (!filtered && !prefetched) expect(route.mock.calls[0][0]).toBe(path);
+      if (useWorker && !fallback && !prefetched) {
         expect(replies).toMatchObject([{
           type: "error", manifestError: { status: 503, code: "catalog_head_behind" },
         }]);
