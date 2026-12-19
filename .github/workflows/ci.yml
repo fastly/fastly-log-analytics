@@ -101,6 +101,12 @@ jobs:
         #     web ↔ analytics layering).
         run: uv run lint-imports
 
+      - name: Cloud infra import boundary guard
+        run: uv run python scripts/check_cloud_infra_imports.py
+
+      - name: Type check cloud infra (mypy)
+        run: uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent compute/cloud/infra/
+
       - name: Dependency hygiene (deptry)
         run: uv run deptry backend/ scripts/ compute/cloud/infra/ compute/cloud/tools/
 

@@ -61,6 +61,8 @@ compute-wasm-check:
 cloud-infra-test:
 	PYTHONPATH=. uv run pytest -p tests.skip_gate compute/cloud/infra compute/cloud/tools -o addopts="-q -rs --strict-markers"
 	uv run python scripts/check_secret_values.py
+	uv run python scripts/check_cloud_infra_imports.py
+	uv run mypy --check-untyped-defs --explicit-package-bases --follow-imports=silent compute/cloud/infra/
 
 cloud-browser-test:
 	cd frontend && STATIC_EXPORT=1 NEXT_PUBLIC_DEPLOYMENT_MODE=cloud npx vitest run lib/cloud-engine/
