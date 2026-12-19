@@ -227,7 +227,11 @@ describe("origin golden-corpus parity (Cloud origin.ts and origin-rollup.ts)", (
 
   it("matches exact counts, error rate, status breakdown, and elevation via origin-rollup.ts (ORIGIN_RESIDUAL)", async () => {
     const exp = corpus.expected_exact;
-    const rollupRes = await runRollupOrigin(corpus.rows, baseBody);
+    const rollupSections = ALL_SECTIONS.filter((s) => s !== "ip_health");
+    const rollupRes = await runRollupOrigin(corpus.rows, { ...baseBody, sections: rollupSections });
+    expect(rollupRes).not.toBeNull();
+    // Mixed ottfb / null-ottfb fallback causes latencyHistogram() to defer ip_health to raw DuckDB.
+    expect(await runRollupOrigin(corpus.rows, { ...baseBody, sections: ["ip_health"] })).toBeNull();
 
     expect(rollupRes.summary.total_misses).toBe(exp.summary.total_misses);
     expect(rollupRes.summary.total_passes).toBe(exp.summary.total_passes);
@@ -245,14 +249,12 @@ describe("origin golden-corpus parity (Cloud origin.ts and origin-rollup.ts)", (
     expect(
       Object.fromEntries(rollupRes.pop_latency.rows.map((r) => [r.pop, { requests: r.requests, elevated: r.elevated }])),
     ).toEqual(exp.pop_latency);
-    expect(
-      Object.fromEntries(rollupRes.ip_health.rows.map((r) => [r.oip, { requests: r.requests, error_pct: r.error_pct }])),
-    ).toEqual(exp.ip_health);
   });
 
   // origin-rollup.ts:226,245 writes agg.hists[key].count() (12 in 08:05 bucket: 7 MISS + 4 PASS + 1 HIT-REFRESH) into miss_count.
   it.fails("reports exact MISS-only timeseries.miss_count in origin-rollup.ts", async () => {
-    const rollupRes = await runRollupOrigin(corpus.rows, baseBody);
+    const rollupRes = await runRollupOrigin(corpus.rows, { ...baseBody, sections: ["timeseries"] });
+    expect(rollupRes).not.toBeNull();
     expect(rollupRes.timeseries.series.map((p) => ({ bucket_ms: Date.parse(p.time), miss_count: p.miss_count }))).toEqual(
       corpus.expected_exact.timeseries_ttfb_5m,
     );
