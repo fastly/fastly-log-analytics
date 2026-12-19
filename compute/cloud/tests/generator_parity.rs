@@ -981,6 +981,84 @@ fn shared_vcl_vectors_reject_the_union_and_preserve_url_contracts() {
     }
 }
 
+#[test]
+fn url_scrub_configs_execute_in_falco_and_preserve_non_pii_params() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp =
+        TempDir(std::env::temp_dir().join(format!("fla-url-scrub-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&temp.0).unwrap();
+
+    let cases = [
+        (
+            "one_param",
+            json!({"groups": ["A", "L"], "pii_query_params": {"email": "scrub"}}),
+            "/p?token=y&secret=z&keep=1",
+        ),
+        (
+            "two_params",
+            json!({"groups": ["A", "L"], "pii_query_params": {"email": "scrub", "token": "scrub"}}),
+            "/p?secret=z&keep=1",
+        ),
+        (
+            "three_params",
+            json!({"groups": ["A", "L"], "pii_query_params": {"email": "scrub", "token": "scrub", "secret": "scrub"}}),
+            "/p?keep=1",
+        ),
+    ];
+
+    let mut test_vcl = String::new();
+    for (name, config, expected) in cases {
+        let fmt = logging::generate_log_format(&config).unwrap();
+        let expr = fmt
+            .split_once("\"url\":\"%{")
+            .and_then(|(_, rest)| rest.split_once("}V\""))
+            .map(|(expr, _)| expr)
+            .unwrap_or_else(|| panic!("{name}: missing url expression in {fmt}"));
+        test_vcl.push_str(&format!(
+            "// @scope: log\n\
+             sub test_url_scrub_{name} {{\n\
+                 set req.url = \"/p?email=x&token=y&secret=z&keep=1\";\n\
+                 assert.equal({expr}, \"{expected}\");\n\
+             }}\n"
+        ));
+    }
+
+    let main_vcl = temp.0.join("main.vcl");
+    std::fs::write(&main_vcl, "sub vcl_log {}\n").unwrap();
+    std::fs::write(temp.0.join("url_scrub.test.vcl"), test_vcl).unwrap();
+
+    let out = match std::process::Command::new("falco")
+        .args(["test", "main.vcl"])
+        .current_dir(&temp.0)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if std::env::var("FALCO_REQUIRED").as_deref() == Ok("1") {
+                panic!("FALCO_REQUIRED=1 but the falco binary is not on PATH");
+            }
+            return;
+        }
+        Err(err) => panic!("failed to run falco test: {err}"),
+    };
+    assert!(
+        out.status.success(),
+        "falco test failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// fla's hash and its exact small counts; the sketch bytes diverge on purpose (Cloud summary v3
 /// keeps sparse HLL++ at p=12, fla dense p=8 registers).
 #[test]
