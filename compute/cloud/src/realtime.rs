@@ -22,7 +22,7 @@ const SEED_CACHE_TTL: Duration = Duration::from_secs(2);
 const TICK_CACHE_TTL: Duration = Duration::from_secs(1);
 const LAST_GOOD_TTL: Duration = Duration::from_secs(300);
 const SEED_TIMEOUT: Duration = Duration::from_secs(5);
-const TICK_TIMEOUT: Duration = Duration::from_millis(1200);
+const TICK_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct PopCounter {
@@ -818,7 +818,11 @@ pub fn tick_response(runtime: &impl Runtime, service: &Service, cursor: u64, now
         format!("/v1/channel/{}/ts/{cursor}", service.service_id)
     };
 
-    match runtime.realtime_api(&path, &token, TICK_TIMEOUT) {
+    let mut response = runtime.realtime_api(&path, &token, TICK_TIMEOUT);
+    if matches!(response, Ok((502..=504, _))) {
+        response = runtime.realtime_api(&path, &token, TICK_TIMEOUT);
+    }
+    match response {
         Ok((200, rt_json)) if rt_json.is_object() => {
             let next_cursor = rt_json
                 .get("Timestamp")
@@ -863,17 +867,16 @@ pub fn tick_response(runtime: &impl Runtime, service: &Service, cursor: u64, now
                 "ticks": ticks,
                 "cursor": next_cursor,
             });
-            cache_store_json(runtime, &tick_key, TICK_CACHE_TTL, &payload);
+            // Never pin clients on an empty poll with an unchanged cursor.
+            if !data_points.is_empty() || next_cursor > cursor {
+                cache_store_json(runtime, &tick_key, TICK_CACHE_TTL, &payload);
+            }
             payload
         }
-        Err(err) if err == "rt_timeout" => {
-            let payload = json!({
-                "tick": gap_tick_payload(now),
-                "cursor": cursor,
-            });
-            cache_store_json(runtime, &tick_key, TICK_CACHE_TTL, &payload);
-            payload
-        }
+        Err(err) if err == "rt_timeout" => json!({
+            "tick": gap_tick_payload(now),
+            "cursor": cursor,
+        }),
         _ => {
             let last_good = cache_lookup_json(runtime, &lastgood_key);
             json!({
@@ -1214,5 +1217,41 @@ mod tests {
         assert_eq!(ticks[1]["data"]["total_requests"], 20);
         assert_eq!(out["tick"]["data"]["total_requests"], 20);
         assert_eq!(out["cursor"], 1_700_000_302);
+    }
+
+    #[test]
+    fn tick_response_does_not_cache_timeouts_or_empty_polls_and_retries_transient_503() {
+        let mut rt = MockRtRuntime::default();
+        rt.secrets.insert("svc_token_1".into(), "tok".into());
+        let service = fixture_service();
+
+        rt.responses
+            .borrow_mut()
+            .push_back(Err("rt_timeout".into()));
+        rt.responses
+            .borrow_mut()
+            .push_back(Ok((200, json!({"Timestamp": 1_700_000_400, "Data": []}))));
+        rt.responses.borrow_mut().push_back(Ok((503, Value::Null)));
+        rt.responses.borrow_mut().push_back(Ok((
+            200,
+            json!({
+                "Timestamp": 1_700_000_401,
+                "Data": [{"aggregated": {"requests": 7, "hits": 7, "miss": 0}}]
+            }),
+        )));
+
+        let timed_out = tick_response(&rt, &service, 1_700_000_400, 1_700_000_400);
+        assert_eq!(timed_out["cursor"], 1_700_000_400);
+        assert!(timed_out["tick"]["data"]["requests_per_second"].is_null());
+
+        let empty = tick_response(&rt, &service, 1_700_000_400, 1_700_000_401);
+        assert_eq!(empty["cursor"], 1_700_000_400);
+        assert!(empty["tick"]["data"]["requests_per_second"].is_null());
+
+        let recovered = tick_response(&rt, &service, 1_700_000_400, 1_700_000_402);
+        assert_eq!(recovered["cursor"], 1_700_000_401);
+        assert_eq!(recovered["tick"]["status"], "ok");
+        assert_eq!(recovered["tick"]["data"]["requests_per_second"], 7.0);
+        assert_eq!(rt.calls.borrow().len(), 4);
     }
 }
