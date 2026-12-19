@@ -10,11 +10,11 @@ use super::accumulators::{
 };
 use super::schema::{
     fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, value_keep, Out,
-    ASSET_RULE_VERSION, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
-    FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP,
-    IP_TOP_K, METRO_CITY, MINUTE_MS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K,
-    SERIES_STEP_MS, SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K,
-    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS,
+    DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
+    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, REF_STEM, SAMPLE_K, SERIES_ASN_K,
+    SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES,
+    SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, Outcome};
@@ -302,6 +302,28 @@ fn top_keys<K: Copy>(
         keep,
     );
     ranked.into_iter().map(|(k, _, s)| (k, s)).collect()
+}
+
+fn top_asset_keys<K>(
+    map: &FastMap<K, Asset>,
+    keep: usize,
+    serialize: impl Fn(&K) -> String,
+) -> Vec<(&K, String)> {
+    if keep == 0 || map.is_empty() {
+        return Vec::new();
+    }
+    if map.len() <= keep {
+        return top_keys(map.iter().map(|(k, a)| (k, a.requests, serialize(k))), keep);
+    }
+    let mut counts: Vec<i64> = map.values().map(|a| a.requests).collect();
+    let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+    // Only serialize entries that can win top-K (strictly above cutoff, or tied at cutoff).
+    top_keys(
+        map.iter()
+            .filter(|(_, a)| a.requests >= cutoff)
+            .map(|(k, a)| (k, a.requests, serialize(k))),
+        keep,
+    )
 }
 
 /// The service's custom card fields: batch columns outside the catalog, minus system-managed
@@ -901,21 +923,17 @@ fn write_v3<'a>(
 
     let total: i64 = assets.values().map(|a| a.requests).sum();
     let truncated = assets.len() > DIM_K;
-    let kept = top_keys(
-        assets.iter().map(|(k, a)| {
-            let value = serde_json::to_string(&(
-                k.0,
-                k.1.as_ref(),
-                k.2,
-                u8::from(k.3),
-                u8::from(k.4),
-                ASSET_RULE_VERSION,
-            ))
-            .expect("strings serialize");
-            (k, a.requests, value)
-        }),
-        DIM_K,
-    );
+    let kept = top_asset_keys(&assets, DIM_K, |k| {
+        serde_json::to_string(&(
+            k.0,
+            k.1.as_ref(),
+            k.2,
+            u8::from(k.3),
+            u8::from(k.4),
+            ASSET_RULE_VERSION,
+        ))
+        .expect("strings serialize")
+    });
     push_total(out, bucket, "assets", "asset", total, truncated);
     for (key, value) in &kept {
         let a = &assets[*key];
@@ -935,23 +953,19 @@ fn write_v3<'a>(
     drop(assets);
 
     let status_total: i64 = assets_by_status.values().map(|a| a.requests).sum();
-    let status_truncated = assets_by_status.len() > DIM_K;
-    let status_kept = top_keys(
-        assets_by_status.iter().map(|(k, a)| {
-            let value = serde_json::to_string(&(
-                k.0,
-                k.1,
-                k.2.as_ref(),
-                k.3,
-                u8::from(k.4),
-                u8::from(k.5),
-                ASSET_RULE_VERSION,
-            ))
-            .expect("strings serialize");
-            (k, a.requests, value)
-        }),
-        DIM_K,
-    );
+    let status_truncated = assets_by_status.len() > ASSET_STATUS_K;
+    let status_kept = top_asset_keys(&assets_by_status, ASSET_STATUS_K, |k| {
+        serde_json::to_string(&(
+            k.0,
+            k.1,
+            k.2.as_ref(),
+            k.3,
+            u8::from(k.4),
+            u8::from(k.5),
+            ASSET_RULE_VERSION,
+        ))
+        .expect("strings serialize")
+    });
     push_total(
         out,
         bucket,
