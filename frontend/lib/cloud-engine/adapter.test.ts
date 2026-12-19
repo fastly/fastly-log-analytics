@@ -6143,6 +6143,110 @@ describe("adapter.ts domain route dispatching", () => {
     buildSpy.mockRestore();
   });
 
+  it("dispatches GET /api/usage/rum-breakdown unchunked and falls back to cloudRumUsageChunked over budget", async () => {
+    const from = "2026-11-10T00:00:00.000Z";
+    const to = "2026-11-11T00:00:00.000Z";
+    const qs = `start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}`;
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue({
+      ...fixtureUsageInput.settings,
+      class_a_rate_per_1k: 0.005,
+    });
+
+    const unchunkedDatasets: string[][] = [];
+    const unchunkedSql: string[] = [];
+    vi.mocked(ensureCloudRange).mockImplementationOnce(async (_from, _to, _signal, datasets) => {
+      unchunkedDatasets.push([...(datasets ?? [])]);
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          unchunkedSql.push(sql);
+          return [{ date: "2026-11-10", beacons: 1200 }];
+        },
+      } as unknown as DuckDBReadContext;
+    });
+
+    const unchunkedRes = await handleCloudAnalyticalRequest(
+      new Request(`http://localhost/api/usage/rum-breakdown?${qs}`),
+    );
+    expect(unchunkedRes?.status).toBe(200);
+    expect(unchunkedDatasets).toEqual([["rum"]]);
+    expect(unchunkedSql[0]).toContain("COUNT(DISTINCT beacon_id)");
+    expect(await unchunkedRes?.json()).toMatchObject({
+      data: [
+        {
+          date: "2026-11-10",
+          beacon_count: 1200,
+          estimated_class_a_ops: 1200,
+          estimated_cost_usd: 0.006,
+        },
+      ],
+      total_beacons: 1200,
+      total_estimated_class_a: 1200,
+      total_estimated_cost_usd: 0.006,
+      class_a_rate_per_1k: 0.005,
+      average_beacons_per_day: 1200,
+    });
+
+    const MiB = 1024 * 1024;
+    const chunkSql: string[] = [];
+    let chunkIdx = 0;
+    const chunkRows = [
+      [
+        { date: "2026-11-10", beacon_id: "b-1" },
+        { date: "2026-11-10", beacon_id: "b-2" },
+      ],
+      [
+        { date: "2026-11-10", beacon_id: "b-2" },
+        { date: "2026-11-10", beacon_id: "b-3" },
+      ],
+    ];
+    vi.mocked(ensureCloudRange).mockImplementation(async (winFrom, winTo) => {
+      if ((Date.parse(String(winTo)) - Date.parse(String(winFrom))) / 3_600_000 > 6) {
+        throw new CloudBudgetError("over", { unit: "bytes", needed: 129 * MiB, limit: 64 * MiB });
+      }
+      const rows = chunkRows[chunkIdx++] ?? [];
+      return {
+        assertCurrent: () => {},
+        release: vi.fn(),
+        getPresentColumns: async () => new Set<string>(),
+        getCustomColumnTypes: () => new Map(),
+        executeSql: async (sql: string) => {
+          chunkSql.push(sql);
+          return rows;
+        },
+      } as unknown as DuckDBReadContext;
+    });
+
+    try {
+      const chunkedRes = await handleCloudAnalyticalRequest(
+        new Request(`http://localhost/api/usage/rum-breakdown?${qs}`),
+      );
+      expect(chunkedRes?.status).toBe(200);
+      expect(chunkSql.length).toBeGreaterThanOrEqual(4);
+      expect(chunkSql[0]).toContain("SELECT DISTINCT strftime(epoch_ms(ts_ms), '%Y-%m-%d') AS date, beacon_id FROM events");
+      expect(await chunkedRes?.json()).toMatchObject({
+        data: [
+          {
+            date: "2026-11-10",
+            beacon_count: 3,
+            estimated_class_a_ops: 3,
+            estimated_cost_usd: 0.000015,
+          },
+        ],
+        total_beacons: 3,
+        total_estimated_class_a: 3,
+        total_estimated_cost_usd: 0.000015,
+        class_a_rate_per_1k: 0.005,
+        average_beacons_per_day: 3,
+      });
+    } finally {
+      vi.mocked(ensureCloudRange).mockReset().mockImplementation(async () => getDuckDBEngine().readContext());
+    }
+  });
+
   it("writes terraform export ZIP bytes in insertion order with a zero DOS date", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ "logging.tf": "L1", instructions: "# R" })));
     const toHex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
