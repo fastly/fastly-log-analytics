@@ -43,6 +43,7 @@ import {
   dispatchInsightsWithFallback,
   FOLLOWUP_MAX_FILES,
   FOLLOWUP_PROJECTION_BYTES,
+  getRecordedInsightBaseline,
   handleInsightsWorkOom,
   isBoundedInsightsRequest,
   isWindowOnlyInsightsDetectors,
@@ -2382,6 +2383,7 @@ async function handleCloudRequestInner(
                 entryMetaEpoch,
                 insightBudget,
                 insightsAdapterDeps,
+                getRecordedInsightBaseline(prepared),
               );
               if (!skipped) throw execError;
               success = true;

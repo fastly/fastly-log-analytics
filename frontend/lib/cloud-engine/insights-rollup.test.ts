@@ -4796,4 +4796,66 @@ describe("P2-5 summary-backed Insights detectors", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reuses baseline rollup cache across window-only file changes and invalidates when baseline revisions change", async () => {
+    const W0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const W1 = W0 + 3_600_000;
+    const W2 = W1 + 3_600_000;
+    const mkMiniBuf = (requests: number, fromMs: number) =>
+      parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["dims", "dim_totals", "dim_totals"] },
+          { name: "bucket", type: "INT64", data: [BigInt(fromMs), null, null] },
+          { name: "field", type: "STRING", data: ["proto", "proto", "!sampling:unsampled_v2"] },
+          { name: "value", type: "STRING", data: ["HTTP/2", "dims", "ins_source"] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+          { name: "requests", type: "INT64", data: [BigInt(requests), BigInt(requests), BigInt(0)] },
+        ],
+      });
+    const bKey = "processed/summary_bundle/request/year=2025/month=01/day=01/hour_bundle=00-c1-n10-h1.parquet";
+    const wKey1 = "processed/summary_bundle/request/year=2025/month=01/day=01/hour_bundle=01-c1-n10-h1.parquet";
+    const wKey2 = "processed/summary_bundle/request/year=2025/month=01/day=01/hour_bundle=01-c1-n20-h2.parquet";
+    const bBuf1 = mkMiniBuf(10, W0);
+    const bBuf2 = mkMiniBuf(42, W0);
+    const wBuf = mkMiniBuf(5, W1);
+    const bFile1 = { key: bKey, start: new Date(W0).toISOString(), end: new Date(W1).toISOString(), size: bBuf1.byteLength, rows: 10, etag: '"b-v1"', kind: "hour" as const, sources: 1 };
+    const bFile2 = { ...bFile1, size: bBuf2.byteLength, rows: 42, etag: '"b-v2"' };
+    const wFile1 = { key: wKey1, start: new Date(W1).toISOString(), end: new Date(W2).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"w-v1"', kind: "hour" as const, sources: 1 };
+    const wFile2 = { key: wKey2, start: new Date(W1).toISOString(), end: new Date(W2).toISOString(), size: wBuf.byteLength, rows: 20, etag: '"w-v2"', kind: "hour" as const, sources: 1 };
+    const fetches: string[] = [];
+    const bufs: Record<string, ArrayBuffer> = { [bKey]: bBuf1, [wKey1]: wBuf, [wKey2]: wBuf };
+    const src = {
+      cacheScope: `baseline-rev-reuse-${Math.random().toString(36).slice(2)}`,
+      async fetchJson() {
+        throw new Error("unexpected manifest fetch");
+      },
+      async fetchFile(key: string) {
+        fetches.push(key);
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    const req = { service_id: "svc-rev", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(W2).toISOString() };
+
+    const first = await insightsBaselineFromRollup(req, [], src, signal, undefined, {
+      rollupManifest: { raw: { files: [], complete: true }, summaries: { files: [bFile1, wFile1], complete: true }, summaryFirst: true },
+    });
+    expect(first?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(10);
+    expect(fetches).toEqual([bKey]);
+
+    // Adding/replacing newer window-only files must reuse the cached baseline with zero extra fetches.
+    const second = await insightsBaselineFromRollup(req, [], src, signal, undefined, {
+      rollupManifest: { raw: { files: [], complete: true }, summaries: { files: [bFile1, wFile2], complete: true }, summaryFirst: true },
+    });
+    expect(second?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(10);
+    expect(fetches).toEqual([bKey]);
+
+    // Changing the baseline file revision (etag/size) must invalidate the cached baseline and re-read.
+    bufs[bKey] = bBuf2;
+    const third = await insightsBaselineFromRollup(req, [], src, signal, undefined, {
+      rollupManifest: { raw: { files: [], complete: true }, summaries: { files: [bFile2, wFile2], complete: true }, summaryFirst: true },
+    });
+    expect(third?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(42);
+    expect(fetches).toEqual([bKey, bKey]);
+  });
 });

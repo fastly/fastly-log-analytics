@@ -126,6 +126,10 @@ export function recordInsightBaseline(prepared: Request, baseline: RollupResult)
   insightBaselines.set(prepared, baseline);
 }
 
+export function getRecordedInsightBaseline(prepared: Request): RollupResult | undefined {
+  return insightBaselines.get(prepared);
+}
+
 export function shouldWidenInsightsFollowUp(
   serviceId: string | undefined,
   end: string,
@@ -180,6 +184,7 @@ export async function prepareInsightsScan(
   >,
   followUpBudget?: FollowUpBudget,
   preloadedBaseline?: RollupResult | null,
+  onBaselineResolved?: (resolved: { end: string; result: RollupResult | null }) => void,
 ): Promise<Request> {
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights") {
@@ -187,7 +192,7 @@ export async function prepareInsightsScan(
   }
   const baseline = preloadedBaseline !== undefined
     ? preloadedBaseline
-    : await cloudInsightsBaseline(request, entryMetaEpoch, deps);
+    : await cloudInsightsBaseline(request, entryMetaEpoch, deps, onBaselineResolved);
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   return deps.prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch, followUpBudget);
 }
@@ -313,6 +318,7 @@ async function loadInsightsBaselineRollup(
     | "rollupAnswer"
     | "withLoading"
   >,
+  onBaselineResolved?: (resolved: { end: string; result: RollupResult | null }) => void,
 ): Promise<RollupResult | null> {
   const filters = filtersPayloadToPredicates(body.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined);
   if (filters.length) return null;
@@ -329,6 +335,7 @@ async function loadInsightsBaselineRollup(
     const baseline = await deps.rollupAnswer("/api/insights", { ...body, clamp_end: end }, serviceId,
       request.signal) as RollupResult | null;
     deps.assertAdapterEpoch(request, entryMetaEpoch);
+    onBaselineResolved?.({ end, result: baseline });
     return baseline;
   } catch (error) {
     if (
@@ -357,6 +364,7 @@ async function cloudInsightsBaseline(
     | "rollupAnswer"
     | "withLoading"
   >,
+  onBaselineResolved?: (resolved: { end: string; result: RollupResult | null }) => void,
 ): Promise<RollupResult | null> {
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   const body = await request.clone().json() as Record<string, unknown>;
@@ -366,7 +374,7 @@ async function cloudInsightsBaseline(
   if (isWindowOnlyInsightsDetectors(detectors)) {
     return null;
   }
-  const baseline = await loadInsightsBaselineRollup(request, body, entryMetaEpoch, deps);
+  const baseline = await loadInsightsBaselineRollup(request, body, entryMetaEpoch, deps, onBaselineResolved);
   if (baseline && detectors) {
     const deferred = insightsDeferredDetectors(baseline.rollup);
     const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
@@ -427,6 +435,7 @@ export async function prepareInsightsWorkScan(
     prelimInsights.length > 1 &&
     prelimInsights.some((c) => c.windowOnly || c.summaryCovered),
   );
+  let loadedBaseline: { end?: string; result: RollupResult | null } | undefined;
   try {
     if (shouldPreSplitInsights) {
       throw new CloudBudgetError("Follow-up split by detector group", {
@@ -435,11 +444,20 @@ export async function prepareInsightsWorkScan(
         limit: FOLLOWUP_PROJECTION_BYTES,
       });
     }
-    const prepared = await prepareInsightsScan(request, entryMetaEpoch, deps, insightBudget);
+    const prepared = await prepareInsightsScan(
+      request,
+      entryMetaEpoch,
+      deps,
+      insightBudget,
+      undefined,
+      (resolved) => {
+        loadedBaseline = resolved;
+      },
+    );
     return { prepared, insightBudget };
   } catch (error) {
     const skipped = error instanceof CloudBudgetError
-      ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch, deps, insightBudget)
+      ? await insightsFollowUpOverBudget(request, error, origin, entryMetaEpoch, deps, insightBudget, loadedBaseline)
       : null;
     if (!skipped) throw error;
     return { response: skipped };
@@ -453,13 +471,22 @@ export async function handleInsightsWorkOom(
   entryMetaEpoch: number,
   insightBudget: FollowUpBudget | undefined,
   deps: InsightsAdapterDeps,
+  preloadedBaseline?: RollupResult | null,
 ): Promise<Response | null> {
   if (insightBudget) insightBudget.measured = 0;
   const oomBudgetErr = new CloudBudgetError(
     execError instanceof Error ? execError.message : "Out of Memory Error",
     { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
   );
-  return insightsFollowUpOverBudget(request, oomBudgetErr, origin, entryMetaEpoch, deps, insightBudget);
+  return insightsFollowUpOverBudget(
+    request,
+    oomBudgetErr,
+    origin,
+    entryMetaEpoch,
+    deps,
+    insightBudget,
+    preloadedBaseline !== undefined ? { result: preloadedBaseline } : undefined,
+  );
 }
 
 export async function dispatchInsightsWithFallback(
@@ -590,6 +617,7 @@ async function insightsFollowUpOverBudget(
   entryMetaEpoch: number,
   deps: InsightsAdapterDeps,
   followUpBudget?: FollowUpBudget,
+  preloadedBaseline?: { end?: string; result: RollupResult | null },
 ): Promise<Response | null> {
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights" || !error.detail) return null;
   const body = await request.clone().json() as Record<string, unknown>;
@@ -642,9 +670,16 @@ async function insightsFollowUpOverBudget(
   const detectorIds = body.detectors.map(String);
   const preliminaryChunks = insightFollowUpChunks(detectorIds);
   const hasBaselineEligible = preliminaryChunks.some((chunk) => !chunk.windowOnly && chunk.summaryCovered);
-  const baselineResult = hasBaselineEligible
-    ? await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch, deps)
-    : null;
+  const sharedEnd = String(sharedBody.end_time ?? sharedBody.end ?? sharedBody.clamp_end ?? "");
+  const canReusePreloaded =
+    preloadedBaseline !== undefined &&
+    (preloadedBaseline.end === undefined ||
+      (sharedEnd !== "" && Date.parse(preloadedBaseline.end) === Date.parse(sharedEnd)));
+  const baselineResult = !hasBaselineEligible
+    ? null
+    : canReusePreloaded
+      ? preloadedBaseline.result
+      : await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch, deps);
   const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
   const baselineSchemaUnevaluated = baselineResult
     ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)

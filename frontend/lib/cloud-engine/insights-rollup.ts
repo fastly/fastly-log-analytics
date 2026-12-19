@@ -474,7 +474,7 @@ const BASELINE_ROLLUP_CACHE_TTL_MS = 30_000;
 const BASELINE_ROLLUP_CACHE_MAX = 8;
 const INSIGHTS_BASELINE_DERIVED_VERSION = 1;
 const INSIGHTS_BASELINE_DERIVED_KEY = "processed/summary_bundle/request/insights-baseline.bin";
-const baselineRollupCache = new Map<string, { expiresAt: number; result: RollupResult }>();
+const baselineRollupCache = new Map<string, { expiresAt: number; revision: string; result: RollupResult }>();
 
 function fnv1aHashManifest(files: readonly ManifestFile[]): string {
   const sorted = [...files].sort((a, b) => a.key.localeCompare(b.key));
@@ -493,6 +493,16 @@ function fnv1aHashManifest(files: readonly ManifestFile[]): string {
   return `${sorted.length}:${totalSize}:${h1.toString(16)}-${h2.toString(16)}`;
 }
 
+function baselineManifestRevision(
+  fromMs: number,
+  toMs: number,
+  manifest: PrefetchedRollupManifest,
+): string {
+  const sumSig = fnv1aHashManifest(filesOverlapping(manifest.summaries.files, fromMs, toMs));
+  const rawSig = fnv1aHashManifest(filesOverlapping(manifest.raw.files, fromMs, toMs));
+  return `${sumSig}|${rawSig}`;
+}
+
 function baselineDerivedIdentity(
   cacheScope: string | undefined,
   fromMs: number,
@@ -500,9 +510,7 @@ function baselineDerivedIdentity(
   spec: SummarySpec | null,
   manifest: PrefetchedRollupManifest,
 ): string {
-  const sumSig = fnv1aHashManifest(filesOverlapping(manifest.summaries.files, fromMs, toMs));
-  const rawSig = fnv1aHashManifest(filesOverlapping(manifest.raw.files, fromMs, toMs));
-  return `insights-baseline-v${INSIGHTS_BASELINE_DERIVED_VERSION}|${INSIGHTS_ROLLUP_RESIDUAL.id}|${cacheScope ?? "default"}|${fromMs}|${toMs}|${spec?.id ?? "whole"}|${sumSig}|${rawSig}`;
+  return `insights-baseline-v${INSIGHTS_BASELINE_DERIVED_VERSION}|${INSIGHTS_ROLLUP_RESIDUAL.id}|${cacheScope ?? "default"}|${fromMs}|${toMs}|${spec?.id ?? "whole"}|${baselineManifestRevision(fromMs, toMs, manifest)}`;
 }
 
 type PersistedBaselineMeta = {
@@ -582,10 +590,10 @@ function baselineCacheKey(
   return `${rollupCacheEpoch()}|${cacheScope ?? "default"}|${fromMs}|${toMs}|${spec?.id ?? "whole"}`;
 }
 
-function getCachedBaselineRollup(key: string): RollupResult | null {
+function getCachedBaselineRollup(key: string, expectedRevision?: string): RollupResult | null {
   const hit = baselineRollupCache.get(key);
   if (!hit) return null;
-  if (Date.now() >= hit.expiresAt) {
+  if (Date.now() >= hit.expiresAt || (expectedRevision !== undefined && hit.revision !== expectedRevision)) {
     baselineRollupCache.delete(key);
     return null;
   }
@@ -594,10 +602,10 @@ function getCachedBaselineRollup(key: string): RollupResult | null {
   return hit.result;
 }
 
-function setCachedBaselineRollup(key: string, result: RollupResult | null): void {
+function setCachedBaselineRollup(key: string, result: RollupResult | null, revision: string): void {
   if (!result) return;
   if (baselineRollupCache.has(key)) baselineRollupCache.delete(key);
-  baselineRollupCache.set(key, { expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS, result });
+  baselineRollupCache.set(key, { expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS, revision, result });
   while (baselineRollupCache.size > BASELINE_ROLLUP_CACHE_MAX) {
     baselineRollupCache.delete(baselineRollupCache.keys().next().value!);
   }
@@ -696,13 +704,17 @@ export async function insightsBaselineFromRollup(
   if (filters.length) return null;
   const { start, windowStart } = resolveInsightWindow(body);
   const key = baselineCacheKey(source.cacheScope, start, windowStart, spec);
-  const cached = getCachedBaselineRollup(key);
+  const expectedRevision = options?.rollupManifest
+    ? baselineManifestRevision(start, windowStart, options.rollupManifest)
+    : undefined;
+  const cached = getCachedBaselineRollup(key, expectedRevision);
   if (cached) return cached.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? cached : null;
   const manifest = options?.rollupManifest ?? await buildSummaryFirstManifest(source, start, windowStart, spec, signal);
   if (!manifest) return null;
+  const manifestRevision = expectedRevision ?? baselineManifestRevision(start, windowStart, manifest);
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest);
   if (derivedHit) {
-    setCachedBaselineRollup(key, derivedHit);
+    setCachedBaselineRollup(key, derivedHit, manifestRevision);
     return derivedHit.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit : null;
   }
   const result = await queryRollup(source, {
@@ -714,7 +726,7 @@ export async function insightsBaselineFromRollup(
     manifest,
   });
   await writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result);
-  setCachedBaselineRollup(key, result);
+  setCachedBaselineRollup(key, result, manifestRevision);
   return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
 }
 
@@ -1696,13 +1708,21 @@ export async function insightsFromRollup(
     const wCoverage = planBundleCoverage(windowSummaries, fromWindow, toEnd);
     const bCoverage = planBundleCoverage(baselineSummaries, fromStart, fromWindow);
     const bInMemKey = baselineCacheKey(source.cacheScope, fromStart, fromWindow, baselineSpec);
-    let cachedBaseline = getCachedBaselineRollup(bInMemKey);
-    if (!cachedBaseline && bCoverage.uncovered.length === 0) {
-      const coveredBaselineManifest: PrefetchedRollupManifest = {
-        raw: { files: [], complete: true },
-        summaries: { files: baselineSummaries, complete: true },
-        summaryFirst: true,
-      };
+    const coveredBaselineManifest: PrefetchedRollupManifest | null =
+      bCoverage.uncovered.length === 0
+        ? {
+            raw: { files: [], complete: true },
+            summaries: { files: baselineSummaries, complete: true },
+            summaryFirst: true,
+          }
+        : null;
+    const coveredRevision = coveredBaselineManifest
+      ? baselineManifestRevision(fromStart, fromWindow, coveredBaselineManifest)
+      : undefined;
+    let cachedBaseline = coveredBaselineManifest
+      ? getCachedBaselineRollup(bInMemKey, coveredRevision)
+      : null;
+    if (!cachedBaseline && coveredBaselineManifest) {
       cachedBaseline = await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, coveredBaselineManifest);
     }
     const uncovered = clipPreHistory([...bCoverage.uncovered, ...wCoverage.uncovered]);
@@ -1727,6 +1747,10 @@ export async function insightsFromRollup(
       summaries: { files: baselineSummaries, complete: true },
       summaryFirst: true,
     };
+    const baselineRevision = coveredRevision ?? baselineManifestRevision(fromStart, fromWindow, baselineManifest);
+    if (!cachedBaseline && !coveredBaselineManifest) {
+      cachedBaseline = getCachedBaselineRollup(bInMemKey, baselineRevision);
+    }
 
     const persistedBaseline = cachedBaseline
       ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest);
@@ -1753,7 +1777,7 @@ export async function insightsFromRollup(
     if (!persistedBaseline) {
       await writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest, computedBaseline);
     }
-    setCachedBaselineRollup(bInMemKey, computedBaseline);
+    setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
     return [wRes, computedBaseline] as const;
   };
 
