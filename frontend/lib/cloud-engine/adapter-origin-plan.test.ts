@@ -355,7 +355,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: [...PERFORMANCE_SCAN_COLUMNS] },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/performance filtered",
@@ -372,7 +372,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
           columns: [...PERFORMANCE_SCAN_COLUMNS, "pop"],
           filters: [{ field: "pop", mode: "include", values: ["IAD"] }],
         },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/performance/aggregates eligible",
@@ -381,7 +381,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: [...PERFORMANCE_SCAN_COLUMNS] },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/security/aggregates eligible",
@@ -390,7 +390,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: securityScanColumns({}, ["tls_fingerprints"]) },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/security/aggregates filtered",
@@ -407,7 +407,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
           columns: securityScanColumns({ pop: { mode: "include", values: ["IAD"] } }, ["tls_fingerprints"]),
           filters: [{ field: "pop", mode: "include", values: ["IAD"] }],
         },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/security/bundle eligible",
@@ -416,7 +416,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: securityScanColumns({}, ["tls_fingerprints"]) },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/security/threat-intel eligible",
@@ -431,7 +431,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: [...THREAT_INTEL_SCAN_COLUMNS] },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/assets/aggregates eligible",
@@ -457,7 +457,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
           columns: [...ASSETS_SCAN_COLUMNS, "pop"],
           filters: [{ field: "pop", mode: "include", values: ["IAD"] }],
         },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/cmcd/aggregates eligible",
@@ -514,7 +514,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: { columns: valueScanColumns({ sections: ["network"] }) },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
       {
         name: "/api/value/summary filtered",
@@ -531,7 +531,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
           columns: valueScanColumns({ sections: ["caching"], filters: { cache: { mode: "include", values: ["HIT"] } } }),
           filters: [{ field: "cache", mode: "include", values: ["HIT"] }],
         },
-        expectedFetches: ["/api/log-fields/catalog"],
+        expectedFetches: ["/api/log-fields/catalog", "/api/services"],
       },
     ];
 
