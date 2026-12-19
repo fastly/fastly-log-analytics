@@ -38,7 +38,7 @@ const UsageChartsGrid = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[1128px] [contain-intrinsic-size:1128px]">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[1512px] [contain-intrinsic-size:1512px]">
         <Skeleton className="h-[360px] w-full rounded-xl" />
         <Skeleton className="h-[360px] w-full rounded-xl" />
         <Skeleton className="h-[360px] w-full rounded-xl" />
@@ -65,7 +65,7 @@ const CloudCostCalculator = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="space-y-3 min-h-[820px]">
+      <div className="space-y-3 min-h-[920px]">
         <SkeletonGrid count={4} height="36px" className="rounded-md" />
       </div>
     ),
@@ -503,14 +503,16 @@ export function UsagePageContent({
           helpContent={<CostEstimatorHelp />}
         >
           {loadingPrefill && !prefillFullFailed ? (
-            <div className={useCloudEstimator ? 'space-y-3 min-h-[820px]' : 'space-y-3 min-h-[580px]'}>
+            <div className={useCloudEstimator ? 'space-y-3 min-h-[920px]' : 'space-y-3 min-h-[580px]'}>
               <SkeletonGrid count={4} height="36px" className="rounded-md" />
             </div>
           ) : (
             <>
-              {pendingEstimate && (
-                <p className="text-xs text-muted-foreground" role="status">Loading current service data...</p>
-              )}
+              <div className="min-h-[16px]">
+                {pendingEstimate && (
+                  <p className="text-xs text-muted-foreground" role="status">Loading current service data...</p>
+                )}
+              </div>
               {useCloudEstimator ? (
                 <CloudCostCalculator
                   key={activeServiceId}

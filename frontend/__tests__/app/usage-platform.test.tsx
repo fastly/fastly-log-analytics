@@ -571,8 +571,8 @@ describe('observed Platform usage', () => {
       />,
     )
     const statsGrid = statsContainer.firstElementChild as HTMLElement
-    expect(statsGrid.className).toContain('min-h-[420px]')
-    expect(statsGrid.className).toContain('[contain-intrinsic-size:420px]')
+    expect(statsGrid.className).toContain('min-h-[480px]')
+    expect(statsGrid.className).toContain('[contain-intrinsic-size:480px]')
   })
 
   it('shows Operations provenance label and status note when using Fastly Platform fallback', () => {
