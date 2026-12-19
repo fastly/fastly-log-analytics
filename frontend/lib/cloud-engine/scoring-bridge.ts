@@ -1,5 +1,9 @@
 import scoringDefaults from "../../../catalog_data/scoring_defaults.json";
-import { CLOUD_SCORING_SCAN_ROUTES, invalidateScoringLabelsCache } from "./scoring-reads";
+import {
+  CLOUD_SCORING_SCAN_ROUTES,
+  fetchScoringLabelsPayload,
+  invalidateScoringLabelsCache,
+} from "./scoring-reads";
 import { retrainCloudScoring } from "./scoring-train";
 import type { components } from "@/types/api";
 
@@ -357,9 +361,25 @@ export async function cloudScoringControlBridge(request: Request): Promise<Respo
   }
 
   if (method === "GET" && subPath === "labels") {
-    const res = await forwardUpstream(request, url.toString(), "GET");
-    if (!res.ok) return res.response;
-    const rawLabels = Array.isArray(res.data.labels) ? res.data.labels : [];
+    let rawLabels: unknown[];
+    let status: number;
+    if (!url.search) {
+      const res = await fetchScoringLabelsPayload(serviceId, request.signal, url.toString());
+      if (!res.ok) {
+        if (res.status === null) throw res.error;
+        return new Response(res.body, {
+          status: res.status,
+          headers: { "content-type": res.contentType },
+        });
+      }
+      rawLabels = res.labels;
+      status = res.status;
+    } else {
+      const res = await forwardUpstream(request, url.toString(), "GET");
+      if (!res.ok) return res.response;
+      rawLabels = Array.isArray(res.data.labels) ? res.data.labels : [];
+      status = res.status;
+    }
     const labels = rawLabels.map((item) => toLabelRow(asRecord(item), serviceId));
     let good = 0;
     let bad = 0;
@@ -373,7 +393,7 @@ export async function cloudScoringControlBridge(request: Request): Promise<Respo
       labels,
       counts: { good, bad, neutral },
     };
-    return Response.json(out, { status: res.status });
+    return Response.json(out, { status });
   }
 
   if (method === "POST" && subPath === "labels") {
