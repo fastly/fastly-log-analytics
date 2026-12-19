@@ -84,6 +84,7 @@ vi.mock('@/components/PlotlyChart', async () =>
 
 vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
+  useBootstrapSettled: () => true,
   useActiveLogFields: () => ({ ready: true, isFieldActive: (id: string) => id !== 'ottfb' }),
   useLogFieldsCatalog: vi.fn(() => ({
     data: {
