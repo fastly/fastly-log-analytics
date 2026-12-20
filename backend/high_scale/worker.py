@@ -9,7 +9,7 @@ import random
 import time
 from argparse import ArgumentParser
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
@@ -489,19 +489,36 @@ class HighScaleWorkerLoop:
 _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS = 60.0
 _MIN_DISCOVERY_INTERVAL_SECONDS = 5.0
 _MAX_DISCOVERY_INTERVAL_SECONDS = 15.0
+_DEFAULT_WORKER_INTERVAL_SECONDS = 2.0
+_MIN_WORKER_INTERVAL_SECONDS = 1.0
+_MAX_WORKER_INTERVAL_SECONDS = 5.0
 _BindingSignature = tuple[str, str, str, str, str, str, str, str]
 
 
+def _parse_positive_period_seconds(log_period_s: Any) -> float | None:
+    if isinstance(log_period_s, bool) or log_period_s is None:
+        return None
+    try:
+        parsed = float(log_period_s)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(parsed) and parsed > 0:
+        return parsed
+    return None
+
+
 def discovery_interval_for_period(log_period_s: Any) -> float:
-    period = _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS
-    if not isinstance(log_period_s, bool) and log_period_s is not None:
-        try:
-            parsed = float(log_period_s)
-        except (TypeError, ValueError):
-            parsed = _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS
-        if math.isfinite(parsed) and parsed > 0:
-            period = parsed
+    period = _parse_positive_period_seconds(log_period_s)
+    if period is None:
+        period = _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS
     return max(_MIN_DISCOVERY_INTERVAL_SECONDS, min(_MAX_DISCOVERY_INTERVAL_SECONDS, period / 2.0))
+
+
+def worker_interval_for_periods(periods: Iterable[Any]) -> float:
+    valid = [p for raw in periods if (p := _parse_positive_period_seconds(raw)) is not None]
+    if not valid:
+        return _DEFAULT_WORKER_INTERVAL_SECONDS
+    return max(_MIN_WORKER_INTERVAL_SECONDS, min(_MAX_WORKER_INTERVAL_SECONDS, min(valid) / 4.0))
 
 
 def _service_log_periods(cfg: Mapping[str, Any] | None) -> tuple[Any, Any, bool]:
@@ -523,6 +540,16 @@ def _discovery_interval_for_config(cfg: Mapping[str, Any] | None) -> float:
     if rum_enabled and rum_period is not None:
         interval = min(interval, discovery_interval_for_period(rum_period))
     return interval
+
+
+def _worker_interval_for_configs(configs: Iterable[Mapping[str, Any] | None]) -> float:
+    periods: list[Any] = []
+    for cfg in configs:
+        req_period, rum_period, rum_enabled = _service_log_periods(cfg)
+        periods.append(req_period)
+        if rum_enabled and rum_period is not None:
+            periods.append(rum_period)
+    return worker_interval_for_periods(periods)
 
 
 def _credential_signature(cfg: Mapping[str, Any] | None) -> _BindingSignature:
@@ -591,7 +618,6 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     page_size = int(os.getenv("HIGH_SCALE_PAGE_SIZE", "100"))
     lease_seconds = float(os.getenv("HIGH_SCALE_LEASE_SECONDS", "300"))
     object_concurrency = int(os.getenv("HIGH_SCALE_OBJECT_CONCURRENCY", "4"))
-    interval_seconds = float(os.getenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "2"))
     domains = tuple(_csv_env("HIGH_SCALE_DOMAINS") or ("request", "rum_vitals", "rum_errors"))
     control = PostgresControlPlane()
     control.create_schema()
@@ -680,6 +706,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     bindings_by_service: dict[
         str, tuple[_BindingSignature, HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
     ] = {}
+    bound_configs: dict[str, Mapping[str, Any] | None] = {}
     bound_service_ids: list[str] = []
     coordinators: list[HighScaleWorkerCoordinator] = []
     sweepers: list[HighScaleDeletionSweeper | None] = []
@@ -697,9 +724,13 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             cfg = None
         coord_obj, sweeper_obj = _build_service_bindings(service_id, source, cfg)
         bindings_by_service[service_id] = (_credential_signature(cfg), coord_obj, sweeper_obj)
+        bound_configs[service_id] = cfg
         bound_service_ids.append(service_id)
         coordinators.append(coord_obj)
         sweepers.append(sweeper_obj)
+
+    interval_seconds = _worker_interval_for_configs(bound_configs.values())
+    worker_loop: HighScaleWorkerLoop | None = None
 
     def _refresh_bindings() -> (
         tuple[
@@ -721,35 +752,46 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             if not bindings_by_service:
                 return None
             bindings_by_service.clear()
+            bound_configs.clear()
+            if worker_loop is not None:
+                worker_loop._interval_seconds = _DEFAULT_WORKER_INTERVAL_SECONDS
             return ((), ())
 
         changed = set(target_ids) != set(bindings_by_service)
         new_bindings: dict[
             str, tuple[_BindingSignature, HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
         ] = {}
+        new_configs: dict[str, Mapping[str, Any] | None] = {}
         for sid in target_ids:
             cfg = target_cfgs.get(sid)
             sig = _credential_signature(cfg)
             existing = bindings_by_service.get(sid)
             if existing is not None and existing[0] == sig:
                 new_bindings[sid] = existing
+                new_configs[sid] = bound_configs.get(sid)
                 continue
             clear_fos_client(sid)
             source = app_config.config_to_source(cfg) if cfg is not None else get_source_for_service(sid)
             if source is None or not source.get("bucket"):
                 if existing is not None:
                     new_bindings[sid] = existing
+                    new_configs[sid] = bound_configs.get(sid)
                 continue
             if existing is None:
                 control.initialize_owner(sid, owner="high_scale", source_cursor=initial_cursor)
             coord_obj, sweeper_obj = _build_service_bindings(sid, source, cfg)
             new_bindings[sid] = (sig, coord_obj, sweeper_obj)
+            new_configs[sid] = cfg
             changed = True
 
         if not changed:
             return None
         bindings_by_service.clear()
         bindings_by_service.update(new_bindings)
+        bound_configs.clear()
+        bound_configs.update(new_configs)
+        if worker_loop is not None:
+            worker_loop._interval_seconds = _worker_interval_for_configs(bound_configs.values())
         return (
             tuple((sid, bindings_by_service[sid][1]) for sid in bindings_by_service),
             tuple((sid, bindings_by_service[sid][2]) for sid in bindings_by_service),
@@ -759,7 +801,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     publication_retry_interval = float(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_INTERVAL_SECONDS", "30"))
     publication_retry_limit = int(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_LIMIT", "4"))
     refresh_interval_seconds = float(os.getenv("HIGH_SCALE_CONFIG_REFRESH_SECONDS", "30"))
-    return _MultiServiceWorkerLoop(
+    worker_loop = _MultiServiceWorkerLoop(
         coordinators=tuple(zip(bound_service_ids, coordinators, strict=True)),
         deletion_sweepers=tuple(zip(bound_service_ids, sweepers, strict=True)),
         deletion_sweep_limit=deletion_sweep_limit,
@@ -775,6 +817,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
         refresh_interval_seconds=refresh_interval_seconds,
         close_callbacks=(clickhouse.close,),
     )
+    return worker_loop
 
 
 _MultiServiceWorkerLoop = HighScaleWorkerLoop
