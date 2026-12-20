@@ -171,7 +171,8 @@ def test_query_endpoint_preserves_harness_queries_and_rum_top_level_columns():
     assert "custom_fields['lt_run'] = 'lt-run-1'" in client.last_sql
     assert "custom_fields['pop'] = 'DEN'" in client.last_sql
     assert "custom_fields['status'] = '200'" in client.last_sql
-    assert f"{hs_query.REQUEST_TIMESTAMP_SQL} >= '2026-11-19 00:00:00.000'" in client.last_sql
+    assert "(event_timestamp >= toDateTime64('2026-11-19 00:00:00.000', 3, 'UTC'))" in client.last_sql
+    assert "custom_fields['ts_ms']" not in client.last_sql
 
     rum_req = DashboardQueryRequest(
         sql="SELECT pop, city, count() AS n FROM client_vitals GROUP BY pop, city",
@@ -5585,3 +5586,153 @@ def test_write_batch_archive_checkpoint_streams_multi_chunk_with_schema_widening
     table = pq.read_table(out_path)
     assert table.num_rows == 25_005
     assert table["extra_field"][-1].as_py() == "widened"
+
+
+def test_console_timestamp_predicate_pushdown_sql_shape_and_guards() -> None:
+    from backend.core.sql_validator import validate_user_sql
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals
+
+    names = {"request_facts": "request_facts", "rum_vitals_facts": "rum_vitals_facts"}
+    allowed = frozenset(names.values())
+
+    for sql in (
+        "SELECT * FROM logs WHERE timestamp >= '2026-09-11T20:00:00Z' ORDER BY timestamp DESC LIMIT 100",
+        "SELECT * FROM logs WHERE timestamp < '2026-09-11T20:00:00Z' ORDER BY timestamp DESC LIMIT 100",
+        "SELECT * FROM logs WHERE timestamp >= '2026-09-11T22:00:00+02:00' ORDER BY timestamp DESC LIMIT 100",
+        "SELECT * FROM logs WHERE r.timestamp >= '2026-09-11T20:00:00Z'".replace("FROM logs", "FROM logs AS r"),
+    ):
+        rewritten, _ = _rewrite_console_sql_with_canonicals(sql, svc_table="svc_alpha", names=names)
+        assert "event_timestamp" in rewritten
+        assert "toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC')" in rewritten
+        assert "custom_fields['ts_ms']" not in rewritten
+        assert "toInt64OrNull(" not in rewritten
+        validate_user_sql(rewritten, session_id="s", service_id="svc", allowed_tables=allowed, case_sensitive_ctes=True)
+
+    # Alias qualifier preserved for sub-second and whole-second <= predicates.
+    alias_rewritten, _ = _rewrite_console_sql_with_canonicals(
+        "SELECT r.url FROM logs AS r WHERE r.timestamp >= '2026-09-11T20:00:00.100Z'",
+        svc_table="svc_alpha",
+        names=names,
+    )
+    assert "r.event_timestamp >= toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC')" in alias_rewritten
+    assert "r.custom_fields['ts_ms']" in alias_rewritten
+    assert "custom_fields['ts_ms']" not in alias_rewritten.replace("r.custom_fields['ts_ms']", "")
+    validate_user_sql(
+        alias_rewritten, session_id="s", service_id="svc", allowed_tables=allowed, case_sensitive_ctes=True
+    )
+
+    # Mixed range query from buildStructuredSql: whole-second >= has zero ts_ms, <= keeps event_timestamp bound.
+    structured_sql = (
+        "SELECT *\nFROM logs\n"
+        "WHERE timestamp >= '2026-09-11T19:00:00Z' AND timestamp <= '2026-09-11T20:00:00Z'\n"
+        "ORDER BY timestamp DESC\nLIMIT 100"
+    )
+    rewritten_struct, _ = _rewrite_console_sql_with_canonicals(structured_sql, svc_table="svc_alpha", names=names)
+    assert "(event_timestamp >= toDateTime64('2026-09-11 19:00:00.000', 3, 'UTC'))" in rewritten_struct
+    assert "event_timestamp <= toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC')" in rewritten_struct
+    assert "ORDER BY event_timestamp DESC" in rewritten_struct
+    validate_user_sql(
+        rewritten_struct, session_id="s", service_id="svc", allowed_tables=allowed, case_sensitive_ctes=True
+    )
+
+    # Precedence wrapping for NOT and mixed AND/OR.
+    not_rewritten, _ = _rewrite_console_sql_with_canonicals(
+        "SELECT url FROM logs WHERE NOT timestamp >= '2026-09-11T20:00:00Z'",
+        svc_table="svc_alpha",
+        names=names,
+    )
+    assert "NOT (event_timestamp >= toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC'))" in not_rewritten
+
+    mixed_rewritten, _ = _rewrite_console_sql_with_canonicals(
+        "SELECT url FROM logs WHERE status = '200' AND timestamp <= '2026-09-11T20:00:00Z' OR url = '/always'",
+        svc_table="svc_alpha",
+        names=names,
+    )
+    assert "AND (event_timestamp <= toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC') AND (" in mixed_rewritten
+    assert ") OR url = '/always'" in mixed_rewritten
+
+    # Conservative fallbacks: expression after literal, sub-ms literal, naive T literal.
+    for fallback_sql in (
+        "SELECT url FROM logs WHERE timestamp >= '2026-09-11T20:00:00Z' + INTERVAL 1 SECOND",
+        "SELECT url FROM logs WHERE timestamp >= '2026-09-11T20:00:00.000500Z'",
+        "SELECT url FROM logs WHERE timestamp >= '2026-09-11T20:00:00'",
+    ):
+        fb, _ = _rewrite_console_sql_with_canonicals(fallback_sql, svc_table="svc_alpha", names=names)
+        assert "toDateTime64(" not in fb
+        assert hs_query.REQUEST_TIMESTAMP_SQL in fb
+
+    # Non-request table stays untouched.
+    rum, _ = _rewrite_console_sql_with_canonicals(
+        "SELECT url FROM client_vitals WHERE timestamp >= '2026-09-11T20:00:00Z'",
+        svc_table="svc_alpha",
+        names=names,
+    )
+    assert "custom_fields" not in rum
+    assert "toDateTime64(" not in rum
+
+
+@pytest.mark.parametrize("literal", ["2026-09-11T20:00:00Z", "2026-09-11T20:00:00.100Z"])
+@pytest.mark.parametrize("op", [">=", ">", "<=", "<"])
+def test_console_timestamp_pushdown_matches_reference_in_clickhouse(literal: str, op: str) -> None:
+    from chdb import session as chdb
+
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals
+
+    db = chdb.Session()
+    try:
+        db.query(
+            "CREATE TABLE request_facts ("
+            "id String, event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String)"
+            ") ENGINE = Memory"
+        )
+        base_ms = 1789156800000  # 2026-09-11T20:00:00.000Z
+        rows = [
+            ("before_sec", "2026-09-11 19:59:59.999", f"map('ts_ms','{base_ms + 250}')"),
+            ("before_whole", "2026-09-11 19:59:59.000", f"map('ts_ms','{base_ms - 1}')"),
+            ("s0_missing", "2026-09-11 20:00:00.000", "map()"),
+            ("s0_invalid", "2026-09-11 20:00:00.000", "map('ts_ms','abc')"),
+            ("s0_below", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms - 1}')"),
+            ("s0_above", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms + 1000}')"),
+            ("s0_at_0", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms}')"),
+            ("s0_at_50", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms + 50}')"),
+            ("s0_at_100", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms + 100}')"),
+            ("s0_at_101", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms + 101}')"),
+            ("s0_at_999", "2026-09-11 20:00:00.000", f"map('ts_ms','{base_ms + 999}')"),
+            ("frac_50", "2026-09-11 20:00:00.050", f"map('ts_ms','{base_ms + 500}')"),
+            ("frac_100", "2026-09-11 20:00:00.100", f"map('ts_ms','{base_ms + 500}')"),
+            ("frac_101", "2026-09-11 20:00:00.101", f"map('ts_ms','{base_ms + 50}')"),
+            ("next_whole", "2026-09-11 20:00:01.000", f"map('ts_ms','{base_ms + 1000}')"),
+        ]
+        values = ", ".join(f"('{rid}', '{ts}', {cf})" for rid, ts, cf in rows)
+        db.query(f"INSERT INTO request_facts VALUES {values}")
+
+        dt_norm = datetime.fromisoformat(literal.replace("Z", "+00:00")).astimezone(UTC)
+        ref_lit = f"toDateTime64('{dt_norm.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+        ref_sql = f"SELECT id FROM request_facts WHERE {hs_query.REQUEST_TIMESTAMP_SQL} {op} {ref_lit} ORDER BY id"
+        expected = [json.loads(ln)["id"] for ln in str(db.query(ref_sql, "JSONEachRow")).splitlines() if ln.strip()]
+
+        user_sql = f"SELECT id FROM logs WHERE timestamp {op} '{literal}' ORDER BY id"
+        rewritten, _ = _rewrite_console_sql_with_canonicals(
+            user_sql, svc_table="svc_alpha", names={"request_facts": "request_facts"}
+        )
+        actual = [json.loads(ln)["id"] for ln in str(db.query(rewritten, "JSONEachRow")).splitlines() if ln.strip()]
+        assert actual == expected, f"op={op} literal={literal} sql={rewritten}"
+
+        # Verify NOT wrapping preserves exact complement semantics.
+        not_ref_sql = (
+            f"SELECT id FROM request_facts WHERE NOT ({hs_query.REQUEST_TIMESTAMP_SQL} {op} {ref_lit}) ORDER BY id"
+        )
+        not_expected = [
+            json.loads(ln)["id"] for ln in str(db.query(not_ref_sql, "JSONEachRow")).splitlines() if ln.strip()
+        ]
+        not_rewritten, _ = _rewrite_console_sql_with_canonicals(
+            f"SELECT id FROM logs WHERE NOT timestamp {op} '{literal}' ORDER BY id",
+            svc_table="svc_alpha",
+            names={"request_facts": "request_facts"},
+        )
+        not_actual = [
+            json.loads(ln)["id"] for ln in str(db.query(not_rewritten, "JSONEachRow")).splitlines() if ln.strip()
+        ]
+        assert not_actual == not_expected, f"NOT op={op} literal={literal} sql={not_rewritten}"
+    finally:
+        db.close()
