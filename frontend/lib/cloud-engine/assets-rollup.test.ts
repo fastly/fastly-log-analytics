@@ -416,13 +416,31 @@ describe("assetsFromRollup", () => {
     expect(assetsRollupEligible("/api/assets/aggregates", body({ filters: { status: { mode: "include", values: ["2*"] } } }))).toBe(false);
     expect(assetsRollupEligible("/api/assets/aggregates", body({ filters: { status: { mode: "include", values: ["200"] }, cache: { mode: "include", values: ["HIT"] } } }))).toBe(false);
 
-    // Older summaries lacking assets/asset_status fall back to ASSETS_RESIDUAL / raw instead of undercounting.
+    // Current summaries carrying assets/asset_status serve exact status filters without reading raw files.
     const rawFiles = net.files("raw");
-    const legacySource = fixtureSource([fixturePage(rawFiles)], net.buffers, { json: [], files: [] }, [fixturePage(windows)]);
-    const served = await assetsFromRollup("/api/assets/aggregates", status200, legacySource);
-    if (served !== null) {
-      expect(legacySource.log.files.some((key) => rawFiles.some((f) => f.key === key))).toBe(true);
-    }
+    const rawKeys = new Set(rawFiles.map((f) => f.key));
+    const currentSource = fixtureSource([fixturePage(rawFiles)], net.buffers, { json: [], files: [] }, [fixturePage(windows)]);
+    const currentServed = await assetsFromRollup("/api/assets/aggregates", status200, currentSource);
+    expect(currentServed).not.toBeNull();
+    expect(currentServed!.summary?.total_requests).toBeGreaterThan(0);
+    expect(currentSource.log.files.filter((key) => rawKeys.has(key))).toEqual([]);
+
+    // Older summaries lacking assets/asset_status fall back to ASSETS_RESIDUAL / raw instead of undercounting.
+    const legacyBuffers = { ...net.buffers };
+    const legacyWindows = await Promise.all(windows.map(async (file) => {
+      legacyBuffers[file.key] = await withSummaryLayout(await editSummaryRows(
+        legacyBuffers[file.key],
+        (rows) => rows.filter((row) => !(
+          row.field === "asset_status" && (row.bundle === "assets" || (row.bundle === "dim_totals" && row.value === "assets"))
+        )),
+      ));
+      return { ...file, size: legacyBuffers[file.key].byteLength };
+    }));
+    const legacySource = fixtureSource([fixturePage(rawFiles)], legacyBuffers, { json: [], files: [] }, [fixturePage(legacyWindows)]);
+    const legacyServed = await assetsFromRollup("/api/assets/aggregates", status200, legacySource);
+    expect(legacyServed).not.toBeNull();
+    expect(legacyServed!.summary).toEqual(currentServed!.summary);
+    expect(legacySource.log.files.some((key) => rawKeys.has(key))).toBe(true);
   });
 });
 

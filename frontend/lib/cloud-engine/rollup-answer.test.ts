@@ -34,7 +34,7 @@ const ORIGIN = loadSummaryFixtures("origin-summaries");
 const range = { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString() };
 const health = { ...range, sections: ["summary", "leaderboard", "metro_leaderboard", "heatmap", "buckets"],
   bucket_seconds: 900, top_n: 30 };
-const origin = { ...range, bucket_minutes: 60, timeseries_metric: "ttlb", timeseries_percentile: "p95",
+const origin = { ...range, bucket_minutes: 60, timeseries_metric: "ttfb", timeseries_percentile: "p95",
   ip_health_limit: 30, sections: ["ip_health", "timeseries"] };
 const performance = { ...range, sections: ["ttl_dist", "waterfall"] };
 const security = { ...range, bucket_seconds: 3600, sections: [...SECURITY_ROLLUP_SECTIONS] };
