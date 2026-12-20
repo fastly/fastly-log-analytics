@@ -2552,6 +2552,94 @@ def _reject_internal_cf_identifiers(sql: str) -> None:
             raise ValueError(f"internal column {tok!r} is not queryable in console SQL")
 
 
+_REQUEST_TS_LIT_RE = re.compile(r"^'(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?'$")
+_TS_PUSH_OPS = frozenset({">=", "<=", ">", "<"})
+_TS_PUSH_SAFE_BEFORE_KW = frozenset(
+    {
+        "WHERE",
+        "PREWHERE",
+        "ON",
+        "HAVING",
+        "QUALIFY",
+        "AND",
+        "OR",
+        "XOR",
+        "NOT",
+        "SELECT",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "DISTINCT",
+        "ALL",
+        "FILTER",
+    }
+)
+_TS_PUSH_SAFE_AFTER_KW = frozenset(
+    {
+        "AND",
+        "OR",
+        "XOR",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "QUALIFY",
+        "WINDOW",
+        "SETTINGS",
+        "FORMAT",
+        "THEN",
+        "ELSE",
+        "END",
+        "WHEN",
+    }
+)
+
+
+def _push_request_timestamp_predicate(ev_col: str, eff_expr: str, op: str, lit: str) -> str | None:
+    """Rewrite ``t_eff <op> <UTC literal>`` so ClickHouse prunes and prewhere-filters on ``event_timestamp``."""
+    if op not in _TS_PUSH_OPS:
+        return None
+    m = _REQUEST_TS_LIT_RE.fullmatch(lit)
+    if m is None:
+        return None
+    date_part, sep, time_part, frac, tz_part = m.groups()
+    if sep == "T" and tz_part is None:
+        return None
+    if frac is not None and len(frac) > 6:
+        return None
+    tz_norm = "+00:00" if tz_part in (None, "Z") else tz_part
+    frac_norm = f".{frac}" if frac is not None else ""
+    try:
+        dt = datetime.fromisoformat(f"{date_part}T{time_part}{frac_norm}{tz_norm}").astimezone(UTC)
+    except ValueError:
+        return None
+    if dt.microsecond % 1000 != 0:
+        return None
+    s_expr = f"toDateTime64('{dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+    if dt.microsecond == 0:
+        if op == ">=":
+            return f"({ev_col} >= {s_expr})"
+        if op == "<":
+            return f"({ev_col} < {s_expr})"
+        if op == "<=":
+            return f"({ev_col} <= {s_expr} AND ({ev_col} < {s_expr} OR {eff_expr} <= {s_expr}))"
+        return f"({ev_col} >= {s_expr} AND ({ev_col} > {s_expr} OR {eff_expr} > {s_expr}))"
+    s0_expr = f"toDateTime64('{dt.strftime('%Y-%m-%d %H:%M:%S.000')}', 3, 'UTC')"
+    if op == ">=":
+        return f"({ev_col} >= {s0_expr} AND ({ev_col} >= {s_expr} OR {eff_expr} >= {s_expr}))"
+    if op == ">":
+        return f"({ev_col} >= {s0_expr} AND ({ev_col} > {s_expr} OR {eff_expr} > {s_expr}))"
+    if op == "<=":
+        return f"({ev_col} <= {s_expr} AND ({ev_col} != {s0_expr} OR {eff_expr} <= {s_expr}))"
+    return f"({ev_col} < {s_expr} AND ({ev_col} != {s0_expr} OR {eff_expr} < {s_expr}))"
+
+
 def _rewrite_console_sql_with_canonicals(
     sql: str,
     *,
@@ -6807,6 +6895,43 @@ def _rewrite_console_sql_with_canonicals(
                 pos -= 1
             return False
 
+        def _try_push_request_ts(
+            before_pos: int, ts_sig_pos: int, ev_col: str, eff_expr: str
+        ) -> tuple[str, int] | None:
+            if ts_sig_pos + 2 >= sig_len:
+                return None
+            op_tok = processed[sig_idxs[ts_sig_pos + 1]]
+            lit_tok = processed[sig_idxs[ts_sig_pos + 2]]
+            if op_tok[0] != "OP" or op_tok[1] not in _TS_PUSH_OPS or lit_tok[0] != "STR":
+                return None
+            if before_pos >= 0:
+                bk, bv = processed[sig_idxs[before_pos]]
+                if not (
+                    (bk == "OP" and bv in ("(", ",", ";"))
+                    or (
+                        bk == "IDENT"
+                        and bv.upper() in _TS_PUSH_SAFE_BEFORE_KW
+                        and not _is_non_kw_lex_pos(processed, sig_idxs[before_pos])
+                    )
+                ):
+                    return None
+            after_pos = ts_sig_pos + 3
+            if after_pos < sig_len:
+                ak, av = processed[sig_idxs[after_pos]]
+                if not (
+                    (ak == "OP" and av in (")", ",", ";"))
+                    or (
+                        ak == "IDENT"
+                        and av.upper() in _TS_PUSH_SAFE_AFTER_KW
+                        and not _is_non_kw_lex_pos(processed, sig_idxs[after_pos])
+                    )
+                ):
+                    return None
+            pushed = _push_request_timestamp_predicate(ev_col, eff_expr, op_tok[1], lit_tok[1])
+            if pushed is None:
+                return None
+            return pushed, sig_idxs[ts_sig_pos + 2]
+
         for idx, tok_pair in enumerate(processed):
             if idx <= skip_until_idx:
                 continue
@@ -6870,9 +6995,15 @@ def _rewrite_console_sql_with_canonicals(
                         qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
                         qualifier = qualifier.rstrip().removesuffix(".").rstrip()
                         del rewritten_tokens[output_positions[qualifier_idx] :]
-                        precise = REQUEST_TIMESTAMP_SQL.replace("event_timestamp", f"{qualifier}.event_timestamp")
+                        ev_col = f"{qualifier}.event_timestamp"
+                        precise = REQUEST_TIMESTAMP_SQL.replace("event_timestamp", ev_col)
                         precise = precise.replace("custom_fields", f"{qualifier}.custom_fields")
-                        append_rw(("IDENT", f"{precise}{alias_suffix}"))
+                        pushed = _try_push_request_ts(s_pos - 3, s_pos, ev_col, precise) if not alias_suffix else None
+                        if pushed is not None:
+                            append_rw(("IDENT", pushed[0]))
+                            skip_until_idx = pushed[1]
+                        else:
+                            append_rw(("IDENT", f"{precise}{alias_suffix}"))
                     elif qual_tok is not None:
                         qualifier_idx = sig_idxs[s_pos - 2]
                         qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
@@ -6893,12 +7024,19 @@ def _rewrite_console_sql_with_canonicals(
                 f" AS {auto_alias_after_idx[idx]}" if (has_auto_alias and idx in auto_alias_after_idx) else ""
             )
             if low_ident == "timestamp" and touches_any_fact:
-                timestamp = (
-                    REQUEST_TIMESTAMP_SQL
-                    if (domains == {"request"} and not _in_order_by_clause(s_pos))
-                    else "event_timestamp"
-                )
-                append_rw(("IDENT", f"{timestamp}{alias_suffix}"))
+                if domains == {"request"} and not _in_order_by_clause(s_pos):
+                    pushed = (
+                        _try_push_request_ts(s_pos - 1, s_pos, "event_timestamp", REQUEST_TIMESTAMP_SQL)
+                        if not alias_suffix
+                        else None
+                    )
+                    if pushed is not None:
+                        append_rw(("IDENT", pushed[0]))
+                        skip_until_idx = pushed[1]
+                    else:
+                        append_rw(("IDENT", f"{REQUEST_TIMESTAMP_SQL}{alias_suffix}"))
+                else:
+                    append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
             elif low_ident == "ip" and touches_request:
                 append_rw(("IDENT", f"client_ip{alias_suffix}"))
             elif low_ident in active_request_cf_fields and touches_request and idx not in star_except_ident_idxs:
