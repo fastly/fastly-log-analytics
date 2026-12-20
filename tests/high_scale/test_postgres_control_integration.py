@@ -312,6 +312,75 @@ def test_real_postgres_mixed_valid_and_stale_tokens_roll_back_the_whole_batch(
     assert {key: _source_state(control.source(service_id, key)) for key in object_keys} == before
 
 
+def test_real_postgres_renew_and_verify_source_claims_fences_stale_leases(
+    control: PostgresControlPlane,
+) -> None:
+    service_id, owner_epoch = _initialize(control)
+    first = _discover_claim(control, service_id, owner_epoch, "raw/renew-a.log")
+    second = _discover_claim(control, service_id, owner_epoch, "raw/renew-b.log")
+    tokens = (first.claim_token, second.claim_token)
+    t0 = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+
+    assert control.renew_and_verify_source_claims(
+        service_id,
+        "request",
+        tokens,
+        worker_id="worker-current",
+        expected_owner_epoch=owner_epoch,
+        lease_seconds=300.0,
+        now=t0,
+    )
+    expected_lease = t0 + timedelta(seconds=300.0)
+    assert control.source(service_id, first.object_key).lease_until == expected_lease
+    assert control.source(service_id, second.object_key).lease_until == expected_lease
+
+    assert not control.renew_and_verify_source_claims(
+        service_id,
+        "request",
+        (),
+        worker_id="worker-current",
+        expected_owner_epoch=owner_epoch,
+        lease_seconds=600.0,
+        now=t0,
+    )
+    assert not control.renew_and_verify_source_claims(
+        service_id,
+        "request",
+        tokens,
+        worker_id="worker-other",
+        expected_owner_epoch=owner_epoch,
+        lease_seconds=600.0,
+        now=t0,
+    )
+    assert not control.renew_and_verify_source_claims(
+        service_id,
+        "request",
+        (replace(first.claim_token, owner_epoch=owner_epoch + 1), second.claim_token),
+        worker_id="worker-current",
+        expected_owner_epoch=owner_epoch,
+        lease_seconds=600.0,
+        now=t0,
+    )
+
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_source_objects SET owner='worker-thief', lease_generation=lease_generation + 1 "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, second.object_key),
+        )
+    assert not control.renew_and_verify_source_claims(
+        service_id,
+        "request",
+        tokens,
+        worker_id="worker-current",
+        expected_owner_epoch=owner_epoch,
+        lease_seconds=900.0,
+        now=t0,
+    )
+    assert control.source(service_id, first.object_key).lease_until == expected_lease
+    assert control.source(service_id, second.object_key).lease_until == expected_lease
+
+
 class _ReceiptClient:
     def __init__(self, receipt: InsertReceipt) -> None:
         self.receipt = receipt
