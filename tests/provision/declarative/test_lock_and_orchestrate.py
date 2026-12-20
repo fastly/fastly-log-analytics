@@ -432,8 +432,11 @@ def test_verify_readiness_probe_guards_and_exhaustion(monkeypatch: pytest.Monkey
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr(httpx, "get", MagicMock(side_effect=httpx.ConnectError("down")))
     msgs: list[str] = []
-    with pytest.raises(RetryError):
+    with pytest.raises(
+        RuntimeError, match=r"Readiness probe failed: Scorer service at https://scorer\.example\.com/health"
+    ) as exc_info:
         orchestrate.verify_compute_scorer_readiness(compute, "tok", status_cb=msgs.append)
+    assert isinstance(exc_info.value.__cause__, RetryError)
     assert sum("Probe" in m and "failed" in m for m in msgs) == 10
 
     monkeypatch.setattr(
