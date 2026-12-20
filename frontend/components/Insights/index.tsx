@@ -19,11 +19,10 @@ import {
   useDebounce,
   useInsightsDefaults,
 } from '@/hooks/useDashboardCards'
-import { useBootstrapSettled, useEffectiveServiceId } from '@/hooks/useBootstrap'
+import { useBootstrapSettled, useCapabilities, useEffectiveServiceId } from '@/hooks/useBootstrap'
 import { useDateFormat } from '@/hooks/useSSE'
 import { useTimezone } from '@/hooks/usePersistentPreferences'
 import { client, queryKeys, unwrapClient } from '@/lib/api'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { insightsReportQueryKey } from '@/lib/report-query-key'
 import {
   groupInsightsBySection,
@@ -96,7 +95,7 @@ function InsightsBody({
   scanReady = true,
   logExtents,
 }: InsightsBodyProps) {
-  const cloudMode = isCloudMode()
+  const cloudMode = useCapabilities().edition === 'cloud'
   const hasLogExtents = logExtents !== undefined
   const earliestLogAt = logExtents?.earliest_log_at ?? null
   const latestLogAt = logExtents?.latest_log_at || null
