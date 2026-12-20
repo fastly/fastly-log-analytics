@@ -1,13 +1,15 @@
 use super::projection::{Kv, KvRecord, ProjectedStore};
 use super::{parse_kv_meta, StateError};
 use ::fastly::kv_store::{InsertMode, KVStore, KVStoreError};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SdkKv {
     store: Option<KVStore>,
+    #[allow(dead_code)]
     budget: crate::admin::BackendBudget,
+    kv_ops: Cell<u32>,
     writes: RefCell<BTreeMap<String, u64>>,
     last_root_gen: RefCell<Option<String>>,
 }
@@ -28,15 +30,24 @@ fn cache_projection_marker_lookup(key: &str, root_gen: Option<&str>) -> Option<K
     let found = ::fastly::cache::core::lookup(auth_proj_cache_key(key, root_gen))
         .execute()
         .ok()??;
-    let mut body = Vec::new();
-    std::io::Read::read_to_end(&mut found.to_stream().ok()?, &mut body).ok()?;
-    if body != b"true" {
+    let mut stream = found.to_stream().ok()?;
+    let mut body = [0u8; 5];
+    let mut len = 0usize;
+    while len < body.len() {
+        match std::io::Read::read(&mut stream, &mut body[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if &body[..len] != b"true" {
         return None;
     }
     Some(KvRecord {
         generation: "0".into(),
         revision: None,
-        value: body,
+        value: body[..len].to_vec(),
     })
 }
 
@@ -81,11 +92,22 @@ impl FastlyState {
             SdkKv {
                 store,
                 budget,
+                kv_ops: Cell::new(0),
                 writes: RefCell::new(BTreeMap::new()),
                 last_root_gen: RefCell::new(None),
             },
             now,
         ))
+    }
+}
+impl SdkKv {
+    fn charge_kv_op(&self) -> Result<(), StateError> {
+        let used = self.kv_ops.get();
+        if used >= crate::shell::KV_OP_BUDGET {
+            return Err(StateError("kv_op_budget_exhausted".into()));
+        }
+        self.kv_ops.set(used.saturating_add(1));
+        Ok(())
     }
 }
 impl Kv for SdkKv {
@@ -102,7 +124,7 @@ impl Kv for SdkKv {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            self.budget.charge().map_err(StateError)?;
+            self.charge_kv_op()?;
             match store.lookup(key) {
                 Ok(mut response) => {
                     let generation = response.current_generation().to_string();
@@ -131,7 +153,9 @@ impl Kv for SdkKv {
                     }
                     return Ok(None);
                 }
-                Err(_) if attempt == 0 && self.budget.remaining() > 0 => continue,
+                Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
+                    continue
+                }
                 Err(_) => return Err(StateError("KV lookup failed".into())),
             }
         }
@@ -178,7 +202,7 @@ impl Kv for SdkKv {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1_100));
             }
-            self.budget.charge().map_err(StateError)?;
+            self.charge_kv_op()?;
             let timestamp = now_ms();
             let meta = format!("{rev_prefix}@{timestamp}");
             let mut builder = store.build_insert().metadata(&meta);

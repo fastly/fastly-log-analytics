@@ -353,18 +353,57 @@ fn sync_snapshot(
             }
         }
     }
-    let Ok(body) = serde_json::to_vec(&state_value) else {
-        return;
+    struct BoundedWriter {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let next =
+                self.buf.len().checked_add(data.len()).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::WriteZero, "too_large")
+                })?;
+            if next > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "too_large",
+                ));
+            }
+            if self.buf.capacity() - self.buf.len() < data.len() {
+                let target = self
+                    .buf
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(next)
+                    .min(self.limit);
+                self.buf
+                    .try_reserve_exact(target - self.buf.len())
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "oom"))?;
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        limit: transport::DR_STATE_LIMIT,
     };
-    if body.len() > transport::DR_STATE_LIMIT {
-        runtime.admin_event(json!({
-            "event": "admin.dr_state.too_large",
-            "level": "warn",
-            "service_id": service.service_id,
-            "bytes": body.len(),
-        }));
+    if let Err(err) = serde_json::to_writer(&mut writer, &state_value) {
+        if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            runtime.admin_event(json!({
+                "event": "admin.dr_state.too_large",
+                "level": "warn",
+                "service_id": service.service_id,
+                "limit": transport::DR_STATE_LIMIT,
+            }));
+        }
         return;
     }
+    drop(state_value);
+    let body = writer.buf;
     let key = match committed {
         Some((stream, _)) => stream_key(service, stream),
         None => state_key(service),

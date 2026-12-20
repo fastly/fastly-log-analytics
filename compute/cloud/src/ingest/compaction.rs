@@ -1222,6 +1222,9 @@ fn rewrite(
         .unwrap_or_default();
     let batch_refs: Vec<_> = batches.iter().collect();
     let bytes = Bytes::from(super::convert::write_sorted(&batch_refs, metadata).ok()?);
+    drop(batch_refs);
+    let bf_hashes = vec![crate::ingest::bloom_sidecar::extract_bf_hashes_from_batches(&batches)];
+    drop(batches);
     let rows: u64 = merge
         .iter()
         .map(|(_, m)| m.file_metadata().num_rows() as u64)
@@ -1233,8 +1236,6 @@ fn rewrite(
         && metadata.num_row_groups() == 1
         && bytes.len() <= input
     {
-        let bf_hashes =
-            vec![crate::ingest::bloom_sidecar::extract_bf_hashes_from_batches(&batches)];
         Some((bytes, metadata, bf_hashes))
     } else {
         None
@@ -2838,10 +2839,14 @@ impl<R: Runtime> Run<'_, '_, R> {
     ) -> Result<bool, String> {
         use parquet::file::metadata::ParquetMetaDataReader;
         let source = &job.sources[job.next];
-        let footer = if let Some(copy) = &job.copying {
-            self.store
+        let (footer, metadata) = if let Some(copy) = &job.copying {
+            let footer = self
+                .store
                 .get_direct(&copy.footer, checkpoint::MAX_FOOTER_BYTES)?
-                .ok_or("compact_source_footer_missing")?
+                .ok_or("compact_source_footer_missing")?;
+            let metadata =
+                ParquetMetaDataReader::decode_metadata(&footer).map_err(|e| e.to_string())?;
+            (footer, metadata)
         } else {
             if source.size < 12 {
                 return Err("compact_source_footer_invalid".into());
@@ -2864,12 +2869,14 @@ impl<R: Runtime> Run<'_, '_, R> {
             let end = source.size - 8 - length as u64;
             let bytes = self.store.range(self.cdn_key, &source.key, end, length)?;
             *bytes_read = bytes_read.saturating_add(length as u64);
+            let metadata =
+                ParquetMetaDataReader::decode_metadata(&bytes).map_err(|e| e.to_string())?;
             let key = format!(
                 "{}processed/_compact_work/source-{}.footer",
                 super::scope(self.store.service),
                 compute_common::crypto::sha256_hex(source.key.as_bytes())
             );
-            self.store.put_verified(&key, bytes.clone())?;
+            self.store.put_verified(&key, bytes)?;
             job.copying = Some(SourceCopy {
                 footer: key,
                 data_end: end,
@@ -2879,10 +2886,9 @@ impl<R: Runtime> Run<'_, '_, R> {
                 length: 0,
                 started: false,
             });
-            bytes
+            (Vec::new(), metadata)
         };
-        let metadata =
-            ParquetMetaDataReader::decode_metadata(&footer).map_err(|e| e.to_string())?;
+        let _ = footer;
         if metadata.file_metadata().num_rows() as u64 != source.rows {
             return Err("compact_source_row_count_mismatch".into());
         }
