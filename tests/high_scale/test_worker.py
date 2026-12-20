@@ -807,3 +807,103 @@ def test_build_worker_from_environment_derives_discovery_interval_from_log_perio
     assert refreshed is not None
     refreshed_intervals = {sid: coord._min_discovery_interval_seconds for sid, coord in refreshed[0]}
     assert refreshed_intervals["svc-std"] == 5.0
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("periods", "expected"),
+    [
+        ((10,), 2.5),
+        ((5,), 1.25),
+        ((1,), 1.0),
+        ((60,), 5.0),
+        ((300,), 5.0),
+        ((60, 10), 2.5),
+        ((60, "5"), 1.25),
+        ((60, None, 0, -10, True, False, "invalid", float("nan"), float("inf")), 5.0),
+        ((), 2.0),
+        ((None, "", "invalid", 0, -10, True, False, float("nan"), float("inf")), 2.0),
+    ],
+)
+def test_worker_interval_for_periods_clamps_and_falls_back(periods: tuple[Any, ...], expected: float) -> None:
+    assert worker.worker_interval_for_periods(periods) == expected
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_derives_worker_interval_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configs: dict[str, dict[str, Any]] = {
+        "svc-std": {"service_id": "svc-std", "log_period": 60, "fos_bucket": "bkt", "fos_prefix": "raw/"},
+        "svc-slow": {"service_id": "svc-slow", "log_period": 300, "fos_bucket": "bkt", "fos_prefix": "raw/"},
+    }
+    monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
+    monkeypatch.setenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "999")
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "list_configs", lambda: list(configs.values()))
+    monkeypatch.setattr(worker.app_config, "load_config", lambda sid: configs[sid])
+    monkeypatch.setattr(
+        worker.app_config,
+        "config_to_source",
+        lambda cfg: {"bucket": cfg["fos_bucket"], "prefix": cfg["fos_prefix"]},
+    )
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(
+        "backend.core.fos_client.get_source_for_service",
+        lambda _sid: {"bucket": "bkt", "prefix": "raw/"},
+    )
+    monkeypatch.setattr("backend.core.fos_client._get_fos_client", lambda _src: MagicMock())
+    monkeypatch.setattr("backend.core.fos_client.clear_fos_client", lambda _sid: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: MagicMock())
+
+    built = worker.build_worker_from_environment()
+    assert built._interval_seconds == 5.0
+
+    # Force _maybe_refresh to run on each assertion below.
+    configs["svc-std"] = {**configs["svc-std"], "log_period": 10}
+    built._last_refresh = 0.0
+    built._maybe_refresh()
+    assert built._interval_seconds == 2.5
+
+    configs["svc-std"] = {**configs["svc-std"], "log_period": 60, "rum_enabled": True, "rum": {"log_period": 5}}
+    built._last_refresh = 0.0
+    built._maybe_refresh()
+    assert built._interval_seconds == 1.25
+
+    configs["svc-std"] = {**configs["svc-std"], "rum_enabled": False}
+    built._last_refresh = 0.0
+    built._maybe_refresh()
+    assert built._interval_seconds == 5.0
+
+    configs.clear()
+    built._last_refresh = 0.0
+    built._maybe_refresh()
+    assert built._interval_seconds == 2.0
+
+    configs["svc-new"] = {"service_id": "svc-new", "log_period": 10, "fos_bucket": "bkt", "fos_prefix": "raw/"}
+    built._last_refresh = 0.0
+    built._maybe_refresh()
+    assert built._interval_seconds == 2.5
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_falls_back_when_no_services_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
+    monkeypatch.setenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "999")
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "list_configs", lambda: [])
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: MagicMock())
+
+    built = worker.build_worker_from_environment()
+    assert built._interval_seconds == 2.0
