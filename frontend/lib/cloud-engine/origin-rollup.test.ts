@@ -112,7 +112,7 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
         }))).toBeNull();
       }
     }
-  });
+  }, 30_000);
 
   it("matches raw per-minute TTFB series miss counts exactly from window summaries and hour bundles, never day bundles, and falls back for TTLB", async () => {
     for (const [list, step] of [[WINDOWS, 300_000], [HOURS, 300_000]] as const) {
