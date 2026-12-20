@@ -953,6 +953,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             };
         }
         let had_session_cookie = request.cookie("fla_session").is_some();
+        let mut session_expired = false;
         let checks_route =
             path == "/api/admin/system-checks" && matches!(request.method.as_str(), "GET" | "POST");
         let had_checks_setup_cookie = checks_route && setup_grant.is_some();
@@ -961,6 +962,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 .cookie("fla_session")
                 .and_then(|cookie| match auth.authenticate_full(&cookie, now) {
                     Ok(triple) => Some(Ok(triple)),
+                    Err(AuthError::SessionExpired) => {
+                        session_expired = true;
+                        None
+                    }
                     Err(AuthError::Unauthorized) => None,
                     Err(other) => Some(Err(other)),
                 })
@@ -1417,7 +1422,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         })();
         match result {
             Err(AuthError::Unauthorized) if had_session_cookie || had_checks_setup_cookie => {
-                if !front_rl {
+                let record_fail = had_checks_setup_cookie || !session_expired;
+                if record_fail && !front_rl {
                     let endpoint = if had_checks_setup_cookie && !had_session_cookie {
                         "system_checks"
                     } else {
@@ -1425,8 +1431,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     };
                     auth.record_failure(ip, endpoint, "authentication_failure", now)?;
                 }
-                let mut response = auth_error(AuthError::Unauthorized, &request.path)
-                    .header("x-fla-auth-fail", "1");
+                let mut response = auth_error(AuthError::Unauthorized, &request.path);
+                if record_fail {
+                    response = response.header("x-fla-auth-fail", "1");
+                }
                 if had_session_cookie {
                     response = clear_session_and_cdn_cookies(response);
                 }
@@ -1763,7 +1771,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let (user, settings, stale_session) = match request.cookie("fla_session") {
             Some(cookie) => match auth.authenticate_with_settings(&cookie, now) {
                 Ok((user, settings)) => (Some(user), Some(settings), false),
-                Err(AuthError::Unauthorized) => (None, None, true),
+                Err(AuthError::Unauthorized | AuthError::SessionExpired) => (None, None, true),
                 Err(other) => return Err(other),
             },
             None => (None, None, false),
@@ -1959,7 +1967,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                 )),
                             )
                         }
-                        Err(AuthError::Unauthorized) => {
+                        Err(AuthError::Unauthorized | AuthError::SessionExpired) => {
                             stale_session = true;
                             (None, None)
                         }

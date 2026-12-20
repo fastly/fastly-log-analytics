@@ -20,6 +20,15 @@ fn anonymous_expired_and_tampered_sessions_get_401_everywhere() {
                     !res.headers.contains_key("x-fla-auth-fail"),
                     "{method} {path} as anonymous must not set x-fla-auth-fail"
                 );
+            } else if session == "expired" {
+                assert!(
+                    !res.headers.contains_key("x-fla-auth-fail"),
+                    "{method} {path} as expired must not set x-fla-auth-fail"
+                );
+                assert!(
+                    res.cookies().iter().any(|c| c.starts_with("fla_session=;")),
+                    "{method} {path} as expired must clear fla_session"
+                );
             } else {
                 assert_eq!(
                     res.headers.get("x-fla-auth-fail").map(String::as_str),
@@ -33,6 +42,73 @@ fn anonymous_expired_and_tampered_sessions_get_401_everywhere() {
             }
         }
     }
+}
+
+#[test]
+fn expired_session_burst_does_not_lock_out_ip_while_grace_expiry_and_forged_still_fail() {
+    let h = Harness::new();
+    let now = h.platform.now();
+    let admin = user("u-admin", Role::Admin, now);
+    let grace_secs = 7 * 86400;
+    let expired_within_grace = cookie(&admin, now - 1);
+    let expired_past_grace = cookie(&admin, now - grace_secs - 1);
+    let send = |ip: &str, front_rl: &str, cookie_hdr: &str| {
+        fastly_log_analytics::shell::Shell::new(&h.platform, &h.store, &[]).handle(
+            &fastly_log_analytics::http::Request {
+                method: "GET".into(),
+                path: "/api/services".into(),
+                headers: BTreeMap::from([
+                    ("x-fla-front-key".into(), "fixture-front-key".into()),
+                    ("fastly-client-ip".into(), ip.into()),
+                    ("x-fla-front-rl".into(), front_rl.into()),
+                    ("cookie".into(), cookie_hdr.into()),
+                ]),
+                ..Default::default()
+            },
+        )
+    };
+
+    for (ip, front_rl) in [("192.0.2.10", "0"), ("192.0.2.11", "1")] {
+        for attempt in 0..12 {
+            let res = send(ip, front_rl, &expired_within_grace);
+            assert_eq!(
+                res.status, 401,
+                "front_rl={front_rl} attempt {attempt} must return 401, not 429"
+            );
+            assert!(
+                !res.headers.contains_key("x-fla-auth-fail"),
+                "front_rl={front_rl} attempt {attempt} must not set x-fla-auth-fail"
+            );
+            let cookies = res.cookies();
+            assert_eq!(cookies.len(), 3);
+            assert!(cookies[0].starts_with("fla_session=;"));
+            assert!(cookies[1].starts_with("fla_cdn=;"));
+            assert!(cookies[2].starts_with("__Host-fla_cdn=;"));
+        }
+    }
+
+    let past_grace = send("192.0.2.12", "0", &expired_past_grace);
+    assert_eq!(past_grace.status, 401);
+    assert_eq!(
+        past_grace
+            .headers
+            .get("x-fla-auth-fail")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(past_grace.cookies().len(), 3);
+
+    for attempt in 0..10 {
+        let forged = send("192.0.2.13", "0", "fla_session=forged");
+        assert_eq!(forged.status, 401, "forged attempt {attempt}");
+        assert_eq!(
+            forged.headers.get("x-fla-auth-fail").map(String::as_str),
+            Some("1")
+        );
+    }
+    let blocked = send("192.0.2.13", "0", "fla_session=forged");
+    assert_eq!(blocked.status, 429);
+    assert!(blocked.headers.contains_key("retry-after"));
 }
 
 #[test]

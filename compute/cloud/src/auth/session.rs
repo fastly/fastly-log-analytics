@@ -43,13 +43,23 @@ pub(super) fn issue(
     compute_common::crypto::seal_json(key, &claims).map_err(|_| Error::InvalidInput)
 }
 
+const EXPIRED_SESSION_GRACE_SECS: u64 = 7 * 86400;
+
 pub(super) fn verify(cookie: &str, key: &[u8], now: u64) -> Result<Claims, Error> {
     if cookie.len() > 4096 {
         return Err(Error::Unauthorized);
     }
     let claims: Claims =
         compute_common::crypto::unseal_json(key, cookie).map_err(|_| Error::Unauthorized)?;
-    if claims.exp <= now || claims.exp > now.saturating_add(SESSION_TTL) {
+    if claims.exp > now.saturating_add(SESSION_TTL) {
+        return Err(Error::Unauthorized);
+    }
+    if claims.exp <= now {
+        let valid_lifetime =
+            claims.iat == 0 || claims.exp == claims.iat.saturating_add(SESSION_TTL);
+        if valid_lifetime && now.saturating_sub(claims.exp) <= EXPIRED_SESSION_GRACE_SECS {
+            return Err(Error::SessionExpired);
+        }
         return Err(Error::Unauthorized);
     }
     Ok(claims)
@@ -392,6 +402,72 @@ mod tests {
         let setup_clear = clear_setup_cookie();
         assert!(setup_clear.starts_with("fla_setup=;"));
         assert!(setup_clear.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn verify_distinguishes_expired_grace_from_unauthorized() {
+        let key = b"test-session-signing-key-32-byte";
+        let now = 1_800_000_000u64;
+        let seal = |iat: u64, exp: u64| {
+            let claims = Claims {
+                sub: "u-1".into(),
+                role: Role::Admin,
+                policy_version: 0,
+                exp,
+                iat,
+                jti: "01".into(),
+            };
+            compute_common::crypto::seal_json(key, &claims).unwrap()
+        };
+
+        assert!(verify(&seal(now, now + SESSION_TTL), key, now).is_ok());
+        assert_eq!(
+            verify(&seal(now - SESSION_TTL, now), key, now).err(),
+            Some(Error::SessionExpired)
+        );
+        assert_eq!(
+            verify(
+                &seal(
+                    now - EXPIRED_SESSION_GRACE_SECS - SESSION_TTL,
+                    now - EXPIRED_SESSION_GRACE_SECS,
+                ),
+                key,
+                now
+            )
+            .err(),
+            Some(Error::SessionExpired)
+        );
+        assert_eq!(
+            verify(
+                &seal(
+                    now - EXPIRED_SESSION_GRACE_SECS - 1 - SESSION_TTL,
+                    now - EXPIRED_SESSION_GRACE_SECS - 1,
+                ),
+                key,
+                now
+            )
+            .err(),
+            Some(Error::Unauthorized)
+        );
+        // Legacy cookie without iat (defaults to 0)
+        assert_eq!(
+            verify(&seal(0, now - 1), key, now).err(),
+            Some(Error::SessionExpired)
+        );
+        assert_eq!(
+            verify(&seal(0, now - EXPIRED_SESSION_GRACE_SECS - 1), key, now).err(),
+            Some(Error::Unauthorized)
+        );
+        // Non-standard lifetime (iat != 0 and exp != iat + SESSION_TTL)
+        assert_eq!(
+            verify(&seal(now - 60, now - 1), key, now).err(),
+            Some(Error::Unauthorized)
+        );
+        // Future exp beyond SESSION_TTL
+        assert_eq!(
+            verify(&seal(now, now + SESSION_TTL + 1), key, now).err(),
+            Some(Error::Unauthorized)
+        );
     }
 
     #[test]
