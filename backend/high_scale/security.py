@@ -1198,13 +1198,17 @@ def security_aggregates(
             )
             else 1
         )
-        if need_stride:
-            if stride > 1:
-                from backend.high_scale.network import _hs_window_small_enough_for_exact
+        if need_stride and is_real_ch:
+            from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
 
-                if _hs_window_small_enough_for_exact(service.client, service.service_id, scope.start, scope.end):
+            est_rows = _hs_estimated_window_rows(service.client, service.service_id, scope.start, scope.end)
+            if est_rows is not None:
+                row_stride = _network_row_count_stride(est_rows)
+                if row_stride > 1:
+                    stride = max(stride, row_stride)
+                elif stride > 1 and span_s <= 86400.0:
                     stride = 1
-            elif is_real_ch and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
+            elif stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
                 if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
                     stride = 4
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (

@@ -241,6 +241,14 @@ def _evaluate(
 
         skip_shield_path = _SHIELD_ACTIVE_CACHE.get((service.service_id, client_cache_token(service.client))) is False
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
+    est_window_rows: float | None = None
+    row_sample_stride = 1
+    if is_real_ch:
+        from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
+
+        est_window_rows = _hs_estimated_window_rows(service.client, service.service_id, window_start, now)
+        if est_window_rows is not None:
+            row_sample_stride = _network_row_count_stride(est_window_rows)
     scope = " AND ".join(visible_fact_clauses("request"))
     if filter_clause:
         scope = f"{scope} AND ({filter_clause})"
@@ -765,6 +773,13 @@ def _evaluate(
                 window_end=now,
                 weight_counts=(not unsampled_real_ch),
                 constant_sample_weight=unsampled_real_ch,
+                row_sample_stride=row_sample_stride if definition.id == "impossible_distance" else 1,
+                row_sample_exact=(
+                    est_window_rows is not None
+                    and row_sample_stride == 1
+                    and window_hours <= 24.0
+                    and definition.id == "impossible_distance"
+                ),
             )
         if filter_clause:
             sql = sql.replace(
@@ -800,6 +815,7 @@ def _evaluate(
             ("baseline_start", baseline_start),
             ("window_start", window_start),
             ("window_end", now),
+            ("row_sample_stride", row_sample_stride),
         ):
             if kw_name in build_params:
                 build_kwargs[kw_name] = kw_val

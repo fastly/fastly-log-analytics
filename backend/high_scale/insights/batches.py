@@ -769,7 +769,12 @@ def _build_window_url(
     present: set[str],
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    w_stride = max(1, row_sample_stride)
+    weighted = w_stride > 1
     proj: list[tuple[str, str]] = [("url", COLUMNS["url"])]
     if "tail_latency" in active:
         proj.append(("elapsed", COLUMNS["elapsed"]))
@@ -786,50 +791,92 @@ def _build_window_url(
     if "origin_retries" in active:
         proj.append(("oretries", COLUMNS["oretries"]))
 
-    cte, source = _base_cte("window_url", proj, window_only=True, filter_clause=filter_clause)
+    cte, source = _base_cte(
+        "window_url",
+        proj,
+        window_only=True,
+        filter_clause=filter_clause,
+        weighted=weighted,
+        window_sample_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+    )
     sel = ["url"]
     having: list[str] = []
     if "tail_latency" in active:
+        tl_cnt_expr = "sumIf(n, elapsed IS NOT NULL)" if weighted else "countIf(elapsed IS NOT NULL)"
         sel.extend(
             [
                 "quantilesTDigestIf(0.50, 0.99)(elapsed, elapsed IS NOT NULL) AS _tl_q",
                 "round(_tl_q[2] / 1000.0, 0) AS tl_p99",
                 "round(_tl_q[1] / 1000.0, 0) AS tl_p50",
                 "round(_tl_q[2] / nullIf(_tl_q[1], 0), 1) AS tl_ratio",
-                "countIf(elapsed IS NOT NULL) AS tl_total",
+                f"{tl_cnt_expr} AS tl_total",
             ]
         )
         having.append("(tl_total >= 20 AND tl_ratio > 5)")
     if "cache_ttl_mismatch" in active:
-        sel.extend(
-            [
-                f"avgIf(ttl, {_TTL_COND}) AS ttl_avg_raw",
-                f"avgIf(hits, {_TTL_COND}) AS ttl_hits_raw",
-                "round(ttl_avg_raw, 0) AS ttl_avg",
-                "round(ttl_hits_raw, 1) AS ttl_hits",
-                f"round(avgIf(age, {_TTL_COND}), 0) AS ttl_age",
-                f"countIf({_TTL_COND}) AS ttl_cnt",
-            ]
-        )
+        if weighted:
+            ttl_den = f"nullIf(sumIf(n, {_TTL_COND}), 0)"
+            sel.extend(
+                [
+                    f"(sumIf(ttl * n, {_TTL_COND}) / {ttl_den}) AS ttl_avg_raw",
+                    f"(sumIf(hits * n, {_TTL_COND}) / {ttl_den}) AS ttl_hits_raw",
+                    "round(ttl_avg_raw, 0) AS ttl_avg",
+                    "round(ttl_hits_raw, 1) AS ttl_hits",
+                    f"round(sumIf(age * n, {_TTL_COND}) / {ttl_den}, 0) AS ttl_age",
+                    f"sumIf(n, {_TTL_COND}) AS ttl_cnt",
+                ]
+            )
+        else:
+            sel.extend(
+                [
+                    f"avgIf(ttl, {_TTL_COND}) AS ttl_avg_raw",
+                    f"avgIf(hits, {_TTL_COND}) AS ttl_hits_raw",
+                    "round(ttl_avg_raw, 0) AS ttl_avg",
+                    "round(ttl_hits_raw, 1) AS ttl_hits",
+                    f"round(avgIf(age, {_TTL_COND}), 0) AS ttl_age",
+                    f"countIf({_TTL_COND}) AS ttl_cnt",
+                ]
+            )
         having.append("(ttl_cnt >= 10 AND ttl_hits_raw < 2 AND ttl_avg_raw > 60)")
     if "image_optimization_opportunities" in active:
-        sel.extend(
-            [
-                "countIf(_is_img) AS img_cnt",
-                "sumIf(resp_bytes, _is_img) AS img_bytes",
-                "round(avgIf(resp_bytes, _is_img) / 1024, 1) AS img_avg_kb",
-                "(countIf(_is_img AND multiSearchAnyCaseInsensitive(ua, ['mobi', 'android', 'iphone'])) * 1.0 / nullIf(countIf(_is_img), 0)) AS img_mob",
-            ]
-        )
+        if weighted:
+            sel.extend(
+                [
+                    "sumIf(n, _is_img) AS img_cnt",
+                    "sumIf(resp_bytes * n, _is_img) AS img_bytes",
+                    "round(sumIf(resp_bytes * n, _is_img) / nullIf(sumIf(n, _is_img), 0) / 1024, 1) AS img_avg_kb",
+                    "(sumIf(n, _is_img AND multiSearchAnyCaseInsensitive(ua, ['mobi', 'android', 'iphone'])) * 1.0 / nullIf(sumIf(n, _is_img), 0)) AS img_mob",
+                ]
+            )
+        else:
+            sel.extend(
+                [
+                    "countIf(_is_img) AS img_cnt",
+                    "sumIf(resp_bytes, _is_img) AS img_bytes",
+                    "round(avgIf(resp_bytes, _is_img) / 1024, 1) AS img_avg_kb",
+                    "(countIf(_is_img AND multiSearchAnyCaseInsensitive(ua, ['mobi', 'android', 'iphone'])) * 1.0 / nullIf(countIf(_is_img), 0)) AS img_mob",
+                ]
+            )
         having.append("(img_bytes > 1024 * 512)")
     if "origin_retries" in active:
-        sel.extend(
-            [
-                "countIf(oretries > 0) AS ret_cnt",
-                "round(avgIf(oretries, oretries > 0), 2) AS ret_avg",
-                "maxIf(oretries, oretries > 0) AS ret_max",
-            ]
-        )
+        if weighted:
+            sel.extend(
+                [
+                    "sumIf(n, oretries > 0) AS ret_cnt",
+                    "round(sumIf(oretries * n, oretries > 0) / nullIf(sumIf(n, oretries > 0), 0), 2) AS ret_avg",
+                    "maxIf(oretries, oretries > 0) AS ret_max",
+                ]
+            )
+        else:
+            sel.extend(
+                [
+                    "countIf(oretries > 0) AS ret_cnt",
+                    "round(avgIf(oretries, oretries > 0), 2) AS ret_avg",
+                    "maxIf(oretries, oretries > 0) AS ret_max",
+                ]
+            )
         having.append("(ret_cnt >= 5)")
     return f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY url HAVING {' OR '.join(having)}", source
 
@@ -2608,24 +2655,55 @@ def _build_beaconing(
     present: set[str],
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     fp = _fp_col(present) or "ja4"
+    stride = max(1, row_sample_stride)
+    bot_filter = "NOT (ua != '' AND match(ua, {bot_ua_regex:String}))"
     proj = [("sec", COLUMNS["sec"]), ("ip", COLUMNS["ip"]), ("ua", COLUMNS["ua"]), (fp, COLUMNS[fp])]
+    if stride > 1:
+        ip_expr = COLUMNS["ip"]
+        fp_expr = COLUMNS[fp]
+        ip_keep = f"({ip_expr} != '' AND cityHash64({ip_expr}) % {stride} = 0)"
+        fp_keep = f"({fp_expr} != '' AND cityHash64({fp_expr}) % {stride} = 0)"
+        proj.extend(
+            [
+                ("s_ip", f"if({ip_keep}, {ip_expr}, '')"),
+                ("s_fp", f"if({fp_keep}, {fp_expr}, '')"),
+            ]
+        )
+        row_filter = f"({ip_keep} OR {fp_keep}) AND {bot_filter}"
+        meta_sql = (
+            "meta AS ("
+            "SELECT k.1 AS g_ip, k.2 AS entity, "
+            "uniqCombined(if(k.1 = 0, ua, ip)) AS diversity, "
+            "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
+            "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
+            "FROM base "
+            "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
+            "GROUP BY g_ip, entity "
+            "HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
+        )
+    else:
+        row_filter = bot_filter
+        meta_sql = (
+            "meta AS ("
+            f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity, "
+            "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
+            "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
+            "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
+            f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
+            "HAVING entity != '' AND n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
+        )
     cte, source = _base_cte(
         "beaconing",
         proj,
         window_only=True,
-        row_filter="NOT (ua != '' AND match(ua, {bot_ua_regex:String}))",
+        row_filter=row_filter,
         filter_clause=filter_clause,
     )
     sql = (
-        f"{cte}, meta AS ("
-        f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity, "
-        "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
-        "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
-        "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
-        f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
-        "HAVING entity != '' AND n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
+        f"{cte}, {meta_sql}"
         "agg AS (SELECT g_ip, entity, diversity, n_events, span_s, "
         "length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap, "
         "arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap, "
