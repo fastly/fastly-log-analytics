@@ -1438,17 +1438,17 @@ fn rum_receipts(root: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
-fn known_raw_keys<R: Runtime>(runtime: &R, reserve: u32) -> Result<BTreeSet<String>, String> {
+fn known_raw_keys<R: Runtime>(runtime: &R) -> Result<BTreeSet<String>, String> {
     let mut known = BTreeSet::new();
     for prefix in [DELETEQ_PREFIX, super::QUARANTINE_PREFIX] {
         let mut cursor: Option<String> = None;
         for _ in 0..2 {
-            if runtime.admin_remaining_calls() <= reserve + 4 {
+            if crate::shell::kv_ops_remaining(runtime) <= 4 {
                 break;
             }
             let page = runtime.kv_list(prefix, cursor.as_deref(), 50)?;
             for key in &page.keys {
-                if runtime.admin_remaining_calls() <= reserve + 4 {
+                if crate::shell::kv_ops_remaining(runtime) <= 4 {
                     break;
                 }
                 let Some(rec) = runtime.admin_get(key)? else {
@@ -1558,7 +1558,7 @@ fn plan_backfill<R: Runtime>(
         candidates.retain(|object| !known.contains(&object.key));
     }
     if !candidates.is_empty() {
-        let known = known_raw_keys(runtime, ctx.reserve())?;
+        let known = known_raw_keys(runtime)?;
         candidates.retain(|object| !known.contains(&object.key));
     }
     ctx.report.listed = candidates.len() as u64;
