@@ -8,7 +8,7 @@ import logging
 import os
 import tempfile
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -81,6 +81,14 @@ logger = logging.getLogger("backend.high_scale.ingest_controller")
 HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50
 HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES = 6 * 1024 * 1024
 HIGH_SCALE_MAX_DEAD_LETTER_RATIO = 0.05
+
+
+class _StaleSourceClaimError(RuntimeError):
+    """Raised when source claim renewal/verification fails before publish or visibility flip."""
+
+
+def _has_control_method(control: Any, name: str) -> bool:
+    return control is not None and (getattr(type(control), name, None) is not None or name in vars(control))
 
 
 @dataclass(frozen=True)
@@ -562,6 +570,30 @@ class HighScaleIngestController:
                 _mark_ngwaf_enrichment(rows, ngwaf_bots)
         observed = (now or datetime.now(UTC)).astimezone(UTC)
         object_keys = tuple(desc.object_key for desc, _ in sources_payloads)
+        use_claim_fence = _has_control_method(self._control, "renew_and_verify_source_claims")
+
+        def _verify_and_renew_claims() -> None:
+            if not use_claim_fence or self._control is None:
+                return
+            batch_tokens = tuple(tokens_by_key[key] for key in object_keys if key in tokens_by_key)
+            if len(batch_tokens) != len(object_keys):
+                raise _StaleSourceClaimError(
+                    f"missing source claim tokens for {service_id}/{domain}: "
+                    f"have {len(batch_tokens)} of {len(object_keys)}"
+                )
+            ok = getattr(self._control, "renew_and_verify_source_claims")(
+                service_id,
+                domain,
+                batch_tokens,
+                worker_id=self._worker_id,
+                expected_owner_epoch=owner.owner_epoch,
+                lease_seconds=self._lease_seconds,
+                now=now,
+            )
+            if not ok:
+                raise _StaleSourceClaimError(f"stale or lost source claim for {service_id}/{domain}; aborting publish")
+
+        claim_fence: Callable[[], None] | None = _verify_and_renew_claims if use_claim_fence else None
 
         if self._defer_archive_flush:
             source_batches.clear()
@@ -577,6 +609,8 @@ class HighScaleIngestController:
             if domain == "request":
                 _apply_high_scale_ngwaf_bots(all_events, ngwaf_bots)
             try:
+                if claim_fence is not None:
+                    claim_fence()
                 publication, derived_ok, derived_err = self._publish_manifest_publications(
                     service_id,
                     domain,
@@ -585,7 +619,13 @@ class HighScaleIngestController:
                     all_events,
                     sibling_events,
                     source_keys=object_keys,
+                    before_visible=claim_fence,
                 )
+            except _StaleSourceClaimError:
+                all_events.clear()
+                sibling_events.clear()
+                released.update(object_keys)
+                raise
             except Exception as exc:
                 all_events.clear()
                 sibling_events.clear()
@@ -677,9 +717,20 @@ class HighScaleIngestController:
         if domain == "request":
             _apply_high_scale_ngwaf_bots(all_events, ngwaf_bots)
         try:
+            if claim_fence is not None:
+                claim_fence()
             publication, derived_ok, derived_err = self._publish_manifest_publications(
-                service_id, domain, manifest.manifest_id, owner.owner_epoch, all_events, sibling_events
+                service_id,
+                domain,
+                manifest.manifest_id,
+                owner.owner_epoch,
+                all_events,
+                sibling_events,
+                before_visible=claim_fence,
             )
+        except _StaleSourceClaimError:
+            released.update(object_keys)
+            raise
         except Exception as exc:
             if self._control is not None:
                 self._hold_sources_on_archive(
@@ -834,6 +885,7 @@ class HighScaleIngestController:
         sibling_events: Sequence[dict[str, Any]],
         *,
         source_keys: Sequence[str] = (),
+        before_visible: Callable[[], None] | None = None,
     ) -> tuple[PublicationResult, bool, str]:
         """Publish a committed manifest's facts and derived projections under batch ids derived from the manifest.
 
@@ -851,6 +903,7 @@ class HighScaleIngestController:
                     str(owner_epoch),
                     serving_rows,
                     source_keys=normalized_keys,
+                    before_visible=before_visible,
                 )
             )
         else:
@@ -867,6 +920,7 @@ class HighScaleIngestController:
                 owner_epoch,
                 events,
                 source_keys=normalized_keys,
+                before_visible=before_visible,
             )
         sibling = _RUM_SIBLING_DOMAIN.get(domain)
         sibling_ok, sibling_err = True, None
@@ -881,8 +935,11 @@ class HighScaleIngestController:
                         str(owner_epoch),
                         tuple(sibling_events),
                         source_keys=normalized_keys,
+                        before_visible=before_visible,
                     )
                 )
+            except _StaleSourceClaimError:
+                raise
             except Exception as exc:
                 logger.exception(
                     "high-scale RUM sibling fact publication failed",
@@ -1099,6 +1156,7 @@ class HighScaleIngestController:
         events: Sequence[dict[str, Any]],
         *,
         source_keys: Sequence[str] = (),
+        before_visible: Callable[[], None] | None = None,
     ) -> tuple[bool, str | None]:
         try:
             normalized_keys = tuple(sorted({k for k in source_keys if k}))
@@ -1128,9 +1186,12 @@ class HighScaleIngestController:
                         str(owner_epoch),
                         tuple(rows),
                         source_keys=normalized_keys,
+                        before_visible=before_visible,
                     )
                 )
             return True, None
+        except _StaleSourceClaimError:
+            raise
         except Exception as exc:
             logger.exception(
                 "high-scale cmcd projection publish failed", extra={"service_id": service_id, "batch_id": batch_id}
