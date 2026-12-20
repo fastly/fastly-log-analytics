@@ -911,6 +911,11 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         let group = &legs[row["value"].as_str().unwrap()];
         assert_eq!(row["bucket"], BASE * 1000);
         assert_eq!(row["requests"], group.len() as i64);
+        let misses = group
+            .iter()
+            .filter(|r| origin_us(r).is_some() && outcome_is(s(r, "cache"), Outcome::Miss))
+            .count() as i64;
+        assert_eq!(row["miss_requests"], misses);
         assert_eq!(
             hist_cell(row, "ttfb_hist"),
             hist_of(group.iter().filter_map(|r| origin_us(r)))
@@ -942,6 +947,11 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         let key = format!("{}|{}", row["bucket"], row["value"].as_str().unwrap());
         let group = &cells[&key];
         assert_eq!(row["requests"], group.len() as i64, "{key}");
+        let misses = group
+            .iter()
+            .filter(|r| origin_us(r).is_some() && outcome_is(s(r, "cache"), Outcome::Miss))
+            .count() as i64;
+        assert_eq!(row["miss_requests"], misses, "{key}");
         assert_eq!(
             hist_cell(row, "ttfb_hist"),
             hist_of(group.iter().filter_map(|r| origin_us(r))),

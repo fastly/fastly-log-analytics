@@ -36,9 +36,10 @@ export type OriginRollupSection =
 
 /**
  * The /origin aggregates sections summaries can answer for these options: every
- * table and the summary always, and the latency series (TTFB or OTTLB, with or
- * without a leg split) only on whole-minute buckets that tile a day (summaries
- * keep 5-minute and per-minute series).
+ * table and the summary always, and the TTFB latency series (with or without a
+ * leg split) only on whole-minute buckets that tile a day (summaries keep
+ * 5-minute and per-minute series). OTTLB series fall back to raw SQL because
+ * summaries do not store miss counts conditioned on OTTLB presence.
  */
 export function originRollupSections(options: {
   metric: string;
@@ -46,7 +47,7 @@ export function originRollupSections(options: {
   splitByLeg?: boolean;
 }): OriginRollupSection[] {
   const { metric, bucketMinutes } = options;
-  const series = (metric === "ttlb" || metric === "ttfb") && Number.isInteger(bucketMinutes) &&
+  const series = metric === "ttfb" && Number.isInteger(bucketMinutes) &&
     bucketMinutes > 0 && 1440 % bucketMinutes === 0;
   const tables: OriginRollupSection[] = ["summary", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"];
   return series ? ["timeseries", ...tables] : tables;

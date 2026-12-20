@@ -251,13 +251,21 @@ export const ORIGIN_RESIDUAL: RollupResidual = {
           overall5.requests += 1;
           const origin5 = getOrCreateSeriesBucket(series5, "origin", leg, step5);
           origin5.requests += 1;
-          if (originLat !== null) (origin5.hists.ttfb ??= new Histogram()).add(originLat);
+          origin5.missRequestsKnown = true;
+          if (originLat !== null) {
+            (origin5.hists.ttfb ??= new Histogram()).add(originLat);
+            if (cacheClass.outcome === "miss") origin5.missRequests += 1;
+          }
           if (ottlb !== null) (origin5.hists.ottlb ??= new Histogram()).add(Math.round(ottlb));
 
           const step1 = Math.floor(tsMs / MINUTE_MS) * MINUTE_MS;
           const origin1 = getOrCreateSeriesBucket(series1, "origin", leg, step1);
           origin1.requests += 1;
-          if (originLat !== null) (origin1.hists.ttfb ??= new Histogram()).add(originLat);
+          origin1.missRequestsKnown = true;
+          if (originLat !== null) {
+            (origin1.hists.ttfb ??= new Histogram()).add(originLat);
+            if (cacheClass.outcome === "miss") origin1.missRequests += 1;
+          }
           if (ottlb !== null) (origin1.hists.ottlb ??= new Histogram()).add(Math.round(ottlb));
 
           if (leg === "false") {

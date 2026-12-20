@@ -53,7 +53,10 @@ const EDITS: Partial<Record<FixtureName, (rows: Record<string, unknown>[]) => Re
       ? { ...row, count: requests } : row);
   },
   dashboard: (rows) => [
-    ...withAssetRecipe(rows),
+    ...withAssetRecipe(rows).map((row) =>
+      row.bundle === "series5" && row.field === "origin" && row.miss_requests == null
+        ? { ...row, miss_requests: BigInt(0) }
+        : row),
     { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
     { ...rows[0], bundle: "dim_totals", field: "!source_coverage:complete_v1", value: "ins_source", requests: BigInt(0), truncated: false },
   ],
@@ -159,7 +162,7 @@ const PAGES: Record<string, Page> = {
     spec: ORIGIN_SUMMARY_SPEC,
     fixtures: ["origin", "dashboard"],
     answers: [
-      origin({}),
+      origin({ timeseries_metric: "ttfb" }),
       origin({ timeseries_metric: "ttfb", timeseries_percentile: "p50", split_by_leg: true, bucket_minutes: 5 }),
       origin({ slow_urls_min_requests: 1, slow_urls_limit: 100, sections: ["slow_urls", "summary"] }),
     ],
