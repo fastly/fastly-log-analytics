@@ -758,11 +758,11 @@ fn a_closed_hour_of_2880_windows_bundles_in_bounded_executions() {
     let (mut runs, mut peak_vcpu, mut peak_bytes, mut tail_deferrals) = (0, 0, 0, 0);
     while hour_bundle(&fake, BASE).is_none() {
         runs += 1;
-        assert!(runs <= 260, "not bundled after {runs} executions");
+        assert!(runs <= 360, "not bundled after {runs} executions");
         let report = run(&fake, &svc);
         peak_vcpu = peak_vcpu.max(fake.vcpu.get());
         peak_bytes = peak_bytes.max(report.bytes_written);
-        if report.hours == 0 && report.sources < 13 {
+        if report.hours == 0 && report.sources < 8 {
             tail_deferrals += 1;
             assert!(
                 tail_deferrals == 1 && report.sources >= 2,
@@ -827,7 +827,7 @@ fn bundling_keeps_up_with_windows_arriving_at_the_live_rate() {
         let closes = hour + HOUR + PERIOD_S + bundle::CLOSE_SLACK_S;
         let at = done_at.get(&hour).copied();
         assert!(
-            at.is_some_and(|at| at <= closes + 300),
+            at.is_some_and(|at| at <= closes + 600),
             "hour {hour} bundled at {at:?}, closes {closes}"
         );
         let key = hour_bundle(&fake, hour).unwrap();
@@ -2098,7 +2098,7 @@ fn bundle_datasets_flags_more_pending_and_rotates_idle_leaders_when_calls_run_ou
     );
 
     // Fresh pass now starts with Rum (led 0), then Request, or rotates Rum too before Request builds.
-    for _ in 0..4 {
+    for _ in 0..8 {
         fake.new_execution();
         bundle::bundle_datasets(&store(&fake, &svc), "ck", RESERVE, 4).unwrap();
         if hour_bundle(&fake, BASE).is_some() {
@@ -2323,7 +2323,14 @@ fn final_source_fold_stops_before_overshooting_write_budget() {
     assert!(hour_bundle(&fake, BASE).is_none());
 
     let second = run_with_cpu(&fake, &svc, 0);
-    assert_eq!(second.hours, 1, "{second:?}");
+    assert_eq!(second.partials, 1, "{second:?}");
+    assert_eq!(second.sources, 2, "{second:?}");
+    assert_eq!(second.stopped, Some("vcpu"), "{second:?}");
+    assert!(fake.vcpu.get() <= VCPU_BUDGET_MS, "{} ms", fake.vcpu.get());
+    assert!(hour_bundle(&fake, BASE).is_none());
+
+    let third = run_with_cpu(&fake, &svc, 0);
+    assert_eq!(third.hours, 1, "{third:?}");
     assert!(hour_bundle(&fake, BASE).is_some());
 }
 

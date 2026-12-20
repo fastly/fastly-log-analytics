@@ -4556,8 +4556,8 @@ mod request_compaction {
 
     #[test]
     fn request_compaction_respects_cpu_wall_and_call_budgets_without_changing_other_stages() {
-        assert_eq!(ingest::bundle::VCPU_STOP_MS, 500);
-        assert_eq!(ingest::bundle::WRITE_VCPU_STOP_MS, 530);
+        assert_eq!(ingest::bundle::VCPU_STOP_MS, 400);
+        assert_eq!(ingest::bundle::WRITE_VCPU_STOP_MS, 420);
         assert_eq!(compaction::VCPU_STOP_MS, 300);
         assert_eq!(fastly_log_analytics::telemetry::compact::VCPU_STOP_MS, 700);
         assert_eq!(
