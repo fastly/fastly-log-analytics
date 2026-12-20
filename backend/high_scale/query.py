@@ -594,6 +594,10 @@ def _instant(value: datetime) -> str:
     return f"toDateTime64({value_literal}, 6, 'UTC')"
 
 
+# ClickHouse skips FunctionToSubcolumnsPass inside additional_table_filters, so bracket access reads the full Map.
+_TABLE_FILTER_REQUEST_TIMESTAMP_SQL = REQUEST_TIMESTAMP_SQL.replace("custom_fields['ts_ms']", "custom_fields.key_ts_ms")
+
+
 def _table_filters(
     service_id: str,
     start_time: str | None,
@@ -627,13 +631,13 @@ def _table_filters(
             clauses.append(f"event_timestamp >= {_instant(scan_start)}")
             if domain == "request" and start.microsecond:
                 clauses.append(
-                    f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {REQUEST_TIMESTAMP_SQL} >= {_instant(start)})"
+                    f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {_TABLE_FILTER_REQUEST_TIMESTAMP_SQL} >= {_instant(start)})"
                 )
         if end is not None:
             clauses.append(f"event_timestamp <= {_instant(end)}")
             if domain == "request":
                 clauses.append(
-                    f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {REQUEST_TIMESTAMP_SQL} <= {_instant(end)})"
+                    f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {_TABLE_FILTER_REQUEST_TIMESTAMP_SQL} <= {_instant(end)})"
                 )
         if clauses:
             entries.append(f"{_literal(table)}: {_literal(' AND '.join(clauses))}")
