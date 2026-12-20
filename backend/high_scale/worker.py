@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
 import time
@@ -485,18 +486,61 @@ class HighScaleWorkerLoop:
                 _worker_logger.debug("high-scale worker close callback failed", exc_info=True)
 
 
-def _credential_signature(cfg: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
+_DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS = 60.0
+_MIN_DISCOVERY_INTERVAL_SECONDS = 5.0
+_MAX_DISCOVERY_INTERVAL_SECONDS = 15.0
+_BindingSignature = tuple[str, str, str, str, str, str, str, str]
+
+
+def discovery_interval_for_period(log_period_s: Any) -> float:
+    period = _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS
+    if not isinstance(log_period_s, bool) and log_period_s is not None:
+        try:
+            parsed = float(log_period_s)
+        except (TypeError, ValueError):
+            parsed = _DEFAULT_DISCOVERY_LOG_PERIOD_SECONDS
+        if math.isfinite(parsed) and parsed > 0:
+            period = parsed
+    return max(_MIN_DISCOVERY_INTERVAL_SECONDS, min(_MAX_DISCOVERY_INTERVAL_SECONDS, period / 2.0))
+
+
+def _service_log_periods(cfg: Mapping[str, Any] | None) -> tuple[Any, Any, bool]:
     if not isinstance(cfg, Mapping):
-        return ("", "", "", "", "")
+        return (None, None, False)
+    rum_cfg = cfg.get("rum")
+    rum_enabled = app_config.is_rum_enabled(dict(cfg))
+    rum_period: Any = None
+    if isinstance(rum_cfg, Mapping):
+        rum_period = rum_cfg.get("log_period")
+    if rum_period is None:
+        rum_period = cfg.get("rum_log_period")
+    return (cfg.get("log_period"), rum_period, rum_enabled)
+
+
+def _discovery_interval_for_config(cfg: Mapping[str, Any] | None) -> float:
+    req_period, rum_period, rum_enabled = _service_log_periods(cfg)
+    interval = discovery_interval_for_period(req_period)
+    if rum_enabled and rum_period is not None:
+        interval = min(interval, discovery_interval_for_period(rum_period))
+    return interval
+
+
+def _credential_signature(cfg: Mapping[str, Any] | None) -> _BindingSignature:
+    if not isinstance(cfg, Mapping):
+        return ("", "", "", "", "", "", "", "0")
     prefix_val = cfg.get("fos_prefix")
     if prefix_val is None:
         prefix_val = cfg.get("prefix")
+    req_period, rum_period, rum_enabled = _service_log_periods(cfg)
     return (
         str(cfg.get("fos_access_key_id") or ""),
         str(cfg.get("fos_secret_access_key") or ""),
         str(cfg.get("fos_bucket") or ""),
         str(prefix_val or ""),
         str(cfg.get("fos_region") or ""),
+        str(req_period if req_period is not None else ""),
+        str(rum_period if rum_period is not None else ""),
+        "1" if rum_enabled else "0",
     )
 
 
@@ -548,7 +592,6 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     lease_seconds = float(os.getenv("HIGH_SCALE_LEASE_SECONDS", "300"))
     object_concurrency = int(os.getenv("HIGH_SCALE_OBJECT_CONCURRENCY", "4"))
     interval_seconds = float(os.getenv("HIGH_SCALE_WORKER_INTERVAL_SECONDS", "2"))
-    discovery_interval_seconds = float(os.getenv("HIGH_SCALE_DISCOVERY_INTERVAL_SECONDS", "15.0"))
     domains = tuple(_csv_env("HIGH_SCALE_DOMAINS") or ("request", "rum_vitals", "rum_errors"))
     control = PostgresControlPlane()
     control.create_schema()
@@ -585,7 +628,9 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     publication_reaper = reaper_from_environment(control, clickhouse)
 
     def _build_service_bindings(
-        service_id: str, source: Mapping[str, Any]
+        service_id: str,
+        source: Mapping[str, Any],
+        cfg: Mapping[str, Any] | None = None,
     ) -> tuple[HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]:
         fos_client = _get_fos_client(dict(source))
         bucket = source.get("bucket")
@@ -615,7 +660,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             page_size=page_size,
             lease_seconds=lease_seconds,
             object_concurrency=object_concurrency,
-            min_discovery_interval_seconds=discovery_interval_seconds,
+            min_discovery_interval_seconds=_discovery_interval_for_config(cfg),
         )
         sweeper_obj: HighScaleDeletionSweeper | None = None
         if deletion_enabled:
@@ -633,7 +678,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
         return coordinator_obj, sweeper_obj
 
     bindings_by_service: dict[
-        str, tuple[tuple[str, str, str, str, str], HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
+        str, tuple[_BindingSignature, HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
     ] = {}
     bound_service_ids: list[str] = []
     coordinators: list[HighScaleWorkerCoordinator] = []
@@ -650,7 +695,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             cfg = app_config.load_config(service_id)
         except Exception:
             cfg = None
-        coord_obj, sweeper_obj = _build_service_bindings(service_id, source)
+        coord_obj, sweeper_obj = _build_service_bindings(service_id, source, cfg)
         bindings_by_service[service_id] = (_credential_signature(cfg), coord_obj, sweeper_obj)
         bound_service_ids.append(service_id)
         coordinators.append(coord_obj)
@@ -680,7 +725,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
 
         changed = set(target_ids) != set(bindings_by_service)
         new_bindings: dict[
-            str, tuple[tuple[str, str, str, str, str], HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
+            str, tuple[_BindingSignature, HighScaleWorkerCoordinator, HighScaleDeletionSweeper | None]
         ] = {}
         for sid in target_ids:
             cfg = target_cfgs.get(sid)
@@ -697,7 +742,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
                 continue
             if existing is None:
                 control.initialize_owner(sid, owner="high_scale", source_cursor=initial_cursor)
-            coord_obj, sweeper_obj = _build_service_bindings(sid, source)
+            coord_obj, sweeper_obj = _build_service_bindings(sid, source, cfg)
             new_bindings[sid] = (sig, coord_obj, sweeper_obj)
             changed = True
 
