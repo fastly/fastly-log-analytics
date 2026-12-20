@@ -1398,7 +1398,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         body.clone(),
                         Vec::new(),
                     );
-                    return Ok(Response::new(200, body).header("content-type", "application/json"));
+                    return Ok(Response::new(200, body)
+                        .header("content-type", "application/json")
+                        .private()
+                        .compress_hint());
                 }
                 return Ok(json_response(payload));
             }
