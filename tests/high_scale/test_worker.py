@@ -5,6 +5,7 @@ import os
 from collections import Counter
 from dataclasses import dataclass, field
 from threading import Event
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -692,3 +693,117 @@ def test_build_worker_from_environment_skips_services_without_a_usable_source(
     assert [sid for sid, _ in built._deletion_sweepers] == ["svc-good"]
     skipped = [r for r in caplog.records if "without a usable FOS source" in r.getMessage()]
     assert sorted(r.service_id for r in skipped) == ["svc-missing", "svc-no-bucket"]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("raw_period", "expected"),
+    [
+        (10, 5.0),
+        (20, 10.0),
+        (60, 15.0),
+        (300, 15.0),
+        (5, 5.0),
+        ("10", 5.0),
+        (None, 15.0),
+        ("", 15.0),
+        ("invalid", 15.0),
+        (0, 15.0),
+        (-10, 15.0),
+        (True, 15.0),
+        (False, 15.0),
+        (float("nan"), 15.0),
+        (float("inf"), 15.0),
+    ],
+)
+def test_discovery_interval_for_period_clamps_and_falls_back(raw_period: Any, expected: float) -> None:
+    assert worker.discovery_interval_for_period(raw_period) == expected
+
+
+@pytest.mark.no_postgres
+def test_credential_signature_changes_when_log_period_changes() -> None:
+    base = {
+        "fos_access_key_id": "ak",
+        "fos_secret_access_key": "sk",
+        "fos_bucket": "bkt",
+        "fos_prefix": "raw/",
+        "fos_region": "us-east",
+    }
+    sig_10 = worker._credential_signature({**base, "log_period": 10})
+    sig_60 = worker._credential_signature({**base, "log_period": 60})
+    sig_300 = worker._credential_signature({**base, "log_period": 300})
+    assert len({sig_10, sig_60, sig_300}) == 3
+
+    sig_rum_off = worker._credential_signature(
+        {**base, "log_period": 60, "rum_enabled": False, "rum": {"log_period": 10}}
+    )
+    sig_rum_on_10 = worker._credential_signature(
+        {**base, "log_period": 60, "rum_enabled": True, "rum": {"log_period": 10}}
+    )
+    sig_rum_on_60 = worker._credential_signature(
+        {**base, "log_period": 60, "rum_enabled": True, "rum": {"log_period": 60}}
+    )
+    assert len({sig_rum_off, sig_rum_on_10, sig_rum_on_60}) == 3
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_derives_discovery_interval_from_log_period_and_ignores_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configs: dict[str, dict[str, Any]] = {
+        "svc-fast": {"log_period": 10, "fos_bucket": "bkt", "fos_prefix": "raw/"},
+        "svc-std": {"log_period": 60, "fos_bucket": "bkt", "fos_prefix": "raw/"},
+        "svc-rum-fast": {
+            "log_period": 60,
+            "rum_enabled": True,
+            "rum": {"log_period": 10},
+            "fos_bucket": "bkt",
+            "fos_prefix": "raw/",
+        },
+        "svc-rum-off": {
+            "log_period": 60,
+            "rum_enabled": False,
+            "rum": {"log_period": 10},
+            "fos_bucket": "bkt",
+            "fos_prefix": "raw/",
+        },
+        "svc-unset": {"fos_bucket": "bkt", "fos_prefix": "raw/"},
+    }
+    monkeypatch.setenv("HIGH_SCALE_SERVICE_IDS", ",".join(configs))
+    monkeypatch.setenv("HIGH_SCALE_DISCOVERY_INTERVAL_SECONDS", "999")
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_config", lambda sid: configs[sid])
+    monkeypatch.setattr(
+        worker.app_config,
+        "config_to_source",
+        lambda cfg: {"bucket": cfg["fos_bucket"], "prefix": cfg["fos_prefix"]},
+    )
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(
+        "backend.core.fos_client.get_source_for_service",
+        lambda _sid: {"bucket": "bkt", "prefix": "raw/"},
+    )
+    monkeypatch.setattr("backend.core.fos_client._get_fos_client", lambda _src: MagicMock())
+    monkeypatch.setattr("backend.core.fos_client.clear_fos_client", lambda _sid: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: MagicMock())
+
+    built = worker.build_worker_from_environment()
+    intervals = {sid: coord._min_discovery_interval_seconds for sid, coord in built._coordinators}
+    assert intervals == {
+        "svc-fast": 5.0,
+        "svc-std": 15.0,
+        "svc-rum-fast": 5.0,
+        "svc-rum-off": 15.0,
+        "svc-unset": 15.0,
+    }
+
+    configs["svc-std"] = {**configs["svc-std"], "log_period": 10}
+    assert built._refresh_fn is not None
+    refreshed = built._refresh_fn()
+    assert refreshed is not None
+    refreshed_intervals = {sid: coord._min_discovery_interval_seconds for sid, coord in refreshed[0]}
+    assert refreshed_intervals["svc-std"] == 5.0
