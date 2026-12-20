@@ -352,3 +352,142 @@ def test_security_window_budget_memoized_across_stride_calls(monkeypatch: pytest
         sections={"bot_efficiency"},
     )
     assert sum("/* hs_security:window_budget */" in sql for sql, _ in third_client.calls) == 1
+
+
+def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_a, **_kw: {})
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    hs_dashboard._header_metrics_cache._cache.clear()
+
+    t0 = 1_790_002_800
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_1h = end - timedelta(hours=1)
+    start_24h = end - timedelta(hours=24)
+    start_30d = end - timedelta(days=30)
+
+    def _seed(client: Any, sid: str, *, total_rows: int, earliest: datetime, latest: datetime) -> None:
+        hs_dashboard._header_metrics_cache.set(
+            (sid, client_cache_token(client)),
+            {
+                "request": {
+                    "total_rows": total_rows,
+                    "earliest_log_at": earliest.isoformat(),
+                    "latest_log_at": latest.isoformat(),
+                }
+            },
+        )
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:window_budget */" in sql:
+            return [{"total_requests": 3_000_000}]
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [
+                {
+                    "bucket_ts": t0,
+                    "total_rows": 100,
+                    "tls_populated": 80,
+                    "ipv6_rows": 25,
+                    "ipv6_observed": 50,
+                    "h_map": {"0-256B": 100},
+                    "c_map": {"1 (New)": 100},
+                    "p_map": {"hosting": 10},
+                    "vb_map": {},
+                }
+            ]
+        return []
+
+    req = SimpleNamespace(filters={}, bucket_seconds=300)
+    sections = {"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"}
+
+    try:
+        # (a) <= 1.5M est rows in 1h stays exact (stride=1) and skips window_budget
+        exact_client = _FakeRealCHClient(_handler)
+        _seed(exact_client, "svc-sec-row-exact-1h", total_rows=28_800_000, earliest=start_24h, latest=end)
+        exact_res = hs_security.security_aggregates(
+            _service(exact_client, "svc-sec-row-exact-1h"),
+            req,
+            start_1h.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        exact_sql = next(sql for sql, _ in exact_client.calls if "/* hs_security:overview_5in1 */" in sql)
+        assert "line_ordinal %" not in exact_sql
+        assert not any("/* hs_security:window_budget */" in sql for sql, _ in exact_client.calls)
+        assert exact_res["_approx"] is False
+        assert exact_res["req_size_dist"] == [{"bucket": "0-256B", "count": 100}]
+        assert exact_res["fingerprint_coverage"] == {"tls_ciphers_sha": 0.8}
+
+        # (b) 21M est rows in 1h escalates to stride=20, scales counts, preserves ratios and approx flags
+        dense_client = _FakeRealCHClient(_handler)
+        _seed(dense_client, "svc-sec-row-21m-1h", total_rows=504_000_000, earliest=start_24h, latest=end)
+        dense_res = hs_security.security_aggregates(
+            _service(dense_client, "svc-sec-row-21m-1h"),
+            req,
+            start_1h.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        dense_sql = next(sql for sql, _ in dense_client.calls if "/* hs_security:overview_5in1 */" in sql)
+        assert "AND line_ordinal % 20 = 0" in dense_sql
+        assert dense_res["_approx"] is True
+        assert dense_res["_approx_note"] == "Security counts are sampled at 1/20 and scaled."
+        assert dense_res["req_size_dist"] == [{"bucket": "0-256B", "count": 2000}]
+        assert dense_res["conn_reuse_dist"] == [{"bucket": "1 (New)", "count": 2000}]
+        assert dense_res["proxy_dist"] == [{"type": "hosting", "count": 200}]
+        assert dense_res["fingerprint_coverage"] == {"tls_ciphers_sha": 0.8}
+        assert dense_res["ipv6_adoption"] == [{"time": "2026-09-21T15:00:00Z", "pct": 50.0}]
+
+        # (c) 21M est rows in 30d keeps max(span_stride=200, row_stride=20) = 200
+        wide_client = _FakeRealCHClient(_handler)
+        _seed(wide_client, "svc-sec-row-30d", total_rows=21_000_000, earliest=start_30d, latest=end)
+        wide_res = hs_security.security_aggregates(
+            _service(wide_client, "svc-sec-row-30d"),
+            req,
+            start_30d.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        wide_sql = next(sql for sql, _ in wide_client.calls if "/* hs_security:overview_5in1 */" in sql)
+        assert "AND line_ordinal % 200 = 0" in wide_sql
+        assert wide_res["_approx_note"] == "Security counts are sampled at 1/200 and scaled."
+
+        # (c2) 504M est rows in 30d escalates max(span_stride=200, row_stride=500) = 500
+        huge_client = _FakeRealCHClient(_handler)
+        _seed(huge_client, "svc-sec-row-30d-504m", total_rows=504_000_000, earliest=start_30d, latest=end)
+        huge_res = hs_security.security_aggregates(
+            _service(huge_client, "svc-sec-row-30d-504m"),
+            req,
+            start_30d.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        huge_sql = next(sql for sql, _ in huge_client.calls if "/* hs_security:overview_5in1 */" in sql)
+        assert "AND line_ordinal % 500 = 0" in huge_sql
+        assert huge_res["_approx_note"] == "Security counts are sampled at 1/500 and scaled."
+
+        # (d) Cache miss falls back cleanly to window_budget (stride=4) outside pytest guard
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        miss_client = _FakeRealCHClient(_handler)
+        miss_res = hs_security.security_aggregates(
+            _service(miss_client, "svc-sec-row-miss-1h"),
+            req,
+            start_1h.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        assert any("/* hs_security:window_budget */" in sql for sql, _ in miss_client.calls)
+        miss_sql = next(sql for sql, _ in miss_client.calls if "/* hs_security:overview_5in1 */" in sql)
+        assert "AND line_ordinal % 4 = 0" in miss_sql
+        assert miss_res["_approx"] is True
+        assert miss_res["_approx_note"] == "Security counts are sampled at 1/4 and scaled."
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        hs_security._security_memo.cache.clear()
+        hs_security._security_memo._telemetry_cache.clear()

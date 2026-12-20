@@ -558,7 +558,7 @@ def impossible_distance(
                max_km,
                _sample_weight
         FROM with_pops)
-    SELECT fp, count() AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km,
+    SELECT fp, count()__W_SCALE__ AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km,
            min(max_km) AS min_allowed_km, any(pop) AS pop, any(ip) AS sample_ip, any(client_lat), any(client_lon),
            any(pop_lat), any(pop_lon), any(tcp_rtt), any(country), any(city)
     FROM flagged WHERE distance_km > max_km GROUP BY fp HAVING hits >= 2 ORDER BY worst_excess_km DESC LIMIT 15 """
@@ -572,6 +572,7 @@ def impossible_distance(
         ),
         window_only=True,
         prewhere=" AND ".join(prewhere_parts),
+        window_sampled=True,
     )
 
 
@@ -1108,6 +1109,8 @@ def _base_sql(
     window_end: datetime | None = None,
     weight_counts: bool = False,
     constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
 ) -> str:
     projection = ", ".join(f"{COLUMNS[column]} AS {column}" for column in detection.columns)
     lower = "{window_start:DateTime64(3)}" if detection.window_only else "{baseline_start:DateTime64(3)}"
@@ -1116,7 +1119,11 @@ def _base_sql(
         baseline_sample_stride(baseline_hours) if (detection.baseline_sampled and not detection.window_only) else 1
     )
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
-    w_stride = window_sample_stride(window_hours) if detection.window_sampled else 1
+    if detection.window_sampled:
+        base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+        w_stride = max(base_w_stride, max(1, row_sample_stride))
+    else:
+        w_stride = 1
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     w_only_sample = (
         build_pk_time_sample_clause(

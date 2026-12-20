@@ -1914,3 +1914,312 @@ def test_ip_abuse_uses_string_status_multisearch_capture_v1_and_targeted_legacy_
     )
     assert "INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1" in schema_sql
     assert "ALTER TABLE" not in schema_sql
+
+
+def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: [*ALL_FIELDS, "edge"])
+    monkeypatch.setattr(
+        "backend.utils.pop_utils.get_pop_lat_lon_map",
+        lambda: {"SJC": (37.36, -121.93), "IAD": (38.94, -77.46)},
+    )
+    hs_dashboard._header_metrics_cache._cache.clear()
+
+    det = sql_queries.impossible_distance({"SJC": (37.36, -121.93)}, "ja4", edge_only=True)
+    assert det.window_sampled is True
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_1h = end - timedelta(hours=1)
+    start_24h = end - timedelta(hours=24)
+
+    def _seed(client: Any, sid: str, *, total_rows: int, earliest: datetime, latest: datetime) -> None:
+        hs_dashboard._header_metrics_cache.set(
+            (sid, client_cache_token(client)),
+            {
+                "request": {
+                    "total_rows": total_rows,
+                    "earliest_log_at": earliest.isoformat(),
+                    "latest_log_at": latest.isoformat(),
+                }
+            },
+        )
+
+    class _RealBatchFakeClient(_BatchFakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self._http = SimpleNamespace(_transport=object())
+
+    def _run_window(
+        client: _RealBatchFakeClient, sid: str, *, window_hours: float
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        evaluator._INSIGHTS_CACHE.clear()
+        evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+        evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+        evaluator._INSIGHTS_LAST_RESULT.clear()
+        evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+        svc = SimpleNamespace(service_id=sid, client=client)
+        w_start = end - timedelta(hours=window_hours)
+        req = InsightsRequest(window_size_hrs=window_hours, baseline_hours=168.0)
+        evaluator.insights_endpoint(svc, req, w_start.isoformat(), end.isoformat(), False)  # type: ignore[arg-type]
+        return client.queries()
+
+    try:
+        # (a) <= 1.5M est rows stays exact (stride=1) across all 3 insight paths
+        exact_client = _RealBatchFakeClient()
+        _seed(exact_client, "svc-ins-row-exact-1h", total_rows=28_800_000, earliest=start_24h, latest=end)
+        exact_q = _run_window(exact_client, "svc-ins-row-exact-1h", window_hours=1.0)
+        assert "toDateTime(" not in exact_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS hits" in exact_q["impossible_distance"][0]
+        assert "toDateTime(" not in exact_q["batch_window_url"][0]
+        assert "countIf(_is_img)" in exact_q["batch_window_url"][0]
+        assert "GROUP BY GROUPING SETS ((ip), (ja4))" in exact_q["batch_beaconing"][0]
+        assert "cityHash64(" not in exact_q["batch_beaconing"][0]
+
+        # <= 1.5M est rows in 24h also keeps impossible_distance exact (matches network.py <=86400s rule)
+        exact_24h_client = _RealBatchFakeClient()
+        _seed(exact_24h_client, "svc-ins-row-exact-24h", total_rows=1_000_000, earliest=start_24h, latest=end)
+        exact_24h_q = _run_window(exact_24h_client, "svc-ins-row-exact-24h", window_hours=24.0)
+        assert "toDateTime(" not in exact_24h_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS hits" in exact_24h_q["impossible_distance"][0]
+
+        # (b) 21M est rows in 1h escalates to stride=20
+        dense_client = _RealBatchFakeClient()
+        _seed(dense_client, "svc-ins-row-21m-1h", total_rows=504_000_000, earliest=start_24h, latest=end)
+        dense_q = _run_window(dense_client, "svc-ins-row-21m-1h", window_hours=1.0)
+
+        imp_sql = dense_q["impossible_distance"][0]
+        imp_wins = _RANGE_RE_INS.findall(imp_sql)
+        assert imp_wins
+        assert sum(int(b) - int(a) for a, b in imp_wins) == 180
+        assert "sum(_sample_weight) * 20 AS hits" in imp_sql
+
+        win_sql = dense_q["batch_window_url"][0]
+        win_wins = _RANGE_RE_INS.findall(win_sql)
+        assert win_wins
+        assert sum(int(b) - int(a) for a, b in win_wins) == 180
+        assert "toFloat64(20)" in win_sql
+        assert "sumIf(n, elapsed IS NOT NULL) AS tl_total" in win_sql
+        assert "sumIf(n, ttl > 0 AND hits IS NOT NULL AND age IS NOT NULL) AS ttl_cnt" in win_sql
+        assert "sumIf(n, _is_img) AS img_cnt" in win_sql
+        assert "sumIf(resp_bytes * n, _is_img) AS img_bytes" in win_sql
+        assert "sumIf(n, oretries > 0) AS ret_cnt" in win_sql
+
+        bcn_sql = dense_q["batch_beaconing"][0]
+        assert "toDateTime(" not in bcn_sql
+        assert "line_ordinal %" not in bcn_sql
+        assert "cityHash64(client_ip) % 20 = 0" in bcn_sql
+        assert "cityHash64(custom_fields['ja4']) % 20 = 0" in bcn_sql
+        assert "ARRAY JOIN arrayFilter(x -> x.2 != ''" in bcn_sql
+
+        # (c) Cache miss falls back cleanly to existing behavior
+        miss_1h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-1h", window_hours=1.0)
+        assert "toDateTime(" not in miss_1h_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS hits" in miss_1h_q["impossible_distance"][0]
+        assert "toDateTime(" not in miss_1h_q["batch_window_url"][0]
+        assert "countIf(_is_img)" in miss_1h_q["batch_window_url"][0]
+        assert "GROUP BY GROUPING SETS ((ip), (ja4))" in miss_1h_q["batch_beaconing"][0]
+
+        miss_24h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-24h", window_hours=24.0)
+        miss_24h_wins = _RANGE_RE_INS.findall(miss_24h_q["impossible_distance"][0])
+        assert miss_24h_wins
+        assert "sum(_sample_weight) * 4 AS hits" in miss_24h_q["impossible_distance"][0]
+
+        # Direct _base_sql check for weight_counts=False vs weight_counts=True
+        imp_unweighted = sql_queries._base_sql(
+            det,
+            "impossible_distance",
+            window_hours=1.0,
+            window_start=start_1h,
+            window_end=end,
+            weight_counts=False,
+            constant_sample_weight=True,
+            row_sample_stride=20,
+        )
+        assert "count() * 20 AS hits" in imp_unweighted
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+_RANGE_RE_INS = re.compile(
+    r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)"
+)
+
+
+def test_insights_row_count_sampling_chdb_equivalence() -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    # Pick a 5-minute block aligned to % 20 == 0 so fallback modulo sampling selects these rows deterministically.
+    base_ts = int(datetime(2026, 12, 20, 11, 0, tzinfo=UTC).timestamp())
+    start = datetime.fromtimestamp(base_ts - ((base_ts // 300) % 20) * 300, tz=UTC)
+    end = start + timedelta(hours=1)
+    fx = _Fixture()
+
+    # 1. impossible_distance: 2 flagged rows with sample_prob=0.5 => weighted hits = 4 * stride
+    for i in range(2):
+        fx.insert(
+            "request_facts",
+            "request",
+            [
+                fx.request(
+                    start + timedelta(seconds=10 + i),
+                    ip="203.0.113.20",
+                    pop="SJC",
+                    lat="51.5",
+                    lon="-0.1",
+                    tcp_rtt="7500",
+                    ja4="fp_imp_weight",
+                    edge="true",
+                    sample_prob="0.5",
+                )
+            ],
+        )
+
+    # 2. batch_window_url: verify all 4 detectors scale counts/bytes by stride * (1 / sample_prob)
+    fx.insert(
+        "request_facts",
+        "request",
+        [
+            fx.request(
+                start + timedelta(seconds=30 + i),
+                url="/assets/hero.png",
+                status="200",
+                elapsed="500000" if i == 0 else "10000",
+                ttl="3600",
+                hits="0",
+                age="10",
+                resp_bytes="100000",
+                ua="Mozilla/5.0 iPhone",
+                oretries="2",
+                sample_prob="0.5",
+            )
+            for i in range(2)
+        ],
+    )
+
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        helper = EmbeddedInsightClient(db)
+
+        def _pick_hash(prefix: str, *, want_zero: bool, stride: int = 20) -> str:
+            for idx in range(500):
+                val = f"{prefix}{idx}"
+                r = helper.execute(f"SELECT toUInt64(cityHash64('{val}') % {stride}) AS m", {})
+                if (int(r[0]["m"]) == 0) == want_zero:
+                    return val
+            raise AssertionError(f"Could not find hash match for {prefix}, want_zero={want_zero}")
+
+        ip_keep = _pick_hash("198.51.100.", want_zero=True)
+        ip_drop_a = _pick_hash("198.51.101.", want_zero=False)
+        ip_drop_b = _pick_hash("198.51.102.", want_zero=False)
+        fp_keep = _pick_hash("ja4_keep_", want_zero=True)
+        fp_drop = _pick_hash("ja4_drop_", want_zero=False)
+
+        beacon_offsets = [i * 10 for i in range(15)]
+        beacon_rows: list[dict[str, Any]] = []
+        # Selected IP with NON-selected fp (must appear in g_ip=0, must NOT leak into g_ip=1)
+        for sec in beacon_offsets:
+            beacon_rows.append(
+                fx.request(
+                    start + timedelta(seconds=sec),
+                    ip=ip_keep,
+                    ua="CustomAgent/1.0",
+                    ja4=fp_drop,
+                )
+            )
+        # Selected fp rotating across two NON-selected IPs + empty IP (must appear in g_ip=1 with diversity=3)
+        for idx, sec in enumerate(beacon_offsets):
+            rotating_ip = (ip_drop_a, ip_drop_b, "")[idx % 3]
+            beacon_rows.append(
+                fx.request(
+                    start + timedelta(seconds=sec + 1),
+                    ip=rotating_ip,
+                    ua="CustomAgent/2.0",
+                    ja4=fp_keep,
+                )
+            )
+        fx.insert("request_facts", "request", beacon_rows)
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+
+        params = {
+            "service_id": SERVICE,
+            "window_start": start,
+            "window_end": end,
+            "bot_ua_regex": "Bot",
+        }
+
+        # impossible_distance: weighted count with stride=20 vs stride=1 (window_start/end omitted to keep the 2 test rows in range)
+        det = sql_queries.impossible_distance({"SJC": (37.36, -121.93)}, "ja4", edge_only=True)
+        imp_exact = client.execute(
+            sql_queries._base_sql(det, "impossible_distance", weight_counts=True, row_sample_stride=1),
+            params,
+        )
+        imp_scaled = client.execute(
+            sql_queries._base_sql(det, "impossible_distance", weight_counts=True, row_sample_stride=20),
+            params,
+        )
+        assert imp_exact[0]["hits"] == 4.0
+        assert imp_scaled[0]["hits"] == 80.0
+        assert imp_scaled[0]["worst_excess_km"] == imp_exact[0]["worst_excess_km"]
+
+        # batch_window_url: weighted counts/bytes with stride=20 (no PK slice args so both test rows stay in scope)
+        win_active = {
+            "tail_latency",
+            "cache_ttl_mismatch",
+            "image_optimization_opportunities",
+            "origin_retries",
+        }
+        win_sql_exact, _ = batches._build_window_url(
+            win_active, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        win_sql_scaled, _ = batches._build_window_url(
+            win_active, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        assert client.execute(win_sql_exact, params) == []  # below thresholds at stride=1
+        win_rows = client.execute(win_sql_scaled, params)
+        assert len(win_rows) == 1
+        row = win_rows[0]
+        assert row["url"] == "/assets/hero.png"
+        assert row["tl_total"] == 80.0  # 2 rows * (1/0.5) * 20
+        assert row["ttl_cnt"] == 80.0
+        assert row["ttl_avg_raw"] == 3600.0
+        assert row["ttl_hits_raw"] == 0.0
+        assert row["ttl_age"] == 10.0
+        assert row["img_cnt"] == 80.0
+        assert row["img_bytes"] == 8_000_000.0  # 2 * 100_000 * (1/0.5) * 20
+        assert row["img_mob"] == 1.0
+        assert row["ret_cnt"] == 80.0
+        assert row["ret_avg"] == 2.0
+        assert row["ret_max"] == 2
+
+        # batch_beaconing: exact per-entity stats for both selected IP and selected rotating/empty-IP fp, zero cross-leak
+        bcn_exact_sql, _ = batches._build_beaconing(
+            {"repeated_patterns", "repeated_patterns_fp"},
+            present={"ja4"},
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=1,
+        )
+        bcn_sampled_sql, _ = batches._build_beaconing(
+            {"repeated_patterns", "repeated_patterns_fp"},
+            present={"ja4"},
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        exact_rows = {(int(r["g_ip"]), r["entity"]): r for r in client.execute(bcn_exact_sql, params)}
+        sampled_rows = {(int(r["g_ip"]), r["entity"]): r for r in client.execute(bcn_sampled_sql, params)}
+        assert set(sampled_rows) == {(0, ip_keep), (1, fp_keep)}
+        assert (0, ip_drop_a) not in sampled_rows
+        assert (1, fp_drop) not in sampled_rows
+        for key in ((0, ip_keep), (1, fp_keep)):
+            assert sampled_rows[key] == exact_rows[key]
+        assert int(sampled_rows[(1, fp_keep)]["diversity"]) == 3
