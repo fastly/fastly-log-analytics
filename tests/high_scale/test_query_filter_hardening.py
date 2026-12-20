@@ -5550,7 +5550,7 @@ def test_hs_query_order_by_timestamp_rewrites_to_event_timestamp_and_read_in_ord
     assert res["total_rows"] == 1
     assert seen
     sql, settings = seen[0]
-    assert "ORDER BY event_timestamp DESC" in sql
+    assert "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC" in sql
     assert settings.get("optimize_read_in_order") == "1"
     assert "high_scale_batch_publications PREWHERE" in settings.get("additional_table_filters", "")
     assert "high_scale_batch_publications FINAL" not in settings.get("additional_table_filters", "")
@@ -5630,7 +5630,7 @@ def test_console_timestamp_predicate_pushdown_sql_shape_and_guards() -> None:
     rewritten_struct, _ = _rewrite_console_sql_with_canonicals(structured_sql, svc_table="svc_alpha", names=names)
     assert "(event_timestamp >= toDateTime64('2026-09-11 19:00:00.000', 3, 'UTC'))" in rewritten_struct
     assert "event_timestamp <= toDateTime64('2026-09-11 20:00:00.000', 3, 'UTC')" in rewritten_struct
-    assert "ORDER BY event_timestamp DESC" in rewritten_struct
+    assert "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC" in rewritten_struct
     validate_user_sql(
         rewritten_struct, session_id="s", service_id="svc", allowed_tables=allowed, case_sensitive_ctes=True
     )
@@ -5857,5 +5857,189 @@ def test_table_filters_uses_key_subcolumn_and_keeps_custom_fields_lazy(tmp_path)
             )
             lazy_line = next((ln for ln in explain.splitlines() if "Lazily read columns:" in ln), "")
             assert "custom_fields" in lazy_line, f"{label} eagerly read custom_fields:\n{explain}"
+    finally:
+        db.close()
+
+
+@pytest.mark.no_postgres
+def test_order_by_timestamp_desc_rewrites_to_in_reverse_order_with_guards() -> None:
+    from backend.core.sql_validator import validate_user_sql
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals
+
+    names = {
+        "request_facts": "request_facts",
+        "rum_vitals_facts": "rum_vitals_facts",
+        "rum_error_facts": "rum_error_facts",
+    }
+    allowed = frozenset(names.values())
+
+    positive_cases = [
+        (
+            "SELECT url FROM logs ORDER BY timestamp DESC LIMIT 100",
+            "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 100",
+        ),
+        (
+            "SELECT q.url FROM logs AS q ORDER BY q.timestamp DESC LIMIT 100",
+            "ORDER BY toStartOfHour(q.event_timestamp) DESC, q.event_timestamp DESC LIMIT 100",
+        ),
+        (
+            "SELECT url FROM request_facts ORDER BY event_timestamp DESC LIMIT 100",
+            "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 100",
+        ),
+        (
+            "SELECT q.url FROM request_facts AS q ORDER BY q.event_timestamp DESC LIMIT 100",
+            "ORDER BY toStartOfHour(q.event_timestamp) DESC, q.event_timestamp DESC LIMIT 100",
+        ),
+        (
+            "SELECT url FROM logs ORDER BY timestamp DESC NULLS LAST LIMIT 100",
+            "ORDER BY toStartOfHour(event_timestamp) DESC NULLS LAST, event_timestamp DESC NULLS LAST LIMIT 100",
+        ),
+        (
+            "SELECT url FROM logs ORDER BY timestamp DESC, url ASC LIMIT 100",
+            "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC, url ASC LIMIT 100",
+        ),
+        (
+            "SELECT logs.url FROM logs ORDER BY logs.timestamp DESC LIMIT 100",
+            "ORDER BY toStartOfHour(request_facts.event_timestamp) DESC, request_facts.event_timestamp DESC LIMIT 100",
+        ),
+        (
+            "SELECT r.timestamp AS timestamp, r.url FROM logs AS r ORDER BY r.timestamp DESC LIMIT 10",
+            "ORDER BY toStartOfHour(r.event_timestamp) DESC, r.event_timestamp DESC LIMIT 10",
+        ),
+    ]
+    for raw, expected_clause in positive_cases:
+        rewritten, _ = _rewrite_console_sql_with_canonicals(raw, svc_table="svc_alpha", names=names)
+        assert expected_clause in rewritten, f"raw={raw} rewritten={rewritten}"
+        validate_user_sql(rewritten, session_id="s", service_id="svc", allowed_tables=allowed, case_sensitive_ctes=True)
+        # Idempotent when re-run on already rewritten SQL.
+        twice, _ = _rewrite_console_sql_with_canonicals(rewritten, svc_table="svc_alpha", names=names)
+        assert twice == rewritten, f"not idempotent: {rewritten} -> {twice}"
+
+    # UNION ALL rewrites only the single-domain request branch.
+    union_sql = (
+        "(SELECT url, timestamp FROM logs ORDER BY timestamp DESC LIMIT 50) "
+        "UNION ALL "
+        "(SELECT url, timestamp FROM client_vitals ORDER BY timestamp DESC LIMIT 50)"
+    )
+    union_rw, _ = _rewrite_console_sql_with_canonicals(union_sql, svc_table="svc_alpha", names=names)
+    assert union_rw.count("toStartOfHour(") == 1, union_rw
+    assert "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 50" in union_rw
+    assert "rum_vitals_facts ORDER BY event_timestamp DESC LIMIT 50" in union_rw
+
+    guard_cases = [
+        "SELECT url FROM client_vitals ORDER BY timestamp DESC LIMIT 100",
+        "SELECT url FROM client_errors ORDER BY timestamp DESC LIMIT 100",
+        "SELECT r.url FROM logs AS r JOIN client_vitals AS v ON r.url = v.url ORDER BY r.timestamp DESC LIMIT 100",
+        "WITH c AS (SELECT url, timestamp FROM logs) SELECT * FROM c ORDER BY timestamp DESC LIMIT 100",
+        "SELECT * FROM (SELECT url, timestamp FROM logs) AS sub ORDER BY sub.timestamp DESC LIMIT 100",
+        "SELECT url FROM logs ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 100",
+        "SELECT url FROM logs ORDER BY url, timestamp DESC LIMIT 100",
+        "SELECT url FROM logs ORDER BY timestamp ASC LIMIT 100",
+        "SELECT url FROM logs ORDER BY timestamp LIMIT 100",
+        "SELECT url FROM logs ORDER BY timestamp DESC WITH FILL LIMIT 100",
+        "SELECT toStartOfMinute(timestamp) AS timestamp, count() FROM logs GROUP BY timestamp ORDER BY timestamp DESC",
+        "SELECT formatDateTime(timestamp, '%H:%M') AS timestamp FROM logs ORDER BY timestamp DESC LIMIT 10",
+        "SELECT url, count() OVER (ORDER BY timestamp DESC RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM logs LIMIT 10",
+    ]
+    for raw in guard_cases:
+        rewritten, _ = _rewrite_console_sql_with_canonicals(raw, svc_table="svc_alpha", names=names)
+        expected_count = 1 if "toStartOfHour(" in raw else 0
+        assert rewritten.count("toStartOfHour(") == expected_count, f"guard failed for raw={raw} rewritten={rewritten}"
+
+
+@pytest.mark.no_postgres
+def test_order_by_timestamp_desc_in_reverse_order_chdb_parity(tmp_path) -> None:
+    from chdb import session as chdb
+
+    from backend.core.sql_validator import validate_user_sql
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals
+
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), "
+            "url String, custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() "
+            "PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+            "SETTINGS index_granularity = 128"
+        )
+        # Insert 3 separate parts spanning 3 hours (including hour-boundary rows).
+        for hour_idx, base_ts in enumerate(
+            ("2026-12-20 17:00:00.000", "2026-12-20 18:00:00.000", "2026-12-20 19:00:00.000")
+        ):
+            db.query(
+                "INSERT INTO request_facts "
+                "SELECT 'svc1', generateUUIDv4(), "
+                f"toDateTime64('{base_ts}', 3, 'UTC') + toIntervalSecond(number * 2), "
+                f"concat('/h{hour_idx}/', toString(number)), map('k', 'v') "
+                "FROM numbers(1800)"
+            )
+        # Duplicate timestamp right on the last second to verify deterministic tie parity.
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc1', generateUUIDv4(), '2026-12-20 19:59:58.000', '/tie/a', map('k', 'v')), "
+            "('svc1', generateUUIDv4(), '2026-12-20 19:59:58.000', '/tie/b', map('k', 'v'))"
+        )
+
+        # Baseline raw ORDER BY event_timestamp DESC uses Default read type.
+        base_explain = str(
+            db.query(
+                "EXPLAIN SELECT url, event_timestamp FROM request_facts WHERE service_id = 'svc1' "
+                "ORDER BY event_timestamp DESC LIMIT 100 SETTINGS optimize_read_in_order = 1",
+                "TabSeparated",
+            )
+        )
+        assert "Read type: Default" in base_explain, base_explain
+
+        for user_sql in (
+            "SELECT url, timestamp FROM logs ORDER BY timestamp DESC, url ASC LIMIT 2000",
+            "SELECT q.url, q.timestamp FROM logs AS q ORDER BY q.timestamp DESC, q.url ASC LIMIT 2000",
+        ):
+            rewritten, _ = _rewrite_console_sql_with_canonicals(
+                user_sql, svc_table="svc1", names={"request_facts": "request_facts"}
+            )
+            assert "toStartOfHour(" in rewritten
+            validate_user_sql(
+                rewritten,
+                session_id="s",
+                service_id="svc1",
+                allowed_tables=frozenset({"request_facts"}),
+                case_sensitive_ctes=True,
+            )
+            atf = "{'request_facts': 'service_id = \\'svc1\\''}"
+            explain = str(
+                db.query(
+                    f"EXPLAIN {rewritten} SETTINGS optimize_read_in_order = 1, additional_table_filters = {atf}",
+                    "TabSeparated",
+                )
+            )
+            assert "Read type: InReverseOrder" in explain, f"sql={rewritten}\n{explain}"
+
+            actual = [
+                (json.loads(ln)["url"], json.loads(ln)["timestamp"])
+                for ln in str(
+                    db.query(
+                        f"{rewritten} SETTINGS optimize_read_in_order = 1, additional_table_filters = {atf}",
+                        "JSONEachRow",
+                    )
+                ).splitlines()
+                if ln.strip()
+            ]
+            expected = [
+                (json.loads(ln)["url"], json.loads(ln)["timestamp"])
+                for ln in str(
+                    db.query(
+                        f"SELECT url, {hs_query.REQUEST_TIMESTAMP_SQL} AS timestamp FROM request_facts "
+                        "WHERE service_id = 'svc1' ORDER BY event_timestamp DESC, url ASC LIMIT 2000",
+                        "JSONEachRow",
+                    )
+                ).splitlines()
+                if ln.strip()
+            ]
+            assert len(actual) == 2000
+            assert actual == expected
     finally:
         db.close()

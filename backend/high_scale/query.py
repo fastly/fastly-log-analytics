@@ -6849,7 +6849,9 @@ def _rewrite_console_sql_with_canonicals(
         sig_len = len(sig_idxs)
         has_col_spans = bool(col_list_table_spans)
         has_auto_alias = bool(auto_alias_after_idx)
-        rewritable_idents = active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "ip"})
+        rewritable_idents = (
+            active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "event_timestamp", "ip"})
+        )
         output_positions: dict[int, int] = {}
         skip_until_idx = -1
         _clause_stop_kws = frozenset(
@@ -6936,6 +6938,95 @@ def _rewrite_console_sql_with_canonicals(
                 return None
             return pushed, sig_idxs[ts_sig_pos + 2]
 
+        _order_by_term_after_kws = frozenset(
+            {"LIMIT", "OFFSET", "FETCH", "FORMAT", "SETTINGS", "UNION", "EXCEPT", "INTERSECT", "INTO"}
+        )
+        explicit_proj_aliases = frozenset(_unquote_sql_ident(processed[ai][1]).lower() for ai in proj_alias_idxs)
+        has_group_by_cache: list[bool] = []
+
+        def _has_top_level_group_by() -> bool:
+            if has_group_by_cache:
+                return has_group_by_cache[0]
+            depth = 0
+            found = False
+            for sp in range(sig_len - 1):
+                si = sig_idxs[sp]
+                tk, tv = processed[si]
+                if tk == "OP":
+                    if tv in ("(", "[", "{"):
+                        depth += 1
+                    elif tv in (")", "]", "}"):
+                        depth = max(0, depth - 1)
+                elif depth == 0 and tk == "IDENT" and tv.upper() == "GROUP" and not _is_non_kw_lex_pos(processed, si):
+                    ni = sig_idxs[sp + 1]
+                    nk, nv = processed[ni]
+                    if nk == "IDENT" and nv.upper() == "BY" and not _is_non_kw_lex_pos(processed, ni):
+                        found = True
+                        break
+            has_group_by_cache.append(found)
+            return found
+
+        def _try_rewrite_order_by_ts_desc(head_sig_pos: int, ts_sig_pos: int, ev_col: str) -> tuple[str, int] | None:
+            if head_sig_pos < 2:
+                return None
+            prev_by_i = sig_idxs[head_sig_pos - 1]
+            prev_ord_i = sig_idxs[head_sig_pos - 2]
+            if not (
+                processed[prev_by_i][0] == "IDENT"
+                and processed[prev_by_i][1].upper() == "BY"
+                and not _is_non_kw_lex_pos(processed, prev_by_i)
+                and processed[prev_ord_i][0] == "IDENT"
+                and processed[prev_ord_i][1].upper() == "ORDER"
+                and not _is_non_kw_lex_pos(processed, prev_ord_i)
+            ):
+                return None
+            depth = 0
+            for sp in range(head_sig_pos - 2):
+                tk, tv = processed[sig_idxs[sp]]
+                if tk == "OP":
+                    if tv in ("(", "[", "{"):
+                        depth += 1
+                    elif tv in (")", "]", "}"):
+                        if depth == 0:
+                            return None
+                        depth -= 1
+            if depth != 0 or _has_top_level_group_by():
+                return None
+            dir_pos = ts_sig_pos + 1
+            if dir_pos >= sig_len:
+                return None
+            dir_idx = sig_idxs[dir_pos]
+            dk, dv = processed[dir_idx]
+            if dk != "IDENT" or dv.upper() != "DESC" or _is_non_kw_lex_pos(processed, dir_idx):
+                return None
+            end_pos = dir_pos
+            nulls_sql = ""
+            if (
+                dir_pos + 2 < sig_len
+                and processed[sig_idxs[dir_pos + 1]][0] == "IDENT"
+                and processed[sig_idxs[dir_pos + 1]][1].upper() == "NULLS"
+                and not _is_non_kw_lex_pos(processed, sig_idxs[dir_pos + 1])
+                and processed[sig_idxs[dir_pos + 2]][0] == "IDENT"
+                and processed[sig_idxs[dir_pos + 2]][1].upper() in ("FIRST", "LAST")
+                and not _is_non_kw_lex_pos(processed, sig_idxs[dir_pos + 2])
+            ):
+                nulls_sql = f" {processed[sig_idxs[dir_pos + 1]][1]} {processed[sig_idxs[dir_pos + 2]][1]}"
+                end_pos = dir_pos + 2
+            after_pos = end_pos + 1
+            if after_pos < sig_len:
+                ak, av = processed[sig_idxs[after_pos]]
+                if not (
+                    (ak == "OP" and av in (",", ";"))
+                    or (
+                        ak == "IDENT"
+                        and av.upper() in _order_by_term_after_kws
+                        and not _is_non_kw_lex_pos(processed, sig_idxs[after_pos])
+                    )
+                ):
+                    return None
+            # Leading toStartOfHour matches request_facts ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) for InReverseOrder reads.
+            return f"toStartOfHour({ev_col}) {dv}{nulls_sql}, {ev_col} {dv}{nulls_sql}", sig_idxs[end_pos]
+
         for idx, tok_pair in enumerate(processed):
             if idx <= skip_until_idx:
                 continue
@@ -7013,9 +7104,39 @@ def _rewrite_console_sql_with_canonicals(
                         qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
                         qualifier = qualifier.rstrip().removesuffix(".").rstrip()
                         del rewritten_tokens[output_positions[qualifier_idx] :]
-                        append_rw(("IDENT", f"{qualifier}.event_timestamp{alias_suffix}"))
+                        ev_col = f"{qualifier}.event_timestamp"
+                        ord_rw = (
+                            _try_rewrite_order_by_ts_desc(s_pos - 2, s_pos, ev_col)
+                            if (domains == {"request"} and q_domains == {"request"} and not alias_suffix)
+                            else None
+                        )
+                        if ord_rw is not None:
+                            append_rw(("IDENT", ord_rw[0]))
+                            skip_until_idx = ord_rw[1]
+                        else:
+                            append_rw(("IDENT", f"{ev_col}{alias_suffix}"))
                     else:
                         append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
+                elif (
+                    low_c == "event_timestamp"
+                    and domains == {"request"}
+                    and q_domains == {"request"}
+                    and qual_tok is not None
+                ):
+                    qualifier_idx = sig_idxs[s_pos - 2]
+                    qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
+                    qualifier = qualifier.rstrip().removesuffix(".").rstrip()
+                    ord_rw = (
+                        _try_rewrite_order_by_ts_desc(s_pos - 2, s_pos, f"{qualifier}.event_timestamp")
+                        if not alias_suffix
+                        else None
+                    )
+                    if ord_rw is not None:
+                        del rewritten_tokens[output_positions[qualifier_idx] :]
+                        append_rw(("IDENT", ord_rw[0]))
+                        skip_until_idx = ord_rw[1]
+                    else:
+                        append_rw(tok_pair)
                 elif low_c == "ip" and "request" in q_domains:
                     append_rw(("IDENT", f"client_ip{alias_suffix}"))
                 elif low_c in active_request_cf_fields and "request" in q_domains:
@@ -7040,7 +7161,27 @@ def _rewrite_console_sql_with_canonicals(
                     else:
                         append_rw(("IDENT", f"{REQUEST_TIMESTAMP_SQL}{alias_suffix}"))
                 else:
-                    append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
+                    ord_rw = (
+                        _try_rewrite_order_by_ts_desc(s_pos, s_pos, "event_timestamp")
+                        if (domains == {"request"} and not alias_suffix and low_ident not in explicit_proj_aliases)
+                        else None
+                    )
+                    if ord_rw is not None:
+                        append_rw(("IDENT", ord_rw[0]))
+                        skip_until_idx = ord_rw[1]
+                    else:
+                        append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
+            elif low_ident == "event_timestamp" and domains == {"request"}:
+                ord_rw = (
+                    _try_rewrite_order_by_ts_desc(s_pos, s_pos, "event_timestamp")
+                    if (not alias_suffix and low_ident not in explicit_proj_aliases)
+                    else None
+                )
+                if ord_rw is not None:
+                    append_rw(("IDENT", ord_rw[0]))
+                    skip_until_idx = ord_rw[1]
+                else:
+                    append_rw(tok_pair)
             elif low_ident == "ip" and touches_request:
                 append_rw(("IDENT", f"client_ip{alias_suffix}"))
             elif low_ident in active_request_cf_fields and touches_request and idx not in star_except_ident_idxs:
