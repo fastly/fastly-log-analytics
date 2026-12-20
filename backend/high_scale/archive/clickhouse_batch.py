@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property
@@ -216,6 +216,7 @@ class BaseClickHouseBatchAdapter:
                         visible_rows=existing_rows,
                         ttl_expired_rows=ttl_expired,
                     )
+                    self._run_before_visible(batch, table, batch_uuid)
                     self._insert_publication(
                         batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
                     )
@@ -259,6 +260,7 @@ class BaseClickHouseBatchAdapter:
                     visible_rows=existing_rows,
                     ttl_expired_rows=ttl_expired,
                 )
+                self._run_before_visible(batch, table, batch_uuid)
                 self._insert_publication(
                     batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
                 )
@@ -266,8 +268,21 @@ class BaseClickHouseBatchAdapter:
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
 
+        self._run_before_visible(batch, table, batch_uuid)
         self._insert_publication(batch, batch_uuid, version=version + 1, state="visible", visible_rows=expected)
         return InsertReceipt(batch.batch_id, expected, batch.digest)
+
+    def _run_before_visible(self, batch: HighScaleBatch, table: str, batch_uuid: str) -> None:
+        if batch.before_visible is None:
+            return
+        try:
+            batch.before_visible()
+        except Exception:
+            try:
+                self._client.delete_batch_rows(table, batch_uuid)
+            except Exception:
+                logger.debug("cleanup after before_visible fence failure failed", exc_info=True)
+            raise
 
     def _existing_publication(self, batch: HighScaleBatch, batch_uuid: str) -> dict[str, Any] | None:
         rows = self._client.execute(
@@ -515,6 +530,7 @@ class HighScaleBatch:
     generation: str
     rows: tuple[dict[str, Any], ...]
     source_keys: tuple[str, ...] = ()
+    before_visible: Callable[[], None] | None = field(default=None, compare=False, repr=False)
 
     @cached_property
     def digest(self) -> str:
@@ -878,6 +894,8 @@ class ClickHousePublication:
             raise ValueError("ClickHouse receipt digest mismatch")
         if receipt.ttl_expired_rows < 0 or (receipt.rows_inserted + receipt.ttl_expired_rows) != len(batch.rows):
             raise PartialInsert(receipt.rows_inserted)
+        if batch.before_visible is not None and not isinstance(self._client, BaseClickHouseBatchAdapter):
+            batch.before_visible()
 
         self._manifests.put(
             BatchManifest(

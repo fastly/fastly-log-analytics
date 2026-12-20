@@ -4633,3 +4633,398 @@ def test_security_real_ch_avoids_periodic_minute_aliasing_and_normalizes_buckets
     ]
     assert res.wellknown_bots[0].request_count == 9
     assert res.bot_efficiency[0].request_count == 13
+
+
+@pytest.mark.no_postgres
+def test_postgres_control_plane_renew_and_verify_source_claims_sql() -> None:
+    from contextlib import contextmanager
+
+    from backend.high_scale.postgres_control.control_plane import PostgresControlPlane, SourceClaimToken
+
+    t0 = datetime(2026, 12, 20, 19, 17, 30, tzinfo=UTC)
+    executed: list[tuple[str, tuple[object, ...]]] = []
+    tx_exits: list[type[BaseException] | None] = []
+    returned_keys: list[dict[str, object]] = []
+
+    class _FakeCursor:
+        def __init__(self, *, one: object = None, many: Sequence[object] | None = None) -> None:
+            self._one = one
+            self._many = list(many) if many is not None else []
+
+        def fetchone(self) -> object:
+            return self._one
+
+        def fetchall(self) -> list[object]:
+            return list(self._many)
+
+    class _FakeTx:
+        def __enter__(self) -> _FakeTx:
+            return self
+
+        def __exit__(self, exc_type: type[BaseException] | None, _exc: object, _tb: object) -> None:
+            tx_exits.append(exc_type)
+
+    class _FakeConnection:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> _FakeCursor:
+            executed.append((sql, params))
+            if "FROM high_scale_ownership" in sql:
+                return _FakeCursor(
+                    one={
+                        "service_id": "svc-1",
+                        "owner_epoch": 2,
+                        "current_owner": "high_scale",
+                        "previous_owner": None,
+                        "source_cursor": "",
+                        "drain_complete": False,
+                        "cutover_committed": False,
+                        "rollback_allowed": False,
+                    }
+                )
+            if "UPDATE high_scale_source_objects AS s" in sql:
+                return _FakeCursor(many=returned_keys)
+            return _FakeCursor()
+
+    class _FakePool:
+        @contextmanager
+        def connection(self, timeout: float | None = None):
+            yield _FakeConnection()
+
+    control = PostgresControlPlane(pool=_FakePool())
+    claims = (
+        SourceClaimToken("raw/request/b.log.zst", "worker-a", 2, 4),
+        SourceClaimToken("raw/request/a.log.zst", "worker-a", 2, 3),
+    )
+
+    returned_keys = [{"object_key": "raw/request/a.log.zst"}, {"object_key": "raw/request/b.log.zst"}]
+    assert control.renew_and_verify_source_claims(
+        "svc-1",
+        "request",
+        claims,
+        worker_id="worker-a",
+        expected_owner_epoch=2,
+        lease_seconds=300.0,
+        now=t0,
+    )
+    assert tx_exits == [None]
+    assert any("FROM high_scale_ownership" in sql for sql, _ in executed)
+    update_sql, update_params = [
+        (sql, params) for sql, params in executed if "UPDATE high_scale_source_objects" in sql
+    ][0]
+    assert "SET lease_until=%s, updated_at=clock_timestamp()" in update_sql
+    assert "FROM unnest(%s::text[], %s::bigint[]) AS expected(object_key, lease_generation)" in update_sql
+    assert "s.service_id=%s AND s.domain=%s AND s.object_key=expected.object_key" in update_sql
+    assert "s.status='claimed' AND s.owner=%s AND s.owner_epoch=%s" in update_sql
+    assert "s.lease_generation=expected.lease_generation" in update_sql
+    assert "RETURNING s.object_key" in update_sql
+    assert update_params == (
+        t0 + timedelta(seconds=300.0),
+        ["raw/request/a.log.zst", "raw/request/b.log.zst"],
+        [3, 4],
+        "svc-1",
+        "request",
+        "worker-a",
+        2,
+    )
+
+    executed.clear()
+    tx_exits.clear()
+    returned_keys = [{"object_key": "raw/request/a.log.zst"}]
+    assert not control.renew_and_verify_source_claims(
+        "svc-1",
+        "request",
+        claims,
+        worker_id="worker-a",
+        expected_owner_epoch=2,
+        lease_seconds=300.0,
+        now=t0,
+    )
+    assert len(tx_exits) == 1 and tx_exits[0] is not None
+
+    assert not control.renew_and_verify_source_claims(
+        "svc-1", "request", (), worker_id="worker-a", expected_owner_epoch=2, lease_seconds=300.0, now=t0
+    )
+    assert not control.renew_and_verify_source_claims(
+        "svc-1",
+        "request",
+        (SourceClaimToken("raw/request/a.log.zst", "worker-b", 2, 3),),
+        worker_id="worker-a",
+        expected_owner_epoch=2,
+        lease_seconds=300.0,
+        now=t0,
+    )
+    assert not control.renew_and_verify_source_claims(
+        "svc-1",
+        "request",
+        (SourceClaimToken("raw/request/a.log.zst", "worker-a", 1, 3),),
+        worker_id="worker-a",
+        expected_owner_epoch=2,
+        lease_seconds=300.0,
+        now=t0,
+    )
+    with pytest.raises(ValueError, match="duplicate source claim token"):
+        control.renew_and_verify_source_claims(
+            "svc-1",
+            "request",
+            (
+                SourceClaimToken("raw/request/a.log.zst", "worker-a", 2, 3),
+                SourceClaimToken("raw/request/a.log.zst", "worker-a", 2, 3),
+            ),
+            worker_id="worker-a",
+            expected_owner_epoch=2,
+            lease_seconds=300.0,
+            now=t0,
+        )
+
+
+class _LeaseFencedFakeControl:
+    def __init__(self, *, owner_epoch: int = 2, worker_id: str = "worker-a") -> None:
+        self.owner_epoch = owner_epoch
+        self.worker_id = worker_id
+        self.claims: dict[str, dict[str, object]] = {}
+        self.events: list[str] = []
+        self.appended_calls: list[tuple[str, ...]] = []
+        self.acknowledged_calls: list[tuple[str, ...]] = []
+        self.failed_calls: list[tuple[str, ...]] = []
+        self.bound_calls: list[tuple[str, ...]] = []
+        self.manifests: dict[str, object] = {}
+
+    def seed_claim(self, object_key: str, *, generation: int = 1, owner: str | None = None) -> object:
+        from backend.high_scale.postgres_control.control_plane import SourceClaimToken
+
+        w = owner or self.worker_id
+        self.claims[object_key] = {
+            "status": "claimed",
+            "owner": w,
+            "owner_epoch": self.owner_epoch,
+            "lease_generation": generation,
+        }
+        return SourceClaimToken(object_key, w, self.owner_epoch, generation)
+
+    def steal(self, object_key: str, *, by: str = "worker-b") -> None:
+        row = self.claims[object_key]
+        row["owner"] = by
+        cur_gen = row["lease_generation"]
+        assert isinstance(cur_gen, int)
+        row["lease_generation"] = cur_gen + 1
+
+    def owner(self, service_id: str) -> object:
+        return SimpleNamespace(service_id=service_id, current_owner="high_scale", owner_epoch=self.owner_epoch)
+
+    def record_source_counts(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def archive_manifest(self, manifest_id: str) -> object:
+        if manifest_id not in self.manifests:
+            raise KeyError(manifest_id)
+        return self.manifests[manifest_id]
+
+    def register_archive_manifest(
+        self, manifest: object, *, owner_epoch: int, state: ArchiveState = ArchiveState.MANIFEST_COMMITTED
+    ) -> object:
+        rec = SimpleNamespace(manifest=manifest, state=state, owner_epoch=owner_epoch)
+        self.manifests[manifest.manifest_id] = rec  # type: ignore[attr-defined]
+        return rec
+
+    def transition_archive_manifest(
+        self, manifest_id: str, *, expected_state: ArchiveState, next_state: ArchiveState, expected_owner_epoch: int
+    ) -> object:
+        rec = self.manifests[manifest_id]
+        rec.state = next_state  # type: ignore[attr-defined]
+        return rec
+
+    def renew_and_verify_source_claims(
+        self,
+        service_id: str,
+        domain: str,
+        claim_tokens: Sequence[object],
+        *,
+        worker_id: str,
+        expected_owner_epoch: int,
+        lease_seconds: float = 300.0,
+        now: datetime | None = None,
+    ) -> bool:
+        self.events.append("renew")
+        if not claim_tokens:
+            return False
+        for token in claim_tokens:
+            row = self.claims.get(token.object_key)  # type: ignore[attr-defined]
+            if (
+                row is None
+                or row["status"] != "claimed"
+                or row["owner"] != worker_id
+                or row["owner_epoch"] != expected_owner_epoch
+                or row["lease_generation"] != token.lease_generation  # type: ignore[attr-defined]
+            ):
+                return False
+        return True
+
+    def mark_sources_appended_batch(self, _service_id: str, object_keys: Sequence[str], **_kwargs: object) -> None:
+        self.events.append("appended")
+        self.appended_calls.append(tuple(object_keys))
+
+    def acknowledge_sources_batch(self, _service_id: str, object_keys: Sequence[str], **_kwargs: object) -> None:
+        self.events.append("acknowledged")
+        self.acknowledged_calls.append(tuple(object_keys))
+
+    def fail_sources_batch(self, _service_id: str, object_keys: Sequence[str], **_kwargs: object) -> None:
+        self.events.append("failed")
+        self.failed_calls.append(tuple(object_keys))
+
+    def bind_sources_to_archive_manifest(self, _service_id: str, object_keys: Sequence[str], **_kwargs: object) -> None:
+        self.events.append("bound")
+        self.bound_calls.append(tuple(object_keys))
+
+
+@pytest.mark.no_postgres
+def test_ingest_batch_deferred_renews_claims_and_publishes_when_healthy() -> None:
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    clickhouse = _ClickHouse()
+
+    orig_insert = clickhouse.insert
+
+    def _recording_insert(batch):
+        control.events.append("ch_insert")
+        return orig_insert(batch)
+
+    clickhouse.insert = _recording_insert  # type: ignore[method-assign]
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(manifests, clickhouse),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=True,
+    )
+    p1 = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200}\n'
+    p2 = b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+    k1, k2 = "raw/request/k1.log.zst", "raw/request/k2.log.zst"
+    tokens = (control.seed_claim(k1, generation=1), control.seed_claim(k2, generation=1))
+
+    res = controller.ingest_batch(
+        service_id="svc-1",
+        domain="request",
+        sources_payloads=[
+            (SourceObjectDescriptor(k1, "sha256:k1", len(p1), "v1"), p1),
+            (SourceObjectDescriptor(k2, "sha256:k2", len(p2), "v1"), p2),
+        ],
+        claim_tokens=tokens,
+    )
+    assert res.publication.status == PublicationStatus.VISIBLE
+    assert control.events[0] == "renew"
+    assert control.events.index("renew") < control.events.index("ch_insert")
+    assert control.appended_calls == [(k1, k2)]
+    assert len(clickhouse.batches) == 1
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("defer_archive_flush", [True, False])
+def test_ingest_batch_aborts_before_publish_when_any_source_lease_stolen(defer_archive_flush: bool) -> None:
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    clickhouse = _ClickHouse()
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(manifests, clickhouse),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=defer_archive_flush,
+    )
+    p1 = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200}\n'
+    p2 = b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+    k1, k2 = "raw/request/k1.log.zst", "raw/request/k2.log.zst"
+    tokens = (control.seed_claim(k1, generation=1), control.seed_claim(k2, generation=1))
+    control.steal(k1, by="worker-b")
+    released: set[str] = set()
+
+    with pytest.raises(RuntimeError, match="stale or lost source claim"):
+        controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[
+                (SourceObjectDescriptor(k1, "sha256:k1", len(p1), "v1"), p1),
+                (SourceObjectDescriptor(k2, "sha256:k2", len(p2), "v1"), p2),
+            ],
+            claim_tokens=tokens,
+            released_source_keys=released,
+        )
+
+    assert released == {k1, k2}
+    assert clickhouse.batches == []
+    assert manifests._manifests == {}
+    assert control.appended_calls == []
+    assert control.acknowledged_calls == []
+    assert control.failed_calls == []
+    assert control.bound_calls == []
+
+
+@pytest.mark.no_postgres
+def test_ingest_batch_aborts_before_flip_visible_when_lease_stolen_mid_insert() -> None:
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    k1, k2 = "raw/request/k1.log.zst", "raw/request/k2.log.zst"
+    tokens = (control.seed_claim(k1, generation=1), control.seed_claim(k2, generation=1))
+    p1 = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200}\n'
+    p2 = b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+
+    class _FakeHttpClickHouse:
+        def __init__(self) -> None:
+            self.publication_states: list[str] = []
+            self.deleted: list[tuple[str, str]] = []
+            self.inserted_fact_rows = 0
+
+        def execute(self, sql: str, params: dict[str, object] | None = None) -> list[dict[str, object]]:
+            if "FROM high_scale_batch_publications FINAL" in sql:
+                return []
+            if "count()" in sql:
+                return [{"row_count": self.inserted_fact_rows}]
+            return []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[object, ...]]) -> None:
+            if table == "high_scale_batch_publications":
+                state_idx = columns.index("publication_state")
+                for row in rows:
+                    self.publication_states.append(str(row[state_idx]))
+                return
+            self.inserted_fact_rows += len(rows)
+            control.steal(k1, by="worker-b")
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            self.deleted.append((table, batch_id))
+
+    fake_ch = _FakeHttpClickHouse()
+    adapter = ClickHouseBatchAdapter(fake_ch)  # type: ignore[arg-type]
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(manifests, adapter),
+        worker_id="worker-a",
+        defer_archive_flush=True,
+    )
+    released: set[str] = set()
+
+    with pytest.raises(RuntimeError, match="stale or lost source claim"):
+        controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[
+                (SourceObjectDescriptor(k1, "sha256:k1", len(p1), "v1"), p1),
+                (SourceObjectDescriptor(k2, "sha256:k2", len(p2), "v1"), p2),
+            ],
+            claim_tokens=tokens,
+            released_source_keys=released,
+        )
+
+    assert "visible" not in fake_ch.publication_states
+    assert fake_ch.publication_states == ["pending"]
+    assert len(fake_ch.deleted) == 1
+    assert fake_ch.deleted[0][0] == "request_facts"
+    assert all(m.status != PublicationStatus.VISIBLE for m in manifests._manifests.values())
+    assert released == {k1, k2}
+    assert control.appended_calls == []
+    assert control.failed_calls == []
+    assert control.events.count("renew") == 2

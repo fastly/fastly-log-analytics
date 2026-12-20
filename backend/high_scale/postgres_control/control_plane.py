@@ -569,6 +569,10 @@ class ArchivedPublicationClaim:
     claim_tokens: tuple[SourceClaimToken, ...] = ()
 
 
+class _ClaimRenewalMismatch(Exception):
+    """Internal sentinel used to roll back partial claim renewals inside a transaction."""
+
+
 class PostgresControlPlane:
     """Postgres-backed control state with explicit transaction boundaries."""
 
@@ -2754,6 +2758,79 @@ class PostgresControlPlane:
             ):
                 raise RuntimeError(f"stale or missing claim for {key}")
         return sources
+
+    def renew_and_verify_source_claims(
+        self,
+        service_id: str,
+        domain: str,
+        claim_tokens: Sequence[SourceClaimToken],
+        *,
+        worker_id: str,
+        expected_owner_epoch: int,
+        lease_seconds: float = 300.0,
+        now: datetime | None = None,
+    ) -> bool:
+        """Atomically renew and verify all claimed sources in a batch; rolls back if any lease was lost."""
+        _require_texts(service_id=service_id, domain=domain, worker_id=worker_id)
+        if expected_owner_epoch <= 0 or lease_seconds <= 0:
+            raise ValueError("owner epoch and lease duration must be positive")
+        if not claim_tokens:
+            return False
+        seen_keys: dict[str, int] = {}
+        for token in claim_tokens:
+            if token.object_key in seen_keys:
+                raise ValueError(f"duplicate source claim token for {token.object_key}")
+            if token.owner != worker_id or token.owner_epoch != expected_owner_epoch:
+                return False
+            seen_keys[token.object_key] = token.lease_generation
+        ordered_keys = sorted(seen_keys)
+        ordered_gens = [seen_keys[key] for key in ordered_keys]
+        observed = _observed_utc(now)
+        lease_until = observed + timedelta(seconds=lease_seconds)
+        try:
+            with self.transaction() as connection:
+                self._fenced_owner(
+                    connection,
+                    service_id,
+                    expected_owner_epoch=expected_owner_epoch,
+                    fence_name="source claim renewal",
+                )
+                rows = connection.execute(
+                    "UPDATE high_scale_source_objects AS s "
+                    "SET lease_until=%s, updated_at=clock_timestamp() "
+                    "FROM unnest(%s::text[], %s::bigint[]) AS expected(object_key, lease_generation) "
+                    "WHERE s.service_id=%s AND s.domain=%s AND s.object_key=expected.object_key "
+                    "AND s.status='claimed' AND s.owner=%s AND s.owner_epoch=%s "
+                    "AND s.lease_generation=expected.lease_generation "
+                    "RETURNING s.object_key",
+                    (
+                        lease_until,
+                        ordered_keys,
+                        ordered_gens,
+                        service_id,
+                        domain,
+                        worker_id,
+                        expected_owner_epoch,
+                    ),
+                ).fetchall()
+                renewed = {str(_row_value(row, "object_key", 0)) for row in rows}
+                if renewed != set(ordered_keys):
+                    missing = sorted(set(ordered_keys) - renewed)
+                    logger.warning(
+                        "high-scale source claim renewal failed; aborting batch",
+                        extra={
+                            "service_id": service_id,
+                            "domain": domain,
+                            "worker_id": worker_id,
+                            "expected_owner_epoch": expected_owner_epoch,
+                            "missing_or_stale_count": len(missing),
+                            "missing_or_stale_sample": missing[:5],
+                        },
+                    )
+                    raise _ClaimRenewalMismatch()
+        except _ClaimRenewalMismatch:
+            return False
+        return True
 
     def acknowledge_sources_batch(
         self,
