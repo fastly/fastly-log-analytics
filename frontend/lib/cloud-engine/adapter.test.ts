@@ -2984,9 +2984,16 @@ describe("adapter.ts domain route dispatching", () => {
     const origFetch = globalThis.fetch;
     let extentsCalls = 0;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/api/log-extents")) {
+      const target = String(input);
+      if (target.includes("/api/log-extents")) {
         extentsCalls += 1;
         return extentsGate;
+      }
+      if (target.includes("/api/log-fields/catalog")) {
+        return Response.json({ groups: [], fields: [] });
+      }
+      if (target.includes("/api/services")) {
+        return Response.json({ services: [{ service_id: "svc-warm", active_log_field_ids: ["status", "url"] }] });
       }
       return origFetch(input, init);
     }));
@@ -3037,6 +3044,25 @@ describe("adapter.ts domain route dispatching", () => {
       }),
     }));
     expect(boundedRes?.status).toBe(200);
+    expect(extentsCalls).toBe(0);
+
+    // Raw fallback path (summaries return null) must also skip /api/log-extents when both bounds are provided.
+    resetCloudMetadataCache();
+    extentsCalls = 0;
+    vi.mocked(insightsFromRollup).mockClear().mockResolvedValueOnce(null);
+    vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce(null);
+    const rawBoundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
+      body: JSON.stringify({
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        filters: {},
+        end_time: "2026-11-06T00:00:00Z",
+        earliest_log_at: "2026-10-20T00:00:00Z",
+      }),
+    }));
+    expect(rawBoundedRes?.status).toBe(200);
     expect(extentsCalls).toBe(0);
     prewarmSpy.mockRestore();
   });

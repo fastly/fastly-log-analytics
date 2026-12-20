@@ -23,6 +23,7 @@ import { useBootstrapSettled, useEffectiveServiceId } from '@/hooks/useBootstrap
 import { useDateFormat } from '@/hooks/useSSE'
 import { useTimezone } from '@/hooks/usePersistentPreferences'
 import { client, queryKeys, unwrapClient } from '@/lib/api'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { insightsReportQueryKey } from '@/lib/report-query-key'
 import {
   groupInsightsBySection,
@@ -78,6 +79,7 @@ interface InsightsBodyProps {
   abbr: () => string
   prefetchMonthBaseline?: boolean
   scanReady?: boolean
+  logExtents?: { earliest_log_at?: string | null; latest_log_at?: string | null }
 }
 
 function InsightsBody({
@@ -92,7 +94,12 @@ function InsightsBody({
   abbr,
   prefetchMonthBaseline = false,
   scanReady = true,
+  logExtents,
 }: InsightsBodyProps) {
+  const cloudMode = isCloudMode()
+  const hasLogExtents = logExtents !== undefined
+  const earliestLogAt = logExtents?.earliest_log_at ?? null
+  const latestLogAt = logExtents?.latest_log_at || null
   // Which section tab is active. Controlled here (not inside InsightTabs) so the
   // selection survives the loading→loaded swap between the two InsightTabs
   // instances and the status-filter regrouping.
@@ -108,14 +115,23 @@ function InsightsBody({
   const { data, isLoading: scanLoading, error, isSuccess, isFetching, isPlaceholderData } = useQuery({
     queryKey: insightsQueryKey,
     queryFn: async ({ signal }) => {
+      // Cloud skips a redundant /api/log-extents lookup when bounds are passed;
+      // High-Scale omits them so admin requests hit the shared prewarmer cache.
+      const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
+        window_size_hrs: parseFloat(windowHours),
+        baseline_hours: parseFloat(baselineHours),
+        filters: filterPayload ?? {},
+        force_refresh: false,
+        ...(cloudMode && hasLogExtents
+          ? {
+              ...(latestLogAt ? { end_time: latestLogAt } : {}),
+              earliest_log_at: earliestLogAt,
+            }
+          : {}),
+      }
       return unwrapClient(client.POST('/api/insights', {
         signal,
-        body: {
-          window_size_hrs: parseFloat(windowHours),
-          baseline_hours: parseFloat(baselineHours),
-          filters: filterPayload ?? {},
-          force_refresh: false,
-        },
+        body,
       }))
     },
     enabled: !!activeServiceId && scanReady,
@@ -139,13 +155,17 @@ function InsightsBody({
       hasActiveFilters ? filterPayload : undefined,
     ),
     queryFn: async ({ signal }) => {
-      const body: components['schemas']['InsightsRequest'] & { detectors: string[] } = {
+      const body: components['schemas']['InsightsRequest'] & {
+        detectors: string[]
+        earliest_log_at?: string | null
+      } = {
         window_size_hrs: parseFloat(windowHours),
         baseline_hours: parseFloat(baselineHours),
         end_time: data?.window_end,
         filters: filterPayload ?? {},
         force_refresh: false,
         detectors: deferredIds,
+        ...(cloudMode && hasLogExtents ? { earliest_log_at: earliestLogAt } : {}),
       }
       return unwrapClient(client.POST('/api/insights', {
         signal,
@@ -171,23 +191,30 @@ function InsightsBody({
       void queryClient.prefetchQuery({
         queryKey: queryKeys.insights.window(activeServiceId, '24', '720'),
         queryFn: async ({ signal }) => {
+          const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
+            window_size_hrs: 24,
+            baseline_hours: 720,
+            filters: {},
+            force_refresh: false,
+            ...(cloudMode && hasLogExtents
+              ? {
+                  ...(latestLogAt ? { end_time: latestLogAt } : {}),
+                  earliest_log_at: earliestLogAt,
+                }
+              : {}),
+          }
           return unwrapClient(client.POST('/api/insights', {
             signal,
             // Cloud loads a speculative prefetch only within its own smaller budget.
             headers: { 'x-fla-cloud-prefetch': '1' },
-            body: {
-              window_size_hrs: 24,
-              baseline_hours: 720,
-              filters: {},
-              force_refresh: false,
-            },
+            body,
           }))
         },
         staleTime: 60_000,
       })
     }, 3000)
     return () => clearTimeout(timer)
-  }, [activeServiceId, prefetchMonthBaseline, primarySettled, queryClient])
+  }, [activeServiceId, prefetchMonthBaseline, primarySettled, queryClient, cloudMode, hasLogExtents, earliestLogAt, latestLogAt])
 
   const { data: availability, error: availabilityError } = useQuery({
     queryKey: queryKeys.insights.availability(activeServiceId),
@@ -624,6 +651,7 @@ export function InsightsClient({
             abbr={abbr}
             prefetchMonthBaseline={prefetchMonthBaseline}
             scanReady={scanReady}
+            logExtents={extentsData}
           />
         </>
       )}
