@@ -1271,8 +1271,8 @@ def test_impossible_distance_uses_selective_prewhere_and_prunes_impossible_rtt()
     assert "custom_fields['tcp_rtt'] != ''" in pre_clause
     assert "custom_fields['lat'] != ''" in pre_clause
     assert "custom_fields['lon'] != ''" in pre_clause
-    assert "toFloat64OrNull(custom_fields['tcp_rtt']) > 0" in pre_clause
-    assert "toFloat64OrNull(custom_fields['tcp_rtt']) <= 100100" in pre_clause
+    assert "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100" in pre_clause
+    assert pre_clause.count("toFloat64OrNull(") == 1
     assert "`_cf_" not in sql_plain
 
     sql_cf = _base_sql(det_edge, "impossible_distance", use_cf=True)
@@ -1281,12 +1281,98 @@ def test_impossible_distance_uses_selective_prewhere_and_prunes_impossible_rtt()
     assert pre_cf, sql_cf
     for col in ("`_cf_edge`", "`_cf_ja4`", "`_cf_pop`", "`_cf_tcp_rtt`", "`_cf_lat`", "`_cf_lon`"):
         assert col in pre_cf.group(1)
+    assert "(toFloat64OrNull(`_cf_tcp_rtt`) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100" in pre_cf.group(1)
+    assert pre_cf.group(1).count("toFloat64OrNull(") == 1
     for col in ("`_cf_pop`", "`_cf_city`", "`_cf_ja4`", "`_cf_edge`"):
         assert col in sql_cf
 
     det_no_edge = impossible_distance(pops, "ja3", edge_only=False)
     assert "edge" not in det_no_edge.prewhere
     assert "custom_fields['ja3'] != ''" in det_no_edge.prewhere
+
+
+def test_impossible_distance_and_repeated_patterns_prewhere_chdb_parity() -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import DETECTIONS, _base_sql, impossible_distance
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    rp_sql = _base_sql(DETECTIONS["repeated_patterns"], "repeated_patterns")
+    rp_base = rp_sql.split(", meta AS", 1)[0]
+    rp_pre, rp_where = rp_base.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
+    assert "client_ip != ''" in rp_pre
+    assert "event_timestamp >=" in rp_pre
+    assert "client_ip != ''" not in rp_where
+    assert "match(ua, {bot_ua_regex:String})" in rp_where
+
+    start = datetime(2025, 1, 9, tzinfo=UTC)
+    fx = _Fixture()
+    rows = [
+        fx.request(start + timedelta(seconds=s), ip="203.0.113.10", ua="Browser", ja4="fp_keep")
+        for s in range(0, 65, 5)
+    ]
+    rows.extend(
+        fx.request(start + timedelta(seconds=s), ip="", ua="Browser", ja4="fp_empty_ip") for s in range(0, 65, 5)
+    )
+    for fp, rtt in (
+        ("fp_ok", "100"),
+        ("fp_max", "100100"),
+        ("fp_sub", "5e-324"),
+        ("fp_zero", "0"),
+        ("fp_neg", "-5"),
+        ("fp_over", "100100.1"),
+        ("fp_bad", "abc"),
+        ("fp_nan", "NaN"),
+        ("fp_inf", "inf"),
+    ):
+        for i in range(2):
+            rows.append(
+                fx.request(
+                    start + timedelta(seconds=i),
+                    ip="203.0.113.20",
+                    pop="SJC",
+                    lat="51.5",
+                    lon="-0.1",
+                    tcp_rtt=rtt,
+                    ja4=fp,
+                    edge="true",
+                )
+            )
+    fx.insert("request_facts", "request", rows)
+    imp_sql = _base_sql(impossible_distance({"SJC": (37.36, -121.93)}, "ja4", edge_only=True), "impossible_distance")
+    params = {
+        "service_id": SERVICE,
+        "window_start": start,
+        "window_end": start + timedelta(hours=1),
+        "bot_ua_regex": "Bot",
+    }
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+        rp_rows = client.execute(rp_sql, params)
+        assert [row["ip"] for row in rp_rows] == ["203.0.113.10"]
+        imp_rows = client.execute(imp_sql, params)
+        assert {row["fp"] for row in imp_rows} == {"fp_ok", "fp_sub"}
+        det_pre = impossible_distance({"SJC": (37.36, -121.93)}, "ja4", edge_only=True).prewhere
+        old_pre = det_pre.replace(
+            "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100",
+            "toFloat64OrNull(custom_fields['tcp_rtt']) > 0 AND toFloat64OrNull(custom_fields['tcp_rtt']) <= 100100",
+        )
+        new_fps = {
+            r["fp"]
+            for r in client.execute(
+                f"SELECT DISTINCT custom_fields['ja4'] AS fp FROM request_facts PREWHERE {det_pre}", params
+            )
+        }
+        old_fps = {
+            r["fp"]
+            for r in client.execute(
+                f"SELECT DISTINCT custom_fields['ja4'] AS fp FROM request_facts PREWHERE {old_pre}", params
+            )
+        }
+        assert new_fps == old_fps == {"fp_ok", "fp_max", "fp_sub"}
 
 
 def test_materialized_cf_columns_used_across_insights_and_cache_collapse_when_enabled() -> None:
