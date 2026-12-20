@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time as _time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -808,28 +809,291 @@ def _composite_aggregates_rows(
     return query_logs(service_id, sql)
 
 
-def _store_and_finalize_cached(key: tuple, value: dict, *, elapsed_ms: float = 0.0) -> dict:
+_MISSING_MATRIX_ERROR = (
+    "Trained matrix is missing (no local compute/scorer/matrix_<service_id>.json "
+    "and no FOS copy). Run Retrain Matrix from the Session Scoring page "
+    "(POST /api/services/{service_id}/scoring/retrain) to produce one."
+)
+
+
+def _timed_call[T](section: str, fn: Callable[[], T]) -> tuple[T, dict[str, Any]]:
+    t0 = _time.perf_counter()
+    value = fn()
+    return value, {"section": section, "time_ms": round((_time.perf_counter() - t0) * 1000, 2)}
+
+
+def _build_evaluation_result(
+    n_good: int,
+    n_bad: int,
+    n_neutral: int,
+    matrix: dict | None,
+    matrix_version: str,
+    label_rows: list[dict],
+    labeled_sessions: list[tuple[dict, str]],
+) -> dict:
+    from backend.scoring import DEFAULT_MIN_AUC, evaluate_from_persisted_scores
+
+    if matrix is None:
+        return {
+            "has_min_samples": True,
+            "min_per_class": _MIN_LABELS_PER_CLASS,
+            "n_good": n_good,
+            "n_bad": n_bad,
+            "n_neutral": n_neutral,
+            "matrix_version": matrix_version,
+            "error": _MISSING_MATRIX_ERROR,
+        }
+    result = evaluate_from_persisted_scores(labeled_sessions)
+    return {
+        "has_min_samples": True,
+        "min_per_class": _MIN_LABELS_PER_CLASS,
+        "n_good": result.n_good,
+        "n_bad": result.n_bad,
+        "n_neutral": n_neutral,
+        "n_reconstructed": len(labeled_sessions),
+        "n_labels_total": len(label_rows),
+        "auc": round(float(result.auc), 4),
+        "passed": bool(result.passed),
+        "threshold": float(result.pass_threshold),
+        "default_min_auc": float(DEFAULT_MIN_AUC),
+        "matrix_version": matrix.get("version") or matrix_version,
+    }
+
+
+def _build_per_reason_result(n_good: int, n_bad: int, labeled_sessions: list[tuple[dict, str]]) -> dict:
+    from backend.scoring import evaluate_per_reason
+
+    result = evaluate_per_reason(labeled_sessions, min_per_class=_MIN_LABELS_PER_CLASS)
+    result["has_min_samples_overall"] = True
+    result["n_good"] = n_good
+    result["n_bad"] = n_bad
+    return result
+
+
+def _store_cached_entry(
+    key: tuple,
+    value: dict,
+    *,
+    elapsed_ms: float = 0.0,
+    section_timings: list[dict[str, Any]] | None = None,
+    debug_queries: list[dict[str, Any]] | None = None,
+    debug_calls: list[dict[str, Any]] | None = None,
+) -> dict:
     stored = dict(value)
-    stored.setdefault("_debug_queries", [])
-    stored.setdefault("_debug_calls", [])
+    stored.setdefault("_debug_queries", list(debug_queries) if debug_queries is not None else [])
+    stored.setdefault("_debug_calls", list(debug_calls) if debug_calls is not None else [])
     section_name = str(key[0]) if key else "scoring:unknown"
     stored["_section_timings"] = [
         *list(stored.get("_section_timings") or []),
+        *(list(section_timings) if section_timings is not None else []),
         {"section": section_name, "time_ms": elapsed_ms},
     ]
     with _analytics_cache_lock:
         _analytics_cache[key] = (_time.monotonic(), stored)
+    return stored
+
+
+def _store_and_finalize_cached(
+    key: tuple,
+    value: dict,
+    *,
+    elapsed_ms: float = 0.0,
+    section_timings: list[dict[str, Any]] | None = None,
+    debug_queries: list[dict[str, Any]] | None = None,
+    debug_calls: list[dict[str, Any]] | None = None,
+) -> dict:
+    stored = _store_cached_entry(
+        key,
+        value,
+        elapsed_ms=elapsed_ms,
+        section_timings=section_timings,
+        debug_queries=debug_queries,
+        debug_calls=debug_calls,
+    )
     finalized = _finalize_cached(stored, is_cached=False)
     return finalized if isinstance(finalized, dict) else stored
 
 
-def _get_fresh_cached(key: tuple) -> dict | None:
+def _get_fresh_cached_entry(key: tuple) -> dict | None:
     with _analytics_cache_lock:
         entry = _analytics_cache.get(key)
         if entry and (_time.monotonic() - entry[0]) < _ANALYTICS_TTL_SEC:
-            val = _finalize_cached(entry[1], is_cached=True)
-            return val if isinstance(val, dict) else None
+            return entry[1] if isinstance(entry[1], dict) else None
     return None
+
+
+def _get_fresh_cached(key: tuple) -> dict | None:
+    entry = _get_fresh_cached_entry(key)
+    if entry is None:
+        return None
+    val = _finalize_cached(entry, is_cached=True)
+    return val if isinstance(val, dict) else None
+
+
+def _load_evaluation_pair(service_id: str) -> tuple[dict, dict, list[dict[str, Any]]]:
+    """Load overall and per-reason evaluations while sharing label reads and CH reconstruction."""
+    import backend.scoring as _labels
+    from backend.config import load_config
+    from backend.core.metadata import pg_pool
+    from backend.utils.telemetry import _CALLS as _telemetry_calls
+    from backend.utils.telemetry import get_queries
+
+    (n_good, n_bad, n_neutral), counts_timing = _timed_call(
+        "scoring-eval:label-counts", lambda: _label_counts(service_id)
+    )
+    k_eval = ("scoring-evaluation", service_id, n_good, n_bad, n_neutral)
+    k_reason = ("scoring-evaluation-per-reason", service_id, n_good, n_bad, n_neutral)
+
+    cached_eval = _get_fresh_cached_entry(k_eval)
+    cached_reason = _get_fresh_cached_entry(k_reason)
+    if cached_eval is not None and cached_reason is not None:
+        eval_val = _finalize_cached(cached_eval, is_cached=True)
+        reason_val = _finalize_cached(cached_reason, is_cached=True)
+        return (
+            eval_val if isinstance(eval_val, dict) else cached_eval,
+            reason_val if isinstance(reason_val, dict) else cached_reason,
+            [counts_timing],
+        )
+
+    def _build_pair() -> tuple[dict, dict, bool, bool, list[dict[str, Any]]]:
+        raw_eval = _get_fresh_cached_entry(k_eval)
+        raw_reason = _get_fresh_cached_entry(k_reason)
+        need_eval = raw_eval is None
+        need_reason = raw_reason is None
+        pair_timings: list[dict[str, Any]] = [counts_timing]
+        if not need_eval and not need_reason:
+            return raw_eval, raw_reason, False, False, pair_timings  # type: ignore[return-value]
+
+        q_start, c_start = len(get_queries()), len(_telemetry_calls.get() or [])
+        pair_t0 = _time.perf_counter()
+
+        if n_good < _MIN_LABELS_PER_CLASS or n_bad < _MIN_LABELS_PER_CLASS:
+            if need_eval:
+                matrix_version = ((load_config(service_id) or {}).get("scoring") or {}).get("matrix_version") or (
+                    "unknown"
+                )
+                min_check = _check_min_samples(n_good, n_bad, n_neutral=n_neutral, matrix_version=matrix_version) or {}
+                raw_eval = _store_cached_entry(k_eval, min_check, elapsed_ms=0.0, section_timings=[counts_timing])
+            if need_reason:
+                min_reason = {
+                    "has_min_samples_overall": False,
+                    "min_per_class": _MIN_LABELS_PER_CLASS,
+                    "n_good": n_good,
+                    "n_bad": n_bad,
+                    "buckets": [],
+                }
+                raw_reason = _store_cached_entry(k_reason, min_reason, elapsed_ms=0.0, section_timings=[counts_timing])
+            return raw_eval, raw_reason, need_eval, need_reason, pair_timings  # type: ignore[return-value]
+
+        matrix_version = (
+            ((load_config(service_id) or {}).get("scoring") or {}).get("matrix_version") or "unknown"
+            if need_eval
+            else "unknown"
+        )
+        matrix: dict | None = None
+        matrix_timing: dict[str, Any] | None = None
+        label_rows: list[dict] = []
+        list_timing: dict[str, Any] | None = None
+        labeled_sessions: list[tuple[dict, str]] = []
+        reconstruct_timing: dict[str, Any] | None = None
+
+        if need_eval and need_reason:
+
+            def _run_matrix() -> tuple[dict | None, dict[str, Any]]:
+                try:
+                    return _timed_call("scoring-eval:load-matrix", lambda: _load_matrix(service_id))
+                finally:
+                    pg_pool.release_thread_connection()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                matrix_fut = pool.submit(contextvars.copy_context().run, _run_matrix)
+                label_rows, list_timing = _timed_call(
+                    "scoring-eval:list-labels", lambda: _labels.list_labels(service_id)
+                )
+                labeled_sessions, reconstruct_timing = _timed_call(
+                    "scoring-eval:reconstruct", lambda: _reconstruct_labeled_sessions(service_id, label_rows)
+                )
+                matrix, matrix_timing = matrix_fut.result()
+        elif need_eval:
+            matrix, matrix_timing = _timed_call("scoring-eval:load-matrix", lambda: _load_matrix(service_id))
+            if matrix is not None:
+                label_rows, list_timing = _timed_call(
+                    "scoring-eval:list-labels", lambda: _labels.list_labels(service_id)
+                )
+                labeled_sessions, reconstruct_timing = _timed_call(
+                    "scoring-eval:reconstruct", lambda: _reconstruct_labeled_sessions(service_id, label_rows)
+                )
+        else:
+            label_rows, list_timing = _timed_call("scoring-eval:list-labels", lambda: _labels.list_labels(service_id))
+            labeled_sessions, reconstruct_timing = _timed_call(
+                "scoring-eval:reconstruct", lambda: _reconstruct_labeled_sessions(service_id, label_rows)
+            )
+
+        if matrix_timing is not None:
+            pair_timings.append(matrix_timing)
+        if list_timing is not None:
+            pair_timings.append(list_timing)
+        if reconstruct_timing is not None:
+            pair_timings.append(reconstruct_timing)
+
+        queries_after, calls_after = get_queries(), _telemetry_calls.get() or []
+        added_queries = list(queries_after[q_start:] if len(queries_after) >= q_start else queries_after)
+        added_calls = list(calls_after[c_start:] if len(calls_after) >= c_start else calls_after)
+
+        if need_eval:
+            eval_payload, compute_eval_timing = _timed_call(
+                "scoring-eval:compute-overall",
+                lambda: _build_evaluation_result(
+                    n_good, n_bad, n_neutral, matrix, matrix_version, label_rows, labeled_sessions
+                ),
+            )
+            pair_timings.append(compute_eval_timing)
+            eval_timings = [
+                counts_timing,
+                *(t for t in (matrix_timing, list_timing, reconstruct_timing) if t is not None),
+                compute_eval_timing,
+            ]
+            raw_eval = _store_cached_entry(
+                k_eval,
+                eval_payload,
+                elapsed_ms=round((_time.perf_counter() - pair_t0) * 1000, 2),
+                section_timings=eval_timings,
+                debug_queries=added_queries,
+                debug_calls=added_calls,
+            )
+
+        if need_reason:
+            reason_payload, compute_reason_timing = _timed_call(
+                "scoring-eval:compute-per-reason",
+                lambda: _build_per_reason_result(n_good, n_bad, labeled_sessions),
+            )
+            pair_timings.append(compute_reason_timing)
+            reason_timings = [
+                counts_timing,
+                *(t for t in (list_timing, reconstruct_timing) if t is not None),
+                compute_reason_timing,
+            ]
+            raw_reason = _store_cached_entry(
+                k_reason,
+                reason_payload,
+                elapsed_ms=round((_time.perf_counter() - pair_t0) * 1000, 2),
+                section_timings=reason_timings,
+                debug_queries=added_queries,
+                debug_calls=added_calls,
+            )
+
+        return raw_eval, raw_reason, need_eval, need_reason, pair_timings  # type: ignore[return-value]
+
+    (raw_eval, raw_reason, eval_built, reason_built, pair_timings), is_leader = coalesce(
+        f"scoring_eval_pair:{service_id}:{n_good}:{n_bad}:{n_neutral}", _build_pair
+    )
+    eval_val = _finalize_cached(raw_eval, is_cached=not (is_leader and eval_built))
+    reason_val = _finalize_cached(raw_reason, is_cached=not (is_leader and reason_built))
+    return (
+        eval_val if isinstance(eval_val, dict) else raw_eval,
+        reason_val if isinstance(reason_val, dict) else raw_reason,
+        pair_timings,
+    )
 
 
 def _threshold_preview_counts(
@@ -905,7 +1169,7 @@ def scoring_analytics_composite(
         anchor_kw["end_time"] = end_time
     if isinstance(clamp_end, str):
         anchor_kw["clamp_end"] = clamp_end
-    tasks = {
+    tasks: dict[str, Callable[[], Any]] = {
         "top_flagged": lambda: scoring_top_flagged(
             request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
         ),
@@ -920,20 +1184,27 @@ def scoring_analytics_composite(
         ),
         "health": lambda: scoring_health(request=request, service_id=service_id, since_hours=sh, **anchor_kw),
     }
-    if not _is_analyst_request(request):
-        tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
-        tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
+    is_analyst = _is_analyst_request(request)
+    unpatched_eval = (
+        scoring_evaluation is _ORIG_EVALUATION and scoring_evaluation_per_reason is _ORIG_EVALUATION_PER_REASON
+    )
+    if not is_analyst:
+        if unpatched_eval:
+            tasks["evaluation_pair"] = lambda: _load_evaluation_pair(service_id)
+        else:
+            tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
+            tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
 
     def _run_task(fn):
         from backend.core.metadata import pg_pool
 
         ctx = contextvars.copy_context()
+        t0 = _time.perf_counter()
         try:
-            return ctx.run(fn)
+            return ctx.run(fn), round((_time.perf_counter() - t0) * 1000, 2)
         finally:
             pg_pool.release_thread_connection()
 
-    is_analyst = _is_analyst_request(request)
     unpatched_agg = (
         scoring_score_distribution is _ORIG_SCORE_DISTRIBUTION
         and scoring_compliance_breakdown is _ORIG_COMPLIANCE_BREAKDOWN
@@ -964,17 +1235,37 @@ def scoring_analytics_composite(
                 agg_tasks["reasons"] = lambda: query_logs(service_id, _build_reason_sql(src, ts_pred))
             if not is_analyst:
                 agg_tasks["l2_enforce"] = lambda: l2_enforce_readiness_block(service_id)
-                agg_tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
-                agg_tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
+                if unpatched_eval:
+                    agg_tasks["evaluation_pair"] = lambda: _load_evaluation_pair(service_id)
+                else:
+                    agg_tasks["evaluation"] = lambda: scoring_evaluation(request=request, service_id=service_id)
+                    agg_tasks["evaluation_per_reason"] = lambda: scoring_evaluation_per_reason(service_id=service_id)
 
             t0 = _time.perf_counter()
+            composite_timings: list[dict[str, Any]] = []
             with ThreadPoolExecutor(max_workers=len(agg_tasks)) as pool:
                 futs = {k: pool.submit(_run_task, fn) for k, fn in agg_tasks.items()}
-                top_flagged_res = futs["top_flagged"].result()
-                agg_rows = futs["agg"].result()
-                eval_res = futs["evaluation"].result() if "evaluation" in futs else None
-                eval_reason_res = futs["evaluation_per_reason"].result() if "evaluation_per_reason" in futs else None
-                l2_res = futs["l2_enforce"].result() if "l2_enforce" in futs else None
+                top_flagged_res, top_flagged_ms = futs["top_flagged"].result()
+                composite_timings.append({"section": "top_flagged", "time_ms": top_flagged_ms})
+                agg_rows, agg_ms = futs["agg"].result()
+                composite_timings.append({"section": "agg", "time_ms": agg_ms})
+                eval_res: dict | None = None
+                eval_reason_res: dict | None = None
+                if "evaluation_pair" in futs:
+                    (eval_res, eval_reason_res, eval_timings), eval_pair_ms = futs["evaluation_pair"].result()
+                    composite_timings.extend(eval_timings)
+                    composite_timings.append({"section": "evaluation_pair", "time_ms": eval_pair_ms})
+                else:
+                    if "evaluation" in futs:
+                        eval_res, eval_ms = futs["evaluation"].result()
+                        composite_timings.append({"section": "evaluation", "time_ms": eval_ms})
+                    if "evaluation_per_reason" in futs:
+                        eval_reason_res, eval_reason_ms = futs["evaluation_per_reason"].result()
+                        composite_timings.append({"section": "evaluation_per_reason", "time_ms": eval_reason_ms})
+                l2_res: dict | None = None
+                if "l2_enforce" in futs:
+                    l2_res, l2_ms = futs["l2_enforce"].result()
+                    composite_timings.append({"section": "l2_enforce", "time_ms": l2_ms})
 
                 dist_rows: list[dict] = []
                 comp_rows: list[dict] = []
@@ -1023,7 +1314,10 @@ def scoring_analytics_composite(
                     else:
                         health_row = dict(r)
 
-                reason_rows = futs["reasons"].result() if "reasons" in futs else None
+                reason_rows = None
+                if "reasons" in futs:
+                    reason_rows, reasons_ms = futs["reasons"].result()
+                    composite_timings.append({"section": "reasons", "time_ms": reasons_ms})
                 if (
                     reason_rows is not None
                     and "top_reasons" not in health_row
@@ -1071,6 +1365,7 @@ def scoring_analytics_composite(
                     _build_scoring_health_payload(sh, has_rtt, has_exec, health_row, l2_res),
                     elapsed_ms=elapsed_ms,
                 ),
+                "_section_timings": composite_timings,
             }
             if eval_res is not None:
                 out["evaluation"] = eval_res
@@ -1079,10 +1374,20 @@ def scoring_analytics_composite(
             return out
 
     result: dict = {}
+    fallback_timings: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max(1, len(tasks))) as pool:
         futs = {k: pool.submit(_run_task, fn) for k, fn in tasks.items()}
         for k, fut in futs.items():
-            result[k] = fut.result()
+            val, task_ms = fut.result()
+            if k == "evaluation_pair":
+                eval_res, eval_reason_res, eval_timings = val
+                result["evaluation"] = eval_res
+                result["evaluation_per_reason"] = eval_reason_res
+                fallback_timings.extend(eval_timings)
+            else:
+                result[k] = val
+            fallback_timings.append({"section": k, "time_ms": task_ms})
+    result["_section_timings"] = fallback_timings
     return result
 
 
@@ -1345,7 +1650,6 @@ def scoring_evaluation(
 
     def _produce() -> dict:
         from backend.config import load_config
-        from backend.scoring import DEFAULT_MIN_AUC, evaluate_from_persisted_scores
 
         matrix_version = ((load_config(service_id) or {}).get("scoring") or {}).get("matrix_version") or "unknown"
         if (
@@ -1353,46 +1657,42 @@ def scoring_evaluation(
         ) is not None:
             return min_check
 
-        def _load_labels() -> list[dict]:
+        def _load_matrix_timed() -> tuple[dict | None, dict[str, Any]]:
             from backend.core.metadata import pg_pool
 
             try:
-                return _labels.list_labels(service_id)
+                return _timed_call("scoring-eval:load-matrix", lambda: _load_matrix(service_id))
+            finally:
+                pg_pool.release_thread_connection()
+
+        def _load_labels() -> tuple[list[dict], dict[str, Any]]:
+            from backend.core.metadata import pg_pool
+
+            try:
+                return _timed_call("scoring-eval:list-labels", lambda: _labels.list_labels(service_id))
             finally:
                 pg_pool.release_thread_connection()
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            matrix_fut = pool.submit(contextvars.copy_context().run, _load_matrix, service_id)
+            matrix_fut = pool.submit(contextvars.copy_context().run, _load_matrix_timed)
             labels_fut = pool.submit(contextvars.copy_context().run, _load_labels)
-            matrix = matrix_fut.result()
+            matrix, matrix_timing = matrix_fut.result()
             if matrix is None:
-                return {
-                    "has_min_samples": True,
-                    "min_per_class": _MIN_LABELS_PER_CLASS,
-                    "n_good": n_good,
-                    "n_bad": n_bad,
-                    "n_neutral": n_neutral,
-                    "matrix_version": matrix_version,
-                    "error": "Trained matrix is missing (no local compute/scorer/matrix_<service_id>.json "
-                    "and no FOS copy). Run Retrain Matrix from the Session Scoring page (POST /api/services/{service_id}/scoring/retrain) to produce one.",
-                }
-            label_rows = labels_fut.result()
-        labeled_sessions = _reconstruct_labeled_sessions(service_id, label_rows)
-        result = evaluate_from_persisted_scores(labeled_sessions)
-        return {
-            "has_min_samples": True,
-            "min_per_class": _MIN_LABELS_PER_CLASS,
-            "n_good": result.n_good,
-            "n_bad": result.n_bad,
-            "n_neutral": n_neutral,
-            "n_reconstructed": len(labeled_sessions),
-            "n_labels_total": len(label_rows),
-            "auc": round(float(result.auc), 4),
-            "passed": bool(result.passed),
-            "threshold": float(result.pass_threshold),
-            "default_min_auc": float(DEFAULT_MIN_AUC),
-            "matrix_version": matrix.get("version") or matrix_version,
-        }
+                payload = _build_evaluation_result(n_good, n_bad, n_neutral, None, matrix_version, [], [])
+                payload["_section_timings"] = [matrix_timing]
+                return payload
+            label_rows, list_timing = labels_fut.result()
+        labeled_sessions, reconstruct_timing = _timed_call(
+            "scoring-eval:reconstruct", lambda: _reconstruct_labeled_sessions(service_id, label_rows)
+        )
+        payload, compute_timing = _timed_call(
+            "scoring-eval:compute-overall",
+            lambda: _build_evaluation_result(
+                n_good, n_bad, n_neutral, matrix, matrix_version, label_rows, labeled_sessions
+            ),
+        )
+        payload["_section_timings"] = [matrix_timing, list_timing, reconstruct_timing, compute_timing]
+        return payload
 
     return _cached(("scoring-evaluation", service_id, n_good, n_bad, n_neutral), _produce)
 
@@ -1564,7 +1864,6 @@ def scoring_session_events(
 def scoring_evaluation_per_reason(service_id: ServiceId) -> dict:
     """AUC broken down by L1/L2 rule."""
     import backend.scoring as _labels
-    from backend.scoring import evaluate_per_reason
 
     n_good, n_bad, n_neutral = _label_counts(service_id)
     cache_key = ("scoring-evaluation-per-reason", service_id, n_good, n_bad, n_neutral)
@@ -1578,14 +1877,21 @@ def scoring_evaluation_per_reason(service_id: ServiceId) -> dict:
                 "n_bad": n_bad,
                 "buckets": [],
             }
-        labeled_sessions = _reconstruct_labeled_sessions(service_id, _labels.list_labels(service_id))
-        result = evaluate_per_reason(labeled_sessions, min_per_class=_MIN_LABELS_PER_CLASS)
-        result["has_min_samples_overall"] = True
-        result["n_good"] = n_good
-        result["n_bad"] = n_bad
+        label_rows, list_timing = _timed_call("scoring-eval:list-labels", lambda: _labels.list_labels(service_id))
+        labeled_sessions, reconstruct_timing = _timed_call(
+            "scoring-eval:reconstruct", lambda: _reconstruct_labeled_sessions(service_id, label_rows)
+        )
+        result, compute_timing = _timed_call(
+            "scoring-eval:compute-per-reason", lambda: _build_per_reason_result(n_good, n_bad, labeled_sessions)
+        )
+        result["_section_timings"] = [list_timing, reconstruct_timing, compute_timing]
         return result
 
     return _cached(cache_key, _produce)
+
+
+_ORIG_EVALUATION = scoring_evaluation
+_ORIG_EVALUATION_PER_REASON = scoring_evaluation_per_reason
 
 
 def _seal_session_rows(rows: list[dict], service_id: str) -> None:

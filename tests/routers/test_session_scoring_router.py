@@ -2799,3 +2799,161 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         with pytest.raises(RuntimeError, match="reasons ch failed"):
             _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monkeypatch):
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    fake_labels = [{"id": i, "sid": f"good{i}", "label": "good"} for i in range(3)] + [
+        {"id": 10 + i, "sid": f"bad{i}", "label": "bad"} for i in range(3)
+    ]
+    fake_counts = {"good": 3, "bad": 3, "neutral": 0}
+    reconstruct_rows = [
+        {
+            "edge_sid": f"{lbl}{i}",
+            "ts": "2026-12-11 10:00:00",
+            "url": "/",
+            "status": 200,
+            "ip": "198.51.100.1",
+            "ua": "Mozilla/5.0",
+            "edge_score": 10 if lbl == "good" else 90,
+            "edge_cookie_compliance": "ok",
+            "edge_score_reason": "cookie-missing",
+        }
+        for lbl in ("good", "bad")
+        for i in range(3)
+    ]
+    counts = {"counts_by_label": 0, "list_labels": 0, "reconstruct": 0, "ch_reconstruct": 0, "load_matrix": 0}
+    real_reconstruct = _sa._reconstruct_labeled_sessions
+
+    def _counting_counts(_sid: str) -> dict[str, int]:
+        counts["counts_by_label"] += 1
+        return dict(fake_counts)
+
+    def _counting_list(_sid: str, limit: int = 500) -> list[dict]:
+        counts["list_labels"] += 1
+        return list(fake_labels)
+
+    def _counting_reconstruct(service_id: str, labels: list[dict]):
+        counts["reconstruct"] += 1
+        return real_reconstruct(service_id, labels)
+
+    def _counting_matrix(_sid: str) -> dict:
+        counts["load_matrix"] += 1
+        return {"version": "v-dedup", "transitions": {}}
+
+    def _fake_query_logs(_sid: str, sql: str, _params=()):
+        if "WHERE edge_sid IN" in sql:
+            counts["ch_reconstruct"] += 1
+            return list(reconstruct_rows)
+        if "GROUPING SETS" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 6, "scored_rows": 6}]
+        if "ORDER BY edge_score DESC" in sql:
+            return []
+        if "ARRAY JOIN" in sql:
+            return [{"reason": "cookie-missing", "count": 6}]
+        raise AssertionError(f"Unexpected SQL: {sql}")
+
+    def _strip_meta(payload: dict) -> dict:
+        return {k: v for k, v in payload.items() if not k.startswith("_")}
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    monkeypatch.setattr(_sa, "_load_matrix", _counting_matrix)
+    monkeypatch.setattr(_sa, "_reconstruct_labeled_sessions", _counting_reconstruct)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"scoring": {"matrix_version": "v-dedup"}})
+
+    with (
+        patch("backend.scoring.counts_by_label", side_effect=_counting_counts),
+        patch("backend.scoring.list_labels", side_effect=_counting_list),
+    ):
+        _ss._analytics_cache.clear()
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        comp = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dedup", since_hours=24)
+
+        assert counts == {
+            "counts_by_label": 1,
+            "list_labels": 1,
+            "reconstruct": 1,
+            "ch_reconstruct": 1,
+            "load_matrix": 1,
+        }
+
+        comp_sections = {t["section"] for t in comp["_section_timings"]}
+        assert {
+            "top_flagged",
+            "agg",
+            "reasons",
+            "l2_enforce",
+            "evaluation_pair",
+            "scoring-eval:label-counts",
+            "scoring-eval:load-matrix",
+            "scoring-eval:list-labels",
+            "scoring-eval:reconstruct",
+            "scoring-eval:compute-overall",
+            "scoring-eval:compute-per-reason",
+        }.issubset(comp_sections)
+        assert {t["section"] for t in comp["evaluation"]["_section_timings"]} >= {
+            "scoring-eval:label-counts",
+            "scoring-eval:load-matrix",
+            "scoring-eval:list-labels",
+            "scoring-eval:reconstruct",
+            "scoring-eval:compute-overall",
+            "scoring-evaluation",
+        }
+        assert {t["section"] for t in comp["evaluation_per_reason"]["_section_timings"]} >= {
+            "scoring-eval:label-counts",
+            "scoring-eval:list-labels",
+            "scoring-eval:reconstruct",
+            "scoring-eval:compute-per-reason",
+            "scoring-evaluation-per-reason",
+        }
+
+        # Exact parity with standalone endpoints.
+        _ss._analytics_cache.clear()
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        standalone_eval = _ss.scoring_evaluation(request=_fake_request(None), service_id="svc-dedup")
+        _ss._analytics_cache.clear()
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        standalone_reason = _ss.scoring_evaluation_per_reason(service_id="svc-dedup")
+        assert _strip_meta(comp["evaluation"]) == _strip_meta(standalone_eval)
+        assert _strip_meta(comp["evaluation_per_reason"]) == _strip_meta(standalone_reason)
+
+        # Warm evaluation + cold per-reason skips _load_matrix.
+        for k in list(counts):
+            counts[k] = 0
+        _ss._analytics_cache.clear()
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        _ss.scoring_evaluation(request=_fake_request(None), service_id="svc-dedup")
+        for k in list(counts):
+            counts[k] = 0
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        monkeypatch.setattr(_sa, "scoring_score_distribution", lambda **_kw: {"rows": []})
+        monkeypatch.setattr(_sa, "scoring_compliance_breakdown", lambda **_kw: {"rows": []})
+        monkeypatch.setattr(_sa, "scoring_latency_timeseries", lambda **_kw: {"rows": [], "has_latency": False})
+        monkeypatch.setattr(_sa, "scoring_health", lambda **_kw: {"since_hours": 24})
+        partial = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dedup", since_hours=24)
+        assert counts["load_matrix"] == 0
+        assert counts["list_labels"] == 1
+        assert counts["reconstruct"] == 1
+        assert counts["ch_reconstruct"] == 1
+        assert _strip_meta(partial["evaluation"]) == _strip_meta(standalone_eval)
+        assert _strip_meta(partial["evaluation_per_reason"]) == _strip_meta(standalone_reason)
+
+        # Cold evaluation with missing matrix + warm per-reason skips list_labels and reconstruct.
+        _ss._analytics_cache.clear()
+        _ss._reconstruct_labeled_sessions_cache.clear()
+        _ss.scoring_evaluation_per_reason(service_id="svc-dedup")
+        for k in list(counts):
+            counts[k] = 0
+        monkeypatch.setattr(_sa, "_load_matrix", lambda _sid: None)
+        missing = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dedup", since_hours=24)
+        assert counts["list_labels"] == 0
+        assert counts["reconstruct"] == 0
+        assert counts["ch_reconstruct"] == 0
+        assert "matrix" in missing["evaluation"]["error"].lower()
+        assert _strip_meta(missing["evaluation_per_reason"]) == _strip_meta(standalone_reason)
