@@ -1194,9 +1194,14 @@ def _base_sql(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({detection.prewhere}){where_filter}"
             )
         else:
+            entity_sample = (
+                f" AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
+                if insight_id == "low_and_slow" and row_sample_stride > 1
+                else ""
+            )
             from_clause = (
                 f"FROM request_facts PREWHERE {detection.prewhere} WHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{entity_sample}{row_filter}"
             )
     else:
         where_clause = f" WHERE ({detection.row_filter})" if detection.row_filter else ""

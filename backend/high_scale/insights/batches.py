@@ -938,10 +938,11 @@ def _build_latency_dim(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     proj: list[tuple[str, str]] = [("elapsed", COLUMNS["elapsed"])]
     sets: list[str] = []
@@ -986,7 +987,7 @@ def _build_latency_dim(
     g_reg = "grouping(server_region)" if "region_latency" in active else "toUInt8(1)"
     g_city = "grouping(city)" if "city_latency_regressions" in active else "toUInt8(1)"
     ottfb_sel = (
-        "if(countIf(is_w AND ottfb IS NOT NULL) >= 20, round(quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL) / 1000.0, 0), NULL) AS ottfb_p95"
+        f"if(countIf(is_w AND ottfb IS NOT NULL){w_scale} >= 20, round(quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL) / 1000.0, 0), NULL) AS ottfb_p95"
         if "region_latency" in active
         else "CAST(NULL AS Nullable(Float64)) AS ottfb_p95"
     )
@@ -1859,6 +1860,7 @@ def _build_origin_perf(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     proj = [
         ("ottfb", COLUMNS["ottfb"]),
@@ -1867,7 +1869,7 @@ def _build_origin_perf(
     ]
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     cte, source = _base_cte(
         "origin_perf",

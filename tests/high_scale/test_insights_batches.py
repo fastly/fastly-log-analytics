@@ -2223,3 +2223,434 @@ def test_insights_row_count_sampling_chdb_equivalence() -> None:
         for key in ((0, ip_keep), (1, fp_keep)):
             assert sampled_rows[key] == exact_rows[key]
         assert int(sampled_rows[(1, fp_keep)]["diversity"]) == 3
+
+
+def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: [*ALL_FIELDS, "edge"])
+    hs_dashboard._header_metrics_cache._cache.clear()
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_1h = end - timedelta(hours=1)
+    start_24h = end - timedelta(hours=24)
+
+    def _seed(client: Any, sid: str, *, total_rows: int, earliest: datetime, latest: datetime) -> None:
+        hs_dashboard._header_metrics_cache.set(
+            (sid, client_cache_token(client)),
+            {
+                "request": {
+                    "total_rows": total_rows,
+                    "earliest_log_at": earliest.isoformat(),
+                    "latest_log_at": latest.isoformat(),
+                }
+            },
+        )
+
+    class _RealBatchFakeClient(_BatchFakeClient):
+        def __init__(self) -> None:
+            super().__init__(rows={"batch_origin_perf": [{"ok": 1}]})
+            self._http = SimpleNamespace(_transport=object())
+
+    def _run_window(
+        client: _RealBatchFakeClient,
+        sid: str,
+        *,
+        window_hours: float,
+        baseline_hours: float = 12.0,
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        evaluator._INSIGHTS_CACHE.clear()
+        evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+        evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+        evaluator._INSIGHTS_LAST_RESULT.clear()
+        evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+        svc = SimpleNamespace(service_id=sid, client=client)
+        b_start = end - timedelta(hours=window_hours + baseline_hours)
+        req = InsightsRequest(window_size_hrs=window_hours, baseline_hours=baseline_hours)
+        evaluator.insights_endpoint(svc, req, b_start.isoformat(), end.isoformat(), False)  # type: ignore[arg-type]
+        return client.queries()
+
+    try:
+        # (a) <= 1.5M est rows in 1h stays exact (stride=1) across all 5 targets
+        exact_client = _RealBatchFakeClient()
+        _seed(exact_client, "svc-rem-row-exact-1h", total_rows=28_800_000, earliest=start_24h, latest=end)
+        exact_q = _run_window(exact_client, "svc-rem-row-exact-1h", window_hours=1.0)
+
+        shield_exact = exact_q["shield_path_degradation"][0]
+        assert "toDateTime(" not in shield_exact
+        assert "sumIf(_sample_weight, is_w) AS w_cnt" in shield_exact
+
+        crawler_exact = exact_q["crawler_disparity"][0]
+        crawler_exact_site = crawler_exact.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+        assert "toDateTime(" not in crawler_exact_site
+        assert "sumIf(_sample_weight, is_w) AS w_cnt" in crawler_exact
+        assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in crawler_exact
+
+        low_exact = exact_q["low_and_slow"][0]
+        assert "toDateTime(" not in low_exact
+        assert "cityHash64(" not in low_exact
+
+        lat_exact = exact_q["batch_latency_dim"][0]
+        assert "toDateTime(" not in lat_exact
+        assert "countIf(is_w) AS w_total" in lat_exact
+        assert "if(countIf(is_w AND ottfb IS NOT NULL) >= 20," in lat_exact
+
+        orig_exact = exact_q["batch_origin_perf"][0]
+        assert "toDateTime(" not in orig_exact
+        assert "countIf(is_w) AS w_reqs" in orig_exact
+        assert "countIf(is_w AND oconnect_ms IS NOT NULL) AS ts_w_total" in orig_exact
+
+        # (b) <= 1.5M est rows in 24h keeps shield_path_degradation & crawler_disparity exact
+        exact_24h_client = _RealBatchFakeClient()
+        _seed(exact_24h_client, "svc-rem-row-exact-24h", total_rows=1_000_000, earliest=start_24h, latest=end)
+        exact_24h_q = _run_window(exact_24h_client, "svc-rem-row-exact-24h", window_hours=24.0)
+        assert "toDateTime(" not in exact_24h_q["shield_path_degradation"][0]
+        assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["shield_path_degradation"][0]
+        assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["crawler_disparity"][0]
+        assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in exact_24h_q["crawler_disparity"][0]
+
+        # (c) 21M est rows in 1h escalates to stride=20 across all 5 targets
+        dense_client = _RealBatchFakeClient()
+        _seed(dense_client, "svc-rem-row-21m-1h", total_rows=504_000_000, earliest=start_24h, latest=end)
+        dense_q = _run_window(dense_client, "svc-rem-row-21m-1h", window_hours=1.0)
+
+        shield_sql = dense_q["shield_path_degradation"][0]
+        shield_base = shield_sql.split("shield_logs AS (")[0]
+        shield_logs = shield_sql.split("shield_logs AS (")[1].split("joined AS (")[0]
+        shield_base_wins = _RANGE_RE_INS.findall(shield_base)
+        shield_logs_wins = _RANGE_RE_INS.findall(shield_logs)
+        assert shield_base_wins and shield_base_wins == shield_logs_wins
+        assert sum(int(b) - int(a) for a, b in shield_base_wins) == 180
+        assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
+
+        crawler_sql = dense_q["crawler_disparity"][0]
+        crawler_site = crawler_sql.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+        crawler_site_wins = _RANGE_RE_INS.findall(crawler_site)
+        assert crawler_site_wins
+        assert sum(int(b) - int(a) for a, b in crawler_site_wins) == 180
+        assert ") * 20, 1)" in crawler_site
+        assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in crawler_sql
+        assert "sumIf(coalesce(resp_bytes, 0), is_w) * 20 AS w_b" in crawler_sql
+
+        low_sql = dense_q["low_and_slow"][0]
+        assert "toDateTime(" not in low_sql
+        assert "intDiv(toUnixTimestamp(event_timestamp)" not in low_sql
+        assert "cityHash64(client_ip) % 20 = 0" in low_sql
+
+        lat_sql = dense_q["batch_latency_dim"][0]
+        lat_wins = _RANGE_RE_INS.findall(lat_sql)
+        assert len(lat_wins) == 2 and lat_wins[0] == lat_wins[1]
+        assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
+        assert "countIf(is_w) * 20 AS w_total" in lat_sql
+        assert "if(countIf(is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_sql
+
+        orig_sql = dense_q["batch_origin_perf"][0]
+        orig_wins = _RANGE_RE_INS.findall(orig_sql)
+        assert orig_wins
+        assert sum(int(b) - int(a) for a, b in orig_wins) == 180
+        assert "countIf(is_w) * 20 AS w_reqs" in orig_sql
+        assert "countIf(is_w AND oconnect_ms IS NOT NULL) * 20 AS ts_w_total" in orig_sql
+
+        # (d) Direct checks: max(window_stride, row_sample_stride) and unweighted standalone paths
+        lat_max_20, _ = batches._build_latency_dim(
+            {"pop_latency_regression", "region_latency"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            row_sample_stride=20,
+        )
+        assert "countIf(is_w) * 20 AS w_total" in lat_max_20
+        assert "if(countIf(is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_max_20
+
+        lat_max_12, _ = batches._build_latency_dim(
+            {"pop_latency_regression", "region_latency"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=168.0,
+            row_sample_stride=5,
+        )
+        assert "countIf(is_w) * 12 AS w_total" in lat_max_12
+
+        orig_max_20, _ = batches._build_origin_perf(
+            {"origin_latency_spike"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            row_sample_stride=20,
+        )
+        assert "countIf(is_w) * 20 AS w_reqs" in orig_max_20
+        assert "countIf(is_w AND oconnect_ms IS NOT NULL) * 20 AS ts_w_total" in orig_max_20
+
+        shield_unweighted = sql_queries._base_sql(
+            sql_queries.DETECTIONS["shield_path_degradation"],
+            "shield_path_degradation",
+            window_hours=1.0,
+            window_start=start_1h,
+            window_end=end,
+            weight_counts=False,
+            constant_sample_weight=True,
+            row_sample_stride=20,
+        )
+        assert "countIf(is_w) * 20 AS w_cnt" in shield_unweighted
+
+        crawler_unweighted = sql_queries._base_sql(
+            sql_queries.DETECTIONS["crawler_disparity"],
+            "crawler_disparity",
+            window_hours=1.0,
+            window_start=start_1h,
+            window_end=end,
+            weight_counts=False,
+            constant_sample_weight=True,
+            row_sample_stride=20,
+        )
+        assert "countIf(is_w) * 20 AS w_cnt" in crawler_unweighted
+
+        low_168 = sql_queries._base_sql(
+            sql_queries.DETECTIONS["low_and_slow"],
+            "low_and_slow",
+            baseline_hours=168.0,
+            window_hours=1.0,
+            baseline_start=start_1h - timedelta(hours=168),
+            window_start=start_1h,
+            window_end=end,
+            row_sample_stride=20,
+        )
+        assert "cityHash64(client_ip) % 20 = 0" in low_168
+        assert "event_timestamp >= {window_start:DateTime64(3)} OR ((event_timestamp >= toDateTime(" in low_168
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    # Align start to a 5-minute block divisible by 20 so fallback modulo sampling selects window rows deterministically.
+    base_ts = int(datetime(2026, 12, 20, 11, 0, tzinfo=UTC).timestamp())
+    start = datetime.fromtimestamp(base_ts - ((base_ts // 300) % 20) * 300, tz=UTC)
+    end = start + timedelta(hours=1)
+    b_start = start - timedelta(hours=12)
+    fx = _Fixture()
+
+    # 1. shield_path_degradation: 2 edge rows in window with sample_prob=0.4 (weight=2.5 => 5.0 exact, 100.0 at stride=20)
+    shield_rows: list[dict[str, Any]] = []
+    for i in range(5):
+        rid = f"sb-rid-{i}"
+        ts = b_start + timedelta(minutes=10 + i)
+        shield_rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb="30000"))
+        shield_rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"ss-b-{i}", prid=rid, ottfb="20000"))
+    for i in range(2):
+        rid = f"sw-rid-{i}"
+        ts = start + timedelta(seconds=10 + i)
+        shield_rows.append(
+            fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb="270000", sample_prob="0.4")
+        )
+        shield_rows.append(
+            fx.request(ts, "/item", pop="SJC", edge="0", rid=f"ss-w-{i}", prid=rid, ottfb="20000", sample_prob="0.4")
+        )
+    fx.insert("request_facts", "request", shield_rows)
+
+    # 2. crawler_disparity: 7 bot rows with sample_prob=0.5 (guard passes: 7*2*4=56>=50; exact w_cnt=14<50, stride=20 => 280)
+    fx.insert(
+        "request_facts",
+        "request",
+        [
+            fx.request(
+                start + timedelta(seconds=20 + i),
+                "/doc",
+                ua="GPTBot/1.0 (+https://openai.com/gptbot)",
+                resp_bytes="1000",
+                sample_prob="0.5",
+            )
+            for i in range(7)
+        ],
+    )
+
+    # 3. batch_latency_dim: 50 baseline rows, 2 window rows with elapsed + ottfb
+    lat_rows = [
+        fx.request(b_start + timedelta(minutes=20 + i), "/lat", server_region="us-east-1", elapsed="100000")
+        for i in range(50)
+    ] + [
+        fx.request(
+            start + timedelta(seconds=30 + i),
+            "/lat",
+            server_region="us-east-1",
+            elapsed="500000",
+            ottfb="250000",
+        )
+        for i in range(2)
+    ]
+    fx.insert("request_facts", "request", lat_rows)
+
+    # 4. batch_origin_perf: 1 baseline row + 1 window row with ottfb & oconnect_ms
+    fx.insert(
+        "request_facts",
+        "request",
+        [
+            fx.request(b_start + timedelta(minutes=30), "/orig", ottfb="50000", oconnect_ms="10"),
+            fx.request(start + timedelta(seconds=40), "/orig", ottfb="300000", oconnect_ms="20"),
+        ],
+    )
+
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        helper = EmbeddedInsightClient(db)
+
+        def _pick_hash(prefix: str, *, want_zero: bool, stride: int = 20) -> str:
+            for idx in range(500):
+                val = f"{prefix}{idx}"
+                r = helper.execute(f"SELECT toUInt64(cityHash64('{val}') % {stride}) AS m", {})
+                if (int(r[0]["m"]) == 0) == want_zero:
+                    return val
+            raise AssertionError(f"Could not find hash match for {prefix}, want_zero={want_zero}")
+
+        # 5. low_and_slow: entity-hash parity for exact per-IP hits, distinct_paths, span_s, rps
+        ip_keep = _pick_hash("198.51.110.", want_zero=True)
+        ip_drop = _pick_hash("198.51.111.", want_zero=False)
+        probe_urls = ["/.env", "/.git/config", "/wp-admin"]
+        low_rows: list[dict[str, Any]] = []
+        for ip in (ip_keep, ip_drop):
+            for idx in range(6):
+                low_rows.append(fx.request(start + timedelta(seconds=idx * 240), probe_urls[idx % 3], ip=ip))
+        fx.insert("request_facts", "request", low_rows)
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+
+        params = {
+            "service_id": SERVICE,
+            "baseline_start": b_start,
+            "window_start": start,
+            "window_end": end,
+            "baseline_hours": 12.0,
+            "window_hours": 1.0,
+            "probe_regex": r"(\.env|\.git|wp-admin)",
+        }
+
+        # shield_path_degradation (window_start/end omitted in _base_sql so fallback modulo selects our 2 rows)
+        shield_exact = client.execute(
+            sql_queries._base_sql(
+                sql_queries.DETECTIONS["shield_path_degradation"],
+                "shield_path_degradation",
+                weight_counts=True,
+                row_sample_stride=1,
+            ),
+            params,
+        )
+        shield_scaled = client.execute(
+            sql_queries._base_sql(
+                sql_queries.DETECTIONS["shield_path_degradation"],
+                "shield_path_degradation",
+                weight_counts=True,
+                row_sample_stride=20,
+            ),
+            params,
+        )
+        assert float(shield_exact[0]["w_cnt"]) == pytest.approx(5.0)
+        assert float(shield_scaled[0]["w_cnt"]) == pytest.approx(100.0)
+        assert float(shield_scaled[0]["b_p50"]) == pytest.approx(10.0)
+        assert float(shield_scaled[0]["w_p50"]) == pytest.approx(250.0)
+
+        # crawler_disparity
+        crawler_exact = client.execute(
+            sql_queries._base_sql(
+                sql_queries.DETECTIONS["crawler_disparity"],
+                "crawler_disparity",
+                weight_counts=True,
+                row_sample_stride=1,
+            ),
+            params,
+        )
+        crawler_scaled = client.execute(
+            sql_queries._base_sql(
+                sql_queries.DETECTIONS["crawler_disparity"],
+                "crawler_disparity",
+                weight_counts=True,
+                row_sample_stride=20,
+            ),
+            params,
+        )
+        assert crawler_exact == []
+        assert len(crawler_scaled) == 1
+        assert float(crawler_scaled[0]["w_crawls"]) == pytest.approx(280.0)
+        assert float(crawler_scaled[0]["w_bytes"]) == pytest.approx(140_000.0)
+
+        # batch_latency_dim (includes ottfb_p95 threshold scaling fix)
+        lat_exact_sql, _ = batches._build_latency_dim(
+            {"region_latency"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        lat_scaled_sql, _ = batches._build_latency_dim(
+            {"region_latency"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        assert client.execute(lat_exact_sql, params) == []
+        lat_rows_out = client.execute(lat_scaled_sql, params)
+        assert len(lat_rows_out) == 1
+        assert lat_rows_out[0]["server_region"] == "us-east-1"
+        assert int(lat_rows_out[0]["w_total"]) == 40
+        assert int(lat_rows_out[0]["b_total"]) == 50
+        assert float(lat_rows_out[0]["ottfb_p95"]) == pytest.approx(250.0)
+
+        # batch_origin_perf
+        orig_exact_sql, _ = batches._build_origin_perf(
+            {"origin_latency_spike"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=1,
+        )
+        orig_scaled_sql, _ = batches._build_origin_perf(
+            {"origin_latency_spike"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        orig_exact_rows = {(int(r["g_url"]), r["w_url"]): r for r in client.execute(orig_exact_sql, params)}
+        orig_scaled_rows = {(int(r["g_url"]), r["w_url"]): r for r in client.execute(orig_scaled_sql, params)}
+        assert set(orig_exact_rows) == {(1, "")}
+        assert set(orig_scaled_rows) == {(1, ""), (0, "/orig"), (0, "/lat"), (0, "/item")}
+        assert int(orig_scaled_rows[(1, "")]["w_reqs"]) == 140
+        assert int(orig_scaled_rows[(1, "")]["ts_w_total"]) == 20
+        assert int(orig_scaled_rows[(1, "")]["ts_b_total"]) == 1
+        assert int(orig_scaled_rows[(0, "/orig")]["w_reqs"]) == 20
+        assert int(orig_scaled_rows[(0, "/orig")]["ts_w_total"]) == 20
+        assert int(orig_scaled_rows[(0, "/orig")]["ts_b_total"]) == 0
+        assert int(orig_scaled_rows[(0, "/lat")]["w_reqs"]) == 40
+        assert int(orig_scaled_rows[(0, "/item")]["w_reqs"]) == 80
+
+        # low_and_slow: exact per-IP parity with zero thinning
+        low_exact_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["low_and_slow"],
+            "low_and_slow",
+            baseline_hours=12.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=start,
+            window_end=end,
+            weight_counts=True,
+            row_sample_stride=1,
+        )
+        low_sampled_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["low_and_slow"],
+            "low_and_slow",
+            baseline_hours=12.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=start,
+            window_end=end,
+            weight_counts=True,
+            row_sample_stride=20,
+        )
+        low_exact_rows = {r["ip"]: r for r in client.execute(low_exact_sql, params)}
+        low_sampled_rows = {r["ip"]: r for r in client.execute(low_sampled_sql, params)}
+        assert set(low_exact_rows) == {ip_keep, ip_drop}
+        assert set(low_sampled_rows) == {ip_keep}
+        assert low_sampled_rows[ip_keep] == low_exact_rows[ip_keep]
