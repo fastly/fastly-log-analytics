@@ -763,6 +763,12 @@ def _evaluate(
             unsampled_real_ch = (
                 is_real_ch and not os.getenv("PYTEST_CURRENT_TEST") and bool(history) and not sampling_meta
             )
+            row_sampled_ids = {
+                "impossible_distance",
+                "shield_path_degradation",
+                "crawler_disparity",
+                "low_and_slow",
+            }
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -773,12 +779,12 @@ def _evaluate(
                 window_end=now,
                 weight_counts=(not unsampled_real_ch),
                 constant_sample_weight=unsampled_real_ch,
-                row_sample_stride=row_sample_stride if definition.id == "impossible_distance" else 1,
+                row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
                 row_sample_exact=(
                     est_window_rows is not None
                     and row_sample_stride == 1
                     and window_hours <= 24.0
-                    and definition.id == "impossible_distance"
+                    and definition.id in row_sampled_ids
                 ),
             )
         if filter_clause:
