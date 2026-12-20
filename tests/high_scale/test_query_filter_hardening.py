@@ -5736,3 +5736,126 @@ def test_console_timestamp_pushdown_matches_reference_in_clickhouse(literal: str
         assert not_actual == not_expected, f"NOT op={op} literal={literal} sql={not_rewritten}"
     finally:
         db.close()
+
+
+@pytest.mark.no_postgres
+def test_table_filters_uses_key_subcolumn_and_keeps_custom_fields_lazy(tmp_path) -> None:
+    from chdb import session as chdb
+
+    from backend.high_scale.query import _rewrite_console_sql_with_canonicals, _table_filters
+
+    scope = _table_filters("svc1", "2026-12-20T19:12:59.349Z", "2026-12-20T19:15:00.000Z", {"request_facts": "request"})
+    assert scope is not None
+    assert "custom_fields.key_ts_ms" in scope
+    assert "ts_ms\\'" not in scope
+    assert "custom_fields['ts_ms']" not in scope
+
+    end_only_scope = _table_filters("svc1", None, "2026-12-20T19:15:00.000Z", {"request_facts": "request"})
+    assert end_only_scope is not None
+    assert "custom_fields.key_ts_ms" in end_only_scope
+    assert "ts_ms\\'" not in end_only_scope
+    assert "custom_fields['ts_ms']" not in end_only_scope
+
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id LowCardinality(String), domain LowCardinality(String), "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "batch_id UUID, url String, custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() "
+            "PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+            "SETTINGS index_granularity = 8192, "
+            "map_serialization_version = 'with_buckets', "
+            "map_serialization_version_for_zero_level_parts = 'with_buckets', "
+            "map_buckets_strategy = 'constant', max_buckets_in_map = 64, map_buckets_min_avg_size = 0"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('svc1', 'request', '00000000-0000-0000-0000-000000000001', 'visible')"
+        )
+        base_ms = 1797793979000  # 2026-12-20T19:12:59.000Z
+        edge_rows = [
+            ("before_348", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 348}')"),
+            ("at_349", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 349}')"),
+            ("missing_ts", "2026-12-20 19:12:59.000", "map('status','200')"),
+            ("invalid_ts", "2026-12-20 19:12:59.000", "map('ts_ms','abc')"),
+            ("below_range", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms - 1}')"),
+            ("above_range", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 1000}')"),
+            ("frac_348", "2026-12-20 19:12:59.348", f"map('ts_ms','{base_ms + 900}')"),
+            ("frac_349", "2026-12-20 19:12:59.349", f"map('ts_ms','{base_ms + 100}')"),
+            ("end_at_000", "2026-12-20 19:15:00.000", f"map('ts_ms','{base_ms + 121000}')"),
+            ("end_at_001", "2026-12-20 19:15:00.000", f"map('ts_ms','{base_ms + 121001}')"),
+        ]
+        values = ", ".join(
+            f"('svc1', generateUUIDv4(), '{ts}', 'visible', '00000000-0000-0000-0000-000000000001', '{u}', {m})"
+            for u, ts, m in edge_rows
+        )
+        db.query(f"INSERT INTO request_facts VALUES {values}")
+        db.query(
+            "INSERT INTO request_facts "
+            "SELECT 'svc1', generateUUIDv4(), "
+            "toDateTime64('2026-12-20 19:13:00.000', 3, 'UTC') + toIntervalSecond(number % 60), "
+            "'visible', toUUID('00000000-0000-0000-0000-000000000001'), "
+            "concat('/p/', toString(number)), "
+            "map('ts_ms', toString(1797793980000 + (number % 60) * 1000), 'status', '200') "
+            "FROM numbers(24576)"
+        )
+        db.query("OPTIMIZE TABLE request_facts FINAL")
+
+        # Verify exact row parity on the edge rows against reference REQUEST_TIMESTAMP_SQL.
+        start_lit = "toDateTime64('2026-12-20 19:12:59.349', 3, 'UTC')"
+        end_lit = "toDateTime64('2026-12-20 19:15:00.000', 3, 'UTC')"
+        ref_sql = (
+            f"SELECT url FROM request_facts WHERE url NOT LIKE '/p/%' "
+            f"AND {hs_query.REQUEST_TIMESTAMP_SQL} >= {start_lit} "
+            f"AND {hs_query.REQUEST_TIMESTAMP_SQL} <= {end_lit} ORDER BY url"
+        )
+        expected = [json.loads(ln)["url"] for ln in str(db.query(ref_sql, "JSONEachRow")).splitlines() if ln.strip()]
+
+        user_sql = "SELECT * FROM logs WHERE timestamp >= '2026-12-20T19:12:59.349Z' ORDER BY timestamp DESC LIMIT 100"
+        rewritten, _ = _rewrite_console_sql_with_canonicals(
+            user_sql, svc_table="svc1", names={"request_facts": "request_facts"}
+        )
+        parity_sql = "SELECT url FROM request_facts WHERE url NOT LIKE '/p/%' ORDER BY url"
+        actual = [
+            json.loads(ln)["url"]
+            for ln in str(
+                db.query(
+                    f"{parity_sql} SETTINGS additional_table_filters = {scope}",
+                    "JSONEachRow",
+                )
+            ).splitlines()
+            if ln.strip()
+        ]
+        assert actual == expected
+        assert actual == ["at_349", "end_at_000", "frac_349"]
+
+        # Verify EXPLAIN keeps custom_fields in LazilyReadFromMergeTree for both sub-second and whole-second queries.
+        for label, inner_sql, atf in (
+            ("subsec", rewritten, scope),
+            (
+                "whole",
+                "SELECT * FROM request_facts WHERE event_timestamp >= toDateTime64('2026-12-20 19:12:59.000', 3, 'UTC') ORDER BY event_timestamp DESC LIMIT 100",
+                end_only_scope,
+            ),
+        ):
+            explain = str(
+                db.query(
+                    f"EXPLAIN SELECT * FROM ({inner_sql}) LIMIT 100 "
+                    f"SETTINGS optimize_read_in_order = 1, additional_table_filters = {atf}",
+                    "TabSeparated",
+                )
+            )
+            lazy_line = next((ln for ln in explain.splitlines() if "Lazily read columns:" in ln), "")
+            assert "custom_fields" in lazy_line, f"{label} eagerly read custom_fields:\n{explain}"
+    finally:
+        db.close()
