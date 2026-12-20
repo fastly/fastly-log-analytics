@@ -211,32 +211,35 @@ function popLatency(result: RollupResult, body: OriginRollupBody): OriginPopLate
 /** Whether the series bucket needs the per-minute `series1` rows: it doesn't tile 5 minutes. */
 const minuteSeries = (body: OriginRollupBody) => (body.bucket_minutes ?? 5) % 5 !== 0;
 
+function allOriginSeriesKnown(values: Iterable<RollupAgg> | null | undefined): boolean {
+  for (const agg of values ?? []) {
+    if (!cacheOutcomesKnown(agg) || agg.missRequestsKnown !== true) return false;
+  }
+  return true;
+}
+
 /**
- * The origin latency series of `buildOriginTimeseriesSql` per bucket, and per
- * path leg when split, from the `series5` `origin` histograms (`series1` for
- * buckets that don't tile 5 minutes): TTFB counts rows with an origin latency
- * and TTLB rows with an OTTLB, as raw does. The unsplit 5-minute OTTLB series
- * reads the overall histograms, which older summaries carry too; every row has
- * a leg row, so the legs sum to it. Which rows have an origin latency depends on
- * their cache state, so a leg series an older producer classified reads raw.
+ * The origin TTFB latency series of `buildOriginTimeseriesSql` per bucket, and
+ * per path leg when split, from the `series5` `origin` histograms (`series1`
+ * for buckets that don't tile 5 minutes). OTTLB series return null so raw SQL
+ * supplies exact miss counts conditioned on `ottlb IS NOT NULL`. Older
+ * summaries lacking `miss_requests` or v2 cache classification on `origin`
+ * series rows also return null.
  */
 function latencySeries(result: RollupResult, body: OriginRollupBody): OriginTimeseriesSection | null {
   const metric = body.timeseries_metric === "ttlb" ? "ttlb" : "ttfb";
+  if (metric === "ttlb") return null;
   const percentile = body.timeseries_percentile ?? "p95";
   const bucketMinutes = body.bucket_minutes ?? 5;
   const group = minuteSeries(body) ? "series1" : "series5";
-  if (metric === "ttlb" && !body.split_by_leg && group === "series5") {
-    return ottlbSeries(result, bucketMinutes, percentile);
-  }
   if (!result.rollup.present?.has(`${group}/origin`)) return null;
   const rebucketed = rebucketSeries(result.rollup, "origin", bucketMinutes * 60_000, group);
-  if (!rebucketed || ![...rebucketed.values()].every((buckets) => allCacheOutcomesKnown(buckets.values()))) return null;
-  const key = metric === "ttlb" ? "ottlb" : "ttfb";
+  if (!rebucketed || ![...rebucketed.values()].every((buckets) => allOriginSeriesKnown(buckets.values()))) return null;
   const q = PERCENTILES[percentile] ?? 0.95;
   const point = (t: number, agg: RollupAgg, leg?: string): OriginTimeseriesPoint[] => {
-    const count = agg.hists[key]?.count() ?? 0;
+    const count = agg.hists.ttfb?.count() ?? 0;
     if (!count) return [];
-    const p: OriginTimeseriesPoint = { time: new Date(t).toISOString(), miss_count: count, value: ms(agg.hists[key], q) };
+    const p: OriginTimeseriesPoint = { time: new Date(t).toISOString(), miss_count: agg.missRequests, value: ms(agg.hists.ttfb, q) };
     if (leg !== undefined) p.edge = legValue(leg);
     return [p];
   };
@@ -247,20 +250,6 @@ function latencySeries(result: RollupResult, body: OriginRollupBody): OriginTime
       return agg ? point(t, agg, leg) : [];
     })
     : point(t, sumAggs([...rebucketed.values()].flatMap((buckets) => buckets.get(t) ?? []))));
-  return { has_data: series.length > 0, series };
-}
-
-/** The OTTLB series of `buildOriginTimeseriesSql` from the overall `series5` histograms. */
-function ottlbSeries(result: RollupResult, bucketMinutes: number, percentile: string): OriginTimeseriesSection | null {
-  const rebucketed = rebucketSeries(result.rollup, "overall", bucketMinutes * 60_000);
-  if (!rebucketed) return null;
-  const q = PERCENTILES[percentile] ?? 0.95;
-  const series: OriginTimeseriesPoint[] = [...rebucketed.get("") ?? []]
-    .sort((a, b) => a[0] - b[0])
-    .flatMap(([t, agg]) => {
-      const count = agg.hists.ottlb?.count() ?? 0;
-      return count ? [{ time: new Date(t).toISOString(), miss_count: count, value: ms(agg.hists.ottlb, q) }] : [];
-    });
   return { has_data: series.length > 0, series };
 }
 
@@ -508,13 +497,14 @@ export const ORIGIN_SUMMARY_SPEC = defineSummarySpec({
   only: {
     ...ORIGIN_ONLY_BASE,
     requests: [...ORIGIN_ONLY_BASE.requests, "series5"],
+    miss_requests: [...ORIGIN_ONLY_BASE.miss_requests, "series5"],
     [CACHE_V2_COLUMN]: ["origin", "urls", "series5"],
     ttfb_hist: ["dims", "origin", "urls", "series5"],
-    ottlb_hist: ["origin", "series5"],
+    ottlb_hist: ["origin"],
   },
   fields: {
     ...ORIGIN_FIELDS_BASE,
-    series5: ["origin", "overall"],
+    series5: ["origin"],
   },
 });
 
@@ -525,9 +515,10 @@ export const ORIGIN_MINUTE_SUMMARY_SPEC = defineSummarySpec({
   only: {
     ...ORIGIN_ONLY_BASE,
     requests: [...ORIGIN_ONLY_BASE.requests, "series1"],
+    miss_requests: [...ORIGIN_ONLY_BASE.miss_requests, "series1"],
     [CACHE_V2_COLUMN]: ["origin", "urls", "series1"],
     ttfb_hist: ["dims", "origin", "urls", "series1"],
-    ottlb_hist: ["origin", "series1"],
+    ottlb_hist: ["origin"],
   },
   fields: {
     ...ORIGIN_FIELDS_BASE,
@@ -560,11 +551,10 @@ export async function originFromRollup(
       : ORIGIN_SUMMARY_SPEC)
     : spec;
   const sections = new Set(body.sections ?? []);
-  const needSeriesOrigin = sections.has("timeseries") &&
-    ((body.timeseries_metric ?? "ttfb") !== "ttlb" || Boolean(body.split_by_leg) || minuteSeries(body));
+  const needSeriesOrigin = sections.has("timeseries");
   const seriesGroup = minuteSeries(body) ? "series1" : "series5";
   const bucketMs = sections.has("timeseries") ? (body.bucket_minutes ?? 5) * 60_000 : 0;
-  const acceptPartId = `origin-v4:${[...sections].sort().join(",")}:${needSeriesOrigin ? seriesGroup : ""}:${bucketMs}`;
+  const acceptPartId = `origin-v5:${[...sections].sort().join(",")}:${needSeriesOrigin ? seriesGroup : ""}:${bucketMs}`;
   const acceptPart = (part: RollupResult["rollup"]) => {
     if (bucketMs && seriesGroup === "series5" && bucketMs % part.seriesStepMs !== 0) return false;
     if (needSeriesOrigin && !part.present?.has(`${seriesGroup}/origin`)) return false;
@@ -586,7 +576,7 @@ export async function originFromRollup(
     if (sections.has("pop_latency") && !allCacheOutcomesKnown(rollupGroup(part, "origin", "pop")?.values())) return false;
     if (needSeriesOrigin) {
       const originSeries = seriesGroup === "series1" ? part.series1?.get("origin") : part.series.get("origin");
-      if (originSeries && ![...originSeries.values()].every((buckets) => allCacheOutcomesKnown(buckets.values()))) {
+      if (originSeries && ![...originSeries.values()].every((buckets) => allOriginSeriesKnown(buckets.values()))) {
         return false;
       }
     }

@@ -174,6 +174,7 @@ pub(super) const SERIES_COLS: &[(C, Op)] = &[
     (C::RttHist, Merge),
     (C::OttfbHist, Merge),
     (C::OttlbHist, Merge),
+    (C::MissRequests, Sum),
 ];
 
 const BIN_COLS: &[(C, Op)] = &[(C::Requests, Sum)];
@@ -396,6 +397,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::CacheStateV2Requests, Sum),
     (C::TtfbHist, Merge),
     (C::OttlbHist, Merge),
+    (C::MissRequests, Sum),
 ];
 
 pub(super) const GROUPS: [Group; 23] = [

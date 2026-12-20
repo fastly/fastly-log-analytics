@@ -749,6 +749,9 @@ fn write_v3<'a>(
             s.requests += 1;
             if let Some((v, slot)) = origin_lat {
                 s.lat.add_slot(v, slot);
+                if n.cache.outcome == Outcome::Miss {
+                    s.miss += 1;
+                }
             }
             if let Some((v, slot)) = n.lat[4] {
                 s.ottlb.add_slot(v, slot);
@@ -886,6 +889,7 @@ fn write_v3<'a>(
         let step = minute.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
         let into = origin_series5.entry((step, value.clone())).or_default();
         into.requests += s.requests;
+        into.miss += s.miss;
         into.lat.merge(&s.lat);
         into.ottlb.merge(&s.ottlb);
     }
@@ -901,6 +905,7 @@ fn write_v3<'a>(
                 (C::Value, V::S(value)),
                 (C::Requests, V::I(s.requests)),
                 (C::CacheStateV2Requests, V::I(s.requests)),
+                (C::MissRequests, V::I(s.miss)),
             ];
             push_hists(&mut row, &[C::TtfbHist, C::OttlbHist], &blobs);
             out.push(&row);

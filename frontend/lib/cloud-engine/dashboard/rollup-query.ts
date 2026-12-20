@@ -185,6 +185,8 @@ export type RollupAgg = {
   lonSum: number;
   geoCount: number;
   missRequests: number;
+  /** True when `miss_requests` was present and non-null on every merged `series5`/`series1` `origin` row. */
+  missRequestsKnown?: boolean;
   passRequests: number;
   /** Error-outcome requests: `filtered_rollups` rows only. */
   errorRequests: number;
@@ -597,6 +599,9 @@ export function emptyAgg(): RollupAgg {
 /** Adds `from` into `into`; histograms and sketches are copied, never shared. */
 function addAgg(into: RollupAgg, from: RollupAgg) {
   for (const key of SUM_KEYS) into[key] += from[key];
+  if (from.missRequestsKnown !== undefined) {
+    into.missRequestsKnown = into.missRequestsKnown === false ? false : from.missRequestsKnown;
+  }
   if (from.label !== null && (into.label === null || from.label < into.label)) {
     into.label = from.label;
   }
@@ -821,6 +826,7 @@ export async function decodeRollup(
   const ottfbUsCol = columns.get("ottfb_us");
   const pivotCol = columns.get("pivot");
   const pivotValueCol = columns.get("pivot_value");
+  const missCol = columns.get("miss_requests");
   const tsBucketsMap = new Map<number, MinuteBucket>();
   const sliceBuilders = new Map<string, {
     total: number;
@@ -989,9 +995,11 @@ export async function decodeRollup(
         const key = String(value[i] ?? "");
         const buckets: Map<number, RollupAgg> = values.get(key) ?? new Map();
         values.set(key, buckets);
+        const aggData = readAgg(i);
+        if (name === "origin") aggData.missRequestsKnown = missCol != null && missCol[i] != null;
         const agg = buckets.get(t);
-        if (agg) addAgg(agg, readAgg(i));
-        else buckets.set(t, readAgg(i));
+        if (agg) addAgg(agg, aggData);
+        else buckets.set(t, aggData);
         break;
       }
       case "dim_totals":

@@ -1320,6 +1320,7 @@ impl UrlAgg {
 #[derive(Default)]
 pub(super) struct OriginSeries {
     pub(super) requests: i64,
+    pub(super) miss: i64,
     pub(super) lat: Hist,
     pub(super) ottlb: Hist,
 }

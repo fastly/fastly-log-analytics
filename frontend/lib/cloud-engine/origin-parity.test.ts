@@ -251,8 +251,7 @@ describe("origin golden-corpus parity (Cloud origin.ts and origin-rollup.ts)", (
     ).toEqual(exp.pop_latency);
   });
 
-  // origin-rollup.ts:226,245 writes agg.hists[key].count() (12 in 08:05 bucket: 7 MISS + 4 PASS + 1 HIT-REFRESH) into miss_count.
-  it.fails("reports exact MISS-only timeseries.miss_count in origin-rollup.ts", async () => {
+  it("reports exact MISS-only timeseries.miss_count in origin-rollup.ts", async () => {
     const rollupRes = await runRollupOrigin(corpus.rows, { ...baseBody, sections: ["timeseries"] });
     expect(rollupRes).not.toBeNull();
     expect(rollupRes.timeseries.series.map((p) => ({ bucket_ms: Date.parse(p.time), miss_count: p.miss_count }))).toEqual(

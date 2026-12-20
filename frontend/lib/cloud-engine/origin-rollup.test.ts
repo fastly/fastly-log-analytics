@@ -49,7 +49,7 @@ const body = (extra: Record<string, unknown> = {}) => ({
   start_time: new Date(T0).toISOString(),
   end_time: new Date(T1).toISOString(),
   bucket_minutes: 60,
-  timeseries_metric: "ttlb",
+  timeseries_metric: "ttfb",
   timeseries_percentile: "p95",
   ip_health_limit: 30,
   sections: ["ip_health", "timeseries"],
@@ -97,7 +97,7 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
     expect(got.rows.map((r) => r.p95_ms)).toEqual(got.rows.map((r) => r.p95_ms).toSorted((a, b) => (b ?? -1) - (a ?? -1)));
   });
 
-  it("matches raw OTTLB miss counts exactly per 5 minutes, hour and day, with approximate percentiles", async () => {
+  it("matches raw TTFB miss counts exactly per 5 minutes, hour and day, with approximate percentiles, and falls back for TTLB", async () => {
     for (const [bucket, list, step] of [[60, WINDOWS, 300_000], [60, files("day"), HOUR], [5, WINDOWS, 300_000]] as const) {
       for (const percentile of ["p50", "p95", "p99"]) {
         const want = (await raw({ bucket_minutes: bucket, timeseries_percentile: percentile })).timeseries;
@@ -105,31 +105,33 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
           bucket_minutes: bucket, timeseries_percentile: percentile,
         }))!.timeseries;
         expect(got.series.map((p) => p.time)).toEqual(want.series.map((p) => p.time));
-        got.series.forEach((p, i) => expect(p.miss_count).toBeGreaterThanOrEqual(want.series[i].miss_count));
+        got.series.forEach((p, i) => expect(p.miss_count).toEqual(want.series[i].miss_count));
         if (bucket > 5) got.series.forEach((p, i) => near(p.value, want.series[i].value, 0.15));
+        expect(originAggregatesFromRollup(await rollupOf([...list], step), body({
+          bucket_minutes: bucket, timeseries_metric: "ttlb", timeseries_percentile: percentile,
+        }))).toBeNull();
       }
     }
   });
 
-  it("matches raw per-minute series counts exactly from window summaries and hour bundles, never day bundles", async () => {
+  it("matches raw per-minute TTFB series miss counts exactly from window summaries and hour bundles, never day bundles, and falls back for TTLB", async () => {
     for (const [list, step] of [[WINDOWS, 300_000], [HOURS, 300_000]] as const) {
       const rollup = await rollupOf([...list], step);
       for (const bucket of [1, 2, 3]) {
-        for (const metric of ["ttfb", "ttlb"]) {
-          for (const split of [false, true]) {
-            const extra = { bucket_minutes: bucket, timeseries_metric: metric, split_by_leg: split, sections: ["timeseries"] };
-            const want = (await raw(extra)).timeseries;
-            const got = originAggregatesFromRollup(rollup, body(extra))?.timeseries;
-            const what = JSON.stringify({ list: list[0].key, ...extra });
-            expect(want.series.length, what).toBeGreaterThan(20);
-            const keys = (series: OriginTimeseriesPoint[]) =>
-              series.map((p) => [p.time, String(p.edge)]).toSorted((x, y) => (x.join() < y.join() ? -1 : 1));
-            expect(keys(got?.series ?? []), what).toEqual(keys(want.series));
-            const byKey = new Map(want.series.map((p) => [`${p.time}|${String(p.edge)}`, p.miss_count]));
-            for (const p of got?.series ?? []) {
-              expect(p.miss_count, what).toBeGreaterThanOrEqual(byKey.get(`${p.time}|${String(p.edge)}`)!);
-            }
+        for (const split of [false, true]) {
+          const extra = { bucket_minutes: bucket, timeseries_metric: "ttfb", split_by_leg: split, sections: ["timeseries"] };
+          const want = (await raw(extra)).timeseries;
+          const got = originAggregatesFromRollup(rollup, body(extra))?.timeseries;
+          const what = JSON.stringify({ list: list[0].key, ...extra });
+          expect(want.series.length, what).toBeGreaterThan(20);
+          const keys = (series: OriginTimeseriesPoint[]) =>
+            series.map((p) => [p.time, String(p.edge)]).toSorted((x, y) => (x.join() < y.join() ? -1 : 1));
+          expect(keys(got?.series ?? []), what).toEqual(keys(want.series));
+          const byKey = new Map(want.series.map((p) => [`${p.time}|${String(p.edge)}`, p.miss_count]));
+          for (const p of got?.series ?? []) {
+            expect(p.miss_count, what).toEqual(byKey.get(`${p.time}|${String(p.edge)}`)!);
           }
+          expect(originAggregatesFromRollup(rollup, body({ ...extra, timeseries_metric: "ttlb" })), what).toBeNull();
         }
       }
     }
@@ -207,7 +209,7 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
   });
 
   it("matches raw TTFB and per-leg miss counts exactly per bucket, with approximate percentiles", async () => {
-    for (const [metric, split] of [["ttfb", false], ["ttfb", true], ["ttlb", true]] as const) {
+    for (const [metric, split] of [["ttfb", false], ["ttfb", true]] as const) {
       for (const [list, step] of SPANS) {
         const extra = { sections: ["timeseries"], timeseries_metric: metric, split_by_leg: split };
         const want = (await raw(extra)).timeseries;
@@ -217,7 +219,7 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
         expect(keys(got.series)).toEqual(keys(want.series));
         for (const p of got.series) {
           const match = want.series.find((w) => w.time === p.time && w.edge === p.edge)!;
-          expect(p.miss_count).toBeGreaterThanOrEqual(match.miss_count);
+          expect(p.miss_count).toEqual(match.miss_count);
           near(p.value, match.value, 0.2);
         }
       }
@@ -372,35 +374,57 @@ describe("originAggregatesFromRollup", () => {
     }
     const mixed = await classified();
     for (const [, , row] of cases) row(mixed.rollup).cacheV2Requests = 0;
-    for (const section of ["ip_health", "status_codes", "timeseries"]) {
+    for (const section of ["ip_health", "status_codes"]) {
       expect(originAggregatesFromRollup(mixed, body({ sections: [section] })), section).not.toBeNull();
     }
+    expect(originAggregatesFromRollup(mixed, body({ sections: ["timeseries"] }))).toBeNull();
+  });
+
+  it("returns null when origin series rows lack miss_requests, and keeps zero-miss buckets that have latency rows", async () => {
+    const result = await rollupOf(WINDOWS);
+    const missing = new Map(result.rollup.series.get("origin")!);
+    const [leg, buckets] = [...missing][0];
+    const [t, agg] = [...buckets][0];
+    missing.set(leg, new Map([...buckets, [t, { ...agg, missRequestsKnown: false }]]));
+    const stale: Rollup = { ...result.rollup, series: new Map([...result.rollup.series, ["origin", missing]]) };
+    expect(originAggregatesFromRollup({ ...result, rollup: stale }, body({ sections: ["timeseries"] }))).toBeNull();
+
+    const zeroMiss = new Map(result.rollup.series.get("origin")!);
+    for (const [k, bs] of zeroMiss) {
+      zeroMiss.set(k, new Map([...bs].map(([bt, b]) => [bt, { ...b, missRequests: 0, missRequestsKnown: true }])));
+    }
+    const zeroRollup: Rollup = { ...result.rollup, series: new Map([...result.rollup.series, ["origin", zeroMiss]]) };
+    const zeroOut = originAggregatesFromRollup({ ...result, rollup: zeroRollup }, body({ sections: ["timeseries"] }))!;
+    expect(zeroOut.timeseries.series.length).toBeGreaterThan(0);
+    expect(zeroOut.timeseries.series.every((p) => p.miss_count === 0)).toBe(true);
   });
 
   it("answers an empty rollup with empty sections", () => {
     const empty: Rollup = { dims: new Map(), series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set() };
     const out = originAggregatesFromRollup({ rollup: empty, dataFromMs: T0, dataThroughMs: T1 },
-      body({ sections: ["ip_health", "timeseries", "status_codes"] }))!;
+      body({ sections: ["ip_health", "status_codes"] }))!;
     expect(out.has_data).toBe(false);
     expect(out.status_codes).toEqual({ has_data: false, rows: [] });
     expect(out.ip_health).toEqual({ has_data: false, rows: [] });
     expect(out.timeseries).toEqual({ has_data: false, series: [] });
+    expect(originAggregatesFromRollup({ rollup: empty, dataFromMs: T0, dataThroughMs: T1 },
+      body({ sections: ["timeseries"] }))).toBeNull();
   });
 });
 
 describe("originRollupSections", () => {
-  it("offers every table always and the latency series only on whole-minute steps that tile a day", () => {
+  it("offers every table always and only the TTFB latency series on whole-minute steps that tile a day", () => {
     const tables = PAGE_SECTIONS.filter((s) => s !== "timeseries");
-    expect(originRollupSections({ metric: "ttlb", bucketMinutes: 1 })).toContain("timeseries");
+    expect(originRollupSections({ metric: "ttlb", bucketMinutes: 1 })).toEqual(tables);
+    expect(originRollupSections({ metric: "ttlb", bucketMinutes: 60 })).toEqual(tables);
+    expect(originRollupSections({ metric: "ttlb", bucketMinutes: 60, splitByLeg: true })).toEqual(tables);
     expect(originRollupSections({ metric: "ttfb", bucketMinutes: 2, splitByLeg: true })).toContain("timeseries");
     expect(originRollupSections({ metric: "ttfb", bucketMinutes: 35 })).toEqual(tables);
     expect(originRollupSections({ metric: "ttfb", bucketMinutes: 7 })).toEqual(tables);
     expect(originRollupSections({ metric: "ttfb", bucketMinutes: 0.5 })).toEqual(tables);
     expect(originRollupSections({ metric: "other", bucketMinutes: 60 })).toEqual(tables);
-    for (const metric of ["ttfb", "ttlb"]) {
-      for (const splitByLeg of [false, true]) {
-        expect(originRollupSections({ metric, bucketMinutes: 60, splitByLeg }).toSorted()).toEqual(PAGE_SECTIONS.toSorted());
-      }
+    for (const splitByLeg of [false, true]) {
+      expect(originRollupSections({ metric: "ttfb", bucketMinutes: 60, splitByLeg }).toSorted()).toEqual(PAGE_SECTIONS.toSorted());
     }
     expect(originRollupSections({ metric: "ttfb", bucketMinutes: 1440 })).toContain("timeseries");
   });
@@ -410,7 +434,7 @@ describe("originFromRollup", () => {
   const source = (summaries: ManifestFile[] = WINDOWS, buffers = BUFFERS) =>
     fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(summaries)]);
 
-  it("answers unfiltered origin IP health, status codes and OTTLB series from summaries without reading raw files", async () => {
+  it("answers unfiltered origin IP health, status codes and TTFB series from summaries without reading raw files", async () => {
     const s = source();
     const params = body({ sections: ["ip_health", "status_codes", "timeseries"] });
     const served = await originFromRollup("/api/origin/aggregates", params, s) as OriginAggregatesResponse;
@@ -419,6 +443,8 @@ describe("originFromRollup", () => {
     expect(served.status_codes).toEqual(direct.status_codes);
     expect(served.status_codes.has_data).toBe(true);
     expect(s.log.files.every((key) => WINDOWS.some((f) => f.key === key))).toBe(true);
+    expect(originRollupEligible("/api/origin/aggregates", body({ sections: ["timeseries"], timeseries_metric: "ttlb" }))).toBe(false);
+    expect(await originFromRollup("/api/origin/aggregates", body({ sections: ["timeseries"], timeseries_metric: "ttlb" }), source())).toBeNull();
   });
 
   it("answers the page's full unfiltered TTFB read from summaries without reading raw files", async () => {
@@ -479,7 +505,7 @@ describe("originFromRollup", () => {
     const decoded = (await decodeRollup(BUFFERS[WINDOWS[0].key], 300_000, ORIGIN_SUMMARY_SPEC))!;
     expect([...decoded.fields.keys()]).toEqual(["ost"]);
     expect([...decoded.dims.keys()]).toEqual(["oip"]);
-    expect([...decoded.series.keys()].sort()).toEqual(["origin", "overall"]);
+    expect([...decoded.series.keys()].sort()).toEqual(["origin"]);
   });
 
   it("rolls up unsummarized tail raw files via ORIGIN_RESIDUAL to match full summaries", async () => {
@@ -512,6 +538,7 @@ describe("originFromRollup", () => {
     expect(served.path_breakdown).toEqual(full.path_breakdown);
     expect(served.pop_latency).toEqual(full.pop_latency);
     expect(served.slow_urls).toEqual(full.slow_urls);
+    expect(served.timeseries).toEqual(full.timeseries);
     const legacyStart = Date.parse(legacyWin.start);
     const legacyEnd = Date.parse(legacyWin.end);
     const readRawFiles = s.log.files.filter((key) => RAW.some((f) => f.key === key));
@@ -519,6 +546,35 @@ describe("originFromRollup", () => {
     expect(readRawFiles.every((key) => {
       const f = RAW.find((r) => r.key === key)!;
       return Date.parse(f.start) < legacyEnd && Date.parse(f.end) > legacyStart;
+    })).toBe(true);
+  });
+
+  it("falls back to ORIGIN_RESIDUAL when a summary slice has null miss_requests on series5/origin", async () => {
+    const buffers = { ...BUFFERS };
+    const oldWin = WINDOWS[0];
+    buffers[oldWin.key] = await editSummaryRows(
+      buffers[oldWin.key],
+      (rows) => rows.map((row) =>
+        row.bundle === "series5" && row.field === "origin"
+          ? { ...row, miss_requests: null }
+          : row),
+    );
+    const mixedWindows = WINDOWS.map((file, idx) =>
+      idx === 0 ? { ...file, size: buffers[file.key].byteLength } : file,
+    );
+    const params = body({ sections: PAGE_SECTIONS, timeseries_metric: "ttfb", slow_urls_min_requests: 1 });
+    const full = await originFromRollup("/api/origin/aggregates", params, source(WINDOWS)) as OriginAggregatesResponse;
+    const s = source(mixedWindows, buffers);
+    const served = await originFromRollup("/api/origin/aggregates", params, s) as OriginAggregatesResponse;
+    expect(served).not.toBeNull();
+    expect(served.timeseries).toEqual(full.timeseries);
+    const oldStart = Date.parse(oldWin.start);
+    const oldEnd = Date.parse(oldWin.end);
+    const readRawFiles = s.log.files.filter((key) => RAW.some((f) => f.key === key));
+    expect(readRawFiles.length).toBeGreaterThan(0);
+    expect(readRawFiles.every((key) => {
+      const f = RAW.find((r) => r.key === key)!;
+      return Date.parse(f.start) < oldEnd && Date.parse(f.end) > oldStart;
     })).toBe(true);
   });
 
