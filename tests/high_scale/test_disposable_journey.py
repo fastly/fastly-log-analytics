@@ -522,12 +522,14 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
         control = PostgresControlPlane(pool=pg_meta.get_pg_pool(), pool_timeout=30)
         control.create_schema()
         manifest_store = PostgresBatchManifestStore(control)
+        controller_worker_id = "worker-disp-journey"
+        other_controller_worker_id = "worker-disp-journey-other"
         controller = HighScaleIngestController(
             control_plane=control,
             archive=archive,
             serving=ClickHousePublication(manifest_store, ClickHouseBatchAdapter(ch_client)),
             aggregates=ClickHousePublication(manifest_store, AggregateBatchAdapter(ch_client)),
-            worker_id="worker-disp-journey",
+            worker_id=controller_worker_id,
             deletion_grace_seconds=60,
         )
         other_controller = HighScaleIngestController(
@@ -535,7 +537,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             archive=ArchivePublication(other_objects),
             serving=ClickHousePublication(manifest_store, ClickHouseBatchAdapter(ch_client)),
             aggregates=ClickHousePublication(manifest_store, AggregateBatchAdapter(ch_client)),
-            worker_id="worker-disp-journey-other",
+            worker_id=other_controller_worker_id,
             deletion_grace_seconds=60,
         )
 
@@ -657,6 +659,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 rows: list[dict[str, Any]],
                 service_id: str = sid,
                 ingest_controller: HighScaleIngestController = controller,
+                worker_id: str = controller_worker_id,
             ) -> None:
                 payload = gzip.compress(("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8"))
                 key = f"raw/request/2027/01/15/12/batch-{idx}.ndjson.gz"
@@ -676,7 +679,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 claimed = control.claim_sources_batch(
                     service_id,
                     [desc.object_key],
-                    "worker-disp-journey",
+                    worker_id,
                     expected_owner="high_scale",
                     expected_owner_epoch=1,
                 )
@@ -708,6 +711,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
                 ],
                 service_id=other_sid,
                 ingest_controller=other_controller,
+                worker_id=other_controller_worker_id,
             )
 
             c_res = admin.post(
