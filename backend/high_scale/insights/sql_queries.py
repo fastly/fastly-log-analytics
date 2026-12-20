@@ -537,8 +537,7 @@ def impossible_distance(
             "custom_fields['tcp_rtt'] != ''",
             "custom_fields['lat'] != ''",
             "custom_fields['lon'] != ''",
-            "toFloat64OrNull(custom_fields['tcp_rtt']) > 0",
-            "toFloat64OrNull(custom_fields['tcp_rtt']) <= 100100",
+            "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100",
         ]
     )
     columns: tuple[str, ...] = ("ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", fingerprint_column)
@@ -978,8 +977,9 @@ DETECTIONS: dict[str, Detection] = {
     "repeated_patterns": Detection(
         ("sec", "ip", "ua"),
         _beaconing("ip", "uniqExact(ua)"),
-        row_filter="ip != '' AND NOT (ua != '' AND match(ua, {bot_ua_regex:String}))",
+        row_filter="NOT (ua != '' AND match(ua, {bot_ua_regex:String}))",
         window_only=True,
+        prewhere="client_ip != ''",
     ),
     "stale_browser_version": Detection(
         ("ip", "ua", "chrome_version"),
@@ -1172,10 +1172,14 @@ def _base_sql(
         )
     elif detection.prewhere:
         row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
-        if window_start is not None and insight_id in (
-            "crawler_disparity",
-            "stale_browser_version",
-            "shield_path_degradation",
+        if insight_id == "repeated_patterns" or (
+            window_start is not None
+            and insight_id
+            in (
+                "crawler_disparity",
+                "stale_browser_version",
+                "shield_path_degradation",
+            )
         ):
             where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
             from_clause = (
