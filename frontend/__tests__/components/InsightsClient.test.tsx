@@ -7,8 +7,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw/http'
 import { delay } from 'msw/utils/delay'
 import { server } from '@/__tests__/helpers/msw/handlers'
-import { getApiBase } from '@/lib/api'
+import { client, getApiBase } from '@/lib/api'
 import { InsightsClient } from '@/components/Insights'
+import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { useServiceStore } from '@/stores/filterStore'
 
 vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
@@ -31,6 +32,8 @@ vi.mock('@/components/ReportLayout', async (importOriginal) => {
 
 afterEach(() => {
   layout.filterPayload = undefined
+  setCloudModeRuntime(false)
+  vi.restoreAllMocks()
   cleanup()
 })
 
@@ -76,6 +79,115 @@ describe('InsightsClient first load', () => {
     expect(calls.filter((call) => call.baseline === 720).every((call) => call.prefetch === '1')).toBe(true)
     expect(calls.filter((call) => call.baseline !== 720).map((call) => call.prefetch)).toEqual([null])
   }, 10_000)
+
+  it('passes fetched log extents to /api/insights in Cloud mode without changing High-Scale payloads', async () => {
+    const earliest = new Date(Date.now() - 72 * 3600_000).toISOString()
+    const latest = new Date(Date.now() - 60_000).toISOString()
+    const windowEnd = new Date(Date.now() - 3600_000).toISOString()
+
+    // High-Scale mode omits end_time / clamp_end / earliest_log_at so admin requests hit the shared prewarmer cache.
+    const hsBodies: Array<Record<string, unknown>> = []
+    server.use(
+      http.get(`${getApiBase()}/api/log-extents`, () =>
+        HttpResponse.json({ earliest_log_at: earliest, latest_log_at: latest, count: 10 }),
+      ),
+      http.post(`${getApiBase()}/api/insights`, async ({ request }) => {
+        hsBodies.push((await request.json()) as Record<string, unknown>)
+        return HttpResponse.json(envelope({ insights: [] }))
+      }),
+    )
+    setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: 'svc-1' })
+    const hsView = renderWithQuery(<InsightsClient />, { withNuqs: true })
+    await waitFor(() => expect(hsBodies).toHaveLength(1))
+    expect(hsBodies[0]).not.toHaveProperty('end_time')
+    expect(hsBodies[0]).not.toHaveProperty('clamp_end')
+    expect(hsBodies[0]).not.toHaveProperty('earliest_log_at')
+    hsView.unmount()
+
+    // Cloud mode passes already-fetched bounds to primary and follow-up POSTs so adapter.ts skips a second /api/log-extents.
+    setCloudModeRuntime(true)
+    const getPaths: string[] = []
+    const getSpy = vi.spyOn(client, 'GET').mockImplementation(async (path: string) => {
+      getPaths.push(path)
+      if (path === '/api/log-extents') {
+        return {
+          data: { earliest_log_at: earliest, latest_log_at: latest },
+          response: new Response(null, { status: 200 }),
+        } as never
+      }
+      return {
+        data: { insights: [], unavailable: [] },
+        response: new Response(null, { status: 200 }),
+      } as never
+    })
+    const cloudBodies: Array<Record<string, unknown>> = []
+    const postSpy = vi.spyOn(client, 'POST').mockImplementation(async (_path: string, init?: { body?: unknown }) => {
+      const body = (init?.body ?? {}) as Record<string, unknown>
+      cloudBodies.push(body)
+      if (!body.detectors) {
+        return {
+          data: envelope({
+            window_end: windowEnd,
+            deferred_detectors: ['slow'],
+            insights: [card('fast', 'warning', 'Spike'), card('slow', 'info', 'Computing baseline…', true)],
+          }),
+          response: new Response(null, { status: 200 }),
+        } as never
+      }
+      return {
+        data: envelope({ window_end: windowEnd, insights: [card('slow', 'critical', 'Slow spike')] }),
+        response: new Response(null, { status: 200 }),
+      } as never
+    })
+
+    renderWithQuery(<InsightsClient />, { withNuqs: true })
+    await waitFor(() => expect(cloudBodies).toHaveLength(2))
+    expect(cloudBodies[0]).toMatchObject({
+      window_size_hrs: 24,
+      baseline_hours: 24,
+      end_time: latest,
+      earliest_log_at: earliest,
+    })
+    expect(cloudBodies[1]).toMatchObject({
+      detectors: ['slow'],
+      end_time: windowEnd,
+      earliest_log_at: earliest,
+    })
+    expect(getPaths.filter((p) => p === '/api/log-extents')).toHaveLength(1)
+    postSpy.mockRestore()
+    getSpy.mockRestore()
+  })
+
+  it('omits end_time and passes earliest_log_at: null in Cloud mode when log extents are empty', async () => {
+    setCloudModeRuntime(true)
+    vi.spyOn(client, 'GET').mockImplementation(async (path: string) => {
+      if (path === '/api/log-extents') {
+        return {
+          data: { earliest_log_at: null, latest_log_at: null },
+          response: new Response(null, { status: 200 }),
+        } as never
+      }
+      return {
+        data: { insights: [], unavailable: [] },
+        response: new Response(null, { status: 200 }),
+      } as never
+    })
+    const cloudBodies: Array<Record<string, unknown>> = []
+    vi.spyOn(client, 'POST').mockImplementation(async (_path: string, init?: { body?: unknown }) => {
+      cloudBodies.push((init?.body ?? {}) as Record<string, unknown>)
+      return {
+        data: envelope({ insights: [] }),
+        response: new Response(null, { status: 200 }),
+      } as never
+    })
+
+    useServiceStore.setState({ activeServiceId: 'svc-1' })
+    renderWithQuery(<InsightsClient />, { withNuqs: true })
+    await waitFor(() => expect(cloudBodies).toHaveLength(1))
+    expect(cloudBodies[0]).not.toHaveProperty('end_time')
+    expect(cloudBodies[0]).toHaveProperty('earliest_log_at', null)
+  })
 })
 
 function envelope(overrides: Record<string, unknown>) {
