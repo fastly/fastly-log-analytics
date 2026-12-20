@@ -54,21 +54,21 @@ pub(super) const DAY_S: i64 = 86_400;
 /// Stop starting work this far into the execution; the Compute limit is 60 s.
 pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 /// Stop folding once this much vCPU is spent; leaves wide headroom for parquet/zstd write under 1,000 ms.
-pub const VCPU_STOP_MS: u64 = 500;
+pub const VCPU_STOP_MS: u64 = 400;
 /// Upper bound for predicted fold cost before writing a partial.
-pub const WRITE_VCPU_STOP_MS: u64 = 530;
+pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.
-pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 435;
+pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 380;
 /// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
-pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 600;
+pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 /// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
 /// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 1,000ms.
 pub const DAY_VCPU_STOP_MS: u64 = 350;
 pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
-pub(super) const HEAP_STOP_MIB: u32 = 56;
+pub(super) const HEAP_STOP_MIB: u32 = 48;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
-pub const LINEAR_MEMORY_STOP_BYTES: u64 = 80 * 1024 * 1024;
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 72 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
 pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 64 * 1024 * 1024;
 
