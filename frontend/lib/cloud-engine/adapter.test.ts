@@ -194,6 +194,7 @@ describe("adapter.ts domain route dispatching", () => {
     setSecurityEngineClient(null);
     resetComputeBillingCache();
     resetCloudPlatformBundleCache();
+    resetCloudMetadataCache();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -3015,56 +3016,62 @@ describe("adapter.ts domain route dispatching", () => {
     } as never;
     vi.mocked(insightsFromRollup).mockClear().mockResolvedValueOnce(fakeRollup).mockResolvedValueOnce(fakeRollup);
 
-    const pending = handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
-      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {} }),
-    }));
-    await new Promise((r) => setTimeout(r, 10));
-    expect(prewarmSpy).toHaveBeenCalledTimes(1);
-    expect(extentsCalls).toBe(1);
+    try {
+      const pending = handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
+        body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {} }),
+      }));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(prewarmSpy).toHaveBeenCalledTimes(1);
+      expect(extentsCalls).toBe(1);
 
-    releaseExtents(Response.json({
-      earliest_log_at: "2026-10-20T00:00:00Z",
-      latest_log_at: "2026-11-06T00:00:00Z",
-    }));
-    expect((await pending)?.status).toBe(200);
-
-    resetCloudMetadataCache();
-    extentsCalls = 0;
-    const boundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
-      body: JSON.stringify({
-        window_size_hrs: 24,
-        baseline_hours: 168,
-        filters: {},
-        end_time: "2026-11-06T00:00:00Z",
+      releaseExtents(Response.json({
         earliest_log_at: "2026-10-20T00:00:00Z",
-      }),
-    }));
-    expect(boundedRes?.status).toBe(200);
-    expect(extentsCalls).toBe(0);
+        latest_log_at: "2026-11-06T00:00:00Z",
+      }));
+      expect((await pending)?.status).toBe(200);
 
-    // Raw fallback path (summaries return null) must also skip /api/log-extents when both bounds are provided.
-    resetCloudMetadataCache();
-    extentsCalls = 0;
-    vi.mocked(insightsFromRollup).mockClear().mockResolvedValueOnce(null);
-    vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce(null);
-    const rawBoundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
-      body: JSON.stringify({
-        window_size_hrs: 24,
-        baseline_hours: 168,
-        filters: {},
-        end_time: "2026-11-06T00:00:00Z",
-        earliest_log_at: "2026-10-20T00:00:00Z",
-      }),
-    }));
-    expect(rawBoundedRes?.status).toBe(200);
-    expect(extentsCalls).toBe(0);
-    prewarmSpy.mockRestore();
+      resetCloudMetadataCache();
+      extentsCalls = 0;
+      const boundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
+        body: JSON.stringify({
+          window_size_hrs: 24,
+          baseline_hours: 168,
+          filters: {},
+          end_time: "2026-11-06T00:00:00Z",
+          earliest_log_at: "2026-10-20T00:00:00Z",
+        }),
+      }));
+      expect(boundedRes?.status).toBe(200);
+      expect(extentsCalls).toBe(0);
+
+      // Raw fallback path (summaries return null) must also skip /api/log-extents when both bounds are provided.
+      resetCloudMetadataCache();
+      extentsCalls = 0;
+      vi.mocked(insightsFromRollup).mockClear().mockResolvedValueOnce(null);
+      vi.mocked(insightsBaselineFromRollup).mockClear().mockResolvedValueOnce(null);
+      const rawBoundedRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-warm" },
+        body: JSON.stringify({
+          window_size_hrs: 24,
+          baseline_hours: 168,
+          filters: {},
+          end_time: "2026-11-06T00:00:00Z",
+          earliest_log_at: "2026-10-20T00:00:00Z",
+        }),
+      }));
+      expect(rawBoundedRes?.status).toBe(200);
+      expect(extentsCalls).toBe(0);
+    } finally {
+      vi.mocked(cloudActiveLogFieldIds).mockReset().mockImplementation(async () => new Set<string>());
+      vi.mocked(insightsFromRollup).mockReset().mockResolvedValue(null);
+      vi.mocked(insightsBaselineFromRollup).mockReset().mockResolvedValue(null);
+      prewarmSpy.mockRestore();
+    }
   });
 
   it("reads only the Insights window raw when summaries answer its unfiltered baseline", async () => {
