@@ -539,7 +539,7 @@ fn invite_role_expiry_replay_revocation_and_live_session_authorization() {
         service
             .authenticate(&guest.cookie, 112 + 12 * 3600)
             .unwrap_err(),
-        Error::Unauthorized
+        Error::SessionExpired
     );
     service
         .revoke_user(&owner.user.id, &guest.user.id, "x", 116)

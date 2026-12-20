@@ -24,6 +24,7 @@ pub const SESSION_TTL: u64 = 12 * 3600;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Unauthorized,
+    SessionExpired,
     Forbidden,
     SetupClosed,
     InvalidCredential,
