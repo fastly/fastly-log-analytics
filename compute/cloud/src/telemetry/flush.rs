@@ -386,13 +386,13 @@ fn scan(
                     match runtime.core_cache_lookup(&key) {
                         Ok(Some((body, meta))) if !body.is_empty() => {
                             let meta: Value = serde_json::from_slice(&meta).unwrap_or(Value::Null);
-                            if kept.bytes + body.len() <= SCAN_KEEP_BYTES {
-                                kept.bytes += body.len();
-                                kept.bodies.insert(key.clone(), body.clone());
-                            }
                             let count = meta["count"]
                                 .as_u64()
                                 .unwrap_or_else(|| body.split(|b| *b == b'\n').count() as u64);
+                            if kept.bytes + body.len() <= SCAN_KEEP_BYTES {
+                                kept.bytes += body.len();
+                                kept.bodies.insert(key.clone(), body);
+                            }
                             cursor.dropped += meta["dropped"].as_u64().unwrap_or(0);
                             cursor.pending.nonempty.push((
                                 kind.as_str().into(),
@@ -678,7 +678,7 @@ fn read_source_with(
     runtime: &impl Runtime,
     sid: &str,
     id: &SourceId,
-    kept: &Kept,
+    kept: &mut Kept,
     svc: Option<&Value>,
     svc_virtual_base: Option<u64>,
 ) -> Result<Vec<LogRow>, String> {
@@ -689,8 +689,11 @@ fn read_source_with(
                 return Ok(rows);
             };
             let key = bucket_key(kind, bucket_sid, *minute, *shard);
-            let entry = match kept.bodies.get(&key) {
-                Some(body) => Some(body.clone()),
+            let entry = match kept.bodies.remove(&key) {
+                Some(body) => {
+                    kept.bytes = kept.bytes.saturating_sub(body.len());
+                    Some(body)
+                }
                 None => runtime
                     .core_cache_lookup(&key)
                     .map_err(|_| "core_cache".to_string())?
@@ -1129,13 +1132,13 @@ fn read_manifest_rows_with(
     verified_svc: Option<&Value>,
 ) -> Result<Vec<LogRow>, String> {
     let mut rows = note_rows(sid, manifest);
-    let kept = Kept::default();
+    let mut kept = Kept::default();
     for source in manifest_sources(manifest) {
         rows.extend(read_source_with(
             runtime,
             sid,
             &source,
-            &kept,
+            &mut kept,
             verified_svc,
             manifest.svc_virtual_base,
         )?);
@@ -1170,7 +1173,7 @@ fn collect(
     generation: Option<String>,
     skip: &BTreeSet<String>,
     reserve: u32,
-    kept: &Kept,
+    kept: &mut Kept,
     listed: Option<Vec<String>>,
     now: u64,
 ) -> Result<Collected, String> {
@@ -1505,14 +1508,14 @@ fn run_txn_with<R: Runtime>(
                 read_manifest_rows_with(runtime, sid, manifest, verified_svc)?,
             ),
         };
-        for (key, kind, file_rows) in &files {
+        for (key, kind, file_rows) in files {
             if !can_mutate() {
                 report.status = FlushStatus::Stopped;
                 return Ok(false);
             }
-            let encoded = schema::to_parquet(*kind, file_rows)?;
+            let encoded = schema::to_parquet(kind, &file_rows)?;
             let encoded_len = encoded.len() as u64;
-            put_file(runtime, target, key, encoded)?;
+            put_file(runtime, target, &key, encoded)?;
             report.files += 1;
             report.rows += file_rows.len() as u64;
             report.bytes_written += encoded_len;
@@ -2346,10 +2349,11 @@ pub fn log_flush_reserving(
             generation.clone(),
             &skip,
             reserve,
-            &kept,
+            &mut kept,
             listed,
             now,
         )?;
+        drop(kept);
         report.outbox_depth = manifest.notes.outbox_depth;
         manifest.txn_id = txn_id(sid, &manifest);
         let mut all_rows = note_rows(sid, &manifest);

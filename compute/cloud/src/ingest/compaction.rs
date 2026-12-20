@@ -2322,6 +2322,20 @@ impl<R: Runtime> Run<'_, '_, R> {
         save: bool,
     ) -> Result<(), String> {
         let body = writer.checkpoint()?;
+        self.store_checkpoint(job, body, save)
+    }
+
+    fn checkpoint_job_owned(
+        &mut self,
+        job: &mut Job,
+        writer: checkpoint::Writer,
+        save: bool,
+    ) -> Result<(), String> {
+        let body = writer.checkpoint_owned()?;
+        self.store_checkpoint(job, body, save)
+    }
+
+    fn store_checkpoint(&mut self, job: &mut Job, body: Vec<u8>, save: bool) -> Result<(), String> {
         let key = format!(
             "{}processed/_compact_work/{}.bin",
             super::scope(self.store.service),
@@ -2594,8 +2608,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                     Ok(false) => break,
                     Err(error) if error == "multipart_upload_missing" => return Err(error),
                     Err(error) if super::storage::transient_error(&error) => {
-                        if let Some(writer) = writer.as_ref() {
-                            self.checkpoint_job(&mut job, writer, false)?;
+                        if let Some(writer) = writer.take() {
+                            self.checkpoint_job_owned(&mut job, writer, false)?;
                         }
                         self.report.errors.push(error);
                         self.report.more_pending = true;
@@ -2666,12 +2680,14 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.reject_input(job, matched, &key, error);
                 return Ok(());
             }
+            self.upload_parts(&mut job, w)?;
             job.next += merge.len();
         }
-        let Some(mut writer) = writer else {
+        let Some(writer) = writer else {
             self.report.more_pending = true;
             return Ok(());
         };
+        let mut writer = Some(writer);
         let progressed = job.next != initial_next
             || job.etags.len() != initial_parts
             || job.copying != initial_copy;
@@ -2683,7 +2699,11 @@ impl<R: Runtime> Run<'_, '_, R> {
             && self.checkpointable(3 + if progressed { 2 } else { 0 })
             && self.within_limits();
         if progressed {
-            self.checkpoint_job(&mut job, &writer, finishing)?;
+            if finishing {
+                self.checkpoint_job(&mut job, writer.as_ref().unwrap(), true)?;
+            } else {
+                self.checkpoint_job_owned(&mut job, writer.take().unwrap(), false)?;
+            }
         }
         // A save the KV API lags costs more than its share, so the completion is afforded again
         // from what is actually left; spending past that leaves the final state write nothing.
@@ -2731,6 +2751,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             return Ok(());
         }
+        let mut writer = writer.ok_or("compact_writer_missing")?;
         let footer = writer.footer()?;
         job.bytes = writer.flushed + writer.buffer.len() as u64 + footer.len() as u64;
         job.metadata = super::file_metadata::from_metadata(writer.metadata());

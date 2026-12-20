@@ -235,9 +235,10 @@ pub fn from_parquet(kind: LogKind, bytes: Vec<u8>) -> Result<Vec<Value>, String>
 }
 
 pub fn to_parquet(kind: LogKind, rows: &[Value]) -> Result<Vec<u8>, String> {
+    let empty = serde_json::Map::new();
     let objects: Vec<_> = rows
         .iter()
-        .map(|row| row.as_object().cloned().unwrap_or_default())
+        .map(|row| row.as_object().unwrap_or(&empty))
         .collect();
     rows_to_parquet(columns(kind), &objects)
 }

@@ -299,9 +299,13 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
                 break;
             }
-            let _ = runtime.core_cache_replace(key, &[cache.surrogate.as_str()], TTL, &|_| {
-                (body.clone(), Vec::new())
-            });
+            let _ = runtime.core_cache_put(
+                key,
+                &[cache.surrogate.as_str()],
+                TTL,
+                body.clone(),
+                Vec::new(),
+            );
         }
         if advertise {
             json!({

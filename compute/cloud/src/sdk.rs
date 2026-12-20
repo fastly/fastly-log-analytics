@@ -212,11 +212,12 @@ impl FastlyRuntime {
             return;
         };
         let cache_key = Self::kv_coord_cache_key(key);
-        let _ = self.core_cache_replace(
+        let _ = self.core_cache_put(
             &cache_key,
             &["fla-kvcoord"],
             std::time::Duration::from_secs(600),
-            &|_| (body.clone(), b"coord".to_vec()),
+            body,
+            b"coord".to_vec(),
         );
     }
 
@@ -278,11 +279,12 @@ impl FastlyRuntime {
         } else {
             &["fla-kvcache"]
         };
-        let _ = self.core_cache_replace(
+        let _ = self.core_cache_put(
             &cache_key,
             surrogate_keys,
             std::time::Duration::from_secs(crate::shell::KV_READ_CACHE_TTL_S),
-            &|_| (body.clone(), meta.clone()),
+            body,
+            meta,
         );
     }
 
@@ -294,11 +296,12 @@ impl FastlyRuntime {
             return;
         }
         let cache_key = Self::kv_core_cache_key(key);
-        let _ = self.core_cache_replace(
+        let _ = self.core_cache_put(
             &cache_key,
             &["fla-kvcache"],
             std::time::Duration::from_secs(5),
-            &|_| (Vec::new(), b"gone".to_vec()),
+            Vec::new(),
+            b"gone".to_vec(),
         );
         if key.starts_with("svc:") {
             let _ = self.core_cache_purge(&format!("fla-kv-{key}"));
@@ -1921,20 +1924,46 @@ impl Runtime for FastlyRuntime {
             .map_err(|_| CoreCacheError::ReplaceFailed)?;
         let existing = match replace.existing_object() {
             Some(found) => {
-                let mut body = Vec::new();
-                found
+                let mut stream = found
                     .to_stream()
-                    .and_then(|mut stream| {
-                        stream
-                            .read_to_end(&mut body)
-                            .map_err(|_| core::CacheError::InvalidOperation)
-                    })
                     .map_err(|_| CoreCacheError::ReplaceFailed)?;
+                let body = read_bounded(
+                    &mut stream,
+                    CORE_CACHE_MAX_BYTES,
+                    "core_cache_too_large",
+                    "core_cache_unavailable",
+                )
+                .map_err(|_| CoreCacheError::ReplaceFailed)?;
                 Some((body, found.user_metadata().to_vec()))
             }
             None => None,
         };
         let (body, meta) = update(existing);
+        let mut stream = replace
+            .known_length(body.len() as u64)
+            .user_metadata(bytes::Bytes::from(meta))
+            .surrogate_keys(surrogate_keys.iter().copied())
+            .execute(ttl)
+            .map_err(|_| CoreCacheError::ReplaceFailed)?;
+        std::io::Write::write_all(&mut stream, &body).map_err(|_| CoreCacheError::ReplaceFailed)?;
+        stream.finish().map_err(|_| CoreCacheError::ReplaceFailed)
+    }
+    fn core_cache_put(
+        &self,
+        key: &str,
+        surrogate_keys: &[&str],
+        ttl: std::time::Duration,
+        body: Vec<u8>,
+        meta: Vec<u8>,
+    ) -> Result<(), CoreCacheError> {
+        use fastly::cache::core::{self, CacheKey, ReplaceStrategy};
+        self.charge_cache_op()?;
+        self.cache_replaces
+            .set(self.cache_replaces.get().saturating_add(1));
+        let replace = core::replace(CacheKey::copy_from_slice(key.as_bytes()))
+            .replace_strategy(ReplaceStrategy::Wait)
+            .begin()
+            .map_err(|_| CoreCacheError::ReplaceFailed)?;
         let mut stream = replace
             .known_length(body.len() as u64)
             .user_metadata(bytes::Bytes::from(meta))
@@ -1955,12 +1984,16 @@ impl Runtime for FastlyRuntime {
         let Some(found) = found else {
             return Ok(None);
         };
-        let mut body = Vec::new();
-        found
+        let mut stream = found
             .to_stream()
-            .map_err(|e| CoreCacheError::Failed(e.to_string()))?
-            .read_to_end(&mut body)
             .map_err(|e| CoreCacheError::Failed(e.to_string()))?;
+        let body = read_bounded(
+            &mut stream,
+            CORE_CACHE_MAX_BYTES,
+            "core_cache_too_large",
+            "core_cache_unavailable",
+        )
+        .map_err(CoreCacheError::Failed)?;
         Ok(Some((body, found.user_metadata().to_vec())))
     }
     fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
@@ -2362,15 +2395,12 @@ fn cdn_response(
     });
     let retry_after =
         crate::admin::transport::parse_retry_after(response.get_header_str("retry-after"));
-    let mut bytes = Vec::new();
-    response
-        .take_body()
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cdn_body_unavailable")?;
-    if bytes.len() > max_bytes {
-        return Err("cdn_body_too_large".into());
-    }
+    let bytes = read_bounded(
+        response.take_body(),
+        max_bytes,
+        "cdn_body_too_large",
+        "cdn_body_unavailable",
+    )?;
     Ok(crate::admin::FosResponse {
         retry_after,
         status,
@@ -2717,19 +2747,51 @@ impl CheckApi for FastlyApi<'_> {
 }
 
 const KV_VALUE_MAX_BYTES: usize = 25 * 1024 * 1024;
+const CORE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded(
+    mut body: impl Read,
+    max_bytes: usize,
+    too_large: &'static str,
+    unavailable: &'static str,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let remaining = max_bytes - bytes.len();
+        let read_limit = buffer.len().min(remaining + 1);
+        let count = match body.read(&mut buffer[..read_limit]) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(unavailable.into()),
+        };
+        if count == 0 {
+            return Ok(bytes);
+        }
+        if count > remaining {
+            return Err(too_large.into());
+        }
+        if bytes.capacity() - bytes.len() < count {
+            let capacity = bytes.capacity().saturating_mul(2).max(bytes.len() + count);
+            bytes
+                .try_reserve_exact(capacity.min(max_bytes) - bytes.len())
+                .map_err(|_| unavailable)?;
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+}
 
 fn bounded_json(body: fastly::Body) -> Result<Value, String> {
     bounded_json_with_limit(body, 2_097_152)
 }
 
 fn bounded_json_with_limit(body: fastly::Body, max_bytes: usize) -> Result<Value, String> {
-    let mut bytes = Vec::new();
-    body.take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "backend_body_unavailable")?;
-    if bytes.len() > max_bytes {
-        return Err("backend_response_too_large".into());
-    }
+    let bytes = read_bounded(
+        body,
+        max_bytes,
+        "backend_response_too_large",
+        "backend_body_unavailable",
+    )?;
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
@@ -2918,5 +2980,16 @@ mod platform_metrics_tests {
         });
 
         assert_eq!(result.unwrap_err(), "platform_metrics_pagination_loop");
+    }
+
+    #[test]
+    fn read_bounded_caps_allocation_and_rejects_oversized_input() {
+        let data = vec![b'a'; 20_000];
+        let out = read_bounded(&data[..], 20_000, "too_large", "unavail").unwrap();
+        assert_eq!(out.len(), 20_000);
+        assert!(out.capacity() <= 20_000);
+
+        let err = read_bounded(&data[..], 19_999, "too_large", "unavail").unwrap_err();
+        assert_eq!(err, "too_large");
     }
 }
