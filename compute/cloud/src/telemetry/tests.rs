@@ -123,6 +123,9 @@ impl Runtime for Rt {
             .get()
             .unwrap_or_else(|| 32u32.saturating_sub(self.gets.get()))
     }
+    fn kv_ops(&self) -> u32 {
+        self.gets.get()
+    }
     fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
         self.gets.set(self.gets.get() + 1);
         if key.starts_with("logs:cursor:") {
@@ -193,8 +196,8 @@ impl Runtime for Rt {
         Ok(self.cache.borrow().get(key).map(|(entry, _)| entry.clone()))
     }
     fn kv_list(&self, prefix: &str, cursor: Option<&str>, limit: u32) -> Result<KvPage, String> {
-        if self.admin_remaining_calls() == 0 {
-            return Err("backend_budget_exhausted".into());
+        if crate::shell::kv_ops_remaining(self) == 0 {
+            return Err("kv_op_budget_exhausted".into());
         }
         self.gets.set(self.gets.get() + 1);
         let kv = self.kv.borrow();
@@ -491,7 +494,7 @@ fn read_live_takes_since_in_seconds_as_well_as_milliseconds() {
 fn read_live_source_pages_cover_old_batches_without_timestamp_pruning() {
     let rt = Rt::on_shield();
     let since = (NOW_S * 1000) as i64;
-    for n in 0..75 {
+    for n in 0..100 {
         let key = match n % 3 {
             0 => format!("logq_global_{n:010}"),
             1 => format!("logq_global_{n:010}_1"),
@@ -527,7 +530,7 @@ fn read_live_source_pages_cover_old_batches_without_timestamp_pruning() {
             )
             .unwrap();
             assert!(!page.truncated);
-            assert!(rt.gets.get() <= 28);
+            assert!(rt.gets.get() <= crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE);
             assert!(page.rows.len() <= limit);
             for row in page.rows {
                 assert!(ids.insert(row["event_id"].as_str().unwrap().to_string()));
@@ -539,7 +542,7 @@ fn read_live_source_pages_cover_old_batches_without_timestamp_pruning() {
             pages += 1;
             assert!(pages <= 100);
         }
-        assert_eq!(ids.len(), 150);
+        assert_eq!(ids.len(), 200);
         assert!(pages > 1);
     }
 }
@@ -965,10 +968,11 @@ fn read_live_audit_has_only_unarchived_auth_rows_not_service_outbox() {
 }
 
 #[test]
-fn read_live_reads_the_outbox_and_audit_within_the_backend_budget() {
+fn read_live_reads_the_outbox_and_audit_within_the_kv_budget() {
     let rt = Rt::on_shield();
-    for i in 0..40 {
-        let line = json!({"kind": "ingest_files", "timestamp": i, "event_id": format!("e{i:02}")});
+    let count = crate::shell::KV_OP_BUDGET + 8;
+    for i in 0..count {
+        let line = json!({"kind": "ingest_files", "timestamp": i, "event_id": format!("e{i:03}")});
         rt.put_kv(
             &outbox_key("svc1", NOW_S / 120 - 2, Some(&format!("{i:03}"))),
             json!({"ndjson": line.to_string()}),
@@ -980,14 +984,16 @@ fn read_live_reads_the_outbox_and_audit_within_the_backend_budget() {
     }
     let page = read_live(&rt, "svc1", LogKind::IngestFiles, None, Some(500), None).unwrap();
     assert!(page.truncated);
-    assert!(rt.gets.get() <= 30);
-    assert_eq!(page.rows[0]["event_id"], "e39");
+    assert!(rt.gets.get() > 32);
+    assert!(rt.gets.get() <= crate::shell::KV_OP_BUDGET - 2);
+    assert_eq!(page.rows[0]["event_id"], format!("e{:03}", count - 1));
     rt.gets.set(0);
     let page = read_live(&rt, "svc1", LogKind::AdminAudit, None, Some(500), None).unwrap();
     assert!(page.truncated);
-    assert!(rt.gets.get() <= 30);
-    assert!(page.rows.len() < 40);
-    assert!(page.rows.iter().any(|r| r["source_seq"] == 39));
+    assert!(rt.gets.get() > 32);
+    assert!(rt.gets.get() <= crate::shell::KV_OP_BUDGET - 2);
+    assert!(page.rows.len() < count as usize);
+    assert!(page.rows.iter().any(|r| r["source_seq"] == count - 1));
     assert!(page.rows.iter().all(|r| r["source_seq"] != 0));
 }
 
@@ -999,7 +1005,7 @@ fn read_live_degrades_to_truncated_instead_of_failing_when_the_budget_is_spent()
         json!({"actor":"a","action":"x","target":"t","time":NOW_S,"ip":"1.1.1.1"}),
     );
     rt.put_kv("svc:svc1", json!({"_audit_outbox": []}));
-    for spent in [31, 32] {
+    for spent in [crate::shell::KV_OP_BUDGET - 1, crate::shell::KV_OP_BUDGET] {
         rt.gets.set(spent);
         for kind in [LogKind::AdminAudit, LogKind::IngestFiles] {
             let page = read_live(&rt, "svc1", kind, None, None, None).unwrap();

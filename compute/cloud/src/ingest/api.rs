@@ -2001,6 +2001,7 @@ pub fn quarantine_purge<R: Runtime>(
     let store = open(runtime, service, started)?;
     let mark = watermark_key(runtime)?;
     let room = |need: u32| runtime.admin_remaining_calls() >= PURGE_RESERVE + need;
+    let kv_room = |need: u32| crate::shell::kv_ops_remaining(runtime) >= PURGE_RESERVE + need;
 
     // (record key, generation, record value, keys chosen for deletion)
     let mut chosen: Vec<(String, String, Value, Vec<Value>)> = Vec::new();
@@ -2013,7 +2014,7 @@ pub fn quarantine_purge<R: Runtime>(
         let after = resume
             .as_ref()
             .and_then(|c| c["after"].as_str().map(str::to_owned));
-        if !room(4) {
+        if !kv_room(3) || !room(1) {
             return Err((503, "Backend call budget exhausted; retry"));
         }
         let page = runtime
@@ -2034,9 +2035,13 @@ pub fn quarantine_purge<R: Runtime>(
                     .map(|i| pending[i].to_string())
                     .or_else(|| after.clone())
             };
-            // A get and an update per record, plus the one DeleteObjects.
+            // A get and an update per record in KV, plus the one DeleteObjects call.
             let next_records = chosen.len() as u32 + 1;
-            if next_records > PURGE_RECORDS || !room(2 * next_records + 1) || keys >= PURGE_KEYS {
+            if next_records > PURGE_RECORDS
+                || !kv_room(2 * next_records)
+                || !room(1)
+                || keys >= PURGE_KEYS
+            {
                 stop = Some(previous());
                 break;
             }

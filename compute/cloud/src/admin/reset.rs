@@ -909,7 +909,7 @@ fn clear_queue<R: Runtime>(
     let runtime = store.runtime;
     let (page_name, after_name) = (format!("queue:{prefix}"), format!("queue_after:{prefix}"));
     loop {
-        if !affordable(1) {
+        if !affordable(1) || crate::shell::kv_ops_remaining(runtime) < 1 {
             return Ok(false);
         }
         let cursor = job.cursors.get(&page_name).cloned().flatten();
@@ -919,7 +919,7 @@ fn clear_queue<R: Runtime>(
             if after.as_ref().is_some_and(|after| key <= after) {
                 continue;
             }
-            if !affordable(2) {
+            if !affordable(2) || crate::shell::kv_ops_remaining(runtime) < 2 {
                 return Ok(false);
             }
             if resumed {

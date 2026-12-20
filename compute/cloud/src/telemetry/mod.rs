@@ -891,8 +891,8 @@ fn read_live_sources(
         if rows.len() >= limit
             || scanned_rows >= MAX_PAGE
             || bytes_read >= LIVE_MAX_BYTES
-            || calls >= 32 - LIVE_CALL_RESERVE
-            || runtime.admin_remaining_calls() <= LIVE_CALL_RESERVE
+            || calls >= crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE
+            || crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE
         {
             if calls == 0 && scanned_rows == 0 {
                 return Err("live_source_budget_exhausted".into());
@@ -1075,7 +1075,7 @@ fn audit_rows(
         if archived_seq.is_some_and(|archived| seq <= archived) {
             continue;
         }
-        if runtime.admin_remaining_calls() <= LIVE_CALL_RESERVE {
+        if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
             truncated = true;
             break;
         }
@@ -1186,7 +1186,7 @@ pub fn read_live(
             };
             keys.reverse();
             for key in keys {
-                if runtime.admin_remaining_calls() <= LIVE_CALL_RESERVE
+                if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE
                     || bytes_read > LIVE_MAX_BYTES
                 {
                     truncated = true;

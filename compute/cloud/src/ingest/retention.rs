@@ -313,12 +313,14 @@ pub fn raw_delete_with_inline<R: Runtime>(
     let started_with = runtime.admin_remaining_calls();
     let vcpu_start = runtime.vcpu_ms();
     let room = |need: u32| store.within_wall() && runtime.admin_remaining_calls() >= reserve + need;
+    let kv_room =
+        |need: u32| store.within_wall() && crate::shell::kv_ops_remaining(runtime) >= need;
     let mut queues = Vec::new();
     for (key, value) in inline_queues {
         queues.push(decode_queue(key.clone(), String::new(), value)?);
     }
     if check_kv {
-        if !room(5) {
+        if !kv_room(5) {
             report.more_pending = true;
             if queues.is_empty() {
                 return Ok(report);
@@ -332,7 +334,7 @@ pub fn raw_delete_with_inline<R: Runtime>(
                 if queues.iter().any(|q| q.key == key) {
                     continue;
                 }
-                if !room(3)
+                if !kv_room(3)
                     || (!queues.is_empty()
                         && runtime.vcpu_ms().saturating_sub(vcpu_start) >= VCPU_STOP_MS)
                 {
@@ -358,7 +360,7 @@ pub fn raw_delete_with_inline<R: Runtime>(
                 let run = key.strip_prefix(DELETEQ_PREFIX);
                 if committed[stream].as_deref() != run {
                     if !uncommitted.contains_key(stream) {
-                        if !room(2) {
+                        if !kv_room(2) {
                             report.more_pending = true;
                             break;
                         }
@@ -409,12 +411,12 @@ pub fn raw_delete_with_inline<R: Runtime>(
     let held_checkpoints = 2 * queues.iter().filter(|queue| !queue.held.is_empty()).count() as u32;
     let outcome = if all.is_empty() {
         Default::default()
-    } else if !room(delete_calls + inline_retry_calls + held_checkpoints) {
+    } else if !room(delete_calls) || !kv_room(inline_retry_calls + held_checkpoints) {
         report.more_pending = true;
         Default::default()
     } else {
         delete_keys_with_budget(store, &all, settings, &mut Vec::new(), || {
-            room(1 + inline_retry_calls + held_checkpoints)
+            room(1) && kv_room(inline_retry_calls + held_checkpoints)
         })?
     };
     let deleted: std::collections::BTreeSet<&String> = outcome.deleted.iter().collect();
@@ -462,12 +464,12 @@ pub fn raw_delete_with_inline<R: Runtime>(
         } else {
             2
         };
-        if kv_need > 0 && !room(kv_need) {
+        if kv_need > 0 && !kv_room(kv_need) {
             report.more_pending = true;
             if is_inline {
                 // Preserve the committed handoff even after the FOS work window closes.
-                if runtime.admin_remaining_calls() <= reserve {
-                    return Err("backend_budget_exhausted".into());
+                if crate::shell::kv_ops_remaining(runtime) == 0 {
+                    return Err("kv_op_budget_exhausted".into());
                 }
                 let value = inline_queues
                     .iter()

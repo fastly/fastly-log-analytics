@@ -151,6 +151,15 @@ impl FastlyRuntime {
         Ok(())
     }
 
+    fn charge_kv_op(&self) -> Result<(), String> {
+        let used = self.kv_ops.get();
+        if used >= crate::shell::KV_OP_BUDGET {
+            return Err("kv_op_budget_exhausted".into());
+        }
+        self.kv_ops.set(used.saturating_add(1));
+        Ok(())
+    }
+
     fn is_cacheable_kv_key(key: &str) -> bool {
         crate::shell::is_cacheable_kv_key(key)
     }
@@ -834,8 +843,7 @@ impl Runtime for FastlyRuntime {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            self.budget.charge()?;
-            self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+            self.charge_kv_op()?;
             match kv.lookup(key) {
                 Ok(mut response) => {
                     let mut generation = response.current_generation().to_string();
@@ -884,7 +892,9 @@ impl Runtime for FastlyRuntime {
                     }
                     return Ok(None);
                 }
-                Err(_) if attempt == 0 && self.budget.remaining() > 0 => continue,
+                Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
+                    continue
+                }
                 Err(_) => break,
             }
         }
@@ -936,8 +946,7 @@ impl Runtime for FastlyRuntime {
                 2 => std::thread::sleep(std::time::Duration::from_millis(1_500)),
                 _ => {}
             }
-            self.budget.charge()?;
-            self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+            self.charge_kv_op()?;
             let mut builder = kv.build_insert();
             builder = match parsed_gen {
                 Some(g) => builder.if_generation_match(g),
@@ -1003,11 +1012,10 @@ impl Runtime for FastlyRuntime {
                                 dead_since,
                                 g_str,
                                 now_ms,
-                            ) && self.budget.remaining() > 0
+                            ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
                             {
                                 std::thread::sleep(std::time::Duration::from_millis(1_100));
-                                self.budget.charge()?;
-                                self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+                                self.charge_kv_op()?;
                                 let heal_ts = now();
                                 let mut heal_val = value.clone();
                                 heal_val["_kv_written_ms"] = heal_ts.into();
@@ -1089,9 +1097,7 @@ impl Runtime for FastlyRuntime {
             return Err(format!("admin_state_delete_failed_{status}"));
         }
         if let Some(kv) = &self.kv {
-            if self.budget.remaining() > 0 {
-                let _ = self.budget.charge();
-                self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+            if self.charge_kv_op().is_ok() {
                 let _ = kv.delete(key);
             }
         }
@@ -1971,8 +1977,7 @@ impl Runtime for FastlyRuntime {
         })
     }
     fn kv_list(&self, prefix: &str, cursor: Option<&str>, limit: u32) -> Result<KvPage, String> {
-        self.budget.charge()?;
-        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.charge_kv_op()?;
         let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
         let stem = crate::shell::kv_list_stem(prefix);
         let mut builder = kv.build_list().prefix(stem).limit(limit);
@@ -2004,8 +2009,7 @@ impl Runtime for FastlyRuntime {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
         }
-        self.budget.charge()?;
-        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.charge_kv_op()?;
         let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
         let res = match kv.delete(key) {
             Ok(()) | Err(fastly::kv_store::KVStoreError::ItemNotFound) => Ok(()),

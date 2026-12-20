@@ -45,6 +45,16 @@ pub fn cache_ops_remaining(runtime: &impl Runtime) -> u32 {
     CACHE_OP_BUDGET.saturating_sub(runtime.cache_ops())
 }
 
+/// Edge KV Store operations one execution may make. Fastly's 32-call backend-request limit
+/// covers outbound HTTP requests, not native edge KV Store calls (which have their own Class A/B
+/// quotas and 1 write/sec/item limit), so edge KV ops use a separate bounded counter here.
+pub const KV_OP_BUDGET: u32 = 96;
+
+/// Edge KV Store operations this execution may still make.
+pub fn kv_ops_remaining(runtime: &impl Runtime) -> u32 {
+    KV_OP_BUDGET.saturating_sub(runtime.kv_ops())
+}
+
 fn trace_id_from_parent(value: Option<&str>) -> Option<String> {
     let value = value?;
     let parts: Vec<&str> = value.split('-').collect();
@@ -2976,6 +2986,7 @@ mod tests {
         pop: Option<String>,
         shield: bool,
         store_calls: std::cell::Cell<u32>,
+        kv_ops: std::cell::Cell<u32>,
         now_s: u64,
         continued: std::cell::RefCell<Vec<(String, u32)>>,
     }
@@ -3027,13 +3038,20 @@ mod tests {
         fn admin_remaining_calls(&self) -> u32 {
             self.budget.remaining()
         }
+        fn kv_ops(&self) -> u32 {
+            self.kv_ops.get()
+        }
         fn admin_cas(
             &self,
             key: &str,
             generation: Option<&str>,
             value: &Value,
         ) -> Result<bool, String> {
-            self.budget.charge()?;
+            let used = self.kv_ops.get();
+            if used >= KV_OP_BUDGET {
+                return Err("kv_op_budget_exhausted".into());
+            }
+            self.kv_ops.set(used + 1);
             if self.replace_timeout {
                 return Err("handoff_failed".into());
             }
@@ -3078,7 +3096,11 @@ mod tests {
             cursor: Option<&str>,
             limit: u32,
         ) -> Result<KvPage, String> {
-            self.budget.charge()?;
+            let used = self.kv_ops.get();
+            if used >= KV_OP_BUDGET {
+                return Err("kv_op_budget_exhausted".into());
+            }
+            self.kv_ops.set(used + 1);
             self.store_calls.set(self.store_calls.get() + 1);
             let kv = self.kv.borrow();
             Ok(KvPage::from_sorted_keys(
@@ -3089,7 +3111,11 @@ mod tests {
             ))
         }
         fn kv_delete(&self, key: &str) -> Result<(), String> {
-            self.budget.charge()?;
+            let used = self.kv_ops.get();
+            if used >= KV_OP_BUDGET {
+                return Err("kv_op_budget_exhausted".into());
+            }
+            self.kv_ops.set(used + 1);
             self.store_calls.set(self.store_calls.get() + 1);
             self.kv.borrow_mut().remove(key);
             Ok(())
@@ -3279,19 +3305,21 @@ mod tests {
     }
 
     #[test]
-    fn kv_list_and_delete_charge_budget_before_touching_the_store() {
+    fn kv_list_and_delete_charge_kv_budget_without_consuming_backend_budget() {
         let rt = MemRuntime::default();
-        for _ in 0..30 {
+        for _ in 0..32 {
             rt.budget.charge().unwrap();
         }
+        rt.kv_ops.set(KV_OP_BUDGET - 2);
         rt.kv_list("", None, 1).unwrap();
         rt.kv_delete("k").unwrap();
         assert_eq!(rt.store_calls.get(), 2);
+        assert_eq!(rt.budget.used(), 32);
         assert_eq!(
             rt.kv_list("", None, 1).unwrap_err(),
-            "backend_budget_exhausted"
+            "kv_op_budget_exhausted"
         );
-        assert_eq!(rt.kv_delete("k").unwrap_err(), "backend_budget_exhausted");
+        assert_eq!(rt.kv_delete("k").unwrap_err(), "kv_op_budget_exhausted");
         assert_eq!(rt.store_calls.get(), 2);
     }
 

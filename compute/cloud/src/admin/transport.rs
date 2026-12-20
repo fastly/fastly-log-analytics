@@ -760,10 +760,14 @@ impl<'a, R: Runtime> Context<'a, R> {
             30
         }
     }
-    pub fn check(&self) -> Result<(), Error> {
+    fn check_wall(&self) -> Result<(), Error> {
         if self.runtime.admin_elapsed(self.started) >= STEP_WALL_BUDGET {
             return Err(Error::new(503, "wall_time_budget"));
         }
+        Ok(())
+    }
+    pub fn check(&self) -> Result<(), Error> {
+        self.check_wall()?;
         if self.calls.get() >= self.call_cap() || self.runtime.admin_remaining_calls() == 0 {
             return Err(Error::new(503, "backend_budget"));
         }
@@ -791,7 +795,11 @@ impl<'a, R: Runtime> Context<'a, R> {
         };
         let mut conflict = false;
         for attempt in 0..3 {
-            self.charge()?;
+            if token.is_some() {
+                self.charge()?;
+            } else {
+                self.check_wall()?;
+            }
             let record = match &token {
                 Some(token) => self.runtime.admin_get_fresh(key, token),
                 None => self.runtime.admin_get(key),
@@ -826,7 +834,11 @@ impl<'a, R: Runtime> Context<'a, R> {
                 }
             }
             if attempt < 2 {
-                self.check()?;
+                if token.is_some() {
+                    self.check()?;
+                } else {
+                    self.check_wall()?;
+                }
                 self.runtime.admin_wait(500 * (attempt + 1));
             }
         }
@@ -857,7 +869,7 @@ impl<'a, R: Runtime> Context<'a, R> {
         Ok(())
     }
     pub fn cas(&self, key: &str, generation: Option<&str>, value: &Value) -> Result<(), Error> {
-        self.charge()?;
+        self.check_wall()?;
         let mut value = value.clone();
         let nonce = self
             .runtime
@@ -888,7 +900,7 @@ impl<'a, R: Runtime> Context<'a, R> {
         if let Some(cached) = self.secrets.borrow().get(name).cloned() {
             return cached.ok_or_else(|| Error::new(409, "credentials_pending"));
         }
-        self.charge()?;
+        self.check_wall()?;
         let found = self
             .runtime
             .secret(name)
