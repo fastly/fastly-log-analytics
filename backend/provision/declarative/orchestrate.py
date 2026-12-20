@@ -797,7 +797,7 @@ def verify_compute_scorer_readiness(
     import socket
 
     import httpx
-    from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+    from tenacity import RetryError, Retrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
     from backend.utils.webhook_url import restricted_webhook_host
 
@@ -806,42 +806,46 @@ def verify_compute_scorer_readiness(
         raise ValueError("restricted_webhook_host")
     url = f"https://{host}/health"
     max_retries = 10
-    for attempt in Retrying(
-        stop=stop_after_attempt(max_retries),
-        wait=wait_exponential(multiplier=1.0, exp_base=1.5, min=1.0, max=5.0),
-        retry=retry_if_exception_type((httpx.HTTPError, RuntimeError)),
-        sleep=lambda s: time.sleep(s),
-        reraise=False,
-    ):
-        with attempt:
-            idx = attempt.retry_state.attempt_number
-            if status_cb:
-                status_cb(f"🔍 Issuing HTTP probe to {url} (attempt {idx}/{max_retries})...")
-            try:
-                addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-            except socket.gaierror:
-                addresses = []
-            for _family, _kind, _proto, _canonical, sockaddr in addresses:
-                if restricted_webhook_host(str(sockaddr[0]).split("%", 1)[0]):
-                    raise ValueError("restricted_webhook_address")
-            try:
-                response = httpx.get(
-                    url,
-                    headers={"X-Edge-Scorer-Auth": "probe-sentinel"},
-                    timeout=2.0,
-                    follow_redirects=False,
-                    trust_env=False,
-                )
-            except Exception as e:
+    try:
+        for attempt in Retrying(
+            stop=stop_after_attempt(max_retries),
+            wait=wait_exponential(multiplier=1.0, exp_base=1.5, min=1.0, max=5.0),
+            retry=retry_if_exception_type((httpx.HTTPError, RuntimeError)),
+            sleep=lambda s: time.sleep(s),
+            reraise=False,
+        ):
+            with attempt:
+                idx = attempt.retry_state.attempt_number
                 if status_cb:
-                    status_cb(f"⚠️ Probe {idx} failed: {type(e).__name__}. Retrying...")
-                raise
-            if response.status_code in (200, 401, 404):
-                if status_cb:
-                    status_cb(f"✅ Compute Scorer is hot (status {response.status_code}).")
-                return
-            raise RuntimeError(f"Unexpected status {response.status_code}")
-    raise RuntimeError(f"Readiness probe failed: Scorer service at {url} did not respond within timeout window.")
+                    status_cb(f"🔍 Issuing HTTP probe to {url} (attempt {idx}/{max_retries})...")
+                try:
+                    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                except socket.gaierror:
+                    addresses = []
+                for _family, _kind, _proto, _canonical, sockaddr in addresses:
+                    if restricted_webhook_host(str(sockaddr[0]).split("%", 1)[0]):
+                        raise ValueError("restricted_webhook_address")
+                try:
+                    response = httpx.get(
+                        url,
+                        headers={"X-Edge-Scorer-Auth": "probe-sentinel"},
+                        timeout=2.0,
+                        follow_redirects=False,
+                        trust_env=False,
+                    )
+                except Exception as e:
+                    if status_cb:
+                        status_cb(f"⚠️ Probe {idx} failed: {type(e).__name__}. Retrying...")
+                    raise
+                if response.status_code in (200, 401, 404):
+                    if status_cb:
+                        status_cb(f"✅ Compute Scorer is hot (status {response.status_code}).")
+                    return
+                raise RuntimeError(f"Unexpected status {response.status_code}")
+    except RetryError as exc:
+        raise RuntimeError(
+            f"Readiness probe failed: Scorer service at {url} did not respond within timeout window."
+        ) from exc
 
 
 def reconcile_infrastructure(
