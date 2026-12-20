@@ -306,7 +306,7 @@ fn build_line(
 
 fn bounded_line(mut map: Map<String, Value>, limit: usize) -> String {
     loop {
-        let line = Value::Object(map.clone()).to_string();
+        let line = serde_json::to_string(&map).unwrap_or_default();
         if line.len() <= limit {
             return line;
         }

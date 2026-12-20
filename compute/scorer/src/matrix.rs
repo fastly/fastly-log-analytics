@@ -50,6 +50,34 @@ const FSM1_MAGIC: &[u8; 4] = b"FSM1";
 const MATRIX_CACHE_PREFIX: &str = "fla:scorer:matrix:v1";
 #[cfg(target_arch = "wasm32")]
 const MATRIX_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_MATRIX_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_matrix_bounded(mut stream: impl std::io::Read) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let remaining = MAX_MATRIX_BYTES - body.len();
+        let read_limit = buf.len().min(remaining + 1);
+        let n = match stream.read(&mut buf[..read_limit]) {
+            Ok(0) => return Some(body),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if n > remaining {
+            return None;
+        }
+        if body.capacity() - body.len() < n {
+            let cap = body
+                .capacity()
+                .saturating_mul(2)
+                .max(body.len() + n)
+                .min(MAX_MATRIX_BYTES);
+            body.try_reserve_exact(cap - body.len()).ok()?;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+}
 
 /// Zero-allocation transition matrix view backed directly by the fetched FSM1
 /// byte buffer. A route's id is its index in the sorted string table (`route_id`
@@ -375,7 +403,12 @@ fn matrix_cache_key() -> String {
 fn fetch_matrix_from_kv() -> (Vec<u8>, bool) {
     match KVStore::open(MATRIX_STORE) {
         Ok(Some(store)) => match store.lookup(MATRIX_KEY) {
-            Ok(mut resp) => return (resp.take_body_bytes(), true),
+            Ok(mut resp) => {
+                return match read_matrix_bounded(resp.take_body()) {
+                    Some(body) => (body, true),
+                    None => (Vec::new(), false),
+                };
+            }
             Err(KVStoreError::ItemNotFound) => {
                 eprintln!(
                     "[scoring/dbg] [ERROR] Matrix item not found in KVStore under key '{}'",
@@ -408,14 +441,13 @@ fn fetch_matrix_from_kv() -> (Vec<u8>, bool) {
 #[cfg(target_arch = "wasm32")]
 fn fetch_matrix_bytes() -> Vec<u8> {
     use fastly::cache::core::{self, CacheKey, ReplaceStrategy};
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let cache_key = matrix_cache_key();
     let key = CacheKey::copy_from_slice(cache_key.as_bytes());
     if let Ok(Some(found)) = core::lookup(key.clone()).execute() {
-        if let Ok(mut stream) = found.to_stream() {
-            let mut body = Vec::new();
-            if stream.read_to_end(&mut body).is_ok() {
+        if let Ok(stream) = found.to_stream() {
+            if let Some(body) = read_matrix_bounded(stream) {
                 return body;
             }
         }
@@ -860,5 +892,16 @@ mod tests {
             let b = trunc.route_id("/b").unwrap();
             assert_eq!(trunc.transition_count(a, b), 0);
         }
+    }
+
+    #[test]
+    fn read_matrix_bounded_rejects_oversized_body_and_caps_capacity() {
+        let exact = vec![b'x'; MAX_MATRIX_BYTES];
+        let out = read_matrix_bounded(&exact[..]).unwrap();
+        assert_eq!(out.len(), MAX_MATRIX_BYTES);
+        assert!(out.capacity() <= MAX_MATRIX_BYTES);
+
+        let over = vec![b'x'; MAX_MATRIX_BYTES + 1];
+        assert!(read_matrix_bounded(&over[..]).is_none());
     }
 }

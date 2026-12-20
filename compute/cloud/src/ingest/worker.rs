@@ -307,40 +307,35 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
     if !authorized(runtime, request) {
         return deny(403, "Forbidden");
     }
-    if request.path == PATH
-        && request
-            .json::<Value>()
-            .is_ok_and(|value| value["maintenance"] == "source_index")
-    {
-        return super::source_index::handle_authorized_worker(runtime, request, started);
-    }
-    if request.path == PATH
-        && request.json::<Value>().is_ok_and(|value| {
-            matches!(
-                value["maintenance"].as_str(),
-                Some("request_compact" | "rum_compact")
-            )
-        })
-    {
-        return super::compaction::handle_authorized_worker(runtime, request, started);
-    }
-    if request.path == PATH
-        && request
-            .json::<Value>()
-            .is_ok_and(|value| value["maintenance"] == "summary_bundle")
-    {
-        return super::bundle::handle_authorized_worker(runtime, request, started);
-    }
     #[derive(Deserialize)]
     struct Work {
         #[serde(flatten)]
         shard: ShardRequest,
         window_split: Option<i64>,
     }
-    let Ok(Work {
+    let parsed = if request.path == PATH {
+        let Ok(value) = request.json::<Value>() else {
+            return deny(400, "Invalid request");
+        };
+        match value["maintenance"].as_str() {
+            Some("source_index") => {
+                return super::source_index::handle_authorized_worker(runtime, request, started);
+            }
+            Some("request_compact" | "rum_compact") => {
+                return super::compaction::handle_authorized_worker(runtime, request, started);
+            }
+            Some("summary_bundle") => {
+                return super::bundle::handle_authorized_worker(runtime, request, started);
+            }
+            _ => serde_json::from_value::<Work>(value).ok(),
+        }
+    } else {
+        request.json::<Work>().ok()
+    };
+    let Some(Work {
         shard,
         window_split,
-    }) = request.json::<Work>()
+    }) = parsed
     else {
         return deny(400, "Invalid request");
     };
@@ -799,9 +794,18 @@ fn put_parts<R: Runtime>(
     let id = store.multipart_create(key)?;
     let uploaded = (|| {
         let mut etags = Vec::new();
-        for (index, chunk) in bytes.chunks(PART_BYTES).enumerate() {
+        let mut rest = bytes;
+        let mut index = 0u32;
+        while !rest.is_empty() {
             may_put()?;
-            etags.push(store.multipart_part(key, &id, index as u32 + 1, chunk.to_vec())?);
+            let chunk = if rest.len() > PART_BYTES {
+                let tail = rest.split_off(PART_BYTES);
+                std::mem::replace(&mut rest, tail)
+            } else {
+                std::mem::take(&mut rest)
+            };
+            index += 1;
+            etags.push(store.multipart_part(key, &id, index, chunk)?);
         }
         store.multipart_complete(key, &id, &etags)
     })();
