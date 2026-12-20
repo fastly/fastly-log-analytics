@@ -2670,14 +2670,14 @@ fn dr_mutating_scoring_and_label_routes_reject_active_jobs_leases_and_data_reset
 
 #[test]
 fn dr_scoring_rollback_never_livelocks_preserves_pending_failure_and_skips_superseded() {
-    // Part A: _audit_outbox reaches 4095 right before logging_reconcile (4091 before scoring/enable),
+    // Part A: _audit_outbox reaches 4095 right before logging_reconcile (4090 before scoring/enable),
     // logging_reconcile pushes #4096, and validate fails with draft_validation_failed ->
     // must roll back cleanly to status="failed", error="draft_validation_failed", scoring.enabled=false in <= 2 ticks!
     let p = Platform::new();
     p.provision_logging_service();
     let svc_rec = p.adapter.record_snapshot("svc:fixtureService").unwrap();
     let mut seeded = svc_rec.value.clone();
-    let entries: Vec<Value> = (0..4089)
+    let entries: Vec<Value> = (0..4090)
         .map(|i| json!({"actor": "fixtureAdmin", "at": 1_800_000_000u64 + i, "event": "seed", "config_version": 1}))
         .collect();
     seeded["_audit_outbox"] = Value::Array(entries);
