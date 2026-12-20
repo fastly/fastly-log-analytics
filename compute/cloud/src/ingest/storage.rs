@@ -416,7 +416,8 @@ impl<R: Runtime> Store<'_, R> {
             }))
         };
         loop {
-            let can_retry = retry.is_some_and(|r| r.spare.get() > 0);
+            let can_retry =
+                retry.is_some_and(|r| r.spare.get() > 0) && body.len() <= RETRYABLE_PAYLOAD_LIMIT;
             let attempt = if can_retry {
                 body.clone()
             } else {

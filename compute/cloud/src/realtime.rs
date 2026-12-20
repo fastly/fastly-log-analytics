@@ -699,7 +699,7 @@ fn cache_store_json(runtime: &impl Runtime, key: &str, ttl: Duration, value: &Va
     let Ok(bytes) = serde_json::to_vec(value) else {
         return;
     };
-    let _ = runtime.core_cache_replace(key, &[], ttl, &|_| (bytes.clone(), Vec::new()));
+    let _ = runtime.core_cache_put(key, &[], ttl, bytes, Vec::new());
 }
 
 fn resolve_service_token(runtime: &impl Runtime, service: &Service) -> Option<String> {

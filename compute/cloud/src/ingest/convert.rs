@@ -1600,7 +1600,7 @@ pub fn schema_hash() -> &'static str {
 /// type mismatches become null.
 pub(crate) fn rows_to_parquet(
     columns: &[Column],
-    rows: &[Map<String, Value>],
+    rows: &[&Map<String, Value>],
 ) -> Result<Vec<u8>, String> {
     let mut builders: Vec<Builder> = columns.iter().map(|c| Builder::new(c.kind)).collect();
     for row in rows {

@@ -336,6 +336,17 @@ pub trait Runtime: SetupStores {
     ) -> Result<(), CoreCacheError> {
         Err(CoreCacheError::Unsupported)
     }
+    /// Overwrites a cache entry without reading or returning the previous value.
+    fn core_cache_put(
+        &self,
+        key: &str,
+        surrogate_keys: &[&str],
+        ttl: std::time::Duration,
+        body: Vec<u8>,
+        meta: Vec<u8>,
+    ) -> Result<(), CoreCacheError> {
+        self.core_cache_replace(key, surrogate_keys, ttl, &|_| (body.clone(), meta.clone()))
+    }
     fn core_cache_lookup(&self, _key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
         Err(CoreCacheError::Unsupported)
     }
@@ -1380,12 +1391,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 if let (Some(key), Some(sid)) = (&cache_key, &sid) {
                     let body = payload.to_string().into_bytes();
                     let surrogate = crate::admin::status_surrogate(sid);
-                    let _ = self.runtime.core_cache_replace(
+                    let _ = self.runtime.core_cache_put(
                         key,
                         &[surrogate.as_str()],
                         crate::admin::STATUS_CACHE_TTL,
-                        &|_| (body.clone(), Vec::new()),
+                        body.clone(),
+                        Vec::new(),
                     );
+                    return Ok(Response::new(200, body).header("content-type", "application/json"));
                 }
                 return Ok(json_response(payload));
             }
