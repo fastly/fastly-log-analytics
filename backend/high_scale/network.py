@@ -221,39 +221,62 @@ def _pk_range_or_clause(windows: list[tuple[int, int]]) -> str:
     return f" AND {pk_range_or_expr(windows)}"
 
 
+_HS_EXACT_MAX_ROWS = 1_500_000
+_NETWORK_ROW_SAMPLE_TIERS: tuple[int, ...] = (5, 10, 20, 50, 100, 500, 1000)
+
+
+def _network_row_count_stride(est_window_rows: float, *, max_rows: int = _HS_EXACT_MAX_ROWS) -> int:
+    if est_window_rows <= max_rows:
+        return 1
+    needed = est_window_rows / max_rows
+    for stride in _NETWORK_ROW_SAMPLE_TIERS:
+        if needed <= stride:
+            return stride
+    return _NETWORK_ROW_SAMPLE_TIERS[-1]
+
+
+def _hs_estimated_window_rows(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+) -> float | None:
+    if start is None or end is None:
+        return None
+    try:
+        from backend.high_scale.dashboard import _header_metrics_cache
+
+        cached = _header_metrics_cache.get_stale((service_id, client_cache_token(client)))
+        if not cached:
+            return None
+        req_info = cached.get("request") or {}
+        total_rows = int(req_info.get("total_rows") or 0)
+        earliest_raw = req_info.get("earliest_log_at")
+        latest_raw = req_info.get("latest_log_at")
+        if total_rows <= 0 or not earliest_raw or not latest_raw:
+            return None
+        earliest_dt = datetime.fromisoformat(str(earliest_raw).replace("Z", "+00:00"))
+        latest_dt = datetime.fromisoformat(str(latest_raw).replace("Z", "+00:00"))
+        total_span_s = max(86400.0, (latest_dt - earliest_dt).total_seconds())
+        win_span_s = max(1.0, (end - start).total_seconds())
+        return total_rows * min(1.0, win_span_s / total_span_s)
+    except Exception:
+        return None
+
+
 def _hs_window_small_enough_for_exact(
     client: Any,
     service_id: str,
     start: datetime | None,
     end: datetime | None,
     *,
-    max_rows: int = 1_500_000,
+    max_rows: int = _HS_EXACT_MAX_ROWS,
     max_span_s: float = 86400.0,
 ) -> bool:
     if start is None or end is None or (end - start).total_seconds() > max_span_s:
         return False
-    try:
-        from backend.high_scale.dashboard import _header_metrics_cache
-
-        cached = _header_metrics_cache.get_stale((service_id, client_cache_token(client)))
-        if not cached:
-            return False
-        req_info = cached.get("request") or {}
-        total_rows = int(req_info.get("total_rows") or 0)
-        earliest_raw = req_info.get("earliest_log_at")
-        latest_raw = req_info.get("latest_log_at")
-        if total_rows <= 0 or not earliest_raw or not latest_raw:
-            return False
-        if total_rows <= max_rows:
-            return True
-        earliest_dt = datetime.fromisoformat(str(earliest_raw).replace("Z", "+00:00"))
-        latest_dt = datetime.fromisoformat(str(latest_raw).replace("Z", "+00:00"))
-        total_span_s = max(86400.0, (latest_dt - earliest_dt).total_seconds())
-        win_span_s = max(1.0, (end - start).total_seconds())
-        est_window_rows = total_rows * min(1.0, win_span_s / total_span_s)
-        return est_window_rows <= max_rows
-    except Exception:
-        return False
+    est_rows = _hs_estimated_window_rows(client, service_id, start, end)
+    return est_rows is not None and est_rows <= max_rows
 
 
 def _network_dim_sample_stride(span_s: float) -> int:
@@ -2249,10 +2272,13 @@ def get_transport_metrics(
             if is_real_ch:
                 tr_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 scale_factor = _network_sample_stride(tr_span_s)
-                if scale_factor > 1 and _hs_window_small_enough_for_exact(
-                    service.client, service.service_id, start, end
-                ):
-                    scale_factor = 1
+                est_rows = _hs_estimated_window_rows(service.client, service.service_id, start, end)
+                if est_rows is not None:
+                    row_stride = _network_row_count_stride(est_rows)
+                    if row_stride > 1:
+                        scale_factor = max(scale_factor, row_stride)
+                    elif scale_factor > 1 and tr_span_s <= 86400.0:
+                        scale_factor = 1
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 pop_fact_cache_key = _pop_fact_key(service, start, end, filters) if not filter_sql else None
                 want_pop_fact = not filter_sql and (
