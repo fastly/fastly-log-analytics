@@ -19,9 +19,14 @@ BUCKET = "direct-bucket"
 @pytest.fixture(autouse=True)
 def _fresh_client_cache():
     fos_client.clear_fos_client()
-    yield
-    fos_client.clear_fos_client()
-    fos_metering._pending.stack = []
+    with patch("backend.core.metadata.log_usage_calls"):
+        telemetry._reset_for_tests()
+        try:
+            yield
+        finally:
+            fos_client.clear_fos_client()
+            fos_metering._pending.stack = []
+            telemetry._reset_for_tests()
 
 
 @pytest.fixture
