@@ -423,8 +423,8 @@ fn fence_waits_out_leases_before_resetting() {
 fn fence_wait_covers_the_svc_read_cache_and_a_plan_lease() {
     use fastly_log_analytics::{ingest::coordinator::LEASE_S, shell::KV_READ_CACHE_TTL_S};
     const { assert!(admin::reset::FENCE_WAIT_S >= KV_READ_CACHE_TTL_S + LEASE_S) };
-    assert_eq!(admin::reset::FENCE_WAIT_S, 420);
-    assert_eq!(admin::reset::FENCE_GIVE_UP_S, 780);
+    assert_eq!(admin::reset::FENCE_WAIT_S, 400);
+    assert_eq!(admin::reset::FENCE_GIVE_UP_S, 760);
 }
 
 #[test]
