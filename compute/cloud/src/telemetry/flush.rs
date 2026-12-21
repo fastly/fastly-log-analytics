@@ -700,8 +700,9 @@ fn read_source_with(
                     .map(|(body, _)| body),
             };
             if let Some(body) = entry {
-                for line in String::from_utf8_lossy(&body).lines() {
-                    if let Ok(row @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
+                for line in body.split(|&b| b == b'\n') {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if let Ok(row @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
                         rows.push((kind, row));
                     }
                 }

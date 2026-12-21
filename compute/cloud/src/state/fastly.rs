@@ -3,13 +3,12 @@ use super::{parse_kv_meta, StateError};
 use ::fastly::kv_store::{InsertMode, KVStore, KVStoreError};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct SdkKv {
     store: Option<KVStore>,
-    #[allow(dead_code)]
-    budget: crate::admin::BackendBudget,
-    kv_ops: Cell<u32>,
+    kv_ops: Rc<Cell<u32>>,
     writes: RefCell<BTreeMap<String, u64>>,
     last_root_gen: RefCell<Option<String>>,
 }
@@ -79,9 +78,9 @@ fn cache_projection_marker_store(key: &str, root_gen: Option<&str>, value: &[u8]
 
 impl FastlyState {
     pub fn open() -> Result<Self, StateError> {
-        Self::open_with_budget(crate::admin::BackendBudget::default())
+        Self::open_with_kv_ops(Rc::new(Cell::new(0)))
     }
-    pub fn open_with_budget(budget: crate::admin::BackendBudget) -> Result<Self, StateError> {
+    pub fn open_with_kv_ops(kv_ops: Rc<Cell<u32>>) -> Result<Self, StateError> {
         let store =
             KVStore::open("fla_state").map_err(|_| StateError("KV store link failed".into()))?;
         let now = SystemTime::now()
@@ -91,8 +90,7 @@ impl FastlyState {
         Ok(Self::new(
             SdkKv {
                 store,
-                budget,
-                kv_ops: Cell::new(0),
+                kv_ops,
                 writes: RefCell::new(BTreeMap::new()),
                 last_root_gen: RefCell::new(None),
             },

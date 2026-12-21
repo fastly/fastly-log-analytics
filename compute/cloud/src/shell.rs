@@ -634,7 +634,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         prepared: crate::admin::PreparedClock,
     ) -> Response {
         let path = request.path.split('?').next().unwrap_or_default();
-        match crate::admin::finish_clock_turn(self.runtime, prepared) {
+        let response = match crate::admin::finish_clock_turn(self.runtime, prepared) {
             Ok((ran, _)) => {
                 if ran {
                     self.continue_clock(request, path);
@@ -642,7 +642,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 self.clock_response(path)
             }
             Err(reason) => auth_error(storage(reason), &request.path),
-        }
+        };
+        self.runtime.release_unread();
+        response
     }
 
     pub fn handle(&self, request: &Request) -> Response {
@@ -2303,7 +2305,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     return error(406, "No acceptable content encoding")
                         .header("vary", "Accept-Encoding");
                 };
-                let mut response = Response::new(status, body.to_vec())
+                let mut response = Response::static_bytes(status, body)
                     .header("content-type", asset.content_type)
                     .header("cache-control", asset.cache_control())
                     .header("surrogate-key", asset.surrogate_key());
@@ -4486,7 +4488,8 @@ mod tests {
                 response.headers.get("vary").map(String::as_str),
                 Some("Accept-Encoding")
             );
-            assert_eq!(response.body, body);
+            assert!(response.body.is_empty());
+            assert_eq!(response.body_bytes(), body);
         }
 
         let refused = shell.handle(&request(None));

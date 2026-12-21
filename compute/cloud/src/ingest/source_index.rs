@@ -3,6 +3,7 @@ use crate::{admin::Record, http, shell::Runtime};
 use compute_common::crypto::sha256_hex;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -63,10 +64,26 @@ struct Request {
     stop_ms: u64,
 }
 
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_sha256<T: Serialize + ?Sized>(value: &T) -> Result<String, SourceIndexError> {
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+    Ok(hex::encode(writer.0.finalize()))
+}
+
 fn root_identity(root: &Value) -> Result<String, SourceIndexError> {
-    Ok(sha256_hex(
-        &serde_json::to_vec(root).map_err(|e| e.to_string())?,
-    ))
+    json_sha256(root)
 }
 
 pub(super) fn prepare_remote<R: Runtime>(
@@ -102,7 +119,7 @@ pub(super) fn prepare_remote<R: Runtime>(
         stop_ms: remaining.saturating_sub(Duration::from_secs(1)).as_millis() as u64,
     };
     let body = serde_json::to_value(&request).map_err(|e| e.to_string())?;
-    if serde_json::to_vec(&body).map_err(|e| e.to_string())?.len() > REQUEST_LIMIT {
+    if super::coordinator::json_len_bytes(&body) > REQUEST_LIMIT {
         return Err("source_index_capacity".into());
     }
     let replies = store
@@ -407,17 +424,14 @@ fn prepare<R: Runtime>(
         return Err(SourceIndexError::Pending);
     }
     let initial = roots(root)?;
-    let identity = sha256_hex(
-        &serde_json::to_vec(&(
-            &store.service.service_id,
-            &store.service.fos_bucket,
-            scope(store.service),
-            batch,
-            &initial,
-            keys,
-        ))
-        .map_err(|e| e.to_string())?,
-    );
+    let identity = json_sha256(&(
+        &store.service.service_id,
+        &store.service.fos_bucket,
+        scope(store.service),
+        batch,
+        &initial,
+        keys,
+    ))?;
     let record = store.runtime.admin_get(PREPARING)?;
     let saved: Option<Preparing> = record
         .as_ref()
@@ -540,11 +554,7 @@ fn prepare<R: Runtime>(
     }
     if work.done < keys.len() {
         let encoded = serde_json::to_value(&work).map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&encoded)
-            .map_err(|e| e.to_string())?
-            .len()
-            > LIMIT
-        {
+        if super::coordinator::json_len_bytes(&encoded) > LIMIT {
             return Err("source_index_capacity".into());
         }
         if !store.runtime.admin_cas(
@@ -578,6 +588,13 @@ mod tests {
             "source_index_base_mismatch"
         );
         assert_eq!(SourceIndexError::Stale.to_string(), "source_index_stale");
+    }
+
+    #[test]
+    fn root_identity_matches_buffered_sha256() {
+        let root = serde_json::json!({"days": {"2026-12-20": ["a", "b"]}, "v": 1});
+        let expected = compute_common::crypto::sha256_hex(&serde_json::to_vec(&root).unwrap());
+        assert_eq!(super::root_identity(&root).unwrap(), expected);
         assert_eq!(
             SourceIndexError::from("source_index_capacity").to_string(),
             "source_index_capacity"

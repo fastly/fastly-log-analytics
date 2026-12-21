@@ -77,6 +77,7 @@ pub struct Response {
     pub headers: BTreeMap<String, String>,
     pub set_cookies: Vec<String>,
     pub body: Vec<u8>,
+    pub static_body: Option<&'static [u8]>,
     /// A body to stream from the front's `/fos/<service>/<key>` path when the response is sent,
     /// replacing `body`; the upstream's status, length and range headers pass through.
     pub upstream: Option<Box<Upstream>>,
@@ -99,8 +100,20 @@ impl Response {
             headers: BTreeMap::new(),
             set_cookies: Vec::new(),
             body: body.into(),
+            static_body: None,
             upstream: None,
         }
+    }
+
+    pub fn static_bytes(status: u16, body: &'static [u8]) -> Self {
+        Self {
+            static_body: Some(body),
+            ..Self::new(status, Vec::new())
+        }
+    }
+
+    pub fn body_bytes(&self) -> &[u8] {
+        self.static_body.unwrap_or(&self.body)
     }
 
     pub fn json(status: u16, value: &serde_json::Value) -> Self {
@@ -172,8 +185,9 @@ impl Response {
             .headers
             .get("content-type")
             .is_some_and(|value| value.starts_with("application/json"));
-        if json && self.body.len() >= 1024 && !self.headers.contains_key("content-encoding") {
-            let uncompressed = self.body.len().to_string();
+        let body_len = self.body_bytes().len();
+        if json && body_len >= 1024 && !self.headers.contains_key("content-encoding") {
+            let uncompressed = body_len.to_string();
             self.header("x-compress-hint", "on")
                 .header("x-uncompressed-length", uncompressed)
         } else {
