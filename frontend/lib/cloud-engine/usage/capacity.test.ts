@@ -17,11 +17,14 @@ const atRps = (rps: number, overrides: Partial<EstimateInputs> = {}) => ({
 
 describe("ingestCapacity", () => {
   it("models one default segment, whole-object packing and the plan size cap", () => {
-    expect(ingestShape(768 * 1024, 1, 1).segments).toBe(1);
-    expect(ingestShape(768 * 1024 + 1, 1, 1).segments).toBe(2);
+    const oneSeg = Math.floor(
+      INGEST_LIMITS.segmentBytes / INGEST_LIMITS.rawBytesPerGzByte,
+    );
+    expect(ingestShape(oneSeg, 1, 1).segments).toBe(1);
+    expect(ingestShape(oneSeg + 1, 1, 1).segments).toBe(2);
     expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(4);
-    expect(ingestShape(2_013_265, 1, 1).segments).toBe(3);
-    expect(ingestShape(24 * 1024 * 1024, 1, 1).segments).toBe(30);
+    expect(ingestShape(2_013_265, 1, 1).segments).toBe(2);
+    expect(ingestShape(24 * 1024 * 1024, 1, 1).segments).toBe(20);
   });
 
   it("fits the default small service well inside the direct envelope", () => {
@@ -72,7 +75,7 @@ describe("ingestCapacity", () => {
       relay: INGEST_LIMITS.maxRelayShards,
       cpuMsPer1kLines: CPU,
     });
-    expect(capacity.shardsPerTick).toBe(30);
+    expect(capacity.shardsPerTick).toBe(20);
   });
 
   it("puts the supported rate at the edge of the envelope", () => {
@@ -83,7 +86,7 @@ describe("ingestCapacity", () => {
     expect(edge.utilization).toBeLessThanOrEqual(1);
     expect(edge.status).not.toBe("unsupported");
     expect(edge.executionVcpuMs).toBeLessThanOrEqual(
-      INGEST_LIMITS.executionVcpuMs,
+      INGEST_LIMITS.executionVcpuMs + 1e-9,
     );
     expect(["over", "unsupported", "cpu"]).toContain(past.status);
   });
@@ -94,10 +97,10 @@ describe("ingestCapacity", () => {
       cpuMsPer1kLines: CPU,
     });
     const S = capacity.segmentsPerObject;
-    expect(S).toBe(30);
+    expect(S).toBe(20);
     const skip =
       (S - 1) *
-      (Math.ceil(capacity.objectRawBytes / 30 / 1024) / 1024) *
+      (INGEST_LIMITS.segmentBytes / (1024 * 1024)) *
       INGEST_ASSUMPTIONS.skipVcpuMsPerMib;
     expect(capacity.skipVcpuMs).toBeCloseTo(skip, 6);
     expect(capacity.executionVcpuMs).toBeGreaterThan(skip + 1000);
@@ -131,7 +134,7 @@ describe("ingestCapacity", () => {
     expect(capacity.objectRawBytes).toBeGreaterThan(
       INGEST_LIMITS.shardDecompressedBytes,
     );
-    expect(capacity.segmentsPerObject).toBe(17);
+    expect(capacity.segmentsPerObject).toBe(11);
   });
 
   it("reports no load as idle", () => {

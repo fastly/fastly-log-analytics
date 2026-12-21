@@ -19,7 +19,7 @@ export const INGEST_LIMITS = {
   /** Largest object that can be measured and segmented: `convert.rs` `MAX_OBJECT_DECOMPRESSED_BYTES`. */
   objectDecompressedBytes: 512 * MIB,
   /** The coordinator's compression-ratio estimate: `coordinator.rs` `ESTIMATED_RATIO`. */
-  rawBytesPerGzByte: 8,
+  rawBytesPerGzByte: 5,
   /** Raw keys listed per plan: `mod.rs` `LIST_PAGE`. */
   listPage: 200,
   /** `worker.rs` `WORKER_STOP`. */

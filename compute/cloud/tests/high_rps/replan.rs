@@ -242,9 +242,9 @@ fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_
     }
     let key = raw_key(BASE, "medium-zst", "zst");
     let body = gz(&text);
-    // ~1.4 MiB zstd (~11 MiB estimated at 8:1): > 6 MiB default, <= 24 MiB max.
-    assert!(body.len() as u64 * 8 > ingest::coordinator::DEFAULT_SEGMENT_BYTES);
-    assert!(body.len() as u64 * 8 <= ingest::worker::MAX_SEGMENT_BYTES);
+    // ~1.4 MiB zstd (~6.3 MiB estimated at 5:1): > 6 MiB default, <= 24 MiB max.
+    assert!(body.len() as u64 * 5 > ingest::coordinator::DEFAULT_SEGMENT_BYTES);
+    assert!(body.len() as u64 * 5 <= ingest::worker::MAX_SEGMENT_BYTES);
     fake.bucket.borrow_mut().insert(key.clone(), body.clone());
 
     tick(&fake).unwrap();
@@ -469,7 +469,7 @@ fn persistent_worker_missing_on_unsegmented_or_segmented_poison_object_holds_at_
 fn default_sizing_pre_segments_two_mib_to_three_and_fits_sixteen_mib_within_plan_bytes() {
     let fake_two_mib = Fake::new();
     let two_mib_key = raw_key(BASE, "wave-1920kib", "zst");
-    // 1.92 MiB zstd (15.36 MiB estimated at 8:1) -> ceil(15.36 / 6) = 3 segments on plan 1.
+    // 1.92 MiB zstd (9.60 MiB estimated at 5:1) -> ceil(9.60 / 6) = 2 segments on plan 1.
     let two_mib_body = vec![0u8; 2_013_265];
     fake_two_mib
         .bucket
@@ -484,12 +484,12 @@ fn default_sizing_pre_segments_two_mib_to_three_and_fits_sixteen_mib_within_plan
     );
     assert_eq!(
         two_plan["segments"].as_object().unwrap().len(),
-        3,
+        2,
         "{two_plan}"
     );
     assert!(fake_two_mib.plan_peak.get() <= KV_READ_LIMIT);
 
-    // 16 MiB zstd (128 MiB estimated at 8:1) -> ceil(128 / 6) = 22 segments (within MAX_OBJECT_SEGMENTS = 30) and fits PLAN_BYTES.
+    // 16 MiB zstd (80 MiB estimated at 5:1) -> ceil(80 / 6) = 14 segments (within MAX_OBJECT_SEGMENTS = 30) and fits PLAN_BYTES.
     let fake_sixteen_mib = Fake::new();
     let sixteen_key = raw_key(BASE, &long_name("burst-16mib", 80), "zst");
     let sixteen_body = vec![0u8; 16 * 1024 * 1024];
@@ -502,7 +502,7 @@ fn default_sizing_pre_segments_two_mib_to_three_and_fits_sixteen_mib_within_plan
     assert_eq!(sixteen_plan["version"], 3, "{sixteen_plan}");
     assert_eq!(
         sixteen_plan["segments"].as_object().unwrap().len(),
-        22,
+        14,
         "{sixteen_plan}"
     );
     assert_eq!(

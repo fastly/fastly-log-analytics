@@ -45,7 +45,7 @@ pub(super) const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 const RECOVERY_SEGMENT_BYTES: u64 = 1024 * 1024;
 /// Assumed gzip/zstd ratio of NDJSON logs when pre-cutting an object by its compressed size. A
 /// higher real ratio leaves the open last segment to measure and re-cut the rest.
-const ESTIMATED_RATIO: u64 = 8;
+const ESTIMATED_RATIO: u64 = 5;
 /// Most segments one object is cut into at a time so worst-case per-shard metadata reserves fit `PLAN_BYTES`.
 pub const MAX_OBJECT_SEGMENTS: u64 = 30;
 /// The SDK reads at most this much of a KV value, so a saved plan, with every result its

@@ -124,9 +124,9 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 | Saved plan, with the results its pending shards may add | 2 MiB | `coordinator.rs` `PLAN_BYTES`, the SDK's KV read limit |
 | Worker stop | 28 s | `worker.rs` `WORKER_STOP` |
 
-From the calculator inputs (lines L/s, raw files F/s, gzip bytes per line g, assumed 8:1 compression):
+From the calculator inputs (lines L/s, raw files F/s, gzip bytes per line g, assumed 5:1 compression):
 
-- Object size: `G = L·g / F` compressed, `R = 8·G` decompressed. Runtime defaults to `6 MiB` segments (`coordinator.rs` `DEFAULT_SEGMENT_BYTES`, configurable via `ingest_segment_kib` up to `24 MiB` `worker::MAX_SEGMENT_BYTES`, bounded by `MAX_OBJECT_SEGMENTS = 30`). The calculator model (`ingestShape.ts`) uses the `24 MiB` upper bound (`INGEST_LIMITS.shardDecompressedBytes`): segments per object `S = ceil(R / 24 MiB)` when R exceeds 2 × 24 MiB and G is at most 24 MiB, else 1 (`coordinator.rs` `segment_count`).
+- Object size: `G = L·g / F` compressed, `R = 5·G` decompressed (`coordinator.rs` `ESTIMATED_RATIO = 5`, mirrored as `INGEST_LIMITS.rawBytesPerGzByte = 5`; real seeded zstd logs measure `~4.48×`). Runtime defaults to `6 MiB` segments (`coordinator.rs` `DEFAULT_SEGMENT_BYTES`, mirrored as `INGEST_LIMITS.segmentBytes`; configurable via `ingest_segment_kib` up to `24 MiB` `worker::MAX_SEGMENT_BYTES`, bounded by `MAX_OBJECT_SEGMENTS = 30`). The calculator model (`ingestShape.ts`) uses `INGEST_LIMITS.shardDecompressedBytes` (`24 MiB` upper bound) for shard sizing: segments per object `S = ceil(R / 24 MiB)` when `R > 2 × 24 MiB` and `G <= 24 MiB`, else 1 (`coordinator.rs` `segment_count`).
 - Objects per shard `k = min(22, floor(24 MiB / R), floor(512 KiB / G))` (at least 1), or 1 for a segmented object.
 - Shard time `t = k × 0.15 s GET + lines per shard × worker vCPU per line + 2 × 0.5 s window PUTs`. Worker vCPU per line is the calculator's conversion plus summary units.
 - Tick time `T = 5 s` fixed coordinator work and clock gap `+ t`.

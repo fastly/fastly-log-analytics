@@ -65,9 +65,8 @@ describe("high-RPS ingest costs", () => {
   it("charges each segment of a split raw file as a worker run with skipped decompression", () => {
     const inputs = atRps(100_000, 300);
     const F = rawFilesPerDay(inputs);
-    const gz = (inputs.edgeRequestsPerDay * 88) / F;
-    const S = 30;
-    const segmentBytes = Math.ceil((gz * 8) / S / 1024) * 1024;
+    const S = 20;
+    const segmentBytes = INGEST_LIMITS.segmentBytes;
     const units = {
       ...zeroUnits,
       workerRequestsPerFile: 0.125,
@@ -122,10 +121,11 @@ describe("high-RPS ingest costs", () => {
       { relay: 0 },
     );
     // Progressive CDN bandwidth pricing (free 100 GB + $0.12 up to 10 TB + $0.08 above)
-    // is shared proportionally across the base download and 29 segment re-downloads.
-    const totalEgressGb = ((inputs.edgeRequestsPerDay * 88) / 1e9) * MONTH_DAYS * 30;
+    // is shared proportionally across the base download and S-1 segment re-downloads (20 total at 5:1).
+    const S = 20;
+    const totalEgressGb = ((inputs.edgeRequestsPerDay * 88) / 1e9) * MONTH_DAYS * S;
     const totalDeliveryUsd = priceCdnEgress(totalEgressGb, 0.12);
-    expect(feature(estimate, "segments")!).toBeCloseTo(totalDeliveryUsd * (29 / 30), 3);
+    expect(feature(estimate, "segments")!).toBeCloseTo(totalDeliveryUsd * ((S - 1) / S), 3);
     expect(line(estimate, "delivery")!.usd).toBeCloseTo(totalDeliveryUsd, 3);
   });
 
@@ -167,7 +167,7 @@ describe("high-RPS ingest costs", () => {
     expect(feature(small, "multipart")).toBeUndefined();
   });
 
-  it("prices all 7 shards per file even when the daily volume exceeds capacity", () => {
+  it("prices all 4 shards per file even when the daily volume exceeds capacity", () => {
     const inputs = atRps(100_000);
     const { ingest } = estimateMonthly(
       inputs,
@@ -176,8 +176,10 @@ describe("high-RPS ingest costs", () => {
       DEFAULT_COMPACTION,
       { relay: 16 },
     );
-    expect(ingest.segmentsPerFile).toBe(7);
-    expect(ingest.relayRequestsPerDay).toBeCloseTo(0.5 * rawFilesPerDay(inputs));
+    expect(ingest.segmentsPerFile).toBe(4);
+    expect(ingest.relayRequestsPerDay).toBeCloseTo(
+      (4 / 14) * rawFilesPerDay(inputs),
+    );
   });
 
   it("adds a relay execution per group of relayed shards only when relaying", () => {
