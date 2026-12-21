@@ -220,7 +220,7 @@ fn persistently_budget_stopping_single_segment_shard_is_held_on_replan_and_other
 
 #[test]
 fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_override() {
-    assert_eq!(ingest::coordinator::DEFAULT_SEGMENT_BYTES, 1536 * 1024);
+    assert_eq!(ingest::coordinator::DEFAULT_SEGMENT_BYTES, 6144 * 1024);
     assert_eq!(ingest::coordinator::SHARD_MAX_ZSTD_BYTES, 512 * 1024);
     assert_eq!(ingest::coordinator::MAX_OBJECT_SEGMENTS, 30);
     assert_eq!(ingest::worker::MAX_SEGMENT_BYTES, 24 * 1024 * 1024);
@@ -242,7 +242,7 @@ fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_
     }
     let key = raw_key(BASE, "medium-zst", "zst");
     let body = gz(&text);
-    // ~1.4 MiB zstd (~11 MiB estimated at 8:1): > 1.5 MiB default, <= 24 MiB max.
+    // ~1.4 MiB zstd (~11 MiB estimated at 8:1): > 6 MiB default, <= 24 MiB max.
     assert!(body.len() as u64 * 8 > ingest::coordinator::DEFAULT_SEGMENT_BYTES);
     assert!(body.len() as u64 * 8 <= ingest::worker::MAX_SEGMENT_BYTES);
     fake.bucket.borrow_mut().insert(key.clone(), body.clone());
@@ -254,7 +254,7 @@ fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_
         first["segment_bytes"],
         ingest::coordinator::DEFAULT_SEGMENT_BYTES
     );
-    assert!(first["segments"].as_object().unwrap().len() >= 7, "{first}");
+    assert!(first["segments"].as_object().unwrap().len() >= 2, "{first}");
     drain(&fake, 20);
     assert!(committed(&fake));
     assert_eq!(processed_ips(&fake), sorted(expected.clone()));
@@ -413,7 +413,7 @@ fn repeated_worker_missing_halves_segment_bytes_until_segments_succeed() {
     let small_key = raw_key(BASE + 60, "b-small", "zst");
     expected.extend(small_ids);
 
-    // Segments larger than 512 KiB crash with `worker_missing`. Replans halve 1.5 MiB -> 768 KiB -> 384 KiB.
+    // Segments larger than 512 KiB crash with `worker_missing`. Replans halve 6 MiB -> 3 MiB -> 1.5 MiB -> 768 KiB -> 384 KiB.
     fake.missing_segment_bytes_above.set(Some(512 * 1024));
     drain(&fake, 40);
     assert!(committed(&fake));
@@ -430,7 +430,7 @@ fn persistent_worker_missing_on_unsegmented_or_segmented_poison_object_holds_at_
     let (bad_text, _) = ndjson(800);
     let bad_key = raw_key(BASE, "a-poison", "zst");
     let bad_body = gz(&bad_text);
-    // Small enough to start unsegmented (estimate <= 1.5 MiB at default segment size).
+    // Small enough to start unsegmented (estimate <= 6 MiB at default segment size).
     assert!(bad_body.len() as u64 * 8 <= ingest::coordinator::DEFAULT_SEGMENT_BYTES);
     fake.bucket
         .borrow_mut()
@@ -466,10 +466,10 @@ fn persistent_worker_missing_on_unsegmented_or_segmented_poison_object_holds_at_
 }
 
 #[test]
-fn default_sizing_pre_segments_two_mib_to_eleven_and_fits_sixteen_mib_within_plan_bytes() {
+fn default_sizing_pre_segments_two_mib_to_three_and_fits_sixteen_mib_within_plan_bytes() {
     let fake_two_mib = Fake::new();
     let two_mib_key = raw_key(BASE, "wave-1920kib", "zst");
-    // 1.92 MiB zstd (15.36 MiB estimated at 8:1) -> ceil(15.36 / 1.5) = 11 segments on plan 1.
+    // 1.92 MiB zstd (15.36 MiB estimated at 8:1) -> ceil(15.36 / 6) = 3 segments on plan 1.
     let two_mib_body = vec![0u8; 2_013_265];
     fake_two_mib
         .bucket
@@ -484,12 +484,12 @@ fn default_sizing_pre_segments_two_mib_to_eleven_and_fits_sixteen_mib_within_pla
     );
     assert_eq!(
         two_plan["segments"].as_object().unwrap().len(),
-        11,
+        3,
         "{two_plan}"
     );
     assert!(fake_two_mib.plan_peak.get() <= KV_READ_LIMIT);
 
-    // 16 MiB zstd (128 MiB estimated at 8:1) -> capped at MAX_OBJECT_SEGMENTS (30) and fits PLAN_BYTES.
+    // 16 MiB zstd (128 MiB estimated at 8:1) -> ceil(128 / 6) = 22 segments (within MAX_OBJECT_SEGMENTS = 30) and fits PLAN_BYTES.
     let fake_sixteen_mib = Fake::new();
     let sixteen_key = raw_key(BASE, &long_name("burst-16mib", 80), "zst");
     let sixteen_body = vec![0u8; 16 * 1024 * 1024];
@@ -502,11 +502,12 @@ fn default_sizing_pre_segments_two_mib_to_eleven_and_fits_sixteen_mib_within_pla
     assert_eq!(sixteen_plan["version"], 3, "{sixteen_plan}");
     assert_eq!(
         sixteen_plan["segments"].as_object().unwrap().len(),
-        ingest::coordinator::MAX_OBJECT_SEGMENTS as usize,
+        22,
         "{sixteen_plan}"
     );
-    assert!(
-        sixteen_plan["segment_bytes"].as_u64().unwrap() < 5 * 1024 * 1024,
+    assert_eq!(
+        sixteen_plan["segment_bytes"].as_u64().unwrap(),
+        ingest::coordinator::DEFAULT_SEGMENT_BYTES,
         "{sixteen_plan}"
     );
     assert!(
