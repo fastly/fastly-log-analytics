@@ -1207,8 +1207,96 @@ fn read_live_degrades_to_truncated_instead_of_failing_when_the_budget_is_spent()
         for kind in [LogKind::AdminAudit, LogKind::IngestFiles] {
             let page = read_live(&rt, "svc1", kind, None, None, None).unwrap();
             assert!(page.truncated, "{spent} {kind:?}");
+            assert_eq!(
+                page.truncation_reason,
+                Some("kv_budget"),
+                "{spent} {kind:?}"
+            );
         }
     }
+}
+
+#[test]
+fn read_live_reports_cache_budget_bytes_limit_and_bucket_limit_reasons() {
+    struct SpentCacheRt(Rt, Cell<u32>);
+    impl SetupStores for SpentCacheRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.0.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.0.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.0.state_linked()
+        }
+    }
+    impl Runtime for SpentCacheRt {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.0.config(name)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.0.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.0.random()
+        }
+        fn now(&self) -> u64 {
+            self.0.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.0.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.0.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.0.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.0.compute_service_version()
+        }
+        fn cache_ops(&self) -> u32 {
+            self.1.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.0.admin_get(key)
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.0.core_cache_lookup(key)
+        }
+    }
+    let cache_budget = SpentCacheRt(Rt::on_shield(), Cell::new(crate::shell::CACHE_OP_BUDGET));
+    let page = read_live(&cache_budget, "svc1", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(page.truncated);
+    assert_eq!(page.truncation_reason, Some("cache_budget"));
+
+    let big_rt = Rt::on_shield();
+    let pad = "x".repeat(LIVE_MAX_BYTES + 1);
+    let big_row = json!({"timestamp": NOW_S * 1000, "event_id": "big", "payload": pad});
+    big_rt.put_bucket(LogKind::FosUsage, "svc1", NOW_MIN, 0, &[big_row]);
+    let page = read_live(&big_rt, "svc1", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(page.truncated);
+    assert_eq!(page.truncation_reason, Some("bytes_limit"));
+
+    let overflow_rt = Rt::on_shield();
+    let nonempty: Vec<Value> = (0..(MAX_LIVE_CACHE_BUCKETS as u64 + 1))
+        .map(|minute| json!(["fos_usage", minute, 0]))
+        .collect();
+    overflow_rt.put_kv(
+        "logs:cursor:svc1",
+        json!({"pending": {"nonempty": nonempty}}),
+    );
+    let page = read_live(
+        &overflow_rt,
+        "svc1",
+        LogKind::FosUsage,
+        None,
+        None,
+        Some(LIVE_CACHE_CURSOR),
+    )
+    .unwrap();
+    assert!(page.truncated);
+    assert_eq!(page.truncation_reason, Some("bucket_limit"));
 }
 
 fn sample(column: &crate::ingest::convert::Column) -> Value {

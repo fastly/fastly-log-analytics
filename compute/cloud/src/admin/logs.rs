@@ -1435,6 +1435,14 @@ struct PassChain {
     before: u32,
     worker_vcpu: u64,
     worker_kv_ops: u64,
+    worker_kv_class_a: u64,
+    worker_kv_class_b: u64,
+    read_backs: u64,
+    read_back_retries: u64,
+    state_lag_events: u64,
+    cas_conflicts: u64,
+    bloom_written: u64,
+    sources_skipped: u64,
     passes: u32,
     stopped: Option<String>,
     lease_generation: Option<String>,
@@ -1451,6 +1459,14 @@ impl PassChain {
             before: runtime.admin_remaining_calls(),
             worker_vcpu: 0,
             worker_kv_ops: 0,
+            worker_kv_class_a: 0,
+            worker_kv_class_b: 0,
+            read_backs: 0,
+            read_back_retries: 0,
+            state_lag_events: 0,
+            cas_conflicts: 0,
+            bloom_written: 0,
+            sources_skipped: 0,
             passes: 0,
             stopped: None,
             lease_generation: None,
@@ -1522,6 +1538,8 @@ impl PassChain {
             let report = reply.and_then(|reply| {
                 self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
                 self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
+                self.worker_kv_class_a += reply["kv_class_a"].as_u64().unwrap_or(0);
+                self.worker_kv_class_b += reply["kv_class_b"].as_u64().unwrap_or(0);
                 if let Some(rows) = reply["usage"].as_array() {
                     for value in rows {
                         write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
@@ -1574,6 +1592,12 @@ impl PassChain {
             row.bytes += report.bytes_written;
             row.deleted += report.deleted;
             self.failed += report.failed;
+            self.read_backs += u64::from(report.read_backs);
+            self.read_back_retries += u64::from(report.read_back_retries);
+            self.state_lag_events += u64::from(report.state_lag_events);
+            self.cas_conflicts += u64::from(report.cas_conflicts);
+            self.bloom_written += u64::from(report.bloom_written);
+            self.sources_skipped += u64::from(report.sources_skipped);
             row.more_pending = report.more_pending;
             // Call, wall, vCPU and heap stops end only that execution; a fresh pass resets them.
             let blocked = report
@@ -1608,6 +1632,14 @@ impl PassChain {
                 "lease_generation": self.lease_generation,
                 "worker_vcpu_ms": self.worker_vcpu,
                 "worker_kv_ops": self.worker_kv_ops,
+                "worker_kv_class_a": self.worker_kv_class_a,
+                "worker_kv_class_b": self.worker_kv_class_b,
+                "read_backs": self.read_backs,
+                "read_back_retries": self.read_back_retries,
+                "state_lag_events": self.state_lag_events,
+                "cas_conflicts": self.cas_conflicts,
+                "bloom_written": self.bloom_written,
+                "sources_skipped": self.sources_skipped,
             }));
         }
         if row.files > 0 || row.deleted > 0 || self.failed > 0 {
@@ -2828,5 +2860,126 @@ mod tests {
             1,
             MAX_COMPACT_PASSES
         ));
+    }
+
+    #[test]
+    fn pass_chain_forwards_worker_kv_classes_and_compaction_counters() {
+        struct PassRt(TestRt, RefCell<Option<Value>>);
+        impl crate::setup::SetupStores for PassRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PassRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                self.0.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.0.random()
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.0.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.0.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.0.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.0.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.1.borrow().clone().unwrap())]
+            }
+        }
+        let rt = PassRt(
+            TestRt::default(),
+            RefCell::new(Some(json!({
+                "status": "ok",
+                "vcpu_ms": 120,
+                "kv_ops": 7,
+                "kv_class_a": 3,
+                "kv_class_b": 4,
+                "report": {
+                    "compacts": 1,
+                    "sources": 2,
+                    "rows": 10,
+                    "bytes_written": 500,
+                    "deleted": 2,
+                    "failed": 0,
+                    "more_pending": false,
+                    "errors": [],
+                    "read_backs": 2,
+                    "read_back_retries": 1,
+                    "state_lag_events": 1,
+                    "cas_conflicts": 1,
+                    "bloom_written": 1,
+                    "sources_skipped": 1,
+                }
+            }))),
+        );
+        let service: crate::admin::Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc1", "turn1");
+        let mut metrics = Vec::new();
+        let mut chain = PassChain::new(&rt, "request_compact");
+        chain.run(
+            &store,
+            &buffer,
+            &mut metrics,
+            (Duration::ZERO, 1),
+            None,
+            "turn1",
+        );
+        let row = chain.finish(&rt).unwrap();
+        let details = row.details.unwrap();
+        assert_eq!(details["worker_kv_ops"], 7);
+        assert_eq!(details["worker_kv_class_a"], 3);
+        assert_eq!(details["worker_kv_class_b"], 4);
+        assert_eq!(details["read_backs"], 2);
+        assert_eq!(details["read_back_retries"], 1);
+        assert_eq!(details["state_lag_events"], 1);
+        assert_eq!(details["cas_conflicts"], 1);
+        assert_eq!(details["bloom_written"], 1);
+        assert_eq!(details["sources_skipped"], 1);
     }
 }

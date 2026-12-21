@@ -42,6 +42,8 @@ pub struct FastlyRuntime {
     api_log: crate::telemetry::api::ApiLog,
     cache_ops: std::cell::Cell<u32>,
     kv_ops: Rc<std::cell::Cell<u32>>,
+    kv_class_a: std::cell::Cell<u32>,
+    kv_class_b: std::cell::Cell<u32>,
     cache_lookups: std::cell::Cell<u32>,
     cache_replaces: std::cell::Cell<u32>,
     purges: std::cell::Cell<u32>,
@@ -91,6 +93,8 @@ impl FastlyRuntime {
             api_log: Default::default(),
             cache_ops: Default::default(),
             kv_ops: Default::default(),
+            kv_class_a: Default::default(),
+            kv_class_b: Default::default(),
             cache_lookups: Default::default(),
             cache_replaces: Default::default(),
             purges: Default::default(),
@@ -155,13 +159,31 @@ impl FastlyRuntime {
         Ok(())
     }
 
-    fn charge_kv_op(&self) -> Result<(), String> {
+    fn charge_kv_op(&self, is_class_a: bool) -> Result<(), String> {
         let used = self.kv_ops.get();
         if used >= crate::shell::KV_OP_BUDGET {
             return Err("kv_op_budget_exhausted".into());
         }
         self.kv_ops.set(used.saturating_add(1));
+        self.record_kv_class(is_class_a);
         Ok(())
+    }
+
+    fn record_kv_class(&self, is_class_a: bool) {
+        let counter = if is_class_a {
+            &self.kv_class_a
+        } else {
+            &self.kv_class_b
+        };
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    fn charge_kv_class_a(&self) -> Result<(), String> {
+        self.charge_kv_op(true)
+    }
+
+    fn charge_kv_class_b(&self) -> Result<(), String> {
+        self.charge_kv_op(false)
     }
 
     fn is_cacheable_kv_key(key: &str) -> bool {
@@ -351,6 +373,7 @@ impl FastlyRuntime {
             }
             self.budget.charge()?;
             self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+            self.record_kv_class(true);
             let started = Instant::now();
             let response = bounded_send_with_timeout(
                 Request::put(&url)
@@ -850,7 +873,7 @@ impl Runtime for FastlyRuntime {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            self.charge_kv_op()?;
+            self.charge_kv_class_b()?;
             match kv.lookup(key) {
                 Ok(mut response) => {
                     let mut generation = response.current_generation().to_string();
@@ -953,7 +976,7 @@ impl Runtime for FastlyRuntime {
                 2 => std::thread::sleep(std::time::Duration::from_millis(1_500)),
                 _ => {}
             }
-            self.charge_kv_op()?;
+            self.charge_kv_class_a()?;
             let mut builder = kv.build_insert();
             builder = match parsed_gen {
                 Some(g) => builder.if_generation_match(g),
@@ -1022,7 +1045,7 @@ impl Runtime for FastlyRuntime {
                             ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
                             {
                                 std::thread::sleep(std::time::Duration::from_millis(1_100));
-                                self.charge_kv_op()?;
+                                self.charge_kv_class_a()?;
                                 let heal_ts = now();
                                 let mut heal_val = value.clone();
                                 heal_val["_kv_written_ms"] = heal_ts.into();
@@ -1092,6 +1115,7 @@ impl Runtime for FastlyRuntime {
         let rest_token = self.kv_rest_token().unwrap_or_else(|| token.to_owned());
         self.budget.charge()?;
         self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.record_kv_class(true);
         let response = bounded_send_with_timeout(
             Request::delete(format!("https://api.fastly.com{path}?force=true"))
                 .with_header("fastly-key", &rest_token)
@@ -1104,7 +1128,7 @@ impl Runtime for FastlyRuntime {
             return Err(format!("admin_state_delete_failed_{status}"));
         }
         if let Some(kv) = &self.kv {
-            if self.charge_kv_op().is_ok() {
+            if self.charge_kv_class_a().is_ok() {
                 let _ = kv.delete(key);
             }
         }
@@ -1139,6 +1163,7 @@ impl Runtime for FastlyRuntime {
     ) -> Result<Option<crate::admin::Record>, String> {
         self.budget.charge()?;
         self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.record_kv_class(false);
         let store = self.required("kv_store_id")?;
         let coordinated = Self::is_coordinated_kv_key(key);
         let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
@@ -1582,6 +1607,15 @@ impl Runtime for FastlyRuntime {
     fn kv_ops(&self) -> u32 {
         self.kv_ops.get()
     }
+    fn kv_class_a_ops(&self) -> u32 {
+        self.kv_class_a.get()
+    }
+    fn kv_class_b_ops(&self) -> u32 {
+        self.kv_class_b.get()
+    }
+    fn secret_reads(&self) -> u32 {
+        self.secret_reads.get()
+    }
     fn cache_lookups(&self) -> u32 {
         self.cache_lookups.get()
     }
@@ -2014,7 +2048,7 @@ impl Runtime for FastlyRuntime {
         })
     }
     fn kv_list(&self, prefix: &str, cursor: Option<&str>, limit: u32) -> Result<KvPage, String> {
-        self.charge_kv_op()?;
+        self.charge_kv_class_a()?;
         let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
         let stem = crate::shell::kv_list_stem(prefix);
         let mut builder = kv.build_list().prefix(stem).limit(limit);
@@ -2046,7 +2080,7 @@ impl Runtime for FastlyRuntime {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
         }
-        self.charge_kv_op()?;
+        self.charge_kv_class_a()?;
         let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
         let res = match kv.delete(key) {
             Ok(()) | Err(fastly::kv_store::KVStoreError::ItemNotFound) => Ok(()),

@@ -3327,6 +3327,8 @@ fn flush_once(
     };
     let settings = telemetry::api::operational_settings(runtime);
     let pre_flush_kv = runtime.kv_ops();
+    let pre_flush_kv_a = runtime.kv_class_a_ops();
+    let pre_flush_kv_b = runtime.kv_class_b_ops();
     let (row, next_due_at) = run_flush_stage(
         runtime,
         &svc,
@@ -3352,6 +3354,8 @@ fn flush_once(
         value["idle_vcpu_ms"] = idle.1.into();
         value["worker_executions"] = runtime.worker_requests().into();
         value["kv_ops"] = (u64::from(row.kv_ops) + u64::from(pre_flush_kv)).into();
+        value["kv_class_a"] = (u64::from(row.kv_class_a) + u64::from(pre_flush_kv_a)).into();
+        value["kv_class_b"] = (u64::from(row.kv_class_b) + u64::from(pre_flush_kv_b)).into();
         value["cache_replaces"] = (u64::from(row.cache_replaces) + idle.0 + 2).into();
         value["purges"] = (u64::from(row.purges) + 1).into();
         write_log(runtime, &buffer, WritableLogKind::CronRuns, value);
@@ -3383,6 +3387,8 @@ struct StageRow {
     cache_ops: u32,
     cache_replaces: u32,
     kv_ops: u32,
+    kv_class_a: u32,
+    kv_class_b: u32,
     purges: u32,
     more_pending: bool,
     backlog: bool,
@@ -3411,6 +3417,8 @@ impl StageRow {
             cache_ops: 0,
             cache_replaces: 0,
             kv_ops: 0,
+            kv_class_a: 0,
+            kv_class_b: 0,
             purges: 0,
             more_pending: false,
             backlog: false,
@@ -3439,6 +3447,8 @@ impl StageRow {
             linear_memory_high_water_bytes: runtime.linear_memory_high_water_bytes(),
         });
         self.kv_ops += span.kv_ops(runtime);
+        self.kv_class_a += span.kv_class_a_ops(runtime);
+        self.kv_class_b += span.kv_class_b_ops(runtime);
         self.cache_ops = self.cache_ops.max(span.cache_lookups(runtime));
         self.cache_replaces += span.cache_replaces(runtime);
         self.purges += span.purges(runtime);
@@ -3469,6 +3479,8 @@ impl StageRow {
             "cache_lookups": self.cache_ops,
             "cache_replaces": self.cache_replaces,
             "kv_ops": self.kv_ops,
+            "kv_class_a": self.kv_class_a,
+            "kv_class_b": self.kv_class_b,
             "purges": self.purges,
             "more_pending": self.more_pending, "backlog": self.backlog, "error": self.error,
             "severity": if self.error.is_some() { "error" } else { "info" },
@@ -4000,6 +4012,8 @@ fn dispatch(
     };
     let has_creds = fos_credentials(runtime, &svc);
     let pre_stages_kv = runtime.kv_ops();
+    let pre_stages_kv_a = runtime.kv_class_a_ops();
+    let pre_stages_kv_b = runtime.kv_class_b_ops();
     let mut ingest_error = None;
     // The RUM stream runs when its own log period is due. It shares the ingest budget: it runs
     // after requests, or first on the tick after it was starved or left work pending, so
@@ -4629,6 +4643,10 @@ fn dispatch(
             u64::from(CRON_STATE_CALLS)
         };
         row["kv_ops"] = (base_kv + u64::from(pre_stages_kv) + tail_kv).into();
+        let base_kv_a = row["kv_class_a"].as_u64().unwrap_or(0);
+        let base_kv_b = row["kv_class_b"].as_u64().unwrap_or(0);
+        row["kv_class_a"] = (base_kv_a + u64::from(pre_stages_kv_a)).into();
+        row["kv_class_b"] = (base_kv_b + u64::from(pre_stages_kv_b)).into();
         let base_replaces = row["cache_replaces"].as_u64().unwrap_or(0);
         row["cache_replaces"] = (base_replaces + idle.0 + if shield { 2 } else { 0 }).into();
         let base_purges = row["purges"].as_u64().unwrap_or(0);
@@ -5077,6 +5095,74 @@ mod stage_row_tests {
         report.mark_busy(crate::ingest::BusyReason::PlanLease);
         stage.ingest_metrics(&report);
         assert_eq!(stage.details.as_ref().unwrap()["busy_reason"], "plan_lease");
+    }
+
+    #[derive(Default)]
+    struct KvSplitRt {
+        kv_a: std::cell::Cell<u32>,
+        kv_b: std::cell::Cell<u32>,
+    }
+    impl crate::setup::SetupStores for KvSplitRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for KvSplitRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_700_000_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn versions(&self) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn kv_ops(&self) -> u32 {
+            self.kv_a.get() + self.kv_b.get()
+        }
+        fn kv_class_a_ops(&self) -> u32 {
+            self.kv_a.get()
+        }
+        fn kv_class_b_ops(&self) -> u32 {
+            self.kv_b.get()
+        }
+    }
+
+    #[test]
+    fn stage_row_tracks_kv_class_a_and_b_deltas_separately() {
+        let rt = KvSplitRt::default();
+        rt.kv_a.set(1);
+        rt.kv_b.set(2);
+        let span = VcpuSpan::start(&rt);
+        rt.kv_a.set(4);
+        rt.kv_b.set(7);
+        let mut stage = StageRow::new("request_ingest", 1_700_000_000);
+        stage.apply_span(&rt, &span);
+        let row = stage.json("run1", "", "clock", "clock", 1);
+        assert_eq!(row["kv_ops"], 8);
+        assert_eq!(row["kv_class_a"], 3);
+        assert_eq!(row["kv_class_b"], 5);
     }
 }
 

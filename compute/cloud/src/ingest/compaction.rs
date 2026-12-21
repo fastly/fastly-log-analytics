@@ -189,6 +189,8 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
             .saturating_sub(runtime.admin_remaining_calls())
             .into();
         value["kv_ops"] = runtime.kv_ops().into();
+        value["kv_class_a"] = runtime.kv_class_a_ops().into();
+        value["kv_class_b"] = runtime.kv_class_b_ops().into();
         value["duration_ms"] = (started.elapsed().as_millis() as u64).into();
         value["heap_mib"] = runtime.heap_mib().into();
         if let Some(usage) = runtime.usage_agg() {
@@ -272,6 +274,10 @@ pub struct CompactedFile {
     pub at: u64,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Report {
     pub compacts: u32,
@@ -290,6 +296,18 @@ pub struct Report {
     pub created_files: Vec<CompactedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub read_backs: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub read_back_retries: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub state_lag_events: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub cas_conflicts: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub bloom_written: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sources_skipped: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1285,10 +1303,17 @@ impl<R: Runtime> Run<'_, '_, R> {
         let key = self.dataset.state_key();
         let mut confirmed = false;
         if !runtime.admin_cas(key, self.generation.as_deref(), value)? {
+            self.report.cas_conflicts += 1;
             let recovered = match self.saved.clone() {
                 Some(own) => {
-                    self.read_back(&own)?
-                        && runtime.admin_cas(key, self.generation.as_deref(), value)?
+                    if !self.read_back(&own)? {
+                        false
+                    } else if runtime.admin_cas(key, self.generation.as_deref(), value)? {
+                        true
+                    } else {
+                        self.report.cas_conflicts += 1;
+                        false
+                    }
                 }
                 None => false,
             };
@@ -1326,6 +1351,7 @@ impl<R: Runtime> Run<'_, '_, R> {
     /// the commit reserve stays affordable. A read the pass can't afford ends it with
     /// [`STATE_BUDGET`].
     fn read_back(&mut self, expected: &Value) -> Result<bool, String> {
+        self.report.read_backs += 1;
         let runtime = self.store.runtime;
         let token = runtime
             .secret(&self.store.service.fastly_token_ref)?
@@ -1338,6 +1364,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 if !lagging || !self.affordable(1) {
                     break;
                 }
+                self.report.read_back_retries += 1;
                 runtime.admin_wait(READ_BACK_WAIT_MS);
             }
             if self.remaining() < self.tail + READ_BACK_CALLS {
@@ -1348,6 +1375,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     // Never adopt the rejected generation, even for the next CAS.
                     lagging = true;
                     self.lag_seen = true;
+                    self.report.state_lag_events += 1;
                     continue;
                 }
                 result => result?,
@@ -1361,6 +1389,9 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             lagging = self.replaced.as_ref() == Some(&value);
             self.lag_seen = lagging;
+            if lagging {
+                self.report.state_lag_events += 1;
+            }
         }
         Ok(false)
     }
@@ -2416,6 +2447,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 let first_key = &job.sources[0].key;
                 if !self.state.skip.contains(first_key) {
                     self.state.skip.push(first_key.clone());
+                    self.report.sources_skipped += 1;
                 }
             } else {
                 self.state.split_sources_once = matched_count;
@@ -2431,6 +2463,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             "compact_footer_limit" | "compact_row_group_limit"
         ) {
             self.state.skip.push(source.to_owned());
+            self.report.sources_skipped += 1;
             self.abort_job(job, error);
             return;
         }
@@ -2456,6 +2489,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             error.trim_start_matches("compact_")
         } else {
             self.state.skip.push(job.sources[0].key.clone());
+            self.report.sources_skipped += 1;
             "source_full"
         };
         self.report
@@ -2723,6 +2757,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                         .map_or_else(|| job.sources[0].key.clone(), |source| source.key.clone());
                     if !self.state.skip.contains(&largest) {
                         self.state.skip.push(largest);
+                        self.report.sources_skipped += 1;
                     }
                 } else {
                     let fit_len = if !at_end && job.next >= 2 {
@@ -2821,8 +2856,10 @@ impl<R: Runtime> Run<'_, '_, R> {
                     encoder.add_column(&col, 2, m, &hashes_by_rg);
                 }
                 let mut bf_bytes = Vec::new();
-                if encoder.write(&mut bf_bytes).is_ok() {
-                    let _ = self.store.put_verified(&bf_key, bf_bytes);
+                if encoder.write(&mut bf_bytes).is_ok()
+                    && self.store.put_verified(&bf_key, bf_bytes).is_ok()
+                {
+                    self.report.bloom_written += 1;
                 }
             }
         }
@@ -3780,5 +3817,47 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn report_round_trips_cas_read_back_and_skip_counters() {
+        let report = Report {
+            read_backs: 3,
+            read_back_retries: 2,
+            state_lag_events: 1,
+            cas_conflicts: 2,
+            bloom_written: 1,
+            sources_skipped: 4,
+            ..Report::default()
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["read_backs"], 3);
+        assert_eq!(value["read_back_retries"], 2);
+        assert_eq!(value["state_lag_events"], 1);
+        assert_eq!(value["cas_conflicts"], 2);
+        assert_eq!(value["bloom_written"], 1);
+        assert_eq!(value["sources_skipped"], 4);
+        let decoded: Report = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.read_backs, 3);
+        assert_eq!(decoded.read_back_retries, 2);
+        assert_eq!(decoded.state_lag_events, 1);
+        assert_eq!(decoded.cas_conflicts, 2);
+        assert_eq!(decoded.bloom_written, 1);
+        assert_eq!(decoded.sources_skipped, 4);
+        let empty: Report = serde_json::from_value(serde_json::json!({
+            "compacts": 0,
+            "sources": 0,
+            "rows": 0,
+            "bytes_written": 0,
+            "deleted": 0,
+            "failed": 0,
+            "more_pending": false,
+            "errors": [],
+        }))
+        .unwrap();
+        assert_eq!(empty.read_backs, 0);
+        assert_eq!(empty.cas_conflicts, 0);
+        assert_eq!(empty.bloom_written, 0);
+        assert_eq!(empty.sources_skipped, 0);
     }
 }

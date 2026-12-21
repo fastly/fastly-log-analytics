@@ -768,6 +768,7 @@ pub struct LivePage {
     pub next_cursor: Option<String>,
     /// Sources were omitted, rather than represented by a continuation, at request limits.
     pub truncated: bool,
+    pub truncation_reason: Option<&'static str>,
 }
 
 /// Backend calls left for the caller when a live read stops fetching sources.
@@ -902,6 +903,7 @@ fn read_live_sources(
                 rows,
                 next_cursor: None,
                 truncated: false,
+                truncation_reason: None,
             });
         }
         if rows.len() >= limit
@@ -918,6 +920,7 @@ fn read_live_sources(
                 rows,
                 next_cursor: Some(format!("{LIVE_SOURCE_CURSOR}:{}", hex::encode(payload))),
                 truncated: false,
+                truncation_reason: None,
             });
         }
         if state.key.is_none() {
@@ -1072,12 +1075,12 @@ fn audit_rows(
     sid: &str,
     cursor: &Value,
     rows: &mut Vec<Value>,
-) -> Result<bool, String> {
+) -> Result<Option<&'static str>, String> {
     let archived_seq = cursor["audit_seq"].as_u64();
-    let mut truncated = false;
+    let mut truncation_reason = None;
     let mut keys = match list_all(runtime, "audit:") {
         Ok(keys) => keys,
-        Err(e) if e.contains("budget") => return Ok(true),
+        Err(e) if e.contains("budget") => return Ok(Some("kv_budget")),
         Err(e) => return Err(e),
     };
     keys.reverse();
@@ -1092,7 +1095,7 @@ fn audit_rows(
             continue;
         }
         if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
-            truncated = true;
+            truncation_reason = Some("kv_budget");
             break;
         }
         let Some(record) = runtime.admin_get(&key)? else {
@@ -1100,7 +1103,7 @@ fn audit_rows(
         };
         rows.push(auth_audit_row(sid, seq, &record.value));
     }
-    Ok(truncated)
+    Ok(truncation_reason)
 }
 
 fn cache_buckets(
@@ -1205,6 +1208,7 @@ fn read_live_cache(
                 rows,
                 next_cursor: Some(format!("{LIVE_CACHE_CURSOR}:{}", hex::encode(payload))),
                 truncated: state.overflow,
+                truncation_reason: state.overflow.then_some("bucket_limit"),
             });
         }
         let (minute, shard) = state.pending.pop().ok_or_else(invalid)?;
@@ -1225,6 +1229,7 @@ fn read_live_cache(
         rows,
         next_cursor: None,
         truncated: state.overflow,
+        truncation_reason: state.overflow.then_some("bucket_limit"),
     })
 }
 
@@ -1267,6 +1272,7 @@ pub fn read_live(
     }
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut truncation_reason = None;
     let mut bytes_read = 0usize;
     match kind.tier() {
         Tier::Cache => {
@@ -1274,6 +1280,7 @@ pub fn read_live(
             for (minute, shard) in buckets.into_iter().rev() {
                 if crate::shell::cache_ops_remaining(runtime) <= LIVE_CACHE_RESERVE {
                     truncated = true;
+                    truncation_reason = Some("cache_budget");
                     break;
                 }
                 let key = bucket_key(kind, sid, minute, shard);
@@ -1284,6 +1291,7 @@ pub fn read_live(
                     push_lines(&mut rows, &String::from_utf8_lossy(&body), None);
                     if bytes_read > LIVE_MAX_BYTES {
                         truncated = true;
+                        truncation_reason = Some("bytes_limit");
                         break;
                     }
                 }
@@ -1297,16 +1305,21 @@ pub fn read_live(
                     .collect(),
                 Err(e) if e.contains("budget") => {
                     truncated = true;
+                    truncation_reason = Some("kv_budget");
                     Vec::new()
                 }
                 Err(e) => return Err(LiveReadError::Other(e)),
             };
             keys.reverse();
             for key in keys {
-                if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE
-                    || bytes_read > LIVE_MAX_BYTES
-                {
+                if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
                     truncated = true;
+                    truncation_reason = Some("kv_budget");
+                    break;
+                }
+                if bytes_read > LIVE_MAX_BYTES {
+                    truncated = true;
+                    truncation_reason = Some("bytes_limit");
                     break;
                 }
                 if let Some(record) = runtime.admin_get(&key)? {
@@ -1323,7 +1336,8 @@ pub fn read_live(
             let state = runtime
                 .admin_get(&format!("logs:cursor:{sid}"))?
                 .map_or(Value::Null, |record| record.value);
-            truncated = audit_rows(runtime, sid, &state, &mut rows)?;
+            truncation_reason = audit_rows(runtime, sid, &state, &mut rows)?;
+            truncated = truncation_reason.is_some();
         }
     }
     let mut seen = BTreeSet::new();
@@ -1344,6 +1358,7 @@ pub fn read_live(
         rows,
         next_cursor,
         truncated,
+        truncation_reason,
     })
 }
 

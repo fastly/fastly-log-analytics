@@ -125,6 +125,8 @@ pub fn kv_filter_stem_page(prefix: &str, keys: Vec<String>, next: Option<String>
 pub struct VcpuSpan {
     vcpu_ms: u64,
     kv_ops: u32,
+    kv_class_a: u32,
+    kv_class_b: u32,
     cache_lookups: u32,
     cache_replaces: u32,
     purges: u32,
@@ -135,6 +137,8 @@ impl VcpuSpan {
         Self {
             vcpu_ms: runtime.vcpu_ms(),
             kv_ops: runtime.kv_ops(),
+            kv_class_a: runtime.kv_class_a_ops(),
+            kv_class_b: runtime.kv_class_b_ops(),
             cache_lookups: runtime.cache_lookups(),
             cache_replaces: runtime.cache_replaces(),
             purges: runtime.purges(),
@@ -145,6 +149,12 @@ impl VcpuSpan {
     }
     pub fn kv_ops(&self, runtime: &impl Runtime) -> u32 {
         runtime.kv_ops().saturating_sub(self.kv_ops)
+    }
+    pub fn kv_class_a_ops(&self, runtime: &impl Runtime) -> u32 {
+        runtime.kv_class_a_ops().saturating_sub(self.kv_class_a)
+    }
+    pub fn kv_class_b_ops(&self, runtime: &impl Runtime) -> u32 {
+        runtime.kv_class_b_ops().saturating_sub(self.kv_class_b)
     }
     pub fn cache_lookups(&self, runtime: &impl Runtime) -> u32 {
         runtime.cache_lookups().saturating_sub(self.cache_lookups)
@@ -363,6 +373,15 @@ pub trait Runtime: SetupStores {
     fn kv_ops(&self) -> u32 {
         0
     }
+    fn kv_class_a_ops(&self) -> u32 {
+        0
+    }
+    fn kv_class_b_ops(&self) -> u32 {
+        0
+    }
+    fn secret_reads(&self) -> u32 {
+        0
+    }
     fn cache_lookups(&self) -> u32 {
         0
     }
@@ -501,6 +520,7 @@ struct Trace {
     debug_calls_allowed: bool,
     rows: Vec<Value>,
     dropped: u64,
+    truncation_reason: Option<&'static str>,
 }
 
 /// Consecutive self-continued clock turns before the probes take over again, so a job that keeps
@@ -745,7 +765,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "source": "compute_api", "method": request.method, "path": normalized,
                 "status_code": response.status, "duration_ms": duration_ms,
                 "vcpu_ms": vcpu_ms, "actor": trace.actor,
+                "kv_ops": self.runtime.kv_ops(),
+                "cache_lookups": self.runtime.cache_lookups(),
+                "secret_reads": self.runtime.secret_reads(),
             });
+            if let Some(reason) = trace.truncation_reason {
+                row["truncation_reason"] = json!(reason);
+            }
             let mut details = serde_json::Map::new();
             if let Some(label) = harness.as_deref() {
                 details.insert("harness".into(), json!(label));
@@ -1215,11 +1241,20 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     param("cursor").as_deref(),
                 );
                 return Ok(match page {
-                    Ok(page) => json_response(json!({
-                        "rows": page.rows,
-                        "next_cursor": page.next_cursor,
-                        "truncated": page.truncated,
-                    })),
+                    Ok(page) => {
+                        if let Some(reason) = page.truncation_reason {
+                            self.trace.borrow_mut().truncation_reason = Some(reason);
+                        }
+                        let mut body = json!({
+                            "rows": page.rows,
+                            "next_cursor": page.next_cursor,
+                            "truncated": page.truncated,
+                        });
+                        if let Some(reason) = page.truncation_reason {
+                            body["truncation_reason"] = json!(reason);
+                        }
+                        json_response(body)
+                    }
                     Err(crate::telemetry::LiveReadError::SourceChanged) => {
                         error(409, "Live log source changed.")
                     }
