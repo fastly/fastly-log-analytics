@@ -269,7 +269,11 @@ impl<K: Kv> ProjectedStore<K> {
 
 impl<K: Kv> StateStore for ProjectedStore<K> {
     fn load(&self) -> Result<VersionedState, StateError> {
-        let snapshot = self.read_snapshot()?;
+        let cached = self.snapshot.borrow().clone();
+        let snapshot = match cached {
+            Some(snapshot) => snapshot,
+            None => self.read_snapshot()?,
+        };
         let state = Self::compact_loaded_state(snapshot.envelope.state)?;
         Ok(VersionedState {
             generation: snapshot.generation,

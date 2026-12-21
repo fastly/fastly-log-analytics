@@ -566,16 +566,23 @@ fn compact_day<R: Runtime>(
         day_folder_of(day)
     );
     let mut unverified = BTreeSet::new();
+    let mut cached_objects: Option<Vec<crate::ingest::storage::Object>> = None;
     loop {
         if !room(MIN_CHUNK_CALLS) {
             return DayOutcome::Budget;
         }
         let mut step = || -> Result<Option<DayOutcome>, String> {
-            let page = store.list(&prefix, None, None, 1000, None)?;
-            if page.next_token.is_some() {
-                return Ok(Some(DayOutcome::Blocked("compact_day_too_large".into())));
-            }
-            let analysis = analyze(&page.objects);
+            let objects = match cached_objects.as_ref() {
+                Some(objects) => objects,
+                None => {
+                    let page = store.list(&prefix, None, None, 1000, None)?;
+                    if page.next_token.is_some() {
+                        return Ok(Some(DayOutcome::Blocked("compact_day_too_large".into())));
+                    }
+                    cached_objects.insert(page.objects)
+                }
+            };
+            let analysis = analyze(objects);
             if analysis.covered.is_empty() && analysis.uncovered.len() < 2 {
                 return Ok(Some(DayOutcome::Done));
             }
@@ -665,6 +672,13 @@ fn compact_day<R: Runtime>(
             let body = schema::to_parquet(kind, &rows)?;
             let written = body.len() as u64;
             store.put(&key, body)?;
+            if let Some(objects) = cached_objects.as_mut() {
+                objects.push(crate::ingest::storage::Object {
+                    key: key.clone(),
+                    size: written,
+                    last_modified: None,
+                });
+            }
             report.chunks += 1;
             report.sources += chunk.len() as u64;
             report.rows += rows.len() as u64;

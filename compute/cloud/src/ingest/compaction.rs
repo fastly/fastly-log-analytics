@@ -738,6 +738,16 @@ fn compact_pass_inner<R: Runtime>(
         run.report.stopped = Some(stop.into());
         return Ok(run.report);
     }
+    if rum
+        && !handed
+        && run.state.job.is_none()
+        && run.state.upload.is_none()
+        && run.state.work_cleanup.is_empty()
+        && run.state.queue.is_empty()
+        && !run.rum_scan_due()
+    {
+        return Ok(run.report);
+    }
     run.state.handoff = None;
     let lease_secs = if turn.is_some() { 35 } else { 70 };
     if !handed {
