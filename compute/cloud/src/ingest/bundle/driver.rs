@@ -7,7 +7,8 @@ use super::{
         FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
         LOOKBACK_DAYS, MAX_SOURCES, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN, RETIRE_GRACE_S,
         REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE, STATE_KEY, SUB_BUNDLE_MIN,
-        SUB_CHUNK, TABLE, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
+        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
@@ -135,6 +136,36 @@ pub(super) struct Job<'j> {
     pub(super) start: i64,
     pub(super) unit: Unit,
     pub(super) coverage: Option<crate::ingest::catalog::bundles::Coverage>,
+}
+
+fn linear_partial_bytes(best_key: &str, partial_sizes: &BTreeMap<String, u64>) -> u64 {
+    let Some(stem) = best_key.strip_suffix(".parquet") else {
+        return partial_sizes.get(best_key).copied().unwrap_or(0);
+    };
+    let part_prefix = format!("{stem}-p");
+    partial_sizes
+        .iter()
+        .filter(|(k, _)| k.as_str() == best_key || k.starts_with(&part_prefix))
+        .map(|(_, size)| *size)
+        .sum()
+}
+
+fn should_switch_to_tree(
+    sources_len: usize,
+    covered: usize,
+    best_partial_key: Option<&str>,
+    partial_sizes: &BTreeMap<String, u64>,
+) -> bool {
+    if sources_len < SUB_BUNDLE_MIN {
+        return false;
+    }
+    let Some(best_key) = best_partial_key else {
+        return true;
+    };
+    let uncovered = sources_len.saturating_sub(covered);
+    (uncovered > SUB_CHUNK
+        && linear_partial_bytes(best_key, partial_sizes) >= TREE_FOLD_SWITCH_PARTIAL_BYTES)
+        || (uncovered >= SUB_BUNDLE_MIN && covered * 2 < sources_len)
 }
 
 impl<R: Runtime> Ctx<'_, '_, R> {
@@ -587,7 +618,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     pub(super) fn build<A: Fold>(
         &mut self,
         job: Job<'_>,
+        open: Option<Open<'_>>,
+    ) -> Result<Step, String> {
+        self.build_with_sizes::<A>(job, open, &BTreeMap::new())
+    }
+
+    pub(super) fn build_with_sizes<A: Fold>(
+        &mut self,
+        job: Job<'_>,
         mut open: Option<Open<'_>>,
+        partial_sizes: &BTreeMap<String, u64>,
     ) -> Result<Step, String> {
         let mut sources = job.sources;
         sources.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
@@ -617,10 +657,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .collect();
         candidates.sort_unstable_by(|a, b| b.cmp(a));
         let covered = candidates.first().map_or(0, |(count, _)| *count);
+        let best_partial_key = candidates.first().map(|(_, key)| key.as_str());
+        // Switch closed request hours into tree-fold when no linear partial exists, when a linear
+        // partial is heavily behind, or when it has grown past `TREE_FOLD_SWITCH_PARTIAL_BYTES`.
         if A::supports_tree_fold()
             && matches!(job.unit, Unit::Hour)
-            && sources.len() >= SUB_BUNDLE_MIN
-            && covered == 0
+            && should_switch_to_tree(sources.len(), covered, best_partial_key, partial_sizes)
         {
             if let Some(final_key) = job.final_key {
                 return self.build_tree::<A>(
@@ -1181,12 +1223,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let Some(listed) = self.list_all(&listing_prefix, None)? else {
             return Ok(Step::Pending);
         };
-        let (mut windows, mut partials) = (Vec::new(), Vec::new());
+        let (mut windows, mut partials, mut partial_sizes) =
+            (Vec::new(), Vec::new(), BTreeMap::new());
         for o in listed {
             let name = file_name(&o.key);
             if name.starts_with(self.marker) {
                 windows.push(o.key);
             } else if name.starts_with("partial=") {
+                partial_sizes.insert(o.key.clone(), o.size);
                 partials.push(o.key);
             }
         }
@@ -1222,7 +1266,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 built_generation: self.catalog.generation,
             }
         });
-        let step = self.build::<A>(
+        let step = self.build_with_sizes::<A>(
             Job {
                 sources: windows,
                 partials,
@@ -1233,6 +1277,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 coverage,
             },
             None,
+            &partial_sizes,
         )?;
         if let Step::Done = step {
             self.retire(state, had, Some(&key));
@@ -1273,12 +1318,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let Some(listed) = self.list_all(&listing_prefix, None)? else {
             return Ok(Step::Pending);
         };
-        let (mut windows, mut partials) = (Vec::new(), Vec::new());
+        let (mut windows, mut partials, mut partial_sizes) =
+            (Vec::new(), Vec::new(), BTreeMap::new());
         for o in listed {
             let name = file_name(&o.key);
             if name.starts_with(self.marker) {
                 windows.push(o.key);
             } else if name.starts_with("partial=") {
+                partial_sizes.insert(o.key.clone(), o.size);
                 partials.push(o.key);
             }
         }

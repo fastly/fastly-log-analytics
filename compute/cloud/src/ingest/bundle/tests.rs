@@ -4942,3 +4942,468 @@ fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
     assert_eq!(overview_reqs(&tree_bytes), overview_reqs(&direct_bytes));
     assert!(overview_reqs(&tree_bytes) > 0);
 }
+
+#[test]
+fn closed_hour_switches_from_legacy_linear_partial_to_tree_fold_and_deletes_it() {
+    use super::driver::{Ctx, Job, Step};
+    use super::keys::{hour_bundle_key, partial_fp, SUB_BUNDLE_MIN, SUB_CHUNK};
+    use super::merge::{Acc, Fold};
+    use crate::admin::Service;
+    use crate::ingest::catalog::Head;
+    use crate::ingest::storage::Store;
+    use crate::shell::Runtime;
+    use serde_json::{json, Value};
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        fetched: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+    }
+    impl crate::setup::SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_004_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_fos(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<crate::admin::FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" if request.query.contains("delete") => {
+                    let body = String::from_utf8_lossy(&request.body);
+                    let mut out = String::from("<DeleteResult>");
+                    let mut objs = self.objects.borrow_mut();
+                    for part in body.split("<Key>").skip(1) {
+                        if let Some((k, _)) = part.split_once("</Key>") {
+                            objs.remove(k);
+                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                        }
+                    }
+                    out.push_str("</DeleteResult>");
+                    Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: out.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                other => Err(format!("unexpected {other} {key}")),
+            }
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::admin::FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            self.fetched.borrow_mut().push(key.clone());
+            Ok(match self.objects.borrow().get(&key) {
+                Some(body) => crate::admin::FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+                None => crate::admin::FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+            })
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(48)
+        }
+    }
+
+    let hour = 1_800_000_000;
+    let folder = "processed/summary/request/hour=1800000000/";
+    let bundles = "processed/summary_bundles/";
+    let win = window(0, false);
+    let total = SUB_BUNDLE_MIN + 16;
+    let mut sources = Vec::with_capacity(total);
+    let mut objs = BTreeMap::new();
+    for i in 0..total {
+        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
+        objs.insert(key.clone(), win.clone());
+        sources.push(key);
+    }
+    let names: Vec<&str> = sources
+        .iter()
+        .map(|k| k.rsplit('/').next().unwrap())
+        .collect();
+    let legacy_count = 16;
+    let legacy_fp = partial_fp(&Acc::layout(), names[..legacy_count].iter().copied());
+    let legacy_key =
+        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}.parquet");
+    let mut legacy_acc = Acc::fresh(Unit::Hour);
+    for _ in 0..legacy_count {
+        legacy_acc.fold(win.clone(), 1).unwrap();
+    }
+    let legacy_parts = legacy_acc
+        .encode_packed_owned(super::partial_io::PARTIAL_PART_LIMIT)
+        .unwrap();
+    assert_eq!(legacy_parts.len(), 1);
+    objs.insert(legacy_key.clone(), legacy_parts[0].clone());
+
+    let final_key = hour_bundle_key(bundles, hour, &sources);
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let rt = MockRt {
+        objects: RefCell::new(objs),
+        fetched: RefCell::new(Vec::new()),
+        remaining: Cell::new(SUB_CHUNK as u32 + 12),
+    };
+    let store = Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut partials = vec![legacy_key.clone()];
+    let mut saw_sub = false;
+    let mut done = false;
+    for _ in 0..16 {
+        rt.remaining.set(SUB_CHUNK as u32 + 12);
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/request/".into(),
+            bundles: bundles.into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let step = ctx
+            .build::<Acc>(
+                Job {
+                    sources: sources.clone(),
+                    partials: partials.clone(),
+                    final_key: Some(&final_key),
+                    folder: folder.into(),
+                    start: hour,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            !rt.fetched.borrow().contains(&legacy_key),
+            "build_tree must not decode legacy linear partial {legacy_key}"
+        );
+        partials = rt
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial="))
+            .cloned()
+            .collect();
+        saw_sub |= partials.iter().any(|k| k.contains("partial=sub-L0-"));
+        if matches!(step, Step::Done) {
+            done = true;
+            break;
+        }
+    }
+    assert!(saw_sub, "expected L0 sub-bundles to be written");
+    assert!(done, "tree-fold should converge to Step::Done");
+    assert!(
+        partials.is_empty(),
+        "expected legacy and sub partials cleaned up, left: {partials:?}"
+    );
+}
+
+#[test]
+fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
+    use super::driver::{Ctx, Job, Step};
+    use super::keys::{
+        hour_bundle_key, partial_fp, SUB_BUNDLE_MIN, SUB_CHUNK, TREE_FOLD_SWITCH_PARTIAL_BYTES,
+    };
+    use super::merge::{Acc, Fold};
+    use crate::admin::Service;
+    use crate::ingest::catalog::Head;
+    use crate::ingest::storage::Store;
+    use crate::shell::Runtime;
+    use serde_json::{json, Value};
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        fetched: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+    }
+    impl crate::setup::SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_004_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_fos(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<crate::admin::FosResponse, String> {
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" if request.query.contains("delete") => {
+                    let body = String::from_utf8_lossy(&request.body);
+                    let mut out = String::from("<DeleteResult>");
+                    let mut objs = self.objects.borrow_mut();
+                    for part in body.split("<Key>").skip(1) {
+                        if let Some((k, _)) = part.split_once("</Key>") {
+                            objs.remove(k);
+                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                        }
+                    }
+                    out.push_str("</DeleteResult>");
+                    Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: out.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                other => Err(format!("unexpected {other} {key}")),
+            }
+        }
+        fn admin_cdn_get(
+            &self,
+            _: &str,
+            key: &str,
+            _: &str,
+            _: usize,
+            _: std::time::Duration,
+        ) -> Result<crate::admin::FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            self.fetched.borrow_mut().push(key.clone());
+            Ok(crate::admin::FosResponse {
+                status: 200,
+                body: self.objects.borrow()[&key].clone(),
+                cdn_cache: None,
+                retry_after: None,
+            })
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(48)
+        }
+    }
+
+    let hour = 1_800_000_000;
+    let folder = "processed/summary/request/hour=1800000000/";
+    let bundles = "processed/summary_bundles/";
+    let win = window(0, false);
+    let total = SUB_BUNDLE_MIN + 16;
+    let mut sources = Vec::with_capacity(total);
+    let mut objs = BTreeMap::new();
+    for i in 0..total {
+        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
+        objs.insert(key.clone(), win.clone());
+        sources.push(key);
+    }
+    let names: Vec<&str> = sources
+        .iter()
+        .map(|k| k.rsplit('/').next().unwrap())
+        .collect();
+    let legacy_count = 100;
+    let legacy_fp = partial_fp(&Acc::layout(), names[..legacy_count].iter().copied());
+    let legacy_key =
+        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}.parquet");
+    let legacy_part =
+        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}-p1.parquet");
+    objs.insert(legacy_key.clone(), vec![0u8]);
+    objs.insert(legacy_part.clone(), vec![0u8]);
+    let mut partial_sizes = BTreeMap::new();
+    partial_sizes.insert(legacy_key.clone(), TREE_FOLD_SWITCH_PARTIAL_BYTES / 2);
+    partial_sizes.insert(legacy_part.clone(), TREE_FOLD_SWITCH_PARTIAL_BYTES / 2);
+
+    let final_key = hour_bundle_key(bundles, hour, &sources);
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let rt = MockRt {
+        objects: RefCell::new(objs),
+        fetched: RefCell::new(Vec::new()),
+        remaining: Cell::new(SUB_CHUNK as u32 + 12),
+    };
+    let store = Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/request/".into(),
+        bundles: bundles.into(),
+        marker: "summary=",
+        now: 1_800_004_000,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let step = ctx
+        .build_with_sizes::<Acc>(
+            Job {
+                sources,
+                partials: vec![legacy_key.clone(), legacy_part],
+                final_key: Some(&final_key),
+                folder: folder.into(),
+                start: hour,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+            &partial_sizes,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert!(!rt.fetched.borrow().contains(&legacy_key));
+    assert!(rt
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("partial=sub-L0-")));
+}

@@ -30,6 +30,10 @@ pub(super) const OPEN_BUNDLE_MIN: usize = 6;
 /// Closed request hours at or above this many windows fold as a balanced tree of `SUB_CHUNK`
 /// sub-bundles so large backlog hours never re-encode a multi-MiB partial every 1–2 files.
 pub(super) const SUB_BUNDLE_MIN: usize = 128;
+/// Switch a closed hour out of an existing linear `partial=` into tree-fold once the partial
+/// reaches this compressed size (and more than `SUB_CHUNK` windows remain), so passes stop
+/// re-encoding a multi-MiB accumulator per 1–2 files.
+pub(super) const TREE_FOLD_SWITCH_PARTIAL_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const SUB_CHUNK: usize = 16;
 /// An hour is closed once ingest has listed raw objects this long past its end plus the log
 /// period, so its windows are all written (late ones are caught by the revisit).
