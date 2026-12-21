@@ -26,9 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
 };
 
-/// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
-/// 111-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
-pub(super) const MAX_SUMMARY_RG_ROWS: usize = 4_096;
+pub(super) use crate::ingest::summary::MAX_SUMMARY_RG_ROWS;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Cell {

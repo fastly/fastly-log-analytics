@@ -9,12 +9,13 @@ use super::accumulators::{
     ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
-    fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, value_keep, Out,
-    ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS,
-    DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
-    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, REF_STEM, SAMPLE_K, SERIES_ASN_K,
-    SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES,
-    SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, schema, value_keep, Out,
+    OutSink, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS,
+    DIMS, DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
+    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY, MINUTE_MS, REF_STEM,
+    SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
+    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
+    TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, Outcome};
@@ -22,7 +23,7 @@ use crate::ingest::convert::{self, FastMap};
 use crate::ingest::hist::Hist;
 use crate::ingest::hll::{hash as hll_hash, Hll};
 use crate::ingest::request_plan;
-use arrow_array::{builder::BinaryBuilder, Array, RecordBatch, StringArray};
+use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::file::metadata::KeyValue;
 use sha2::{Digest, Sha256};
@@ -1560,7 +1561,7 @@ fn stale_chrome_major(ua: &str) -> Option<&str> {
     (major < 131).then_some(digits)
 }
 
-fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
+fn insight_source_coverage_common(rows: &[Rows]) -> Option<Option<BTreeSet<String>>> {
     let fields = crate::catalog::data()["fields"]
         .as_array()
         .map(Vec::as_slice)
@@ -1571,24 +1572,18 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> b
         if row.live_rows.is_empty() {
             continue;
         }
-        let Some(values): Option<&StringArray> = col(row.batch, "_fla_source_fields_v1") else {
-            return false;
-        };
+        let values: &StringArray = col(row.batch, "_fla_source_fields_v1")?;
         for &i in &row.live_rows {
             if values.is_null(i) {
-                return false;
+                return None;
             }
             let marker = values.value(i);
             if previous == Some(marker) {
                 continue;
             }
             previous = Some(marker);
-            let Some((_, custom)) = marker.split_once(':') else {
-                return false;
-            };
-            let Some(bits) = crate::catalog::source_marker_bytes(marker) else {
-                return false;
-            };
+            let (_, custom) = marker.split_once(':')?;
+            let bits = crate::catalog::source_marker_bytes(marker)?;
             if common.as_ref().is_some_and(BTreeSet::is_empty) {
                 continue;
             }
@@ -1622,6 +1617,17 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> b
             }
         }
     }
+    Some(common.filter(|fields| !fields.is_empty()))
+}
+
+fn write_insight_source_coverage(
+    coverage: Option<&Option<BTreeSet<String>>>,
+    bucket: i64,
+    out: &mut Out,
+) {
+    let Some(common) = coverage else {
+        return;
+    };
     push_total(
         out,
         bucket,
@@ -1630,21 +1636,17 @@ fn write_insight_source_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> b
         0,
         false,
     );
-    let Some(common) = common.filter(|fields| !fields.is_empty()) else {
-        return false;
+    let Some(common) = common else {
+        return;
     };
     push_total(out, bucket, "ins_source", SOURCE_CAPTURE_PROOF, 0, false);
-    for field in &common {
+    for field in common {
         push_total(out, bucket, "ins_source", field, 0, false);
     }
-    ["edge", "pop", "prid", "rid"]
-        .iter()
-        .all(|f| common.contains(*f))
-        && (common.contains("ottfb") || common.contains("ttfb"))
 }
 
-fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) -> bool {
-    let unsampled = rows.iter().all(|row| {
+fn insight_sampling_unsampled(rows: &[Rows]) -> bool {
+    rows.iter().all(|row| {
         if row.live_rows.is_empty() {
             return true;
         }
@@ -1678,7 +1680,10 @@ fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) ->
                 prob.is_none()
             }
         })
-    });
+    })
+}
+
+fn write_insight_sampling_coverage(unsampled: bool, bucket: i64, out: &mut Out) {
     if unsampled {
         push_total(
             out,
@@ -1689,7 +1694,6 @@ fn write_insight_sampling_coverage(rows: &[Rows], bucket: i64, out: &mut Out) ->
             false,
         );
     }
-    unsampled
 }
 
 fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
@@ -2360,17 +2364,6 @@ fn shield_legs(rows: &[Rows]) -> Option<Vec<u8>> {
     Some(legs)
 }
 
-fn with_shield_legs(batch: RecordBatch, legs: Vec<u8>) -> Result<RecordBatch, String> {
-    let mut fields = batch.schema().fields().to_vec();
-    fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
-    let mut arrays = batch.columns().to_vec();
-    let mut index = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
-    index.append_value(legs);
-    index.append_nulls(batch.num_rows() - 1);
-    arrays.push(Arc::new(index.finish()));
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|_| "summary_batch".into())
-}
-
 fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut shields: FastMap<&str, Vec<(&str, Option<i64>)>> = FastMap::default();
     for r in rows {
@@ -2445,7 +2438,40 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         .iter()
         .filter_map(|b| Rows::new(b, &mut ip_table))
         .collect();
-    let mut out = Out::new();
+    let common_fields = insight_source_coverage_common(&rows);
+    let shield_fields = common_fields
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|common| {
+            ["edge", "pop", "prid", "rid"]
+                .iter()
+                .all(|f| common.contains(*f))
+                && (common.contains("ottfb") || common.contains("ttfb"))
+        });
+    let unsampled = insight_sampling_unsampled(&rows);
+    let sink_legs = if shield_fields && unsampled {
+        shield_legs(&rows)
+    } else {
+        None
+    };
+    let out_schema = if sink_legs.is_some() {
+        let mut fields = schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+        Arc::new(Schema::new(fields))
+    } else {
+        schema()
+    };
+    let pq_writer = convert::SummaryBatchWriter::try_new(
+        out_schema,
+        vec![
+            KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
+            KeyValue::new(
+                "flp_request_catalog_plan".into(),
+                request_plan::current_request_catalog_plan_id().to_owned(),
+            ),
+        ],
+    )?;
+    let mut out = Out::with_sink(OutSink::new(pq_writer, MAX_SUMMARY_RG_ROWS, sink_legs));
 
     let mut ov = Overview::default();
     let mut ov_hists: [Hist; 5] = Default::default();
@@ -2819,25 +2845,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_shield_routes(&rows, bucket, &mut out);
     write_filtered_rollups(filtered, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
-    let shield_fields = write_insight_source_coverage(&rows, bucket, &mut out);
-    let unsampled = write_insight_sampling_coverage(&rows, bucket, &mut out);
+    write_insight_source_coverage(common_fields.as_ref(), bucket, &mut out);
+    write_insight_sampling_coverage(unsampled, bucket, &mut out);
     write_insight_status_coverage(&rows, bucket, &mut out);
 
-    let mut batch = out.finish()?;
-    if shield_fields && unsampled {
-        if let Some(legs) = shield_legs(&rows) {
-            batch = with_shield_legs(batch, legs)?;
-        }
-    }
-    convert::encode_record_batch(
-        batch.schema(),
-        &batch,
-        vec![
-            KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
-            KeyValue::new(
-                "flp_request_catalog_plan".into(),
-                request_plan::current_request_catalog_plan_id().to_owned(),
-            ),
-        ],
-    )
+    out.finish_writer()
 }

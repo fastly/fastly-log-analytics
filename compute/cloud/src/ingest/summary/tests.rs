@@ -953,4 +953,91 @@ mod accessor_tests {
         );
         assert_eq!(cell(None::<&StringArray>, 0), None);
     }
+
+    #[test]
+    fn write_summary_streams_multiple_row_groups_and_keeps_shield_join_on_row_zero() {
+        use super::super::schema::{MAX_SUMMARY_RG_ROWS, SHIELD_JOIN, SHIELD_LEG_BYTES};
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let start = 1_700_000_000;
+        let mut bits = [0u8; 32];
+        bits[31] = 128;
+        for id in ["edge", "pop", "prid", "rid", "ttfb", "sample_prob"] {
+            if let Some(slot) = crate::catalog::data()["fields"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|f| f["id"].as_str() == Some(id)))
+                .and_then(|f| f["wire_slot"].as_u64())
+            {
+                bits[slot as usize / 8] |= 1 << (slot % 8);
+            }
+        }
+        let marker = format!("{}:", hex::encode(bits));
+        // 1,200 distinct URLs/IPs pushes summary output well past MAX_SUMMARY_RG_ROWS (4,096).
+        let n = 1_200;
+        let ts: Vec<i64> = (0..n).map(|i| start * 1000 + i as i64).collect();
+        let urls: Vec<String> = (0..n).map(|i| format!("/p/{i}")).collect();
+        let ips: Vec<String> = (0..n).map(|i| format!("198.51.100.{}", i % 250)).collect();
+        let rids: Vec<String> = (0..n).map(|i| format!("rid-{i}")).collect();
+        let prids: Vec<String> = (0..n).map(|i| format!("prid-{i}")).collect();
+        let pops: Vec<&str> = vec!["SJC"; n];
+        let edges: Vec<bool> = vec![true; n];
+        let ttfbs: Vec<f64> = vec![0.01; n];
+        let probs: Vec<f64> = vec![1.0; n];
+        let markers: Vec<&str> = vec![marker.as_str(); n];
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+            ),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("ip", Arc::new(StringArray::from(ips))),
+            ("rid", Arc::new(StringArray::from(rids))),
+            ("prid", Arc::new(StringArray::from(prids))),
+            ("pop", Arc::new(StringArray::from(pops))),
+            ("edge", Arc::new(BooleanArray::from(edges))),
+            ("ttfb", Arc::new(Float64Array::from(ttfbs))),
+            ("sample_prob", Arc::new(Float64Array::from(probs))),
+            (
+                "_fla_source_fields_v1",
+                Arc::new(StringArray::from(markers)),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet)).unwrap();
+        let meta = reader.metadata().clone();
+        assert!(
+            meta.num_row_groups() > 1,
+            "expected multi-row-group streaming output, got {}",
+            meta.num_row_groups()
+        );
+        for rg in meta.row_groups() {
+            assert!(
+                rg.num_rows() <= MAX_SUMMARY_RG_ROWS as i64,
+                "row group exceeded MAX_SUMMARY_RG_ROWS: {}",
+                rg.num_rows()
+            );
+        }
+        let mut join_rows = 0usize;
+        let mut row0_has_join = false;
+        let mut row_idx = 0usize;
+        for part in reader.build().unwrap() {
+            let b = part.unwrap();
+            let join = col::<BinaryArray>(&b, SHIELD_JOIN);
+            assert!(join.is_some(), "missing {SHIELD_JOIN} column");
+            let join = join.unwrap();
+            for r in 0..b.num_rows() {
+                if !join.is_null(r) {
+                    join_rows += 1;
+                    if row_idx == 0 {
+                        assert_eq!(join.value(r).len(), n * SHIELD_LEG_BYTES);
+                        row0_has_join = true;
+                    }
+                }
+                row_idx += 1;
+            }
+        }
+        assert!(row0_has_join, "row 0 (overview) must carry {SHIELD_JOIN}");
+        assert_eq!(join_rows, 1, "only row 0 should carry {SHIELD_JOIN}");
+    }
 }

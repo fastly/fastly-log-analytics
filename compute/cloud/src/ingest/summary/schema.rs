@@ -14,6 +14,9 @@ use std::{
 };
 
 pub const SUMMARY_VERSION: &str = "3";
+/// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
+/// 111-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
+pub(in crate::ingest) const MAX_SUMMARY_RG_ROWS: usize = 4_096;
 /// Values kept per field per window in `all_fields`.
 pub const TOP_K: usize = 2000;
 /// Values per field that also get an IP-spread sketch (fla's hourly `TOP_K`).
@@ -470,12 +473,71 @@ enum Col {
     Bin(BinaryBuilder),
 }
 
+pub(in crate::ingest) struct OutSink {
+    writer: crate::ingest::convert::SummaryBatchWriter,
+    flush_rows: usize,
+    first_shield_legs: Option<Vec<u8>>,
+    has_shield_join: bool,
+    err: Option<String>,
+}
+
+impl OutSink {
+    pub(in crate::ingest) fn new(
+        writer: crate::ingest::convert::SummaryBatchWriter,
+        flush_rows: usize,
+        shield_legs: Option<Vec<u8>>,
+    ) -> Self {
+        let has_shield_join = shield_legs.is_some();
+        Self {
+            writer,
+            flush_rows,
+            first_shield_legs: shield_legs,
+            has_shield_join,
+            err: None,
+        }
+    }
+
+    fn write(&mut self, mut batch: RecordBatch) {
+        if self.err.is_some() || batch.num_rows() == 0 {
+            return;
+        }
+        if self.has_shield_join {
+            let mut fields = batch.schema().fields().to_vec();
+            fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+            let mut arrays = batch.columns().to_vec();
+            let col: ArrayRef = if let Some(legs) = self.first_shield_legs.take() {
+                let mut b = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
+                b.append_value(legs);
+                b.append_nulls(batch.num_rows() - 1);
+                Arc::new(b.finish())
+            } else {
+                Arc::new(arrow_array::new_null_array(
+                    &DataType::Binary,
+                    batch.num_rows(),
+                ))
+            };
+            arrays.push(col);
+            match RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays) {
+                Ok(b) => batch = b,
+                Err(_) => {
+                    self.err = Some("summary_batch".into());
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.writer.write_row_group(&batch) {
+            self.err = Some(e);
+        }
+    }
+}
+
 pub(in crate::ingest) struct Out {
     cols: Vec<Col>,
     /// Each column's length; a column behind `rows` owes nulls, appended in one run before its
     /// next value or at finish.
     lens: [usize; NCOLS],
     rows: usize,
+    sink: Option<OutSink>,
 }
 
 const _: () = assert!(NCOLS <= 128, "Out::push tracks columns in a u128");
@@ -496,22 +558,91 @@ impl Col {
 const NCOLS: usize = COLS.len();
 
 impl Out {
+    fn empty_cols() -> Vec<Col> {
+        COLS.iter()
+            .map(|(_, ty)| match ty {
+                Ty::Utf8 => Col::Utf8(StringBuilder::new()),
+                Ty::I64 => Col::I64(Int64Builder::new()),
+                Ty::F64 => Col::F64(Float64Builder::new()),
+                Ty::Bool => Col::Bool(BooleanBuilder::new()),
+                Ty::Ts => Col::Ts(TimestampMillisecondBuilder::new().with_timezone("UTC")),
+                Ty::Bin => Col::Bin(BinaryBuilder::new()),
+            })
+            .collect()
+    }
+
     pub(in crate::ingest) fn new() -> Self {
         Self {
-            cols: COLS
-                .iter()
-                .map(|(_, ty)| match ty {
-                    Ty::Utf8 => Col::Utf8(StringBuilder::new()),
-                    Ty::I64 => Col::I64(Int64Builder::new()),
-                    Ty::F64 => Col::F64(Float64Builder::new()),
-                    Ty::Bool => Col::Bool(BooleanBuilder::new()),
-                    Ty::Ts => Col::Ts(TimestampMillisecondBuilder::new().with_timezone("UTC")),
-                    Ty::Bin => Col::Bin(BinaryBuilder::new()),
-                })
-                .collect(),
+            cols: Self::empty_cols(),
             lens: [0; NCOLS],
             rows: 0,
+            sink: None,
         }
+    }
+
+    pub(in crate::ingest) fn with_sink(sink: OutSink) -> Self {
+        Self {
+            cols: Self::empty_cols(),
+            lens: [0; NCOLS],
+            rows: 0,
+            sink: Some(sink),
+        }
+    }
+
+    fn take_batch(&mut self) -> Result<RecordBatch, String> {
+        let rows = std::mem::take(&mut self.rows);
+        let lens = std::mem::replace(&mut self.lens, [0; NCOLS]);
+        let mut cols = std::mem::replace(&mut self.cols, Self::empty_cols());
+        for (col, len) in cols.iter_mut().zip(lens) {
+            col.append_nulls(rows - len);
+        }
+        let arrays: Vec<ArrayRef> = cols
+            .into_iter()
+            .map(|col| -> ArrayRef {
+                match col {
+                    Col::Utf8(mut b) => Arc::new(b.finish()),
+                    Col::I64(mut b) => Arc::new(b.finish()),
+                    Col::F64(mut b) => Arc::new(b.finish()),
+                    Col::Bool(mut b) => Arc::new(b.finish()),
+                    Col::Ts(mut b) => Arc::new(b.finish()),
+                    Col::Bin(mut b) => Arc::new(b.finish()),
+                }
+            })
+            .collect();
+        RecordBatch::try_new(schema(), arrays).map_err(|_| "summary_batch".into())
+    }
+
+    pub(in crate::ingest) fn flush(&mut self) {
+        if self.rows == 0 || self.sink.is_none() {
+            return;
+        }
+        if self.sink.as_ref().is_some_and(|s| s.err.is_some()) {
+            self.rows = 0;
+            self.lens = [0; NCOLS];
+            self.cols = Self::empty_cols();
+            return;
+        }
+        let batch = match self.take_batch() {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(s) = self.sink.as_mut() {
+                    s.err = Some(e);
+                }
+                return;
+            }
+        };
+        if let Some(sink) = self.sink.as_mut() {
+            sink.write(batch);
+        }
+    }
+
+    pub(in crate::ingest) fn finish_writer(mut self) -> Result<Vec<u8>, String> {
+        self.flush();
+        let sink = self.sink.take().ok_or("summary_sink")?;
+        if let Some(e) = sink.err {
+            return Err(e);
+        }
+        sink.writer.finish()
     }
 
     /// Appends one row; a column given twice keeps its last value, and a missing or mistyped value
@@ -563,6 +694,13 @@ impl Out {
             }
         }
         self.rows += 1;
+        if self
+            .sink
+            .as_ref()
+            .is_some_and(|s| self.rows >= s.flush_rows)
+        {
+            self.flush();
+        }
     }
 
     pub(in crate::ingest) fn is_empty(&self) -> bool {

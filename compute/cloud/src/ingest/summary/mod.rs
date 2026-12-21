@@ -18,7 +18,8 @@ pub use super::hll::{hash as hll_hash, Hll, P as HLL_P, VERSION as HLL_VERSION};
 pub use accumulators::SpaceSaving;
 pub(super) use schema::{
     declared_rollup, effective_virtual_csv_columns, value_keep, Out, Ty, ASSET_RULE_VERSION, C,
-    COLS, METRO_CITY, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SOURCE_CAPTURE_PROOF, V,
+    COLS, MAX_SUMMARY_RG_ROWS, METRO_CITY, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES,
+    SOURCE_CAPTURE_PROOF, V,
 };
 pub use schema::{
     fields, filtered_rollup_cap, ip_sketch_fields, schema, summary_key, summary_prefix,
