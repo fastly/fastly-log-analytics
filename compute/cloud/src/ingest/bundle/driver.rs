@@ -496,9 +496,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     if let Some(from) = fold_from {
                         fold_ms = self.vcpu_seen.saturating_sub(from);
                     }
+                    // Never stop after 1 node at level > 0 if another node remains — writing a
+                    // 1-node copy to L{level+1} creates an infinite copy loop.
+                    let min_two = level > 0 && tail.len() >= 2 && folded_nodes == 1;
+                    let vcpu_cap = if min_two {
+                        FINAL_FOLD_VCPU_STOP_MS + 100
+                    } else {
+                        WRITE_VCPU_STOP_MS
+                    };
                     if self.stop()
                         || self.memory_stop()
-                        || self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
+                        || self.vcpu_seen + fold_ms >= vcpu_cap
                         || !self.room(write_reserve + 1)
                     {
                         break;
@@ -583,6 +591,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 return Ok(Step::Done);
             }
             let start = tail[0].0;
+            if level > 0 && folded_nodes == 1 && tail.len() >= 2 {
+                if self.report.stopped.is_none() {
+                    self.report.stopped = Some("vcpu");
+                }
+                self.report.more_pending = true;
+                return Ok(Step::Pending);
+            }
             let body = acc.finish_sub(start_s)?;
             let fp = partial_fp(layout, names[start..start + folded_count].iter().copied());
             let key = sub_bundle_key(folder, level, start, folded_count, folded_rows, fp);

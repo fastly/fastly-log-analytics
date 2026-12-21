@@ -2518,7 +2518,7 @@ impl Fold for Acc {
         self.write(start, Some(unit), unit.label())
     }
     fn finish_sub(self, start: i64) -> Result<Vec<u8>, String> {
-        self.write(start, None, "sub")
+        self.write(start, Some(Unit::Hour), "sub")
     }
     fn layout() -> String {
         let mut layout = format!("request:v{PARTIAL_VERSION}");
