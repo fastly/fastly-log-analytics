@@ -221,7 +221,7 @@ fn persistently_budget_stopping_single_segment_shard_is_held_on_replan_and_other
 #[test]
 fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_override() {
     assert_eq!(ingest::coordinator::DEFAULT_SEGMENT_BYTES, 1536 * 1024);
-    assert_eq!(ingest::coordinator::SHARD_MAX_ZSTD_BYTES, 256 * 1024);
+    assert_eq!(ingest::coordinator::SHARD_MAX_ZSTD_BYTES, 512 * 1024);
     assert_eq!(ingest::coordinator::MAX_OBJECT_SEGMENTS, 30);
     assert_eq!(ingest::worker::MAX_SEGMENT_BYTES, 24 * 1024 * 1024);
 
@@ -531,7 +531,7 @@ fn small_objects_pack_multi_key_shards_within_compressed_shard_cap() {
     assert!(!shards.is_empty());
     for (id, keys) in shards {
         let count = keys.as_array().unwrap().len();
-        // 256 KiB / 22 KiB = 11 max objects per shard; balance packs fewer across 8 workers.
-        assert!((1..=11).contains(&count), "shard {id} packed {count} keys");
+        // 512 KiB / 22 KiB = 23 max, capped by SHARD_MAX_OBJECTS (22); balance packs fewer across 8 workers.
+        assert!((1..=22).contains(&count), "shard {id} packed {count} keys");
     }
 }
