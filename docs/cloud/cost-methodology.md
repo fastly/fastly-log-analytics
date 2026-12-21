@@ -116,7 +116,7 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 | Objects per shard | 22 | `worker.rs` `SHARD_MAX_OBJECTS` |
 | Compressed bytes per shard | 512 KiB | `coordinator.rs` `SHARD_MAX_ZSTD_BYTES` |
 | Decompressed bytes per shard / max segment | 24 MiB | `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` / `worker.rs` `MAX_SEGMENT_BYTES` |
-| Default segment target | 1.5 MiB | `coordinator.rs` `DEFAULT_SEGMENT_BYTES` (configurable `64 KiB`–`24 MiB` via `ingest_segment_kib`) |
+| Default segment target | 6 MiB | `coordinator.rs` `DEFAULT_SEGMENT_BYTES` (configurable `64 KiB`–`24 MiB` via `ingest_segment_kib`) |
 | Compressed bytes one segment reads | 24 MiB | `mod.rs` `SEGMENT_READ_LIMIT` |
 | Decompressed bytes one object can be segmented over | 512 MiB | `convert.rs` `MAX_OBJECT_DECOMPRESSED_BYTES` |
 | Raw keys planned per tick | 200 | `mod.rs` `LIST_PAGE` |
@@ -126,7 +126,7 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 
 From the calculator inputs (lines L/s, raw files F/s, gzip bytes per line g, assumed 8:1 compression):
 
-- Object size: `G = L·g / F` compressed, `R = 8·G` decompressed. Runtime defaults to `1.5 MiB` segments (`coordinator.rs` `DEFAULT_SEGMENT_BYTES`, configurable via `ingest_segment_kib` up to `24 MiB` `worker::MAX_SEGMENT_BYTES`, bounded by `MAX_OBJECT_SEGMENTS = 30`). The calculator model (`ingestShape.ts`) uses the `24 MiB` upper bound (`INGEST_LIMITS.shardDecompressedBytes`): segments per object `S = ceil(R / 24 MiB)` when R exceeds 2 × 24 MiB and G is at most 24 MiB, else 1 (`coordinator.rs` `segment_count`).
+- Object size: `G = L·g / F` compressed, `R = 8·G` decompressed. Runtime defaults to `6 MiB` segments (`coordinator.rs` `DEFAULT_SEGMENT_BYTES`, configurable via `ingest_segment_kib` up to `24 MiB` `worker::MAX_SEGMENT_BYTES`, bounded by `MAX_OBJECT_SEGMENTS = 30`). The calculator model (`ingestShape.ts`) uses the `24 MiB` upper bound (`INGEST_LIMITS.shardDecompressedBytes`): segments per object `S = ceil(R / 24 MiB)` when R exceeds 2 × 24 MiB and G is at most 24 MiB, else 1 (`coordinator.rs` `segment_count`).
 - Objects per shard `k = min(22, floor(24 MiB / R), floor(8 MiB / G))` (at least 1), or 1 for a segmented object.
 - Shard time `t = k × 0.15 s GET + lines per shard × worker vCPU per line + 2 × 0.5 s window PUTs`. Worker vCPU per line is the calculator's conversion plus summary units.
 - Tick time `T = 5 s` fixed coordinator work and clock gap `+ t`.
