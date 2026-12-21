@@ -1434,6 +1434,7 @@ struct PassChain {
     began: Instant,
     before: u32,
     worker_vcpu: u64,
+    worker_kv_ops: u64,
     passes: u32,
     stopped: Option<String>,
     lease_generation: Option<String>,
@@ -1449,6 +1450,7 @@ impl PassChain {
             began: Instant::now(),
             before: runtime.admin_remaining_calls(),
             worker_vcpu: 0,
+            worker_kv_ops: 0,
             passes: 0,
             stopped: None,
             lease_generation: None,
@@ -1519,6 +1521,7 @@ impl PassChain {
             ));
             let report = reply.and_then(|reply| {
                 self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
+                self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
                 if let Some(rows) = reply["usage"].as_array() {
                     for value in rows {
                         write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
@@ -1604,6 +1607,7 @@ impl PassChain {
                 "stopped": self.stopped,
                 "lease_generation": self.lease_generation,
                 "worker_vcpu_ms": self.worker_vcpu,
+                "worker_kv_ops": self.worker_kv_ops,
             }));
         }
         if row.files > 0 || row.deleted > 0 || self.failed > 0 {

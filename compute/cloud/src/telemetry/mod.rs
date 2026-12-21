@@ -777,6 +777,22 @@ const LIVE_CACHE_RESERVE: u32 = 6;
 const LIVE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Explicit opt-in to source-order pagination, not globally timestamp-sorted pagination.
 pub const LIVE_SOURCE_CURSOR: &str = "source-v1";
+/// Explicit opt-in to Core Cache bucket pagination so Tier::Cache live reads cover every
+/// bucket across requests without hitting `CACHE_OP_BUDGET` and truncating.
+pub const LIVE_CACHE_CURSOR: &str = "cache-v1";
+const MAX_LIVE_CACHE_BUCKETS: usize = 400;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveCacheCursor {
+    sid: String,
+    kind: String,
+    since: Option<i64>,
+    /// Unread `(minute, shard)` buckets in ascending order; popped from the end (newest first).
+    pending: Vec<(u64, u32)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overflow: bool,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1087,15 +1103,139 @@ fn audit_rows(
     Ok(truncated)
 }
 
+fn cache_buckets(
+    runtime: &impl Runtime,
+    sid: &str,
+    kind: LogKind,
+) -> Result<BTreeSet<(u64, u32)>, String> {
+    let state = runtime
+        .admin_get(&format!("logs:cursor:{sid}"))?
+        .map_or(Value::Null, |record| record.value);
+    let now_min = runtime.now() / 60;
+    let closed_end = now_min.saturating_sub(2);
+    // Without a cursor, show what the flush's fresh cursor will scan first.
+    let scan_min = state["scan_min"]
+        .as_u64()
+        .unwrap_or(closed_end.saturating_sub(MAX_SCAN_MIN));
+    let closed_start = (scan_min + 1).max(closed_end.saturating_sub(MAX_SCAN_MIN - 1));
+    let mut buckets = BTreeSet::new();
+    for minute in (closed_start..=closed_end).chain(closed_end + 1..=now_min) {
+        for shard in 0..LOG_SHARDS {
+            buckets.insert((minute, shard));
+        }
+    }
+    for entry in state["pending"]["nonempty"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if entry[0].as_str() == Some(kind.as_str()) {
+            if let (Some(minute), Some(shard)) = (entry[1].as_u64(), entry[2].as_u64()) {
+                if shard < u64::from(LOG_SHARDS) {
+                    buckets.insert((minute, shard as u32));
+                }
+            }
+        }
+    }
+    Ok(buckets)
+}
+
+fn read_live_cache(
+    runtime: &impl Runtime,
+    sid: &str,
+    kind: LogKind,
+    since: Option<i64>,
+    limit: usize,
+    cursor: &str,
+) -> Result<LivePage, LiveReadError> {
+    let invalid = || LiveReadError::from("invalid_live_cache_cursor");
+    if kind.tier() != Tier::Cache || cursor.len() > 16 * 1024 {
+        return Err(invalid());
+    }
+    let mut state = if cursor == LIVE_CACHE_CURSOR {
+        if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
+            return Err("live_cache_budget_exhausted".into());
+        }
+        let buckets = cache_buckets(runtime, sid, kind)?;
+        let overflow = buckets.len() > MAX_LIVE_CACHE_BUCKETS;
+        let skip = buckets.len().saturating_sub(MAX_LIVE_CACHE_BUCKETS);
+        LiveCacheCursor {
+            sid: sid.into(),
+            kind: kind.as_str().into(),
+            since,
+            pending: buckets.into_iter().skip(skip).collect(),
+            overflow,
+        }
+    } else {
+        let payload = cursor.strip_prefix("cache-v1:").ok_or_else(invalid)?;
+        serde_json::from_slice::<LiveCacheCursor>(&hex::decode(payload).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?
+    };
+    if state.sid != sid
+        || state.kind != kind.as_str()
+        || state.since != since
+        || state.pending.len() > MAX_LIVE_CACHE_BUCKETS
+        || state.pending.iter().any(|(_, shard)| *shard >= LOG_SHARDS)
+    {
+        return Err(invalid());
+    }
+    let mut unique = BTreeSet::new();
+    if state.pending.iter().any(|bucket| !unique.insert(*bucket)) {
+        return Err(invalid());
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    let mut bytes_read = 0usize;
+    let mut lookups = 0u32;
+    while !state.pending.is_empty() {
+        if rows.len() >= limit
+            || bytes_read >= LIVE_MAX_BYTES
+            || crate::shell::cache_ops_remaining(runtime) <= LIVE_CACHE_RESERVE
+        {
+            if lookups == 0 {
+                return Err("live_cache_budget_exhausted".into());
+            }
+            let mut seen = BTreeSet::new();
+            rows.retain(|row| {
+                since.is_none_or(|since| row["timestamp"].as_i64().unwrap_or(0) >= since)
+                    && seen.insert(sort_key(row).1)
+            });
+            rows.sort_by_key(|row| std::cmp::Reverse(sort_key(row)));
+            let payload = serde_json::to_vec(&state).map_err(|_| invalid())?;
+            return Ok(LivePage {
+                rows,
+                next_cursor: Some(format!("{LIVE_CACHE_CURSOR}:{}", hex::encode(payload))),
+                truncated: state.overflow,
+            });
+        }
+        let (minute, shard) = state.pending.pop().ok_or_else(invalid)?;
+        let key = bucket_key(kind, sid, minute, shard);
+        lookups += 1;
+        if let Some((body, _)) = runtime.core_cache_lookup(&key).map_err(|_| "core_cache")? {
+            bytes_read += body.len();
+            push_lines(&mut rows, &String::from_utf8_lossy(&body), None);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| {
+        since.is_none_or(|since| row["timestamp"].as_i64().unwrap_or(0) >= since)
+            && seen.insert(sort_key(row).1)
+    });
+    rows.sort_by_key(|row| std::cmp::Reverse(sort_key(row)));
+    Ok(LivePage {
+        rows,
+        next_cursor: None,
+        truncated: state.overflow,
+    })
+}
+
 /// Unflushed rows, newest first: the pending summary's buckets, the unscanned and open
 /// minutes, the durable outbox and (for `admin_audit`) the unarchived user/admin audit keys.
 /// Service outbox events are service history and never appear in `admin_audit` reads.
 ///
 /// Outbox consumers needing exhaustive coverage may start with `cursor=source-v1`.
-/// That opt-in returns source/line order, with opaque, query-bound continuations for
-/// both source and row limits. Only a terminal page certifies the traversal finished;
-/// `truncated=false` on intermediate pages means no sources were discarded. A source
-/// modified while partially read fails closed. Legacy timestamp cursors are unchanged.
+/// Cache consumers needing exhaustive coverage may start with `cursor=cache-v1`.
+/// That opt-in returns opaque, query-bound continuations; only a terminal page certifies
+/// the traversal finished. Legacy timestamp cursors are unchanged.
 pub fn read_live(
     runtime: &impl Runtime,
     sid: &str,
@@ -1122,38 +1262,15 @@ pub fn read_live(
     if let Some(cursor) = cursor.filter(|cursor| cursor.starts_with(LIVE_SOURCE_CURSOR)) {
         return read_live_sources(runtime, sid, kind, since, limit, cursor);
     }
+    if let Some(cursor) = cursor.filter(|cursor| cursor.starts_with(LIVE_CACHE_CURSOR)) {
+        return read_live_cache(runtime, sid, kind, since, limit, cursor);
+    }
     let mut rows = Vec::new();
     let mut truncated = false;
     let mut bytes_read = 0usize;
     match kind.tier() {
         Tier::Cache => {
-            let state = runtime
-                .admin_get(&format!("logs:cursor:{sid}"))?
-                .map_or(Value::Null, |record| record.value);
-            let now_min = runtime.now() / 60;
-            let closed_end = now_min.saturating_sub(2);
-            // Without a cursor, show what the flush's fresh cursor will scan first.
-            let scan_min = state["scan_min"]
-                .as_u64()
-                .unwrap_or(closed_end.saturating_sub(MAX_SCAN_MIN));
-            let closed_start = (scan_min + 1).max(closed_end.saturating_sub(MAX_SCAN_MIN - 1));
-            let mut buckets = BTreeSet::new();
-            for minute in (closed_start..=closed_end).chain(closed_end + 1..=now_min) {
-                for shard in 0..LOG_SHARDS {
-                    buckets.insert((minute, shard));
-                }
-            }
-            for entry in state["pending"]["nonempty"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if entry[0].as_str() == Some(kind.as_str()) {
-                    if let (Some(minute), Some(shard)) = (entry[1].as_u64(), entry[2].as_u64()) {
-                        buckets.insert((minute, shard as u32));
-                    }
-                }
-            }
+            let buckets = cache_buckets(runtime, sid, kind)?;
             for (minute, shard) in buckets.into_iter().rev() {
                 if crate::shell::cache_ops_remaining(runtime) <= LIVE_CACHE_RESERVE {
                     truncated = true;

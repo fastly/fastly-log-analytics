@@ -142,6 +142,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
   const endIso = new Date(toMs).toISOString();
   const hasCdnRequests = cdnRequestsByHour !== undefined;
   const hasCdnStats = cdnBandwidthByHour !== undefined && cdnRequestsByHour !== undefined;
+  const hasKvStats = billing?.kvByHour !== undefined;
 
   return {
     currentStorage(includeIntervals = !omitIntervals): CloudCurrentStorageResponse {
@@ -242,9 +243,13 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
           date: new Date(p.t).toISOString(),
           class_a: p.classA,
           class_b: p.classB,
-          kv_class_a: p.kvClassA,
-          kv_class_b: p.kvClassB,
-          kv_usd: p.kvUsd,
+          ...(hasKvStats
+            ? {
+                kv_class_a: p.kvClassA,
+                kv_class_b: p.kvClassB,
+                kv_usd: p.kvUsd,
+              }
+            : {}),
         })),
       };
     },

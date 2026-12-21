@@ -36,19 +36,19 @@ export const StorageImpactHelp = () => (
 
 export const ClassAOpsHelp = () => (
   <HelpSection
-    intro="Tracks mutating and listing requests sent to Fastly Object Storage (PUT objects, multipart uploads, bucket LIST calls, and DELETE/DELETE_OBJECTS sweeps)."
+    intro="Tracks mutating and listing requests separately for Fastly Object Storage (FOS) and, on Cloud edition, Fastly KV Store. They are never summed because their rates and units differ."
     items={[
       {
         icon: Zap,
         color: 'text-amber-500',
-        label: 'Cost Driver',
-        body: 'Class A operations are billed per 1,000 requests and are typically 10x more expensive per call than Class B reads. Frequent small log flushes or short compaction intervals increase Class A volume.',
+        label: 'Cost Drivers',
+        body: 'FOS Class A (PUT, multipart uploads, LIST, DELETE) is billed per 1,000 requests from the local ledger. KV Class A (writes, deletes, lists) is billed per 1,000,000 requests from Fastly Platform Metrics.',
       },
       {
         icon: Database,
         color: 'text-blue-500',
         label: 'How to Act',
-        body: 'Raise the Fastly logging period slightly or let compaction batch smaller windows together if Class A writes dominate your storage bill.',
+        body: 'Raise the Fastly logging period slightly or let compaction batch smaller windows together if Class A writes dominate your bill.',
       },
     ]}
   />
@@ -56,19 +56,19 @@ export const ClassAOpsHelp = () => (
 
 export const ClassBOpsHelp = () => (
   <HelpSection
-    intro="Tracks read and head requests issued against Fastly Object Storage when workers ingest logs or when the UI scans archived Parquet files."
+    intro="Tracks read and lookup requests separately for Fastly Object Storage (FOS) and, on Cloud edition, Fastly KV Store. They are never summed because their rates and units differ."
     items={[
       {
         icon: Database,
         color: 'text-blue-500',
         label: 'What Drives Reads',
-        body: 'Workers read raw logs once during ingest; in Cloud edition, analytics queries read summary bundles and Parquet column ranges via CDN-cached fetches.',
+        body: 'FOS Class B (per 10,000) covers raw log reads and Parquet/bundle fetches from the local ledger. KV Class B (per 1,000,000) covers state and catalog reads from Fastly Platform Metrics.',
       },
       {
         icon: Activity,
         color: 'text-emerald-500',
         label: 'How to Interpret',
-        body: 'Spikes in Class B ops compared to Class A usually indicate un-compacted history scans or repeated cache-miss queries over long date ranges.',
+        body: 'Spikes in FOS Class B usually indicate un-compacted history scans or repeated cache-miss queries over long date ranges.',
       },
     ]}
   />

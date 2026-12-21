@@ -188,6 +188,7 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
         value["calls"] = calls_at_start
             .saturating_sub(runtime.admin_remaining_calls())
             .into();
+        value["kv_ops"] = runtime.kv_ops().into();
         value["duration_ms"] = (started.elapsed().as_millis() as u64).into();
         value["heap_mib"] = runtime.heap_mib().into();
         if let Some(usage) = runtime.usage_agg() {

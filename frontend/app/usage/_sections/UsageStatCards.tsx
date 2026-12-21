@@ -24,6 +24,7 @@ import {
   formatUSD,
 } from '@/lib/utils'
 import { useCapabilities } from '@/hooks/useBootstrap'
+import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
 import { highScaleIncurredLines, pricePeriodEgress, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
 import type { operations } from '@/types/api.generated'
@@ -106,6 +107,8 @@ export function UsageStatCards({
   isLoadingInitial,
   totalClassA,
   totalClassB,
+  totalKvClassA,
+  totalKvClassB,
   totalBwGB,
   totalCdnRequests = 0,
   coveredDays = 1,
@@ -113,6 +116,8 @@ export function UsageStatCards({
   rateA,
   rateB,
   rateBPer10k,
+  rateKvA = LIST_RATES.kv_class_a_rate_per_million,
+  rateKvB = LIST_RATES.kv_class_b_rate_per_million,
   rateEgress,
   rateCdnRequests = 0.01,
   rateStorage,
@@ -126,6 +131,8 @@ export function UsageStatCards({
   storageBillingProvenance,
   operationsSource,
   operationsComplete,
+  operationsNote,
+  operationsProvenance,
   highScale = false,
   scorerRates,
 }: {
@@ -140,6 +147,8 @@ export function UsageStatCards({
   isLoadingInitial: boolean
   totalClassA: number | null | undefined
   totalClassB: number | null | undefined
+  totalKvClassA?: number | null
+  totalKvClassB?: number | null
   totalBwGB: number | null | undefined
   totalCdnRequests?: number | null
   coveredDays?: number
@@ -147,6 +156,8 @@ export function UsageStatCards({
   rateA: number
   rateB: number
   rateBPer10k: number
+  rateKvA?: number
+  rateKvB?: number
   rateEgress: number
   rateCdnRequests?: number
   rateStorage: number
@@ -161,6 +172,8 @@ export function UsageStatCards({
   storageBillingProvenance?: string[]
   operationsSource?: string
   operationsComplete?: boolean
+  operationsNote?: string | null
+  operationsProvenance?: string[]
   /** High-Scale: price storage, operations, egress and the session scorer in Cloud's line format. */
   highScale?: boolean
   /** High-Scale session-scorer Compute and KV rates from the usage settings. */
@@ -175,6 +188,72 @@ export function UsageStatCards({
   const opsIncomplete = operationsComplete === false
   const loadingCost = loadingOps || loadingStorage || loadingBw || (highScale && loadingCompute)
   const opsUnavailable = Boolean(errorOps) || opsIncomplete
+  const fosEstimatedFromCrons =
+    !errorOps && opsIncomplete && Boolean(operationsProvenance?.includes('cron_runs'))
+  const showKvOps = cloudMode || totalKvClassA != null || totalKvClassB != null
+  const kvClassAMissing = Boolean(errorOps) || totalKvClassA == null
+  const kvClassBMissing = Boolean(errorOps) || totalKvClassB == null
+  const renderOpsHeadline = (
+    fosDotClass: string,
+    fosTotal: number | null | undefined,
+    kvDotClass: string,
+    kvTotal: number | null | undefined,
+    kvMissing: boolean,
+  ) => {
+    const fosEstimated = fosEstimatedFromCrons && fosTotal != null
+    const fosText = fosEstimated
+      ? `Est. ${formatAbbreviatedCount(fosTotal)}`
+      : opsUnavailable
+        ? 'Unavailable'
+        : fosTotal != null
+          ? formatAbbreviatedCount(fosTotal)
+          : '—'
+    const fosMuted = !fosEstimated && (opsUnavailable || fosTotal == null)
+    if (!showKvOps) {
+      return (
+        <span className={cn(fosEstimated && 'text-amber-700 dark:text-amber-500')}>
+          {fosText}
+        </span>
+      )
+    }
+    const kvText = kvMissing ? 'Unavailable' : formatAbbreviatedCount(kvTotal!)
+    return (
+      <div className="w-full space-y-1.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <span className={cn('h-2 w-2 rounded-full shrink-0', fosDotClass)} aria-hidden="true" />
+            FOS
+          </span>
+          <span
+            className={cn(
+              'tabular-nums leading-none',
+              fosEstimated
+                ? 'text-lg font-semibold text-amber-700 dark:text-amber-500'
+                : fosMuted
+                  ? 'text-sm font-medium text-muted-foreground'
+                  : 'text-xl font-bold',
+            )}
+          >
+            {fosText}
+          </span>
+        </div>
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <span className={cn('h-2 w-2 rounded-full shrink-0', kvDotClass)} aria-hidden="true" />
+            KV
+          </span>
+          <span
+            className={cn(
+              'tabular-nums leading-none',
+              kvMissing ? 'text-sm font-medium text-muted-foreground' : 'text-xl font-bold',
+            )}
+          >
+            {kvText}
+          </span>
+        </div>
+      </div>
+    )
+  }
   const classAMissing = opsUnavailable || totalClassA == null
   const classBMissing = opsUnavailable || totalClassB == null
   const opsMissing = classAMissing || classBMissing
@@ -535,27 +614,67 @@ export function UsageStatCards({
       />
       <StatCard
         title="Class A Ops (period)"
-        value={
-          opsUnavailable
-            ? 'Unavailable'
-            : totalClassA != null
-              ? formatAbbreviatedCount(totalClassA)
-              : '—'
-        }
+        value={renderOpsHeadline(
+          'bg-blue-500',
+          totalClassA,
+          'bg-amber-500',
+          totalKvClassA,
+          kvClassAMissing,
+        )}
         sub={
-          <div className="min-h-[96px] space-y-1">
-            <div>Writes, lists, deletes</div>
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                Rate: ${rateA}/1k
-              </span>
+          <div className="min-h-[96px] space-y-1.5">
+            <BreakdownTable
+              rows={[
+                {
+                  id: 'fos-a',
+                  label: (
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-blue-500 shrink-0" aria-hidden="true" />
+                      <span>FOS writes, lists, deletes</span>
+                    </span>
+                  ),
+                  value: (
+                    <span className="text-[10px] uppercase tracking-wider text-muted-foreground tabular-nums">
+                      ${rateA}/1k
+                    </span>
+                  ),
+                },
+                ...(showKvOps
+                  ? [
+                      {
+                        id: 'kv-a',
+                        label: (
+                          <span className="flex items-center gap-1.5">
+                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" aria-hidden="true" />
+                            <span>KV writes, lists, deletes</span>
+                          </span>
+                        ),
+                        value: (
+                          <span className="text-[10px] uppercase tracking-wider text-muted-foreground tabular-nums">
+                            ${rateKvA}/1M
+                          </span>
+                        ),
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+            {opsUnavailable && (
+              <div
+                role="status"
+                className="text-[10px] leading-tight text-amber-700 dark:text-amber-500"
+              >
+                {operationsNote ?? 'FOS operation measurement unavailable for this range.'}
+              </div>
+            )}
+            <div className="flex items-center justify-end">
               <Button
                 variant="link"
                 size="sm"
                 className="h-auto p-0 text-[10px] font-bold text-primary"
                 onClick={() => onNavigateToAdmin(buildServiceHref('/admin', activeServiceId))}
               >
-                Edit
+                Edit rates
               </Button>
             </div>
           </div>
@@ -563,36 +682,78 @@ export function UsageStatCards({
         icon={Zap}
         loading={loadingOps}
         tooltip={
-          operationsSource === 'fastly'
-            ? 'Writes (log uploads) and lists (checking for new logs). Fallback: Fastly account-wide total.'
-            : 'Writes (log uploads) and lists (checking for new logs) recorded locally for this install.'
+          showKvOps
+            ? 'FOS writes/lists/deletes (local ledger) shown separately from Fastly KV Store Class A writes/lists/deletes (Platform Metrics); they are billed at different rates.'
+            : operationsSource === 'fastly'
+              ? 'Writes (log uploads) and lists (checking for new logs). Fallback: Fastly account-wide total.'
+              : 'Writes (log uploads) and lists (checking for new logs) recorded locally for this install.'
         }
         helpTitle="About Class A Ops"
         helpContent={<ClassAOpsHelp />}
       />
       <StatCard
         title="Class B Ops (period)"
-        value={
-          opsUnavailable
-            ? 'Unavailable'
-            : totalClassB != null
-              ? formatAbbreviatedCount(totalClassB)
-              : '—'
-        }
+        value={renderOpsHeadline(
+          'bg-emerald-500',
+          totalClassB,
+          'bg-purple-500',
+          totalKvClassB,
+          kvClassBMissing,
+        )}
         sub={
-          <div className="min-h-[96px] space-y-1">
-            <div>Reads / downloads</div>
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                Rate: ${rateBPer10k}/10k
-              </span>
+          <div className="min-h-[96px] space-y-1.5">
+            <BreakdownTable
+              rows={[
+                {
+                  id: 'fos-b',
+                  label: (
+                    <span className="flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                      <span>FOS reads / downloads</span>
+                    </span>
+                  ),
+                  value: (
+                    <span className="text-[10px] uppercase tracking-wider text-muted-foreground tabular-nums">
+                      ${rateBPer10k}/10k
+                    </span>
+                  ),
+                },
+                ...(showKvOps
+                  ? [
+                      {
+                        id: 'kv-b',
+                        label: (
+                          <span className="flex items-center gap-1.5">
+                            <span className="h-1.5 w-1.5 rounded-full bg-purple-500 shrink-0" aria-hidden="true" />
+                            <span>KV reads / lookups</span>
+                          </span>
+                        ),
+                        value: (
+                          <span className="text-[10px] uppercase tracking-wider text-muted-foreground tabular-nums">
+                            ${rateKvB}/1M
+                          </span>
+                        ),
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+            {opsUnavailable && (
+              <div
+                role="status"
+                className="text-[10px] leading-tight text-amber-700 dark:text-amber-500"
+              >
+                {operationsNote ?? 'FOS operation measurement unavailable for this range.'}
+              </div>
+            )}
+            <div className="flex items-center justify-end">
               <Button
                 variant="link"
                 size="sm"
                 className="h-auto p-0 text-[10px] font-bold text-primary"
                 onClick={() => onNavigateToAdmin(buildServiceHref('/admin', activeServiceId))}
               >
-                Edit
+                Edit rates
               </Button>
             </div>
           </div>
@@ -600,9 +761,11 @@ export function UsageStatCards({
         icon={Database}
         loading={loadingOps}
         tooltip={
-          operationsSource === 'fastly'
-            ? 'Reads (downloading logs for processing). Fallback: Fastly account-wide total.'
-            : 'Reads (downloading logs for processing) recorded locally for this install.'
+          showKvOps
+            ? 'FOS reads/downloads (local ledger) shown separately from Fastly KV Store Class B reads/lookups (Platform Metrics); they are billed at different rates.'
+            : operationsSource === 'fastly'
+              ? 'Reads (downloading logs for processing). Fallback: Fastly account-wide total.'
+              : 'Reads (downloading logs for processing) recorded locally for this install.'
         }
         helpTitle="About Class B Ops"
         helpContent={<ClassBOpsHelp />}

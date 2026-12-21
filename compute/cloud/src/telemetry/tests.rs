@@ -918,6 +918,203 @@ fn read_live_caps_the_closed_scan_at_max_scan_min() {
 }
 
 #[test]
+fn read_live_cache_cursor_pages_all_buckets_within_cache_op_budget() {
+    struct CacheBudgetRt {
+        inner: Rt,
+        cache_ops: Cell<u32>,
+    }
+    impl SetupStores for CacheBudgetRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CacheBudgetRt {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.config(name)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.inner.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn kv_ops(&self) -> u32 {
+            self.inner.kv_ops()
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: std::time::Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner
+                .core_cache_replace(key, surrogate_keys, ttl, update)
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            let next = self.cache_ops.get() + 1;
+            assert!(
+                next <= crate::shell::CACHE_OP_BUDGET,
+                "exceeded CACHE_OP_BUDGET"
+            );
+            self.cache_ops.set(next);
+            self.inner.core_cache_lookup(key)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn on_log_shield(&self) -> bool {
+            self.inner.on_log_shield()
+        }
+        fn api_log(&self) -> Option<&api::ApiLog> {
+            self.inner.api_log()
+        }
+        fn pop(&self) -> Option<String> {
+            self.inner.pop()
+        }
+    }
+
+    let rt = CacheBudgetRt {
+        inner: Rt::on_shield(),
+        cache_ops: Cell::new(0),
+    };
+    let oldest_min = NOW_MIN - 1 - MAX_SCAN_MIN;
+    let mut expected = BTreeSet::new();
+    for minute in oldest_min..=NOW_MIN {
+        for shard in 0..LOG_SHARDS {
+            let id = format!("m{minute}-s{shard}");
+            rt.inner.put_bucket(
+                LogKind::FosUsage,
+                "global",
+                minute,
+                shard,
+                &[json!({"timestamp": (minute * 60_000) as i64, "event_id": id})],
+            );
+            expected.insert(id);
+        }
+    }
+    // Without `cache-v1`, 128 buckets exceed CACHE_OP_BUDGET - LIVE_CACHE_RESERVE (58).
+    let legacy = read_live(&rt, "global", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(legacy.truncated);
+    assert!(legacy.next_cursor.is_none());
+    assert!(legacy.rows.len() < expected.len());
+    assert!(rt.cache_ops.get() <= crate::shell::CACHE_OP_BUDGET - LIVE_CACHE_RESERVE);
+
+    // With `cache-v1`, all 128 buckets are walked across pages with `truncated == false`.
+    let mut cursor = Some(LIVE_CACHE_CURSOR.to_owned());
+    let mut collected = BTreeSet::new();
+    let mut pages = 0;
+    while let Some(cur) = cursor.take() {
+        rt.cache_ops.set(0);
+        rt.inner.cursor_reads.set(0);
+        let page = read_live(
+            &rt,
+            "global",
+            LogKind::FosUsage,
+            None,
+            Some(MAX_PAGE),
+            Some(&cur),
+        )
+        .unwrap();
+        assert!(!page.truncated, "page {pages} unexpectedly truncated");
+        assert!(rt.cache_ops.get() <= crate::shell::CACHE_OP_BUDGET - LIVE_CACHE_RESERVE);
+        if pages > 0 {
+            assert_eq!(rt.inner.cursor_reads.get(), 0);
+        }
+        collected.extend(
+            page.rows
+                .iter()
+                .map(|r| r["event_id"].as_str().unwrap().to_owned()),
+        );
+        cursor = page.next_cursor;
+        pages += 1;
+        assert!(pages <= 5);
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected, expected);
+
+    // Invalid cursor parameters are rejected.
+    assert!(read_live(
+        &rt,
+        "other",
+        LogKind::FosUsage,
+        None,
+        None,
+        Some(&format!(
+            "{LIVE_CACHE_CURSOR}:{}",
+            hex::encode(
+                json!({"sid":"global","kind":"fos_usage","since":null,"pending":[[NOW_MIN,0]]})
+                    .to_string()
+            )
+        )),
+    )
+    .is_err());
+    assert!(read_live(
+        &rt,
+        "global",
+        LogKind::IngestFiles,
+        None,
+        None,
+        Some(LIVE_CACHE_CURSOR),
+    )
+    .is_err());
+    rt.cache_ops
+        .set(crate::shell::CACHE_OP_BUDGET - LIVE_CACHE_RESERVE);
+    assert!(read_live(
+        &rt,
+        "global",
+        LogKind::FosUsage,
+        None,
+        None,
+        Some(LIVE_CACHE_CURSOR),
+    )
+    .is_err());
+}
+
+#[test]
 fn read_live_audit_has_only_unarchived_auth_rows_not_service_outbox() {
     let rt = Rt::on_shield();
     rt.put_kv(

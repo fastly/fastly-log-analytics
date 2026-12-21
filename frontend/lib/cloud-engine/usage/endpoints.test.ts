@@ -232,6 +232,16 @@ describe("buildCloudUsageEndpoints", () => {
     const ops = endpoints.operations();
     expect(ops.data.some((p) => p.kv_class_a === 15 && p.kv_class_b === 40)).toBe(true);
 
+    const opsWithoutKv = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      billing: null,
+    }).operations();
+    expect(opsWithoutKv.data.every((p) => p.kv_class_a === undefined && p.kv_class_b === undefined)).toBe(true);
+
     const prefill = endpoints.prefill();
     expect(prefill).toMatchObject({
       requests_per_day: 10_000,
